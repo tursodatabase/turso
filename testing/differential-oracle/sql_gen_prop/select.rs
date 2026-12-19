@@ -43,7 +43,7 @@ impl fmt::Display for OrderDirection {
 
 /// NULLS FIRST/LAST ordering.
 #[derive(Debug, Clone, Copy)]
-pub enum NullsOrder {
+enum NullsOrder {
     First,
     Last,
 }
@@ -61,9 +61,9 @@ impl fmt::Display for NullsOrder {
 #[derive(Debug, Clone)]
 pub struct OrderByItem {
     /// The expression to order by (can be a column, function call, etc.).
-    pub expr: Expression,
-    pub direction: OrderDirection,
-    pub nulls: Option<NullsOrder>,
+    expr: Expression,
+    direction: OrderDirection,
+    nulls: Option<NullsOrder>,
 }
 
 impl OrderByItem {
@@ -93,7 +93,7 @@ pub fn order_direction() -> impl Strategy<Value = OrderDirection> {
 }
 
 /// Generate an optional NULLS FIRST/LAST ordering.
-pub fn nulls_order() -> impl Strategy<Value = Option<NullsOrder>> {
+fn nulls_order() -> impl Strategy<Value = Option<NullsOrder>> {
     prop_oneof![
         8 => Just(None),
         1 => Just(Some(NullsOrder::First)),
@@ -109,23 +109,23 @@ pub fn nulls_order() -> impl Strategy<Value = Option<NullsOrder>> {
 #[derive(Debug, Clone)]
 pub struct SelectProfile {
     /// Maximum depth for expressions in SELECT list.
-    pub expression_max_depth: u32,
+    pub(crate) expression_max_depth: u32,
     /// Whether to allow aggregate functions.
     pub allow_aggregates: bool,
     /// Weight for SELECT * (empty column list).
-    pub select_star_weight: u32,
+    select_star_weight: u32,
     /// Weight for expression list in SELECT.
-    pub expression_list_weight: u32,
+    expression_list_weight: u32,
     /// Weight for column subsequence in SELECT.
-    pub column_list_weight: u32,
+    column_list_weight: u32,
     /// Range for number of expressions in SELECT list.
-    pub expression_count_range: RangeInclusive<usize>,
+    expression_count_range: RangeInclusive<usize>,
     /// Range for LIMIT clause values.
-    pub limit_range: RangeInclusive<u32>,
+    pub(crate) limit_range: RangeInclusive<u32>,
     /// Range for OFFSET clause values.
-    pub offset_range: RangeInclusive<u32>,
+    offset_range: RangeInclusive<u32>,
     /// Expression profile for SELECT expressions.
-    pub expression_profile: ExpressionProfile,
+    expression_profile: ExpressionProfile,
     /// Profile for CTE (WITH clause) generation.
     pub cte_profile: crate::cte::CteProfile,
 }
@@ -245,12 +245,12 @@ impl SelectProfile {
 #[derive(Debug, Clone)]
 pub struct SelectStatement {
     /// Optional WITH clause (CTEs).
-    pub with_clause: Option<crate::cte::WithClause>,
-    pub table: String,
+    pub(crate) with_clause: Option<crate::cte::WithClause>,
+    pub(crate) table: String,
     /// The columns/expressions in the SELECT list. Empty means SELECT *.
-    pub columns: Vec<Expression>,
-    pub where_clause: Option<Expression>,
-    pub order_by: Vec<OrderByItem>,
+    pub(crate) columns: Vec<Expression>,
+    pub(crate) where_clause: Option<Expression>,
+    pub(crate) order_by: Vec<OrderByItem>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
@@ -266,7 +266,7 @@ impl SelectStatement {
     ///   among ties.
     ///
     /// The check recurses into subqueries within expressions (e.g., `NOT IN (SELECT ... LIMIT 1)`).
-    pub fn has_unordered_limit(&self) -> bool {
+    pub(crate) fn has_unordered_limit(&self) -> bool {
         if self.limit.is_some() {
             if self.order_by.is_empty() {
                 return true;
@@ -350,7 +350,7 @@ impl fmt::Display for SelectStatement {
 /// Generate a SELECT statement that returns exactly one column.
 /// Used for IN subqueries. SQL supports row-value IN like (a,b) IN (SELECT x,y ...)
 /// but Turso doesn't yet, so we generate single-column subqueries for now.
-pub fn select_single_column_for_table(
+pub(crate) fn select_single_column_for_table(
     table: &TableRef,
     schema: &Schema,
     profile: &StatementProfile,

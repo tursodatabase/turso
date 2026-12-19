@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// Runs one SQL statement on the server and returns its rows, with the columns of a row
 /// joined by `|`.
-pub fn execute(port: u16, sql: &str, timeout: Duration) -> Result<Vec<String>> {
+pub(crate) fn execute(port: u16, sql: &str, timeout: Duration) -> Result<Vec<String>> {
     let body = json!({ "requests": [{ "type": "execute", "stmt": { "sql": sql } }] }).to_string();
     let headers = [("Content-Type".to_string(), "application/json".to_string())];
     let response = crate::http::request(

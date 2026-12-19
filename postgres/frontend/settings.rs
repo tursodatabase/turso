@@ -124,7 +124,7 @@ impl PgSessionState {
 
     /// The name of the role set with SET ROLE, or `None` if the session's
     /// login role is current.
-    pub(crate) fn role_name(&self) -> Option<String> {
+    fn role_name(&self) -> Option<String> {
         let settings = self.settings.lock().unwrap();
         settings
             .current
@@ -202,7 +202,7 @@ pub(crate) struct ConnectionSettings {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SettingValues {
+struct SettingValues {
     search_path: Setting<Option<Vec<String>>>,
     /// The role set with SET ROLE, or `None` for the session's login role.
     role: Setting<Option<SetRole>>,
@@ -242,7 +242,7 @@ struct Setting<T> {
 }
 
 impl ConnectionSettings {
-    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+    fn get(&self, name: &str) -> Option<&str> {
         self.current
             .named
             .get(&*setting_key(name))?
@@ -250,25 +250,21 @@ impl ConnectionSettings {
             .as_deref()
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
+    fn contains(&self, name: &str) -> bool {
         self.current.named.contains_key(&*setting_key(name))
     }
 
-    pub(crate) fn current_values(&self) -> &SettingValues {
+    fn current_values(&self) -> &SettingValues {
         &self.current
     }
 
-    pub(crate) fn has_changes_to_end(&self) -> bool {
+    fn has_changes_to_end(&self) -> bool {
         self.memo_before_statement.is_some()
             || self.memo_before_transaction.is_some()
             || self.current.has_transaction_values
     }
 
-    pub(crate) fn save_memo_before_change(
-        &mut self,
-        statement_running: bool,
-        in_transaction: bool,
-    ) {
+    fn save_memo_before_change(&mut self, statement_running: bool, in_transaction: bool) {
         if statement_running && self.memo_before_statement.is_none() {
             self.memo_before_statement = Some(self.current.clone());
         }
@@ -577,7 +573,7 @@ impl FixedParameter {
             Ok(())
         } else {
             Err(crate::error::sqlstate_error(
-                turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "invalid value for parameter \"{}\": \"{value}\"; supported value is \"{}\"",
                     self.name, self.value
@@ -594,7 +590,7 @@ impl FixedParameter {
 fn read_bool_setting(name: &str, value: &str) -> turso_core::Result<bool> {
     parse_bool(value).ok_or_else(|| {
         crate::error::sqlstate_error(
-            turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+            turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
             format!("parameter \"{name}\" requires a Boolean value"),
             None,
         )

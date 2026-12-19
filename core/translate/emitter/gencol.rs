@@ -11,7 +11,7 @@ use super::{ProgramBuilder, Resolver};
 
 /// Read the row at `cursor_id` into `column_regs`: each stored column once, then each
 /// virtual column, computed from those registers in dependency order.
-pub(crate) fn emit_row_from_cursor(
+pub(in crate::translate) fn emit_row_from_cursor(
     program: &mut ProgramBuilder,
     table: &Arc<BTreeTable>,
     cursor_id: usize,
@@ -58,7 +58,7 @@ pub(crate) fn emit_row_from_cursor(
 ///   functions can fail, so a column that extracts a field from a JSON document is still
 ///   computed.
 #[turso_macros::trace_stack]
-pub fn compute_generated_columns(
+pub(in crate::translate) fn compute_generated_columns(
     program: &mut ProgramBuilder,
     columns: &ColumnsTopologicalSort<'_>,
     dml_ctx: &DmlColumnContext,
@@ -77,7 +77,7 @@ pub fn compute_generated_columns(
 
 /// Emit bytecode to compute virtual generated columns for a row.
 #[turso_macros::trace_stack]
-pub fn compute_virtual_columns(
+pub(in crate::translate) fn compute_virtual_columns(
     program: &mut ProgramBuilder,
     columns: &ColumnsTopologicalSort<'_>,
     dml_ctx: &DmlColumnContext,
@@ -165,7 +165,7 @@ fn emit_generated_columns(
 /// the same way: `y cents AS (w)` with w = 300 reads 300. Only a STRICT
 /// table has custom types; elsewhere a type name such as NUMERIC is just an
 /// affinity.
-pub(crate) fn emit_virtual_column_store(
+pub(in crate::translate) fn emit_virtual_column_store(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     column: &Column,
@@ -209,7 +209,7 @@ fn emit_generated_column_assignment_cast(
 /// value: COERCE changes 2.5 into 2.50 in a numeric(10,2) column. UPDATE and UPSERT compute
 /// the generated columns from the SET values before ENCODE, so these can then differ from
 /// the values that a read of the row gives.
-pub(crate) fn sets_custom_type_column(
+pub(in crate::translate) fn sets_custom_type_column(
     table: &BTreeTable,
     set_columns: &ColumnMask,
     resolver: &Resolver,

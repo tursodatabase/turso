@@ -11,7 +11,7 @@ use crate::{
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-pub fn rewrite_fk_parent_cols_if_self_ref(
+pub(crate) fn rewrite_fk_parent_cols_if_self_ref(
     rules: &dyn IdentRules,
     clause: &mut ast::ForeignKeyClause,
     table: &str,
@@ -30,7 +30,12 @@ pub fn rewrite_fk_parent_cols_if_self_ref(
 /// Replaces `Id(old)` and `Name(old)` with `Id(new)`, and updates the
 /// column name in `Qualified(tbl, old)` and `DoublyQualified(schema, tbl, old)`
 /// references.
-pub fn rename_identifiers(rules: &dyn IdentRules, expr: &mut ast::Expr, from: &str, to: &str) {
+pub(crate) fn rename_identifiers(
+    rules: &dyn IdentRules,
+    expr: &mut ast::Expr,
+    from: &str,
+    to: &str,
+) {
     // The closure is infallible, so walk_expr_mut cannot fail.
     let _ = walk_expr_mut(
         expr,
@@ -68,7 +73,7 @@ mod rename_column_view {
     #[derive(Debug, Clone)]
     pub struct RewrittenView {
         pub sql: String,
-        pub select_stmt: ast::Select,
+        pub(crate) select_stmt: ast::Select,
         pub columns: crate::alloc::Vec<Column>,
     }
 
@@ -813,8 +818,7 @@ mod rename_column_view {
         if let Some(table) = schema.get_table(namespace, table_name) {
             return Some(table.columns().iter().map(|col| col.name.clone()).collect());
         }
-        let table_norm = normalize_ident(schema.ident_rules(), table_name);
-        if let Some(view) = schema.get_view(namespace, &table_norm) {
+        if let Some(view) = schema.get_view(namespace, table_name) {
             return Some(view.columns.iter().map(|col| col.name.clone()).collect());
         }
         None
@@ -827,7 +831,7 @@ pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
 /// replacing the table name from `from` to `to`. For example, `t1.a > 0` becomes
 /// `t2.a > 0` when renaming t1 to t2. This matches SQLite 3.49.1+ behavior which
 /// rewrites qualified refs during ALTER TABLE RENAME instead of rejecting them.
-pub fn rewrite_check_expr_table_refs(
+pub(crate) fn rewrite_check_expr_table_refs(
     rules: &dyn IdentRules,
     expr: &mut ast::Expr,
     from: &str,
@@ -837,7 +841,7 @@ pub fn rewrite_check_expr_table_refs(
 }
 
 /// Update a column-level REFERENCES <tbl>(col,...) constraint
-pub fn rewrite_column_references_if_needed(
+pub(crate) fn rewrite_column_references_if_needed(
     rules: &dyn IdentRules,
     col: &mut ast::ColumnDefinition,
     table: &str,
@@ -868,7 +872,7 @@ pub fn rewrite_column_references_if_needed(
 /// the referenced parent column names when another table renames
 /// `old_col -> new_col`. Returns whether a name changed. When each name that
 /// the rewrite replaces is equal to `to` already, the column does not change.
-pub fn rewrite_column_level_fk_parent_columns_if_needed(
+pub(crate) fn rewrite_column_level_fk_parent_columns_if_needed(
     rules: &dyn IdentRules,
     col: &mut ast::ColumnDefinition,
     table: &str,
@@ -911,7 +915,7 @@ fn renames_fk_parent_col(
 }
 
 /// If a FK REFERENCES targets `old_tbl`, change it to `new_tbl`
-pub fn rewrite_fk_parent_table_if_needed(
+pub(crate) fn rewrite_fk_parent_table_if_needed(
     rules: &dyn IdentRules,
     clause: &mut ast::ForeignKeyClause,
     old_tbl: &str,
@@ -925,7 +929,7 @@ pub fn rewrite_fk_parent_table_if_needed(
 }
 
 /// For inline REFERENCES tbl in a column definition.
-pub fn rewrite_inline_col_fk_target_if_needed(
+pub(crate) fn rewrite_inline_col_fk_target_if_needed(
     rules: &dyn IdentRules,
     col: &mut ast::ColumnDefinition,
     old_tbl: &str,
@@ -947,12 +951,48 @@ pub fn rewrite_inline_col_fk_target_if_needed(
 /// Rewrite table name references inside a trigger's body commands for ALTER TABLE RENAME.
 /// Updates tbl_name fields in INSERT/UPDATE/DELETE commands and table references
 /// in FROM clauses and qualified expressions throughout the trigger body.
-pub fn rewrite_trigger_cmd_table_refs(
+pub(crate) fn rewrite_trigger_cmd_table_refs(
     rules: &dyn IdentRules,
     cmd: &mut ast::TriggerCmd,
     old_tbl: &str,
     new_tbl: &str,
 ) {
+    rewrite_trigger_cmd_in_scope(cmd, TableRenameScope::new(rules, old_tbl, new_tbl));
+}
+
+/// Renames the table `old_tbl` to `new_tbl` in the WHEN clause and the
+/// commands of a trigger. In a database with namespaces, `table_qualifiers`
+/// are the names of the table's namespace, and `unqualified_names_table`
+/// says whether the trigger is in that namespace. A name without a
+/// qualifier is the table only then, and a qualified name is the table only
+/// when its qualifier is one of `table_qualifiers`. Without namespaces,
+/// `table_qualifiers` is None, and each name of the table is renamed.
+pub(crate) fn rewrite_trigger_table_refs(
+    rules: &dyn IdentRules,
+    when_clause: Option<&mut ast::Expr>,
+    commands: &mut [ast::TriggerCmd],
+    old_tbl: &str,
+    new_tbl: &str,
+    unqualified_names_table: bool,
+    table_qualifiers: Option<&[String]>,
+) {
+    let scope = match table_qualifiers {
+        Some(_) => TableRenameScope {
+            unqualified_names_table,
+            table_qualifiers,
+            ..TableRenameScope::new(rules, old_tbl, new_tbl)
+        },
+        None => TableRenameScope::new(rules, old_tbl, new_tbl),
+    };
+    if let Some(when) = when_clause {
+        rewrite_expr_table_refs(when, scope);
+    }
+    for cmd in commands {
+        rewrite_trigger_cmd_in_scope(cmd, scope);
+    }
+}
+
+fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameScope) {
     match cmd {
         ast::TriggerCmd::Update {
             tbl_name,
@@ -961,13 +1001,11 @@ pub fn rewrite_trigger_cmd_table_refs(
             where_clause,
             ..
         } => {
-            if crate::schema::ident::same(rules, tbl_name.as_str(), old_tbl) {
-                *tbl_name = ast::Name::exact(new_tbl.to_owned());
-            }
-            let scope = TableRenameScope::new(rules, old_tbl, new_tbl);
+            let target_scope = scope.inside_command_target(tbl_name);
+            scope.rename_command_target(tbl_name);
             let expr_scope = from
                 .as_ref()
-                .map_or(scope, |from| scope.inside_from_clause(from));
+                .map_or(target_scope, |from| target_scope.inside_from_clause(from));
             for set in sets {
                 rewrite_expr_table_refs(&mut set.expr, expr_scope);
             }
@@ -984,27 +1022,25 @@ pub fn rewrite_trigger_cmd_table_refs(
             upsert,
             ..
         } => {
-            if crate::schema::ident::same(rules, tbl_name.as_str(), old_tbl) {
-                *tbl_name = ast::Name::exact(new_tbl.to_owned());
-            }
-            rewrite_select_table_refs(rules, select, old_tbl, new_tbl);
+            let target_scope = scope.inside_command_target(tbl_name);
+            scope.rename_command_target(tbl_name);
+            rewrite_select_in_scope(select, scope);
             if let Some(ref mut upsert) = upsert {
-                rewrite_upsert_table_refs(rules, upsert, old_tbl, new_tbl);
+                rewrite_upsert_table_refs(upsert, target_scope);
             }
         }
         ast::TriggerCmd::Delete {
             tbl_name,
             where_clause,
         } => {
-            if crate::schema::ident::same(rules, tbl_name.as_str(), old_tbl) {
-                *tbl_name = ast::Name::exact(new_tbl.to_owned());
-            }
+            let target_scope = scope.inside_command_target(tbl_name);
+            scope.rename_command_target(tbl_name);
             if let Some(ref mut wc) = where_clause {
-                rewrite_check_expr_table_refs(rules, wc, old_tbl, new_tbl);
+                rewrite_expr_table_refs(wc, target_scope);
             }
         }
         ast::TriggerCmd::Select(select) => {
-            rewrite_select_table_refs(rules, select, old_tbl, new_tbl);
+            rewrite_select_in_scope(select, scope);
         }
     }
 }
@@ -1103,7 +1139,7 @@ pub fn rewrite_select_table_refs(
 /// `unqualified_names_table`, that is, when the view is in the table's
 /// namespace; a qualified name is the table only when its qualifier is one
 /// of `table_qualifiers`, the names of the table's namespace.
-pub fn rewrite_select_namespace_table_refs(
+pub(crate) fn rewrite_select_namespace_table_refs(
     rules: &dyn IdentRules,
     select: &mut ast::Select,
     old_tbl: &str,
@@ -1124,7 +1160,7 @@ pub fn rewrite_select_namespace_table_refs(
 /// Writes the qualifier `qualifier` in front of each reference to table
 /// `tbl` in `select` that has no qualifier. A reference to a CTE named `tbl`
 /// is left as written.
-pub fn qualify_select_table_refs(
+pub(crate) fn qualify_select_table_refs(
     rules: &dyn IdentRules,
     select: &mut ast::Select,
     tbl: &str,
@@ -1201,6 +1237,28 @@ impl<'a> TableRenameScope<'a> {
         }
     }
 
+    /// The scope inside a trigger command that changes `target`. A column
+    /// qualifier with the old name names `target`, which has no qualifier,
+    /// so it is the table only when a name without a qualifier is.
+    fn inside_command_target(self, target: &ast::Name) -> Self {
+        if self.is_old_name(target) {
+            Self {
+                qualifier_is_table: self.unqualified_names_table,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    /// Renames `target`, the table that a trigger command changes, when it
+    /// is the table. It has no qualifier.
+    fn rename_command_target(&self, target: &mut ast::Name) {
+        if self.unqualified_names_table && self.is_old_name(target) {
+            *target = self.new_name();
+        }
+    }
+
     fn qualifier_target_in_from_clause(&self, from: &ast::FromClause) -> Option<bool> {
         std::iter::once(from.select.as_ref())
             .chain(from.joins.iter().map(|join| join.table.as_ref()))
@@ -1269,7 +1327,7 @@ impl<'a> TableRenameScope<'a> {
     }
 
     fn is_old_name(&self, name: &ast::Name) -> bool {
-        self.rules.key(name.as_str()) == self.rules.key(self.old_tbl)
+        same(self.rules, name.as_str(), self.old_tbl)
     }
 
     fn new_name(&self) -> ast::Name {
@@ -1440,15 +1498,10 @@ fn rewrite_expr_table_refs(expr: &mut ast::Expr, scope: TableRenameScope) {
     );
 }
 
-fn rewrite_upsert_table_refs(
-    rules: &dyn IdentRules,
-    upsert: &mut ast::Upsert,
-    old_tbl: &str,
-    new_tbl: &str,
-) {
+fn rewrite_upsert_table_refs(upsert: &mut ast::Upsert, scope: TableRenameScope) {
     if let Some(ref mut index) = upsert.index {
         if let Some(ref mut wc) = index.where_clause {
-            rewrite_check_expr_table_refs(rules, wc, old_tbl, new_tbl);
+            rewrite_expr_table_refs(wc, scope);
         }
     }
     if let ast::UpsertDo::Set {
@@ -1457,14 +1510,14 @@ fn rewrite_upsert_table_refs(
     } = upsert.do_clause
     {
         for set in sets {
-            rewrite_check_expr_table_refs(rules, &mut set.expr, old_tbl, new_tbl);
+            rewrite_expr_table_refs(&mut set.expr, scope);
         }
         if let Some(ref mut wc) = where_clause {
-            rewrite_check_expr_table_refs(rules, wc, old_tbl, new_tbl);
+            rewrite_expr_table_refs(wc, scope);
         }
     }
     if let Some(ref mut next) = upsert.next {
-        rewrite_upsert_table_refs(rules, next, old_tbl, new_tbl);
+        rewrite_upsert_table_refs(next, scope);
     }
 }
 

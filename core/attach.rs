@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Translate ATTACH statement
-pub fn translate_attach(
+pub(crate) fn translate_attach(
     expr: &Expr,
     resolver: &Resolver,
     db_name: &Expr,
@@ -129,7 +129,7 @@ pub fn translate_attach(
 }
 
 /// Translate DETACH statement
-pub fn translate_detach(
+pub(crate) fn translate_detach(
     expr: &Expr,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -513,11 +513,11 @@ impl Connection {
                     }));
                 }
                 AttachDatabaseState::Init(init) => {
-                    let mut pager = Arc::new(crate::return_if_io!(init.db._init_nonblock(
+                    let mut pager = crate::return_if_io!(init.db._init_nonblock(
                         &mut init.init_st,
                         init.encryption_key.as_ref(),
                         None,
-                    )));
+                    ));
 
                     if !init.attached_is_fresh {
                         self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;

@@ -16,20 +16,20 @@ use std::sync::LazyLock;
 
 /// A row of `pg_proc`. A type is the `oid` of its `pg_type` row.
 pub(crate) struct Proc {
-    pub oid: i64,
-    pub name: &'static str,
-    pub kind: &'static str,
-    pub leakproof: bool,
-    pub strict: bool,
-    pub returns_set: bool,
-    pub volatility: &'static str,
-    pub parallel: &'static str,
-    pub cost: f64,
-    pub rows: f64,
-    pub variadic_type: i64,
-    pub arg_types: &'static [i64],
-    pub result: i64,
-    pub source: &'static str,
+    pub(crate) oid: i64,
+    pub(crate) name: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) leakproof: bool,
+    pub(crate) strict: bool,
+    pub(crate) returns_set: bool,
+    pub(crate) volatility: &'static str,
+    pub(crate) parallel: &'static str,
+    pub(crate) cost: f64,
+    pub(crate) rows: f64,
+    pub(crate) variadic_type: i64,
+    pub(crate) arg_types: &'static [i64],
+    pub(crate) result: i64,
+    pub(crate) source: &'static str,
 }
 
 macro_rules! procs {
@@ -220,6 +220,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
     (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
     (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
+    (3207, "jsonb_array_length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3802], 23, "jsonb_array_length"),
     (3425, "pg_partition_ancestors", "f", false, true, true, "v", "s", 1.0, 10.0, 0, &[2205], 2205, "pg_partition_ancestors"),
     (3461, "make_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1114, "make_timestamp"),
     (3462, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1184, "make_timestamptz"),
@@ -233,6 +234,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3810, "pg_is_in_recovery", "f", false, true, false, "v", "s", 1.0, 0.0, 0, &[], 16, "pg_is_in_recovery"),
     (3848, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_lower"),
     (3849, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_upper"),
+    (3956, "json_array_length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[114], 23, "json_array_length"),
     (4063, "inet_merge", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 650, "inet_merge"),
     (4071, "inet_same_family", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "inet_same_family"),
     (4235, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[4537], 2283, "multirange_lower"),
@@ -267,6 +269,7 @@ const NATIVE_SOURCES: &[&str] = &[
     "text_format_nv",
     "array_to_text",
     "array_to_text_null",
+    "json_array_length",
 ];
 
 /// The `prosrc` of the functions that the frontend implements under that
@@ -338,6 +341,19 @@ const RESOLVED_SOURCES: &[&str] = &[
     "has_schema_privilege_id",
     "pg_get_indexdef",
     "pg_get_indexdef_ext",
+    "inetand",
+    "inetmi",
+    "inetmi_int8",
+    "inetnot",
+    "inetor",
+    "inetpl",
+    "network_overlap",
+    "network_sub",
+    "network_subeq",
+    "network_sup",
+    "network_supeq",
+    "json_array_length",
+    "jsonb_array_length",
 ];
 
 /// FIXME(pg-proc-only): Do not use this list. A function must not run by its
@@ -345,7 +361,7 @@ const RESOLVED_SOURCES: &[&str] = &[
 /// The functions that are found by their name and not by a row of `pg_proc`.
 /// Registering a function that is not in this list, and is not resolved, fails.
 /// Do not add a function: resolve it. Remove a function when it is resolved.
-pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
+const LEGACY_FUNCTIONS: &[&str] = &[
     "acldefault",
     "age",
     "array_to_json",
@@ -374,12 +390,6 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "inet_same_family",
     "inet_set_masklen",
     "inet_to_cidr",
-    "inetand",
-    "inetmi",
-    "inetmi_int8",
-    "inetnot",
-    "inetor",
-    "inetpl",
     "int8_out_of_range",
     "int8pl_inet",
     "json_strip_nulls",
@@ -402,12 +412,7 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "network_masklen",
     "network_netmask",
     "network_network",
-    "network_overlap",
     "network_show",
-    "network_sub",
-    "network_subeq",
-    "network_sup",
-    "network_supeq",
     "now",
     "numeric",
     "pg_backend_pid",
@@ -501,7 +506,7 @@ pub(crate) fn procs_named(name: &str) -> &'static [&'static Proc] {
 }
 
 /// The rows of `PROCS` with the `prosrc` `source`, in the order of `PROCS`.
-pub(crate) fn procs_with_source(source: &str) -> &'static [&'static Proc] {
+fn procs_with_source(source: &str) -> &'static [&'static Proc] {
     INDEX.by_source.get(source).map_or(&[], Vec::as_slice)
 }
 

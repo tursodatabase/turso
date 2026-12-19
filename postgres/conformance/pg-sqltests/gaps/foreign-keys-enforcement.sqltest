@@ -390,28 +390,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# One UPDATE moves the parent key 1 from row 1 to row 3, and keeps the key of
-# row 2, which references 1. PostgreSQL does not check row 2, because its key
-# did not change. It checks the NO ACTION key for the old parent key 1 at the
-# end of the statement, when row 3 has the key 1. tursopg checks row 2 when
-# the scan reaches it. No row has the key 1 then, and the key of row 2 did not
-# change, so tursopg refuses the UPDATE with 0A000, as for an unchanged key
-# that has no parent row.
-@compat-gap "syntax:foreign-key"
-test fk-self-reference-update-moves-parent-key-of-unchanged-child {
-    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id), v int);
-    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0), (3, NULL, 0);
-    UPDATE t SET id = CASE id WHEN 1 THEN 5 WHEN 3 THEN 1 ELSE id END;
-    SELECT id, pid, v FROM t ORDER BY id;
-}
-expect {
-    1||0
-    2|1|0
-    5||0
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
 # A SET DEFAULT action whose default equals the deleted parent key writes the
 # key that the child row already has. PostgreSQL looks for the parent key
 # again after the action, and fails with 23503 as tursopg does. Only the

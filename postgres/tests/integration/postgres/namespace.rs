@@ -205,6 +205,12 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
         1
     );
     conn.execute("ALTER TABLE app.t RENAME TO u").unwrap();
+    // The trigger body names the table by its bare name. The rename must
+    // change it in the stored row, which a reopen reads.
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_limbo();
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM app.u"), 2);
     conn.execute("INSERT INTO app.u VALUES(2, 'b')").unwrap();
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM app.u"), 4);
@@ -226,6 +232,86 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
         ),
         0
     );
+}
+
+/// A trigger of `app` reads `public.t`. Renaming `app.t`, a table with the
+/// same bare name, must not change that reference, in memory or in the
+/// stored row.
+#[turso_macros::test]
+fn renaming_a_table_keeps_a_qualified_name_of_another_namespace_in_a_trigger(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.create_namespace("app").unwrap();
+    conn.execute("CREATE TABLE app.t(x INTEGER)").unwrap();
+    conn.execute("CREATE TABLE public.t(x INTEGER)").unwrap();
+    conn.execute("INSERT INTO public.t VALUES(7)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER app.trg BEFORE INSERT ON t BEGIN \
+         SELECT raise(ABORT, 'seven') FROM public.t WHERE x = new.x; END",
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE app.t RENAME TO u").unwrap();
+    let assert_trigger_reads_public_t = |conn: &Arc<Connection>| {
+        conn.execute("INSERT INTO app.u VALUES(1)").unwrap();
+        let error = conn.execute("INSERT INTO app.u VALUES(7)").unwrap_err();
+        assert!(error.to_string().contains("seven"), "{error}");
+    };
+    assert_trigger_reads_public_t(&conn);
+
+    drop(conn);
+    let db = db.reopen();
+    assert_trigger_reads_public_t(&db.connect_limbo());
+}
+
+/// A trigger of `public` reads `app.t`. Renaming `app.t` changes that
+/// reference, in memory and in the stored row.
+#[turso_macros::test]
+fn renaming_a_table_changes_its_qualified_name_in_a_trigger_of_another_namespace(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.create_namespace("app").unwrap();
+    conn.execute("CREATE TABLE app.t(x INTEGER)").unwrap();
+    conn.execute("INSERT INTO app.t VALUES(7)").unwrap();
+    conn.execute("CREATE TABLE public.log(x INTEGER)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER public.trg AFTER INSERT ON log WHEN new.x < 100 BEGIN \
+         INSERT INTO log SELECT x + 100 FROM app.t; END",
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE app.t RENAME TO u").unwrap();
+    conn.execute("INSERT INTO public.log VALUES(1)").unwrap();
+    assert_eq!(query_i64(&conn, "SELECT sum(x) FROM public.log"), 108);
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO public.log VALUES(2)").unwrap();
+    assert_eq!(query_i64(&conn, "SELECT sum(x) FROM public.log"), 217);
+}
+
+/// In a trigger of `public`, `t` is `public.t`, also as the qualifier of a
+/// column of the table that the trigger changes. Renaming `app.t` must not
+/// change it.
+#[turso_macros::test]
+fn renaming_a_table_keeps_a_table_of_the_same_bare_name_that_a_trigger_changes(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.create_namespace("app").unwrap();
+    conn.execute("CREATE TABLE app.t(x INTEGER)").unwrap();
+    conn.execute("CREATE TABLE public.t(x INTEGER)").unwrap();
+    conn.execute("INSERT INTO public.t VALUES(1)").unwrap();
+    conn.execute("CREATE TABLE public.log(x INTEGER)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER public.trg AFTER INSERT ON log BEGIN \
+         UPDATE t SET x = t.x + new.x WHERE t.x > 0; DELETE FROM t WHERE t.x < 0; END",
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE app.t RENAME TO u").unwrap();
+    conn.execute("INSERT INTO public.log VALUES(10)").unwrap();
+    assert_eq!(query_i64(&conn, "SELECT x FROM public.t"), 11);
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO public.log VALUES(100)").unwrap();
+    assert_eq!(query_i64(&conn, "SELECT x FROM public.t"), 111);
 }
 
 // VACUUM is refused in the PostgreSQL dialect. This test waits for VACUUM to be supported there.

@@ -11,8 +11,8 @@ use super::formatting::{
 use super::interval::{Fields, Interval};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use turso_core::Result;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_INVALID_DATETIME_FORMAT,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATETIME_FIELD_OVERFLOW, ERRCODE_INVALID_DATETIME_FORMAT,
 };
 
 const MONTHS_FULL: [&str; 12] = [
@@ -66,7 +66,7 @@ struct TmToChar {
 
 /// `timestamp_to_char` and `timestamptz_to_char`: NULL for an empty format
 /// and for an infinite timestamp.
-pub(crate) fn timestamp_to_char(
+pub(super) fn timestamp_to_char(
     micros: i64,
     format: &str,
     with_zone: bool,
@@ -76,7 +76,7 @@ pub(crate) fn timestamp_to_char(
     }
     let (tm, fsec) = timestamp_to_tm(micros).ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            ERRCODE_DATETIME_FIELD_OVERFLOW,
             "timestamp out of range",
             None,
         )
@@ -99,7 +99,7 @@ pub(crate) fn timestamp_to_char(
 }
 
 /// `interval_to_char`.
-pub(crate) fn interval_to_char(interval: Interval, format: &str) -> Result<Option<String>> {
+pub(super) fn interval_to_char(interval: Interval, format: &str) -> Result<Option<String>> {
     if format.is_empty() || !interval.is_finite() {
         return Ok(None);
     }
@@ -132,7 +132,7 @@ fn datetime_to_char_body(tmtc: &TmToChar, format: &str, is_interval: bool) -> Re
 
 fn invalid_for_interval() -> turso_core::LimboError {
     sqlstate_error_with_hint(
-        SQLSTATE_INVALID_DATETIME_FORMAT,
+        ERRCODE_INVALID_DATETIME_FORMAT,
         "invalid format specification for an interval value",
         "Intervals are not tied to specific calendar dates.",
     )

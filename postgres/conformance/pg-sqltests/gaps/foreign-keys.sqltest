@@ -110,7 +110,6 @@ expect @tursopg error {
 
 # Constraint naming, system columns, and DDL validation precision.
 
-@compat-gap "syntax:foreign-key"
 test fk-rejects-duplicate-explicit-constraint-name {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (
@@ -124,10 +123,8 @@ test fk-rejects-duplicate-explicit-constraint-name {
 expect error {
     constraint "my_fk" for relation "c" already exists
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
+
 test fk-deduplicates-unnamed-constraint-names {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (
@@ -141,12 +138,7 @@ expect {
     c_a_fkey
     c_a_fkey1
 }
-expect @tursopg {
-    c_a_fkey
-    c_a_fkey
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-truncates-long-constraint-names {
     CREATE TABLE pktable1 (a int PRIMARY KEY);
     CREATE TABLE pktable2 (a int, b int, PRIMARY KEY (a, b));
@@ -163,11 +155,6 @@ expect {
     fktable2_a_very_very_long_column_name_to_exceed_63_charac_fkey1
     fktable2_a_very_very_long_column_name_to_exceed_63_charact_fkey
     fktable2_very_very_long_column_name_to_exceed_63_character_fkey
-}
-expect @tursopg {
-    fktable2_a_very_very_long_column_name_to_exceed_63_characters_fkey
-    fktable2_a_very_very_long_column_name_to_exceed_63_characters_fkey
-    fktable2_very_very_long_column_name_to_exceed_63_characters_fkey
 }
 
 @compat-gap "syntax:foreign-key"

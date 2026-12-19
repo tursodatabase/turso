@@ -145,7 +145,7 @@ mod raise_tests {
     /// 4. After each DML, compare table state between engines.
     /// 5. Periodically drop and recreate triggers to vary coverage.
     #[turso_macros::test(mvcc)]
-    pub fn raise_differential_fuzz(db: TempDatabase) {
+    fn raise_differential_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("raise_differential_fuzz");
 
         let limbo_conn = db.connect_limbo();
@@ -237,7 +237,7 @@ mod raise_tests {
     /// Targeted test: RAISE(FAIL) preserves prior rows in multi-row operations.
     /// Runs on both engines and compares state.
     #[turso_macros::test(mvcc)]
-    pub fn raise_fail_prior_rows_parity(db: TempDatabase) {
+    fn raise_fail_prior_rows_parity(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("raise_fail_prior_rows_parity");
 
         let limbo_conn = db.connect_limbo();
@@ -324,7 +324,7 @@ mod raise_tests {
 
     /// Targeted test: trigger body side-effects are rolled back on any RAISE.
     #[turso_macros::test(mvcc)]
-    pub fn raise_trigger_body_rollback_parity(db: TempDatabase) {
+    fn raise_trigger_body_rollback_parity(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("raise_trigger_body_rollback_parity");
 
         let limbo_conn = db.connect_limbo();

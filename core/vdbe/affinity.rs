@@ -85,15 +85,15 @@ pub enum Affinity {
     None = 6,
 }
 
-pub const SQLITE_AFF_NONE: char = '@';
-pub const SQLITE_AFF_BLOB: char = 'A';
-pub const SQLITE_AFF_TEXT: char = 'B';
-pub const SQLITE_AFF_NUMERIC: char = 'C';
-pub const SQLITE_AFF_INTEGER: char = 'D';
-pub const SQLITE_AFF_REAL: char = 'E';
+const SQLITE_AFF_NONE: char = '@';
+pub(crate) const SQLITE_AFF_BLOB: char = 'A';
+const SQLITE_AFF_TEXT: char = 'B';
+const SQLITE_AFF_NUMERIC: char = 'C';
+const SQLITE_AFF_INTEGER: char = 'D';
+const SQLITE_AFF_REAL: char = 'E';
 
 impl Affinity {
-    pub fn from_repr(repr: u32) -> Option<Self> {
+    pub(crate) fn from_repr(repr: u32) -> Option<Self> {
         match repr {
             1 => Some(Affinity::Blob),
             2 => Some(Affinity::Text),
@@ -112,7 +112,7 @@ impl Affinity {
     /// If the SQLITE_AFF_MASK is 0x00, then numeric affinity is used.
     /// Note that the affinity conversions are stored back into the input registers P1 and P3.
     /// So this opcode can cause persistent changes to registers P1 and P3.""
-    pub fn aff_mask(&self) -> char {
+    pub(crate) fn aff_mask(&self) -> char {
         match self {
             Affinity::Integer => SQLITE_AFF_INTEGER,
             Affinity::Text => SQLITE_AFF_TEXT,
@@ -123,7 +123,7 @@ impl Affinity {
         }
     }
 
-    pub fn from_char(char: char) -> Self {
+    pub(crate) fn from_char(char: char) -> Self {
         match char {
             SQLITE_AFF_INTEGER => Affinity::Integer,
             SQLITE_AFF_TEXT => Affinity::Text,
@@ -134,16 +134,16 @@ impl Affinity {
         }
     }
 
-    pub fn as_char_code(&self) -> u8 {
+    pub(super) fn as_char_code(&self) -> u8 {
         self.aff_mask() as u8
     }
 
-    pub fn from_char_code(code: u8) -> Self {
+    pub(super) fn from_char_code(code: u8) -> Self {
         Self::from_char(code as char)
     }
 
     /// Convert affinity to the corresponding Type enum
-    pub fn to_type(self) -> crate::schema::Type {
+    pub(crate) fn to_type(self) -> crate::schema::Type {
         use crate::schema::Type;
         match self {
             Affinity::Blob | Affinity::None => Type::Blob,
@@ -154,13 +154,13 @@ impl Affinity {
         }
     }
 
-    pub fn is_numeric(&self) -> bool {
+    pub(crate) fn is_numeric(&self) -> bool {
         matches!(self, Affinity::Integer | Affinity::Real | Affinity::Numeric)
     }
 
     /// Loosely matches SQLite's `azType[]` in `createTableStmt()` (`build.c`).
     /// Returns an empty string for BLOB and NONE affinity (no declared type).
-    pub fn short_type_name(&self) -> &'static str {
+    pub(crate) fn short_type_name(&self) -> &'static str {
         match self {
             Affinity::Blob | Affinity::None => "",
             Affinity::Text => "TEXT",
@@ -185,7 +185,7 @@ impl Affinity {
     ///
     /// Note that the order of the rules for determining column affinity is important. A column whose declared type is "CHARINT" will match both rules 1 and 2 but the first rule takes precedence and so the column affinity will be INTEGER.
     #[expect(clippy::self_named_constructors)]
-    pub fn affinity(datatype: &str) -> Self {
+    pub(crate) fn affinity(datatype: &str) -> Self {
         const INT: u32 = u32::from_be_bytes([0, b'I', b'N', b'T']);
         const CHAR: u32 = u32::from_be_bytes(*b"CHAR");
         const CLOB: u32 = u32::from_be_bytes(*b"CLOB");
@@ -232,7 +232,7 @@ impl Affinity {
         Affinity::Numeric
     }
 
-    pub fn of_written_type(datatype: &str) -> Self {
+    pub(crate) fn of_written_type(datatype: &str) -> Self {
         if datatype.is_empty() {
             Affinity::Numeric
         } else {
@@ -240,7 +240,10 @@ impl Affinity {
         }
     }
 
-    pub fn convert<'a>(&self, val: &'a impl AsValueRef) -> Option<Either<ValueRef<'a>, Value>> {
+    pub(crate) fn convert<'a>(
+        &self,
+        val: &'a impl AsValueRef,
+    ) -> Option<Either<ValueRef<'a>, Value>> {
         let val = val.as_value_ref();
         let is_text = matches!(val, ValueRef::Text(_));
         // Apply affinity conversions
@@ -310,7 +313,7 @@ impl Affinity {
     /// comparisons fall through to `sqlite3IntFloatCompare`, which keeps the
     /// integer at full 64-bit precision.
     #[inline]
-    pub fn convert_for_compare<'a>(
+    pub(super) fn convert_for_compare<'a>(
         &self,
         val: &'a impl AsValueRef,
     ) -> Option<Either<ValueRef<'a>, Value>> {
@@ -346,7 +349,7 @@ impl Affinity {
     ///   integer 6, but the b-tree comparator orders every integer
     ///   below every text (INTEGER < TEXT) and finds nothing — opposite
     ///   answer from the scan. Only a numeric-affinity index is safe.
-    pub fn index_affinity_ok(self, comparison_aff: Affinity) -> bool {
+    pub(crate) fn index_affinity_ok(self, comparison_aff: Affinity) -> bool {
         match comparison_aff {
             Affinity::Blob | Affinity::None => true,
             Affinity::Text => matches!(self, Affinity::Text),
@@ -364,7 +367,7 @@ impl Affinity {
     /// answer.
     ///
     /// reference <https://github.com/sqlite/sqlite/blob/master/src/expr.c#L3000>
-    pub fn expr_needs_no_affinity_change(&self, expr: &Expr) -> bool {
+    pub(crate) fn expr_needs_no_affinity_change(&self, expr: &Expr) -> bool {
         if matches!(self, Affinity::Blob | Affinity::None) {
             return true;
         }
@@ -387,7 +390,7 @@ impl Affinity {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum NumericParseResult {
+pub(super) enum NumericParseResult {
     NotNumeric,      // not a valid number
     PureInteger,     // pure integer (entire string)
     HasDecimalOrExp, // has decimal point or exponent (entire string)
@@ -395,7 +398,7 @@ pub enum NumericParseResult {
 }
 
 #[derive(Debug)]
-pub enum ParsedNumber {
+pub(super) enum ParsedNumber {
     None,
     Integer(i64),
     Float(f64),
@@ -417,7 +420,7 @@ impl ParsedNumber {
     }
 }
 
-pub fn try_for_float(bytes: &[u8]) -> (NumericParseResult, ParsedNumber) {
+pub(super) fn try_for_float(bytes: &[u8]) -> (NumericParseResult, ParsedNumber) {
     if bytes.is_empty() {
         return (NumericParseResult::NotNumeric, ParsedNumber::None);
     }
@@ -569,13 +572,13 @@ fn create_result_from_significand(
     (parse_result, ParsedNumber::Float(final_result))
 }
 
-pub fn is_space(byte: u8) -> bool {
+pub(crate) fn is_space(byte: u8) -> bool {
     // Matches SQLite's ctype table (0x09-0x0D, 0x20), which includes 0x0B
     // (vertical tab) unlike Rust's is_ascii_whitespace().
     matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
-pub(crate) fn real_to_i64(r: f64) -> i64 {
+pub(super) fn real_to_i64(r: f64) -> i64 {
     if r < -9223372036854774784.0 {
         i64::MIN
     } else if r > 9223372036854774784.0 {
@@ -605,7 +608,7 @@ pub(crate) fn apply_integer_affinity(val: ValueRef) -> Option<ValueRef> {
 /// do so without loss of information. In other words, if the string
 /// looks like a number, convert it into a number. If it does not
 /// look like a number, leave it alone.
-pub fn apply_numeric_affinity(val: ValueRef, try_for_int: bool) -> Option<ValueRef> {
+pub(super) fn apply_numeric_affinity(val: ValueRef, try_for_int: bool) -> Option<ValueRef> {
     let ValueRef::Text(text) = val else {
         return None; // Only apply to text values
     };

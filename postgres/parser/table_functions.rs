@@ -5,10 +5,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableFunction {
     /// The name of the table function.
-    pub module: &'static str,
+    pub(crate) module: &'static str,
     /// The columns of the table function that hold the columns of the result,
     /// in the order of the result.
-    pub columns: &'static [&'static str],
+    pub(crate) columns: &'static [&'static str],
 }
 
 /// The table function of the set-returning function whose row of `pg_proc`

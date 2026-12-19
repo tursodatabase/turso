@@ -17,7 +17,7 @@ pub enum FiberState {
 }
 
 impl FiberState {
-    pub fn is_in_tx(self) -> bool {
+    pub(crate) fn is_in_tx(self) -> bool {
         matches!(self, FiberState::InTx | FiberState::InConcurrentTx)
     }
 }
@@ -32,7 +32,7 @@ pub enum TxMode {
 }
 
 impl TxMode {
-    pub fn as_sql(self) -> &'static str {
+    fn as_sql(self) -> &'static str {
         match self {
             TxMode::Default => "BEGIN",
             TxMode::Deferred => "BEGIN DEFERRED",
@@ -41,7 +41,7 @@ impl TxMode {
         }
     }
 
-    pub fn is_deferred(self) -> bool {
+    pub(crate) fn is_deferred(self) -> bool {
         matches!(self, TxMode::Default | TxMode::Deferred)
     }
 }
@@ -173,10 +173,10 @@ pub enum Operation {
 pub type OpResult = Result<Vec<Vec<Value>>, LimboError>;
 /// Context passed to Operation::start_op and Operation::finish_op.
 pub struct OpContext<'a> {
-    pub fiber: &'a mut SimulatorFiber,
-    pub sim_state: &'a mut SimulatorState,
-    pub stats: &'a mut Stats,
-    pub rng: &'a mut ChaCha8Rng,
+    pub(crate) fiber: &'a mut SimulatorFiber,
+    pub(crate) sim_state: &'a mut SimulatorState,
+    pub(crate) stats: &'a mut Stats,
+    pub(crate) rng: &'a mut ChaCha8Rng,
 }
 
 impl Operation {
@@ -375,7 +375,7 @@ impl Operation {
 
     /// Prepare this operation on a connection.
     /// Returns Ok(Statement) on success, or an error.
-    pub fn init_op(&self, ctx: &mut OpContext) -> Result<(), turso_core::LimboError> {
+    pub(crate) fn init_op(&self, ctx: &mut OpContext) -> Result<(), turso_core::LimboError> {
         let stmt = ctx.fiber.connection.prepare(self.sql())?;
         ctx.fiber.statement.replace(Some(stmt));
         Ok(())
@@ -383,13 +383,13 @@ impl Operation {
 
     /// Called when an operation finishes execution.
     /// Applies state changes based on operation type and result.
-    pub fn finish_op(&self, ctx: &mut OpContext, result: &OpResult) {
+    pub(crate) fn finish_op(&self, ctx: &mut OpContext, result: &OpResult) {
         self.apply_state_changes(ctx.sim_state, ctx.stats, ctx.rng, result);
     }
 
     /// Apply state changes without requiring a SimulatorFiber/Connection.
     /// Used by both in-process fibers and multiprocess workers.
-    pub fn apply_state_changes(
+    pub(crate) fn apply_state_changes(
         &self,
         sim_state: &mut SimulatorState,
         stats: &mut Stats,

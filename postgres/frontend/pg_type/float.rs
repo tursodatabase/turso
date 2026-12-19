@@ -7,9 +7,9 @@ use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature};
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{LimboError, Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// PostgreSQL's float8, a 64-bit float. A value is stored as a REAL, which
@@ -102,7 +102,7 @@ fn float_output(value: &Value, text: fn(f64) -> String) -> Result<String> {
     match value {
         Value::Numeric(Numeric::Float(number)) => Ok(text(f64::from(*number))),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not a float"),
             None,
         )),
@@ -183,7 +183,7 @@ fn stored(value: &Value, precision: Precision) -> Result<Value> {
         Value::Numeric(Numeric::Float(float)) => round_numeric(Numeric::Float(*float), precision)?,
         other => {
             return Err(sqlstate_error(
-                SQLSTATE_DATATYPE_MISMATCH,
+                ERRCODE_DATATYPE_MISMATCH,
                 format!("the value {other} is not of type {}", precision.type_name()),
                 None,
             ))
@@ -238,14 +238,14 @@ enum FloatInputError {
 fn float_input_error(input: &str, precision: Precision, error: FloatInputError) -> LimboError {
     let (code, message) = match error {
         FloatInputError::Syntax => (
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!(
                 "invalid input syntax for type {}: \"{input}\"",
                 precision.type_name()
             ),
         ),
         FloatInputError::Range => (
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             format!(
                 "\"{input}\" is out of range for type {}",
                 precision.type_name()
@@ -383,7 +383,7 @@ fn round_numeric(number: Numeric, precision: Precision) -> Result<f64> {
 }
 
 fn out_of_range(message: &str) -> LimboError {
-    sqlstate_error(SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
+    sqlstate_error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
 }
 
 impl RegisteredType for Float8 {
@@ -507,7 +507,7 @@ mod tests {
             let input = crate::pg_type::type_input(oid).expect("a float type has an INPUT");
             for text in ["", "abc", "1 2"] {
                 let error = crate::Error::from(input(None, text).unwrap_err());
-                assert_eq!(error.sqlstate, SQLSTATE_INVALID_TEXT_REPRESENTATION);
+                assert_eq!(error.sqlstate, ERRCODE_INVALID_TEXT_REPRESENTATION);
                 assert_eq!(
                     error.message,
                     format!("invalid input syntax for type {name}: \"{text}\"")
@@ -515,7 +515,7 @@ mod tests {
             }
             for text in [overflow, underflow] {
                 let error = crate::Error::from(input(None, text).unwrap_err());
-                assert_eq!(error.sqlstate, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE);
+                assert_eq!(error.sqlstate, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE);
                 assert_eq!(
                     error.message,
                     format!("\"{text}\" is out of range for type {name}")

@@ -28,7 +28,7 @@ use memory_benchmark::workload::{
 
 const MODES: [JournalMode; 2] = [JournalMode::Wal, JournalMode::Mvcc];
 
-const WORKLOADS: [WorkloadProfile; 7] = [
+const WORKLOADS: [WorkloadProfile; 8] = [
     WorkloadProfile::InsertHeavy,
     WorkloadProfile::ReadHeavy,
     WorkloadProfile::Mixed,
@@ -36,6 +36,7 @@ const WORKLOADS: [WorkloadProfile; 7] = [
     WorkloadProfile::RecursiveCte,
     WorkloadProfile::SeriesBlob,
     WorkloadProfile::UpdateChurn,
+    WorkloadProfile::IndexedInsert,
 ];
 
 /// Workload scale series: the base iteration count is multiplied by each of

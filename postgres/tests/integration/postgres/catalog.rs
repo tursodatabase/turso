@@ -193,7 +193,8 @@ fn test_pg_settings_omits_unsupported_restrictions(db: TempDatabase) {
 
 /// The DDL that `pg_get_tabledef` reports names tables as a user writes
 /// them, not by the names their schema rows store them under, so the DDL
-/// can be run again.
+/// can be run again. The DDL names each foreign key, because the name that
+/// CREATE TABLE chose depends on the schema at that time.
 #[turso_macros::test(mvcc)]
 fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -221,12 +222,12 @@ fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
             vec![
                 "app".to_string(),
                 "U".to_string(),
-                "CREATE TABLE \"U\"(a int REFERENCES public.\"T\"(x))".to_string()
+                "CREATE TABLE \"U\"(a int CONSTRAINT \"U_a_fkey\" REFERENCES public.\"T\"(x))".to_string()
             ],
             vec![
                 "public".to_string(),
                 "T".to_string(),
-                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int REFERENCES \"T\"(x))".to_string()
+                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int CONSTRAINT \"T_y_fkey\" REFERENCES \"T\"(x))".to_string()
             ],
         ]
     );

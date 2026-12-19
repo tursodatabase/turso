@@ -68,17 +68,17 @@ pub(crate) fn interval_text(interval: Interval) -> String {
 
 /// `interval2itm`: the fields of an interval.
 pub(crate) struct Fields {
-    pub(crate) year: i32,
-    pub(crate) mon: i32,
-    pub(crate) mday: i32,
-    pub(crate) hour: i64,
-    pub(crate) min: i32,
-    pub(crate) sec: i32,
-    pub(crate) usec: i32,
+    pub(in crate::pg_type::datetime) year: i32,
+    pub(in crate::pg_type::datetime) mon: i32,
+    pub(in crate::pg_type::datetime) mday: i32,
+    pub(in crate::pg_type::datetime) hour: i64,
+    pub(in crate::pg_type::datetime) min: i32,
+    pub(in crate::pg_type::datetime) sec: i32,
+    pub(in crate::pg_type::datetime) usec: i32,
 }
 
 impl Fields {
-    pub(crate) fn of(interval: Interval) -> Self {
+    pub(in crate::pg_type::datetime) fn of(interval: Interval) -> Self {
         let mut time = interval.time;
         let hour = time / USECS_PER_HOUR;
         time -= hour * USECS_PER_HOUR;

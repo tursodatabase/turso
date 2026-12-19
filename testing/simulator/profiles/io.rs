@@ -6,13 +6,13 @@ use super::{max_dependent, min_dependent};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields, default)]
-pub struct IOProfile {
+pub(crate) struct IOProfile {
     #[garde(skip)]
-    pub enable: bool,
+    pub(crate) enable: bool,
     #[garde(dive)]
-    pub latency: LatencyProfile,
+    pub(crate) latency: LatencyProfile,
     #[garde(dive)]
-    pub fault: FaultProfile,
+    pub(crate) fault: FaultProfile,
     // TODO: expand here with header corruption options and faults on specific IO operations
 }
 
@@ -28,18 +28,18 @@ impl Default for IOProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields, default)]
-pub struct LatencyProfile {
+pub(crate) struct LatencyProfile {
     #[garde(skip)]
-    pub enable: bool,
+    enable: bool,
     #[garde(range(min = 0, max = 100))]
     /// Added IO latency probability
-    pub latency_probability: u8,
+    pub(crate) latency_probability: u8,
     #[garde(custom(max_dependent(&self.max_tick)))]
     /// Minimum tick time in microseconds for simulated time
-    pub min_tick: u64,
+    pub(crate) min_tick: u64,
     #[garde(custom(min_dependent(&self.min_tick)))]
     /// Maximum tick time in microseconds for simulated time
-    pub max_tick: u64,
+    pub(crate) max_tick: u64,
 }
 
 impl Default for LatencyProfile {
@@ -55,16 +55,16 @@ impl Default for LatencyProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields, default)]
-pub struct FaultProfile {
+pub(crate) struct FaultProfile {
     #[garde(skip)]
-    pub enable: bool,
+    pub(crate) enable: bool,
     // TODO: modify SimIo impls to have a FaultProfile inside so they can skip faults depending on the profile
     #[garde(skip)]
-    pub read: bool,
+    pub(super) read: bool,
     #[garde(skip)]
-    pub write: bool,
+    pub(super) write: bool,
     #[garde(skip)]
-    pub sync: bool,
+    pub(super) sync: bool,
 }
 
 impl Default for FaultProfile {

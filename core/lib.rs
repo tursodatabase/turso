@@ -90,6 +90,7 @@ mod stats;
 #[cfg(feature = "time")]
 mod time;
 mod translate;
+pub mod trigger_body;
 mod util;
 #[cfg(feature = "uuid")]
 mod uuid;
@@ -157,14 +158,15 @@ pub use dialect::{
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
     CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
-    DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, EnumLabelChange, FunctionScope, NewOwner, OwnerColumn, RelationName,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqlFunction, SqlFunctionLookup,
-    SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
+    DomainDefinition, DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable,
+    DropTrigger, DropType, DropView, EnumLabelChange, FunctionScope, GrantedPrivilege, NewOwner,
+    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
+    SqlFunction, SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText,
+    TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -230,14 +232,14 @@ pub use types::array_text::{
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{
-    database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
-    SchemaExprOwner,
+    database_path_from_uri, rewrite_select_expressions, single_value_of, walk_schema_expressions,
+    IOExt, SchemaExprOwner,
 };
 pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
-    to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
+    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
 };
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{
@@ -258,7 +260,7 @@ pub const TEMP_DB_ID: usize = 1;
 /// First database index used for ATTACH-ed databases.
 /// SQLite reserves 0 for "main" and 1 for "temp", so attached databases
 /// start at index 2.
-pub const FIRST_ATTACHED_DB_ID: usize = 2;
+const FIRST_ATTACHED_DB_ID: usize = 2;
 
 /// Sentinel used when a SQL schema qualifier references an attached
 /// database name that cannot be resolved against the current
@@ -268,7 +270,7 @@ pub const FIRST_ATTACHED_DB_ID: usize = 2;
 /// `Trigger::target_database_id` so filters never accidentally match a
 /// real database. Never equal to any real db id — guaranteed by
 /// `usize::MAX`.
-pub const INVALID_DB_ID: usize = usize::MAX;
+const INVALID_DB_ID: usize = usize::MAX;
 
 /// Returns true if the database index refers to "main" or "temp"
 pub const fn is_main_or_temp_db(database_id: usize) -> bool {

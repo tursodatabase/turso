@@ -14,7 +14,7 @@ use turso_core::{ExternalFunc, IOResult, LimboError, OpenOptions, Register, Resu
 pub(super) type Step<O> = Arc<dyn Fn(&[Register]) -> Result<O> + Send + Sync>;
 
 /// A function of the frontend: `step` computes its result from its arguments.
-pub(super) struct OperatorFunction<O> {
+struct OperatorFunction<O> {
     name: String,
     step: Step<O>,
 }

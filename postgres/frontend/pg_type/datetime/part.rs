@@ -16,15 +16,15 @@ use turso_core::{
     fit_stored_numeric, numeric_arithmetic, stored_numeric_from_text, NumericOperator, Result,
     Value,
 };
+use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::SQLSTATE_DATETIME_FIELD_OVERFLOW;
 
 const SECS_PER_DAY: i64 = 86_400;
 const NUMERIC_MAX_PRECISION: i64 = 1000;
 
 /// The type of the value that a field is taken from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Source {
+pub(super) enum Source {
     Date,
     Timestamp,
     Timestamptz,
@@ -106,7 +106,7 @@ fn decode_unit(lowunits: &str) -> Unit {
 
 /// The value of a field: a numeric for `extract`, a float8 for `date_part`.
 #[derive(Debug)]
-pub(crate) enum Part {
+pub(super) enum Part {
     Null,
     Numeric(Value),
     Float(f64),
@@ -114,12 +114,12 @@ pub(crate) enum Part {
 
 /// `extract(units FROM value)` when `numeric`, and `date_part(units, value)`
 /// otherwise. `value` is the stored value of `source`.
-pub(crate) fn part_of(source: Source, units: &str, value: &Value, numeric: bool) -> Result<Part> {
+pub(super) fn part_of(source: Source, units: &str, value: &Value, numeric: bool) -> Result<Part> {
     let lowunits = lower_identifier(units);
     let unit = decode_unit(&lowunits);
     if source == Source::Date && !numeric {
         let days = i32::try_from(stored_integer(value)?).map_err(|_| {
-            sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, "date out of range", None)
+            sqlstate_error(ERRCODE_DATETIME_FIELD_OVERFLOW, "date out of range", None)
         })?;
         let micros = date_to_timestamp(days)?;
         return part_of(Source::Timestamp, units, &Value::from_i64(micros), false);
@@ -252,7 +252,7 @@ impl Context<'_> {
     /// timestamp as `date_part` does.
     fn date(&self, days: i64) -> Result<Part> {
         let days = i32::try_from(days).map_err(|_| {
-            sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, "date out of range", None)
+            sqlstate_error(ERRCODE_DATETIME_FIELD_OVERFLOW, "date out of range", None)
         })?;
         if days == i32::MIN || days == i32::MAX {
             return self.non_finite(days == i32::MIN);
@@ -290,7 +290,7 @@ impl Context<'_> {
         }
         let out_of_range = || {
             sqlstate_error(
-                SQLSTATE_DATETIME_FIELD_OVERFLOW,
+                ERRCODE_DATETIME_FIELD_OVERFLOW,
                 "timestamp out of range",
                 None,
             )

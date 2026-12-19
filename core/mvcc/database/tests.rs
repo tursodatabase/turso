@@ -29,7 +29,7 @@ pub(crate) struct MvccTestDbNoConn {
 pub(crate) struct MvccTestDb {
     pub(crate) mvcc_store: Arc<crate::MvStore>,
     pub(crate) db: Arc<Database>,
-    pub(crate) conn: Arc<Connection>,
+    conn: Arc<Connection>,
 }
 
 #[derive(Debug)]
@@ -770,7 +770,7 @@ impl MvccTestDbNoConn {
         Self::new_with_opts(DatabaseOpts::new().with_mvcc(true))
     }
 
-    pub fn new_passive() -> Self {
+    pub(super) fn new_passive() -> Self {
         Self::new_with_opts(
             DatabaseOpts::new()
                 .with_mvcc(true)
@@ -793,7 +793,7 @@ impl MvccTestDbNoConn {
     }
 
     /// Asumes there is a database open
-    pub fn get_db(&self) -> Arc<Database> {
+    fn get_db(&self) -> Arc<Database> {
         self.db.as_ref().unwrap().clone()
     }
 
@@ -803,18 +803,18 @@ impl MvccTestDbNoConn {
             .unwrap()
     }
 
-    pub fn get_mvcc_store(&self) -> Arc<crate::MvStore> {
+    pub(super) fn get_mvcc_store(&self) -> Arc<crate::MvStore> {
         self.get_db().get_mv_store().clone().unwrap()
     }
 }
 
-pub(crate) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
+pub(in crate::mvcc) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
     let record =
         ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap();
     Row::new_table_row(RowID::new(table_id, RowKey::Int(id)), record.as_blob()).unwrap()
 }
 
-pub(crate) fn generate_simple_string_record(data: &str) -> ImmutableRecord {
+fn generate_simple_string_record(data: &str) -> ImmutableRecord {
     ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap()
 }
 
@@ -943,11 +943,7 @@ fn new_uncheckpointed_table_id(db: &MvccTestDb) -> MVTableId {
     MVTableId::from(db.mvcc_store.get_next_table_id())
 }
 
-pub(crate) fn commit_tx(
-    mv_store: Arc<crate::MvStore>,
-    conn: &Arc<Connection>,
-    tx_id: u64,
-) -> Result<()> {
+fn commit_tx(mv_store: Arc<crate::MvStore>, conn: &Arc<Connection>, tx_id: u64) -> Result<()> {
     let mut sm = mv_store.commit_tx(tx_id, conn, crate::MAIN_DB_ID).unwrap();
     // TODO: sync IO hack
     loop {

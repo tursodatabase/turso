@@ -32,10 +32,10 @@ pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
-    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TableText, TempTriggerOfRenamedTable,
+    CreateVirtualTable, Dependent, DependentObject, DomainDefinition, DropColumn, DropFunction,
+    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView,
+    EnumLabelChange, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
@@ -44,8 +44,9 @@ use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, Qual
 use crate::{
     function::ScalarFunc,
     namespace::{NamespaceId, NamespaceRef, Qualifiers},
-    schema::{BTreeTable, Schema, SchemaBuilder, TypeDef},
+    schema::{BTreeTable, Schema, SchemaBuilder, Trigger, TypeDef},
     security::{policy::RowPolicy, roles::RoleId},
+    trigger_body::TriggerBodyBuilder,
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
@@ -175,7 +176,7 @@ impl StatementTimes {
 /// of its identity columns, as in `/* turso_identity 0:always 2:default */ `.
 // FIXME: temporary. Remove the marker once the real PostgreSQL catalog is
 // adopted (pedrocarlo is working on it) and stores the identity kind itself.
-pub const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
+const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
 
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are
@@ -581,7 +582,37 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether `role` has `privilege` on relation `name` of `namespace`,
     /// from the privileges the dialect stores. A dialect without privileges
     /// gives every role every privilege.
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on column `column` of relation `name`
+    /// of `namespace`, from the privileges the dialect stores for single
+    /// columns. A privilege on the whole relation, which
+    /// [`Self::role_has_relation_privilege`] gives, does not count here: a
+    /// statement asks for it first, and asks for the columns it uses only
+    /// when the role lacks it. A dialect without column privileges gives
+    /// none.
+    fn role_has_column_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        column: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on at least one column of relation
+    /// `name` of `namespace`, as [`Self::role_has_column_privilege`] says for
+    /// one column. A statement that needs the privilege and uses no column
+    /// asks this, such as `SELECT count(*) FROM t`.
+    fn role_has_any_column_privilege(
         &self,
         schema: &Schema,
         namespace: NamespaceId,
@@ -1005,14 +1036,15 @@ pub trait Dialect: Send + Sync + 'static {
     /// and has generated columns.
     fn converts_values_before_not_null(&self) -> bool;
 
-    /// The function that stands for an assignment to NEW: the command
-    /// `SELECT f('column', value)` of a BEFORE trigger sets the column of NEW
-    /// to the value, where `f` is this function. None when the dialect has no
-    /// such function, as SQLite has none.
-    ///
-    /// Only tests use this, until tursopg runs the PL/pgSQL trigger functions
-    /// that assign to NEW.
-    fn trigger_assign_function(&self) -> Option<&'static str>;
+    /// Writes the body of `trigger` with `builder`: the subprogram that runs
+    /// each time the trigger fires for a row. Core calls this when it
+    /// compiles a statement that fires the trigger. Only the dialect knows
+    /// the syntax of the commands of its triggers.
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()>;
 
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.
@@ -1251,8 +1283,9 @@ impl TypeRef {
 #[derive(Debug, Clone)]
 pub enum CastDecision {
     /// The dialect decided the cast. The engine casts this operand, which
-    /// may be the operand of the cast wrapped in a conversion, to the target
-    /// and checks nothing else.
+    /// may be the operand of the cast wrapped in a conversion, to the target.
+    /// The engine makes no check of the source type, but a target of a
+    /// custom type still runs its ENCODE.
     Applied(ast::Expr),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
@@ -1326,8 +1359,11 @@ pub enum UnchangedChildKeyCheck {
 /// value of the parent key column that it references, from the types of the
 /// two columns. The schema calls it when it resolves a foreign key, for two
 /// columns of STRICT tables whose declared types differ.
-pub type ForeignKeyComparisonLookup =
-    fn(child: &KeyColumnTypes, parent: &KeyColumnTypes) -> ForeignKeyComparison;
+pub type ForeignKeyComparisonLookup = fn(
+    schema: &crate::schema::Schema,
+    child: &KeyColumnTypes,
+    parent: &KeyColumnTypes,
+) -> ForeignKeyComparison;
 
 /// The types of a key column of a foreign key (see [column_type_refs]).
 #[derive(Debug)]

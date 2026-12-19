@@ -11,7 +11,7 @@ use super::plan::{ResultSetColumn, TableReferences};
 use crate::schema::{Schema, Table};
 use crate::statement::{ColumnTypeInfo, ColumnTypeKind};
 
-pub(crate) fn result_column_types(
+pub(super) fn result_column_types(
     result_columns: &[ResultSetColumn],
     table_references: &TableReferences,
     resolver: &Resolver,

@@ -16,11 +16,11 @@ use crate::{Buffer, CompletionError};
 
 /// Callback for read completions. Returns `Some(error)` if the callback detects an error
 /// (e.g., short read), which will be stored in the completion and propagated to VDBE.
-pub type ReadComplete =
+pub(crate) type ReadComplete =
     dyn Fn(Result<(Arc<Buffer>, i32), CompletionError>) -> Option<CompletionError> + Send + Sync;
-pub type WriteComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
-pub type SyncComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
-pub type TruncateComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
+type WriteComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
+type SyncComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
+type TruncateComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
 
 #[must_use]
 #[derive(Debug, Clone)]
@@ -233,7 +233,7 @@ impl CompletionGroup {
 /// aborted here; otherwise anything waiting on the group would wait forever.
 /// Aborting only marks `c` finished with [`CompletionError::Aborted`] and runs
 /// its callback; it does not stop an IO that did start.
-pub fn start_in_group(
+pub(crate) fn start_in_group(
     group: Option<&mut CompletionGroup>,
     c: Completion,
     start: impl FnOnce(Completion) -> crate::Result<Completion>,
@@ -274,7 +274,7 @@ struct GroupCompletionInner {
 }
 
 impl GroupCompletion {
-    pub fn callback(&self, result: Result<i32, CompletionError>) {
+    fn callback(&self, result: Result<i32, CompletionError>) {
         turso_assert_eq!(
             self.inner.outstanding.load(Ordering::SeqCst),
             0,
@@ -350,7 +350,7 @@ impl Completion {
 
     /// [Self::new_write] for a callback that is boxed already. `new_write`
     /// boxes its callback, so a boxed callback would need a second allocation.
-    pub fn new_write_boxed(complete: Box<WriteComplete>) -> Self {
+    pub(crate) fn new_write_boxed(complete: Box<WriteComplete>) -> Self {
         Self::new(CompletionType::Write(WriteCompletion::new(complete)))
     }
 
@@ -366,7 +366,7 @@ impl Completion {
 
     /// [Self::new_read] for a callback that is boxed already. `new_read` boxes
     /// its callback, so a boxed callback would need a second allocation.
-    pub fn new_read_boxed(buf: Arc<Buffer>, complete: Box<ReadComplete>) -> Self {
+    pub(crate) fn new_read_boxed(buf: Arc<Buffer>, complete: Box<ReadComplete>) -> Self {
         Self::new(CompletionType::Read(ReadCompletion::new(buf, complete)))
     }
     pub fn new_sync<F>(complete: F) -> Self
@@ -582,7 +582,7 @@ impl ReadCompletion {
         &self.buf
     }
 
-    pub fn callback(&self, bytes_read: Result<i32, CompletionError>) -> Option<CompletionError> {
+    fn callback(&self, bytes_read: Result<i32, CompletionError>) -> Option<CompletionError> {
         (self.complete)(bytes_read.map(|b| (self.buf.clone(), b)))
     }
 
@@ -600,7 +600,7 @@ impl WriteCompletion {
         Self { complete }
     }
 
-    pub fn callback(&self, bytes_written: Result<i32, CompletionError>) {
+    fn callback(&self, bytes_written: Result<i32, CompletionError>) {
         (self.complete)(bytes_written);
     }
 }
@@ -614,7 +614,7 @@ impl SyncCompletion {
         Self { complete }
     }
 
-    pub fn callback(&self, res: Result<i32, CompletionError>) {
+    fn callback(&self, res: Result<i32, CompletionError>) {
         (self.complete)(res);
     }
 }
@@ -628,7 +628,7 @@ impl TruncateCompletion {
         Self { complete }
     }
 
-    pub fn callback(&self, res: Result<i32, CompletionError>) {
+    fn callback(&self, res: Result<i32, CompletionError>) {
         (self.complete)(res);
     }
 }
