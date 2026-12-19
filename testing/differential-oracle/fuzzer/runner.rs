@@ -416,6 +416,15 @@ impl Fuzzer {
         }
         .context("Failed to open SQLite database")?;
 
+        // Enable MVCC before ATTACH: a journal-mode change is busy while a
+        // database is attached, and attaching an in-memory database works
+        // in MVCC mode.
+        if config.mvcc {
+            turso_conn
+                .execute("PRAGMA journal_mode = 'mvcc'")
+                .context("Failed to enable MVCC mode")?;
+        }
+
         // Attach an in-memory database on both connections
         turso_conn
             .execute(ATTACH_AUX)
@@ -424,13 +433,6 @@ impl Fuzzer {
             .execute(ATTACH_AUX, [])
             .context("Failed to ATTACH on SQLite")?;
         tracing::info!("Attached ':memory:' AS aux on both connections");
-
-        // Enable MVCC after ATTACH (ATTACH is not supported in MVCC mode)
-        if config.mvcc {
-            turso_conn
-                .execute("PRAGMA journal_mode = 'mvcc'")
-                .context("Failed to enable MVCC mode")?;
-        }
 
         if config.foreign_keys {
             Self::enable_foreign_keys(&turso_conn, &sqlite_conn)?;

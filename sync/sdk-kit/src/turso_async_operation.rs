@@ -245,6 +245,7 @@ fn sync_error_to_turso(err: turso_sync_engine::errors::Error) -> TursoError {
         TursoError::Readonly(_) => TursoError::Readonly(message),
         TursoError::DatabaseFull(_) => TursoError::DatabaseFull(message),
         TursoError::NotAdb(_) => TursoError::NotAdb(message),
+        TursoError::JournalModeUncertain(_) => TursoError::JournalModeUncertain(message),
         TursoError::Corrupt(_) => TursoError::Corrupt(message),
         TursoError::Mismatch(_) => TursoError::Mismatch(message),
         // Carries no message.

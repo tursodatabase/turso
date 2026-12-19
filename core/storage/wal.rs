@@ -370,7 +370,7 @@ impl TursoRwLock {
     /// only possible if there is exactly single reader at the moment
     /// return true if lock was upgraded succesfully - and false otherwise
     #[inline]
-    fn upgrade(&self) -> bool {
+    pub(crate) fn upgrade(&self) -> bool {
         let cur = self.0.load(Ordering::Acquire);
         // Check for single reader: exactly one reader, any value
         if (cur & !Self::VALUE_MASK) != Self::READER_INC {
@@ -429,7 +429,7 @@ impl TursoRwLock {
 
     #[inline]
     /// Read the embedded 32-bit value atomically regardless of slot occupancy.
-    fn get_value(&self) -> u32 {
+    pub(crate) fn get_value(&self) -> u32 {
         (self.0.load(Ordering::Acquire) >> Self::VALUE_SHIFT) as u32
     }
 
@@ -448,7 +448,7 @@ impl TursoRwLock {
 
     #[inline]
     /// Set the embedded value while holding the write lock.
-    pub(super) fn set_value_exclusive(&self, v: u32) {
+    pub(crate) fn set_value_exclusive(&self, v: u32) {
         // Must be called only while WRITER bit is set
         let cur = self.0.load(Ordering::Acquire);
         turso_assert!(Self::has_writer(cur), "must hold exclusive lock");
@@ -3196,7 +3196,7 @@ pub struct WalSharedRuntime {
     /// Normal WAL transactions hold this shared for the lifetime of their
     /// transaction. VACUUM holds it exclusively until its final truncate
     /// checkpoint has completed.
-    pub(super) vacuum_lock: TursoRwLock,
+    pub(crate) vacuum_lock: TursoRwLock,
     /// There is only one write allowed in WAL mode. This lock takes care of ensuring there is only
     /// one used.
     pub(super) write_lock: TursoRwLock,
@@ -5126,7 +5126,16 @@ impl Wal for WalFile {
         drop(tx_checksums);
 
         let file = self.coordination.wal_file()?;
-        let mut group = CompletionGroup::new(|_| {});
+        // A cache flush can return before its write finishes. Keep the file
+        // in use until every write of the batch completes, even if the caller
+        // ends its transaction first.
+        let pending_write = Mutex::new(Some(
+            VacuumLockGuard::try_read(self.coordination.shared_wal_state())
+                .ok_or(LimboError::Busy)?,
+        ));
+        let mut group = CompletionGroup::new(move |_| {
+            let _pending_write = pending_write.lock().take();
+        });
         let mut writes = writes.into_iter().peekable();
         while let Some((run_first, page, frame)) = writes.next() {
             let mut run_pages = vec![page];
