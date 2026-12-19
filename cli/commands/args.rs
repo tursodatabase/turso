@@ -4,16 +4,16 @@ use clap_complete::{ArgValueCompleter, CompletionCandidate, PathCompleter};
 use crate::{input::OutputMode, opcodes_dictionary::OPCODE_DESCRIPTIONS};
 
 #[derive(Debug, Clone, Args)]
-pub struct IndexesArgs {
+pub(crate) struct IndexesArgs {
     /// LIKE pattern for the names of the tables
-    pub tbl_name: Option<String>,
+    pub(crate) tbl_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct ExitArgs {
+pub(crate) struct ExitArgs {
     /// Exit code
     #[arg(default_value_t = 0)]
-    pub code: i32,
+    pub(crate) code: i32,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -24,14 +24,14 @@ pub struct OpenArgs {
     // TODO see how to have this completed with the output of List Vfs function
     // Currently not possible to pass arbitrary
     /// Name of VFS
-    pub vfs_name: Option<String>,
+    pub(crate) vfs_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct SchemaArgs {
+pub(crate) struct SchemaArgs {
     // TODO depends on PRAGMA table_list for completions
     /// LIKE pattern, or GLOB pattern, for the names of the tables
-    pub table_name: Option<String>,
+    pub(crate) table_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -42,9 +42,9 @@ pub struct SetOutputArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct OutputModeArgs {
+pub(crate) struct OutputModeArgs {
     #[arg(value_enum)]
-    pub mode: OutputMode,
+    pub(crate) mode: OutputMode,
 }
 
 fn opcodes_completer(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
@@ -71,36 +71,36 @@ fn opcodes_completer(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct OpcodesArgs {
+pub(crate) struct OpcodesArgs {
     /// Opcode to display description
     #[arg(add = ArgValueCompleter::new(opcodes_completer))]
-    pub opcode: Option<String>,
+    pub(crate) opcode: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct CwdArgs {
+pub(crate) struct CwdArgs {
     /// Target directory
     #[arg(add = ArgValueCompleter::new(PathCompleter::dir()))]
-    pub directory: String,
+    pub(crate) directory: String,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct NullValueArgs {
-    pub value: String,
+pub(crate) struct NullValueArgs {
+    pub(crate) value: String,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct StatsArgs {
+pub(crate) struct StatsArgs {
     /// Toggle stats mode: on or off
     #[arg(value_enum)]
-    pub toggle: Option<StatsToggle>,
+    pub(crate) toggle: Option<StatsToggle>,
     /// Reset stats after displaying
     #[arg(long, short, default_value_t = false)]
-    pub reset: bool,
+    pub(crate) reset: bool,
 }
 
 #[derive(Debug, ValueEnum, Clone)]
-pub enum StatsToggle {
+pub(crate) enum StatsToggle {
     /// Enable automatic stats display after each statement
     On,
     /// Disable automatic stats display
@@ -108,20 +108,20 @@ pub enum StatsToggle {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct EchoArgs {
+pub(crate) struct EchoArgs {
     #[arg(value_enum)]
-    pub mode: EchoMode,
+    pub(crate) mode: EchoMode,
 }
 
 #[derive(Debug, ValueEnum, Clone)]
-pub enum EchoMode {
+pub(crate) enum EchoMode {
     On,
     Off,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct TablesArgs {
-    pub pattern: Option<String>,
+pub(crate) struct TablesArgs {
+    pub(crate) pattern: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -132,45 +132,45 @@ pub struct LoadExtensionArgs {
 }
 
 #[derive(Debug, ValueEnum, Clone)]
-pub enum TimerMode {
+pub(crate) enum TimerMode {
     On,
     Off,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct TimerArgs {
+pub(crate) struct TimerArgs {
     #[arg(value_enum)]
-    pub mode: TimerMode,
+    pub(crate) mode: TimerMode,
 }
 
 #[derive(Debug, ValueEnum, Clone)]
-pub enum DbConfigMode {
+pub(crate) enum DbConfigMode {
     On,
     Off,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct DbConfigArgs {
-    pub config: Option<String>,
+pub(crate) struct DbConfigArgs {
+    pub(crate) config: Option<String>,
     #[arg(value_enum)]
-    pub mode: Option<DbConfigMode>,
+    pub(crate) mode: Option<DbConfigMode>,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct HeadersArgs {
-    pub mode: HeadersMode,
+pub(crate) struct HeadersArgs {
+    pub(crate) mode: HeadersMode,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct CloneArgs {
+pub(crate) struct CloneArgs {
     /// Path or file: URI of the new database
-    pub output_file: String,
+    pub(crate) output_file: String,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct ManualArgs {
+pub(crate) struct ManualArgs {
     /// The manual page to display (e.g., "mcp")
-    pub page: Option<String>,
+    pub(crate) page: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -181,13 +181,13 @@ pub struct ReadArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct ParameterArgs {
+pub(crate) struct ParameterArgs {
     #[command(subcommand)]
-    pub command: ParameterCommand,
+    pub(crate) command: ParameterCommand,
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
-pub enum ParameterCommand {
+pub(crate) enum ParameterCommand {
     /// Set a parameter value
     Set(ParameterSetArgs),
     /// List all stored parameters
@@ -197,27 +197,27 @@ pub enum ParameterCommand {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct ParameterSetArgs {
+pub(crate) struct ParameterSetArgs {
     /// Parameter name like :name, @name, $name, ?1
-    pub name: String,
+    pub(crate) name: String,
     /// Parameter value
-    pub value: String,
+    pub(crate) value: String,
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct ParameterClearArgs {
+pub(crate) struct ParameterClearArgs {
     /// Parameter name to clear. If omitted, clears all.
-    pub name: Option<String>,
+    pub(crate) name: Option<String>,
 }
 
 #[derive(ValueEnum, Copy, Clone, Debug, PartialEq, Eq)]
-pub enum HeadersMode {
+pub(crate) enum HeadersMode {
     On,
     Off,
 }
 
 #[derive(Debug, Clone, clap::Parser)]
-pub struct DbtotxtArgs {
+pub(crate) struct DbtotxtArgs {
     #[clap(long = "page")]
-    pub page_no: Option<i64>,
+    pub(crate) page_no: Option<i64>,
 }

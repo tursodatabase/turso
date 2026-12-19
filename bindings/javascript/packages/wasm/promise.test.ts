@@ -162,7 +162,7 @@ test('on-disk db large inserts', async () => {
 // Root cause: on the browser main thread OPFS completions are delivered only
 // when control returns to the JS event loop, and `IO::step()` is a no-op there.
 // When the page cache fills mid-transaction the pager spills dirty pages to the
-// WAL, and `WalFile::append_frames_vectored` (core/storage/wal.rs) awaits that
+// WAL, and `WalFile::write_frames_before_commit` (core/storage/wal.rs) awaits that
 // write with a *synchronous* `io.drain_completions(...)` instead of yielding
 // `StepResult::IO`. That loop spins forever on the main thread — the hang.
 //

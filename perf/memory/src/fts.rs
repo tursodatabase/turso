@@ -79,11 +79,11 @@ pub struct CorpusConfig {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct IndexStats {
-    pub segment_bytes: usize,
-    pub segments: usize,
-    pub largest_segment_bytes: usize,
-    pub page_size: usize,
-    pub configured_cache_pages: Option<usize>,
+    segment_bytes: usize,
+    segments: usize,
+    largest_segment_bytes: usize,
+    page_size: usize,
+    configured_cache_pages: Option<usize>,
 }
 
 pub struct FtsWorkload {

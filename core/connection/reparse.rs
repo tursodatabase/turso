@@ -40,7 +40,7 @@ impl Connection {
     /// Retained for the many synchronous callers (statement reprepare, attach,
     /// extension load, vacuum). The genuinely non-blocking callers (MVCC
     /// bootstrap, the open-db state machine) drive `*_nonblock` directly.
-    pub(crate) fn reparse_schema(self: &Arc<Connection>) -> Result<()> {
+    pub(super) fn reparse_schema(self: &Arc<Connection>) -> Result<()> {
         let io = self.pager.load().io.clone();
         let mut state = ReparseSchemaState::default();
         io.block(|| self.reparse_schema_nonblock(&mut state))

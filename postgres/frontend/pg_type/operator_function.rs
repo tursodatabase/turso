@@ -1,6 +1,7 @@
-//! What the functions of the operators of integers, floats and numerics have
-//! in common: a native function that runs a closure, the registration of a
-//! list of them, and the reading of the operands of an operator.
+//! What the functions of the operators of integers, floats and numerics, and
+//! the key conversions of foreign keys, have in common: a native function
+//! that runs a closure, the registration of a list of them, and the reading
+//! of the operands of an operator.
 
 use std::fmt;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use turso_core::{ExternalFunc, IOResult, LimboError, OpenOptions, Register, Resu
 pub(super) type Step<O> = Arc<dyn Fn(&[Register]) -> Result<O> + Send + Sync>;
 
 /// A function of the frontend: `step` computes its result from its arguments.
-pub(super) struct OperatorFunction<O> {
+struct OperatorFunction<O> {
     name: String,
     step: Step<O>,
 }
@@ -82,7 +83,9 @@ pub(super) fn register_functions_by_oid<O: ScalarReturn + 'static>(
     options
 }
 
-fn native_function<O: ScalarReturn + 'static>(
+/// A native function that runs `step`. Register it to let SQL call it by
+/// `name`. Otherwise `name` is only the name that EXPLAIN shows.
+pub(super) fn native_function<O: ScalarReturn + 'static>(
     name: String,
     arity: FunctionArity,
     deterministic: bool,

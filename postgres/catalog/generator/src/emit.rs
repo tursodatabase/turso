@@ -33,16 +33,49 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     let table_name = Ident::new(&name.to_uppercase(), Span::call_site());
     let field_names: Vec<Ident> = fields.iter().map(Field::ident).collect();
 
-    let field_types = fields.iter().map(Field::rust_type);
+    // The schema owns the names and defaults of stored types. Keep the
+    // built-in rows static so a lookup does not have to copy their text.
+    let stored = name == "pg_type";
+    let generic = stored.then(|| quote! { <S = &'static str> });
+    let text = |field: &Field<'_>| stored && matches!(field.kind, crate::column::ColumnKind::Text);
+    let field_types = fields.iter().map(|field| {
+        if !text(field) {
+            field.rust_type()
+        } else if field.nullable {
+            quote! { Option<S> }
+        } else {
+            quote! { S }
+        }
+    });
     let struct_doc = format!(" A row of `{name}`.");
     code.push('\n');
     code.push_str(&formatted(quote! {
         #[doc = #struct_doc]
         #[derive(Debug, Clone, Copy, PartialEq)]
-        pub struct #struct_name {
+        pub struct #struct_name #generic {
             #(pub #field_names: #field_types,)*
         }
     }));
+
+    if stored {
+        let borrowed = fields.iter().zip(&field_names).map(|(field, ident)| {
+            if !text(field) {
+                quote! { self.#ident }
+            } else if field.nullable {
+                quote! { self.#ident.as_deref() }
+            } else {
+                quote! { self.#ident.as_str() }
+            }
+        });
+        code.push_str(&formatted(quote! {
+            impl #struct_name<String> {
+                /// Borrow the text of a stored catalog row.
+                pub fn as_ref(&self) -> #struct_name<&str> {
+                    #struct_name { #(#field_names: #borrowed,)* }
+                }
+            }
+        }));
+    }
 
     let mut rows = Vec::with_capacity(table.rows.len());
     for row in &table.rows {
@@ -95,24 +128,6 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     }
     code.push_str("];\n");
 
-    let create_doc = format!(
-        " The `CREATE TABLE` statement of `{name}` in SQLite syntax, with the \
-         columns in the order of `postgres.bki`."
-    );
-    let index_doc = if table.oid_is_rowid {
-        format!(
-            " The `CREATE INDEX` statements of `{name}` in SQLite syntax: one for \
-             each index of `postgres.bki`, except the unique index on `oid`, \
-             which the `INTEGER PRIMARY KEY` replaces."
-        )
-    } else {
-        format!(
-            " The `CREATE INDEX` statements of `{name}` in SQLite syntax: one for \
-             each index of `postgres.bki`."
-        )
-    };
-    let create_sql = &table.sql.create_sql;
-    let index_sql = &table.sql.index_sql;
     let lookup = key.map(|key| {
         let key_name = key.ident();
         let lookup = format_ident!("by_{key_name}");
@@ -127,16 +142,14 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
             }
         }
     });
-    code.push('\n');
-    code.push_str(&formatted(quote! {
-        impl #struct_name {
-            #[doc = #create_doc]
-            pub const CREATE_SQL: &'static str = #create_sql;
-            #[doc = #index_doc]
-            pub const INDEX_SQL: &'static [&'static str] = &[#(#index_sql),*];
-            #lookup
-        }
-    }));
+    if let Some(lookup) = lookup {
+        code.push('\n');
+        code.push_str(&formatted(quote! {
+            impl #struct_name {
+                #lookup
+            }
+        }));
+    }
 
     emit_builtin_catalog(
         code,
@@ -162,11 +175,6 @@ fn emit_builtin_catalog(
         &table.sql.index_sql,
         &table.sql_rows()?,
     );
-    let oid = if table.oid_is_rowid {
-        "Some(|row| row.oid)"
-    } else {
-        "None"
-    };
     let key_columns: Vec<String> = table.lookup_key.iter().map(usize::to_string).collect();
     let key_value = if table.lookup_key.is_empty() {
         "None".to_string()
@@ -224,6 +232,12 @@ fn emit_builtin_catalog(
         }
     };
     let catalog_oid = table.catalog.oid;
+    let index_sql: Vec<String> = table
+        .sql
+        .index_sql
+        .iter()
+        .map(|sql| format!("{sql:?}"))
+        .collect();
     // On one line, as the values, which the formatter would put one on a line.
     let column_types: Vec<String> = table
         .fields
@@ -242,16 +256,16 @@ impl CatalogRow for {struct_name} {{
 pub const {table_name}_CATALOG: BuiltinCatalog = BuiltinCatalog {{
     name: \"{name}\",
     oid: {catalog_oid},
-    create_sql: {struct_name}::CREATE_SQL,
-    index_sql: {struct_name}::INDEX_SQL,
-    rows: &CatalogRows::new(&{table_name}, {oid}, &[{key_columns}], {key_value}, {object}, {version:#010x}),
+    create_sql: <{struct_name} as CatalogTable>::CREATE_SQL,
+    index_sql: <{struct_name} as CatalogTable>::INDEX_SQL,
+    rows: &CatalogRows::new(&{table_name}, &[{key_columns}], {key_value}, {object}, {version:#010x}),
 }};
 
 impl CatalogTable for {struct_name} {{
     const NAME: &'static str = \"{name}\";
     const OID: Oid = {catalog_oid};
-    const CREATE_SQL: &'static str = {struct_name}::CREATE_SQL;
-    const INDEX_SQL: &'static [&'static str] = {struct_name}::INDEX_SQL;
+    const CREATE_SQL: &'static str = {create_sql:?};
+    const INDEX_SQL: &'static [&'static str] = &[{index_sql}];
     const COLUMN_TYPES: &'static [&'static str] = &[{column_types}];
     const OBJECT: Option<RowObject> = {object_columns};
     const ROWS: &'static dyn BuiltinRows = {table_name}_CATALOG.rows;
@@ -260,6 +274,8 @@ impl CatalogTable for {struct_name} {{
         values = values.join("; "),
         key_columns = key_columns.join(", "),
         column_types = column_types.join(", "),
+        create_sql = table.sql.create_sql,
+        index_sql = index_sql.join(", "),
     ));
     Ok(())
 }
@@ -407,7 +423,10 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         let first = code.find("PgDepend { classid: 3, objid: 2 }").unwrap();
         let second = code.find("PgDepend { classid: 9, objid: 1 }").unwrap();
         assert!(first < second);
-        assert!(code.contains("None, &[0, 1], Some(|row, column|"), "{code}");
+        assert!(
+            code.contains("&PG_DEPEND, &[0, 1], Some(|row, column|"),
+            "{code}"
+        );
         assert!(code.contains("impl CatalogTable for PgDepend {"), "{code}");
         assert!(code.contains("const OID: Oid = 2608;"), "{code}");
     }
@@ -426,7 +445,7 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         // A row is not an object. It belongs to its configuration.
         assert!(
             code.contains(
-                "None, &[], None, Some(|row| (<PgTsConfig as CatalogTable>::OID, row.mapcfg)),"
+                "&PG_TS_CONFIG_MAP, &[], None, Some(|row| (<PgTsConfig as CatalogTable>::OID, row.mapcfg)),"
             ),
             "{code}"
         );
@@ -470,7 +489,7 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         let catalogs = parse(bki).unwrap();
         let mut code = String::new();
         emit_catalog(&mut code, &catalogs[0]).unwrap();
-        assert!(code.contains("None, &[], None, None,"), "{code}");
+        assert!(code.contains("&PG_TS_DICT, &[], None, None,"), "{code}");
     }
 
     #[test]
@@ -507,10 +526,10 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         let mut code = String::new();
         emit_catalog(&mut code, &catalogs[0]).unwrap();
         assert!(code.contains(
-            "pub const CREATE_SQL: &'static str = \"CREATE TABLE pg_namespace(oid INTEGER PRIMARY KEY, \
-             nspname name NOT NULL, nspacl TEXT) STRICT\";"
+            "const CREATE_SQL: &'static str = \"CREATE TABLE pg_namespace(oid oid PRIMARY KEY, \
+             nspname name NOT NULL, nspacl text) STRICT\";"
         ));
-        assert!(code.contains("pub const INDEX_SQL: &'static [&'static str] = &[];"));
+        assert!(!code.contains("pg_namespace_oid_index"));
     }
 
     #[test]

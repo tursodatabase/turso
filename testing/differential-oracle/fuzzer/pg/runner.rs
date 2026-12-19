@@ -69,13 +69,13 @@ impl PgSimConfig {
 
 /// The name of the PostgreSQL database of one run. The process id keeps
 /// parallel runs with the same seed apart.
-pub fn database_name(seed: u64) -> String {
+fn database_name(seed: u64) -> String {
     format!("dfz_{seed}_{}", std::process::id())
 }
 
 /// The statements that prepare both databases before the first generated
 /// statement.
-pub fn setup_statements() -> Vec<String> {
+fn setup_statements() -> Vec<String> {
     SCHEMAS
         .iter()
         .filter(|schema| **schema != DEFAULT_SCHEMA)
@@ -341,7 +341,7 @@ impl PgSession {
     }
 
     /// PostgreSQL's catalog, as read last.
-    pub fn catalog(&self) -> &Catalog {
+    fn catalog(&self) -> &Catalog {
         &self.catalog
     }
 

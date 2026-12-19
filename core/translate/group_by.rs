@@ -38,62 +38,62 @@ use crate::{translate::plan::ResultSetColumn, types::KeyInfo};
 
 /// Labels needed for various jumps in GROUP BY handling.
 #[derive(Debug)]
-pub struct GroupByLabels {
+struct GroupByLabels {
     /// Label for the subroutine that clears the accumulator registers (temporary storage for per-group aggregate calculations)
-    pub label_subrtn_acc_clear: BranchOffset,
+    label_subrtn_acc_clear: BranchOffset,
     /// Label for the subroutine that outputs the current group's data
-    pub label_subrtn_acc_output: BranchOffset,
+    label_subrtn_acc_output: BranchOffset,
     /// Label for the instruction that sets the accumulator indicator to true (indicating data exists in the accumulator for the current group)
-    pub label_acc_indicator_set_flag_true: BranchOffset,
+    label_acc_indicator_set_flag_true: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process without emitting a row
-    pub label_group_by_end_without_emitting_row: BranchOffset,
+    label_group_by_end_without_emitting_row: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process
-    pub label_agg_final: BranchOffset,
+    label_agg_final: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process
-    pub label_group_by_end: BranchOffset,
+    label_group_by_end: BranchOffset,
     /// Label for the instruction that jumps to the start of the loop that processed sorted data for GROUP BY.
     /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_start: BranchOffset,
+    label_sort_loop_start: BranchOffset,
     /// Label for the instruction that jumps to the end of the loop that processed sorted data for GROUP BY.
     /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_end: BranchOffset,
+    label_sort_loop_end: BranchOffset,
     /// Label for the instruction that jumps to the start of the aggregation step
-    pub label_grouping_agg_step: BranchOffset,
+    label_grouping_agg_step: BranchOffset,
 }
 
 /// Registers allocated for GROUP BY operations.
 #[derive(Debug)]
-pub struct GroupByRegisters {
-    pub reg_group_by_source_cols_start: usize,
+pub(crate) struct GroupByRegisters {
+    pub(super) reg_group_by_source_cols_start: usize,
     /// Register holding the return offset for the accumulator clear subroutine
-    pub reg_subrtn_acc_clear_return_offset: usize,
+    reg_subrtn_acc_clear_return_offset: usize,
     /// Register holding a flag to abort the grouping process if necessary
-    pub reg_abort_flag: usize,
+    reg_abort_flag: usize,
     /// Register holding the start of the non aggregate query members (all columns except aggregate arguments)
-    pub reg_non_aggregate_exprs_acc: usize,
+    reg_non_aggregate_exprs_acc: usize,
     /// Register holding the return offset for the accumulator output subroutine
-    pub reg_subrtn_acc_output_return_offset: usize,
+    reg_subrtn_acc_output_return_offset: usize,
     /// Register holding a flag to indicate if data exists in the accumulator for the current group
-    pub reg_data_in_acc_flag: usize,
+    reg_data_in_acc_flag: usize,
     /// Starting index of the register(s) that hold the comparison result between the current row and the previous row
     /// The comparison result is used to determine if the current row belongs to the same group as the previous row
     /// Each group by expression has a corresponding register
-    pub reg_group_exprs_cmp: usize,
+    reg_group_exprs_cmp: usize,
 }
 
 // Metadata for handling GROUP BY operations
 #[derive(Debug)]
 pub struct GroupByMetadata {
     // Source of rows for the GROUP BY operation - either a sorter or the main loop itself, incase the rows are already sorted in GROUP BY required order
-    pub row_source: GroupByRowSource,
-    pub labels: GroupByLabels,
+    pub(super) row_source: GroupByRowSource,
+    labels: GroupByLabels,
     pub registers: GroupByRegisters,
 }
 
-pub struct EmitGroupBy;
+pub(super) struct EmitGroupBy;
 impl EmitGroupBy {
     /// Initialize resources needed for GROUP BY processing
-    pub fn init<'a>(
+    pub(super) fn init<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         group_by: &'a GroupBy,
@@ -235,7 +235,7 @@ impl EmitGroupBy {
             return_reg: reg_subrtn_acc_clear_return_offset,
         });
 
-        t_ctx.meta_group_by = Some(GroupByMetadata {
+        t_ctx.meta_group_by = Some(Box::new(GroupByMetadata {
             row_source,
             labels: GroupByLabels {
                 label_subrtn_acc_output,
@@ -257,7 +257,7 @@ impl EmitGroupBy {
                 reg_subrtn_acc_clear_return_offset,
                 reg_group_by_source_cols_start,
             },
-        });
+        }));
         Ok(())
     }
 }
@@ -275,7 +275,11 @@ impl EmitGroupBy {
 /// on the stability of the ORDER BY sorter to preserve the traversal order
 /// of groups established by GROUP BY iteration, and no extra tiebreak
 /// `Sequence` column is appended
-pub fn is_orderby_agg_or_const(resolver: &Resolver, e: &ast::Expr, aggs: &[Aggregate]) -> bool {
+pub(super) fn is_orderby_agg_or_const(
+    resolver: &Resolver,
+    e: &ast::Expr,
+    aggs: &[Aggregate],
+) -> bool {
     if aggs
         .iter()
         .any(|agg| exprs_are_equivalent(&agg.original_expr, e))
@@ -296,7 +300,7 @@ pub fn is_orderby_agg_or_const(resolver: &Resolver, e: &ast::Expr, aggs: &[Aggre
 /// Otherwise (mixed ORDER BY: at least one non-aggregate, non-constant term),
 /// we try to mirror explicit directions for any GROUP BY expression that
 /// appears in ORDER BY, and the remaining keys default to `ASC`.
-pub fn compute_group_by_sort_order(
+pub(super) fn compute_group_by_sort_order(
     group_by_exprs: &[ast::Expr],
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     aggs: &[Aggregate],
@@ -592,7 +596,7 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
 /// In case sorting is needed for GROUP BY, creates a pseudo table that matches
 /// the number of columns in the GROUP BY sorter. Rows are individually read
 /// from the sorter into this pseudo table and processed.
-pub fn group_by_create_pseudo_table(
+pub(super) fn group_by_create_pseudo_table(
     program: &mut ProgramBuilder,
     sorter_column_count: usize,
 ) -> usize {
@@ -605,7 +609,7 @@ pub fn group_by_create_pseudo_table(
 
 /// In case sorting is needed for GROUP BY, sorts the rows in the GROUP BY sorter
 /// and opens a pseudo table from which the sorted rows are read.
-pub fn emit_group_by_sort_loop_start(
+fn emit_group_by_sort_loop_start(
     program: &mut ProgramBuilder,
     row_source: &GroupByRowSource,
     label_sort_loop_end: BranchOffset,
@@ -637,7 +641,7 @@ pub fn emit_group_by_sort_loop_start(
 
 /// In case sorting is needed for GROUP BY, advances to the next row
 /// in the GROUP BY sorter.
-pub fn emit_group_by_sort_loop_end(
+fn emit_group_by_sort_loop_end(
     program: &mut ProgramBuilder,
     sort_cursor: usize,
     label_sort_loop_start: BranchOffset,
@@ -661,7 +665,7 @@ pub fn emit_group_by_sort_loop_end(
 /// the rows are processed directly in the order they arrive from
 /// the main query loop.
 #[derive(Debug)]
-pub enum GroupByRowSource {
+pub(super) enum GroupByRowSource {
     Sorter {
         /// Cursor opened for the pseudo table that GROUP BY reads rows from.
         pseudo_cursor: usize,
@@ -689,7 +693,7 @@ pub enum GroupByRowSource {
 }
 
 /// Emits bytecode for processing a single GROUP BY group.
-pub fn group_by_process_single_group(
+fn group_by_process_single_group(
     program: &mut ProgramBuilder,
     group_by: &GroupBy,
     plan: &SelectPlan,
@@ -702,7 +706,7 @@ pub fn group_by_process_single_group(
         ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.preassign_label_to_next_insn(labels.label_sort_loop_start);
     let groups_start_reg = match &row_source {
@@ -1012,14 +1016,14 @@ pub fn group_by_process_single_group(
 ///    and we now have data in the GROUP BY sorter.
 /// 2. the rows are already sorted in the order that the GROUP BY keys are defined,
 ///    and we can start aggregating inside the main loop.
-pub fn group_by_agg_phase(
+pub(super) fn group_by_agg_phase(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> Result<()> {
     let GroupByMetadata {
         labels, row_source, ..
-    } = t_ctx.meta_group_by.as_mut().unwrap();
+    } = t_ctx.meta_group_by.as_deref_mut().unwrap();
     let group_by = plan.group_by.as_ref().unwrap();
 
     let label_sort_loop_start = labels.label_sort_loop_start;
@@ -1045,7 +1049,7 @@ pub fn group_by_agg_phase(
     Ok(())
 }
 
-pub fn group_by_emit_row_phase<'a>(
+pub(super) fn group_by_emit_row_phase<'a>(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
     plan: &SelectPlan,
@@ -1056,7 +1060,7 @@ pub fn group_by_emit_row_phase<'a>(
         labels, registers, ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.add_comment(program.offset(), "emit row for final group");
     program.emit_insn(Insn::Gosub {
@@ -1101,7 +1105,13 @@ pub fn group_by_emit_row_phase<'a>(
 
     // Resolve the label for the start of the group by output row subroutine
     program.preassign_label_to_next_insn(labels.label_agg_final);
-    // Finalize aggregate values for output
+    // Finalize aggregate values for output. An entry of the register cache is
+    // large, and the first push to a Vec makes room for 4 entries, so make
+    // room for the aggregates first.
+    t_ctx
+        .resolver
+        .expr_to_reg_cache
+        .reserve_exact(plan.aggregates.len());
     for (i, agg) in plan.aggregates.iter().enumerate() {
         let agg_start_reg = t_ctx
             .reg_agg_start

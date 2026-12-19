@@ -308,6 +308,14 @@ pub enum DependentObject {
         namespace: NamespaceId,
         name: String,
     },
+    /// A foreign key of the table `table` of `namespace`, another table,
+    /// that references the relation. `constraint` is the name of the key as
+    /// the dialect shows it.
+    ForeignKey {
+        namespace: NamespaceId,
+        table: String,
+        constraint: String,
+    },
 }
 
 /// An index of a PRIMARY KEY or UNIQUE constraint, with the register that
@@ -525,6 +533,8 @@ pub struct DropColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The position that the dropped column had in the table.
+    pub column_index: usize,
     pub statement: &'a str,
 }
 
@@ -561,6 +571,15 @@ pub struct CreateVirtualTable<'a> {
 pub struct CreateType<'a> {
     pub name: &'a str,
     pub sql: &'a TypeText,
+    pub domain: Option<DomainDefinition<'a>>,
+}
+
+/// Properties of a domain that a catalog stores apart from its SQL.
+#[derive(Debug, Clone, Copy)]
+pub struct DomainDefinition<'a> {
+    pub base: &'a str,
+    pub not_null: bool,
+    pub default: Option<&'a ast::Expr>,
 }
 
 /// What a statement does to the labels of an enum type.
@@ -633,7 +652,7 @@ pub enum AccessStatement<'a> {
     Grant {
         revoke: bool,
         relations: &'a [RelationName],
-        privileges: &'a [Privilege],
+        privileges: &'a [GrantedPrivilege],
         grantees: &'a [Grantee],
     },
     /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
@@ -731,6 +750,17 @@ fn grant_or_revoke(revoke: bool) -> &'static str {
 pub struct RelationName {
     pub namespace: NamespaceId,
     pub name: String,
+}
+
+/// A privilege that a `GRANT` gives on relations or a `REVOKE` takes away,
+/// as PostgreSQL's `AccessPriv` has it: on the columns `columns` of each
+/// relation, or on the whole of each relation when there are none. The
+/// column names are normalized. The dialect checks that each relation has
+/// the columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedPrivilege {
+    pub privilege: Privilege,
+    pub columns: Vec<String>,
 }
 
 /// What a statement's bytecode did to the dialect's tables. The dialect

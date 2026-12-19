@@ -36,7 +36,7 @@ fn int8mul(left: i64, right: i64) -> Result<i64> {
 }
 
 /// `cash_numeric`: the amount as a numeric, in its stored form.
-pub(crate) fn cash_numeric(money: Cash) -> Result<Value> {
+fn cash_numeric(money: Cash) -> Result<Value> {
     let mut result = int64_to_numeric(money)?;
     if FRACTION_DIGITS > 0 {
         let numeric_scale = numeric_round(&int64_to_numeric(SCALE)?, i64::from(FRACTION_DIGITS))?;
@@ -48,17 +48,17 @@ pub(crate) fn cash_numeric(money: Cash) -> Result<Value> {
 
 /// `numeric_cash`: the stored numeric `amount` as cents, rounded half away
 /// from zero.
-pub(crate) fn numeric_cash(amount: &Value) -> Result<Cash> {
+fn numeric_cash(amount: &Value) -> Result<Cash> {
     let numeric_scale = int64_to_numeric(SCALE)?;
     let amount = numeric_arithmetic(NumericOperator::Multiply, amount, Some(&numeric_scale))?;
     numeric_int8(&amount)
 }
 
-pub(crate) fn int4_cash(amount: i32) -> Result<Cash> {
+fn int4_cash(amount: i32) -> Result<Cash> {
     int8mul(i64::from(amount), SCALE)
 }
 
-pub(crate) fn int8_cash(amount: i64) -> Result<Cash> {
+fn int8_cash(amount: i64) -> Result<Cash> {
     int8mul(amount, SCALE)
 }
 

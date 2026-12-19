@@ -10,9 +10,9 @@ use crate::schema::Schema;
 #[derive(Debug, Clone)]
 pub struct DropTriggerStatement {
     /// Trigger name to drop.
-    pub trigger_name: String,
+    trigger_name: String,
     /// Whether to use IF EXISTS.
-    pub if_exists: bool,
+    if_exists: bool,
 }
 
 impl fmt::Display for DropTriggerStatement {

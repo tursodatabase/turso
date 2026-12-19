@@ -28,11 +28,9 @@ use serde::{Deserialize, Serialize};
 use turso_core::schema::Schema;
 use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
 use turso_pg_catalog::{CatalogTable, PgIndex};
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
-use crate::error::sqlstate_error;
+use crate::catalog_writer::{emit_oid_reference, CatalogWriter, Duplicates};
 use crate::pg_type::{int2vector_value, oidvector_value};
 
 const INDEXRELID_COLUMN: usize = 0;
@@ -143,7 +141,7 @@ pub(crate) fn emit_new_index(
     table_oid_reg: usize,
     index: &NewIndex,
 ) -> Result<()> {
-    let writer = open_writer(program, schema)?;
+    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgIndex>())?;
     let row = writer.alloc_row(program);
     let copy = |program: &mut ProgramBuilder, src_reg: usize, dst_reg: usize| {
         program.emit_insn(Insn::Copy {
@@ -206,24 +204,8 @@ pub(crate) fn emit_new_index(
         if !present {
             continue;
         }
-        // The text is the JSON of a `StoredExpression` with the oid of the
-        // index, which the statement only has in a register.
-        let dest = row.column(column);
-        program.emit_insn(Insn::String8 {
-            value: format!("{{\"{key}\":"),
-            dest,
-        });
-        program.emit_insn(Insn::Concat {
-            lhs: dest,
-            rhs: oid_reg,
-            dest,
-        });
-        let end_reg = program.emit_string8_new_reg("}".to_string());
-        program.emit_insn(Insn::Concat {
-            lhs: dest,
-            rhs: end_reg,
-            dest,
-        });
+        // The text is the JSON of a `StoredExpression`.
+        emit_oid_reference(program, key, oid_reg, row.column(column));
     }
     writer.insert(program, &row);
     Ok(())
@@ -235,7 +217,7 @@ pub(crate) fn emit_drop_index(
     schema: &Schema,
     oid: i64,
 ) -> Result<()> {
-    let writer = open_writer(program, schema)?;
+    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgIndex>())?;
     let oid_reg = program.alloc_register();
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(program, oid_reg, missing_row(oid));
@@ -251,7 +233,7 @@ pub(crate) fn emit_set_indkey(
     oid: i64,
     positions: &[Option<usize>],
 ) -> Result<()> {
-    let writer = open_writer(program, schema)?;
+    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgIndex>())?;
     let oid_reg = program.alloc_register();
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(program, oid_reg, missing_row(oid));
@@ -285,17 +267,6 @@ fn emit_vector(program: &mut ProgramBuilder, value: Value, dest: usize) {
         unreachable!("a vector is stored as a blob");
     };
     program.emit_insn(Insn::Blob { value, dest });
-}
-
-/// Opens the stored table of `pg_index` for writing.
-fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
-    CatalogWriter::open(program, schema, catalog::<PgIndex>())?.ok_or_else(|| {
-        sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-            format!("the database has no {} table", PgIndex::NAME),
-            None,
-        )
-    })
 }
 
 #[cfg(test)]

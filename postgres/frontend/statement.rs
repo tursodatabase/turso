@@ -37,7 +37,7 @@ pub(crate) enum TxRole {
 /// does not: the aborted-block flag, whether the current transaction has
 /// run its first query, and the access mode saved by each savepoint.
 #[derive(Default)]
-pub struct PgTxState {
+pub(crate) struct PgTxState {
     aborted: AtomicBool,
     query_started: AtomicBool,
     /// Access mode in force when each live savepoint was created, oldest
@@ -72,7 +72,7 @@ impl PgTxState {
         self.savepoint_modes.lock().unwrap().clear();
     }
 
-    pub(crate) fn transaction_ended(&self) {
+    fn transaction_ended(&self) {
         self.aborted.store(false, Ordering::Relaxed);
         self.transaction_began();
     }
@@ -170,6 +170,25 @@ impl Statement {
             post_run: None,
             marks_query_start: false,
         }
+    }
+
+    /// The type advertised to clients. The catalog stores procedure OIDs
+    /// in int4 columns until SQL supports regproc as a value type.
+    pub fn get_column_type_info(
+        &self,
+        index: usize,
+    ) -> turso_core::Result<Option<turso_core::ColumnTypeInfo>> {
+        let Some(mut info) = self.inner.get_column_type_info(index)? else {
+            return Ok(None);
+        };
+        if info.declared_name.eq_ignore_ascii_case("int4")
+            && self.inner.get_column_origin(index).is_some_and(|origin| {
+                crate::catalog_table::is_type_procedure(&origin.table, &origin.column)
+            })
+        {
+            info.declared_name = "regproc".to_string();
+        }
+        Ok(Some(info))
     }
 
     /// Result semantics independent of core columns and read/write policy.
@@ -592,7 +611,7 @@ impl Statement {
             .map(|io| turso_core::types::IOCompletions(io.0.clone()))
     }
 
-    pub fn clear_bindings(&mut self) {
+    pub(crate) fn clear_bindings(&mut self) {
         self.inner.clear_bindings();
     }
 

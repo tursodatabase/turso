@@ -113,6 +113,7 @@ async fn interrupted_reset_returns_interrupt_and_rolls_back() -> turso::Result<(
         .prepare("INSERT INTO t VALUES (1) RETURNING id")
         .await?;
     let mut rows = stmt.query(()).await?;
+    rows.pause_timeout_between_rows()?;
     assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
 
     conn.interrupt()?;
@@ -128,6 +129,27 @@ async fn interrupted_reset_returns_interrupt_and_rolls_back() -> turso::Result<(
 }
 
 #[tokio::test]
+async fn interrupted_reset_without_pause_commits() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let mut stmt = conn
+        .prepare("INSERT INTO t VALUES (1) RETURNING id")
+        .await?;
+    let mut rows = stmt.query(()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+
+    conn.interrupt()?;
+    stmt.reset()?;
+    drop(rows);
+
+    let mut count = conn.query("SELECT count(*) FROM t", ()).await?;
+    assert_eq!(count.next().await?.unwrap().get::<i64>(0)?, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_rows_cannot_step_after_interrupted_reset() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;
@@ -137,6 +159,7 @@ async fn stale_rows_cannot_step_after_interrupted_reset() -> turso::Result<()> {
         .prepare("INSERT INTO t VALUES (1) RETURNING id")
         .await?;
     let mut stale_rows = stmt.query(()).await?;
+    stale_rows.pause_timeout_between_rows()?;
     assert_eq!(stale_rows.next().await?.unwrap().get::<i64>(0)?, 1);
 
     conn.interrupt()?;

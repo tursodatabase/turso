@@ -7,6 +7,7 @@ use crate::{
     },
     Result,
 };
+use compact_str::CompactString;
 
 use crate::ast;
 
@@ -28,7 +29,7 @@ use super::{
 /// - result row (or if a subquery, yields to the parent query)
 /// - limit
 #[expect(clippy::too_many_arguments)]
-pub fn emit_select_result(
+pub(super) fn emit_select_result(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &SelectPlan,
@@ -154,7 +155,7 @@ pub fn emit_select_result(
 /// - `start_reg`: First register containing column values
 /// - `num_columns`: Number of columns to emit
 /// - `destination`: Where to send the columns (ResultRow, EphemeralIndex, etc.)
-pub fn emit_columns_to_destination(
+pub(super) fn emit_columns_to_destination(
     program: &mut ProgramBuilder,
     destination: &QueryDestination,
     start_reg: usize,
@@ -242,8 +243,10 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(record_start),
                     count: to_u32(record_count),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(dedupe_index.name.as_str().to_string()),
-                    affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
+                    index_name: Some(dedupe_index.name.as_str().into()),
+                    affinity_str: affinity_str
+                        .as_ref()
+                        .map(|s| CompactString::from(s.as_str())),
                 });
                 program.emit_insn(Insn::IdxInsert {
                     cursor_id: *index_cursor_id,
@@ -282,7 +285,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     } else if num_columns > 1 {
@@ -290,7 +293,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns - 1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     }
@@ -301,7 +304,7 @@ pub fn emit_columns_to_destination(
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                     if let Some(skip_row) = skip_row {
                         program.preassign_label_to_next_insn(skip_row);
@@ -313,7 +316,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     }
@@ -328,7 +331,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
             }
@@ -350,7 +353,7 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(start_reg),
                     count: to_u32(num_columns),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(index.name.as_str().to_string()),
+                    index_name: Some(index.name.as_str().into()),
                     affinity_str: None,
                 });
                 program.emit_insn(Insn::Found {
@@ -379,7 +382,7 @@ pub fn emit_columns_to_destination(
                                 start_reg: to_u32(start_reg),
                                 count: to_u32(num_columns),
                                 dest_reg: to_u32(record_reg),
-                                index_name: Some(table.name.key()),
+                                index_name: Some(table.name.compact_key()),
                                 affinity_str: None,
                             });
                             record_reg
@@ -396,7 +399,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
                 RecursiveCteQueue::Ordered { index, sort_keys } => {
@@ -447,7 +450,7 @@ pub fn emit_columns_to_destination(
                         start_reg: to_u32(queue_row_start_reg),
                         count: to_u32(sort_key_column_count + 1 + num_columns),
                         dest_reg: to_u32(record_reg),
-                        index_name: Some(index.name.as_str().to_string()),
+                        index_name: Some(index.name.as_str().into()),
                         affinity_str: None,
                     });
                     program.emit_insn(Insn::IdxInsert {
@@ -533,7 +536,7 @@ pub fn emit_columns_to_destination(
 /// Emits the bytecode for:
 /// - result row (or if a subquery, yields to the parent query)
 /// - limit
-pub fn emit_result_row_and_limit(
+pub(super) fn emit_result_row_and_limit(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     result_columns_start_reg: usize,
@@ -561,7 +564,11 @@ pub fn emit_result_row_and_limit(
     Ok(())
 }
 
-pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offset: Option<usize>) {
+pub(super) fn emit_offset(
+    program: &mut ProgramBuilder,
+    jump_to: BranchOffset,
+    reg_offset: Option<usize>,
+) {
     let Some(reg_offset) = &reg_offset else {
         return;
     };
@@ -576,27 +583,30 @@ pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offs
 /// blobs, and ResultRow writes them as text with the OUTPUT of the element type. A column that is not
 /// an array has None. The SELECTs of a compound query give one type to each column together, so a
 /// column is an array when any of them says so, as a NULL in one of them does not.
-pub(crate) fn array_decode_for_results(
+pub(super) fn array_decode_for_results(
     branches: &[&[ResultSetColumn]],
     table_references: &TableReferences,
     resolver: &Resolver,
 ) -> Vec<Option<Option<crate::types::TextOutput>>> {
     let env = TypeEnv::new(Some(table_references), resolver);
     let width = branches.first().map_or(0, |columns| columns.len());
-    let decode: Vec<_> = (0..width)
-        .map(|column| {
-            branches.iter().find_map(|columns| {
-                let rc = columns.get(column)?;
-                let ty = rc
-                    .values_type
-                    .clone()
-                    .unwrap_or_else(|| type_of(&rc.expr, &env));
-                ty.is_array().then(|| ty.element_output(resolver.schema()))
-            })
+    let decode_of = |column: usize| {
+        branches.iter().find_map(|columns| {
+            let rc = columns.get(column)?;
+            let ty = rc
+                .values_type
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| type_of(&rc.expr, &env));
+            ty.is_array().then(|| ty.element_output(resolver.schema()))
         })
-        .collect();
-    if decode.iter().all(Option::is_none) {
+    };
+    // Most results have no array column. They get an empty list, which needs
+    // no allocation.
+    let Some(first_array) = (0..width).find(|&column| decode_of(column).is_some()) else {
         return Vec::new();
-    }
+    };
+    let mut decode = vec![None; first_array];
+    decode.extend((first_array..width).map(decode_of));
     decode
 }

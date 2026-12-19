@@ -1,7 +1,7 @@
 pub mod cli;
-pub mod js;
+pub(crate) mod js;
 pub mod pg_connection;
-pub mod postgres;
+pub(crate) mod postgres;
 pub mod tursopg;
 
 use crate::parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation};
@@ -20,10 +20,10 @@ pub trait DefaultDatabaseResolver: Send + Sync {
 
 /// Marker used to separate setup output from query output
 /// This marker is inserted between setup SQL and query SQL, then filtered out
-pub const SETUP_END_MARKER: &str = "__SETUP_END_MARKER_7f3a9b2c__";
+const SETUP_END_MARKER: &str = "__SETUP_END_MARKER_7f3a9b2c__";
 
 /// SQL to output the setup end marker
-pub const SETUP_END_MARKER_SQL: &str = "SELECT '__SETUP_END_MARKER_7f3a9b2c__';";
+const SETUP_END_MARKER_SQL: &str = "SELECT '__SETUP_END_MARKER_7f3a9b2c__';";
 
 /// Result from executing SQL
 #[derive(Debug, Clone)]
@@ -33,7 +33,7 @@ pub struct QueryResult {
     /// Error message if the query failed
     pub error: Option<String>,
     /// SQLSTATE of the error, from backends that speak the PostgreSQL wire protocol
-    pub sqlstate: Option<String>,
+    pub(crate) sqlstate: Option<String>,
 }
 
 impl QueryResult {
@@ -71,7 +71,7 @@ impl QueryResult {
 
     /// Filter out setup output by removing all rows up to and including the marker row.
     /// If no marker is found, returns self unchanged (for backward compatibility).
-    pub fn filter_setup_output(mut self) -> Self {
+    fn filter_setup_output(mut self) -> Self {
         if self.is_error() {
             return self;
         }
@@ -95,7 +95,7 @@ impl QueryResult {
 /// For memory databases, the path is None.
 pub struct DatabaseFileHandle {
     /// Path to the database file on disk, if any
-    pub path: Option<PathBuf>,
+    pub(crate) path: Option<PathBuf>,
     /// Keeps the temp file alive until this handle is dropped
     _temp_file: Option<NamedTempFile>,
 }
@@ -218,7 +218,7 @@ pub enum BackendError {
 }
 
 /// Parse pipe-separated list output into rows
-pub fn parse_list_output(output: &str) -> Vec<Vec<String>> {
+fn parse_list_output(output: &str) -> Vec<Vec<String>> {
     output
         .lines()
         .map(|line| {
@@ -239,10 +239,7 @@ pub fn parse_list_output(output: &str) -> Vec<Vec<String>> {
 /// The exit status decides this, not the stderr text: sqlite3 and tursodb write
 /// every SQL error to stderr, and an error message can quote any text, including
 /// text that looks like a panic message.
-pub fn check_process_crash(
-    status: std::process::ExitStatus,
-    stderr: &str,
-) -> Result<(), BackendError> {
+fn check_process_crash(status: std::process::ExitStatus, stderr: &str) -> Result<(), BackendError> {
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);
     #[cfg(not(unix))]

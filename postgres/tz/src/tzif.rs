@@ -1,5 +1,6 @@
 use crate::posix::PosixRule;
 use crate::reader::Reader;
+use crate::state::Designations;
 use crate::zone::{Transition, Zone, ZoneType};
 
 struct Counts {
@@ -95,7 +96,20 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Zone> {
         None => None,
     };
     let default_type = default_type(&types, &transitions);
-    Some(Zone::new(transitions, types, default_type, rule))
+    let designations = Designations {
+        chars: abbreviations.to_vec(),
+        indexes: type_records
+            .chunks_exact(6)
+            .map(|record| usize::from(record[5]))
+            .collect(),
+    };
+    Some(Zone::new(
+        transitions,
+        types,
+        default_type,
+        rule,
+        Some(designations),
+    ))
 }
 
 /// The type of the times before the first transition.

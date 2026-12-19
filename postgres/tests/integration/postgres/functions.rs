@@ -524,14 +524,22 @@ fn test_pg_current_schema_all_syntactic_forms(db: TempDatabase) {
 #[turso_macros::test(mvcc)]
 fn test_pg_derived_result_column_names(db: TempDatabase) {
     let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE t (a integer)").unwrap();
+    for sql in [
+        "CREATE TABLE t (a integer)",
+        "CREATE TABLE s (b text)",
+        "CREATE TABLE arr (c integer[])",
+    ] {
+        conn.execute(sql).unwrap();
+    }
 
     // PostgreSQL names unaliased function-call and keyword columns after the
     // function, casts after the cast expression or else the target type,
     // coalesce/greatest/least/nullif after the keyword, CASE after its ELSE
     // expression or else `case`, ARRAY[] after the keyword, COLLATE and
     // subscripts after the expression they wrap, and other unaliased
-    // expressions `?column?`
+    // expressions `?column?`. A scalar subquery is named after the column
+    // that it gives, also when a `*` gives the column, EXISTS after the
+    // keyword, and ARRAY(SELECT ...) `array`.
     for (sql, expected) in [
         ("SELECT version()", "version"),
         ("SELECT pg_catalog.version()", "version"),
@@ -584,6 +592,36 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("SELECT lower('a') COLLATE \"C\"", "lower"),
         ("SELECT 'a'::text COLLATE \"C\"", "text"),
         ("SELECT 'a' COLLATE \"C\"", "?column?"),
+        ("SELECT (SELECT max(a) FROM t)", "max"),
+        ("SELECT (SELECT max(a) AS mx FROM t)", "mx"),
+        (
+            "SELECT (SELECT max(a) FROM t u WHERE u.a = t.a) FROM t",
+            "max",
+        ),
+        ("SELECT (SELECT a FROM t UNION SELECT 1)", "a"),
+        ("SELECT (SELECT max(a) FROM t)::text", "max"),
+        ("SELECT (SELECT 1)", "?column?"),
+        ("SELECT (SELECT 1)::text", "?column?"),
+        ("SELECT (VALUES (1))", "column1"),
+        ("SELECT EXISTS (SELECT 1)", "exists"),
+        ("SELECT ARRAY(SELECT a FROM t)", "array"),
+        ("SELECT 1 IN (SELECT a FROM t)", "?column?"),
+        ("SELECT (SELECT * FROM t)", "a"),
+        ("SELECT (SELECT t.* FROM t)", "a"),
+        ("SELECT (SELECT * FROM t)::text", "a"),
+        (
+            "SELECT CASE WHEN true THEN 1 ELSE (SELECT * FROM t) END",
+            "a",
+        ),
+        ("SELECT (SELECT * FROM s) COLLATE \"C\"", "b"),
+        ("SELECT (SELECT * FROM arr)[1]", "c"),
+        ("SELECT (SELECT (SELECT * FROM t))", "a"),
+        ("SELECT (SELECT * FROM t UNION SELECT 1)", "a"),
+        ("SELECT (SELECT * FROM t JOIN t AS u USING (a))", "a"),
+        ("SELECT (SELECT * FROM (SELECT 2 AS y) AS q)", "y"),
+        ("WITH w AS (SELECT 1 AS x) SELECT (SELECT * FROM w)", "x"),
+        ("SELECT * FROM (SELECT (SELECT * FROM t)) AS q", "a"),
+        ("INSERT INTO t VALUES (1) RETURNING (SELECT * FROM s)", "b"),
     ] {
         let stmt = conn.prepare(sql).unwrap();
         assert_eq!(stmt.get_column_name(0), expected, "{sql}");
@@ -852,7 +890,6 @@ fn test_pg_builtin_settings_validate_all_entry_points(db: TempDatabase) {
         ("transaction_timeout", "0", "0", "1"),
         ("row_security", "false", "off", "on"),
         ("quote_all_identifiers", "false", "off", "on"),
-        ("check_function_bodies", "false", "off", "on"),
         ("synchronize_seqscans", "false", "off", "on"),
         ("default_tablespace", "", "", "other"),
         ("default_tablespace", "", "", "   "),

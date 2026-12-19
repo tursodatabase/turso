@@ -36,6 +36,8 @@ The optional `OR` clause specifies how to handle constraint violations during th
 
 Conflict algorithms do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the changes of a statement that leaves one of these violations.
 
+Conflict algorithms also do not apply to other errors. For example, a STRICT column can refuse a value (`cannot store TEXT value in INTEGER column t.a`), also a value that a statement in a trigger stores. The statement then fails as with `ABORT`, whatever its conflict algorithm: `IGNORE` does not skip the row, and `ROLLBACK` does not end the transaction. In autocommit mode, the changes that the statement made before the error are not kept, also under `FAIL`. In an explicit transaction, these changes can stay, as in SQLite 3.50. For example, after `CREATE TABLE t(a INTEGER, b INTEGER) STRICT; INSERT INTO t VALUES (1, 1), (2, 2); BEGIN; UPDATE t SET b = CASE a WHEN 2 THEN 'x' ELSE 10 END;` the row `(1, 10)` stays changed. To undo such changes, roll back the transaction.
+
 ```sql
 UPDATE OR IGNORE employees
 SET department = 'Engineering'

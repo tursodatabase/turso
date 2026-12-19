@@ -42,7 +42,7 @@ fn gcd_inner(mut a: i64, mut b: i64) -> Option<i64> {
 /// `gcd(a, b)` — greatest common divisor of two integers. Returns NULL when
 /// either argument is NULL. Errors with [`LimboError::IntegerOverflow`] when
 /// the result would not fit in `i64` (only happens with `i64::MIN`).
-pub fn exec_gcd(a: &Value, b: &Value) -> Result<Value> {
+pub(super) fn exec_gcd(a: &Value, b: &Value) -> Result<Value> {
     let (Some(a), Some(b)) = (value_as_i64(a), value_as_i64(b)) else {
         return Ok(Value::Null);
     };
@@ -55,7 +55,7 @@ pub fn exec_gcd(a: &Value, b: &Value) -> Result<Value> {
 /// `lcm(a, b)` — least common multiple of two integers. Returns 0 when either
 /// argument is 0 (matches PG), NULL when either is NULL. Errors with
 /// [`LimboError::IntegerOverflow`] when the result doesn't fit in `i64`.
-pub fn exec_lcm(a: &Value, b: &Value) -> Result<Value> {
+pub(super) fn exec_lcm(a: &Value, b: &Value) -> Result<Value> {
     let (Some(a), Some(b)) = (value_as_i64(a), value_as_i64(b)) else {
         return Ok(Value::Null);
     };

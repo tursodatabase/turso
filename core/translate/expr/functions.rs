@@ -1,9 +1,9 @@
 use super::*;
 use crate::namespace::NamespaceId;
 use crate::translate::roles;
-use crate::translate::sequence::emit_sequence_descriptor_literals;
+use crate::translate::sequence::emit_backing_table_row_insert;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, InsertFlags, RegisterOrLiteral};
+use crate::vdbe::insn::RegisterOrLiteral;
 
 /// The base logic for translating LIKE and GLOB expressions.
 /// The logic for handling "NOT LIKE" is different depending on whether the expression
@@ -285,7 +285,7 @@ pub(super) fn translate_sequence_function(
         program.preassign_label_to_next_insn(loop_label);
         program.emit_insn(Insn::Delete {
             cursor_id,
-            table_name: normalized_name.clone(),
+            table_name: normalized_name.as_str().into(),
             // Sequence storage is internal bookkeeping, not a SQL row change.
             is_part_of_update: true,
         });
@@ -315,23 +315,14 @@ pub(super) fn translate_sequence_function(
                 value: 1,
             });
         }
-        emit_sequence_descriptor_literals(program, &seq_arc, col_base + 2);
-
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(col_base),
-            count: 7,
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: cursor_id,
-            key_reg: start_reg + 1,
-            record_reg,
-            flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-            table_name: normalized_name.clone(),
-        });
+        emit_backing_table_row_insert(
+            program,
+            cursor_id,
+            &seq_arc,
+            col_base,
+            start_reg + 1,
+            &normalized_name,
+        );
         program.emit_insn(Insn::SetSequenceCurrval {
             db: database_id,
             namespace: namespace.id,
@@ -350,7 +341,7 @@ pub(super) fn translate_sequence_function(
             database_id,
             &mangled_seq_name,
             start_reg + 1,
-        )?;
+        );
     }
 
     Ok(target_register)
@@ -364,7 +355,10 @@ pub(super) fn translate_sequence_function(
 /// order is empty.
 /// Whether the sequence argument of `args` is the mangled name of a
 /// sequence of a namespace, which names the namespace by its id.
-pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolver) -> bool {
+pub(in crate::translate) fn names_mangled_sequence(
+    args: &[Box<ast::Expr>],
+    resolver: &Resolver,
+) -> bool {
     let Some(name) = args
         .first()
         .and_then(|arg| extract_string_literal(arg).ok())
@@ -379,7 +373,7 @@ pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolve
     })
 }
 
-pub(crate) fn qualify_sequence_argument(
+pub(in crate::translate) fn qualify_sequence_argument(
     args: &[Box<ast::Expr>],
     resolver: &Resolver,
 ) -> Option<Box<[Box<ast::Expr>]>> {

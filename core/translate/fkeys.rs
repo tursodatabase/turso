@@ -1,25 +1,36 @@
 use crate::ast::{self, Expr, Literal, Name, QualifiedName, RefAct};
+use compact_str::CompactString;
 
 use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::alloc::StatementAllocationSite;
+use crate::function::Func;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
-    delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
-    emit_columns_and_dependencies,
+    delete::{
+        emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete, MissingParentOfOldKey,
+    },
+    emit_columns_and_dependencies, ForkShared,
 };
-use crate::translate::expr::{emit_constraint_values_output, emit_stored_column, BindScope};
+use crate::translate::expr::expr_type::column_custom_type_of;
+use crate::translate::expr::{
+    emit_constraint_values_output, emit_stored_column, translate_expr, BindScope,
+};
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
+    dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
-    schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
+    schema::{
+        BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
+        ResolvedFkRef, Schema,
+    },
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
-        builder::{CursorType, DmlColumnContext, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
+        builder::{CursorType, QueryMode},
+        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -39,8 +50,8 @@ use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 ///
 /// A two-table cycle needs the same mechanism: table `a` cascades to `b`, and
 /// `b` cascades back to `a`.
-#[derive(Clone, Default)]
-pub(super) struct FkActionCompileStack(Rc<RefCell<Vec<FkActionCompileStackEntry>>>);
+#[derive(Default)]
+pub(super) struct FkActionCompileStack(RefCell<Vec<FkActionCompileStackEntry>>);
 
 /// One foreign-key action program that is currently being compiled.
 struct FkActionCompileStackEntry {
@@ -74,43 +85,73 @@ impl FkActionCompileStack {
             .map(|entry| entry.slot.clone())
     }
 
-    /// Remember that a foreign-key action program is being compiled.
+    /// Remember that a foreign-key action program is being compiled, in the
+    /// stack of `shared`.
     ///
     /// The returned guard removes the entry from the stack when compilation
     /// ends, including when compilation returns an error.
     fn push(
-        &self,
+        shared: &Rc<ForkShared>,
         foreign_key: Arc<ForeignKey>,
         parent_change: FkActionParentChange,
     ) -> FkActionCompileStackGuard {
         let slot = Arc::new(OnceLock::new());
-        self.0.borrow_mut().push(FkActionCompileStackEntry {
-            foreign_key,
-            parent_change,
-            slot: slot.clone(),
-        });
+        shared
+            .fk_action_compile_stack
+            .0
+            .borrow_mut()
+            .push(FkActionCompileStackEntry {
+                foreign_key,
+                parent_change,
+                slot: slot.clone(),
+            });
+        shared.trigger_bodies.start_fk_action();
         FkActionCompileStackGuard {
-            stack: self.clone(),
+            shared: Rc::clone(shared),
             slot,
         }
+    }
+
+    /// Whether the innermost action program being compiled is the SET
+    /// DEFAULT action of `foreign_key`.
+    fn compiles_set_default_of(&self, foreign_key: &Arc<ForeignKey>) -> bool {
+        self.0.borrow().last().is_some_and(|entry| {
+            let action = match entry.parent_change {
+                FkActionParentChange::Delete => foreign_key.on_delete,
+                FkActionParentChange::Update => foreign_key.on_update,
+            };
+
+            Arc::ptr_eq(&entry.foreign_key, foreign_key) && action == RefAct::SetDefault
+        })
+    }
+
+    /// Whether an action program of `foreign_key` is being compiled, also
+    /// one that is not the innermost.
+    fn compiles_an_action_of(&self, foreign_key: &Arc<ForeignKey>) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .any(|entry| Arc::ptr_eq(&entry.foreign_key, foreign_key))
     }
 }
 
 /// Removes a foreign-key action program from the compile stack when compilation ends.
 struct FkActionCompileStackGuard {
-    stack: FkActionCompileStack,
+    shared: Rc<ForkShared>,
     slot: Arc<OnceLock<Weak<PreparedProgram>>>,
 }
 
 impl Drop for FkActionCompileStackGuard {
     fn drop(&mut self) {
         let ended = self
-            .stack
+            .shared
+            .fk_action_compile_stack
             .0
             .borrow_mut()
             .pop()
             .expect("foreign-key action compilation stack underflow");
         debug_assert!(Arc::ptr_eq(&ended.slot, &self.slot));
+        self.shared.trigger_bodies.end_fk_action();
     }
 }
 
@@ -127,23 +168,26 @@ enum FkActionParentChange {
     Update,
 }
 
+/// Takes back one count of `counter` when it is above zero. The guard reads
+/// only the counter that the decrement changes, so that the decrement never
+/// takes back a violation that another counter counted.
 #[inline]
-pub fn emit_guarded_fk_decrement(
+pub(super) fn emit_guarded_fk_decrement(
     program: &mut ProgramBuilder,
     label: BranchOffset,
-    deferred: bool,
+    counter: FkCounterKind,
 ) {
     program.emit_insn(Insn::FkIfZero {
-        deferred,
+        counter,
         target_pc: label,
     });
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Repair,
-        deferred,
+        counter,
     });
 }
 
-pub fn affected_parent_fks_for_update(
+pub(super) fn affected_parent_fks_for_update(
     resolver: &Resolver,
     table_btree: &BTreeTable,
     updated_positions: &ColumnMask,
@@ -169,7 +213,7 @@ pub fn affected_parent_fks_for_update(
 
 /// Open a read cursor on an index and return its cursor id.
 #[inline]
-pub fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize) -> usize {
+pub(super) fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize) -> usize {
     let icur = program.alloc_cursor_id(CursorType::BTreeIndex(idx.clone()));
     program.emit_insn(Insn::OpenRead {
         cursor_id: icur,
@@ -181,7 +225,11 @@ pub fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize
 
 /// Open a read cursor on a table and return its cursor id.
 #[inline]
-pub fn open_read_table(program: &mut ProgramBuilder, tbl: &Arc<BTreeTable>, db: usize) -> usize {
+pub(super) fn open_read_table(
+    program: &mut ProgramBuilder,
+    tbl: &Arc<BTreeTable>,
+    db: usize,
+) -> usize {
     let tcur = program.alloc_cursor_id(CursorType::BTreeTable(tbl.clone()));
     program.emit_insn(Insn::OpenRead {
         cursor_id: tcur,
@@ -219,40 +267,15 @@ fn copy_with_affinity(
     dst
 }
 
-/// Build an unpacked key for opcodes that require adjacent registers; rowid aliases
-/// may resolve outside the compact column block.
-#[inline]
-pub(crate) fn copy_context_columns_with_affinity(
-    program: &mut ProgramBuilder,
-    dml_ctx: &DmlColumnContext,
-    column_positions: &[usize],
-    idx: &Index,
-    aff_from_tbl: &BTreeTable,
-) -> usize {
-    let dst = program.alloc_registers(column_positions.len());
-    for (i, pos) in column_positions.iter().enumerate() {
-        program.emit_insn(Insn::Copy {
-            src_reg: dml_ctx.to_column_reg(*pos),
-            dst_reg: dst + i,
-            extra_amount: 0,
-        });
-    }
-    if let Some(count) = NonZeroUsize::new(column_positions.len()) {
-        program.emit_insn(Insn::Affinity {
-            start_reg: dst,
-            count,
-            affinities: build_index_affinity_string(idx, aff_from_tbl),
-        });
-    }
-    dst
-}
-
-/// Issue an index probe using `Found`/`NotFound` and route to `on_found`/`on_not_found`.
-pub fn index_probe<F, G>(
+/// Issue an index probe using `Found`/`NotFound` and route to
+/// `on_found`/`on_not_found`. `not_found` is placed at the start of the
+/// not-found path, so the code before the probe can jump there.
+fn index_probe<F, G>(
     program: &mut ProgramBuilder,
     icur: usize,
     record_reg: usize,
     num_regs: usize,
+    not_found: BranchOffset,
     mut on_found: F,
     mut on_not_found: G,
 ) -> Result<()>
@@ -271,6 +294,7 @@ where
     });
 
     // NOT FOUND path
+    program.preassign_label_to_next_insn(not_found);
     on_not_found(program)?;
     program.emit_insn(Insn::Goto {
         target_pc: lbl_join,
@@ -290,7 +314,7 @@ where
 ///
 /// Used when an FK parent-side probe needs the matching child rowid, for
 /// example to ignore the row currently being updated in a self-referential FK.
-pub(super) fn index_scan_match_any<F>(
+fn index_scan_match_any<F>(
     program: &mut ProgramBuilder,
     icur: usize,
     probe_start: usize,
@@ -352,7 +376,7 @@ where
     Ok(())
 }
 
-pub(super) fn emit_skip_if_any_null(
+fn emit_skip_if_any_null(
     program: &mut ProgramBuilder,
     reg_start: usize,
     nregs: usize,
@@ -367,14 +391,17 @@ pub(super) fn emit_skip_if_any_null(
 }
 
 /// Iterate a table and call `on_match` when all child columns equal the
-/// non-NULL key at `parent_key_start`.
+/// non-NULL key at `parent_key_start`, which holds the parent key as a search
+/// of child rows compares it (see [parent_key_in_child_form]), under the
+/// collation of [ForeignKeyColumn::child_search_collation]. The value of a
+/// child column whose comparison casts it is cast first.
 ///
 /// Rows with any NULL FK column do not reference a parent and are ignored. For
 /// self-referential keys, `self_exclude_rowid` skips the row whose rowid is in
 /// this register: the row that the statement deletes or updates. A deleted row
 /// needs no parent, and the child-side checks of an UPDATE decide about the
 /// row's own references.
-pub fn table_scan_match_any<F>(
+fn table_scan_match_any<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
@@ -387,20 +414,10 @@ where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
     let child_tbl = &fk_ref.child_table;
-    let child_positions = fk_ref
-        .fk
-        .child_columns
+    let some_fk_cols_are_virtual = fk_ref
+        .columns
         .iter()
-        .map(|cname| {
-            child_tbl
-                .get_column(cname)
-                .map(|(pos, _)| pos)
-                .ok_or_else(|| LimboError::InternalError(format!("child col {cname} missing")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let some_fk_cols_are_virtual = child_positions
-        .iter()
-        .any(|&pos| child_tbl.columns()[pos].is_virtual_generated());
+        .any(|column| child_tbl.columns()[column.child_pos].is_virtual_generated());
 
     let ccur = open_read_table(program, child_tbl, database_id);
     let done = program.allocate_label();
@@ -425,14 +442,15 @@ where
                 child_tbl,
                 ccur,
                 child_rowid,
-                child_positions.iter().copied(),
+                fk_ref.columns.iter().map(|column| column.child_pos),
                 resolver,
             )
         })
         .transpose()?;
 
     // Compare each FK column to parent key component.
-    for (i, &pos) in child_positions.iter().enumerate() {
+    for (i, column) in fk_ref.columns.iter().enumerate() {
+        let pos = column.child_pos;
         let tmp = program.alloc_register();
         if let Some(ref ctx) = dml_ctx {
             program.emit_insn(Insn::Copy {
@@ -447,14 +465,15 @@ where
             reg: tmp,
             target_pc: next_row,
         });
+        let value = emit_child_value_in_search_form(program, resolver, child_tbl, column, tmp)?;
 
         let cont = program.allocate_label();
         program.emit_insn(Insn::Eq {
-            lhs: tmp,
+            lhs: value,
             rhs: parent_key_start + i,
             target_pc: cont,
-            flags: CmpInsFlags::default().with_affinity(fk_ref.key_affinities[i]),
-            collation: fk_ref.parent_collations[i].clone(),
+            flags: CmpInsFlags::default().with_affinity(column.comparison_affinity),
+            collation: column.child_search_collation().clone(),
         });
         program.emit_insn(Insn::Goto {
             target_pc: next_row,
@@ -497,56 +516,56 @@ where
 
 /// Build the index affinity mask string (one char per indexed column).
 #[inline]
-pub fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> String {
+pub(super) fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> CompactString {
     idx.columns
         .iter()
         .map(|ic| table.columns()[ic.pos_in_table].affinity().aff_mask())
         .collect()
 }
 
-/// Counts a foreign key violation; for deferred FKs, this is a global counter
-/// on the connection; for immediate FKs, this is a per-statement counter in the program state.
+/// Counts a foreign key violation in `counter`: a counter of the transaction
+/// for a key that COMMIT checks, or the counter of the statement.
 /// Used for NO ACTION behavior where violation is checked at statement/transaction end.
 /// `constraint_info` names the key in the error, when the error can report it.
-pub fn emit_fk_violation(
+fn emit_fk_violation(
     program: &mut ProgramBuilder,
-    deferred: bool,
+    counter: FkCounterKind,
     constraint_info: Option<Box<ConstraintInfo>>,
 ) -> Result<()> {
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Violation {
             info: constraint_info,
         },
-        deferred,
+        counter,
     });
     Ok(())
 }
 
 /// Emit an immediate HALT for FK violations.
-pub fn emit_fk_restrict_halt(
+pub(super) fn emit_fk_restrict_halt(
     program: &mut ProgramBuilder,
     constraint_info: Option<Box<ConstraintInfo>>,
 ) -> Result<()> {
     program.emit_insn(Insn::Halt {
         constraint_info,
         err_code: SQLITE_CONSTRAINT_FOREIGNKEY,
-        description: "FOREIGN KEY constraint failed".to_string(),
-        on_error: None,
+        description: CompactString::const_new("FOREIGN KEY constraint failed"),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     Ok(())
 }
 
-struct PreparedParentUpdateKey<'a> {
+struct PreparedParentUpdateKey {
     parent_uses_rowid: bool,
-    parent_pos: &'a [usize],
+    /// The parent key that every foreign key of the runs of this key has.
+    parent_key: Vec<ParentKeyColumn>,
     old_key_start: usize,
     new_key_start: usize,
-    collations: &'a [CollationSeq],
 }
 
 struct PreparedParentUpdateKeys<'a> {
-    keys: Vec<PreparedParentUpdateKey<'a>>,
+    keys: Vec<PreparedParentUpdateKey>,
     runs: Vec<ParentKeyRun<'a>>,
 }
 
@@ -575,7 +594,7 @@ struct ParentKeyRun<'a> {
 /// and PostgreSQL (parent-side `RI_ConstraintTrigger_a_*` before child-side
 /// `RI_ConstraintTrigger_c_*` on each updated row).
 #[expect(clippy::too_many_arguments)]
-pub fn emit_fk_update_checks(
+pub(super) fn emit_fk_update_checks(
     program: &mut ProgramBuilder,
     table_btree: &BTreeTable,
     affected_parent_fks: &[ResolvedFkRef],
@@ -612,18 +631,76 @@ pub fn emit_fk_update_checks(
         crate::alloc::vec![]
     };
 
-    // Phase 1: Child OLD decrements.
+    // Phase 1: Child OLD decrements. Where a kept child key may be refused
+    // (see emit_unchanged_child_key_failure), a key that the row keeps is not
+    // taken back: its register records that the counter is not zero and the
+    // OLD key has no parent row, and phase 3 decides about the count. So a
+    // kept key never takes a count that another key counted, and the counter
+    // keeps the first violation that it reports. In an action program of the
+    // key, the parent-side check of the action counted the missing parent,
+    // and the action takes that count back, so the key is decremented there.
+    let refuses_kept_keys = resolver.catalog.dialect.unchanged_child_key_check()
+        == UnchangedChildKeyCheck::RowsOfThisTransaction;
+    let new_reg = |pos: usize| {
+        layout.column_register(
+            new_start_reg,
+            new_rowid_reg,
+            pos,
+            &table_btree.columns()[pos],
+        )
+    };
+    let mut kept_key_counted_regs = Vec::with_capacity(child_fks.len());
     for fk_ref in &child_fks {
-        emit_fk_child_decrement_for_key(
+        let decrement = |program: &mut ProgramBuilder, on_missing| {
+            emit_fk_child_decrement_for_key(
+                program,
+                table_btree,
+                cursor_id,
+                old_rowid_reg,
+                &fk_ref.fk,
+                Some(fk_ref),
+                on_missing,
+                database_id,
+                resolver,
+            )
+        };
+        if !refuses_kept_keys
+            || resolver
+                .fork_shared
+                .fk_action_compile_stack
+                .compiles_an_action_of(&fk_ref.fk)
+        {
+            decrement(program, MissingParentOfOldKey::Decrement)?;
+            kept_key_counted_regs.push(None);
+            continue;
+        }
+        let reg = program.alloc_register();
+        program.emit_insn(Insn::Integer {
+            value: 0,
+            dest: reg,
+        });
+        let changed = program.allocate_label();
+        let done = program.allocate_label();
+        program.emit_insn(Insn::FkIfZero {
+            counter: resolver.fk_counter(&fk_ref.fk),
+            target_pc: done,
+        });
+        emit_kept_key_check(
             program,
+            resolver,
             table_btree,
+            fk_ref,
             cursor_id,
             old_rowid_reg,
-            &fk_ref.fk,
-            Some(fk_ref),
-            database_id,
-            resolver,
+            &new_reg,
+            changed,
         )?;
+        decrement(program, MissingParentOfOldKey::Record { reg })?;
+        program.emit_insn(Insn::Goto { target_pc: done });
+        program.preassign_label_to_next_insn(changed);
+        decrement(program, MissingParentOfOldKey::Decrement)?;
+        program.preassign_label_to_next_insn(done);
+        kept_key_counted_regs.push(Some(reg));
     }
 
     let prepared = prepare_parent_update_keys(
@@ -647,7 +724,7 @@ pub fn emit_fk_update_checks(
             program,
             key.old_key_start,
             key.new_key_start,
-            key.collations,
+            key.parent_key.iter().map(|parent| &parent.collation),
             skip,
             changed,
         );
@@ -669,16 +746,21 @@ pub fn emit_fk_update_checks(
     }
 
     // Phase 3: Child NEW missing-parent checks.
-    if !child_fks.is_empty() {
-        emit_fk_child_update_new_checks(
+    for (fk_ref, &kept_key_counted_reg) in child_fks.iter().zip(&kept_key_counted_regs) {
+        emit_fk_child_new_key_check(
             program,
             table_btree,
-            &child_fks,
+            fk_ref,
             new_start_reg,
             new_rowid_reg,
+            layout,
+            ChildRowWrite::Update {
+                cursor_id,
+                old_rowid_reg,
+                kept_key_counted_reg,
+            },
             database_id,
             resolver,
-            layout,
         )?;
     }
 
@@ -686,13 +768,16 @@ pub fn emit_fk_update_checks(
     for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
-        let all_immediate = fks.iter().all(|fk| !resolver.fk_is_deferred(&fk.fk));
-        let all_deferred = fks.iter().all(|fk| resolver.fk_is_deferred(&fk.fk));
-        if all_immediate || all_deferred {
-            program.emit_insn(Insn::FkIfZero {
-                deferred: all_deferred,
-                target_pc: skip,
-            });
+        // The run skips its probes only when all its keys count in one
+        // counter, and that counter is zero.
+        let mut counters = fks.iter().map(|fk| resolver.fk_counter(&fk.fk));
+        if let Some(counter) = counters.next() {
+            if counters.all(|other| other == counter) {
+                program.emit_insn(Insn::FkIfZero {
+                    counter,
+                    target_pc: skip,
+                });
+            }
         }
 
         let changed = program.allocate_label();
@@ -700,7 +785,7 @@ pub fn emit_fk_update_checks(
             program,
             key.old_key_start,
             key.new_key_start,
-            key.collations,
+            key.parent_key.iter().map(|parent| &parent.collation),
             skip,
             changed,
         );
@@ -709,7 +794,6 @@ pub fn emit_fk_update_checks(
         emit_fk_parent_new_probes(
             program,
             fks,
-            table_btree,
             key.new_key_start,
             old_rowid_reg,
             database_id,
@@ -736,7 +820,7 @@ fn prepare_parent_update_keys<'a>(
     layout: &ColumnLayout,
     resolver: &Resolver,
 ) -> Result<PreparedParentUpdateKeys<'a>> {
-    let mut keys: Vec<PreparedParentUpdateKey<'a>> = Vec::new();
+    let mut keys: Vec<PreparedParentUpdateKey> = Vec::new();
     let mut key_indices: Vec<usize> = Vec::with_capacity(affected_parent_fks.len());
 
     for fk_ref in affected_parent_fks {
@@ -746,25 +830,23 @@ fn prepare_parent_update_keys<'a>(
             } else {
                 keys.push(PreparedParentUpdateKey {
                     parent_uses_rowid: true,
-                    parent_pos: &fk_ref.parent_pos,
+                    parent_key: fk_ref.parent_key().cloned().collect(),
                     old_key_start: old_rowid_reg,
                     new_key_start: new_rowid_reg,
-                    collations: &fk_ref.parent_collations,
                 });
+
                 keys.len() - 1
             }
-        } else if let Some(pos) = keys.iter().position(|k| {
-            !k.parent_uses_rowid
-                && k.parent_pos == fk_ref.parent_pos.as_ref()
-                && k.collations == fk_ref.parent_collations.as_ref()
-        }) {
+        } else if let Some(pos) = keys
+            .iter()
+            .position(|k| !k.parent_uses_rowid && k.parent_key.iter().eq(fk_ref.parent_key()))
+        {
             pos
         } else {
-            let key_len = fk_ref.parent_pos.len();
+            let key_len = fk_ref.columns.len();
             let some_key_columns_are_virtual = fk_ref
-                .parent_pos
-                .iter()
-                .any(|&pos| table_btree.columns()[pos].is_virtual_generated());
+                .parent_key()
+                .any(|parent| table_btree.columns()[parent.pos].is_virtual_generated());
 
             let old_key = program.alloc_registers(key_len);
             let dml_ctx = some_key_columns_are_virtual
@@ -774,12 +856,13 @@ fn prepare_parent_update_keys<'a>(
                         table_btree,
                         cursor_id,
                         old_rowid_reg,
-                        fk_ref.parent_pos.iter().copied(),
+                        fk_ref.parent_key().map(|parent| parent.pos),
                         resolver,
                     )
                 })
                 .transpose()?;
-            for (i, &pos_in_table) in fk_ref.parent_pos.iter().enumerate() {
+
+            for (i, pos_in_table) in fk_ref.parent_key().map(|parent| parent.pos).enumerate() {
                 if let Some(ref ctx) = dml_ctx {
                     program.emit_insn(Insn::Copy {
                         src_reg: ctx.to_column_reg(pos_in_table),
@@ -792,7 +875,8 @@ fn prepare_parent_update_keys<'a>(
             }
 
             let new_key = program.alloc_registers(key_len);
-            for (i, &pos_in_table) in fk_ref.parent_pos.iter().enumerate() {
+
+            for (i, pos_in_table) in fk_ref.parent_key().map(|parent| parent.pos).enumerate() {
                 let column = &table_btree.columns()[pos_in_table];
                 program.emit_insn(Insn::Copy {
                     src_reg: layout.column_register(
@@ -808,17 +892,17 @@ fn prepare_parent_update_keys<'a>(
 
             keys.push(PreparedParentUpdateKey {
                 parent_uses_rowid: false,
-                parent_pos: &fk_ref.parent_pos,
+                parent_key: fk_ref.parent_key().cloned().collect(),
                 old_key_start: old_key,
                 new_key_start: new_key,
-                collations: &fk_ref.parent_collations,
             });
+
             keys.len() - 1
         };
 
         turso_assert!(
-            keys[key_idx].collations == fk_ref.parent_collations.as_ref(),
-            "foreign keys probed with one parent key must have its collations"
+            keys[key_idx].parent_key.iter().eq(fk_ref.parent_key()),
+            "foreign keys probed with one parent key must have its columns and collations"
         );
         key_indices.push(key_idx);
     }
@@ -864,7 +948,6 @@ fn emit_fk_parent_old_probes(
         emit_fk_parent_key_probe(
             program,
             fk_ref,
-            table_btree,
             old_key_start,
             ParentProbePass::Old,
             self_exclude_rowid,
@@ -903,11 +986,11 @@ fn emit_fk_self_ref_old_key_check(
     resolver: &Resolver,
 ) -> Result<()> {
     let skip = program.allocate_label();
-    let ncols = fk_ref.parent_cols.len();
+    let ncols = fk_ref.columns.len();
     emit_skip_if_any_null(program, old_key_start, ncols, skip);
 
     if fk_ref.parent_uses_rowid {
-        let child_pos = fk_ref.child_pos[0];
+        let child_pos = fk_ref.columns[0].child_pos;
         let child_reg = layout.column_register(
             new_start_reg,
             new_rowid_reg,
@@ -919,6 +1002,14 @@ fn emit_fk_self_ref_old_key_check(
             target_pc: skip,
         });
 
+        let child_reg = emit_child_value_in_parent_form(
+            program,
+            resolver,
+            table_btree,
+            &fk_ref.columns[0],
+            child_reg,
+            skip,
+        )?;
         let tmp = program.alloc_register();
         program.emit_insn(Insn::Copy {
             src_reg: child_reg,
@@ -938,7 +1029,8 @@ fn emit_fk_self_ref_old_key_check(
         });
     } else {
         let probe = program.alloc_registers(ncols);
-        for (k, &child_pos) in fk_ref.child_pos.iter().enumerate() {
+
+        for (k, child_pos) in fk_ref.columns.iter().map(|c| c.child_pos).enumerate() {
             let child_reg = layout.column_register(
                 new_start_reg,
                 new_rowid_reg,
@@ -955,11 +1047,22 @@ fn emit_fk_self_ref_old_key_check(
                 extra_amount: 0,
             });
         }
+
+        // The affinities of the parent columns apply to the key in the stored
+        // form of the parent columns.
+        emit_child_key_in_parent_form(
+            program,
+            resolver,
+            table_btree,
+            &fk_ref.columns,
+            probe,
+            skip,
+        )?;
+
         if let Some(cnt) = NonZeroUsize::new(ncols) {
-            let affinities: String = fk_ref
-                .parent_pos
-                .iter()
-                .map(|&pos| table_btree.columns()[pos].affinity().aff_mask())
+            let affinities: CompactString = fk_ref
+                .parent_key()
+                .map(|parent| table_btree.columns()[parent.pos].affinity().aff_mask())
                 .collect();
             program.emit_insn(Insn::Affinity {
                 start_reg: probe,
@@ -967,8 +1070,9 @@ fn emit_fk_self_ref_old_key_check(
                 affinities,
             });
         }
-        for k in 0..ncols {
-            let parent_affinity = table_btree.columns()[fk_ref.parent_pos[k]].affinity();
+
+        for (k, parent) in fk_ref.parent_key().enumerate() {
+            let parent_affinity = table_btree.columns()[parent.pos].affinity();
             program.emit_insn(Insn::Ne {
                 lhs: probe + k,
                 rhs: old_key_start + k,
@@ -976,7 +1080,7 @@ fn emit_fk_self_ref_old_key_check(
                 flags: CmpInsFlags::default()
                     .with_affinity(parent_affinity)
                     .jump_if_null(),
-                collation: fk_ref.parent_collations[k].clone(),
+                collation: parent.collation.clone(),
             });
         }
     }
@@ -985,7 +1089,6 @@ fn emit_fk_self_ref_old_key_check(
         program,
         resolver,
         fk_ref,
-        table_btree,
         (old_key_start..old_key_start + ncols).collect(),
         fk_ref.fk.on_update,
     )?;
@@ -998,7 +1101,6 @@ fn emit_fk_self_ref_old_key_check(
 fn emit_fk_parent_new_probes(
     program: &mut ProgramBuilder,
     fks: &[ResolvedFkRef],
-    table_btree: &BTreeTable,
     new_key_start: usize,
     old_rowid_reg: usize,
     database_id: usize,
@@ -1009,7 +1111,6 @@ fn emit_fk_parent_new_probes(
         emit_fk_parent_key_probe(
             program,
             fk_ref,
-            table_btree,
             new_key_start,
             ParentProbePass::New,
             self_exclude_rowid,
@@ -1030,25 +1131,23 @@ enum ParentProbePass {
 /// On OLD pass: increments the FK violation counter, or emits an immediate
 /// HALT for a RESTRICT key that the dialect checks before the actions
 /// On NEW pass: decrements the FK violation counter
-#[expect(clippy::too_many_arguments)]
 fn emit_fk_parent_key_probe(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
-    parent_table: &BTreeTable,
     parent_key_start: usize,
     pass: ParentProbePass,
     self_exclude_rowid: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+    let counter = resolver.fk_counter(&fk_ref.fk);
     let skip_probe = matches!(pass, ParentProbePass::New).then(|| {
         // A NEW key can only repair a violation that is already counted, so
         // skip the scan of the child rows when there is none, like SQLite's
         // `fkScanChildren`.
         let label = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: is_deferred,
+            counter,
             target_pc: label,
         });
         label
@@ -1070,7 +1169,6 @@ fn emit_fk_parent_key_probe(
                 p,
                 resolver,
                 fk_ref,
-                parent_table,
                 (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
                 fk_ref.fk.on_update,
             ),
@@ -1081,7 +1179,7 @@ fn emit_fk_parent_key_probe(
             // know which key originally incremented it.
             ParentProbePass::New => {
                 let skip = p.allocate_label();
-                emit_guarded_fk_decrement(p, skip, is_deferred);
+                emit_guarded_fk_decrement(p, skip, counter);
                 p.preassign_label_to_next_insn(skip);
                 Ok(())
             }
@@ -1096,16 +1194,27 @@ fn emit_fk_parent_key_probe(
 }
 
 /// An index on exactly the child key columns that can find the child rows of
-/// a parent key: its key columns must compare with the parent key's
-/// collations, otherwise a seek would miss or wrongly find child rows. A
-/// partial index cannot find them all, because it has no entries for the
-/// child rows that fail its WHERE clause. An index method, such as an FTS
-/// index, has no B-tree to seek.
-pub(super) fn child_index_for_fk(
+/// a parent key: its key columns must compare as a search of child rows
+/// compares them with a parent key (see
+/// [ForeignKeyColumn::child_search_collation]), otherwise a seek would miss or
+/// wrongly find child rows. A column whose comparison casts the value of each
+/// child row has no index of the cast values. A partial index cannot find
+/// the rows, because it has no entries for the child rows that fail its WHERE
+/// clause. An index method, such as an FTS index, has no B-tree to seek.
+fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
 ) -> Option<Arc<Index>> {
+    let casts_child_values = fk_ref
+        .columns
+        .iter()
+        .any(|column| matches!(column.comparison, ForeignKeyComparison::CastChild { .. }));
+
+    if casts_child_values {
+        return None;
+    }
+
     let child_cols = &fk_ref.fk.child_columns;
     resolver.with_schema(database_id, |s| {
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
@@ -1117,13 +1226,13 @@ pub(super) fn child_index_for_fk(
                         .columns
                         .iter()
                         .zip(child_cols.iter())
-                        .zip(fk_ref.parent_collations.iter())
-                        .all(|((ic, cc), collation)| {
+                        .zip(fk_ref.columns.iter())
+                        .all(|((ic, cc), column)| {
                             crate::schema::ident::same(
                                 resolver.schema().ident_rules(),
                                 &ic.name,
                                 cc,
-                            ) && ic.collation == *collation
+                            ) && ic.collation == *column.child_search_collation()
                         })
             })
             .cloned()
@@ -1181,244 +1290,449 @@ fn build_parent_key(
     Ok(())
 }
 
-/// Phase 3 of [emit_fk_update_checks]: for each child FK in `child_fks`, count
-/// a missing-parent violation when the row's NEW child key is non-NULL and has
-/// no matching parent row.
+/// The statement that writes the row whose NEW child key
+/// [emit_fk_child_new_key_check] checks.
+#[derive(Clone, Copy)]
+pub(super) enum ChildRowWrite {
+    /// An INSERT. A missing parent of an immediate key halts the statement,
+    /// unless `parent_may_come_later` (a multi-row insert, an AFTER trigger or
+    /// a nested trigger program): then it counts a violation with the error
+    /// info of the halt.
+    Insert { parent_may_come_later: bool },
+    /// An UPDATE or an UPSERT DO UPDATE. A missing parent counts a violation.
+    /// `cursor_id` is at the OLD row, whose rowid is in `old_rowid_reg`.
+    /// `kept_key_counted_reg` holds 1 when phase 1 of [emit_fk_update_checks]
+    /// found that the row keeps the child key, that the OLD key has no parent
+    /// row, and that the counter is not zero, and so left the count. It is
+    /// `None` when phase 1 does not record that: in an action program of the
+    /// key, or when the dialect checks every kept child key.
+    Update {
+        cursor_id: usize,
+        old_rowid_reg: usize,
+        kept_key_counted_reg: Option<usize>,
+    },
+}
+
+/// Emits the check that the NEW child key of `fk_ref` in a row that the
+/// statement inserts or updates has a parent row, as SQLite's fkLookupParent
+/// does for a row that it writes. The check runs before the row is written.
 ///
-/// Self-referencing rows whose NEW child key matches their own OLD parent key
-/// (when the parent key changed) were already reported/counted in Phase 2
-/// ([emit_fk_self_ref_old_key_check]), so finding the pre-rewrite row here
-/// simply succeeds without double-counting.
+/// A key that has a NULL column needs no parent. A self-referencing key that
+/// equals the row's own NEW parent key needs no other parent row. A missing
+/// parent of a deferred key counts a violation for COMMIT to check; `write`
+/// tells what a missing parent of an immediate key does.
+///
+/// In an UPDATE, the row's OLD index entries are still in the table, so the
+/// parent probe of a self-referencing key can find the row's own OLD parent
+/// key. If the parent key changed, phase 2 of [emit_fk_update_checks] already
+/// counted that violation.
 #[expect(clippy::too_many_arguments)]
-fn emit_fk_child_update_new_checks(
+pub(super) fn emit_fk_child_new_key_check(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
-    child_fks: &[ResolvedFkRef],
+    fk_ref: &ResolvedFkRef,
     new_start_reg: usize,
     new_rowid_reg: usize,
+    layout: &ColumnLayout,
+    write: ChildRowWrite,
     database_id: usize,
     resolver: &Resolver,
-    layout: &ColumnLayout,
 ) -> Result<()> {
-    for fk_ref in child_fks {
-        let ncols = fk_ref.fk.child_columns.len();
-        let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
-        let fk_ok = program.allocate_label();
-        let is_self_ref = fk_ref.is_self_referencing();
+    let ncols = fk_ref.fk.child_columns.len();
+    let counter = resolver.fk_counter(&fk_ref.fk);
+    let fk_ok = program.allocate_label();
+    let is_self_ref = fk_ref.is_self_referencing();
+    let parent_tbl = &fk_ref.parent_table;
+    // The register of column `pos` in the NEW row.
+    let new_reg = |pos: usize| {
+        layout.column_register(new_start_reg, new_rowid_reg, pos, &child_tbl.columns()[pos])
+    };
 
-        for cname in &fk_ref.fk.child_columns {
-            let (i, col) = child_tbl.get_column(cname).unwrap();
-            program.emit_insn(Insn::IsNull {
-                reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
-                target_pc: fk_ok,
-            });
-        }
-
-        // Counts the violation of a NEW child key that has no parent.
-        let emit_missing_parent = |p: &mut ProgramBuilder| -> Result<()> {
-            let constraint_info = if is_deferred {
-                None
-            } else {
-                let regs = fk_ref
-                    .fk
-                    .child_columns
-                    .iter()
-                    .map(|name| {
-                        let (pos, col) = child_tbl.get_column(name).unwrap();
-                        layout.column_register(new_start_reg, new_rowid_reg, pos, col)
-                    })
-                    .collect();
-                Some(Box::new(fk_constraint_info(
-                    p, resolver, child_tbl, &fk_ref.fk, regs,
-                )?))
-            };
-            emit_fk_violation(p, is_deferred, constraint_info)
-        };
-
-        // A child NEW-key check normally probes the parent table before this
-        // row has been written. For a self-reference, the parent it needs may
-        // be this same row's NEW key, which is not in the table yet:
-        //
-        //   UPDATE t SET id = 2, pid = 2 WHERE id = 1
-        //
-        // If NEW child key == this row's NEW parent key, the row will satisfy
-        // itself after the rewrite, so skip the external parent probe. If any
-        // component differs, fall through to the normal parent lookup so
-        // genuinely missing references still fail.
-        //
-        // Rowid parents are handled in the rowid branch below so the child
-        // value can be coerced with MustBeInt before comparison, matching the
-        // rowid lookup path.
-        if is_self_ref && !fk_ref.parent_uses_rowid {
-            let self_mismatch = program.allocate_label();
-            for (idx, &child_pos) in fk_ref.child_pos.iter().enumerate() {
-                let child_reg = layout.column_register(
-                    new_start_reg,
-                    new_rowid_reg,
-                    child_pos,
-                    &child_tbl.columns()[child_pos],
-                );
-                let parent_pos = fk_ref.parent_pos[idx];
-                let parent_reg = layout.column_register(
-                    new_start_reg,
-                    new_rowid_reg,
-                    parent_pos,
-                    &child_tbl.columns()[parent_pos],
-                );
-                program.emit_insn(Insn::Ne {
-                    lhs: child_reg,
-                    rhs: parent_reg,
-                    target_pc: self_mismatch,
-                    flags: CmpInsFlags::default().jump_if_null(),
-                    collation: fk_ref.parent_collations[idx].clone(),
-                });
-            }
-            program.emit_insn(Insn::Goto { target_pc: fk_ok });
-            program.preassign_label_to_next_insn(self_mismatch);
-        }
-
-        if fk_ref.parent_uses_rowid {
-            let parent_tbl = resolver
-                .with_schema(database_id, |s| {
-                    s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-                })
-                .expect("parent btree");
-            let pcur = open_read_table(program, &parent_tbl, database_id);
-
-            // Take the first child column value from NEW image.
-            let (i_child, col_child) = child_tbl.get_column(&fk_ref.fk.child_columns[0]).unwrap();
-            let val_reg = layout.column_register(new_start_reg, new_rowid_reg, i_child, col_child);
-
-            let tmp = program.alloc_register();
-            program.emit_insn(Insn::Copy {
-                src_reg: val_reg,
-                dst_reg: tmp,
-                extra_amount: 0,
-            });
-            let violation = program.allocate_label();
-            program.emit_insn(Insn::MustBeInt {
-                reg: tmp,
-                target_pc: Some(violation),
-            });
-
-            // Match the rowid lookup semantics before using the same-row fast
-            // path. Without the MustBeInt-normalized value, TEXT '2' would not
-            // match NEW rowid 2 and this valid self-reference would be counted
-            // as a deferred violation.
-            if is_self_ref {
-                program.emit_insn(Insn::Eq {
-                    lhs: tmp,
-                    rhs: new_rowid_reg,
-                    target_pc: fk_ok,
-                    flags: CmpInsFlags::default(),
-                    collation: CollationSeq::for_internal_values(),
-                });
-            }
-
-            program.emit_insn(Insn::NotExists {
-                cursor: pcur,
-                rowid_reg: tmp,
-                target_pc: violation,
-            });
-            // Found (another row, or this row's OLD rowid which Phase 2 already
-            // checked if rowid changed): close and continue.
-            program.emit_insn(Insn::Close { cursor_id: pcur });
-            program.emit_insn(Insn::Goto { target_pc: fk_ok });
-
-            // Missing: violation.
-            program.preassign_label_to_next_insn(violation);
-            program.emit_insn(Insn::Close { cursor_id: pcur });
-            emit_missing_parent(program)?;
-        } else {
-            let parent_tbl = resolver
-                .with_schema(database_id, |s| {
-                    s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-                })
-                .expect("parent btree");
-            let idx = fk_ref
-                .parent_unique_index
-                .as_ref()
-                .expect("parent unique index required");
-            let icur = open_read_index(program, idx, database_id);
-
-            // Build NEW probe (in FK child column order, aligns with parent index columns).
-            let probe = {
-                let start = program.alloc_registers(ncols);
-                for (k, cname) in fk_ref.fk.child_columns.iter().enumerate() {
-                    let (i, col) = child_tbl.get_column(cname).unwrap();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
-                        dst_reg: start + k,
-                        extra_amount: 0,
-                    });
-                }
-                // Apply affinities of the parent index/table.
-                if let Some(cnt) = NonZeroUsize::new(ncols) {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: start,
-                        count: cnt,
-                        affinities: build_index_affinity_string(idx, &parent_tbl),
-                    });
-                }
-                start
-            };
-
-            // FOUND (another row, or this row's OLD key which Phase 2 already
-            // checked if the parent key changed): ok; NOT FOUND: violation.
-            index_probe(
-                program,
-                icur,
-                probe,
-                ncols,
-                |_| Ok(()),
-                &emit_missing_parent,
-            )?;
-            program.emit_insn(Insn::Goto { target_pc: fk_ok });
-        }
-
-        // Skip label for NEW tuple NULL short-circuit.
-        program.preassign_label_to_next_insn(fk_ok);
+    for column in fk_ref.columns.iter() {
+        program.emit_insn(Insn::IsNull {
+            reg: new_reg(column.child_pos),
+            target_pc: fk_ok,
+        });
     }
 
+    // PostgreSQL's SET DEFAULT action looks for the parent key again after it
+    // writes the default (ri_set), because a default that equals the removed
+    // key leaves the child key unchanged. So that check does not depend on the
+    // transaction that inserted the row, and a missing parent fails with 23503.
+    let unchanged_key_check = if resolver
+        .fork_shared
+        .fk_action_compile_stack
+        .compiles_set_default_of(&fk_ref.fk)
+    {
+        UnchangedChildKeyCheck::Always
+    } else {
+        resolver.catalog.dialect.unchanged_child_key_check()
+    };
+    // With `kept_key_counted_reg`, phase 1 left the count of the OLD key: a
+    // missing parent keeps that count, and a found parent takes it back.
+    let kept_key_counted_reg = match write {
+        ChildRowWrite::Update {
+            kept_key_counted_reg,
+            ..
+        } => kept_key_counted_reg,
+        ChildRowWrite::Insert { .. } => None,
+    };
+    let done = program.allocate_label();
+    let emit_missing_parent = |p: &mut ProgramBuilder| -> Result<()> {
+        if let ChildRowWrite::Update {
+            cursor_id,
+            old_rowid_reg,
+            ..
+        } = write
+        {
+            if let Some(reg) = kept_key_counted_reg {
+                p.emit_insn(Insn::If {
+                    reg,
+                    target_pc: done,
+                    jump_if_null: false,
+                });
+            }
+            match unchanged_key_check {
+                UnchangedChildKeyCheck::Always => {}
+                UnchangedChildKeyCheck::RowsOfThisTransaction => {
+                    emit_unchanged_child_key_failure(
+                        p,
+                        resolver,
+                        child_tbl,
+                        fk_ref,
+                        cursor_id,
+                        old_rowid_reg,
+                        &new_reg,
+                    )?;
+                }
+            }
+        }
+
+        if let FkCounterKind::Transaction(_) = counter {
+            return emit_fk_violation(p, counter, None);
+        }
+        let regs = fk_ref
+            .columns
+            .iter()
+            .map(|column| new_reg(column.child_pos))
+            .collect();
+        let constraint_info = Box::new(fk_constraint_info(
+            p, resolver, child_tbl, &fk_ref.fk, regs,
+        )?);
+        match write {
+            ChildRowWrite::Insert {
+                parent_may_come_later: false,
+            } => emit_fk_restrict_halt(p, Some(constraint_info)),
+            ChildRowWrite::Insert {
+                parent_may_come_later: true,
+            }
+            | ChildRowWrite::Update { .. } => {
+                emit_fk_violation(p, FkCounterKind::Statement, Some(constraint_info))
+            }
+        }
+    };
+
+    // The parent probe below runs before this row is written, so the parent
+    // that a self-reference needs may be this row's own NEW key, which is not
+    // in the table yet:
+    //
+    //   UPDATE t SET id = 2, pid = 2 WHERE id = 1
+    //
+    // If the NEW child key equals this row's NEW parent key, the row will
+    // satisfy itself, so the probe is skipped. If a component differs, the
+    // probe runs, so that a missing parent still fails.
+    //
+    // An INSERT compares with BINARY, as SQLite does. With
+    //
+    //   CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE,
+    //                  pk TEXT REFERENCES t(k));
+    //   INSERT INTO t(id, k, pk) VALUES (1, 1, '1');
+    //
+    // the child key is TEXT '1' and the parent key is INTEGER 1, so the row
+    // does not reference itself and the probe runs. The probe applies the
+    // parent key affinity, but this row is not in the parent index yet, so
+    // the statement fails. The same holds for a NOCASE parent key and
+    // `(k, pk) = ('A', 'a')`: NOCASE applies to the parent index lookup only.
+    // An UPDATE compares with the parent key collation. A parent type with
+    // its own order, which only the PostgreSQL frontend has, decides equality
+    // in an INSERT too: PostgreSQL checks the row after it is inserted, with
+    // the equality of the key, so a char(5) key 'ab' and a text reference
+    // 'ab' in one row match.
+    //
+    // A rowid parent is compared in the rowid branch below, after MustBeInt
+    // coerces the child value, as the rowid lookup does.
+    if is_self_ref && !fk_ref.parent_uses_rowid {
+        let self_mismatch = program.allocate_label();
+
+        for column in fk_ref.columns.iter() {
+            let child_reg = emit_child_value_in_parent_form(
+                program,
+                resolver,
+                child_tbl,
+                column,
+                new_reg(column.child_pos),
+                self_mismatch,
+            )?;
+            let parent_reg = new_reg(column.parent.pos);
+            program.emit_insn(Insn::Ne {
+                lhs: child_reg,
+                rhs: parent_reg,
+                target_pc: self_mismatch,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: match (write, &column.parent.collation) {
+                    (_, collation @ CollationSeq::Type(_))
+                    | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
+                    (ChildRowWrite::Insert { .. }, CollationSeq::Text(_)) => {
+                        CollationSeq::for_internal_values()
+                    }
+                },
+            });
+        }
+        program.emit_insn(Insn::Goto { target_pc: fk_ok });
+        program.preassign_label_to_next_insn(self_mismatch);
+    }
+
+    if fk_ref.parent_uses_rowid {
+        let pcur = open_read_table(program, parent_tbl, database_id);
+
+        // The first child column holds the rowid, in the stored form of the
+        // parent column. Copy it, so that MustBeInt does not change the value
+        // that the row stores.
+        let violation = program.allocate_label();
+        let val_reg = emit_child_value_in_parent_form(
+            program,
+            resolver,
+            child_tbl,
+            &fk_ref.columns[0],
+            new_reg(fk_ref.columns[0].child_pos),
+            violation,
+        )?;
+        let tmp = program.alloc_register();
+        program.emit_insn(Insn::Copy {
+            src_reg: val_reg,
+            dst_reg: tmp,
+            extra_amount: 0,
+        });
+        program.emit_insn(Insn::MustBeInt {
+            reg: tmp,
+            target_pc: Some(violation),
+        });
+
+        // Compare the coerced value with the NEW rowid. Without MustBeInt,
+        // TEXT '2' would not match NEW rowid 2, and this valid self-reference
+        // would count a violation.
+        if is_self_ref {
+            program.emit_insn(Insn::Eq {
+                lhs: tmp,
+                rhs: new_rowid_reg,
+                target_pc: fk_ok,
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+        }
+
+        program.emit_insn(Insn::NotExists {
+            cursor: pcur,
+            rowid_reg: tmp,
+            target_pc: violation,
+        });
+        program.emit_insn(Insn::Close { cursor_id: pcur });
+        program.emit_insn(Insn::Goto { target_pc: fk_ok });
+
+        program.preassign_label_to_next_insn(violation);
+        program.emit_insn(Insn::Close { cursor_id: pcur });
+        emit_missing_parent(program)?;
+    } else {
+        let idx = fk_ref
+            .parent_unique_index
+            .as_ref()
+            .expect("parent unique index required");
+        let icur = open_read_index(program, idx, database_id);
+
+        // The probe holds the NEW child key in the order of the parent index
+        // columns, in the stored form of the parent columns, with the
+        // affinities of the parent columns.
+        let missing = program.allocate_label();
+        let probe = program.alloc_registers(ncols);
+
+        for (k, column) in fk_ref.columns.iter().enumerate() {
+            program.emit_insn(Insn::Copy {
+                src_reg: new_reg(column.child_pos),
+                dst_reg: probe + k,
+                extra_amount: 0,
+            });
+        }
+
+        emit_child_key_in_parent_form(
+            program,
+            resolver,
+            child_tbl,
+            &fk_ref.columns,
+            probe,
+            missing,
+        )?;
+
+        if let Some(cnt) = NonZeroUsize::new(ncols) {
+            program.emit_insn(Insn::Affinity {
+                start_reg: probe,
+                count: cnt,
+                affinities: build_index_affinity_string(idx, parent_tbl),
+            });
+        }
+
+        // A row found is a parent. In an UPDATE it can be this row's OLD key,
+        // which phase 2 of emit_fk_update_checks checked if the key changed.
+        index_probe(
+            program,
+            icur,
+            probe,
+            ncols,
+            missing,
+            |_| Ok(()),
+            &emit_missing_parent,
+        )?;
+        program.emit_insn(Insn::Goto { target_pc: fk_ok });
+    }
+
+    program.preassign_label_to_next_insn(fk_ok);
+    if let Some(reg) = kept_key_counted_reg {
+        program.emit_insn(Insn::IfNot {
+            reg,
+            target_pc: done,
+            jump_if_null: false,
+        });
+        emit_guarded_fk_decrement(program, done, counter);
+    }
+    program.preassign_label_to_next_insn(done);
+    Ok(())
+}
+
+/// Fails the statement with NotSupported when the UPDATE keeps the child key
+/// of `fk_ref` (see [emit_kept_key_check]). The caller has found no parent
+/// row for the NEW key, and no earlier change of this statement counted the
+/// missing parent of the OLD key.
+///
+/// A counted key does not get here. While the checks are on, a key without
+/// a parent row is counted, or it fails the statement as a RESTRICT key.
+/// So a count shows that an earlier change of this statement removed the
+/// parent row of the key, or that an earlier action of the statement wrote
+/// the key. PostgreSQL then checks the key whatever transaction inserted
+/// the row: its parent-side check looks for the key at the end of the
+/// statement, or the row is a version that the current transaction wrote.
+/// A row that was written while the checks were off has a key that is not
+/// counted, so another counted violation also lets that key pass.
+///
+/// FIXME(pg-xmin): PostgreSQL checks an unchanged child key only in a row
+/// that the current transaction inserted (RI_FKey_fk_upd_check_required), so
+/// it keeps an older row whose key has no parent row. Turso does not record
+/// which transaction inserted a row, so it cannot tell whether PostgreSQL
+/// refuses the row. The transaction that inserted each row (PostgreSQL's
+/// xmin) replaces this.
+fn emit_unchanged_child_key_failure(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_tbl: &BTreeTable,
+    fk_ref: &ResolvedFkRef,
+    cursor_id: usize,
+    old_rowid_reg: usize,
+    new_reg: &dyn Fn(usize) -> usize,
+) -> Result<()> {
+    let changed = program.allocate_label();
+    emit_kept_key_check(
+        program,
+        resolver,
+        child_tbl,
+        fk_ref,
+        cursor_id,
+        old_rowid_reg,
+        new_reg,
+        changed,
+    )?;
+    program.emit_insn(Insn::NotSupported {
+        message: format!(
+            "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
+            fk_ref.fk.child_columns.join(", "),
+        ),
+    });
+    program.preassign_label_to_next_insn(changed);
+    Ok(())
+}
+
+/// Jumps to `changed` unless the UPDATE keeps the child key of `fk_ref`:
+/// the key of the OLD row at `cursor_id` and the NEW key, whose column at
+/// position `pos` is in register `new_reg(pos)`, compare equal, as a search
+/// of child rows compares them. A NULL column counts as changed.
+#[expect(clippy::too_many_arguments)]
+fn emit_kept_key_check(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_tbl: &BTreeTable,
+    fk_ref: &ResolvedFkRef,
+    cursor_id: usize,
+    old_rowid_reg: usize,
+    new_reg: &dyn Fn(usize) -> usize,
+    changed: BranchOffset,
+) -> Result<()> {
+    let old_row = emit_columns_and_dependencies(
+        program,
+        child_tbl,
+        cursor_id,
+        old_rowid_reg,
+        fk_ref.columns.iter().map(|column| column.child_pos),
+        resolver,
+    )?;
+
+    for column in fk_ref.columns.iter() {
+        let old_reg = old_row.to_column_reg(column.child_pos);
+        let old = emit_child_value_in_search_form(program, resolver, child_tbl, column, old_reg)?;
+        let new_reg = new_reg(column.child_pos);
+        let new = emit_child_value_in_search_form(program, resolver, child_tbl, column, new_reg)?;
+        program.emit_insn(Insn::Ne {
+            lhs: old,
+            rhs: new,
+            target_pc: changed,
+            flags: CmpInsFlags::default().jump_if_null(),
+            collation: column.child_search_collation().clone(),
+        });
+    }
     Ok(())
 }
 
 /// Builds the error info for a missing parent row, and emits the OUTPUT of the
 /// child key values it reports. Emit it on the violation path only.
-pub(crate) fn fk_constraint_info(
+pub(super) fn fk_constraint_info(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     child_table: &BTreeTable,
     fk: &ForeignKey,
     regs: Vec<usize>,
 ) -> Result<ConstraintInfo> {
-    let columns = fk.child_columns.to_vec();
     let name = fk.constraint_name.clone();
     let mut info = ConstraintInfo::fk(
         child_table.name.as_str(),
         name,
-        columns,
+        fk.child_columns.iter().map(String::as_str),
         regs,
         fk.parent_table.as_str().to_string(),
     );
-    emit_constraint_values_output(program, resolver, child_table, &mut info)?;
+    emit_constraint_values_output(program, resolver, child_table, &mut info, &[])?;
     Ok(info)
 }
 
 /// Context for FK action execution: holds register info for OLD/NEW parent key values
 #[derive(Debug)]
-pub struct FkActionContext {
+pub(super) struct FkActionContext {
     /// Registers containing OLD parent key values (for DELETE and UPDATE)
-    pub old_key_registers: Vec<usize>,
+    old_key_registers: Vec<usize>,
     /// Registers containing NEW parent key values (for UPDATE only)
-    pub new_key_registers: Option<Vec<usize>>,
+    new_key_registers: Option<Vec<usize>>,
     /// Whether the NEW key registers hold the parent's stored key, which the
     /// action writes into the child without ENCODE.
-    pub new_key_is_stored: bool,
+    new_key_is_stored: bool,
 }
 
 impl FkActionContext {
-    pub fn new_for_delete(old_key_registers: Vec<usize>) -> Self {
+    fn new_for_delete(old_key_registers: Vec<usize>) -> Self {
         Self {
             old_key_registers,
             new_key_registers: None,
@@ -1426,7 +1740,7 @@ impl FkActionContext {
         }
     }
 
-    pub fn new_for_update(
+    fn new_for_update(
         old_key_registers: Vec<usize>,
         new_key_registers: Vec<usize>,
         new_key_is_stored: bool,
@@ -1476,21 +1790,23 @@ fn copy_key_from_values(
     Ok(())
 }
 
-/// Emit instructions to detect if key values have changed between old and new registers.
-/// NULL values compare equal here, and each key column compares with its
-/// collation, matching SQLite's FK action WHEN guard (`old.k IS new.k`, where
-/// old.k has the parent column's collation).
-/// Jumps to `skip_label` if all values are equal, falls through to `changed_label` if any differ.
-fn emit_key_change_check(
+/// Emit instructions to detect if key values have changed between old and new
+/// registers. NULL values compare equal here, and each key column compares with
+/// the collation of its parent column, matching SQLite's FK action WHEN guard
+/// (`old.k IS new.k`, where old.k has the parent column's collation). Jumps to
+/// `skip_label` if all values are equal, falls through to `changed_label` if
+/// any differ.
+fn emit_key_change_check<'a>(
     program: &mut ProgramBuilder,
     old_key_start: usize,
     new_key_start: usize,
-    collations: &[CollationSeq],
+    parent_collations: impl ExactSizeIterator<Item = &'a CollationSeq>,
     skip_label: BranchOffset,
     changed_label: BranchOffset,
 ) {
-    let ncols = collations.len();
-    for (i, collation) in collations.iter().enumerate() {
+    let ncols = parent_collations.len();
+
+    for (i, collation) in parent_collations.enumerate() {
         let next = if i + 1 == ncols {
             None
         } else {
@@ -1535,18 +1851,19 @@ fn emit_fk_action_subprogram(
     description: &'static str,
 ) -> Result<()> {
     let parent_change = ctx.parent_change();
-    let compile_stack = resolver.fk_action_compile_stack.clone();
+    let shared = Rc::clone(&resolver.fork_shared);
 
-    let subprogram = if let Some(slot) = compile_stack.find(&foreign_key, parent_change) {
+    let subprogram = if let Some(slot) = shared
+        .fk_action_compile_stack
+        .find(&foreign_key, parent_change)
+    {
         assert!(
             program.flags.is_subprogram(),
             "recursive foreign-key action calls must be emitted from a foreign-key action subprogram"
         );
         Subprogram::Pending(slot)
     } else {
-        let Some(depth) = program.nested_subprogram_depth() else {
-            return Ok(());
-        };
+        let depth = crate::vdbe::nested_program_depth(program.subprogram_depth())?;
         // new_program_builder makes the large builder in its own stack frame,
         // and not in this frame, which is on the recursive path of nested
         // programs (see translate_inner).
@@ -1567,7 +1884,7 @@ fn emit_fk_action_subprogram(
         subprogram_builder
             .flags
             .set_writes_stored_values(ctx.new_key_is_stored);
-        let entry = compile_stack.push(foreign_key, parent_change);
+        let entry = FkActionCompileStack::push(&shared, foreign_key, parent_change);
         subprogram_builder.prologue();
         // Foreign-key actions see every row and need no privileges, as in
         // PostgreSQL, so a cascading delete also removes the rows that
@@ -1630,8 +1947,12 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
 /// ```
 ///
 /// Parameters `?1..?n` hold the old parent key, and `?n+1..?2n` the new
-/// parent key. A column without a default gets NULL for SET DEFAULT. Also
-/// returns the description of the action program.
+/// parent key. Each parameter has the type of the key value that it holds,
+/// as a trigger's OLD and NEW parameters do. PostgreSQL gives each parameter
+/// of its foreign key queries the type of the parent key column; here a
+/// converted OLD key value has the type of the child column instead. A column
+/// without a default gets NULL for SET DEFAULT. Also returns the description
+/// of the action program.
 ///
 /// It returns the statement in a [Box] and it is not inlined, so that the frames
 /// on the recursive path of nested programs keep only the [Box] (see
@@ -1642,14 +1963,37 @@ fn generate_fk_action_stmt(
     action: RefAct,
     parent_change: FkActionParentChange,
     db_name: Option<&str>,
-) -> (Box<ast::Stmt>, &'static str) {
+    schema: &Schema,
+) -> Result<(Box<ast::Stmt>, &'static str)> {
     let child_cols = &fk_ref.fk.child_columns;
     let tbl_name = qualified_table_name(&fk_ref.child_table.name.key(), db_name);
-    let where_clause = Some(Box::new(build_fk_match_where_clause(
-        child_cols,
-        &fk_ref.parent_collations,
-        &fk_ref.parent_is_rowid,
-    )));
+    // `child_col1 = ?1 AND child_col2 = ?2 ...`. As in SQLite's
+    // `fkActionTrigger`, the OLD key value is the left operand of each `=`,
+    // so the collation and the affinity of its parameter decide the
+    // comparison.
+    let mut conditions: Option<Expr> = None;
+
+    for (i, (column, child_col)) in fk_ref.columns.iter().zip(child_cols.iter()).enumerate() {
+        let condition = Expr::Binary(
+            Box::new(Expr::Parameter(action_old_key_parameter(
+                fk_ref, column, i, schema,
+            )?)),
+            ast::Operator::Equals,
+            Box::new(action_child_key(column, child_col)),
+        );
+        conditions = Some(match conditions {
+            None => condition,
+            Some(conditions) => Expr::Binary(
+                Box::new(conditions),
+                ast::Operator::And,
+                Box::new(condition),
+            ),
+        });
+    }
+
+    let where_clause = Some(Box::new(
+        conditions.expect("a foreign key has at least one column"),
+    ));
     let description = match (action, parent_change) {
         (RefAct::Cascade, FkActionParentChange::Delete) => {
             let stmt = ast::Stmt::Delete {
@@ -1660,7 +2004,7 @@ fn generate_fk_action_stmt(
                 returning: vec![],
                 truncate: false,
             };
-            return (Box::new(stmt), "fk cascade delete");
+            return Ok((Box::new(stmt), "fk cascade delete"));
         }
         (RefAct::Cascade, FkActionParentChange::Update) => "fk cascade update",
         (RefAct::SetNull, _) => "fk set null",
@@ -1674,12 +2018,19 @@ fn generate_fk_action_stmt(
         .enumerate()
         .map(|(i, col)| {
             let value = match action {
-                RefAct::Cascade => Expr::Parameter(ast::Parameter::for_column(
-                    fk_param(child_cols.len() + i + 1),
-                    None,
-                    None,
-                    false,
-                )),
+                RefAct::Cascade => {
+                    // The NEW key has the type of the parent column, so the
+                    // action assigns it to the child column with the
+                    // dialect's cast, as PostgreSQL does.
+                    let column = &fk_ref.columns[i];
+
+                    Expr::Parameter(ast::Parameter::for_column(
+                        fk_param(child_cols.len() + i + 1),
+                        action_parameter_type(&fk_ref.parent_table, column.parent.pos, schema)?,
+                        None,
+                        false,
+                    ))
+                }
                 RefAct::SetDefault => fk_ref
                     .child_table
                     .get_column(col)
@@ -1689,12 +2040,13 @@ fn generate_fk_action_stmt(
                 RefAct::SetNull => Expr::Literal(Literal::Null),
                 RefAct::NoAction | RefAct::Restrict => unreachable!("rejected above"),
             };
-            ast::Set {
+
+            Ok(ast::Set {
                 col_names: vec![Name::from_string(col)],
                 expr: Box::new(value),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let stmt = ast::Stmt::Update(ast::Update {
         with: None,
         or_conflict: None,
@@ -1705,46 +2057,56 @@ fn generate_fk_action_stmt(
         where_clause,
         returning: vec![],
     });
-    (Box::new(stmt), description)
+
+    Ok((Box::new(stmt), description))
 }
 
-/// Build a WHERE clause that matches FK columns to parameter values:
-/// fk_col1 = ?1 AND fk_col2 = ?2 ...
-///
-/// As in SQLite's `fkActionTrigger`, the parent key value is the left operand
-/// and has the parent column's collation, so the comparison uses it. A rowid
-/// parent key value also has INTEGER affinity.
-fn build_fk_match_where_clause(
-    child_cols: &[String],
-    parent_collations: &[CollationSeq],
-    parent_is_rowid: &[bool],
-) -> Expr {
-    turso_assert!(child_cols.len() == parent_collations.len());
-    let mut conditions: Vec<Expr> = Vec::with_capacity(child_cols.len());
+/// The parameter of the OLD key value of key column `i` of `fk_ref` in the
+/// WHERE clause of an action. It has the type of the value that it holds, as
+/// a trigger's OLD and NEW do: the type of the child column when the caller
+/// converts the OLD key value to the stored form of the child column (see
+/// [fire_fk_action]), and the type of the parent column otherwise. Without a
+/// type, the PostgreSQL frontend reads a parameter as an untyped literal,
+/// with the input function of the type that it is compared with.
+fn action_old_key_parameter(
+    fk_ref: &ResolvedFkRef,
+    column: &ForeignKeyColumn,
+    i: usize,
+    schema: &Schema,
+) -> Result<ast::Parameter> {
+    let custom_type = match column.key_to_child_form() {
+        Some(_) => action_parameter_type(&fk_ref.child_table, column.child_pos, schema)?,
+        None => action_parameter_type(&fk_ref.parent_table, column.parent.pos, schema)?,
+    };
+    // SQL can name only a text collation, such as BINARY or NOCASE. A type
+    // that has its own order, such as numeric, compares in that order, so
+    // its parameter names none.
+    let collation = match column.child_search_collation() {
+        CollationSeq::Text(collation) => Some(collation.name()),
+        CollationSeq::Type(_) => None,
+    };
 
-    for (i, (col, collation)) in child_cols.iter().zip(parent_collations).enumerate() {
-        let parent_key = ast::Parameter::for_column(
-            fk_param(i + 1),
-            None,
-            Some(&collation.name()),
-            parent_is_rowid[i],
-        );
-        let cond = Expr::Binary(
-            Box::new(Expr::Parameter(parent_key)),
-            ast::Operator::Equals,
-            Box::new(Expr::Id(Name::from_string(col))),
-        );
-        conditions.push(cond);
-    }
+    Ok(ast::Parameter::for_column(
+        fk_param(i + 1),
+        custom_type,
+        collation.as_deref(),
+        column.parent.is_rowid,
+    ))
+}
 
-    // Combine the clauses with AND
-    if conditions.len() == 1 {
-        conditions.remove(0)
-    } else {
-        conditions
-            .into_iter()
-            .reduce(|acc, cond| Expr::Binary(Box::new(acc), ast::Operator::And, Box::new(cond)))
-            .expect("at least one condition")
+/// The child key column `child_col` as the WHERE clause of an action
+/// compares it with the OLD key value: cast as the checks cast it (see
+/// [ForeignKeyComparison::CastChild]), as in PostgreSQL's query of the
+/// action (`$1 = k::bpchar`).
+fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
+    let child_key = Expr::Id(Name::from_string(child_col));
+
+    match &column.comparison {
+        ForeignKeyComparison::CastChild { to } => Expr::Cast {
+            expr: Box::new(child_key),
+            type_name: Some(cast_type(to)),
+        },
+        ForeignKeyComparison::StoredValues | ForeignKeyComparison::Converted(_) => child_key,
     }
 }
 
@@ -1754,6 +2116,41 @@ fn fk_param(index: usize) -> std::num::NonZeroU32 {
         .ok()
         .and_then(std::num::NonZeroU32::new)
         .expect("fk parameter index must fit into NonZeroU32")
+}
+
+/// The custom type of the key column at `pos` of `table`, as a CAST names
+/// it, or None for a column without one. An action parameter of this type
+/// holds a stored key value.
+fn action_parameter_type(
+    table: &BTreeTable,
+    pos: usize,
+    schema: &Schema,
+) -> Result<Option<ast::Type>> {
+    let column = &table.columns()[pos];
+
+    let Some(custom_type) = column_custom_type_of(column, table.is_strict, schema) else {
+        return Ok(None);
+    };
+
+    // The action gives the parameter a stored key value, and a parameter
+    // holds a value as its type reads it. Only a STRUCT or UNION reads its
+    // stored values changed. Neither frontend lets such a type be a key, but
+    // a dialect with custom types can reference a column of one that has no
+    // unique index, so this is an error and not an assertion.
+    let reads_stored_values_unchanged = schema
+        .resolve_type(&column.ty_str, table.is_strict)?
+        .is_some_and(|resolved| resolved.reads_stored_values_unchanged());
+
+    if !reads_stored_values_unchanged {
+        return Err(LimboError::InternalError(format!(
+            "foreign key action cannot pass the key of {}.{} as a value of type {}, which does not read its stored values unchanged",
+            table.name.as_str(),
+            column.name,
+            column.ty_str
+        )));
+    }
+
+    Ok(Some(custom_type.type_name()))
 }
 
 /// The name of the child table's namespace, to qualify the child table of
@@ -1786,23 +2183,49 @@ fn fire_fk_action(
         FkActionParentChange::Update => fk_ref.fk.on_update,
     };
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
-    let (stmt, description) =
-        generate_fk_action_stmt(fk_ref, action, parent_change, db_name.as_deref());
+    let (stmt, description) = resolver.with_schema(database_id, |schema| {
+        generate_fk_action_stmt(fk_ref, action, parent_change, db_name.as_deref(), schema)
+    })?;
+    // An action compares the OLD key value of a converted key column in the
+    // stored form of the child column, as the parent-side checks do, so that
+    // it can seek an index of the child key and needs no cast that can fail.
+    // When no child value is equal to the OLD key, no child row has it, and
+    // the action does not run. A NULL OLD key value also skips it, because a
+    // NULL key matches no child row.
+    let no_child = fk_ref
+        .converts_key_to_child_form()
+        .then(|| program.allocate_label());
+    let converted_ctx = no_child.map(|no_child| FkActionContext {
+        old_key_registers: ctx
+            .old_key_registers
+            .iter()
+            .zip(fk_ref.columns.iter())
+            .map(|(&reg, column)| emit_key_value_in_child_form(program, column, reg, no_child))
+            .collect(),
+        new_key_registers: ctx.new_key_registers.clone(),
+        new_key_is_stored: ctx.new_key_is_stored,
+    });
     emit_fk_action_subprogram(
         program,
         resolver,
         connection,
         stmt,
-        ctx,
+        converted_ctx.as_ref().unwrap_or(ctx),
         fk_ref.fk.clone(),
         description,
-    )
+    )?;
+
+    if let Some(no_child) = no_child {
+        program.preassign_label_to_next_insn(no_child);
+    }
+
+    Ok(())
 }
 
 /// A prepared foreign key step to run after a parent row is deleted: either
 /// an `ON DELETE` action subprogram (`CASCADE`, `SET NULL`, `SET DEFAULT`), or
 /// an `ON DELETE RESTRICT` check at its turn in key order.
-pub enum PreparedFkDeleteStep {
+pub(super) enum PreparedFkDeleteStep {
     Action {
         fk_ref: ResolvedFkRef,
         ctx: FkActionContext,
@@ -1813,7 +2236,7 @@ pub enum PreparedFkDeleteStep {
     },
 }
 
-pub struct ForeignKeyActions<T>(Vec<T>);
+pub(super) struct ForeignKeyActions<T>(Vec<T>);
 
 impl<T> Default for ForeignKeyActions<T> {
     fn default() -> Self {
@@ -1844,7 +2267,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
     /// [crate::schema::Schema::resolved_fks_referencing]). The order decides
     /// the result when two keys reference the row from one child row: a
     /// RESTRICT fails only if no earlier action deleted or changed that row.
-    pub fn prepare_fk_delete_actions(
+    pub(super) fn prepare_fk_delete_actions(
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
         parent_table_name: &str,
@@ -1898,7 +2321,6 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
             emit_fk_delete_parent_existence_check_single(
                 program,
                 &fk_ref,
-                &parent_bt,
                 key_regs_start,
                 parent_rowid_reg,
                 database_id,
@@ -1932,7 +2354,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
     /// Phase 2 of FK delete actions: fire the CASCADE/SetNull/SetDefault
     /// sub-programs and the RESTRICT checks, in their order.
     /// Must be called AFTER the parent row is deleted from the B-tree.
-    pub fn fire_prepared_fk_delete_actions(
+    pub(super) fn fire_prepared_fk_delete_actions(
         self,
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
@@ -1986,7 +2408,6 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
 fn emit_fk_delete_parent_existence_check_single(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
-    parent_table: &BTreeTable,
     parent_key_start: usize,
     parent_rowid_reg: usize,
     database_id: usize,
@@ -2005,7 +2426,6 @@ fn emit_fk_delete_parent_existence_check_single(
                 p,
                 resolver,
                 fk_ref,
-                parent_table,
                 (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
                 fk_ref.fk.on_delete,
             )
@@ -2028,14 +2448,13 @@ fn emit_fk_referenced_parent_violation(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     fk_ref: &ResolvedFkRef,
-    parent_table: &BTreeTable,
     parent_key_regs: Vec<usize>,
     action: RefAct,
 ) -> Result<()> {
     let fails_at_once = restrict_fails_at_once(resolver, action);
 
     if !fails_at_once {
-        let deferred = resolver.fk_is_deferred(&fk_ref.fk);
+        let counter = resolver.fk_counter(&fk_ref.fk);
         let action_removes_reference = match action {
             RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
             RefAct::NoAction | RefAct::Restrict => false,
@@ -2046,13 +2465,13 @@ fn emit_fk_referenced_parent_violation(
             // back for each child row that it deletes or changes.
             program.emit_insn(Insn::FkCounter {
                 count: FkCount::PendingAction,
-                deferred,
+                counter,
             });
             return Ok(());
         }
-        if deferred {
+        if let FkCounterKind::Transaction(_) = counter {
             // COMMIT reports a deferred violation without the key.
-            return emit_fk_violation(program, true, None);
+            return emit_fk_violation(program, counter, None);
         }
     }
 
@@ -2060,17 +2479,21 @@ fn emit_fk_referenced_parent_violation(
         kind: crate::ConstraintKind::ForeignKey,
         constraint_name: fk_ref.fk.constraint_name.clone(),
         index_name: None,
-        table_name: parent_table.name.as_str().to_string(),
-        column_names: fk_ref.parent_cols.to_vec(),
-        violation_regs: parent_key_regs,
-        row_col_names: vec![],
+        table_name: Name::exact_str(fk_ref.parent_table.name.as_str()),
+        column_names: fk_ref
+            .parent_cols
+            .iter()
+            .map(|col| Name::exact_str(col))
+            .collect(),
+        violation_regs: parent_key_regs.into(),
+        row_values: false,
         foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
             restrict: fails_at_once,
         }),
     };
-    emit_constraint_values_output(program, resolver, parent_table, &mut info)?;
+    emit_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
 
     if fails_at_once {
         program.emit_insn(Insn::FkRestrict {
@@ -2078,7 +2501,7 @@ fn emit_fk_referenced_parent_violation(
         });
         Ok(())
     } else {
-        emit_fk_violation(program, false, Some(Box::new(info)))
+        emit_fk_violation(program, FkCounterKind::Statement, Some(Box::new(info)))
     }
 }
 
@@ -2095,7 +2518,7 @@ fn restrict_fails_at_once(resolver: &Resolver, action: RefAct) -> bool {
 /// The foreign keys that reference `table_name`, for a DELETE of its rows.
 /// When DROP TABLE runs the DELETE, the keys that have a mismatch are left
 /// out (see [crate::schema::Schema::resolved_fks_referencing_dropped_table]).
-pub fn fks_referencing_deleted_table(
+fn fks_referencing_deleted_table(
     program: &ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -2112,7 +2535,7 @@ pub fn fks_referencing_deleted_table(
 
 /// Whether any foreign key in `affected_parent_fks` needs
 /// [fire_fk_update_actions] to run after a parent row is updated.
-pub fn has_post_update_fk_steps(
+pub(super) fn has_post_update_fk_steps(
     resolver: &Resolver,
     affected_parent_fks: &[ResolvedFkRef],
 ) -> bool {
@@ -2128,7 +2551,7 @@ pub fn has_post_update_fk_steps(
 /// `old_values_start` is the register where OLD column values are stored (loaded before Delete+Insert),
 /// in the order that `old_image_layout` gives.
 #[expect(clippy::too_many_arguments)]
-pub fn fire_fk_update_actions(
+pub(super) fn fire_fk_update_actions(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     parent_table_name: &str,
@@ -2191,7 +2614,7 @@ pub fn fire_fk_update_actions(
             program,
             old_key_start,
             new_key_start,
-            &fk_ref.parent_collations,
+            fk_ref.parent_key().map(|parent| &parent.collation),
             skip_action,
             key_changed,
         );
@@ -2217,7 +2640,9 @@ pub fn fire_fk_update_actions(
             // of its own type. A child column of another type gets the parent's
             // value and runs its own ENCODE.
             let new_key_is_stored = matches!(fk_ref.fk.on_update, RefAct::Cascade)
-                && child_key_takes_parent_stored_key(resolver, &parent_bt, fk_ref)?;
+                && resolver.with_schema(database_id, |schema| {
+                    child_key_takes_parent_stored_key(schema, fk_ref)
+                });
 
             let old_key_registers: Vec<usize> = (old_key_start..old_key_start + ncols).collect();
             let new_key_registers: Vec<usize> = (new_key_start..new_key_start + ncols).collect();
@@ -2251,7 +2676,7 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
 /// registers starting at `parent_key_start`, emitting `on_match` for each
 /// match. A key that has a NULL matches no row. `skip_child_rowid` leaves out
 /// the child row whose rowid is in that register.
-pub(crate) fn emit_scan_fk_children<F>(
+pub(super) fn emit_scan_fk_children<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
@@ -2263,9 +2688,10 @@ pub(crate) fn emit_scan_fk_children<F>(
 where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
-    let ncols = fk_ref.parent_cols.len();
+    let ncols = fk_ref.columns.len();
     let skip_check = program.allocate_label();
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
+    let parent_key_start = parent_key_in_child_form(program, fk_ref, parent_key_start, skip_check);
 
     if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
@@ -2287,41 +2713,220 @@ where
     Ok(())
 }
 
+/// The parent key of `fk_ref` in the registers from `parent_key_start`, as a
+/// search of child rows compares it: those registers when no key column
+/// converts the key (see [ForeignKeyColumn::key_to_child_form]), or a copy
+/// whose converted columns hold values of the child types. Jumps to
+/// `no_match` when no child key is equal to the parent key.
+fn parent_key_in_child_form(
+    program: &mut ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    parent_key_start: usize,
+    no_match: BranchOffset,
+) -> usize {
+    if !fk_ref.converts_key_to_child_form() {
+        return parent_key_start;
+    }
+
+    let ncols = fk_ref.columns.len();
+    let key = program.alloc_registers(ncols);
+    program.emit_insn(Insn::Copy {
+        src_reg: parent_key_start,
+        dst_reg: key,
+        extra_amount: ncols - 1,
+    });
+
+    for (i, column) in fk_ref.columns.iter().enumerate() {
+        if let Some(func) = column.key_to_child_form() {
+            emit_conversion_call(program, func, key + i, key + i, no_match);
+        }
+    }
+
+    key
+}
+
 /// Whether the parent's stored key is also the child's stored key, so ON UPDATE
 /// CASCADE can copy it. Holds when every child key column has the type of its
 /// parent key column. Columns without a custom type always qualify: their
-/// stored form is their value.
-fn child_key_takes_parent_stored_key(
-    resolver: &Resolver,
-    parent_bt: &BTreeTable,
-    fk_ref: &ResolvedFkRef,
-) -> Result<bool> {
-    let schema = resolver.schema();
+/// stored form is their value. Two columns with a custom type qualify when
+/// their declared types are the same, because a key column type reads its
+/// stored values unchanged (see [action_parameter_type]).
+fn child_key_takes_parent_stored_key(schema: &Schema, fk_ref: &ResolvedFkRef) -> bool {
     let child_bt = &fk_ref.child_table;
-    for (pcol, &cpos) in fk_ref.parent_cols.iter().zip(fk_ref.child_pos.iter()) {
-        let child_col = &child_bt.columns()[cpos];
-        let (_, parent_col) = parent_bt
-            .get_column(pcol)
-            .ok_or_else(|| LimboError::InternalError(format!("parent col {pcol} missing")))?;
-        let child_has_custom_type = schema.column_has_custom_type(child_col, child_bt.is_strict);
-        let parent_has_custom_type = schema.column_has_custom_type(parent_col, parent_bt.is_strict);
-        if !child_has_custom_type && !parent_has_custom_type {
-            continue;
+    let parent_bt = &fk_ref.parent_table;
+
+    fk_ref.columns.iter().all(|column| {
+        let child_col = &child_bt.columns()[column.child_pos];
+        let parent_col = &parent_bt.columns()[column.parent.pos];
+
+        match (
+            schema.column_has_custom_type(child_col, child_bt.is_strict),
+            schema.column_has_custom_type(parent_col, parent_bt.is_strict),
+        ) {
+            (false, false) => true,
+            (true, true) => parent_col.has_same_declared_type(child_col),
+            (true, false) | (false, true) => false,
         }
-        if !(child_has_custom_type
-            && parent_has_custom_type
-            && parent_col.has_same_declared_type(child_col))
-        {
-            return Ok(false);
-        }
-        let stored_key_differs = schema
-            .resolve_type(&parent_col.ty_str, parent_bt.is_strict)?
-            .is_some_and(|resolved| !resolved.reads_stored_values_unchanged());
-        if stored_key_differs {
-            return Ok(false);
+    })
+}
+
+/// Converts the child key in the registers from `start`, in the order of
+/// `columns`, in place to the stored form of the parent key columns (see
+/// [emit_child_value_in_parent_form]). Jumps to `no_match` when no parent
+/// key is equal to the key. The key must have no NULL: a NULL child key
+/// references no parent row, so it needs no parent, which a jump to
+/// `no_match` would not say.
+pub(super) fn emit_child_key_in_parent_form(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_table: &BTreeTable,
+    columns: &[ForeignKeyColumn],
+    start: usize,
+    no_match: BranchOffset,
+) -> Result<()> {
+    for (i, column) in columns.iter().enumerate() {
+        let reg = start + i;
+
+        match &column.comparison {
+            ForeignKeyComparison::StoredValues => {}
+            ForeignKeyComparison::Converted(conversion) => {
+                emit_conversion_call(program, &conversion.to_parent, reg, reg, no_match);
+            }
+            ForeignKeyComparison::CastChild { to } => {
+                emit_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
+            }
         }
     }
-    Ok(true)
+
+    Ok(())
+}
+
+/// The register that holds the child key value of `column` in `src` in the
+/// stored form of the parent key column: `src` itself when the two columns
+/// compare their stored values, or a new register. Jumps to `no_match`
+/// when no parent value is equal to it. `src` must not be NULL, as in
+/// [emit_child_key_in_parent_form].
+pub(super) fn emit_child_value_in_parent_form(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_table: &BTreeTable,
+    column: &ForeignKeyColumn,
+    src: usize,
+    no_match: BranchOffset,
+) -> Result<usize> {
+    match &column.comparison {
+        ForeignKeyComparison::StoredValues => Ok(src),
+        ForeignKeyComparison::Converted(conversion) => {
+            let dest = program.alloc_register();
+            emit_conversion_call(program, &conversion.to_parent, src, dest, no_match);
+            Ok(dest)
+        }
+        ForeignKeyComparison::CastChild { to } => {
+            let dest = program.alloc_register();
+            emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
+            Ok(dest)
+        }
+    }
+}
+
+/// The register that holds the child key value of `column` in `src` as a
+/// search of child rows compares it with a key (see
+/// [ForeignKeyColumn::child_search_collation]): `src` itself, or a new
+/// register that holds the cast value when the comparison casts child values
+/// ([ForeignKeyComparison::CastChild]).
+fn emit_child_value_in_search_form(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_table: &BTreeTable,
+    column: &ForeignKeyColumn,
+    src: usize,
+) -> Result<usize> {
+    match &column.comparison {
+        ForeignKeyComparison::StoredValues | ForeignKeyComparison::Converted(_) => Ok(src),
+        ForeignKeyComparison::CastChild { to } => {
+            let dest = program.alloc_register();
+            emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
+            Ok(dest)
+        }
+    }
+}
+
+/// Casts the child key value of `column` in `src` into `dest`, which can be
+/// `src`, with the dialect's cast to the type named `to` (see
+/// [ForeignKeyComparison::CastChild]).
+fn emit_child_value_cast(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_table: &BTreeTable,
+    column: &ForeignKeyColumn,
+    to: &str,
+    src: usize,
+    dest: usize,
+) -> Result<()> {
+    let child_column = &child_table.columns()[column.child_pos];
+    // The register holds a stored value of the child column, so the cast
+    // reads it as a value of the type of that column.
+    let custom_type = column_custom_type_of(child_column, child_table.is_strict, resolver.schema())
+        .map(|ty| Box::new(ty.type_name()));
+    let cast = Expr::Cast {
+        expr: Box::new(Expr::Register {
+            register: src,
+            custom_type,
+        }),
+        type_name: Some(cast_type(to)),
+    };
+    translate_expr(program, None, &cast, dest, resolver)?;
+    Ok(())
+}
+
+/// The type named `name`, without type modifiers, as a CAST names it.
+fn cast_type(name: &str) -> ast::Type {
+    ast::Type {
+        name: name.to_string(),
+        size: None,
+        array_dimensions: 0,
+    }
+}
+
+/// The register that holds the parent key value of `column` in `src` in the
+/// stored form of the child column, as a search of child rows compares it
+/// (see [ForeignKeyColumn::key_to_child_form]): `src` itself, or a new
+/// register. Jumps to `no_match` when no child value is equal to it. A NULL
+/// gives NULL, so it also jumps there.
+fn emit_key_value_in_child_form(
+    program: &mut ProgramBuilder,
+    column: &ForeignKeyColumn,
+    src: usize,
+    no_match: BranchOffset,
+) -> usize {
+    let Some(func) = column.key_to_child_form() else {
+        return src;
+    };
+
+    let dest = program.alloc_register();
+    emit_conversion_call(program, func, src, dest, no_match);
+    dest
+}
+
+/// Calls the key conversion `func` on the value in `src` into `dest`, which
+/// can be `src`, and jumps to `no_match` when it gives NULL.
+fn emit_conversion_call(
+    program: &mut ProgramBuilder,
+    func: &Func,
+    src: usize,
+    dest: usize,
+    no_match: BranchOffset,
+) {
+    program.emit_insn(Insn::Function {
+        constant_mask: 0,
+        start_reg: crate::vdbe::insn::to_u32(src),
+        dest: crate::vdbe::insn::to_u32(dest),
+        func: crate::function::FuncCtx::new(func.clone(), 1),
+    });
+    program.emit_insn(Insn::IsNull {
+        reg: dest,
+        target_pc: no_match,
+    });
 }
 
 #[cfg(test)]
@@ -2339,7 +2944,8 @@ mod tests {
         let skip = program.allocate_label();
         let changed = program.allocate_label();
 
-        emit_key_change_check(&mut program, 1, 2, &[CollationSeq::BINARY], skip, changed);
+        let binary = CollationSeq::BINARY;
+        emit_key_change_check(&mut program, 1, 2, std::iter::once(&binary), skip, changed);
 
         assert!(
             program.insns.iter().any(|insn| matches!(

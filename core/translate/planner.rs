@@ -8,6 +8,7 @@ use super::{
 };
 use crate::ast::{self, Expr, Over, TableInternalId};
 use crate::dialect::ClauseKind;
+use crate::translate::bind::BindContext;
 use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
@@ -26,11 +27,10 @@ use crate::{
     function::{AccumulatorFunc, AggFunc, WindowFunc},
     sync::Arc,
     translate::expr::bind_names_and_subqueries,
-    vdbe::builder::ProgramBuilder,
 };
 
 /// Valid ways to refer to the rowid of a btree table.
-pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
+pub(crate) const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
 /// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
 /// an equivalent call is there, as SQLite's analyzeAggregate adds it to the
@@ -64,7 +64,7 @@ pub(crate) fn add_aggregate(
         } => (name, &[][..], None, filter_over, &[][..], &[][..]),
         _ => unreachable!("an aggregate call is a function call"),
     };
-    let filter_expr = filter_over.filter_clause.as_deref().cloned();
+    let filter_expr = filter_over.filter_clause.clone();
     if !within_group.is_empty() {
         let ordered_set = build_ordered_set_aggregate(
             name,
@@ -104,7 +104,7 @@ pub(crate) fn add_aggregate(
 /// SQLite's sqlite3WindowLink. `windows` is `None` in a clause that cannot
 /// call a window function (SQLite's NC_AllowWin is not set). Does nothing
 /// when `expr` is not a call of a known window or aggregate function.
-pub(crate) fn link_window_function(
+pub(super) fn link_window_function(
     windows: Option<&mut Vec<Window>>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
     resolver: &Resolver,
@@ -482,7 +482,7 @@ fn add_aggregate_if_not_exists(
     args: &[Box<Expr>],
     distinctness: Distinctness,
     func: AggFunc,
-    filter_expr: Option<ast::Expr>,
+    filter_expr: Option<Box<ast::Expr>>,
 ) -> Result<()> {
     if distinctness.is_distinct() && args.len() != 1 {
         crate::bail_parse_error!("DISTINCT aggregate functions must have exactly one argument");
@@ -491,6 +491,12 @@ fn add_aggregate_if_not_exists(
         .iter()
         .all(|a| !exprs_are_equivalent(&a.original_expr, expr))
     {
+        // Most queries have one aggregate, and an Aggregate is large. The
+        // first push to a Vec makes room for 4 entries, so the first
+        // aggregate gets room for itself only, as in SQLite's AggInfo.
+        if aggs.capacity() == 0 {
+            aggs.reserve_exact(1);
+        }
         aggs.push(Aggregate::new(func, args, expr, distinctness, filter_expr));
     }
     Ok(())
@@ -579,13 +585,13 @@ fn build_ordered_set_aggregate(
 }
 
 #[turso_macros::trace_stack]
-pub fn parse_where(
+pub(super) fn parse_where(
     where_clause: Option<Box<Expr>>,
     table_references: &mut TableReferences,
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &crate::sync::Arc<crate::Connection>,
 ) -> Result<()> {
     if let Some(mut where_expr) = where_clause {
@@ -600,7 +606,7 @@ pub fn parse_where(
             Some(table_references),
             scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
         break_predicate_at_and_boundaries(*where_expr, out_where_clause);
@@ -616,13 +622,13 @@ pub fn parse_where(
 ///
 /// Like SQLite, a term of an outer join, or of any join in a FROM clause that
 /// has a RIGHT or FULL join, cannot name a table to the right of its join.
-pub(crate) fn bind_join_conditions(
+pub(super) fn bind_join_conditions(
     where_terms: &mut [WhereTerm],
     table_references: &mut TableReferences,
     aliases: &[ResultSetColumn],
     scope: &BindScope,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
@@ -682,7 +688,7 @@ pub(crate) fn bind_join_conditions(
             Some(table_references),
             &term_scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
         if join.is_outer() || has_right_or_full_join {
@@ -701,7 +707,10 @@ pub(crate) fn bind_join_conditions(
     Ok(())
 }
 
-pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -> Result<()> {
+pub(super) fn rewrite_between_exprs(
+    expr: &mut Expr,
+    resolver: Option<&Resolver<'_>>,
+) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut Expr| -> Result<WalkControl> {
         if let Expr::Between {
             lhs,
@@ -790,7 +799,7 @@ fn is_literal_between_bound(expr: &Expr) -> bool {
   For expressions not referencing any tables (e.g. constants), this is before the main loop is
   opened, because they do not need any table data.
 */
-pub fn determine_where_to_eval_term(
+pub(super) fn determine_where_to_eval_term(
     term: &WhereTerm,
     join_order: &[JoinOrderMember],
     subqueries: &[NonFromClauseSubquery],
@@ -894,14 +903,14 @@ pub fn determine_where_to_eval_term(
 /// the [TableMask] refers to the index of the table in the original join order, not the internal ID.
 /// This is simply because we want to represent the tables as a contiguous set of bits, and the internal ID
 /// might not be contiguous after e.g. subquery unnesting or other transformations.
-pub type TableMask = BitSet;
+pub(super) type TableMask = BitSet;
 
 /// Returns a [TableMask] representing the tables referenced in the given expression.
 ///
 /// This includes outer references from subqueries, even if the subquery plan has
 /// already been consumed, by relying on the cached outer reference ids.
 /// Used in the optimizer for constraint analysis.
-pub fn table_mask_from_expr(
+pub(super) fn table_mask_from_expr(
     top_level_expr: &Expr,
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
@@ -1023,7 +1032,7 @@ fn for_each_outer_read_id(
     Ok(())
 }
 
-pub fn expr_reads_an_outer_query(
+pub(super) fn expr_reads_an_outer_query(
     top_level_expr: &Expr,
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
@@ -1072,7 +1081,7 @@ pub fn expr_reads_an_outer_query(
 /// When a referenced table is not found in `join_order`, we check if it's a hash-join
 /// build table and map the condition to the probe loop where its rows are produced.
 /// Subquery references are also respected, even after their plans are consumed.
-pub fn determine_where_to_eval_expr(
+fn determine_where_to_eval_expr(
     top_level_expr: &Expr,
     join_order: &[JoinOrderMember],
     subqueries: &[NonFromClauseSubquery],
@@ -1145,13 +1154,13 @@ fn loop_index_for_table_row(
 
 /// Binds the table-function arguments and adds them to `out_where_clause`.
 /// `scope` is the scope of a WHERE term of the query.
-pub(crate) fn append_vtab_predicates_to_where_clause(
+pub(super) fn append_vtab_predicates_to_where_clause(
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_earlier_tables = resolver
@@ -1180,7 +1189,7 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
             Some(table_references),
             &argument_scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
 
@@ -1237,14 +1246,35 @@ fn vtab_predicate_table_id(expr: &Expr) -> Option<TableInternalId> {
 
 /// Splits `predicate` at its top-level ANDs and adds the parts to
 /// `out_predicates`. The parts are moved out of `predicate`, not copied.
-pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
+pub(super) fn break_predicate_at_and_boundaries<T: From<Expr>>(
     predicate: Expr,
     out_predicates: &mut Vec<T>,
 ) {
+    // A part can be large, for example a WhereTerm is 160 bytes, and the
+    // first push to a Vec makes room for 4 parts, also for one part. Thus a
+    // split into an empty list first makes room for its parts only.
+    if out_predicates.capacity() == 0 {
+        out_predicates.reserve_exact(count_and_parts(&predicate));
+    }
+    push_and_parts(predicate, out_predicates);
+}
+
+/// The number of parts that [push_and_parts] makes of `predicate`.
+fn count_and_parts(predicate: &Expr) -> usize {
     match predicate {
         Expr::Binary(left, ast::Operator::And, right) => {
-            break_predicate_at_and_boundaries(*left, out_predicates);
-            break_predicate_at_and_boundaries(*right, out_predicates);
+            count_and_parts(left) + count_and_parts(right)
+        }
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => count_and_parts(&exprs[0]),
+        _ => 1,
+    }
+}
+
+fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
+    match predicate {
+        Expr::Binary(left, ast::Operator::And, right) => {
+            push_and_parts(*left, out_predicates);
+            push_and_parts(*right, out_predicates);
         }
         // Unwrap single-element parenthesized expressions recursively: ((expr)) -> expr.
         // This is semantically equivalent since single-element Parenthesized is purely
@@ -1252,7 +1282,7 @@ pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
         // left as-is.
         Expr::Parenthesized(mut exprs) if exprs.len() == 1 => {
             let inner = exprs.pop().expect("one expression in the parentheses");
-            break_predicate_at_and_boundaries(*inner, out_predicates);
+            push_and_parts(*inner, out_predicates);
         }
         predicate => {
             out_predicates.push(predicate.into());
@@ -1260,7 +1290,7 @@ pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
     }
 }
 
-pub fn parse_row_id<F>(
+pub(super) fn parse_row_id<F>(
     column_name: &str,
     table_id: TableInternalId,
     fn_check: F,
@@ -1286,11 +1316,11 @@ where
 
 #[allow(clippy::type_complexity)]
 #[turso_macros::trace_stack]
-pub fn parse_limit(
+pub(super) fn parse_limit(
     mut limit: Limit,
     scope: &BindScope,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
     // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
@@ -1304,7 +1334,7 @@ pub fn parse_limit(
     // (transformLimitClause). A typed LIMIT keeps the type of its expression
     // here. The counter holds a 64-bit integer, so the value is the same.
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
-        bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
+        bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))
 }

@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 /// table name. Version 1 is the interpreter layout released on `main`;
 /// version 2 is the VDBE-maintained operator-DAG layout developed on this
 /// branch. Bump this only after a layout has shipped or been shared.
-pub const DBSP_CIRCUIT_VERSION: u32 = 2;
+pub(crate) const DBSP_CIRCUIT_VERSION: u32 = 2;
 
 pub(crate) fn dbsp_version_marker_table_name(view_name: &str) -> String {
     format!(
@@ -82,7 +82,7 @@ pub(crate) fn state_table_belongs_to_view(table_name: &str, view_name: &str) -> 
 
 /// The automatic primary-key index of a view's internal state table, derived
 /// from the state table's PRIMARY KEY (the group columns).
-pub fn create_dbsp_state_index(
+pub(crate) fn create_dbsp_state_index(
     root_page: i64,
     state_table: &BTreeTable,
 ) -> Result<crate::schema::Index> {
@@ -93,7 +93,7 @@ pub fn create_dbsp_state_index(
         let pos_in_table = state_table
             .columns()
             .iter()
-            .position(|c| c.name.as_deref() == Some(name.as_str()))
+            .position(|c| c.name == *name)
             .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "state table {} primary key column {name} not found",
@@ -141,7 +141,7 @@ pub(crate) struct ChangeEvent {
     pub(crate) table_id: TableChangeId,
     pub(crate) rowid: i64,
     pub(crate) values: crate::alloc::Vec<Value>,
-    pub(crate) weight: isize,
+    pub(super) weight: isize,
 }
 
 #[derive(Debug)]
@@ -158,7 +158,7 @@ pub(crate) struct SpillSegment {
     /// Stable table identities present in this segment. Individual event
     /// identities spill with their row images; only this segment-level routing
     /// index stays resident.
-    pub(crate) table_ids: Arc<HashSet<TableChangeId>>,
+    pub(super) table_ids: Arc<HashSet<TableChangeId>>,
     /// Number of events in this segment.
     pub(crate) rows: usize,
 }
@@ -168,13 +168,13 @@ pub(crate) struct SpillSegment {
 #[derive(Clone)]
 pub(crate) struct CapturedDelta {
     pub(crate) file: Option<Arc<dyn File>>,
-    pub(crate) spilled: Vec<SpillSegment>,
-    pub(crate) tail: Arc<Vec<ChangeEvent>>,
+    pub(super) spilled: Vec<SpillSegment>,
+    pub(super) tail: Arc<Vec<ChangeEvent>>,
     pub(crate) table_id: Option<TableChangeId>,
 }
 
 impl CapturedDelta {
-    pub(crate) fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             file: None,
             spilled: Vec::new(),
@@ -522,7 +522,7 @@ impl TransactionChanges {
     }
 
     /// Construct a lightweight handle over this transaction's shared log.
-    pub fn view_subscription(&self, view_name: &str) -> Arc<ViewChangeSubscription> {
+    fn view_subscription(&self, view_name: &str) -> Arc<ViewChangeSubscription> {
         Arc::new(ViewChangeSubscription::new(
             view_name.to_string(),
             self.log().clone(),
@@ -570,14 +570,14 @@ impl TransactionChanges {
     /// their direct subscription length: a downstream view has no direct
     /// delta until its upstream view is maintained, but a read must still
     /// drive the dependency-ordered maintenance batch inside the transaction.
-    pub fn change_revision(&self) -> u64 {
+    pub(super) fn change_revision(&self) -> u64 {
         self.change_log
             .get()
             .map_or(0, |change_log| *change_log.revision.lock())
     }
 
     /// Get all views subscribed to the transaction stream.
-    pub fn get_view_names(&self) -> Result<crate::alloc::Vec<String>> {
+    pub(crate) fn get_view_names(&self) -> Result<crate::alloc::Vec<String>> {
         let Some(change_log) = self.change_log.get() else {
             return Ok(crate::alloc::vec![]);
         };
@@ -608,7 +608,7 @@ impl TransactionChanges {
 
     /// Record a deletion once and subscribe every dependent view. See
     /// `insert` for the return value.
-    pub fn delete(
+    pub(crate) fn delete(
         &self,
         table: &BTreeTable,
         view_names: &[String],
@@ -626,7 +626,7 @@ impl TransactionChanges {
     /// dependent view. Materialized-view records use their trailing physical
     /// multiplicity as this logical weight. See `insert` for the return
     /// value.
-    pub fn change(
+    pub(crate) fn change(
         &self,
         table: &BTreeTable,
         view_names: &[String],
@@ -646,7 +646,7 @@ impl TransactionChanges {
 
     /// Wait for a spill that `insert`/`delete`/`change` started. The caller
     /// must not record another change until this returns `Done`.
-    pub fn finish_spill(&self) -> Result<IOResult<()>> {
+    pub(crate) fn finish_spill(&self) -> Result<IOResult<()>> {
         match self.change_log.get() {
             Some(change_log) => change_log.finish_pending_spill(),
             None => Ok(IOResult::Done(())),
@@ -714,10 +714,10 @@ impl crate::Connection {
 pub struct IncrementalView {
     name: String,
     // The SELECT statement that defines how to transform input data
-    pub select_stmt: ast::Select,
+    pub(crate) select_stmt: ast::Select,
 
     // The view's column schema with table relationships
-    pub column_schema: ViewColumnSchema,
+    pub(crate) column_schema: ViewColumnSchema,
     // Root page of the btree storing the materialized state (0 for unmaterialized)
     root_page: i64,
 }
@@ -727,7 +727,7 @@ crate::assert::assert_send_sync!(IncrementalView);
 impl IncrementalView {
     /// Builds the view from its `CREATE MATERIALIZED VIEW` text. `namespace`
     /// is the namespace the view is in, where its unqualified names resolve.
-    pub fn from_sql(
+    pub(crate) fn from_sql(
         dialect: &dyn crate::dialect::Dialect,
         sql: &str,
         schema: &Schema,
@@ -763,7 +763,7 @@ impl IncrementalView {
     }
 
     /// Get the root page for this materialized view's btree
-    pub fn get_root_page(&self) -> i64 {
+    pub(crate) fn get_root_page(&self) -> i64 {
         self.root_page
     }
 }
@@ -1081,7 +1081,7 @@ mod tests {
         // Create customers table
         let columns = vec![
             SchemaColumn::new(
-                Some("id".to_string()),
+                "id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1092,7 +1092,7 @@ mod tests {
                     ..Default::default()
                 },
             ),
-            SchemaColumn::new_default_text(Some("name".to_string()), "TEXT".to_string(), None),
+            SchemaColumn::new_default_text("name".to_string(), "TEXT".to_string(), None),
         ];
         let customers_table = BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
@@ -1110,7 +1110,7 @@ mod tests {
         // Create orders table
         let columns = vec![
             SchemaColumn::new(
-                Some("id".to_string()),
+                "id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1122,7 +1122,7 @@ mod tests {
                 },
             ),
             SchemaColumn::new(
-                Some("customer_id".to_string()),
+                "customer_id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1130,11 +1130,7 @@ mod tests {
                 None,
                 ColDef::default(),
             ),
-            SchemaColumn::new_default_integer(
-                Some("total".to_string()),
-                "INTEGER".to_string(),
-                None,
-            ),
+            SchemaColumn::new_default_integer("total".to_string(), "INTEGER".to_string(), None),
         ];
         let orders_table = BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
@@ -1152,7 +1148,7 @@ mod tests {
         // Create products table
         let columns = vec![
             SchemaColumn::new(
-                Some("id".to_string()),
+                "id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1163,9 +1159,9 @@ mod tests {
                     ..Default::default()
                 },
             ),
-            SchemaColumn::new_default_text(Some("name".to_string()), "TEXT".to_string(), None),
+            SchemaColumn::new_default_text("name".to_string(), "TEXT".to_string(), None),
             SchemaColumn::new(
-                Some("price".to_string()),
+                "price".to_string(),
                 "REAL".to_string(),
                 None,
                 None,
@@ -1190,7 +1186,7 @@ mod tests {
         // Create logs table - without a rowid alias (no INTEGER PRIMARY KEY)
         let columns = vec![
             SchemaColumn::new(
-                Some("message".to_string()),
+                "message".to_string(),
                 "TEXT".to_string(),
                 None,
                 None,
@@ -1198,16 +1194,8 @@ mod tests {
                 None,
                 ColDef::default(),
             ),
-            SchemaColumn::new_default_integer(
-                Some("level".to_string()),
-                "INTEGER".to_string(),
-                None,
-            ),
-            SchemaColumn::new_default_integer(
-                Some("timestamp".to_string()),
-                "INTEGER".to_string(),
-                None,
-            ),
+            SchemaColumn::new_default_integer("level".to_string(), "INTEGER".to_string(), None),
+            SchemaColumn::new_default_integer("timestamp".to_string(), "INTEGER".to_string(), None),
         ];
         // logs has no primary key (no rowid alias) but does have an implicit rowid.
         let logs_table = BTreeTable::new(

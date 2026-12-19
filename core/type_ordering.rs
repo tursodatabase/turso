@@ -48,7 +48,7 @@ pub struct OrderingDef {
     pub hash: fn(ValueRef, &mut dyn Hasher),
 }
 
-pub type OperandComparison = fn(ValueRef, ValueRef) -> crate::Result<Ordering>;
+type OperandComparison = fn(ValueRef, ValueRef) -> crate::Result<Ordering>;
 
 static NUMERIC_DEF: OrderingDef = OrderingDef {
     name: "numeric",
@@ -117,12 +117,12 @@ impl TypeOrdering {
     }
     /// Arrays whose elements are not texts, such as `integer[]`. An array in
     /// text form is read with numbers for its elements.
-    pub const fn array() -> Self {
+    pub(crate) const fn array() -> Self {
         Self(Kind::Defined(&ARRAY_DEF))
     }
     /// Arrays whose elements are texts, such as `text[]`. An array in text
     /// form is read with texts for its elements, so `{1}` and `{1.0}` differ.
-    pub const fn text_array() -> Self {
+    pub(crate) const fn text_array() -> Self {
         Self(Kind::Defined(&TEXT_ARRAY_DEF))
     }
     /// Arrays whose type reads text itself, such as `int2vector`.
@@ -142,7 +142,7 @@ impl TypeOrdering {
     /// Whether a comparison under this order takes its operands as they are,
     /// without converting them to the affinity of the column. The labels of
     /// an enum type are texts that can look like numbers.
-    pub const fn compares_operands_unconverted(&self) -> bool {
+    pub(crate) const fn compares_operands_unconverted(&self) -> bool {
         matches!(self.0, Kind::Ranked(_))
     }
 
@@ -155,14 +155,14 @@ impl TypeOrdering {
     }
 
     /// Whether the order reads a text operand itself.
-    pub const fn reads_text_operands(&self) -> bool {
+    pub(crate) const fn reads_text_operands(&self) -> bool {
         match &self.0 {
             Kind::Defined(def) => def.reads_text_operands,
             Kind::Ranked(_) => false,
         }
     }
 
-    pub fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
+    pub(crate) fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
         match &self.0 {
             Kind::Defined(def) => (def.compare)(left, right),
             Kind::Ranked(ranked) => ranked.compare(left, right),
@@ -173,7 +173,11 @@ impl TypeOrdering {
     /// Unlike [Self::compare], it fails when a numeric is compared with a
     /// value that is not a number, as in PostgreSQL. The other orders never
     /// fail.
-    pub fn compare_operands(&self, left: ValueRef, right: ValueRef) -> crate::Result<Ordering> {
+    pub(crate) fn compare_operands(
+        &self,
+        left: ValueRef,
+        right: ValueRef,
+    ) -> crate::Result<Ordering> {
         match &self.0 {
             Kind::Defined(OrderingDef {
                 compare_operands: Some(compare),
@@ -198,7 +202,7 @@ impl TypeOrdering {
     }
 
     /// Fails for a stored value that the type cannot read and so cannot order.
-    pub fn check_stored(&self, value: ValueRef) -> crate::Result<()> {
+    pub(crate) fn check_stored(&self, value: ValueRef) -> crate::Result<()> {
         if *self == Self::numeric() {
             numeric_check_stored(value)
         } else {

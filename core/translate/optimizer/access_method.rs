@@ -8,11 +8,8 @@ use crate::ast::{self, SortOrder, TableInternalId};
 use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
 use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::translate::collate::comparison_collation;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    as_binary_components, do_comparison_affinity, walk_expr, WalkControl,
-};
+use crate::translate::expr::{comparison_of, do_comparison_affinity, walk_expr, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::optimizer::constraints::{
     convert_to_vtab_constraint, ordered_ephemeral_key_columns, partial_index,
@@ -59,18 +56,18 @@ use crate::translate::planner::TableMask;
 /// Represents a way to access a table.
 pub struct AccessMethod {
     /// The estimated page and CPU work for this path.
-    pub cost: Cost,
+    pub(super) cost: Cost,
     /// Estimated rows produced per outer row before applying remaining filters.
-    pub estimated_rows_per_outer_row: f64,
+    pub(super) estimated_rows_per_outer_row: f64,
     /// WHERE-term indices already accounted for by this access path's row estimate.
-    pub consumed_where_terms: BitSet<usize>,
+    pub(super) consumed_where_terms: BitSet<usize>,
     /// Table-type specific access method details.
     pub params: AccessMethodParams,
 }
 
 /// Table‑specific details of how an [`AccessMethod`] operates.
 #[derive(Debug, Clone)]
-pub enum AccessMethodParams {
+pub(crate) enum AccessMethodParams {
     BTreeTable {
         /// The direction of iteration for the access method.
         /// Typically this is backwards only if it helps satisfy an [OrderTarget].
@@ -159,20 +156,20 @@ pub struct VirtualTableAccess {
     pub idx_str: Option<String>,
     /// Constraint descriptors passed to the virtual table’s `filter` method.
     /// Each corresponds to a column/operator pair from the WHERE clause.
-    pub constraints: Vec<ConstraintInfo>,
+    pub(super) constraints: Vec<ConstraintInfo>,
     /// Information returned by the virtual table's `best_index` method
     /// describing how each constraint will be used.
-    pub constraint_usages: Vec<ConstraintUsage>,
+    pub(super) constraint_usages: Vec<ConstraintUsage>,
 }
 
 /// Result of generic btree candidate selection before it is wrapped into a full
 /// [`AccessMethod`].
 pub(super) struct ChosenBtreeCandidate {
-    pub(super) iter_dir: IterationDirection,
+    iter_dir: IterationDirection,
     pub(super) index: Option<Arc<Index>>,
     pub(super) constraint_refs: SmallVec<[RangeConstraintRef; 2]>,
-    pub(super) base_row_count: RowCountEstimate,
-    pub(super) cost: Cost,
+    base_row_count: RowCountEstimate,
+    cost: Cost,
 }
 
 impl ChosenBtreeCandidate {
@@ -239,26 +236,26 @@ fn unique_key_order_needs_no_lookup(
 
 /// The inputs of the search for the best access method of one table at one
 /// place in a join order.
-pub(crate) struct AccessMethodSearch<'a, 'p> {
-    pub planning_context: &'a JoinPlanningContext<'p>,
+pub(super) struct AccessMethodSearch<'a, 'p> {
+    pub(super) planning_context: &'a JoinPlanningContext<'p>,
     /// The table to read. It is the last table of `join_order`.
-    pub rhs_table: &'a JoinedTable,
+    pub(super) rhs_table: &'a JoinedTable,
     /// The constraints of `rhs_table`. They give positions in the WHERE terms
     /// of `planning_context`.
-    pub rhs_constraints: &'a TableConstraints,
+    pub(super) rhs_constraints: &'a TableConstraints,
     /// The tables joined before `rhs_table`.
-    pub lhs_mask: &'a TableMask,
+    pub(super) lhs_mask: &'a TableMask,
     /// The join order up to `rhs_table`.
-    pub join_order: &'a [JoinOrderMember],
+    pub(super) join_order: &'a [JoinOrderMember],
     /// The WHERE terms that can run after `rhs_table` and not before it, each
     /// with its number of steps.
-    pub ready_where: &'a [(usize, usize)],
+    pub(super) ready_where: &'a [(usize, usize)],
     /// The number of rows that the tables of `lhs_mask` give.
-    pub input_cardinality: f64,
-    pub table_rows: TableRows,
+    pub(super) input_cardinality: f64,
+    pub(super) table_rows: TableRows,
     /// The parts of the multi-index planning that the join order search keeps
     /// for `rhs_table`, or `None` to do them again.
-    pub multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
+    pub(super) multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
 }
 
 impl AccessMethodSearch<'_, '_> {
@@ -306,8 +303,11 @@ impl AccessMethodSearch<'_, '_> {
         // so the forced index candidate always wins.
         let has_rowid_candidate = rhs_constraints.candidates.iter().any(|c| c.index.is_none());
         let mut has_valid_candidate = false;
-        let mut best_cost = if has_rowid_candidate {
-            estimate_cost_for_scan_or_seek(
+        // The candidates are compared by their cost plus their IN filter
+        // cost. A candidate keeps only its cost: the caller adds the work of
+        // all the WHERE terms that it leaves as filters, the IN terms too.
+        let (scan_cost, mut best_cost) = if has_rowid_candidate {
+            let scan_cost = estimate_cost_for_scan_or_seek(
                 None,
                 &[],
                 &[],
@@ -316,12 +316,20 @@ impl AccessMethodSearch<'_, '_> {
                 false,
                 params,
                 None,
-            )
+            );
+            let filter_cost = in_filter_cost(
+                &rhs_constraints.constraints,
+                &[],
+                lhs_mask,
+                input_cardinality * *table_rows.rows,
+                params,
+            );
+            (scan_cost, scan_cost + filter_cost)
         } else {
-            Cost(f64::MAX)
+            (Cost(f64::MAX), Cost(f64::MAX))
         };
         *best_choice = ChosenBtreeCandidate {
-            cost: best_cost,
+            cost: scan_cost,
             ..ChosenBtreeCandidate::table_scan(table_rows.rows)
         };
         // The residual selectivity of the best candidate. Only a tie of costs
@@ -340,7 +348,21 @@ impl AccessMethodSearch<'_, '_> {
         let mut usable_constraint_refs = SmallVec::new();
         // Estimate cost for each candidate index (including the rowid index) and
         // keep the best candidate.
-        for candidate in rhs_constraints.candidates.iter() {
+        //
+        // The search also tries each index with its key cut before the first
+        // IN column, as SQLite tries an index with each key length. The cost
+        // of each candidate counts the IN terms that it leaves as filters.
+        // When the rows of the key before the IN column are few, one seek and
+        // a filter cost less than a seek for each IN value. The cut key can
+        // also give an order that the IN loop cannot give, for example a DESC
+        // order on the IN column.
+        let candidates = rhs_constraints.candidates.iter().flat_map(|candidate| {
+            // `None` is the full key. `Some(n)` cuts the key before its IN
+            // column number `n`, counted from 0.
+            [None, Some(0)].map(move |cut| (candidate, cut))
+        });
+        let mut full_key_is_ordered = false;
+        for (candidate, cut) in candidates {
             usable_constraint_refs.clear();
             fill_usable_constraints_for_lhs_mask(
                 &rhs_constraints.constraints,
@@ -349,6 +371,34 @@ impl AccessMethodSearch<'_, '_> {
                 rhs_table_idx,
                 &mut usable_constraint_refs,
             );
+            if let Some(nth_in_key) = cut {
+                // Without ANALYZE stats, the row count of the key before the
+                // IN column is a guess, and the costs cannot show which key
+                // reads fewer rows. Then a seek for each IN value has the
+                // better worst case, and the cut key is tried only for an
+                // order that the full key cannot give. SQLite also keeps the
+                // IN column in the key without stats.
+                let has_stats = candidate.index.as_ref().is_some_and(|index| {
+                    analyze_stats
+                        .table_stats(rhs_table.namespace.id, rhs_table.table.name())
+                        .and_then(|table_stats| table_stats.index_stat(&index.name))
+                        .is_some()
+                });
+                let for_order = maybe_order_target.is_some() && !full_key_is_ordered;
+                if !has_stats && !for_order {
+                    continue;
+                }
+                let Some(cut_pos) = usable_constraint_refs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cref)| cref.is_in_key())
+                    .map(|(pos, _)| pos)
+                    .nth(nth_in_key)
+                else {
+                    continue;
+                };
+                usable_constraint_refs.truncate(cut_pos);
+            }
             // The unmatched-row pass reads expressions from the table cursor after
             // a full index scan ends. An expression-index cursor cannot supply
             // values to that pass. A constrained seek remains safe because the
@@ -442,6 +492,9 @@ impl AccessMethodSearch<'_, '_> {
                     (IterationDirection::Forwards, false, Cost(0.0))
                 };
 
+            if cut.is_none() {
+                full_key_is_ordered = is_index_ordered;
+            }
             if index_info.is_none() && !is_index_ordered {
                 continue;
             }
@@ -501,6 +554,24 @@ impl AccessMethodSearch<'_, '_> {
                     Some(&analyze_ctx),
                 ),
             };
+            let rows_read = match index_info {
+                Some(index_info) if !usable_constraint_refs.is_empty() => estimate_rows_per_seek(
+                    index_info,
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    candidate_base_row_count,
+                    Some(&analyze_ctx),
+                ),
+                _ => *candidate_base_row_count,
+            };
+            let ranked_cost = cost
+                + in_filter_cost(
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    lhs_mask,
+                    input_cardinality * rows_read,
+                    params,
+                );
 
             // Only apply the order bonus when this candidate satisfies order but
             // the current best does not. When both satisfy order, switching saves
@@ -511,8 +582,8 @@ impl AccessMethodSearch<'_, '_> {
                 Cost(0.0)
             };
             let adjusted_best = best_cost + effective_bonus;
-            let is_cheaper = cost < adjusted_best;
-            let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
+            let is_cheaper = ranked_cost < adjusted_best;
+            let costs_equal = (ranked_cost.0 - adjusted_best.0).abs() < 1e-9;
             // The adjusted output only breaks a tie of costs. Most candidates cost
             // more than the best one, and they do not need it.
             if !is_cheaper && !costs_equal {
@@ -542,7 +613,7 @@ impl AccessMethodSearch<'_, '_> {
                     continue;
                 }
             };
-            best_cost = cost;
+            best_cost = ranked_cost;
             best_is_ordered = is_index_ordered;
             *best_choice = ChosenBtreeCandidate {
                 iter_dir,
@@ -640,6 +711,7 @@ impl AccessMethodSearch<'_, '_> {
                 let ConstraintOperator::In {
                     not,
                     estimated_values,
+                    ..
                 } = constraint.operator
                 else {
                     continue;
@@ -752,7 +824,7 @@ impl AccessMethodSearch<'_, '_> {
     }
 
     /// Return the best [AccessMethod] for a given join order.
-    pub fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
+    pub(super) fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
         match &self.rhs_table.table {
             Table::BTree(_) => self.find_best_access_method_for_btree(),
             Table::Virtual(vtab) => self.find_best_access_method_for_vtab(vtab),
@@ -1247,6 +1319,52 @@ pub(super) fn has_in_seek_constraint(constraints: &TableConstraints) -> bool {
         .any(|c| matches!(c.operator, ConstraintOperator::In { not: false, .. }))
 }
 
+/// The cost to test, on `rows_read` rows, the IN list terms that the seek key
+/// `usable_constraint_refs` does not use. The test of an IN list compares the
+/// value with each IN value in turn.
+///
+/// The candidate search compares candidates without the work of the terms
+/// that they leave as filters. An IN list is the term with the most work, and
+/// a candidate with the IN column in its seek key does no such work. Without
+/// this cost, a key without the IN column, or a table scan, looks cheaper than
+/// it is.
+fn in_filter_cost(
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    lhs_mask: &TableMask,
+    rows_read: f64,
+    params: &CostModelParams,
+) -> Cost {
+    let key_terms = || {
+        usable_constraint_refs
+            .iter()
+            .filter_map(|cref| cref.eq.as_ref())
+            .map(|eq| constraints[eq.constraint_pos].where_clause_pos.0)
+    };
+    let mut filter_terms: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut steps = 0.0;
+    for constraint in constraints {
+        let ConstraintOperator::In {
+            not: false,
+            estimated_values,
+            ..
+        } = constraint.operator
+        else {
+            continue;
+        };
+        let term = constraint.where_clause_pos.0;
+        if !lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
+            || filter_terms.contains(&term)
+            || key_terms().any(|key_term| key_term == term)
+        {
+            continue;
+        }
+        filter_terms.push(term);
+        steps += estimated_values.max(1.0);
+    }
+    Cost(rows_read * steps * params.cpu_cost_per_where_step)
+}
+
 /// Add the cost of ready `WHERE` conditions.
 fn cost_with_where_work(
     method: &AccessMethod,
@@ -1372,12 +1490,12 @@ pub(super) fn tables_in_hashable_equal_test(
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
 ) -> Result<Option<(TableInternalId, TableInternalId)>> {
-    let Ok(Some((left, operator, right))) = as_binary_components(expr) else {
+    let Ok(Some(comparison)) = comparison_of(expr) else {
         return Ok(None);
     };
-    if !matches!(operator.as_ast_operator(), Some(ast::Operator::Equals)) {
+    let Some((left, right)) = comparison.equality_operands() else {
         return Ok(None);
-    }
+    };
     let (Some(left_table), Some(right_table)) = (one_table_in_expr(left), one_table_in_expr(right))
     else {
         return Ok(None);
@@ -1397,7 +1515,14 @@ pub(super) fn tables_in_hashable_equal_test(
     if !reads_only(left, left_table)? || !reads_only(right, right_table)? {
         return Ok(None);
     }
-    if !comparison_collation(left, right, &ExprContext::new(Some(tables), resolver))?.can_hash() {
+    // The emitter of the hash join asks the same question, so the two agree
+    // on which terms a hash table can serve. The answer is the same for a
+    // hash table on each of the two operands.
+    let context = ExprContext::new(Some(tables), resolver);
+    if comparison
+        .hash_use(BinaryExprSide::Lhs, &context)?
+        .is_none()
+    {
         return Ok(None);
     }
     Ok(Some((left_table, right_table)))
@@ -1441,7 +1566,7 @@ fn find_hash_join_keys(
 /// - Probe phase: Looking up each probe row in the hash table (one scan of probe table)
 /// - Match phase: Visiting matching rows and scanning unmatched build rows
 /// - Memory pressure: Additional IO cost if the hash table spills to disk
-pub fn estimate_hash_join_cost(
+pub(super) fn estimate_hash_join_cost(
     build_cardinality: f64,
     probe_cardinality: f64,
     rows_visited: f64,
@@ -1493,7 +1618,7 @@ pub fn estimate_hash_join_cost(
 
 /// Try to create a hash join access method for joining two tables.
 #[expect(clippy::too_many_arguments)]
-pub fn try_hash_join_access_method(
+pub(super) fn try_hash_join_access_method(
     build_table: &JoinedTable,
     probe_table: &JoinedTable,
     build_table_idx: usize,
@@ -2260,7 +2385,7 @@ fn materialized_subquery_ephemeral_index(
         }
         index_columns
             .push_within_capacity(IndexColumn {
-                name: column.name.clone().unwrap_or_default(),
+                name: column.name.clone(),
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
@@ -2278,7 +2403,7 @@ fn materialized_subquery_ephemeral_index(
         }
         index_columns
             .push_within_capacity(IndexColumn {
-                name: column.name.clone().unwrap_or_default(),
+                name: column.name.clone(),
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
