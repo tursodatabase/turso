@@ -1044,6 +1044,24 @@ fn insn_to_row(
                 0,
                 format!("r[{value_reg}]"),
             ),
+            Insn::MakeReturningRecord {
+                start_reg,
+                count,
+                dest_reg,
+            } => (
+                "MakeRecord",
+                *start_reg as i64,
+                *count as i64,
+                *dest_reg as i64,
+                Value::build_text(""),
+                0,
+                format!(
+                    "r[{}]=mkrec(r[{}..{}])",
+                    dest_reg,
+                    start_reg,
+                    start_reg + count - 1
+                ),
+            ),
             Insn::MakeRecord {
                 start_reg,
                 count,

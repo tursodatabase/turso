@@ -12,6 +12,7 @@ use turso_core::ErrorAction;
 use turso_core::LimboError;
 use turso_core::MemoryIO;
 use turso_core::OpenFlags;
+use turso_core::SqlLimits;
 use turso_core::StatementStatusCounter;
 use turso_core::Value;
 use turso_core::IO;
@@ -819,4 +820,78 @@ fn test_spilled_hash_join_counts_the_same_on_every_probe_pass() {
         metrics.grace_partitions_processed > 0,
         "no pass went through grace: {metrics:?}"
     );
+}
+
+#[test]
+fn failed_explain_step_clears_the_previous_result_row() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a, b)").unwrap();
+    conn.execute("CREATE INDEX idx_t_a ON t(a)").unwrap();
+
+    for sql in [
+        "EXPLAIN SELECT 1",
+        "EXPLAIN QUERY PLAN SELECT * FROM t ORDER BY b",
+    ] {
+        conn.set_sql_limits(SqlLimits::new());
+        let mut sizes = Vec::new();
+        let mut stmt = conn.prepare(sql).unwrap();
+        loop {
+            match stmt.step().unwrap() {
+                StepResult::Row => {
+                    let row = stmt.row().expect("step returned a row");
+                    let mut bytes = 0u64;
+                    for value in row.get_values() {
+                        bytes += match value {
+                            Value::Numeric(_) => 8,
+                            Value::Null => 1,
+                            Value::Text(text) => text.as_str().len() as u64,
+                            Value::Blob(blob) => blob.len() as u64,
+                        };
+                    }
+                    sizes.push(bytes);
+                }
+                StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                    stmt._io().step().unwrap();
+                }
+                StepResult::Done => break,
+                other => panic!("unexpected explain step result {other:?}"),
+            }
+        }
+        let (fail_at, limit) = sizes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(index, &size)| {
+                let previous = *sizes[..index].iter().max().unwrap();
+                (size > previous).then_some((index, previous))
+            })
+            .unwrap_or_else(|| panic!("row sizes never grow: {sizes:?}"));
+        conn.set_sql_limits(SqlLimits {
+            max_value_bytes: None,
+            max_row_bytes: Some(limit as usize),
+            max_returning_bytes: None,
+        });
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut rows = 0;
+        loop {
+            match stmt.step() {
+                Ok(StepResult::Row) => {
+                    rows += 1;
+                    assert!(rows <= fail_at, "{sql}: row {rows} should not fit");
+                }
+                Ok(StepResult::IO | StepResult::Yield | StepResult::Sleep { .. }) => {
+                    stmt._io().step().unwrap();
+                }
+                Ok(StepResult::Done) => panic!("{sql}: row limit did not fail"),
+                Err(LimboError::TooBig) => {
+                    assert_eq!(rows, fail_at, "{sql}: failed at the wrong row");
+                    assert!(stmt.row().is_none(), "{sql}: stale row after failure");
+                    break;
+                }
+                Err(error) => panic!("{sql}: unexpected error {error:?}"),
+                Ok(other) => panic!("{sql}: unexpected result {other:?}"),
+            }
+        }
+    }
 }

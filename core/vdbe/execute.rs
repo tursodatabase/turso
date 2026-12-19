@@ -173,13 +173,31 @@ use crate::vdbe::vacuum::{
 
 #[cfg(feature = "json")]
 use crate::{
-    function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
-    json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
-    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
-    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
-    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
-    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
-    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
+    function::JsonFunc,
+    json,
+    json::append_dbtype_as_jsonb_bounded,
+    json::ensure_blob_arg_is_jsonb,
+    json::get_json,
+    json::is_json_valid,
+    json::json_array,
+    json::json_array_length,
+    json::json_arrow_extract,
+    json::json_arrow_shift_extract,
+    json::json_edit,
+    json::json_error_position,
+    json::json_extract,
+    json::json_from_raw_bytes_agg,
+    json::json_object,
+    json::json_patch,
+    json::json_quote,
+    json::json_remove,
+    json::json_type,
+    json::jsonb,
+    json::raw_jsonb_element_len,
+    json::Conv,
+    json::OutputVariant,
+    json::PathOperationMode,
+    vdbe::value::{lossy_utf8_string, sqlite_bytes_prefix, sqlite_text_prefix},
 };
 
 use super::{Program, ProgramState, Register};
@@ -2730,6 +2748,7 @@ pub(super) fn op_type_check(
         insn
     );
     assert!(table_reference.is_strict);
+    let limits = state.sql_limits;
     table_reference.columns().iter().enumerate().try_for_each(
         |(column_idx, col)| -> Result<(), LimboError> {
             if col.is_generated() && !check_generated {
@@ -2759,6 +2778,9 @@ pub(super) fn op_type_check(
                     }
                 }
                 StrictType::Any => {}
+            }
+            if let Register::Value(value) = reg {
+                limits.check_value(value)?;
             }
             Ok(())
         },
@@ -3575,20 +3597,33 @@ pub(super) fn op_make_record<C, P>(
     _connection: &C,
     _pager: &P,
 ) -> InsnResult {
-    load_insn!(
-        MakeRecord {
+    let (start_reg, count, dest_reg, affinity_str, returning) = match insn {
+        Insn::MakeRecord {
             start_reg,
             count,
             dest_reg,
             affinity_str,
             ..
-        },
-        insn
-    );
-
-    let start_reg = *start_reg as usize;
-    let count = *count as usize;
-    let dest_reg = *dest_reg as usize;
+        } => (
+            *start_reg as usize,
+            *count as usize,
+            *dest_reg as usize,
+            affinity_str.as_ref(),
+            false,
+        ),
+        Insn::MakeReturningRecord {
+            start_reg,
+            count,
+            dest_reg,
+        } => (
+            *start_reg as usize,
+            *count as usize,
+            *dest_reg as usize,
+            None,
+            true,
+        ),
+        _ => unreachable!("unexpected Insn {:?}", insn),
+    };
 
     if let Some(affinity_str) = affinity_str {
         if unlikely(affinity_str.len() != count) {
@@ -3602,6 +3637,15 @@ pub(super) fn op_make_record<C, P>(
         let registers = &mut *state.registers.write(start_reg..start_reg + count);
         for (register, &affinity_code) in registers.iter_mut().zip(affinity_str.as_bytes()) {
             apply_affinity_char(register, Affinity::from_char_code(affinity_code));
+        }
+    }
+
+    // Affinity conversion can turn a number into text that is longer than
+    // max_value_bytes. Validate each value before packing the record; an
+    // opaque packed record is bounded only by the record ceiling.
+    for register in &state.registers[start_reg..start_reg + count] {
+        if let Register::Value(value) = register {
+            state.sql_limits.check_value(value)?;
         }
     }
 
@@ -3627,7 +3671,23 @@ pub(super) fn op_make_record<C, P>(
             || !regs.iter().any(|register| register.get_value().is_nan()),
         "a NaN is about to be written to a record in a dialect that has no NaN"
     );
-    let record = ImmutableRecord::build_from_registers(regs, buf)?;
+    const RECORD_MAX_BYTES: usize = crate::Value::MAX_BLOB_LENGTH as usize;
+    let record_limit = if returning {
+        match state.sql_limits.returning_bytes() {
+            Some(returning_limit) => {
+                let used = usize::try_from(state.returning_bytes).unwrap_or(usize::MAX);
+                RECORD_MAX_BYTES.min(returning_limit.saturating_sub(used))
+            }
+            None => RECORD_MAX_BYTES,
+        }
+    } else {
+        RECORD_MAX_BYTES
+    };
+    let record = ImmutableRecord::build_from_registers_with_limit(regs, buf, record_limit)?;
+    if returning && state.sql_limits.returning_bytes().is_some() {
+        let bytes = u64::try_from(record.get_payload().len()).unwrap_or(u64::MAX);
+        state.returning_bytes = state.returning_bytes.checked_add(bytes).unwrap_or(u64::MAX);
+    }
     state.registers.put_record(dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -3712,8 +3772,9 @@ pub(super) fn op_blob_read(
     );
     let off = blob_reg_usize(state, *offset, "BlobRead", "offset")?;
     let amt = blob_reg_usize(state, *amount, "BlobRead", "amount")?;
-    // The callee validates (off, amt) against the value's length before sizing `out`,
-    // so a hostile amount register cannot force an allocation here.
+    // Reject a requested read larger than the limit before the callee sizes
+    // `out`; the callee still validates (off, amt) against the value length.
+    state.sql_limits.check_value_bytes(amt)?;
     let mut out: crate::ValueBlob = TursoAllocExt::new();
     match blob_btree_cursor(state, *cursor, "BlobRead")?
         .blob_read_column(*column, off, amt, &mut out)
@@ -3725,6 +3786,7 @@ pub(super) fn op_blob_read(
         }
         Err(err) => return Err(err),
     }
+    state.sql_limits.check_value_bytes(out.len())?;
     state.registers.set_value(*dest, Value::Blob(out));
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -3822,6 +3884,7 @@ pub(super) fn op_result_row(
             decode_array_register(state, *start_reg + column, element_output, connection)?;
         }
     }
+    super::check_result_row(state, *start_reg, *count).map_err(Box::new)?;
     let row = Row {
         values: &state.registers[*start_reg] as *const Register,
         count: *count,
@@ -5435,7 +5498,14 @@ fn op_transaction_inner(
                 *state.active_op_state.transaction() = OpTransactionState::BeginStatement;
             }
             OpTransactionState::BeginStatement => {
-                let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
+                // A size limit can abort a write after it has changed the
+                // table. The limits are a snapshot of the connection taken at
+                // the start of this execution, so a statement prepared before
+                // the host sets limits still sees them here. Without limits no
+                // value can exceed one, so the journal stays as SQLite opens
+                // it.
+                let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed)
+                    || (!state.sql_limits.is_unlimited() && statement_writes_db);
                 let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
                 if needs_stmt_journal {
@@ -6369,6 +6439,7 @@ pub(super) fn op_program(
                 // so we must not call it again after the loop.
                 let mut subprogram_aborted = false;
                 loop {
+                    statement.set_sql_limits(state.sql_limits);
                     let now = *state
                         .current_time
                         .get_or_insert_with(|| pager.io.current_time_wall_clock());
@@ -6624,6 +6695,7 @@ pub(super) fn op_string8(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(String8 { value, dest }, insn);
+    super::value::check_length(value.len(), state.sql_limits.value_bytes())?;
     // A register that holds text keeps its buffer: copy the string into it,
     // without first copying the string into a String that is then freed.
     match &mut *state.registers.write(*dest) {
@@ -6642,6 +6714,7 @@ pub(super) fn op_blob(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Blob { value, dest }, insn);
+    super::value::check_length(value.len(), state.sql_limits.value_bytes())?;
     state.registers.set_blob(*dest, value.clone())?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -7848,13 +7921,14 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
 ///   payload `Vec` (one push per row); the leading slots hold a running count and, for the
 ///   ordered-set aggregates, the collation / percentile fraction to use at finalize time.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::AggAccumulate)]
-fn update_agg_payload(
+fn update_agg_payload_with_limit(
     func: &AggFunc,
     arg: &Value,                // first argument
     maybe_arg2: Option<&Value>, // for GroupConcat/StringAgg, JsonGroupObject/JsonbGroupObject,
     payload: &mut crate::alloc::Vec<Value>,
     collation: &CollationSeq,
     counts_infinite_inputs: bool,
+    limit: usize,
 ) -> Result<()> {
     match func {
         AggFunc::Count => {
@@ -8086,7 +8160,7 @@ fn update_agg_payload(
             };
             if first_term {
                 let mut rendered = Value::build_text(String::new());
-                rendered.exec_group_concat(delimiter)?;
+                rendered.exec_group_concat_with_limit(delimiter, limit)?;
                 let Value::Text(rendered) = rendered else {
                     unreachable!("GroupConcat rendering target is Text");
                 };
@@ -8097,7 +8171,7 @@ fn update_agg_payload(
                     Value::Text(text) => text.as_str().len(),
                     _ => unreachable!("GroupConcat accumulator is Text after initialization"),
                 };
-                acc.exec_group_concat(delimiter)?;
+                acc.exec_group_concat_with_limit(delimiter, limit)?;
                 let after_separator = match acc {
                     Value::Text(text) => text.as_str().len(),
                     _ => unreachable!("GroupConcat accumulator is Text after its first value"),
@@ -8126,7 +8200,7 @@ fn update_agg_payload(
                     separator_lengths.extend_from_slice(&separator_len.to_be_bytes());
                 }
             }
-            acc.exec_group_concat(arg)?;
+            acc.exec_group_concat_with_limit(arg, limit)?;
             *count = count.checked_add(1).or_overflow()?;
         }
         AggFunc::External(_) => {
@@ -8146,8 +8220,22 @@ fn update_agg_payload(
             };
             // SQLite skips rows whose object label is SQL NULL. A NULL value is
             // still encoded as JSON null, so only the key is filtered here.
-            let Some(label) = arg.cast_text_ref() else {
+            if matches!(arg, Value::Null) {
                 return Ok(());
+            }
+            let label_len = match arg {
+                Value::Text(text) => {
+                    jsonb::string_literal_element_len(sqlite_text_prefix(text.as_str()))
+                }
+                Value::Blob(blob) => {
+                    jsonb::lossy_string_literal_element_len(sqlite_bytes_prefix(blob))
+                }
+                other => {
+                    let Some(label) = other.cast_text_ref() else {
+                        return Ok(());
+                    };
+                    jsonb::string_literal_element_len(sqlite_text_prefix(&label))
+                }
             };
             ensure_blob_arg_is_jsonb(value.as_value_ref())?;
             let Value::Blob(vec) = &mut payload[0] else {
@@ -8160,6 +8248,13 @@ fn update_agg_payload(
             // fails, the payload goes back to its length before the row.
             let len = vec.len();
             let appended = (|| {
+                let header_len = usize::from(vec.is_empty());
+                let total = vec
+                    .len()
+                    .checked_add(header_len)
+                    .and_then(|len| len.checked_add(label_len))
+                    .ok_or(LimboError::TooBig)?;
+                super::value::check_length(total, limit)?;
                 if vec.is_empty() {
                     vec.try_reserve(1)?;
                     // bits for obj header
@@ -8167,8 +8262,20 @@ fn update_agg_payload(
                 }
                 // Like jsonObjectStep in SQLite, the label is the text of the
                 // value up to its first NUL, while json_object() keeps the NUL.
-                jsonb::append_string_literal(vec, sqlite_text_prefix(&label))?;
-                append_dbtype_as_jsonb(vec, value.as_value_ref(), Conv::NotStrict)
+                match arg {
+                    Value::Text(text) => {
+                        jsonb::append_string_literal(vec, sqlite_text_prefix(text.as_str()))?;
+                    }
+                    Value::Blob(blob) => {
+                        let label = lossy_utf8_string(sqlite_bytes_prefix(blob))?;
+                        jsonb::append_string_literal(vec, &label)?;
+                    }
+                    other => {
+                        let label = other.cast_text_ref().expect("non-NULL label");
+                        jsonb::append_string_literal(vec, sqlite_text_prefix(&label))?;
+                    }
+                }
+                append_dbtype_as_jsonb_bounded(vec, value.as_value_ref(), Conv::NotStrict, limit)
             })();
             if appended.is_err() {
                 vec.truncate(len);
@@ -8224,7 +8331,7 @@ fn update_agg_payload(
                     vec.try_reserve(1)?;
                     vec.push(11); // bits for array header
                 }
-                append_dbtype_as_jsonb(vec, arg.as_value_ref(), Conv::NotStrict)
+                append_dbtype_as_jsonb_bounded(vec, arg.as_value_ref(), Conv::NotStrict, limit)
             })();
             if appended.is_err() {
                 vec.truncate(len);
@@ -10025,6 +10132,7 @@ fn op_agg_step_slow(
                     Some(arg2_slot.get_value()),
                     collation,
                     connection,
+                    state.sql_limits.value_bytes(),
                 )?;
             } else {
                 let maybe_arg2 = match arg2_reg {
@@ -10050,6 +10158,7 @@ fn op_agg_step_slow(
                     maybe_arg2.as_ref(),
                     collation,
                     connection,
+                    state.sql_limits.value_bytes(),
                 )?;
             }
         }
@@ -10062,6 +10171,7 @@ fn op_agg_step_slow(
 /// Steps the builtin aggregate in `acc_slot`, register `acc_reg`, with the
 /// value of `arg_reg`, and with `arg2` for an aggregate with a second
 /// argument. The connection supplies the dialect rules for this aggregate.
+#[expect(clippy::too_many_arguments)]
 fn step_builtin_agg(
     func: &AggFunc,
     arg_reg: &Register,
@@ -10070,6 +10180,7 @@ fn step_builtin_agg(
     arg2: Option<&Value>,
     collation: &CollationSeq,
     connection: &Connection,
+    limit: usize,
 ) -> Result<()> {
     let arg = arg_reg.get_value();
     let Register::Aggregate(agg) = acc_slot else {
@@ -10077,7 +10188,7 @@ fn step_builtin_agg(
             "AggStep: register {acc_reg} does not hold an aggregate accumulator"
         )));
     };
-    update_agg_payload(
+    update_agg_payload_with_limit(
         func,
         arg,
         arg2,
@@ -10085,6 +10196,7 @@ fn step_builtin_agg(
         collation,
         matches!(func, AggFunc::Sum | AggFunc::Total | AggFunc::Avg)
             && connection.dialect_ref().sum_counts_infinite_inputs(),
+        limit,
     )
 }
 
@@ -10133,7 +10245,7 @@ pub(super) fn op_agg_final(
             let result = ext_func.finalize_aggregate(&mut state.registers.write(acc_reg));
             result
         });
-        value.check_length_limit()?;
+        value.check_value_limit(&state.sql_limits)?;
         state.registers.set_value(dest_reg, value);
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
@@ -10163,7 +10275,7 @@ pub(super) fn op_agg_final(
                     )?,
                 },
             };
-            value.check_length_limit()?;
+            value.check_value_limit(&state.sql_limits)?;
             drop(accumulator);
             if acc_reg == dest_reg {
                 let accumulator =
@@ -10997,6 +11109,7 @@ pub(super) fn op_function(
             let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
             let context = ScalarFuncContext {
                 connection,
+                limits: state.sql_limits,
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
@@ -11071,6 +11184,7 @@ pub(super) fn op_function(
             let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
             let context = ScalarFuncContext {
                 connection,
+                limits: state.sql_limits,
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
@@ -11973,7 +12087,9 @@ pub(super) fn op_function(
             unreachable!("Window functions should not be handled here")
         }
     }
-    state.registers[*dest].get_value().check_length_limit()?;
+    state.registers[*dest]
+        .get_value()
+        .check_value_limit(&state.sql_limits)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -16265,9 +16381,14 @@ pub(super) fn op_variable(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Variable { index, dest }, insn);
-    state
-        .registers
-        .set_value(*dest, state.get_parameter(*index));
+    let limits = state.sql_limits;
+    let value = state
+        .parameters
+        .get(index.get().saturating_sub(1))
+        .unwrap_or(&Value::Null);
+    limits.check_value(value)?;
+    let value = value.try_clone()?;
+    state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -16280,11 +16401,16 @@ pub(super) fn op_param(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Param { index, dest }, insn);
-    let value = state
-        .caller
-        .as_ref()
-        .expect("only a subprogram has a Param opcode, and its caller lends its registers")
-        .parameter(*index);
+    let limits = state.sql_limits;
+    let value = {
+        let caller = state
+            .caller
+            .as_ref()
+            .expect("only a subprogram has a Param opcode, and its caller lends its registers");
+        let value = caller.parameter_ref(*index);
+        limits.check_value(value)?;
+        value.try_clone()?
+    };
     state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -16401,17 +16527,19 @@ pub(super) fn op_concat(
     if let Some((lhs_reg, rhs_reg, dest_text)) =
         state.registers.read_two_and_text(*lhs, *rhs, *dest)
     {
-        if lhs_reg
-            .get_value()
-            .exec_concat_into(rhs_reg.get_value(), dest_text)?
-        {
+        if lhs_reg.get_value().exec_concat_into_with_limit(
+            rhs_reg.get_value(),
+            dest_text,
+            state.sql_limits.value_bytes(),
+        )? {
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
     }
-    let value = state.registers[*lhs]
-        .get_value()
-        .exec_concat(state.registers[*rhs].get_value())?;
+    let value = state.registers[*lhs].get_value().exec_concat_with_limit(
+        state.registers[*rhs].get_value(),
+        state.sql_limits.value_bytes(),
+    )?;
     state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -16924,9 +17052,15 @@ pub(super) fn op_affinity(
         .into());
     }
 
+    let limits = state.sql_limits;
     let registers = &mut *state.registers.write(*start_reg..*start_reg + count.get());
     for (register, &affinity_code) in registers.iter_mut().zip(affinities.as_bytes()) {
         apply_affinity_char(register, Affinity::from_char_code(affinity_code));
+    }
+    for register in registers.iter() {
+        if let Register::Value(value) = register {
+            limits.check_value(value)?;
+        }
     }
 
     state.pc += 1;
@@ -17203,15 +17337,16 @@ pub(super) fn op_cast(
 ) -> InsnResult {
     load_insn!(Cast { reg, affinity }, insn);
 
-    // `exec_cast` reads the value through a reference, so the value needs no
-    // clone.
+    // `exec_cast_with_limit` reads the value through a reference, so the
+    // value needs no clone.
     let value = state.registers[*reg].get_value();
+    let limit = state.sql_limits.value_bytes();
     let result = match affinity {
-        Affinity::Blob | Affinity::None => value.exec_cast("BLOB"),
-        Affinity::Text => value.exec_cast("TEXT"),
-        Affinity::Numeric => value.exec_cast("NUMERIC"),
-        Affinity::Integer => value.exec_cast("INTEGER"),
-        Affinity::Real => value.exec_cast("REAL"),
+        Affinity::Blob | Affinity::None => value.exec_cast_with_limit("BLOB", limit),
+        Affinity::Text => value.exec_cast_with_limit("TEXT", limit),
+        Affinity::Numeric => value.exec_cast_with_limit("NUMERIC", limit),
+        Affinity::Integer => value.exec_cast_with_limit("INTEGER", limit),
+        Affinity::Real => value.exec_cast_with_limit("REAL", limit),
     }?;
     state.registers.set_value(*reg, result);
     state.pc += 1;
@@ -20699,6 +20834,26 @@ fn maybe_transform_root_page_to_positive(mvcc_store: Option<&Arc<MvStore>>, root
     } else {
         root_page
     }
+}
+
+#[cfg(test)]
+fn update_agg_payload(
+    func: &AggFunc,
+    arg: &Value,
+    maybe_arg2: Option<&Value>,
+    payload: &mut crate::alloc::Vec<Value>,
+    collation: &CollationSeq,
+    counts_infinite_inputs: bool,
+) -> Result<()> {
+    update_agg_payload_with_limit(
+        func,
+        arg,
+        maybe_arg2,
+        payload,
+        collation,
+        counts_infinite_inputs,
+        crate::SqlLimits::new().value_bytes(),
+    )
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use crate::types::{
     validate_utf8, value_blob_from_slice, AsValueRef, Text, TextSubtype, Value, ValueBlob,
     ValueType,
 };
-use crate::vdbe::value::{first_nul, sqlite_text_prefix};
+use crate::vdbe::value::{first_nul, lossy_utf8_string, sqlite_text_prefix};
 use crate::{LimboError, ValueRef};
 use cache::CachedJsonPath;
 pub use cache::JsonCacheCell;
@@ -142,9 +142,20 @@ fn parse_as_json_text_tracking(slice: &[u8]) -> crate::Result<(Jsonb, ParseInfo)
     Jsonb::from_str_tracking(&str).map_err(Into::into)
 }
 
+fn parse_as_json_text_bounded(slice: &[u8], mode: Conv, max_bytes: usize) -> crate::Result<Jsonb> {
+    let zero_pos = first_nul(slice).unwrap_or(slice.len());
+    let truncated = &slice[..zero_pos];
+    let str = match std::str::from_utf8(truncated) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => std::borrow::Cow::Owned(lossy_utf8_string(truncated)?),
+    };
+    Jsonb::from_str_with_mode_bounded(&str, mode, max_bytes).map_err(malformed_json_error)
+}
+
 fn malformed_json_error(error: JsonError) -> LimboError {
     match error {
         JsonError::OutOfMemory => LimboError::OutOfMemory,
+        JsonError::TooBig => LimboError::TooBig,
         JsonError::Message { .. } => LimboError::ParseError("malformed JSON".to_string()),
     }
 }
@@ -194,6 +205,45 @@ fn looks_like_jsonb_blob(slice: &[u8]) -> bool {
         return jsonb_error_position(slice) == 0;
     }
     true
+}
+
+/// [convert_ref_dbtype_to_jsonb] for a value whose encoded JSONB element must
+/// fit in `max_bytes`. Parsing stops when the encoded document would grow past
+/// the budget instead of building the whole temporary value and rejecting it.
+fn convert_ref_dbtype_to_jsonb_bounded(
+    val: ValueRef<'_>,
+    strict: Conv,
+    max_bytes: usize,
+) -> crate::Result<Jsonb> {
+    match val {
+        ValueRef::Text(text) => {
+            let str = text.as_str();
+            let str = if matches!(strict, Conv::ToString) {
+                str
+            } else {
+                sqlite_text_prefix(str)
+            };
+            Jsonb::from_str_with_mode_bounded(str, strict, max_bytes).map_err(malformed_json_error)
+        }
+        ValueRef::Blob(blob) => {
+            let json = if is_jsonb_blob(blob) {
+                if blob.len() > max_bytes {
+                    return Err(LimboError::TooBig);
+                }
+                Jsonb::from_raw_data(blob)?
+            } else {
+                parse_as_json_text_bounded(blob, strict, max_bytes)?
+            };
+            json.element_type()?;
+            Ok(json)
+        }
+        ValueRef::Numeric(numeric) if matches!(strict, Conv::ToString) => {
+            let text = Value::from(numeric).to_string();
+            Jsonb::from_str_with_mode_bounded(&text, strict, max_bytes)
+                .map_err(malformed_json_error)
+        }
+        _ => convert_ref_dbtype_to_jsonb(val, strict),
+    }
 }
 
 pub(crate) fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> crate::Result<Jsonb> {
@@ -246,6 +296,35 @@ pub(crate) fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> cr
 /// Appends the JSONB element for `val` to `data`: the element that
 /// [convert_ref_dbtype_to_jsonb] makes for it. A string or an integer, the
 /// usual values, is written in place, without a JSONB value of its own.
+pub(crate) fn append_dbtype_as_jsonb_bounded(
+    data: &mut ValueBlob,
+    val: ValueRef<'_>,
+    strict: Conv,
+    limit: usize,
+) -> crate::Result<()> {
+    if let Some(element_len) = jsonb::sql_value_element_len(val, strict)? {
+        let total = data
+            .len()
+            .checked_add(element_len)
+            .ok_or(LimboError::TooBig)?;
+        crate::vdbe::value::check_length(total, limit)?;
+        return append_dbtype_as_jsonb(data, val, strict);
+    }
+    if data.len() >= limit {
+        return Err(LimboError::TooBig);
+    }
+    let remaining = limit - data.len();
+    let converted = convert_ref_dbtype_to_jsonb_bounded(val, strict, remaining)?.data();
+    let total = data
+        .len()
+        .checked_add(converted.len())
+        .ok_or(LimboError::TooBig)?;
+    crate::vdbe::value::check_length(total, limit)?;
+    data.try_reserve(converted.len())?;
+    data.extend_from_slice(&converted);
+    Ok(())
+}
+
 pub(crate) fn append_dbtype_as_jsonb(
     data: &mut ValueBlob,
     val: ValueRef<'_>,
@@ -1008,6 +1087,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
                     }
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
+                Err(JsonError::TooBig) => Err(LimboError::TooBig),
             }
         }
         ValueRef::Blob(blob) => {
@@ -1028,6 +1108,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
                     Ok(Value::from_i64(location.map_or(1, |loc| loc as i64 + 1)))
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
+                Err(JsonError::TooBig) => Err(LimboError::TooBig),
             }
         }
         ValueRef::Null => Ok(Value::Null),

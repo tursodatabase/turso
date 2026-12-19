@@ -358,12 +358,10 @@ pub(crate) fn emit_returning_results<'a>(
             // All DML completes before any RETURNING rows are yielded to the caller.
             let record_reg = program.alloc_register();
             let eph_rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::MakeRecord {
+            program.emit_insn(Insn::MakeReturningRecord {
                 start_reg: crate::vdbe::insn::to_u32(result_start_reg),
                 count: crate::vdbe::insn::to_u32(result_columns.len()),
                 dest_reg: crate::vdbe::insn::to_u32(record_reg),
-                index_name: None,
-                affinity_str: None,
             });
             program.emit_insn(Insn::NewRowid {
                 cursor: buf.cursor_id,

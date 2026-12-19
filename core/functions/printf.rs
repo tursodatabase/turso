@@ -1,12 +1,17 @@
+use std::borrow::Cow;
 use std::fmt::Write;
-use std::iter::{repeat_n, Peekable};
+use std::iter::Peekable;
 use std::str;
 use std::str::Chars;
 
 use crate::numeric::{decode_float, format_float, str_to_i64, DecimalDigits, Numeric};
 use crate::types::Value;
-use crate::vdbe::value::sqlite_text_prefix;
+use crate::vdbe::value::{
+    lossy_utf8_len, lossy_utf8_string, sqlite_bytes_prefix, sqlite_text_prefix, TextBuilder,
+};
+#[cfg(any(test, feature = "fuzz"))]
 use crate::vdbe::Register;
+use crate::SqlLimits;
 
 #[derive(Default, Clone)]
 struct FormatFlags {
@@ -380,16 +385,16 @@ fn push_fixed_digits(out: &mut String, digits: &[u8], dp: i32, frac_digits: usiz
 // ── Per-specifier formatters ────────────────────────────────────
 
 impl FormatSpec {
-    fn format_signed_int(&self, output: &mut String, value: &Value) {
+    fn format_signed_int(&self, output: &mut TextBuilder, value: &Value) {
         let i = coerce_to_i64(value);
         self.write_decimal(output, self.flags.sign_prefix(i < 0), i.unsigned_abs());
     }
 
-    fn format_unsigned_int(&self, output: &mut String, value: &Value) {
+    fn format_unsigned_int(&self, output: &mut TextBuilder, value: &Value) {
         self.write_decimal(output, "", coerce_to_i64(value) as u64);
     }
 
-    fn format_hex(&self, output: &mut String, value: &Value) {
+    fn format_hex(&self, output: &mut TextBuilder, value: &Value) {
         let u = coerce_to_i64(value) as u64;
         let digits = if self.uppercase() {
             format!("{u:X}")
@@ -402,12 +407,12 @@ impl FormatSpec {
         self.write_radix_digits(output, u, digits, prefix);
     }
 
-    fn format_octal(&self, output: &mut String, value: &Value) {
+    fn format_octal(&self, output: &mut TextBuilder, value: &Value) {
         let u = coerce_to_i64(value) as u64;
         self.write_radix_digits(output, u, format!("{u:o}"), "0");
     }
 
-    fn format_float_decimal(&self, output: &mut String, value: &Value) {
+    fn format_float_decimal(&self, output: &mut TextBuilder, value: &Value) {
         let f = coerce_to_f64(value);
         if self.format_special_float(output, f) {
             return;
@@ -454,7 +459,7 @@ impl FormatSpec {
         self.write_float(output, flags.sign_prefix(negative), &content);
     }
 
-    fn format_exponential(&self, output: &mut String, value: &Value) {
+    fn format_exponential(&self, output: &mut TextBuilder, value: &Value) {
         let f = coerce_to_f64(value);
         if self.format_special_float(output, f) {
             return;
@@ -481,7 +486,7 @@ impl FormatSpec {
         self.write_float(output, self.flags.sign_prefix(negative), &mantissa);
     }
 
-    fn format_general(&self, output: &mut String, value: &Value) {
+    fn format_general(&self, output: &mut TextBuilder, value: &Value) {
         let f = coerce_to_f64(value);
         if self.format_special_float(output, f) {
             return;
@@ -536,71 +541,130 @@ impl FormatSpec {
         self.write_float(output, self.flags.sign_prefix(negative), &content);
     }
 
-    fn format_string(&self, output: &mut String, value: &Value) {
-        // For blobs, truncate at first NUL byte (SQLite behavior)
-        let s = match value {
-            Value::Blob(b) => {
-                let end = b.iter().position(|&byte| byte == 0).unwrap_or(b.len());
-                String::from_utf8_lossy(&b[..end]).to_string()
-            }
-            _ => coerce_to_string(value),
+    fn format_string(&self, output: &mut TextBuilder, value: &Value) -> crate::Result<()> {
+        // For blobs, truncate at the first NUL byte (SQLite behavior) before
+        // the lossy conversion, so a large suffix cannot reject a short text.
+        let Some(text) = text_prefix_for_printf(
+            value,
+            output.remaining(),
+            self.precision,
+            self.flags.alt_form_2,
+        )?
+        else {
+            // SQLite prints NULL as an empty string, so width still pads it.
+            self.write_text(output, "");
+            return Ok(());
         };
-        self.write_text(output, self.truncate_to_precision(&s));
+        self.write_text(output, self.truncate_to_precision(&text));
+        Ok(())
     }
 
-    fn format_char(&self, output: &mut String, value: &Value) {
+    fn format_char(&self, output: &mut TextBuilder, value: &Value) {
         // In SQLite SQL context, %c takes the first character of the string representation
         let c = match value {
             Value::Text(t) => t.value.chars().next().unwrap_or('\0'),
+            Value::Blob(b) => first_lossy_char(b.as_slice()),
             _ => {
                 let s = coerce_to_string(value);
                 s.chars().next().unwrap_or('\0')
             }
         };
 
-        // Precision on %c repeats the character that many times (default 1)
+        // Precision on %c repeats the character that many times (default 1).
+        // Width for %c counts characters, not UTF-8 bytes.
         let repeat = self.precision.unwrap_or(1).max(1);
-        let s: String = repeat_n(c, repeat).collect();
-        self.write_text(output, &s);
+        let width = self.width.unwrap_or(0);
+        let pad_len = width.saturating_sub(repeat);
+        let Some(content_bytes) = c.len_utf8().checked_mul(repeat) else {
+            output.fail_too_big();
+            return;
+        };
+        let Some(total_bytes) = content_bytes.checked_add(pad_len) else {
+            output.fail_too_big();
+            return;
+        };
+        if total_bytes > output.remaining() {
+            output.fail_too_big();
+            return;
+        }
+        if self.flags.left_justify {
+            for _ in 0..repeat {
+                output.push(c);
+            }
+            for _ in 0..pad_len {
+                output.push(' ');
+            }
+        } else {
+            for _ in 0..pad_len {
+                output.push(' ');
+            }
+            for _ in 0..repeat {
+                output.push(c);
+            }
+        }
     }
 
-    fn format_sql_quote(&self, output: &mut String, value: &Value) {
+    fn format_sql_quote(&self, output: &mut TextBuilder, value: &Value) -> crate::Result<()> {
         // %q: double single quotes; NULL → (NULL). Supports width/precision.
         // %#q: also escape control characters as \uXXXX.
         match value {
             Value::Null => self.write_text(output, self.truncate_to_precision("(NULL)")),
             _ => {
-                let s = coerce_to_string(value);
-                let mut escaped = self.truncate_to_precision(&s).replace('\'', "''");
+                let Some(s) = text_prefix_for_printf(
+                    value,
+                    output.remaining(),
+                    self.precision,
+                    self.flags.alt_form_2,
+                )?
+                else {
+                    return Ok(());
+                };
+                let s = self.truncate_to_precision(&s);
+                if sql_quote_len(s, self.flags.alternate) > output.remaining() {
+                    output.fail_too_big();
+                    return Ok(());
+                }
+                let mut escaped = s.replace('\'', "''");
                 if self.flags.alternate {
                     escaped = escape_control_chars(&escaped);
                 }
                 self.write_text(output, &escaped);
             }
         }
+        Ok(())
     }
 
-    fn format_sql_quote_wrap(&self, output: &mut String, value: &Value) {
+    fn format_sql_quote_wrap(&self, output: &mut TextBuilder, value: &Value) -> crate::Result<()> {
         // %Q: like %q but wrapped in quotes; NULL → unquoted NULL. Supports width/precision.
         // %#Q: also escape control characters as \uXXXX.
         match value {
             Value::Null => self.write_text(output, self.truncate_to_precision("NULL")),
             _ => {
-                let s = coerce_to_string(value);
-                let mut escaped = self.truncate_to_precision(&s).replace('\'', "''");
-                // %#Q: escape control chars and wrap with unistr('...') if any are present.
-                let use_unistr = if self.flags.alternate {
-                    let has_ctrl = escaped.bytes().any(|b| b <= 0x1f);
-                    if has_ctrl {
-                        escaped = escape_control_chars(&escaped);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                let Some(s) = text_prefix_for_printf(
+                    value,
+                    output.remaining(),
+                    self.precision,
+                    self.flags.alt_form_2,
+                )?
+                else {
+                    return Ok(());
                 };
-                let mut quoted = String::with_capacity(escaped.len() + 10);
+                let s = self.truncate_to_precision(&s);
+                let use_unistr = self.flags.alternate && s.bytes().any(|b| b <= 0x1f);
+                let quoted_len = sql_quote_len(s, self.flags.alternate)
+                    .saturating_add(if use_unistr { 10 } else { 2 });
+                if quoted_len > output.remaining() {
+                    output.fail_too_big();
+                    return Ok(());
+                }
+                let mut escaped = s.replace('\'', "''");
+                if self.flags.alternate {
+                    escaped = escape_control_chars(&escaped);
+                }
+                let mut quoted = String::new();
+                quoted
+                    .try_reserve_exact(quoted_len)
+                    .map_err(|_| crate::LimboError::OutOfMemory)?;
                 if use_unistr {
                     quoted.push_str("unistr('");
                 } else {
@@ -615,21 +679,41 @@ impl FormatSpec {
                 self.write_text(output, &quoted);
             }
         }
+        Ok(())
     }
 
-    fn format_sql_identifier(&self, output: &mut String, value: &Value) {
+    fn format_sql_identifier(&self, output: &mut TextBuilder, value: &Value) -> crate::Result<()> {
         // %w: double double-quotes (no wrapping quotes in SQL context); NULL → (NULL).
         match value {
             Value::Null => self.write_text(output, self.truncate_to_precision("(NULL)")),
             _ => {
-                let s = coerce_to_string(value);
-                let escaped = self.truncate_to_precision(&s).replace('"', "\"\"");
+                let Some(s) = text_prefix_for_printf(
+                    value,
+                    output.remaining(),
+                    self.precision,
+                    self.flags.alt_form_2,
+                )?
+                else {
+                    return Ok(());
+                };
+                let s = self.truncate_to_precision(&s);
+                let escaped_len = s
+                    .bytes()
+                    .filter(|byte| *byte == b'"')
+                    .count()
+                    .saturating_add(s.len());
+                if escaped_len > output.remaining() {
+                    output.fail_too_big();
+                    return Ok(());
+                }
+                let escaped = s.replace('"', "\"\"");
                 self.write_text(output, &escaped);
             }
         }
+        Ok(())
     }
 
-    fn format_ordinal(&self, output: &mut String, value: &Value) {
+    fn format_ordinal(&self, output: &mut TextBuilder, value: &Value) {
         // %r: format integer as ordinal (1st, 2nd, 3rd, 4th, ...)
         let i = coerce_to_i64(value);
         let abs = i.unsigned_abs();
@@ -650,7 +734,7 @@ impl FormatSpec {
 
     /// Append the decimal digits of `n` after `prefix`, with the precision,
     /// the comma flag and the width of an integer specifier.
-    fn write_decimal(&self, output: &mut String, prefix: &str, n: u64) {
+    fn write_decimal(&self, output: &mut TextBuilder, prefix: &str, n: u64) {
         let digits = pad_with_zeros(n.to_string(), self.precision.unwrap_or(1));
         if self.flags.comma_sep && self.flags.zero_pad {
             // SQLite: zero-pad digits to (width - prefix.len()), then insert commas.
@@ -671,7 +755,7 @@ impl FormatSpec {
     /// before the digits of a value that is not zero.
     fn write_radix_digits(
         &self,
-        output: &mut String,
+        output: &mut TextBuilder,
         u: u64,
         digits: String,
         alternate_prefix: &str,
@@ -702,7 +786,7 @@ impl FormatSpec {
     /// Infinity (non-zero_pad): "Inf"/"-Inf"/"+Inf"
     /// Infinity with zero_pad is NOT handled here — it falls through to normal
     /// formatting where fp_decode returns digits=[9], dp=1000 (sqlite3.c:32502-32505).
-    fn format_special_float(&self, output: &mut String, f: f64) -> bool {
+    fn format_special_float(&self, output: &mut TextBuilder, f: f64) -> bool {
         if f.is_nan() {
             let text = if self.flags.zero_pad { "null" } else { "NaN" };
             self.write_text(output, text);
@@ -775,19 +859,19 @@ impl FormatSpec {
     /// Apply width padding to the integer `digits` after `sign_prefix`. The
     /// `0` flag takes priority over `-`, as for the SQLite integer specifiers
     /// %d/%u/%x/%o.
-    fn write_integer(&self, output: &mut String, sign_prefix: &str, digits: &str) {
+    fn write_integer(&self, output: &mut TextBuilder, sign_prefix: &str, digits: &str) {
         self.apply_width(output, sign_prefix, digits, self.flags.zero_pad);
     }
 
     /// Apply width padding to the text of a float after `sign_prefix`. The `-`
     /// flag takes priority over `0`, per standard C behavior.
-    fn write_float(&self, output: &mut String, sign_prefix: &str, content: &str) {
+    fn write_float(&self, output: &mut TextBuilder, sign_prefix: &str, content: &str) {
         let zeros = self.flags.zero_pad && !self.flags.left_justify;
         self.apply_width(output, sign_prefix, content, zeros);
     }
 
     /// Apply width padding to `text`. The zero-pad flag is ignored for text.
-    fn write_text(&self, output: &mut String, text: &str) {
+    fn write_text(&self, output: &mut TextBuilder, text: &str) {
         self.apply_width(output, "", text, false);
     }
 
@@ -795,7 +879,7 @@ impl FormatSpec {
     /// and is part of the total width calculation. When `zeros` is true, zeros
     /// go between `sign_prefix` and content. Else spaces go after content with
     /// the `-` flag, or before `sign_prefix` without it.
-    fn apply_width(&self, output: &mut String, sign_prefix: &str, content: &str, zeros: bool) {
+    fn apply_width(&self, output: &mut TextBuilder, sign_prefix: &str, content: &str, zeros: bool) {
         // Width counts bytes by default and characters with the ! flag, as
         // SQLite measures it.
         let measure = |t: &str| {
@@ -835,6 +919,154 @@ impl FormatSpec {
     }
 }
 
+/// The first character of the lossy UTF-8 conversion of `bytes`, inspecting
+/// at most one UTF-8 sequence.
+fn first_lossy_char(bytes: &[u8]) -> char {
+    let Some(&first) = bytes.first() else {
+        return '\0';
+    };
+    if first < 0x80 {
+        return first as char;
+    }
+    let width = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
+    };
+    let end = bytes.len().min(width);
+    std::str::from_utf8(&bytes[..end])
+        .ok()
+        .and_then(|text| text.chars().next())
+        .unwrap_or('\u{FFFD}')
+}
+
+/// The text prefix that printf reads for a value, truncated to `precision`
+/// bytes or characters before it is materialized. A BLOB is converted chunk
+/// by chunk, so a precision-limited result never converts the whole value and
+/// a valid truncated result is not rejected because the source is larger.
+fn text_prefix_for_printf<'a>(
+    value: &'a Value,
+    max_bytes: usize,
+    precision: Option<usize>,
+    char_precision: bool,
+) -> crate::Result<Option<Cow<'a, str>>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Text(text) => Ok(Some(Cow::Borrowed(sqlite_text_prefix(text.as_str())))),
+        Value::Blob(blob) => {
+            let bytes = printf_blob_scan(blob, max_bytes, precision, char_precision);
+            let Some(precision) = precision else {
+                if lossy_utf8_len(bytes) > max_bytes {
+                    return Err(crate::LimboError::TooBig);
+                }
+                return Ok(Some(Cow::Owned(lossy_utf8_string(bytes)?)));
+            };
+            let mut out = String::new();
+            if char_precision {
+                let mut chars = 0usize;
+                'chars: for chunk in bytes.utf8_chunks() {
+                    for ch in chunk.valid().chars() {
+                        if chars >= precision {
+                            break 'chars;
+                        }
+                        out.try_reserve(ch.len_utf8())
+                            .map_err(|_| crate::LimboError::OutOfMemory)?;
+                        out.push(ch);
+                        chars += 1;
+                        if out.len() > max_bytes {
+                            return Err(crate::LimboError::TooBig);
+                        }
+                        if chars >= precision {
+                            break 'chars;
+                        }
+                    }
+                    if !chunk.invalid().is_empty() && chars < precision {
+                        out.try_reserve(3)
+                            .map_err(|_| crate::LimboError::OutOfMemory)?;
+                        out.push('\u{FFFD}');
+                        chars += 1;
+                        if out.len() > max_bytes {
+                            return Err(crate::LimboError::TooBig);
+                        }
+                        if chars >= precision {
+                            break 'chars;
+                        }
+                    }
+                }
+            } else {
+                'bytes: for chunk in bytes.utf8_chunks() {
+                    for ch in chunk.valid().chars() {
+                        if out.len().saturating_add(ch.len_utf8()) > precision {
+                            break 'bytes;
+                        }
+                        out.try_reserve(ch.len_utf8())
+                            .map_err(|_| crate::LimboError::OutOfMemory)?;
+                        out.push(ch);
+                        if out.len() > max_bytes {
+                            return Err(crate::LimboError::TooBig);
+                        }
+                    }
+                    if !chunk.invalid().is_empty() {
+                        if out.len().saturating_add(3) > precision {
+                            break 'bytes;
+                        }
+                        out.try_reserve(3)
+                            .map_err(|_| crate::LimboError::OutOfMemory)?;
+                        out.push('\u{FFFD}');
+                        if out.len() > max_bytes {
+                            return Err(crate::LimboError::TooBig);
+                        }
+                    }
+                }
+            }
+            Ok(Some(Cow::Owned(out)))
+        }
+        other => Ok(other.cast_text_ref()),
+    }
+}
+
+/// The leading part of a BLOB that printf inspects for `precision`, cut to
+/// the most bytes that can affect the converted prefix or prove the result
+/// too big, and then ended at the first NUL byte.
+fn printf_blob_scan(
+    blob: &[u8],
+    max_bytes: usize,
+    precision: Option<usize>,
+    char_precision: bool,
+) -> &[u8] {
+    let bound = match (precision, char_precision) {
+        // Without precision, a prefix longer than the limit is too big.
+        (None, _) => max_bytes.saturating_add(1),
+        // Each output character consumes at most 4 input bytes.
+        (Some(precision), true) => precision
+            .min(max_bytes.saturating_add(1))
+            .saturating_mul(4)
+            .saturating_add(4),
+        (Some(precision), false) => {
+            if precision > max_bytes.saturating_add(3) {
+                max_bytes.saturating_add(4)
+            } else {
+                precision.saturating_add(4)
+            }
+        }
+    };
+    sqlite_bytes_prefix(&blob[..blob.len().min(bound)])
+}
+
+/// The length of `s` after %q/%Q quote doubling and, with `alternate`,
+/// control-character escaping.
+fn sql_quote_len(s: &str, alternate: bool) -> usize {
+    s.bytes().fold(0usize, |len, byte| {
+        len.saturating_add(match byte {
+            b'\'' => 2,
+            1..=0x1f | 0x7f if alternate => 6,
+            b'\\' if alternate => 2,
+            _ => 1,
+        })
+    })
+}
+
 /// Escape control characters (0x00-0x1f, 0x7f) as \uXXXX for %#q/%#Q.
 fn escape_control_chars(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
@@ -852,6 +1084,7 @@ fn escape_control_chars(s: &str) -> String {
 
 // ── Main entry point ────────────────────────────────────────────
 
+#[cfg(any(test, feature = "fuzz"))]
 pub fn exec_printf(values: &[Register]) -> crate::Result<Value> {
     if values.is_empty() {
         return Ok(Value::Null);
@@ -944,30 +1177,23 @@ pub fn printf_c_arg_plan(format: &str) -> Vec<PrintfCArg> {
 /// and the C API's sqlite3_mprintf/sqlite3_snprintf bridge so there is a
 /// single formatting implementation.
 pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Value> {
-    // SQLite converts the format argument to text if not already text.
-    let fmt_owned: String;
-    let format_str = match format {
-        Value::Text(t) => t.as_str(),
-        Value::Null => return Ok(Value::Null),
-        Value::Numeric(Numeric::Integer(i)) => {
-            fmt_owned = i.to_string();
-            fmt_owned.as_str()
-        }
-        Value::Numeric(Numeric::Float(f)) => {
-            fmt_owned = format_float(f64::from(*f));
-            fmt_owned.as_str()
-        }
-        Value::Blob(b) => {
-            fmt_owned = String::from_utf8_lossy(b).to_string();
-            fmt_owned.as_str()
-        }
+    exec_printf_values_with_limit(format, args, SqlLimits::new().value_bytes())
+}
+
+/// [exec_printf_values] with an explicit value limit. Every temporary that the
+/// format can grow is checked before it allocates.
+pub(super) fn exec_printf_values_with_limit(
+    format: &Value,
+    args: &[&Value],
+    limit: usize,
+) -> crate::Result<Value> {
+    // SQLite converts the format argument to text if not already text, and
+    // reads it as a C string, so it ends at the first NUL.
+    let Some(format_str) = format.try_text_prefix(limit)? else {
+        return Ok(Value::Null);
     };
 
-    // SQLite reads the format string as a C string, so it ends at the first
-    // NUL.
-    let format_str = sqlite_text_prefix(format_str);
-
-    let mut result = String::new();
+    let mut result = TextBuilder::with_limit(limit);
     let mut args_index = 0;
     let mut chars = format_str.chars().peekable();
     if format_str.is_empty() {
@@ -1005,6 +1231,17 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
         // Parse the full format specifier
         let spec = parse_format_spec(&mut chars, args, &mut args_index);
 
+        // Width is a lower bound on the output of every specifier that writes
+        // anything, and precision is a lower bound for these types. Check
+        // them before a temporary of that size is built.
+        if !matches!(spec.spec_type, 'n' | '\0') && spec.width.unwrap_or(0) > result.remaining() {
+            return Err(crate::LimboError::TooBig);
+        }
+        if matches!(spec.spec_type, 'c' | 'd' | 'i' | 'u' | 'x' | 'X' | 'o')
+            && spec.precision.unwrap_or(0) > result.remaining()
+        {
+            return Err(crate::LimboError::TooBig);
+        }
         // Get the argument value (or use NULL if missing)
         let needs_arg = !matches!(spec.spec_type, 'n' | '\0');
         let null_val = Value::Null;
@@ -1028,11 +1265,11 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
             'g' | 'G' => spec.format_general(&mut result, arg),
             'x' | 'X' | 'p' => spec.format_hex(&mut result, arg),
             'o' => spec.format_octal(&mut result, arg),
-            's' | 'z' => spec.format_string(&mut result, arg),
+            's' | 'z' => spec.format_string(&mut result, arg)?,
             'c' => spec.format_char(&mut result, arg),
-            'q' => spec.format_sql_quote(&mut result, arg),
-            'Q' => spec.format_sql_quote_wrap(&mut result, arg),
-            'w' => spec.format_sql_identifier(&mut result, arg),
+            'q' => spec.format_sql_quote(&mut result, arg)?,
+            'Q' => spec.format_sql_quote_wrap(&mut result, arg)?,
+            'w' => spec.format_sql_identifier(&mut result, arg)?,
             'r' => spec.format_ordinal(&mut result, arg),
             'n' => { /* silently ignored, no arg consumed */ }
             _ => {
@@ -1049,7 +1286,7 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
         touched = true;
     }
 
-    Ok(Value::build_text(result))
+    result.finish()
 }
 
 /// Append `value` as `printf('%.<precision>g', value)` writes it.
@@ -1060,7 +1297,9 @@ pub(super) fn push_general_format(output: &mut String, value: &Value, precision:
         precision: Some(precision),
         spec_type: 'g',
     };
-    spec.format_general(output, value);
+    let mut builder = TextBuilder::with_limit(SqlLimits::new().value_bytes());
+    spec.format_general(&mut builder, value);
+    output.push_str(builder.as_str());
 }
 
 #[cfg(test)]
@@ -1127,6 +1366,10 @@ mod tests {
             (
                 vec![text("Hello, %s!"), Register::Value(Value::Null)],
                 text("Hello, !"),
+            ),
+            (
+                vec![text("%-10s|%10s|"), Register::Value(Value::Null)],
+                text("          |          |"),
             ),
             (vec![text("Value: %s"), integer(42)], text("Value: 42")),
             (vec![text("100%% complete")], text("100% complete")),
@@ -1801,6 +2044,59 @@ mod tests {
         );
         // A format string that is empty up to the NUL gives NULL, like ''.
         assert_eq!(exec_printf(&[text("\0x")]).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn test_printf_blob_precision_is_truncated_before_the_limit() {
+        let blob = Value::from_slice(&[b'a'; 40]).unwrap();
+        let format = Value::build_text("%.5s");
+        let result = exec_printf_values_with_limit(&format, &[&blob], 10).unwrap();
+        assert_eq!(result, Value::build_text("aaaaa"));
+
+        let invalid = Value::from_slice(&[0xff; 40]).unwrap();
+        let format = Value::build_text("%c");
+        let result = exec_printf_values_with_limit(&format, &[&invalid], 4).unwrap();
+        assert_eq!(result, Value::build_text("\u{FFFD}"));
+
+        let format = Value::build_text("%!.2s");
+        let result = exec_printf_values_with_limit(&format, &[&invalid], 20).unwrap();
+        assert_eq!(result, Value::build_text("\u{FFFD}\u{FFFD}"));
+
+        let format = Value::build_text("%s");
+        let nul_after_limit = Value::from_slice(&[b'a', b'a', 0, b'b']).unwrap();
+        let result = exec_printf_values_with_limit(&format, &[&nul_after_limit], 2).unwrap();
+        assert_eq!(result, Value::build_text("aa"));
+        let too_long = Value::from_slice(b"aaa").unwrap();
+        let result = exec_printf_values_with_limit(&format, &[&too_long], 2);
+        assert!(matches!(result, Err(crate::LimboError::TooBig)));
+    }
+
+    #[test]
+    fn printf_blob_scan_is_bounded_by_precision_and_limit() {
+        let blob = [0xff; 1000];
+        // Byte precision below the budget bound inspects precision + 4 bytes;
+        // a larger precision is capped at max_bytes + 4.
+        assert_eq!(printf_blob_scan(&blob, 4, Some(6), false).len(), 10);
+        assert_eq!(printf_blob_scan(&blob, 4, Some(100), false).len(), 8);
+        // Character precision inspects min(precision, max_bytes + 1) * 4 + 4.
+        assert_eq!(printf_blob_scan(&blob, 4, Some(2), true).len(), 12);
+        assert_eq!(printf_blob_scan(&blob, 4, Some(100), true).len(), 24);
+        // Without precision, a prefix of max_bytes + 1 bytes can prove a result
+        // too big.
+        assert_eq!(printf_blob_scan(&blob, 4, None, true).len(), 5);
+
+        // A NUL inside the bound still ends the prefix.
+        let mut with_nul = blob;
+        with_nul[7] = 0;
+        assert_eq!(printf_blob_scan(&with_nul, 4, Some(100), false).len(), 7);
+    }
+
+    #[test]
+    fn test_printf_character_width_counts_characters() {
+        assert_eq!(
+            exec_printf(&[text("%4c"), text("é")]).unwrap(),
+            *text("   é").get_value()
+        );
     }
 
     #[test]

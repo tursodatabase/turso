@@ -239,6 +239,7 @@ fn sync_error_to_turso(err: turso_sync_engine::errors::Error) -> TursoError {
         TursoError::Busy(_) => TursoError::Busy(message),
         TursoError::BusySnapshot(_) => TursoError::BusySnapshot(message),
         TursoError::Interrupt(_) => TursoError::Interrupt(message),
+        TursoError::TooBig(_) => TursoError::TooBig(message),
         TursoError::Error(_) => TursoError::Error(message),
         TursoError::Misuse(_) => TursoError::Misuse(message),
         TursoError::Constraint(_) => TursoError::Constraint(message),
