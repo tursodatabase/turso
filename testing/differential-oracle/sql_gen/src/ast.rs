@@ -29,6 +29,14 @@ pub enum Stmt {
     PragmaForeignKeyList(PragmaForeignKeyListStmt),
     /// `PRAGMA defer_foreign_keys`: read the flag (`None`) or set it.
     PragmaDeferForeignKeys(Option<bool>),
+    /// `PRAGMA recursive_triggers`: read the flag (`None`) or set it.
+    PragmaRecursiveTriggers(Option<bool>),
+    /// `SELECT changes(), total_changes()`, with `last_insert_rowid()` when
+    /// `last_insert_rowid` is true: the counters of the connection, which
+    /// writes and their triggers change.
+    ChangeCounters {
+        last_insert_rowid: bool,
+    },
     CreateTrigger(CreateTriggerStmt),
     DropTrigger(DropTriggerStmt),
     Begin,
@@ -37,9 +45,9 @@ pub enum Stmt {
     Rollback(Option<String>),
     Savepoint(String),
     Release(String),
+    CreateView(CreateViewStmt),
+    DropView(DropViewStmt),
     // Stubs: not yet generated (weight 0), shown in coverage report
-    CreateView,
-    DropView,
     Vacuum,
     Reindex,
     Analyze,
@@ -63,6 +71,18 @@ impl fmt::Display for Stmt {
                 let value = if *on { "ON" } else { "OFF" };
                 write!(f, "PRAGMA defer_foreign_keys = {value}")
             }
+            Stmt::PragmaRecursiveTriggers(None) => write!(f, "PRAGMA recursive_triggers"),
+            Stmt::PragmaRecursiveTriggers(Some(on)) => {
+                let value = if *on { "ON" } else { "OFF" };
+                write!(f, "PRAGMA recursive_triggers = {value}")
+            }
+            Stmt::ChangeCounters { last_insert_rowid } => {
+                write!(f, "SELECT changes(), total_changes()")?;
+                if *last_insert_rowid {
+                    write!(f, ", last_insert_rowid()")?;
+                }
+                Ok(())
+            }
             Stmt::CreateTrigger(s) => write!(f, "{s}"),
             Stmt::DropTrigger(s) => write!(f, "{s}"),
             Stmt::Begin => write!(f, "BEGIN"),
@@ -71,9 +91,9 @@ impl fmt::Display for Stmt {
             Stmt::Rollback(Some(name)) => write!(f, "ROLLBACK TO {name}"),
             Stmt::Savepoint(name) => write!(f, "SAVEPOINT {name}"),
             Stmt::Release(name) => write!(f, "RELEASE {name}"),
+            Stmt::CreateView(s) => write!(f, "{s}"),
+            Stmt::DropView(s) => write!(f, "{s}"),
             // Stubs
-            Stmt::CreateView => todo!("CREATE VIEW generation"),
-            Stmt::DropView => todo!("DROP VIEW generation"),
             Stmt::Vacuum => todo!("VACUUM generation"),
             Stmt::Reindex => todo!("REINDEX generation"),
             Stmt::Analyze => todo!("ANALYZE generation"),
@@ -103,13 +123,15 @@ impl Stmt {
             | Stmt::DropIndex(_)
             | Stmt::PragmaForeignKeyList(_)
             | Stmt::PragmaDeferForeignKeys(_)
+            | Stmt::PragmaRecursiveTriggers(_)
+            | Stmt::ChangeCounters { .. }
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger(_)
             | Stmt::Begin
             | Stmt::Commit
             | Stmt::Rollback(_)
-            | Stmt::CreateView
-            | Stmt::DropView
+            | Stmt::CreateView(_)
+            | Stmt::DropView(_)
             | Stmt::Vacuum
             | Stmt::Reindex
             | Stmt::Analyze
@@ -145,6 +167,8 @@ impl Stmt {
             | Stmt::DropIndex(_)
             | Stmt::PragmaForeignKeyList(_)
             | Stmt::PragmaDeferForeignKeys(_)
+            | Stmt::PragmaRecursiveTriggers(_)
+            | Stmt::ChangeCounters { .. }
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger(_)
             | Stmt::Begin
@@ -152,8 +176,8 @@ impl Stmt {
             | Stmt::Rollback(_)
             | Stmt::Savepoint(_)
             | Stmt::Release(_)
-            | Stmt::CreateView
-            | Stmt::DropView
+            | Stmt::CreateView(_)
+            | Stmt::DropView(_)
             | Stmt::Vacuum
             | Stmt::Reindex
             | Stmt::Analyze => None,
@@ -831,9 +855,9 @@ impl fmt::Display for CompoundOperator {
 
 /// A compound SELECT arm (e.g. `UNION SELECT ...`).
 #[derive(Debug, Clone)]
-pub(crate) struct CompoundSelectArm {
+pub struct CompoundSelectArm {
     pub(crate) operator: CompoundOperator,
-    pub(crate) distinct: bool,
+    pub distinct: bool,
     pub(crate) columns: Vec<SelectColumn>,
     pub(crate) from: Option<FromClause>,
     pub(crate) where_clause: Option<Expr>,
@@ -868,7 +892,7 @@ impl fmt::Display for CompoundSelectArm {
 #[derive(Debug, Clone)]
 pub struct SelectStmt {
     pub(crate) with_clause: Option<WithClause>,
-    pub(crate) distinct: bool,
+    pub distinct: bool,
     pub(crate) columns: Vec<SelectColumn>,
     /// The FROM clause. None for table-less SELECTs (e.g. `SELECT 1+2`).
     pub(crate) from: Option<FromClause>,
@@ -876,8 +900,8 @@ pub struct SelectStmt {
     pub(crate) where_clause: Option<Expr>,
     pub(crate) group_by: Option<GroupByClause>,
     /// Compound arms (UNION/INTERSECT/EXCEPT) following the first SELECT core.
-    pub(crate) compounds: Vec<CompoundSelectArm>,
-    pub(crate) order_by: Vec<OrderByItem>,
+    pub compounds: Vec<CompoundSelectArm>,
+    pub order_by: Vec<OrderByItem>,
     pub(crate) limit: Option<u64>,
     pub(crate) offset: Option<u64>,
 }
@@ -997,7 +1021,7 @@ impl fmt::Display for SelectColumn {
 
 /// An ORDER BY item.
 #[derive(Debug, Clone)]
-pub(crate) struct OrderByItem {
+pub struct OrderByItem {
     pub(crate) expr: Expr,
     pub(crate) direction: OrderDirection,
     pub(crate) nulls: Option<NullsOrder>,
@@ -1074,9 +1098,14 @@ pub struct InsertStmt {
     pub table: String,
     pub(crate) columns: Vec<String>,
     pub(crate) values: Vec<Vec<Expr>>,
+    /// `INSERT ... SELECT`: the rows come from this query, and `values` is
+    /// empty.
+    pub(crate) select: Option<Box<SelectStmt>>,
     pub(crate) conflict: Option<ConflictClause>,
     /// `ON CONFLICT (...) DO ...`, printed after the VALUES rows.
     pub(crate) upsert: Option<UpsertClause>,
+    /// The expressions of a RETURNING clause.
+    pub(crate) returning: Option<Vec<Expr>>,
 }
 
 impl fmt::Display for InsertStmt {
@@ -1101,27 +1130,45 @@ impl fmt::Display for InsertStmt {
             write!(f, ")")?;
         }
 
-        write!(f, " VALUES ")?;
-        for (i, row) in self.values.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "(")?;
-            for (j, val) in row.iter().enumerate() {
-                if j > 0 {
+        if let Some(select) = &self.select {
+            write!(f, " {select}")?;
+        } else {
+            write!(f, " VALUES ")?;
+            for (i, row) in self.values.iter().enumerate() {
+                if i > 0 {
                     write!(f, ", ")?;
                 }
-                write!(f, "{val}")?;
+                write!(f, "(")?;
+                for (j, val) in row.iter().enumerate() {
+                    if j > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{val}")?;
+                }
+                write!(f, ")")?;
             }
-            write!(f, ")")?;
         }
 
         if let Some(upsert) = &self.upsert {
             write!(f, " {upsert}")?;
         }
 
-        Ok(())
+        write_returning(f, self.returning.as_deref())
     }
+}
+
+/// Write ` RETURNING a, b` when `returning` is set.
+fn write_returning(f: &mut fmt::Formatter<'_>, returning: Option<&[Expr]>) -> fmt::Result {
+    if let Some(returning) = returning {
+        write!(f, " RETURNING ")?;
+        for (i, expr) in returning.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{expr}")?;
+        }
+    }
+    Ok(())
 }
 
 /// An `ON CONFLICT` clause of an INSERT. It always names its conflict target,
@@ -1264,17 +1311,7 @@ impl fmt::Display for UpdateStmt {
             write!(f, " WHERE {where_clause}")?;
         }
 
-        if let Some(returning) = &self.returning {
-            write!(f, " RETURNING ")?;
-            for (i, expr) in returning.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{expr}")?;
-            }
-        }
-
-        Ok(())
+        write_returning(f, self.returning.as_deref())
     }
 }
 
@@ -1299,6 +1336,8 @@ pub struct DeleteStmt {
     pub(crate) with_clause: Option<WithClause>,
     pub table: String,
     pub(crate) where_clause: Option<Expr>,
+    /// The expressions of a RETURNING clause.
+    pub(crate) returning: Option<Vec<Expr>>,
 }
 
 impl fmt::Display for DeleteStmt {
@@ -1312,7 +1351,7 @@ impl fmt::Display for DeleteStmt {
             write!(f, " WHERE {where_clause}")?;
         }
 
-        Ok(())
+        write_returning(f, self.returning.as_deref())
     }
 }
 
@@ -1654,7 +1693,7 @@ pub struct CreateTriggerStmt {
     pub(crate) event: TriggerEvent,
     pub(crate) for_each_row: bool,
     pub(crate) when_clause: Option<Expr>,
-    pub(crate) body: Vec<TriggerStmt>,
+    pub body: Vec<TriggerStmt>,
     pub(crate) if_not_exists: bool,
     /// When true, emit `CREATE TEMP TRIGGER`. TEMP triggers live in
     /// the temp schema regardless of their name's qualifier and can
@@ -1774,6 +1813,58 @@ pub struct DropTriggerStmt {
 impl fmt::Display for DropTriggerStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "DROP TRIGGER ")?;
+        if self.if_exists {
+            write!(f, "IF EXISTS ")?;
+        }
+        write!(f, "{}", self.name)
+    }
+}
+
+/// A CREATE VIEW statement.
+#[derive(Debug, Clone)]
+pub struct CreateViewStmt {
+    /// The view name. A view in `aux` has `aux.` before its name. A TEMP
+    /// view has no `temp.` before its name: `temporary` makes it a TEMP view.
+    pub(crate) name: String,
+    /// `CREATE TEMP VIEW`.
+    pub(crate) temporary: bool,
+    pub(crate) if_not_exists: bool,
+    /// The column names after the view name. Empty: the columns take the
+    /// names of the result columns of the query.
+    pub(crate) columns: Vec<String>,
+    pub(crate) select: SelectStmt,
+}
+
+impl fmt::Display for CreateViewStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CREATE ")?;
+        if self.temporary {
+            write!(f, "TEMP ")?;
+        }
+        write!(f, "VIEW ")?;
+        if self.if_not_exists {
+            write!(f, "IF NOT EXISTS ")?;
+        }
+        write!(f, "{}", self.name)?;
+        if !self.columns.is_empty() {
+            write!(f, " ({})", self.columns.join(", "))?;
+        }
+        write!(f, " AS {}", self.select)
+    }
+}
+
+/// A DROP VIEW statement.
+#[derive(Debug, Clone)]
+pub struct DropViewStmt {
+    /// The view name, with the database before it when it is not the main
+    /// database.
+    pub(crate) name: String,
+    pub(crate) if_exists: bool,
+}
+
+impl fmt::Display for DropViewStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DROP VIEW ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
         }
@@ -2467,8 +2558,8 @@ impl fmt::Display for CastExpr {
 #[derive(Debug, Clone)]
 pub struct BetweenExpr {
     expr: Expr,
-    low: Expr,
-    high: Expr,
+    pub(crate) low: Expr,
+    pub(crate) high: Expr,
     negated: bool,
 }
 
@@ -2762,6 +2853,231 @@ impl fmt::Display for InSubqueryExpr {
             write!(f, " NOT")?;
         }
         write!(f, " IN ({})", self.subquery)
+    }
+}
+
+// =============================================================================
+// Names of tables
+// =============================================================================
+
+impl TriggerStmt {
+    /// Add to `names` the name of each table or view that the statement
+    /// names: the target of a write, the items of FROM clauses and joins,
+    /// and the same in its subqueries and CTEs. The name of a CTE that a
+    /// FROM clause reads counts too.
+    pub(crate) fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match self {
+            TriggerStmt::Insert(stmt) => stmt.add_table_names(names),
+            TriggerStmt::Update(stmt) => stmt.add_table_names(names),
+            TriggerStmt::Delete(stmt) => stmt.add_table_names(names),
+            TriggerStmt::Select(stmt) => stmt.add_table_names(names),
+        }
+    }
+}
+
+impl InsertStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        names.push(&self.table);
+        for value in self.values.iter().flatten() {
+            value.add_table_names(names);
+        }
+        if let Some(select) = &self.select {
+            select.add_table_names(names);
+        }
+        if let Some(UpsertClause {
+            action: UpsertAction::Update { sets, where_clause },
+            ..
+        }) = &self.upsert
+        {
+            for (_, value) in sets {
+                value.add_table_names(names);
+            }
+            if let Some(condition) = where_clause {
+                condition.add_table_names(names);
+            }
+        }
+        for expr in self.returning.iter().flatten() {
+            expr.add_table_names(names);
+        }
+    }
+}
+
+impl UpdateStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        names.push(&self.table);
+        for (_, value) in &self.sets {
+            value.add_table_names(names);
+        }
+        if let Some(from) = &self.from {
+            from.add_table_names(names);
+        }
+        for join in &self.joins {
+            join.add_table_names(names);
+        }
+        if let Some(condition) = &self.where_clause {
+            condition.add_table_names(names);
+        }
+        for expr in self.returning.iter().flatten() {
+            expr.add_table_names(names);
+        }
+    }
+}
+
+impl DeleteStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        names.push(&self.table);
+        if let Some(condition) = &self.where_clause {
+            condition.add_table_names(names);
+        }
+        for expr in self.returning.iter().flatten() {
+            expr.add_table_names(names);
+        }
+    }
+}
+
+impl SelectStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        for column in &self.columns {
+            column.expr.add_table_names(names);
+        }
+        if let Some(from) = &self.from {
+            from.add_table_names(names);
+        }
+        for join in &self.joins {
+            join.add_table_names(names);
+        }
+        if let Some(condition) = &self.where_clause {
+            condition.add_table_names(names);
+        }
+        if let Some(group_by) = &self.group_by {
+            for expr in &group_by.exprs {
+                expr.add_table_names(names);
+            }
+            if let Some(having) = &group_by.having {
+                having.add_table_names(names);
+            }
+        }
+        for arm in &self.compounds {
+            for column in &arm.columns {
+                column.expr.add_table_names(names);
+            }
+            if let Some(from) = &arm.from {
+                from.add_table_names(names);
+            }
+            if let Some(condition) = &arm.where_clause {
+                condition.add_table_names(names);
+            }
+        }
+        for item in &self.order_by {
+            item.expr.add_table_names(names);
+        }
+    }
+}
+
+/// Add to `names` the tables that the queries of the CTEs of `with` name.
+fn add_cte_table_names<'a>(with: Option<&'a WithClause>, names: &mut Vec<&'a str>) {
+    for cte in with.iter().flat_map(|with| &with.ctes) {
+        cte.query.add_table_names(names);
+    }
+}
+
+impl FromClause {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match &self.source {
+            FromSource::Table(name) => names.push(name),
+            FromSource::Derived(select) => select.add_table_names(names),
+        }
+    }
+}
+
+impl JoinClause {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        names.push(&self.table);
+        if let Some(JoinConstraint::On(condition)) = &self.constraint {
+            condition.add_table_names(names);
+        }
+    }
+}
+
+impl Expr {
+    /// Add to `names` the tables and views that the subqueries of the
+    /// expression name (see [`TriggerStmt::add_table_names`]).
+    pub(crate) fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match self {
+            Expr::ColumnRef(_) | Expr::Literal(_) | Expr::Collate(_) | Expr::Raise(_) => {}
+            Expr::BinaryOp(op) => {
+                op.left.add_table_names(names);
+                op.right.add_table_names(names);
+            }
+            Expr::UnaryOp(op) => op.operand.add_table_names(names),
+            Expr::FunctionCall(call) => {
+                for arg in &call.args {
+                    arg.add_table_names(names);
+                }
+                for item in &call.order_by {
+                    item.expr.add_table_names(names);
+                }
+                if let Some(filter) = &call.filter {
+                    filter.add_table_names(names);
+                }
+            }
+            Expr::Subquery(select) => select.add_table_names(names),
+            Expr::Case(case) => {
+                if let Some(operand) = &case.operand {
+                    operand.add_table_names(names);
+                }
+                for (when, then) in &case.when_clauses {
+                    when.add_table_names(names);
+                    then.add_table_names(names);
+                }
+                if let Some(other) = &case.else_clause {
+                    other.add_table_names(names);
+                }
+            }
+            Expr::Cast(cast) => cast.expr.add_table_names(names),
+            Expr::Between(between) => {
+                between.expr.add_table_names(names);
+                between.low.add_table_names(names);
+                between.high.add_table_names(names);
+            }
+            Expr::InList(in_list) => {
+                in_list.expr.add_table_names(names);
+                for item in &in_list.list {
+                    item.add_table_names(names);
+                }
+            }
+            Expr::InSubquery(in_subquery) => {
+                in_subquery.expr.add_table_names(names);
+                in_subquery.subquery.add_table_names(names);
+            }
+            Expr::IsNull(is_null) => is_null.expr.add_table_names(names),
+            Expr::Exists(exists) => exists.subquery.add_table_names(names),
+            Expr::Parenthesized(inner) => inner.add_table_names(names),
+            Expr::ArrayLiteral(array) => {
+                for element in &array.elements {
+                    element.add_table_names(names);
+                }
+            }
+            Expr::ArraySubscript(subscript) => {
+                subscript.array.add_table_names(names);
+                subscript.index.add_table_names(names);
+            }
+            Expr::WindowFunction(window) => {
+                for arg in &window.args {
+                    arg.add_table_names(names);
+                }
+                for expr in &window.partition_by {
+                    expr.add_table_names(names);
+                }
+                for (expr, _) in &window.order_by {
+                    expr.add_table_names(names);
+                }
+            }
+        }
     }
 }
 
@@ -3100,6 +3416,8 @@ mod tests {
             ]],
             conflict: None,
             upsert: None,
+            select: None,
+            returning: None,
         };
 
         assert_eq!(
@@ -3537,6 +3855,8 @@ mod tests {
             values: vec![vec![Expr::literal(&mut ctx, Literal::Integer(1))]],
             conflict: None,
             upsert: None,
+            select: None,
+            returning: None,
         };
 
         let sql = insert.to_string();
@@ -3622,6 +3942,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
 
@@ -3694,6 +4015,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
 
@@ -3739,6 +4061,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
         let column = |name: &str| {
@@ -3827,6 +4150,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
 

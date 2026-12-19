@@ -25,6 +25,12 @@ pub struct GeneratedStatement {
     /// of an INSERT, UPDATE or DELETE, or the table of a DROP TABLE. The
     /// foreign key coverage report counts these writes.
     pub written_table: Option<String>,
+    /// Both engines must prepare the statement alike: an engine that
+    /// refuses it alone is an oracle failure, and when both refuse it, the
+    /// errors that the oracle knows must match. The generator writes such a
+    /// statement so that no part of it fails in one engine only. Other
+    /// statements are skipped when an engine refuses them.
+    pub prepare_agreement: bool,
 }
 
 impl std::fmt::Display for GeneratedStatement {
@@ -67,6 +73,11 @@ pub enum WeightProfile {
     /// upserts, nested transactions and savepoints, and some triggers. It
     /// implies foreign key mode (see `requires_foreign_keys`).
     ForeignKeys,
+    /// Views and triggers: views over one or two tables, INSTEAD OF
+    /// triggers on them, INSERT, UPDATE and DELETE of views, triggers that
+    /// fire themselves again, PRAGMA recursive_triggers, and REPLACE on
+    /// tables with DELETE triggers.
+    ViewsTriggers,
 }
 
 impl WeightProfile {
@@ -82,14 +93,15 @@ impl WeightProfile {
             | WeightProfile::Writes
             | WeightProfile::CorrelatedSubqueries
             | WeightProfile::Joins
-            | WeightProfile::OrderedAggregates => false,
+            | WeightProfile::OrderedAggregates
+            | WeightProfile::ViewsTriggers => false,
         }
     }
 
     /// The top-level statement weights for this profile. Transaction
     /// statements keep the sql_gen default weights, and not-yet-implemented
     /// statements stay at 0.
-    fn stmt_weights(self) -> sql_gen::StmtWeights {
+    pub(crate) fn stmt_weights(self) -> sql_gen::StmtWeights {
         let base = |select,
                     insert,
                     update,
@@ -140,6 +152,15 @@ impl WeightProfile {
                 savepoint: 5,
                 release: 3,
                 ..base(8, 30, 20, 16, 12, 7, 1, 3, 1, 2, 3, 1)
+            },
+            // Writes fire the triggers. Views and triggers are created and
+            // dropped often, so that most writes find some of them.
+            WeightProfile::ViewsTriggers => sql_gen::StmtWeights {
+                create_view: 5,
+                drop_view: 1,
+                pragma_recursive_triggers: 4,
+                change_counters: 4,
+                ..base(12, 30, 20, 16, 5, 1, 0, 2, 1, 0, 24, 3)
             },
         }
     }
@@ -205,6 +226,36 @@ impl WeightProfile {
             config.join_config.equi_join_probability = 0.5;
             config.join_config.self_join_probability = 0.25;
             config.join_config.parenthesized_group_probability = 0.3;
+        }
+
+        if self == WeightProfile::ViewsTriggers {
+            let views = &mut policy.view_config;
+            views.write_probability = 0.45;
+            let triggers = &mut policy.trigger_config;
+            // Most triggers are on views, or fire themselves again.
+            triggers.timing_weights.before = 10;
+            triggers.timing_weights.after = 15;
+            triggers.timing_weights.instead_of = 75;
+            triggers.recursive_probability = 0.4;
+            triggers.unbounded_recursion_probability = 0.05;
+            triggers.drop_existing_probability = 0.7;
+            triggers.when_probability = 0.4;
+            // INSERT OR REPLACE deletes the rows that a new row conflicts
+            // with, which fires DELETE triggers when PRAGMA
+            // recursive_triggers is ON. Key values come from a small range,
+            // so that keys collide and conditions find existing rows.
+            policy.insert_config.or_replace_probability = 0.15;
+            policy.insert_config.max_rows = 3;
+            let keys = &mut policy.foreign_key_config;
+            keys.key_value_probability = 0.6;
+            keys.max_key_value = 8;
+            keys.key_where_probability = 0.5;
+            // The statements test what triggers do to rows. Keep queries and
+            // expressions small, so that a run reaches many triggers before
+            // an unrelated expression difference stops it.
+            policy.max_expr_depth = 3;
+            policy.max_subquery_depth = 1;
+            policy.expr_weights.window_function = 0;
         }
 
         if self == WeightProfile::ForeignKeys {
@@ -530,6 +581,7 @@ impl SqlGenerator for SqlGenBackend {
             unordered_limit_reason,
             check_unnesting_invariant,
             written_table: stmt.written_table().map(str::to_string),
+            prepare_agreement: self.ctx.take_prepare_agreement(),
         })
     }
 
@@ -655,6 +707,7 @@ impl SqlGenerator for PropTestBackend {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         })
     }
 }
@@ -734,6 +787,10 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
             prop_trigger = prop_trigger.in_database(db.clone());
         }
         builder = builder.add_trigger(prop_trigger);
+    }
+    // The prop generator uses only the names of views.
+    for view in &schema.views {
+        builder = builder.add_view(sql_gen_prop::View::new(view.qualified_name(), ""));
     }
     builder.build()
 }
@@ -1245,5 +1302,57 @@ mod tests {
             WeightProfile::Joins.stmt_weights().insert
                 < WeightProfile::Balanced.stmt_weights().insert
         );
+    }
+
+    #[test]
+    fn views_triggers_profile_writes_statements_that_sqlite_runs() {
+        use crate::schema::{Keys, SchemaIntrospector};
+        use std::collections::BTreeMap;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("ATTACH ':memory:' AS aux", []).unwrap();
+        let mut generator = SqlGenBackend::new_with_options(
+            3,
+            SqlGenOptions {
+                profile: WeightProfile::ViewsTriggers,
+                ..SqlGenOptions::default()
+            },
+        );
+        // (ran, succeeded) for each kind of statement.
+        let mut outcomes: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for _ in 0..600 {
+            let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Skip).unwrap();
+            generator.set_transaction_open(!conn.is_autocommit());
+            let stmt = generator.generate(&schema).unwrap();
+            let sql = &stmt.sql;
+            let kind = if sql.contains("INSTEAD OF") && sql.contains(" ON view_") {
+                "instead of trigger"
+            } else if sql.starts_with("CREATE TEMP VIEW") || sql.starts_with("CREATE VIEW") {
+                "create view"
+            } else if sql.starts_with("PRAGMA recursive_triggers") {
+                "pragma"
+            } else if sql.starts_with("SELECT changes(), total_changes()") {
+                "change counters"
+            } else if stmt.mutates_data && stmt.prepare_agreement {
+                "write of a view"
+            } else {
+                "other"
+            };
+            let ok = conn.execute_batch(sql).is_ok();
+            let entry = outcomes.entry(kind).or_default();
+            entry.0 += 1;
+            entry.1 += usize::from(ok);
+        }
+        let rate = |kind: &str| {
+            let (ran, succeeded) = outcomes.get(kind).copied().unwrap_or_default();
+            assert!(ran > 5, "{kind}: only {ran} statements in {outcomes:?}");
+            succeeded as f64 / ran as f64
+        };
+        assert!(rate("create view") > 0.9, "{outcomes:?}");
+        assert!(rate("instead of trigger") > 0.8, "{outcomes:?}");
+        assert!(rate("pragma") == 1.0, "{outcomes:?}");
+        assert!(rate("change counters") == 1.0, "{outcomes:?}");
+        // A write of a view fails when no trigger serves it.
+        assert!(rate("write of a view") > 0.3, "{outcomes:?}");
     }
 }

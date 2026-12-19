@@ -335,8 +335,12 @@ pub enum KnownGap {
     /// #10744: in a STRICT table, Turso checks the column types of a row
     /// before its INTEGER PRIMARY KEY conflict, so INSERT OR IGNORE of a
     /// row whose key exists and whose other value has the wrong type fails
-    /// where SQLite skips the row. Avoided by not writing INSERT OR IGNORE
-    /// into STRICT tables.
+    /// where SQLite skips the row. With OR ROLLBACK, SQLite ends the
+    /// transaction where Turso fails only the statement. Avoided by not
+    /// writing INSERT OR IGNORE into STRICT tables, by writing no OR IGNORE
+    /// or OR REPLACE into a STRICT table in a trigger body, and by writing
+    /// no conflict clause but OR ABORT on a write of a view whose triggers
+    /// can write a STRICT table.
     StrictTypeCheckBeforeRowidConflict,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso
@@ -351,6 +355,70 @@ pub enum KnownGap {
     /// snapshots and of `PRAGMA foreign_key_check`, and compares the rows as
     /// a multiset.
     MvccAssignsOtherRowids,
+    /// Skipped test `table-info-of-view-whose-table-is-dropped` in
+    /// `sqlite/conformance/sqlite-sqltests/pragma/table_info_view.sqltest`,
+    /// found by this fuzzer: after a DROP TABLE of a table that a view
+    /// reads, `PRAGMA table_info` of the view gives the columns
+    /// that the view had on Turso, where SQLite fails with "no such table:
+    /// main.t". A query of the view fails on both. Accepted by the schema
+    /// comparison: a view whose columns SQLite cannot read has no columns on
+    /// both engines, so the generator does not use it.
+    BrokenViewKeepsColumnsInTableInfo,
+    /// Skipped test `temp-trigger-on-attached-table-writes-main-table` in
+    /// `sqlite/conformance/sqlite-sqltests/temp-trigger-on-attached-table.sqltest`,
+    /// found by this fuzzer: the body of a TEMP trigger on a table of an
+    /// attached database finds its tables in that database
+    /// only, so a table of the main database fails with "no such table:
+    /// aux.m". SQLite looks for the table in the temp database, then in the
+    /// main database, then in the attached databases. Example: `ATTACH
+    /// ':memory:' AS aux; CREATE TABLE m(x); CREATE TABLE aux.a(y); CREATE
+    /// TEMP TRIGGER tt BEFORE INSERT ON a BEGIN DELETE FROM m; END; INSERT
+    /// INTO aux.a VALUES (2);`. Avoided by making no TEMP trigger on a
+    /// table of an attached database whose WHEN clause or body names a
+    /// table or view of the temp or the main database.
+    TempTriggerBodyResolvedInOtherDatabase,
+    /// Skipped test `temp-triggers-on-main-view-fire-in-hash-order` in
+    /// `sqlite/conformance/sqlite-sqltests/temp-trigger-fire-order.sqltest`,
+    /// found by this fuzzer: SQLite fires the TEMP triggers on a table or
+    /// view of another database in the order of the hash table of the temp
+    /// schema. Turso fires them oldest first, which is that
+    /// order while the hash table is a plain list. When the temp schema
+    /// holds five triggers, for example four TEMP triggers and the one that
+    /// a RETURNING clause adds for the time of its statement, SQLite puts
+    /// the hash table in buckets, and the order changes. Example: `CREATE
+    /// TABLE h(a); CREATE TEMP TRIGGER h1 AFTER INSERT ON h BEGIN SELECT 1;
+    /// END; CREATE TEMP TRIGGER h2 AFTER UPDATE ON h BEGIN SELECT 1; END;`,
+    /// two TEMP INSTEAD OF INSERT triggers on a view `v` of the main
+    /// database, `DELETE FROM h RETURNING a;`, then an INSERT into `v`: the
+    /// triggers of `v` fire in the opposite order in SQLite. Avoided by not
+    /// creating a TEMP trigger on a table or view of another database that
+    /// has a TEMP trigger for the same timing and event.
+    TempTriggersFireInHashOrderInSqlite,
+    /// Skipped test `journal-mode-switch-to-mvcc-changes-no-row` in
+    /// `sqlite/conformance/turso-sqltests/mvcc_journal_mode_switch_changes.sqltest`,
+    /// found by this fuzzer: on a database file, `PRAGMA journal_mode =
+    /// 'mvcc'` adds 1 to `changes()` and `total_changes()` on Turso. A
+    /// switch of the journal mode changes no row, and SQLite keeps the
+    /// counters, for example after `PRAGMA journal_mode = 'wal'`. The fuzzer
+    /// switches its Turso database to MVCC with this pragma, so in MVCC runs
+    /// `total_changes()` is 1 more on Turso, and `changes()` is 1 until the
+    /// first write. Avoided by not reading the change counters in MVCC runs.
+    MvccSwitchCountsAsChange,
+    /// Skipped tests in
+    /// `sqlite/conformance/sqlite-sqltests/trigger-select-order-by-distinct.sqltest`,
+    /// found by this fuzzer: SQLite drops the ORDER BY and the DISTINCT of
+    /// a SELECT statement in a trigger body before it finds the tables of
+    /// the statement, because the trigger does not use the rows
+    /// (`IgnorableOrderby` and `IgnorableDistinct` in `sqlite3Select`).
+    /// Turso keeps them. So a table that only the ORDER BY names must exist
+    /// on Turso, and with LIMIT, Turso can compute other rows than SQLite.
+    /// Example: `CREATE TABLE t(a); CREATE TABLE m(x); CREATE TRIGGER tr
+    /// AFTER INSERT ON t BEGIN SELECT a FROM t ORDER BY (SELECT x FROM m);
+    /// END; DROP TABLE m; INSERT INTO t VALUES (1);` fails with "no such
+    /// table: m" on Turso only. Avoided by writing no ORDER BY in the
+    /// SELECT statements of trigger bodies, and no DISTINCT in their last
+    /// SELECT core.
+    TriggerSelectKeepsOrderByAndDistinct,
 }
 
 impl KnownGap {
@@ -372,7 +440,12 @@ impl KnownGap {
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
-            | KnownGap::MvccAssignsOtherRowids => dialect == Dialect::Sqlite,
+            | KnownGap::MvccAssignsOtherRowids
+            | KnownGap::BrokenViewKeepsColumnsInTableInfo
+            | KnownGap::TempTriggerBodyResolvedInOtherDatabase
+            | KnownGap::TempTriggersFireInHashOrderInSqlite
+            | KnownGap::MvccSwitchCountsAsChange
+            | KnownGap::TriggerSelectKeepsOrderByAndDistinct => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
@@ -391,7 +464,7 @@ impl KnownGap {
     /// Whether the gap shows only when Turso runs in MVCC mode.
     fn needs_mvcc(self) -> bool {
         match self {
-            KnownGap::MvccAssignsOtherRowids => true,
+            KnownGap::MvccAssignsOtherRowids | KnownGap::MvccSwitchCountsAsChange => true,
             KnownGap::FailedStatementKeepsDeferredViolations
             | KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
@@ -412,7 +485,11 @@ impl KnownGap {
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
-            | KnownGap::StrictTypeCheckBeforeRowidConflict => false,
+            | KnownGap::StrictTypeCheckBeforeRowidConflict
+            | KnownGap::BrokenViewKeepsColumnsInTableInfo
+            | KnownGap::TempTriggerBodyResolvedInOtherDatabase
+            | KnownGap::TempTriggersFireInHashOrderInSqlite
+            | KnownGap::TriggerSelectKeepsOrderByAndDistinct => false,
         }
     }
 }

@@ -1,0 +1,31 @@
+@database :memory:
+
+# SQLite fires the TEMP triggers on a table or view of another database in
+# the order of the hash table of the temp schema. Turso fires them oldest
+# first. That is also the order of SQLite while the hash table is a plain
+# list. When the temp schema holds five triggers, for example four TEMP
+# triggers and the one that a RETURNING clause adds while its statement
+# runs, SQLite puts the hash table in buckets, and the order changes. The
+# differential fuzzer found this difference, and avoids it as the known gap
+# TempTriggersFireInHashOrderInSqlite.
+
+# The RETURNING clause of the DELETE makes the fifth trigger of the temp
+# schema, so the INSTEAD OF triggers of v fire newest first in SQLite.
+@skip "TempTriggersFireInHashOrderInSqlite: Turso fires v1 before v2"
+test temp-triggers-on-main-view-fire-in-hash-order {
+    CREATE TABLE h(a);
+    CREATE TABLE log(x);
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP TRIGGER h1 AFTER INSERT ON h BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER h2 AFTER UPDATE ON h BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER v1 INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES ('v1'); END;
+    CREATE TEMP TRIGGER v2 INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES ('v2'); END;
+    DELETE FROM h RETURNING a;
+    INSERT INTO v VALUES (1);
+    SELECT x FROM log ORDER BY rowid;
+}
+expect {
+    v2
+    v1
+}

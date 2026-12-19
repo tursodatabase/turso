@@ -1,0 +1,17 @@
+@database :temp:
+
+# A switch of the journal mode changes no row, so changes() and
+# total_changes() keep their values: sqlite3 3.50.4 gives 0|0 after
+# PRAGMA journal_mode = 'wal'. Turso counts the switch to MVCC as one
+# change. The differential fuzzer switches its database to MVCC with this
+# pragma, and avoids this difference as the known gap
+# MvccSwitchCountsAsChange.
+@skip "MvccSwitchCountsAsChange: the switch to MVCC counts as one change"
+test journal-mode-switch-to-mvcc-changes-no-row {
+    PRAGMA journal_mode = 'mvcc';
+    SELECT changes(), total_changes();
+}
+expect {
+    mvcc
+    0|0
+}
