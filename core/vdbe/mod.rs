@@ -1592,6 +1592,27 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
+    /// Makes the registers and the cursor slots of a statement in normal mode
+    /// that has none, at its first step. When the statement has them already,
+    /// as in the later steps and runs, this does nothing.
+    pub(crate) fn make_registers_and_cursors(&mut self, max_registers: usize, max_cursors: usize) {
+        if self.registers.len() < max_registers {
+            turso_assert!(
+                self.registers.is_empty(),
+                "a statement makes its registers once, before it runs"
+            );
+            self.registers = registers::Registers::new(max_registers, self.registers.nan_policy());
+        }
+        if self.cursors.len() < max_cursors {
+            turso_assert!(
+                self.cursors.is_empty(),
+                "a statement makes its cursor slots once, before it runs"
+            );
+            self.cursors = (0..max_cursors).map(|_| None).collect();
+            self.cursor_databases = smallvec::smallvec![None; max_cursors];
+        }
+    }
+
     /// Whether this statement is stepping an MVCC commit state machine: its
     /// own commit, or the commit of the transaction `nextval()` opens.
     pub(crate) fn has_active_mvcc_commit(&self) -> bool {
