@@ -565,12 +565,14 @@ mod tests {
             turso_core::json::convert_dbtype_to_jsonb(&insert_key, turso_core::json::Conv::Strict)
                 .unwrap();
         let insert_closure_called = Cell::new(false);
-        assert!(insert_cache
-            .get_or_insert_with(&insert_key, |_| {
-                insert_closure_called.set(true);
-                Ok(prepared_json)
-            })
-            .is_ok());
+        assert!(
+            insert_cache
+                .get_or_insert_with(&insert_key, |_| {
+                    insert_closure_called.set(true);
+                    Ok(prepared_json)
+                })
+                .is_ok()
+        );
         assert!(insert_closure_called.get());
 
         let flags = turso_core::Value::from_i64(turso_core::json::JSON_VALID_FLAG_TEXT_STRICT);
