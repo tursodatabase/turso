@@ -34,7 +34,7 @@ impl StatementTyper {
     /// The table name and columns of a function call in FROM.
     /// - `call`: the typed call node, with its collations.
     /// - `name`: the function name as written.
-    fn function_columns(
+    pub(crate) fn function_columns(
         &self,
         call: &Expr,
         name: &str,

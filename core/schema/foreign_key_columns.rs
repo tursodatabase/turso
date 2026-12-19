@@ -6,9 +6,8 @@
 //! UPDATE action reads it from the resolved key, so that they all find the
 //! same rows.
 
-use crate::dialect::{column_type_refs, DialectTyper, ForeignKeyComparison, KeyColumnTypes};
-use crate::function::Func;
-use crate::schema::{BTreeTable, Column, ForeignKey, Schema};
+use crate::dialect::{DialectTyper, ForeignKeyComparison};
+use crate::schema::{BTreeTable, Column, ForeignKey};
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::affinity::Affinity;
 use crate::Result;
@@ -21,9 +20,6 @@ pub struct ForeignKeyColumn {
     pub(crate) child_pos: usize,
     /// The parent key column.
     pub parent: ParentKeyColumn,
-    /// The child key column's collation, or None for a typed column. A typed key is never
-    /// converted, so no search reads it.
-    pub(super) child_collation: Option<CollationSeq>,
     /// The affinity applied when a child key value is compared with a parent
     /// key value, as SQLite compares `parent_col = child_col`.
     pub(crate) comparison_affinity: Affinity,
@@ -44,80 +40,16 @@ pub struct ParentKeyColumn {
     pub(crate) is_rowid: bool,
     /// The collation of the column, BINARY for the rowid. A child key matches
     /// a parent key when they compare equal under it, as in SQLite's
-    /// `fkScanChildren` and `fkActionTrigger`, unless a search of child rows
-    /// converts the key (see [ForeignKeyColumn::child_search_collation]). Only
-    /// an index with this collation can enforce the parent key.
+    /// `fkScanChildren` and `fkActionTrigger`. Only an index with this collation can
+    /// enforce the parent key.
     pub collation: CollationSeq,
 }
 
 impl ForeignKeyColumn {
-    /// The function that converts a parent key value to the stored form of
-    /// the child column before a search of child rows, or None when the
-    /// search compares the parent key value.
-    pub(crate) fn key_to_child_form(&self) -> Option<&Func> {
-        match &self.comparison {
-            ForeignKeyComparison::Converted(conversion) => Some(&conversion.to_child),
-            ForeignKeyComparison::StoredValues
-            | ForeignKeyComparison::CastChild { .. }
-            | ForeignKeyComparison::CastChildToType { .. } => None,
-        }
-    }
-
     /// The collation that compares the value of a child row with the key of
-    /// a search of child rows: the collation of the child column when the
-    /// search converts the key to the stored form of the child column (see
-    /// [ForeignKeyColumn::key_to_child_form]), and the collation of the
-    /// parent column otherwise.
+    /// a search of child rows: the collation of the parent column.
     pub(crate) fn child_search_collation(&self) -> &CollationSeq {
-        match &self.comparison {
-            ForeignKeyComparison::Converted(_) => self
-                .child_collation
-                .as_ref()
-                .expect("only a key of untyped columns converts the key"),
-            ForeignKeyComparison::StoredValues
-            | ForeignKeyComparison::CastChild { .. }
-            | ForeignKeyComparison::CastChildToType { .. } => &self.parent.collation,
-        }
-    }
-}
-
-impl Schema {
-    /// How a value of the child key column `child_column` of `child` compares
-    /// with a value of the parent key column `parent_column` of `parent`.
-    pub(super) fn key_column_comparison(
-        &self,
-        child: &BTreeTable,
-        child_column: &Column,
-        parent: &BTreeTable,
-        parent_column: &Column,
-    ) -> ForeignKeyComparison {
-        // A type stores equal values alike, so columns with the same declared
-        // type compare their stored values. Only a column of a STRICT table
-        // has a custom type.
-        if !child.is_strict
-            || !parent.is_strict
-            || child_column.has_same_declared_type(parent_column)
-            || self.type_registry.is_empty()
-        {
-            return ForeignKeyComparison::StoredValues;
-        }
-
-        let key_column_types = |column| {
-            column_type_refs(column, true, self).map(|(declared, without_domains)| KeyColumnTypes {
-                declared,
-                without_domains,
-            })
-        };
-
-        // A column that holds values of any type compares its stored values.
-        let (Some(child_types), Some(parent_types)) = (
-            key_column_types(child_column),
-            key_column_types(parent_column),
-        ) else {
-            return ForeignKeyComparison::StoredValues;
-        };
-
-        (self.foreign_key_comparison_lookup)(self, &child_types, &parent_types)
+        &self.parent.collation
     }
 }
 

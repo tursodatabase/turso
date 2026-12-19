@@ -1,7 +1,4 @@
 use super::*;
-use crate::dialect::CastDecision;
-use crate::translate::catalog::{AggregateClauses, WrittenCall};
-use crate::types::StrictType;
 use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
@@ -11,31 +8,15 @@ pub enum NoConstantOptReason {
     /// so hoisting those register assignments is not safe.
     /// e.g. SELECT COALESCE(1, t.x, NULL) would overwrite 1 with NULL, which is invalid.
     RegisterReuse,
-    /// The column has a custom type encode function that will be applied
-    /// in-place after this expression is evaluated. We must not hoist the
-    /// expression because:
-    ///
-    /// 1. The encode function may be non-deterministic (e.g. it could use
-    ///    datetime('now')), so hoisting would produce incorrect results.
-    ///
-    /// 2. Even if the encode function were deterministic, the encode is
-    ///    applied in-place to the target register inside the row loop.
-    ///    If the original value were hoisted (evaluated once before the
-    ///    loop), the second iteration would read the already-encoded value
-    ///    from the register and encode it again, causing progressive
-    ///    double-encoding (e.g. 99 → 9900 → 990000 → ...).
-    ///
-    /// The correct fix for deterministic encode functions would be to hoist
-    /// the *encoded* result (i.e. `encode_fn(99)` not `99`), but that
-    /// requires tracking the encode through the hoisting machinery. For now
-    /// we simply disable hoisting for these columns.
-    CustomTypeEncode,
+    /// The value is encoded in place after evaluation, as ArrayEncode does. A hoisted
+    /// expression would be encoded again on the second iteration.
+    EncodeInPlace,
     /// IN-list values are inserted into an ephemeral table in a loop.
     /// Each value reuses the same register, so hoisting would collapse
     /// all values into the last one.
     InListEphemeral,
     /// A BEFORE trigger of the statement assigns to the column, so it writes
-    /// the register of the column for each row. A constant that the statement
+    /// the column's register for each row. A constant that the statement
     /// loads into that register one time keeps the value that the trigger set
     /// for an earlier row.
     TriggerAssignment,
@@ -95,9 +76,7 @@ pub fn resolve_expr(
     if let Some(reg) = resolver.resolve_cached_expr_reg(expr) {
         return Ok(reg);
     }
-    // As in SQLite, a constant that calls a function is not reused: the
-    // translation of some functions depends on where they are called, such as
-    // `union_value()` on the column it writes.
+    // As in SQLite, a constant that calls a function is not reused.
     let reusable = expr.is_constant(resolver)
         && !walk::expr_contains_function(
             expr,
@@ -208,6 +187,20 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Binary(lhs, operator @ (ast::Operator::And | ast::Operator::Or), rhs)
+            if resolver.catalog.dialect.boolean_value_evaluation()
+                == crate::dialect::BooleanEvaluation::StopWhenDecided =>
+        {
+            typed::translate_and_or(
+                program,
+                referenced_tables,
+                lhs,
+                *operator == ast::Operator::And,
+                rhs,
+                target_register,
+                resolver,
+            )
+        }
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -295,17 +288,7 @@ fn translate_expr_by_kind(
             )?;
             Ok(target_register)
         }
-        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
-            emit_literal(program, lit, target_register)
-        }
-        ast::Expr::TypedCall { function, args, .. } => translate_typed_call(
-            program,
-            referenced_tables,
-            *function,
-            args,
-            target_register,
-            resolver,
-        ),
+        ast::Expr::Literal(lit) => emit_literal(program, lit, target_register),
         ast::Expr::Unresolved(_) => {
             unreachable!("name binding replaces each unresolved node")
         }
@@ -361,8 +344,8 @@ fn translate_expr_by_kind(
         ast::Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        ast::Expr::Array { .. } => {
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     }
 }
@@ -405,10 +388,10 @@ fn translate_subquery_result_expr(
     resolver: &Resolver,
 ) -> Result<usize> {
     let ast::Expr::SubqueryResult {
-        subquery_id,
         lhs,
         not_in,
         query_type,
+        ..
     } = expr
     else {
         unreachable!("translate_subquery_result_expr expects Expr::SubqueryResult");
@@ -446,42 +429,13 @@ fn translate_subquery_result_expr(
             let lhs_column_count = lhs_columns.len();
             let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
-                let read_as = read_untyped_operand_as(lhs_column, resolver.schema(), || {
-                    let column_types = resolver
-                        .subqueries
-                        .in_column_types(*subquery_id)
-                        .ok_or_else(|| {
-                            LimboError::InternalError(format!(
-                                "IN subquery {subquery_id} has no result column types"
-                            ))
-                        })?;
-                    column_types.get(i).cloned().ok_or_else(|| {
-                        LimboError::InternalError(format!(
-                            "IN subquery {subquery_id} has no result column {i}"
-                        ))
-                    })
-                })?;
-                match read_as {
-                    Some(resolved) => {
-                        translate_untyped_operand_as(
-                            program,
-                            referenced_tables,
-                            lhs_column,
-                            &resolved,
-                            lhs_column_regs_start + i,
-                            resolver,
-                        )?;
-                    }
-                    None => {
-                        translate_expr(
-                            program,
-                            referenced_tables,
-                            lhs_column,
-                            lhs_column_regs_start + i,
-                            resolver,
-                        )?;
-                    }
-                }
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    lhs_column,
+                    lhs_column_regs_start + i,
+                    resolver,
+                )?;
             }
             // The NULL checks come after every column is loaded, because the
             // scan at label_null_rewind compares all of them.
@@ -651,9 +605,16 @@ fn translate_subquery_result_expr(
             row_count_reg,
         } => {
             if *num_regs != 1 {
-                crate::bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
+                return Err(resolver.catalog.dialect.refusal_error(
+                    crate::dialect::Refusal::ScalarSubqueryColumnCount {
+                        columns: *num_regs,
+                        in_result_list: false,
+                    },
+                ));
             }
             if let Some(row_count_reg) = *row_count_reg {
+                // FIXME(pg-engine-errors): 21000 comes from this text.
+                // Use a Halt with a typed error.
                 program.emit_insn(Insn::HaltIfNull {
                     constraint_info: None,
                     target_reg: row_count_reg,
@@ -699,18 +660,6 @@ fn translate_binary_expr(
                 resolver,
             );
         }
-    }
-
-    if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
-    {
-        if result_reg != target_register {
-            program.emit_insn(Insn::Copy {
-                src_reg: result_reg,
-                dst_reg: target_register,
-                extra_amount: 0,
-            });
-        }
-        return Ok(target_register);
     }
 
     binary_expr_shared(
@@ -779,14 +728,6 @@ fn translate_case_expr(
     // case statement we're processing.
     let base_reg = base.as_ref().map(|_| program.alloc_register());
     let expr_reg = program.alloc_register();
-    let values_type = untyped_values_type(
-        when_then_pairs
-            .iter()
-            .map(|(_, then)| then.as_ref())
-            .chain(else_expr.as_deref()),
-        referenced_tables,
-        resolver,
-    )?;
     if let Some(base_expr) = base {
         translate_expr(
             program,
@@ -797,35 +738,14 @@ fn translate_case_expr(
         )?;
     };
     for (when_expr, then_expr) in when_then_pairs {
-        let when_type = match base {
-            Some(base_expr) => {
-                untyped_operand_type(when_expr, base_expr, referenced_tables, resolver)?
-            }
-            None => None,
-        };
-        // A WHEN value read as a value of the base's type gets its own
-        // register, so its conversion is computed once.
-        let when_reg = match when_type {
-            Some(resolved) => {
-                let reg = program.alloc_register();
-                translate_untyped_operand_as(
-                    program,
-                    referenced_tables,
-                    when_expr,
-                    &resolved,
-                    reg,
-                    resolver,
-                )?
-            }
-            None => translate_expr_no_constant_opt(
-                program,
-                referenced_tables,
-                when_expr,
-                expr_reg,
-                resolver,
-                NoConstantOptReason::RegisterReuse,
-            )?,
-        };
+        let when_reg = translate_expr_no_constant_opt(
+            program,
+            referenced_tables,
+            when_expr,
+            expr_reg,
+            resolver,
+            NoConstantOptReason::RegisterReuse,
+        )?;
         match base_reg {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
             Some(base_reg) => program.emit_insn(Insn::Ne {
@@ -856,13 +776,13 @@ fn translate_case_expr(
             }),
         };
         // THEN...
-        translate_returned_value(
+        translate_expr_no_constant_opt(
             program,
             referenced_tables,
             then_expr,
-            values_type.as_ref(),
             target_register,
             resolver,
+            NoConstantOptReason::RegisterReuse,
         )?;
         program.emit_insn(Insn::Goto {
             target_pc: return_label,
@@ -874,13 +794,13 @@ fn translate_case_expr(
     }
     match else_expr {
         Some(expr) => {
-            translate_returned_value(
+            translate_expr_no_constant_opt(
                 program,
                 referenced_tables,
                 expr,
-                values_type.as_ref(),
                 target_register,
                 resolver,
+                NoConstantOptReason::RegisterReuse,
             )?;
         }
         // If ELSE isn't specified, it means ELSE null.
@@ -906,71 +826,16 @@ fn translate_cast_expr(
     let ast::Expr::Cast { expr, type_name } = expr else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
-    // A new step that can fail must also make `cast_can_fail` answer "can
-    // fail", or a plan that stops at the first matching row hides its error.
-    let env = TypeEnv::new(referenced_tables, resolver);
-    let applied = apply_dialect_cast(
-        expr,
-        type_name.as_ref(),
-        crate::dialect::CastContext::Explicit,
-        &env,
-    )?;
-    let operand = match &applied {
-        CastDecision::Applied(operand) => operand,
-        CastDecision::EngineRules => &**expr,
-    };
     let type_name = type_name.as_ref();
-    // A CAST to a custom type gives the value a column of the type reads, after
-    // ENCODE and then DECODE, so that operators, functions and comparisons see
-    // both alike: `CAST(42 AS cents)` is 42, and `-CAST(1.5 AS numeric(10,2))`
-    // runs numeric's `-` on 1.50.
-    translate_expr(
-        program,
-        referenced_tables,
-        operand,
-        target_register,
-        resolver,
-    )?;
-
-    if let (CastDecision::EngineRules, Some(tn)) = (&applied, type_name) {
-        let source = type_of(expr, &env);
-        let target = custom_type_cast_chain(tn, resolver.schema())?;
-        check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
-        emit_output_before_cast(program, &source, tn, target_register, resolver)?;
-    }
+    translate_expr(program, referenced_tables, expr, target_register, resolver)?;
 
     let cast_type_name = type_name.as_ref().map(|tn| crate::util::dequote(&tn.name));
 
     if let (Some(tn), Some(cast_type_name)) = (type_name, &cast_type_name) {
         if tn.array_dimensions > 0 {
-            resolver.schema().check_array_element_type(cast_type_name)?;
-            // A CAST to an array of a custom type casts each leaf element as a
-            // CAST to the type would, so the array holds the elements' values.
-            let element_type = ast::Type {
-                array_dimensions: 0,
-                ..tn.clone()
-            };
-            if let Some(resolved) = custom_type_cast_chain(&element_type, resolver.schema())? {
-                emit_array_leaf_loop(
-                    program,
-                    target_register,
-                    ArrayInput::Text(&crate::vdbe::insn::ArrayEncodeTarget::Cast),
-                    |program, leaf_reg| {
-                        emit_custom_type_cast(program, resolved, &element_type, leaf_reg, resolver)
-                    },
-                )?;
-                return Ok(target_register);
-            }
-            // The element type is a STRICT type name such as `integer`, or a
-            // custom type that takes arguments the CAST doesn't give. No
-            // ENCODE runs then, and the elements are checked
-            // against the custom type's BASE: `CAST('{Ab}' AS upper_text[])`
-            // for an upper_text(n) over text is `{Ab}`.
-            let element_type_name =
-                match resolver.schema().resolve_type_unchecked(cast_type_name)? {
-                    Some(resolved) => resolved.primitive,
-                    None => cast_type_name.clone(),
-                };
+            crate::schema::check_array_element_type(cast_type_name)?;
+            // The element type is a STRICT type name such as `integer`.
+            let element_type_name = cast_type_name.clone();
             // emit_array_encode_as() reads the type of the elements from a
             // column. No code reads the name of this column.
             let mut column = Column::new(
@@ -987,14 +852,9 @@ fn translate_cast_expr(
                 program,
                 target_register,
                 &column,
-                None,
                 resolver,
                 crate::vdbe::insn::ArrayEncodeTarget::Cast,
             )?;
-            return Ok(target_register);
-        }
-        if let Some(resolved) = custom_type_cast_chain(tn, resolver.schema())? {
-            emit_custom_type_cast(program, resolved, tn, target_register, resolver)?;
             return Ok(target_register);
         }
     }
@@ -1010,36 +870,11 @@ fn translate_cast_expr(
     Ok(target_register)
 }
 
-/// Emits the OUTPUT of the value in `reg`, of type `source`, or of each of its
-/// elements when it is an array, before a CAST to `type_name` (see
-/// `emit_output_for_other_type`).
-fn emit_output_before_cast(
-    program: &mut ProgramBuilder,
-    source: &ExprType,
-    type_name: &ast::Type,
-    reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    let (element, dimensions) = match source {
-        ExprType::Array {
-            element,
-            dimensions,
-        } => (&**element, *dimensions),
-        element => (element, 0),
-    };
-    let ExprType::Custom { type_def, .. } = element else {
-        return Ok(());
-    };
-    if dimensions != type_name.array_dimensions {
-        return Ok(());
-    }
-    let target = crate::util::dequote(&type_name.name);
-    if dimensions == 0 {
-        return emit_output_for_other_type(program, type_def, &target, reg, resolver);
-    }
-    emit_array_leaf_loop(program, reg, ArrayInput::Blob, |program, leaf_reg| {
-        emit_output_for_other_type(program, type_def, &target, leaf_reg, resolver)
-    })
+/// Whether a CAST to `type_name` can fail. Only array casts can, because they check
+/// each element. Keep this in sync with [translate_cast_expr], or a plan that stops
+/// at the first matching row hides the error.
+pub(super) fn cast_can_fail(type_name: &ast::Type) -> bool {
+    type_name.array_dimensions > 0
 }
 
 /// Whether `expr` is a call that reads an element of an array, written without parentheses.
@@ -1061,7 +896,6 @@ fn translate_array_element(
     inner: bool,
 ) -> Result<usize> {
     assert_engine_arrays(resolver);
-    let subscript = subscript_of_type(referenced_tables, resolver, &args[0]);
     let array_reg = program.alloc_register();
     match args[0].as_ref() {
         ast::Expr::FunctionCall { args: chained, .. } if is_array_element_call(&args[0]) => {
@@ -1085,7 +919,6 @@ fn translate_array_element(
         index_reg,
         dest,
         inner,
-        subscript,
     });
     Ok(dest)
 }
@@ -1123,200 +956,6 @@ fn translate_make_array(
     Ok(dest)
 }
 
-/// The subscripts of the type of `expr`, when it has a registered type that has them.
-fn subscript_of_type(
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-    expr: &ast::Expr,
-) -> Option<crate::types::Subscript> {
-    // a[i][j] is one subscript of an array of more than one dimension: only a
-    // parenthesized `(a[i])[j]` subscripts the element.
-    if is_array_element_call(expr) {
-        return None;
-    }
-    match super::expr_type::type_of(expr, &TypeEnv::new(referenced_tables, resolver)) {
-        super::expr_type::ExprType::Custom { type_def, .. } => type_def.subscript,
-        _ => None,
-    }
-}
-
-/// Whether the CAST of `operand` to `type_name` can fail for some value of
-/// `operand`. Only the engine's affinity cast, with no custom type at either
-/// end, never fails. Each other step of [translate_cast_expr] can reject a
-/// value, so this answers "can fail" for all of them, also where a step
-/// happens to accept every value.
-pub(super) fn cast_can_fail(operand: &ast::Expr, type_name: &ast::Type, env: &TypeEnv) -> bool {
-    // Every check before the last returns "can fail", so the order does not
-    // change the answer. The cheap checks come first: the dialect's decision
-    // can copy the operand.
-    if type_name.array_dimensions > 0 {
-        return true;
-    }
-    // An error here also fails the translation of the CAST, so the answer
-    // only picks a plan; "can fail" keeps the plan the query had.
-    if !matches!(custom_type_cast_chain(type_name, env.schema()), Ok(None)) {
-        return true;
-    }
-    let source = type_of(operand, env);
-    let source_element = match &source {
-        ExprType::Array { element, .. } => &**element,
-        source => source,
-    };
-    if matches!(source_element, ExprType::Custom { .. }) {
-        return true;
-    }
-    match apply_dialect_cast(
-        operand,
-        Some(type_name),
-        crate::dialect::CastContext::Explicit,
-        env,
-    ) {
-        Ok(CastDecision::EngineRules) => false,
-        // The dialect's conversion can reject a value, such as `'abc'::int`
-        // in PostgreSQL.
-        // FIXME(pg-catalog): This counts every cast that the dialect applies
-        // as one that can fail, also casts that cannot, such as int4 to int8.
-        // A lookup in pg_cast and pg_proc replaces this: the pg_cast entry of
-        // int4 to int8 uses the function int8(integer), which pg_proc marks
-        // proleakproof, so it raises no error. text to int4 has no pg_cast
-        // entry; it uses the input function of int4, which can fail.
-        Ok(CastDecision::Applied(_)) => true,
-        // The translation of the CAST raises the same error.
-        Err(_) => true,
-    }
-}
-
-/// What the dialect decides about the CAST of `operand`. A CAST without a
-/// type name is SQLite's, and goes by the rules of the engine.
-fn apply_dialect_cast(
-    operand: &ast::Expr,
-    type_name: Option<&ast::Type>,
-    context: crate::dialect::CastContext,
-    env: &TypeEnv,
-) -> Result<CastDecision> {
-    let Some(type_name) = type_name else {
-        return Ok(CastDecision::EngineRules);
-    };
-
-    use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
-    let source = || cast_source_of(operand, env, env.schema());
-    let target = cast_target_of(
-        type_ref_of_name(
-            &crate::util::dequote(&type_name.name),
-            type_name.array_dimensions,
-            written_type_params(type_name)
-                .into_iter()
-                .map(|param| *param)
-                .collect(),
-            env.schema(),
-        ),
-        env.schema(),
-    )?;
-
-    env.dialect().apply_cast(operand, &source, &target, context)
-}
-
-/// Emits a CAST of the value in `reg` to the custom type `type_name`, whose
-/// types are `resolved` (see `custom_type_cast_chain`).
-fn emit_custom_type_cast(
-    program: &mut ProgramBuilder,
-    resolved: crate::schema::ResolvedType,
-    type_name: &ast::Type,
-    reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    let chain = &resolved.chain;
-    // Build ty_params from AST TypeSize so parametric types
-    // (e.g. numeric(10,2)) get their parameters passed through.
-    let ty_params: Vec<Box<ast::Expr>> = match &type_name.size {
-        Some(ast::TypeSize::MaxSize(e)) => vec![e.clone()],
-        Some(ast::TypeSize::TypeSize(e1, e2)) => {
-            vec![e1.clone(), e2.clone()]
-        }
-        None => Vec::new(),
-    };
-
-    // A type may take more values in a CAST than in a column: the boolean
-    // of the PostgreSQL frontend gives true for every nonzero integer in a
-    // CAST. Its conversion runs before the type stores the value. A CAST to
-    // a domain runs the conversion of the type the domain is based on.
-    let is_domain = chain[0].is_domain;
-    for type_def in chain {
-        if let Some(cast) = type_def.cast() {
-            emit_conversion_with_params(
-                program, type_def, "CAST", cast, reg, &ty_params, resolver,
-            )?;
-        }
-    }
-    // The CAST first converts the value to the type's input type as a
-    // CAST to that type would, then stores it as a column of the type
-    // does: CAST(5.5 AS smallint) is 5, as are CAST(5.5 AS bigint) and
-    // CAST(5.5 AS d) for a domain d over integer.
-    match resolver.schema().plain_input_type(&resolved)? {
-        StrictType::Stores(storage_class) => program.emit_insn(Insn::Cast {
-            reg,
-            affinity: storage_class.affinity(),
-        }),
-        StrictType::Any => {}
-    }
-    emit_store_value(
-        program,
-        &resolved,
-        reg,
-        Coerce::WithArgs(&ty_params),
-        resolver,
-    )?;
-    // The domain's CHECKs see the value the column of the domain stores.
-    if is_domain {
-        emit_domain_cast_constraints(program, &resolved, type_name, reg, resolver)?;
-    }
-    Ok(())
-}
-
-/// The custom types a CAST to `type_name` stores its value as, the way a
-/// column of the type stores it, or None when the CAST is SQLite's CAST. A
-/// domain stores through every type under it, then checks its constraints on
-/// the stored value. A CAST with type arguments applies their limits too:
-/// CAST('3.504' AS numeric(10,2)) is 3.50. Array types are not covered here.
-fn custom_type_cast_chain(
-    type_name: &ast::Type,
-    schema: &crate::schema::Schema,
-) -> Result<Option<crate::schema::ResolvedType>> {
-    if type_name.array_dimensions > 0 {
-        return Ok(None);
-    }
-    let Some(mut resolved) =
-        schema.resolve_type_unchecked(&crate::util::dequote(&type_name.name))?
-    else {
-        return Ok(None);
-    };
-    if resolved.is_domain() {
-        return Ok(Some(resolved));
-    }
-    if is_sqlite_cast_to(resolved.leaf(), type_name) {
-        return Ok(None);
-    }
-    resolved.chain.truncate(1);
-    Ok(Some(resolved))
-}
-
-/// Whether a CAST to `type_def`, written as `type_name`, is SQLite's CAST
-/// instead: the type takes arguments and `type_name` doesn't give all of them,
-/// and the type does not allow a name without them.
-/// CAST(x AS NUMERIC) is a common SQLite idiom.
-pub(crate) fn is_sqlite_cast_to(type_def: &TypeDef, type_name: &ast::Type) -> bool {
-    let type_arg_count = match &type_name.size {
-        Some(ast::TypeSize::MaxSize(_)) => 1,
-        Some(ast::TypeSize::TypeSize(..)) => 2,
-        None => 0,
-    };
-    let user_param_count = type_def.user_params().count();
-    !type_def.is_domain
-        && user_param_count != 0
-        && type_arg_count != user_param_count
-        && !(type_arg_count == 0 && type_def.params_optional)
-}
-
 #[inline(never)]
 fn translate_collate_expr(
     program: &mut ProgramBuilder,
@@ -1349,34 +988,17 @@ fn translate_function_call_expr(
 ) -> Result<usize> {
     let ast::Expr::FunctionCall {
         name,
-        distinctness,
+        distinctness: _,
         args,
         filter_over,
-        order_by,
-        within_group,
+        order_by: _,
+        within_group: _,
         schema_expr,
     } = expr
     else {
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
     };
     let args_count = args.len();
-    // Binding inlines the calls it sees. An expression that is compiled
-    // without binding, like a column default, gets here.
-    if let Some(inlined) = resolver.catalog.inline_function_call(
-        name.as_str(),
-        args,
-        AggregateClauses::new(distinctness, order_by, within_group, filter_over),
-        program.depth_of_compiled_expr(),
-        WrittenCall::InDefinition,
-    )? {
-        return translate_expr(
-            program,
-            referenced_tables,
-            &inlined,
-            target_register,
-            resolver,
-        );
-    }
     let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
         crate::bail_parse_error!("no such function: {}", name.as_str());
     };
@@ -1428,10 +1050,7 @@ fn translate_function_call_expr(
                     let env = TypeEnv::new(referenced_tables, resolver);
                     let written_types: Vec<ExprType> =
                         args.iter().map(|arg| type_of(arg, &env)).collect();
-                    written_types
-                        .into_iter()
-                        .map(|ty| argument_type_text(ty, resolver.schema()))
-                        .collect()
+                    written_types.iter().map(ExprType::to_string).collect()
                 }
                 _ => Vec::new(),
             };
@@ -1528,8 +1147,7 @@ fn translate_function_call_expr(
                 ScalarFunc::Cast => {
                     unreachable!("this is always ast::Expr::Cast")
                 }
-                // Arity and custom-types checks are done at bind time
-                // in validate_custom_type_function_call.
+                // Arity and refuse_removed_function_call are checked at bind time.
                 ScalarFunc::Array => {
                     let elements_are_arrays =
                         array_constructor_of_arrays(referenced_tables, resolver, args);
@@ -1576,19 +1194,14 @@ fn translate_function_call_expr(
                     // coalesce function is implemented as a series of not null checks
                     // whenever a not null check succeeds, we jump to the end of the series
                     let label_coalesce_end = program.allocate_label();
-                    let values_type = untyped_values_type(
-                        args.iter().map(|arg| arg.as_ref()),
-                        referenced_tables,
-                        resolver,
-                    )?;
                     for (index, arg) in args.iter().enumerate() {
-                        let reg = translate_returned_value(
+                        let reg = translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             arg,
-                            values_type.as_ref(),
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                         if index < args.len() - 1 {
                             program.emit_insn(Insn::NotNull {
@@ -1659,20 +1272,14 @@ fn translate_function_call_expr(
                             srf.to_string()
                         );
                     }
-
-                    let values_type = untyped_values_type(
-                        args.iter().map(|arg| arg.as_ref()),
-                        referenced_tables,
-                        resolver,
-                    )?;
                     let temp_reg = program.alloc_register();
-                    translate_returned_value(
+                    translate_expr_no_constant_opt(
                         program,
                         referenced_tables,
                         &args[0],
-                        values_type.as_ref(),
                         temp_reg,
                         resolver,
+                        NoConstantOptReason::RegisterReuse,
                     )?;
                     let before_copy_label = program.allocate_label();
                     program.emit_insn(Insn::NotNull {
@@ -1680,13 +1287,13 @@ fn translate_function_call_expr(
                         target_pc: before_copy_label,
                     });
 
-                    translate_returned_value(
+                    translate_expr_no_constant_opt(
                         program,
                         referenced_tables,
                         &args[1],
-                        values_type.as_ref(),
                         temp_reg,
                         resolver,
+                        NoConstantOptReason::RegisterReuse,
                     )?;
                     program.preassign_label_to_next_insn(before_copy_label);
                     program.emit_insn(Insn::Copy {
@@ -1702,11 +1309,6 @@ fn translate_function_call_expr(
 
                     let iif_end_label = program.allocate_label();
                     let condition_reg = program.alloc_register();
-                    let values_type = untyped_values_type(
-                        iif_values(args).map(|arg| arg.as_ref()),
-                        referenced_tables,
-                        resolver,
-                    )?;
 
                     for pair in args.chunks_exact(2) {
                         let condition_expr = &pair[0];
@@ -1728,13 +1330,13 @@ fn translate_function_call_expr(
                             jump_if_null: true,
                         });
 
-                        translate_returned_value(
+                        translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             value_expr,
-                            values_type.as_ref(),
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                         program.emit_insn(Insn::Goto {
                             target_pc: iif_end_label,
@@ -1744,13 +1346,13 @@ fn translate_function_call_expr(
                     }
 
                     if args.len() % 2 != 0 {
-                        translate_returned_value(
+                        translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             args.last().unwrap(),
-                            values_type.as_ref(),
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                     } else {
                         program.emit_insn(Insn::Null {
@@ -1892,7 +1494,9 @@ fn translate_function_call_expr(
                         crate::bail_parse_error!("min function with no arguments");
                     }
                     let start_reg = program.alloc_registers(args.len());
-                    translate_compared_args(program, referenced_tables, args, start_reg, resolver)?;
+                    for (i, arg) in args.iter().enumerate() {
+                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
+                    }
 
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
@@ -1915,12 +1519,17 @@ fn translate_function_call_expr(
                     let first_reg = program.alloc_register();
                     let second_reg = program.alloc_register();
                     if matches!(srf, ScalarFunc::Nullif) {
-                        translate_compared_pair(
+                        translate_compared_operand(
                             program,
                             referenced_tables,
                             &args[0],
-                            &args[1],
                             first_reg,
+                            resolver,
+                        )?;
+                        translate_compared_operand(
+                            program,
+                            referenced_tables,
+                            &args[1],
                             second_reg,
                             resolver,
                         )?;
@@ -2141,94 +1750,6 @@ fn translate_function_call_expr(
                         false,
                     )
                 }
-                ScalarFunc::UnionValueFunc => {
-                    let args = expect_arguments_exact!(args, 2, srf);
-                    let tag_name = extract_string_literal(&args[0])?;
-                    // union_value('tag', val): resolve the tag against the
-                    // target column's union type. The target is set by
-                    // INSERT/UPDATE/UPSERT before translating the value.
-                    let Some(union_td) = program.target_union_type().cloned() else {
-                        return Err(crate::LimboError::ParseError(
-                                    "union_value() can only be used in INSERT/UPDATE targeting a union-typed column".to_string()
-                                ));
-                    };
-                    let Some((tag_index, variant)) = union_td.find_union_variant(&tag_name) else {
-                        return Err(crate::LimboError::ParseError(format!(
-                            "unknown variant '{}' in union type '{}'",
-                            tag_name,
-                            union_td.display_name()
-                        )));
-                    };
-                    // If the variant's type is itself a union, a nested
-                    // union_value() resolves against the inner union type,
-                    // not the outer one.
-                    let value_reg = program.alloc_register();
-                    program.with_target_union_type(
-                        resolver.schema(),
-                        &variant.type_name,
-                        |program| {
-                            translate_expr(
-                                program,
-                                referenced_tables,
-                                &args[1],
-                                value_reg,
-                                resolver,
-                            )
-                        },
-                    )?;
-                    program.emit_insn(Insn::UnionPack {
-                        tag_index,
-                        value_reg,
-                        dest: target_register,
-                    });
-                    Ok(target_register)
-                }
-                ScalarFunc::UnionTagFunc => {
-                    // union_tag(col): resolve col's union type for index→name lookup.
-                    let args = expect_arguments_exact!(args, 1, srf);
-                    let td = resolve_union_from_column(&args[0], referenced_tables, resolver);
-                    let tag_names = td
-                        .as_ref()
-                        .and_then(|td| td.union_def())
-                        .map(|ud| Arc::clone(&ud.tag_names))
-                        .unwrap_or_else(|| Arc::from(Vec::<String>::new()));
-                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
-                                [src_reg <- 0],
-                                Insn::UnionTag { src_reg, dest: target_register, tag_names })
-                }
-                ScalarFunc::UnionExtractFunc => {
-                    let args = expect_arguments_exact!(args, 2, srf);
-                    let tag_name = extract_string_literal(&args[1])?;
-                    // union_extract(col, 'tag'): resolve col's union type for name→index.
-                    let td = resolve_union_from_column(&args[0], referenced_tables, resolver);
-                    let tag_index = td
-                        .as_ref()
-                        .and_then(|td| td.resolve_union_tag_index(&tag_name))
-                        .ok_or_else(|| {
-                            crate::LimboError::ParseError(format!(
-                                "cannot resolve union variant '{tag_name}' for union_extract"
-                            ))
-                        })?;
-                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
-                                [src_reg <- 0],
-                                Insn::UnionExtract { src_reg, expected_tag: tag_index, dest: target_register })
-                }
-                ScalarFunc::StructExtractFunc => {
-                    let args = expect_arguments_exact!(args, 2, srf);
-                    let field_name = extract_string_literal(&args[1])?;
-                    let td = resolve_struct_from_expr(&args[0], referenced_tables, resolver);
-                    let (field_index, _) = td
-                        .as_ref()
-                        .and_then(|td| td.find_struct_field(&field_name))
-                        .ok_or_else(|| {
-                            crate::LimboError::ParseError(format!(
-                                "cannot resolve struct field '{field_name}' for struct_extract"
-                            ))
-                        })?;
-                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
-                                [src_reg <- 0],
-                                Insn::StructField { src_reg, field_index, dest: target_register })
-                }
                 ScalarFunc::NextVal | ScalarFunc::SetVal => translate_sequence_function(
                     program,
                     args,
@@ -2422,17 +1943,7 @@ fn translate_id_expr(
     let ast::Expr::Id(id) = expr else {
         unreachable!("translate_id_expr expects Expr::Id");
     };
-    // Check for custom type expression overrides (e.g. `value` placeholder)
-    if let Some(&reg) = program.id_register_overrides.get(id.as_str()) {
-        program.emit_insn(Insn::Copy {
-            src_reg: reg,
-            dst_reg: target_register,
-            extra_amount: 0,
-        });
-        return Ok(target_register);
-    }
-    // As in SQLite, only a double-quoted name may be read as a string, so in a
-    // custom type's `ENCODE value * f` an unknown `f` is an error, not 'f'.
+    // As in SQLite, only a double-quoted name may be read as a string.
     if !resolver.dqs_dml.is_enabled() || !id.quoted_with('"') {
         crate::bail_parse_error!("no such column: {}", id.as_str());
     }
@@ -2721,20 +2232,11 @@ fn translate_column_expr(
                 let Some(column) = table.get_column_at(table_col_idx) else {
                     crate::bail_parse_error!("column index out of bounds");
                 };
-                // Skip affinity for custom types — the stored value is
-                // already in BASE type format; the custom type name may
-                // produce wrong affinity (e.g. "doubled" → REAL due to "DOUB").
-                //
-                // Also skip for virtual columns without a stored index value,
+                // Skip for virtual columns without a stored index value,
                 // we already applied affinity for these.
                 let virtual_already_applied =
                     table_column.is_virtual_generated() && !read_from_index;
-                if !(virtual_already_applied
-                    || resolver
-                        .schema()
-                        .get_type_def(&column.ty_str, table.is_strict())
-                        .is_some())
-                {
+                if !virtual_already_applied {
                     maybe_apply_affinity(column, target_register, program);
                 }
             }
@@ -3237,9 +2739,7 @@ fn translate_raise_expr(
         }
         ResolveType::Replace => {
             crate::bail_parse_error!("REPLACE is not valid for RAISE");
-        } // If the custom type requires parameters but the CAST
-          // doesn't provide them (e.g. CAST(x AS NUMERIC) vs
-          // CAST(x AS numeric(10,2))), fall through to regular CAST.
+        }
     }
     Ok(target_register)
 }
@@ -3252,17 +2752,6 @@ fn translate_unary_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
-    {
-        if result_reg != target_register {
-            program.emit_insn(Insn::Copy {
-                src_reg: result_reg,
-                dst_reg: target_register,
-                extra_amount: 0,
-            });
-        }
-        return Ok(target_register);
-    }
     let ast::Expr::Unary(op, expr) = expr else {
         unreachable!("translate_unary_expr expects Expr::Unary");
     };
@@ -3527,49 +3016,5 @@ fn translate_merged_column(
         }
     }
     program.preassign_label_to_next_insn(end_label);
-    Ok(target_register)
-}
-
-/// Emits a typed call. The function is found by its id, not its name, so a
-/// built-in function with the same name can't run.
-fn translate_typed_call(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    function: ast::FunctionId,
-    args: &[Box<ast::Expr>],
-    target_register: usize,
-    resolver: &Resolver,
-) -> Result<usize> {
-    // The typer types all nodes of an expression or none. An untyped argument
-    // means a rewrite broke that. A register holds a value that a statement
-    // assigns to a column. Its type is the dialect type of the expression that
-    // computed the value (dialect_assignment_cast).
-    turso_assert!(
-        args.iter().all(|arg| matches!(
-            arg.as_ref(),
-            ast::Expr::TypedConst { .. }
-                | ast::Expr::TypedCall { .. }
-                | ast::Expr::Column { .. }
-                | ast::Expr::Register { .. }
-        )),
-        "a typed call has an untyped argument"
-    );
-    let func = resolver.resolve_function_id(function, args.len())?;
-    let start = program.alloc_registers(args.len());
-    for (i, arg) in args.iter().enumerate() {
-        translate_expr(program, referenced_tables, arg, start + i, resolver)?;
-    }
-    let func_ctx = FuncCtx {
-        pure_call: None,
-        func,
-        arg_count: crate::vdbe::insn::to_u32(args.len()),
-        // FIXME(pg-collation): BINARY works only because typed calls are
-        // integer functions. PostgreSQL passes the input collation
-        // (FuncExpr.inputcollid). Typed calls must carry it before text
-        // functions are typed.
-        collation: CollationSeq::BINARY,
-    };
-    let arg_registers: Vec<usize> = (start..start + args.len()).collect();
-    emit_function_call(program, func_ctx, &arg_registers, target_register)?;
     Ok(target_register)
 }

@@ -13,7 +13,6 @@
 
 @database :memory:
 
-@compat-gap "type:jsonb"
 test jsonb-column-can-be-sorted {
     CREATE TABLE docs (id integer PRIMARY KEY, body jsonb);
     INSERT INTO docs VALUES (1, '{"a":1}');
@@ -22,8 +21,6 @@ test jsonb-column-can-be-sorted {
 expect {
     {"a": 1}
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 @compat-gap "type:jsonb"
 test jsonb-column-can-be-indexed {
@@ -35,8 +32,10 @@ test jsonb-column-can-be-indexed {
 expect {
     1
 }
-@sqlstate 42601
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
 
 # ALTER TABLE ADD UNIQUE makes an index, so it refuses jsonb as CREATE INDEX
 # does. An index that compares the stored text keeps both '1' and '1.0', but
@@ -51,8 +50,10 @@ test jsonb-column-can-have-an-added-unique-constraint {
 expect {
     docs_body_key
 }
-@sqlstate 42601
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
 
 @compat-gap "type:jsonb"
 test added-unique-constraint-finds-equal-jsonb-values {
@@ -62,10 +63,11 @@ test added-unique-constraint-finds-equal-jsonb-values {
 }
 @sqlstate 23505
 expect error {could not create unique index "docs_body_key"}
-@sqlstate 42601
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
 
-@compat-gap "type:jsonb"
 test column-of-a-domain-over-jsonb-can-be-sorted {
     CREATE DOMAIN jsonb_doc AS jsonb;
     CREATE TABLE docs (id integer PRIMARY KEY, body jsonb_doc);
@@ -76,5 +78,3 @@ expect {
     [9]
     [10]
 }
-@sqlstate 42601
-expect @tursopg error {}

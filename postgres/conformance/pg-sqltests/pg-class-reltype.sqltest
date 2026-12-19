@@ -1,0 +1,341 @@
+# pg_class.reltype is the oid of the composite type of a table, a view or a
+# materialized view, and 0 for an index and a sequence. PostgreSQL makes that
+# row type, and the array type of it, in pg_type when it makes the relation
+# (heap_create_with_catalog). tursopg does the same for a table. A statement
+# cannot name the row type of a table of a user yet: PostgreSQL records each
+# object that names it in pg_depend, which tursopg does not have
+# (FIXME(pg-depend) in typing/parse_type.rs). PostgreSQL 18.7 gave the answers.
+
+@database :memory:
+
+test reltype-of-an-index-and-a-sequence-is-0 {
+    CREATE TABLE t(a int);
+    CREATE INDEX t_a_idx ON t(a);
+    CREATE SEQUENCE s;
+    SELECT relname, reltype FROM pg_class WHERE relname IN ('t_a_idx', 's') ORDER BY 1;
+}
+expect {
+    s|0
+    t_a_idx|0
+}
+
+# The name is the name that the test had as a gap test.
+test reltype-of-a-table-is-not-supported {
+    CREATE TABLE t(a int);
+    SELECT relname, reltype::regtype FROM pg_class WHERE relname = 't';
+}
+expect {
+    t|t
+}
+
+test reltype-of-a-catalog-is-its-built-in-row-type {
+    SELECT relname, reltype, reltype::regtype FROM pg_class
+    WHERE relname IN ('pg_class', 'pg_type') ORDER BY 1;
+}
+expect {
+    pg_class|83|pg_class
+    pg_type|71|pg_type
+}
+
+test a-table-has-a-row-type-and-an-array-type-in-pg-type {
+    CREATE TABLE t(a int, b text);
+    SELECT typname, typlen, typbyval, typtype, typcategory, typispreferred, typisdefined,
+           typdelim, typrelid::regclass, typsubscript, typelem::regtype, typarray::regtype,
+           typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze,
+           typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation,
+           typdefaultbin, typdefault, typacl, pg_get_userbyid(typowner) = current_user
+    FROM pg_type WHERE typname IN ('t', '_t') ORDER BY typname;
+}
+expect {
+    _t|-1|f|b|A|f|t|,|-|array_subscript_handler|t|-|array_in|array_out|array_recv|array_send|-|-|array_typanalyze|d|x|f|0|-1|0|0||||t
+    t|-1|f|c|C|f|t|,|t|-|-|t[]|record_in|record_out|record_recv|record_send|-|-|-|d|x|f|0|-1|0|0||||t
+}
+
+# heap_create_with_catalog takes the oid of the relation, then the oid of the
+# array type, then the oid of the row type.
+test the-array-type-and-the-row-type-take-the-oids-after-the-table {
+    CREATE TABLE t(a int);
+    SELECT c.oid < t.typarray, t.typarray < c.reltype
+    FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relname = 't';
+}
+expect {
+    t|t
+}
+
+test regtype-reads-and-prints-the-row-type-of-a-table {
+    CREATE TABLE t(a int);
+    SELECT 't'::regtype, '_t'::regtype, 't[]'::regtype, to_regtype('public.t'),
+           format_type('t'::regtype, NULL),
+           't'::regtype = (SELECT reltype FROM pg_class WHERE relname = 't');
+}
+expect {
+    t|t[]|t[]|t|t|t
+}
+
+test drop-table-drops-the-row-type-and-its-array-type {
+    CREATE TABLE t(a int);
+    DROP TABLE t;
+    SELECT count(*) FROM pg_type WHERE typname IN ('t', '_t');
+    SELECT to_regtype('t'), to_regtype('_t');
+}
+expect {
+    0
+    |
+}
+
+test drop-schema-cascade-drops-the-row-type-of-its-table {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t(a int);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('t', '_t');
+}
+expect {
+    0
+}
+
+test a-rolled-back-create-table-leaves-no-row-type {
+    BEGIN;
+    CREATE TABLE t(a int);
+    ROLLBACK;
+    SELECT count(*) FROM pg_type WHERE typname IN ('t', '_t');
+    SELECT to_regtype('t');
+}
+expect {
+    0
+
+}
+
+test rename-of-a-table-renames-the-row-type-and-its-array-type {
+    CREATE TABLE t(a int);
+    ALTER TABLE t RENAME TO u;
+    SELECT typname, typrelid::regclass, typelem::regtype FROM pg_type
+    WHERE typname IN ('t', '_t', 'u', '_u') ORDER BY typname;
+    SELECT to_regtype('t'), to_regtype('_t');
+}
+expect {
+    _u|-|u
+    u|u|-
+    |
+}
+
+test rename-of-a-table-to-the-name-of-a-type-fails-with-42710 {
+    CREATE TABLE t(a int);
+    CREATE TYPE u AS ENUM ('a');
+    ALTER TABLE t RENAME TO u;
+}
+@sqlstate 42710
+expect error {
+    type "u" already exists
+}
+
+test the-row-type-has-the-owner-of-the-table {
+    CREATE ROLE reltype_owner;
+    CREATE TABLE t(a int);
+    ALTER TABLE t OWNER TO reltype_owner;
+    SELECT typname, pg_get_userbyid(typowner) FROM pg_type
+    WHERE typname IN ('t', '_t') ORDER BY typname;
+}
+expect {
+    _t|reltype_owner
+    t|reltype_owner
+}
+
+test drop-type-of-a-row-type-fails-with-2BP01 {
+    CREATE TABLE t(a int);
+    DROP TYPE t;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type t because table t requires it
+}
+
+test drop-type-cascade-of-a-row-type-fails-with-2BP01 {
+    CREATE TABLE t(a int);
+    DROP TYPE t CASCADE;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type t because table t requires it
+}
+
+test drop-type-of-the-array-type-of-a-row-type-fails-with-2BP01 {
+    CREATE TABLE t(a int);
+    DROP TYPE _t;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type t\[\] because type t requires it
+}
+
+test create-type-with-the-name-of-a-table-fails-with-42710 {
+    CREATE TABLE t(a int);
+    CREATE TYPE t AS ENUM ('a');
+}
+@sqlstate 42710
+expect error {
+    type "t" already exists
+}
+
+test create-table-with-the-name-of-a-type-fails-with-42710 {
+    CREATE TYPE t AS ENUM ('a');
+    CREATE TABLE t(a int);
+}
+@sqlstate 42710
+expect error {
+    type "t" already exists
+}
+
+test create-table-with-the-name-of-a-table-fails-with-42P07 {
+    CREATE TABLE t(a int);
+    CREATE TABLE t(b int);
+}
+@sqlstate 42P07
+expect error {
+    relation "t" already exists
+}
+
+# FuncNameAsType does not take a composite type, so the name of a table is
+# not a cast in the form of a function call.
+test the-name-of-a-table-is-not-a-cast-function {
+    CREATE TABLE t(a int);
+    SELECT t(1);
+}
+@sqlstate 42883
+expect error {
+    function t\(integer\) does not exist
+}
+
+# The query of CREATE TABLE AS does not see the catalog rows of the table
+# that the statement makes.
+test create-table-as-does-not-read-the-row-type-of-its-table {
+    CREATE TABLE c AS SELECT count(*) AS n FROM pg_type WHERE typname IN ('c', '_c');
+    SELECT n FROM c;
+    SELECT count(*) FROM pg_type WHERE typname IN ('c', '_c');
+}
+expect {
+    0
+    2
+}
+
+@compat-gap "type:row-type-of-table"
+test a-column-of-the-row-type-of-a-table {
+    CREATE TABLE t(a int);
+    CREATE TABLE u(x t);
+    INSERT INTO u VALUES (NULL);
+    SELECT count(*) FROM u;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row type of the relation "t" is not supported
+}
+
+@compat-gap "type:row-type-of-table"
+test a-function-parameter-of-the-row-type-of-a-table {
+    CREATE TABLE t(a int);
+    CREATE FUNCTION f(t) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT f(NULL);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row type of the relation "t" is not supported
+}
+
+@compat-gap "type:array-of-relation-row"
+test cast-to-the-array-type-of-the-row-type-of-a-table {
+    CREATE TABLE t(a int);
+    SELECT NULL::t[] IS NULL;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row type of the relation "t" is not supported
+}
+
+# makeArrayTypeName gives the array type another name when a type has the
+# name, and a new type or table with the name of an array type that
+# PostgreSQL made renames that array type (moveArrayTypeName). tursopg
+# refuses both (FIXME(pg-user-types) in user_types.rs).
+@compat-gap "type:array-of-relation-row"
+test create-table-beside-a-table-with-its-array-type-name {
+    CREATE TABLE _t(a int);
+    CREATE TABLE t(a int);
+    SELECT typname FROM pg_type WHERE typname IN ('t', '_t', '__t', '_t_1') ORDER BY typname COLLATE "C";
+}
+expect {
+    __t
+    _t
+    _t_1
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a relation whose array type name "_t" is the name of another type is not supported
+}
+
+@compat-gap "type:array-of-relation-row"
+test create-table-with-the-name-of-the-array-type-of-a-table {
+    CREATE TABLE t(a int);
+    CREATE TABLE _t(a int);
+    SELECT typname FROM pg_type WHERE typname IN ('t', '_t', '__t', '__t_1') ORDER BY typname COLLATE "C";
+}
+expect {
+    __t
+    __t_1
+    _t
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a relation with the name of the array type "_t" is not supported
+}
+
+@compat-gap "type:array-of-relation-row"
+test create-type-with-the-name-of-the-array-type-of-a-table {
+    CREATE TABLE t(a int);
+    CREATE TYPE _t AS ENUM ('a');
+    SELECT typname FROM pg_type WHERE typname IN ('t', '_t', '__t', '__t_1') ORDER BY typname COLLATE "C";
+}
+expect {
+    __t
+    __t_1
+    _t
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an enum with the name of the array type "_t" is not supported
+}
+
+@compat-gap "type:array-of-relation-row"
+test rename-of-a-table-beside-a-table-with-its-array-type-name {
+    CREATE TABLE t(a int);
+    CREATE TABLE _u(a int);
+    ALTER TABLE t RENAME TO u;
+    SELECT typname FROM pg_type WHERE typname IN ('u', '_u', '__u', '_u_1') ORDER BY typname COLLATE "C";
+}
+expect {
+    __u
+    _u
+    _u_1
+    u
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a relation whose array type name "_u" is the name of another type is not supported
+}
+
+test other-columns-of-a-table-can-be-read {
+    CREATE TABLE t(a int);
+    SELECT relname, relkind, relpersistence FROM pg_class WHERE relname = 't';
+}
+expect {
+    t|r|p
+}

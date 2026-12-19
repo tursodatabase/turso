@@ -254,8 +254,7 @@ pub enum Stmt {
         /// for each number of parameters.
         argument_count: usize,
         /// The expression that a call of the function computes, with the
-        /// parameters of the function as numbered parameters. The engine
-        /// checks that it can compile the expression in place of a call.
+        /// parameters of the function as numbered parameters.
         body: Box<Expr>,
         /// The declared parameter and result types. None in SQLite, and when the types are
         /// known only at a call, as for a parameter of type `anyelement`.
@@ -272,13 +271,20 @@ pub enum Stmt {
         /// The functions to drop, as the statement names them.
         functions: Vec<FunctionSignature>,
     },
+    /// A statement that only the dialect's catalog knows, such as PostgreSQL's
+    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it a write transaction,
+    /// the catalog's instructions and a new schema cookie.
+    DialectCatalog {
+        /// The statement text as the frontend got it. The catalog parses it again.
+        sql: String,
+    },
     /// `CREATE DOMAIN`
     CreateDomain {
         /// `IF NOT EXISTS`
         if_not_exists: bool,
         /// domain name
         domain_name: String,
-        /// base type (primitive or another domain/custom type)
+        /// base type (a built-in type or another domain)
         base_type: String,
         /// default expression
         default: Option<Box<Expr>>,
@@ -537,21 +543,8 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
-/// What the engine tells a dialect while the dialect types a bound expression.
-pub trait TypingContext {
-    /// The type of this column, or None if the engine doesn't know it.
-    fn column_type(&self, table: TableInternalId, column: usize) -> Option<DialectType>;
-
-    /// Whether the engine can run `function` with `arg_count` arguments.
-    fn has_function(&self, function: FunctionId, arg_count: usize) -> bool;
-
-    /// Whether the engine reads a call of `name` with `arg_count` arguments
-    /// as a call of an SQL function that a user defined.
-    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool;
-}
-
-/// Returns the types of the columns and subqueries that a bound expression reads.
-/// The typer calls it to type a column reference.
+/// The types of the columns that a bound expression reads, for the typer. In a typed
+/// dialect every column has a type, so the methods return no Option.
 pub trait ColumnTypes {
     /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
@@ -597,9 +590,6 @@ pub enum Expr {
     Register {
         /// The register.
         register: usize,
-        /// The custom type of the column value the register holds, so
-        /// that operators on it work as they do on the column.
-        custom_type: Option<Box<Type>>,
     },
     /// An aggregate call that an enclosing query computes, written in a
     /// subquery that reads its value. Not SQL syntax. Like SQLite's
@@ -792,32 +782,9 @@ pub enum Expr {
         /// elements of the array
         elements: Vec<Box<Expr>>,
     },
-    /// `expr[index]` subscript/element access
-    Subscript {
-        /// base expression (the array)
-        base: Box<Expr>,
-        /// index expression
-        index: Box<Expr>,
-    },
-    /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
-    TypedConst { value: Literal, ty: DialectType },
-    /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
-    /// Operators and casts are calls too. Not SQL syntax. The arguments are
-    /// typed nodes or columns.
-    TypedCall {
-        function: FunctionId,
-        args: Vec<Box<Expr>>,
-        /// The result type. PostgreSQL keeps no modifier for it.
-        result: TypeId,
-        /// The engine's comparison operator that gives the same result as
-        /// the call on its two arguments, or None. The optimizer uses a call
-        /// with a comparison as that operator, for example to seek an index.
-        /// PostgreSQL's planner finds it from the operator of an OpExpr in
-        /// pg_amop.
-        comparison: Option<Operator>,
-    },
-    /// Syntax that a typed dialect resolves from types. Binding replaces it with [Expr::Typed].
-    /// Example: PostgreSQL's `a + b` chooses its operator from the types of `a` and `b`.
+    /// Syntax whose meaning depends on its operand types. Example: in PostgreSQL, `a + b`
+    /// is a different operator for int4 and for numeric. Name binding calls the typer, which
+    /// replaces it with [Expr::Typed].
     Unresolved(Box<Unresolved>),
     /// An expression that the typer typed. The parser never writes it.
     Typed(Box<Typed>),
@@ -859,8 +826,6 @@ pub enum ParameterKind {
     /// it. A statement binds the parameters of the other kinds, and the
     /// Variable opcode reads them.
     CallerColumn {
-        /// The custom type of the column value.
-        custom_type: Option<Box<Type>>,
         /// The collation of the column. Comparisons of the parameter use it
         /// like they use a column's collation.
         collation: Option<Box<str>>,
@@ -899,18 +864,11 @@ impl Parameter {
     }
 
     /// A parameter that stands for a column of the caller of a subprogram,
-    /// with the given custom type and collation, or for the rowid when
-    /// `is_rowid` is true.
-    pub fn for_column(
-        index: NonZeroU32,
-        custom_type: Option<Type>,
-        collation: Option<&str>,
-        is_rowid: bool,
-    ) -> Self {
+    /// with the given collation, or for the rowid when `is_rowid` is true.
+    pub fn for_column(index: NonZeroU32, collation: Option<&str>, is_rowid: bool) -> Self {
         Self {
             index,
             kind: ParameterKind::CallerColumn {
-                custom_type: custom_type.map(Box::new),
                 collation: collation.map(Into::into),
                 is_rowid,
                 dialect_type: None,
@@ -924,7 +882,6 @@ impl Parameter {
         Self {
             index,
             kind: ParameterKind::CallerColumn {
-                custom_type: None,
                 collation: None,
                 is_rowid: false,
                 dialect_type: Some(dialect_type),
@@ -944,15 +901,6 @@ impl Parameter {
         match self.kind {
             ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Declared(_) => true,
             ParameterKind::Named(_) | ParameterKind::CallerColumn { .. } => false,
-        }
-    }
-
-    /// The custom type of the column that the parameter stands for, if any.
-    pub fn custom_type(&self) -> Option<&Type> {
-        match &self.kind {
-            ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
-            ParameterKind::Declared(ty) => Some(ty),
-            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
         }
     }
 
@@ -1015,12 +963,9 @@ impl Expr {
         Expr::Binary(Box::new(lhs), operator, Box::new(rhs))
     }
 
-    /// A register that holds no custom-type value.
+    /// The value in `register`.
     pub fn register(register: usize) -> Expr {
-        Expr::Register {
-            register,
-            custom_type: None,
-        }
+        Expr::Register { register }
     }
 
     pub fn not_null(expr: Expr) -> Expr {
@@ -2093,7 +2038,7 @@ pub struct CreatePolicy {
     /// `WITH CHECK`: which new rows the policy lets the roles write
     pub check_expr: Option<Box<Expr>>,
     /// `using_expr` as the statement wrote it, in the SQL of the frontend
-    /// that parsed it, for catalogs that show the condition in that SQL
+    /// that parsed it, for a catalog that stores the condition as that SQL
     pub using_sql: Option<String>,
     /// `check_expr` as the statement wrote it, like `using_sql`
     pub check_sql: Option<String>,

@@ -65,7 +65,7 @@ fn get_uuid(value: &Value) -> &[u8; UUID_LEN] {
 }
 
 /// `UUIDPGetDatum`.
-fn uuid(data: [u8; UUID_LEN]) -> Value {
+pub(crate) fn uuid(data: [u8; UUID_LEN]) -> Value {
     datum::blob(data.to_vec())
 }
 

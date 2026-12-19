@@ -7,7 +7,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use turso_core::{
-    Connection, IOResult, LimboError, Row, StatementStatusCounter, StepResult, Value,
+    ast, Connection, IOResult, LimboError, Row, StatementStatusCounter, StepResult, Value,
 };
 
 use crate::error::in_failed_sql_transaction_error;
@@ -21,8 +21,8 @@ pub(crate) enum TxRole {
     /// Rejected with 25P02 while the transaction block is aborted; an
     /// execution error inside a transaction block aborts the block.
     Other,
-    /// A nested BEGIN is replaced by success in its post_run, like
-    /// PostgreSQL's warning; an error that survives, like a rejected
+    /// A nested BEGIN is replaced by success and a warning in its
+    /// post_run, as in PostgreSQL; an error that survives, like a rejected
     /// access-mode change, aborts the block like any other error.
     Begin,
     /// Ends an aborted block by rolling back; reports the ROLLBACK tag.
@@ -33,9 +33,17 @@ pub(crate) enum TxRole {
     RollbackToSavepoint,
 }
 
+/// A WARNING that did not stop its statement. The server sends it as a NoticeResponse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub sqlstate: &'static str,
+    pub message: &'static str,
+}
+
 /// Per-session transaction state that PostgreSQL keeps and Turso's core
 /// does not: the aborted-block flag, whether the current transaction has
-/// run its first query, and the access mode saved by each savepoint.
+/// run its first query, the access mode saved by each savepoint, and the
+/// warnings that the client did not take yet.
 #[derive(Default)]
 pub(crate) struct PgTxState {
     aborted: AtomicBool,
@@ -44,6 +52,7 @@ pub(crate) struct PgTxState {
     /// first. PostgreSQL restores the saved mode when the subtransaction
     /// ends, through RELEASE or ROLLBACK TO.
     savepoint_modes: std::sync::Mutex<Vec<(String, bool)>>,
+    warnings: std::sync::Mutex<Vec<Warning>>,
 }
 
 impl PgTxState {
@@ -65,6 +74,14 @@ impl PgTxState {
 
     pub(crate) fn inside_savepoint(&self) -> bool {
         !self.savepoint_modes.lock().unwrap().is_empty()
+    }
+
+    pub(crate) fn warn(&self, warning: Warning) {
+        self.warnings.lock().unwrap().push(warning);
+    }
+
+    pub(crate) fn take_warnings(&self) -> Vec<Warning> {
+        std::mem::take(&mut *self.warnings.lock().unwrap())
     }
 
     pub(crate) fn transaction_began(&self) {
@@ -155,6 +172,9 @@ pub struct Statement {
     /// the snapshot when the query starts, so a partially consumed or
     /// abandoned statement counts too.
     marks_query_start: bool,
+    /// Whether [`Statement::interrupt`] stopped the statement. A timeout also stops it, and
+    /// PostgreSQL gives each cause its own message.
+    canceled: bool,
 }
 
 impl Statement {
@@ -169,26 +189,17 @@ impl Statement {
             executed_tag: None,
             post_run: None,
             marks_query_start: false,
+            canceled: false,
         }
     }
 
-    /// The type advertised to clients. The catalog stores procedure OIDs
-    /// in int4 columns until SQL supports regproc as a value type.
-    pub fn get_column_type_info(
-        &self,
-        index: usize,
-    ) -> turso_core::Result<Option<turso_core::ColumnTypeInfo>> {
-        let Some(mut info) = self.inner.get_column_type_info(index)? else {
-            return Ok(None);
-        };
-        if info.declared_name.eq_ignore_ascii_case("int4")
-            && self.inner.get_column_origin(index).is_some_and(|origin| {
-                crate::catalog_table::is_type_procedure(&origin.table, &origin.column)
-            })
-        {
-            info.declared_name = "regproc".to_string();
+    /// The error after `StepResult::Interrupt`: a cancel or a timeout.
+    fn interrupt_error(&self) -> crate::Error {
+        if self.canceled {
+            LimboError::Interrupt.into()
+        } else {
+            crate::Error::statement_timeout()
         }
-        Ok(Some(info))
     }
 
     /// Result semantics independent of core columns and read/write policy.
@@ -366,7 +377,9 @@ impl Statement {
                 None => self.inner.step(),
             },
         }
-        .map_err(Into::into);
+        .map_err(|error| {
+            crate::catalog::name_violated_key(self.inner.get_connection(), error).into()
+        });
         self.finish_step(result, was_in_tx, waker)
     }
 
@@ -406,7 +419,11 @@ impl Statement {
     ) -> Result<StepResult> {
         let t = self.tx_tracking.as_ref().unwrap();
         t.tx.abort();
-        let mut stmt = match t.conn.prepare_sqlite("ROLLBACK") {
+        let rollback = turso_core::ast::Stmt::Rollback {
+            tx_name: None,
+            savepoint_name: None,
+        };
+        let mut stmt = match t.conn.prepare_ast_stmt(rollback) {
             Ok(stmt) => stmt,
             Err(error) => {
                 return outcome.and(Err(error.into()));
@@ -462,6 +479,7 @@ impl Statement {
             }
         }
         self.commit_became_rollback = false;
+        self.canceled = false;
         self.inner.reset().map_err(Into::into)
     }
 
@@ -480,7 +498,7 @@ impl Statement {
                         return match outcome {
                             Err(error) => Err(error),
                             Ok(StepResult::Busy) => Err(LimboError::Busy.into()),
-                            Ok(StepResult::Interrupt) => Err(LimboError::Interrupt.into()),
+                            Ok(StepResult::Interrupt) => Err(self.interrupt_error()),
                             _ => unreachable!(),
                         };
                     }
@@ -497,8 +515,53 @@ impl Statement {
         self.inner.get_connection()
     }
 
+    /// Binds `value` to parameter `index`. In a typed statement, the value is first converted to
+    /// the parameter's stored type ([crate::values::bound_value]). Untyped statements take it as
+    /// is.
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        let value = match self.parameter_type(index)? {
+            Some(ty) => crate::values::bound_value(value, ty, self.connection())?,
+            None => value,
+        };
         self.inner.bind_at(index, value).map_err(Into::into)
+    }
+
+    /// Binds a value that is already stored form, as EXECUTE computes it. No conversion.
+    pub(crate) fn bind_stored_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        self.inner.bind_at(index, value).map_err(Into::into)
+    }
+
+    /// Binds wire binary `bytes` to parameter `index`, read by the type's receive function.
+    /// Fails for an untyped statement, because only a type names a receive function.
+    pub fn bind_binary_at(&mut self, index: NonZero<usize>, bytes: &[u8]) -> Result<()> {
+        let Some(ty) = self.parameter_type(index)? else {
+            return Err(crate::environment::unsupported(format!(
+                "parameter ${index} of a statement that gives it no type is not supported"
+            ))
+            .into());
+        };
+        let value = crate::values::binary_value(bytes, ty, self.connection())?;
+        self.inner.bind_at(index, value).map_err(Into::into)
+    }
+
+    /// The type of parameter `index`, or None for an untyped statement. Fails with PostgreSQL's
+    /// SQLSTATE for an index that the statement does not have.
+    fn parameter_type(&self, index: NonZero<usize>) -> Result<Option<ast::DialectType>> {
+        let Some(types) = self.inner.parameters().dialect_types() else {
+            return Ok(None);
+        };
+        match types.get(index.get() - 1) {
+            Some(ty) => Ok(Some(*ty)),
+            None => Err(crate::error::sqlstate_error(
+                turso_pg_catalog::errcodes::ERRCODE_PROTOCOL_VIOLATION,
+                format!(
+                    "bind supplies parameter ${index}, but the statement has {} parameters",
+                    types.len()
+                ),
+                None,
+            )
+            .into()),
+        }
     }
 
     pub fn run_ignore_rows(&mut self) -> Result<()> {
@@ -533,7 +596,7 @@ impl Statement {
                 StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
                     self._io().step()?
                 }
-                StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
+                StepResult::Interrupt => return Err(self.interrupt_error()),
                 StepResult::Busy => return Err(LimboError::Busy.into()),
             }
         }
@@ -572,7 +635,7 @@ impl Statement {
                     });
                     return Ok(IOResult::IO(completions));
                 }
-                StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
+                StepResult::Interrupt => return Err(self.interrupt_error()),
                 StepResult::Busy => return Err(LimboError::Busy.into()),
             }
         }
@@ -592,7 +655,7 @@ impl Statement {
                     self._io().step()?;
                     post_io()?;
                 }
-                StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
+                StepResult::Interrupt => return Err(self.interrupt_error()),
                 StepResult::Busy => return Err(LimboError::Busy.into()),
             }
         }
@@ -616,6 +679,7 @@ impl Statement {
     }
 
     pub fn interrupt(&mut self) {
+        self.canceled = true;
         if let Some(exec) = &mut self.deferred {
             exec.interrupted = true;
             return;

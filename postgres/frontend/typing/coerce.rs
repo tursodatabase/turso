@@ -653,7 +653,7 @@ impl Parse<'_> {
 
 impl Typer {
     /// Port of `can_coerce_type`: true when each input type converts to its target in `ccontext`.
-    pub(super) fn can_coerce_type(
+    pub(crate) fn can_coerce_type(
         &self,
         input_typeids: &[Oid],
         target_typeids: &[Oid],
@@ -1515,7 +1515,7 @@ impl Typer {
     }
 
     /// Port of `IsBinaryCoercible`: true when no conversion runs. Example: varchar to text.
-    pub(super) fn is_binary_coercible(&self, srctype: Oid, targettype: Oid) -> Result<bool> {
+    pub(crate) fn is_binary_coercible(&self, srctype: Oid, targettype: Oid) -> Result<bool> {
         Ok(self.is_binary_coercible_with_cast(srctype, targettype)?.0)
     }
 

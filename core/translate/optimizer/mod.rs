@@ -12,7 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
-use crate::dialect::{ClauseKind, DialectTyper, DialectTyping, FunctionVolatility};
+use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
@@ -31,7 +31,7 @@ use crate::{
         expr::{
             bind_and_rewrite_expr, expr_references_any_subquery, expr_references_outer_query,
             expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
-            runs_custom_type_function, walk_expr, BindScope, WalkControl,
+            walk_expr, BindScope, WalkControl,
         },
         insert::ROWID_COLUMN,
         optimizer::{
@@ -2669,13 +2669,11 @@ fn where_term_rejects_null_row(
     expr: &ast::Expr,
     table_id: ast::TableInternalId,
     table_references: Option<&TableReferences>,
-    typing: &dyn DialectTyping,
     typer: Option<&dyn DialectTyper>,
 ) -> bool {
     use ast::Operator::*;
-    let rejects = |expr: &ast::Expr| {
-        where_term_rejects_null_row(expr, table_id, table_references, typing, typer)
-    };
+    let rejects =
+        |expr: &ast::Expr| where_term_rejects_null_row(expr, table_id, table_references, typer);
     let is_direct_virtual_column = |expr: &ast::Expr| {
         let ast::Expr::Column { table, .. } = expr else {
             return false;
@@ -2717,12 +2715,6 @@ fn where_term_rejects_null_row(
         ast::Expr::Unresolved(_) => {
             unreachable!("name binding replaces each unresolved node")
         }
-        ast::Expr::TypedCall {
-            function,
-            args,
-            result: _result,
-            comparison: _comparison,
-        } => typing.function(*function).strict && args.iter().any(|arg| rejects(arg)),
 
         // Both arms must reject on their own: `x OR y` can be TRUE through
         // the other arm, and under a NOT so can `x AND y`. (Top-level WHERE
@@ -2991,7 +2983,6 @@ fn find_table_access_plan(
                             &term.expr,
                             table_id,
                             Some(table_references),
-                            resolver.catalog.dialect.typing(),
                             resolver.catalog.typer_if_any(),
                         )
                 });
@@ -3022,7 +3013,6 @@ fn find_table_access_plan(
                     &term.expr,
                     table_id,
                     Some(table_references),
-                    resolver.catalog.dialect.typing(),
                     resolver.catalog.typer_if_any(),
                 )
         });
@@ -4454,10 +4444,7 @@ impl Optimizable for ast::Expr {
             Expr::Binary(_, ast::Operator::ArrowRight | ast::Operator::ArrowRightShift, _) => false, // JSON path may be absent, yielding NULL
             Expr::Binary(_, ast::Operator::ArrayContains | ast::Operator::ArrayOverlap, _) => false,
             Expr::Binary(lhs, _, rhs) => {
-                // A custom type's function may return NULL for any operands.
-                !runs_custom_type_function(self, types)
-                    && lhs.is_nonnull(properties, types)
-                    && rhs.is_nonnull(properties, types)
+                lhs.is_nonnull(properties, types) && rhs.is_nonnull(properties, types)
             }
             Expr::Case {
                 when_then_pairs,
@@ -4484,7 +4471,6 @@ impl Optimizable for ast::Expr {
             Expr::Exists(..) => false,
             Expr::FunctionCall { .. } => false,
             Expr::FunctionCallStar { .. } => false,
-            Expr::TypedCall { .. } => false,
             Expr::Typed(typed) => {
                 matches!(typed.as_ref(), ast::Typed::Const { value, .. } if !value.is_null())
             }
@@ -4520,7 +4506,7 @@ impl Optimizable for ast::Expr {
                         .as_ref()
                         .is_none_or(|escape| escape.is_nonnull(properties, types))
             }
-            Expr::Literal(literal) | Expr::TypedConst { value: literal, .. } => match literal {
+            Expr::Literal(literal) => match literal {
                 ast::Literal::Numeric(_) => true,
                 ast::Literal::String(_) => true,
                 ast::Literal::Blob(_) => true,
@@ -4543,14 +4529,12 @@ impl Optimizable for ast::Expr {
             Expr::FieldAccess { .. } => false, // struct/union field extraction can return NULL
             Expr::Raise(..) => false,
             Expr::Subquery(..) => false,
-            Expr::Unary(_, expr) => {
-                !runs_custom_type_function(self, types) && expr.is_nonnull(properties, types)
-            }
+            Expr::Unary(_, expr) => expr.is_nonnull(properties, types),
             Expr::Parameter(..) => false,
             Expr::Register { .. } => false, // Register values can be null
             Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => false,
-            Expr::Array { .. } | Expr::Subscript { .. } => {
+            Expr::Array { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
             }
         }
@@ -4635,18 +4619,6 @@ impl Optimizable for ast::Expr {
                 constant
             }
             Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
-            // Like the date and time functions above, a stable function
-            // returns the same value for the whole statement.
-            Expr::TypedCall { function, args, .. } => {
-                resolver
-                    .catalog
-                    .dialect
-                    .typing()
-                    .function(*function)
-                    .volatility
-                    != FunctionVolatility::Volatile
-                    && args.iter().all(|arg| arg.is_constant(resolver))
-            }
             // A merged USING column reads table columns, so its value changes from row to row.
             Expr::MergedColumn(_) => false,
             Expr::Id(_) => true,
@@ -4670,7 +4642,7 @@ impl Optimizable for ast::Expr {
                         .as_ref()
                         .is_none_or(|escape| escape.is_constant(resolver))
             }
-            Expr::Literal(_) | Expr::TypedConst { .. } => true,
+            Expr::Literal(_) => true,
             Expr::Name(_) => false,
             Expr::NotNull(expr) => expr.is_constant(resolver),
             Expr::Parenthesized(exprs) => exprs.iter().all(|expr| expr.is_constant(resolver)),
@@ -4684,7 +4656,7 @@ impl Optimizable for ast::Expr {
             Expr::Parameter(_) => true,
             Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => true,
-            Expr::Array { .. } | Expr::Subscript { .. } => {
+            Expr::Array { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
             }
         }
@@ -4697,7 +4669,6 @@ impl Optimizable for ast::Expr {
             // FIXME(pg-const-fold): PostgreSQL folds constant expressions of
             // immutable functions before planning (eval_const_expressions).
             // Typed calls are not folded.
-            Self::TypedConst { .. } | Self::TypedCall { .. } => Ok(None),
             Self::Typed(_) => Ok(None),
             Self::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
             Self::Literal(lit) => match lit {
@@ -5246,7 +5217,6 @@ fn range_seek_key(
 mod tests {
     use super::{where_term_rejects_null_row, Optimizable};
     use crate::ast::{self, Expr, FunctionTail, Name, TableInternalId};
-    use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::translate::emitter::{DoubleQuotedDml, Resolver};
     use crate::{schema::Schema, DatabaseCatalog, RwLock, SymbolTable};
     use rustc_hash::FxHashMap as HashMap;
@@ -5266,7 +5236,6 @@ mod tests {
             attached_databases,
             namespaces,
             syms,
-            true,
             DoubleQuotedDml::Enabled,
             crate::sync::Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
@@ -5382,13 +5351,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("127".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5418,7 +5381,6 @@ mod tests {
             &expr,
             target_table,
             None,
-            &DialectThatCannotParse,
             None
         ));
     }
@@ -5449,13 +5411,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("2".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5472,13 +5428,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Null)),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5505,16 +5455,9 @@ mod tests {
             &not_in_empty,
             table,
             None,
-            &DialectThatCannotParse,
             None
         ));
-        assert!(where_term_rejects_null_row(
-            &in_value,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(where_term_rejects_null_row(&in_value, table, None, None));
     }
 
     #[test]
@@ -5536,13 +5479,7 @@ mod tests {
             }),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5559,13 +5496,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("5".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5582,13 +5513,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("5".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5618,13 +5543,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("0".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5661,13 +5580,7 @@ mod tests {
         // Any CASE can turn NULL inputs into a non-NULL result (here the ELSE
         // arm yields 0 for a NULL t.col), so no CASE term proves anything
         // about null-extended rows. Same rule as SQLite's impliesNotNullRow.
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5687,13 +5600,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("1".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5724,7 +5631,6 @@ mod tests {
             &both_arms_on_table,
             table,
             None,
-            &DialectThatCannotParse,
             None
         ));
 
@@ -5739,7 +5645,6 @@ mod tests {
             &one_arm_on_other_table,
             table,
             None,
-            &DialectThatCannotParse,
             None
         ));
     }
@@ -5771,13 +5676,7 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("0".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(
-            &expr,
-            table,
-            None,
-            &DialectThatCannotParse,
-            None
-        ));
+        assert!(!where_term_rejects_null_row(&expr, table, None, None));
     }
 
     #[test]
@@ -5794,7 +5693,7 @@ mod tests {
         for name in ["abs", "fts_match"] {
             let expr = fn_call(name, vec![col.clone()]);
             assert!(
-                !where_term_rejects_null_row(&expr, table, None, &DialectThatCannotParse, None),
+                !where_term_rejects_null_row(&expr, table, None, None),
                 "{name}"
             );
         }

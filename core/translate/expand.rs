@@ -37,11 +37,9 @@ use crate::ast::{
     TableInternalId, With,
 };
 use crate::security::permission::Object;
-use crate::translate::collate::check_comparable_results;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::check_column_has_type;
 use crate::translate::expr::expr_type::ExprType;
-use crate::translate::expr_context::ExprContext;
 use crate::translate::insert::expr_contains_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
@@ -242,6 +240,10 @@ fn parse_joins(
 #[derive(Debug)]
 pub(crate) struct CteScope<'a> {
     definitions: Vec<CteDefinition>,
+    /// How many definitions, from the first, a name can find. Fewer than all while
+    /// [plan_cte] plans a CTE that does not see the whole WITH clause.
+    visible: Cell<usize>,
+    recursive: bool,
     outer: Option<&'a CteScope<'a>>,
     /// The tables of the queries around the query that has the WITH clause.
     /// See [crate::dialect::Dialect::cte_body_sees_queries_around_its_use].
@@ -254,6 +256,8 @@ pub(crate) struct CteScope<'a> {
 /// or cursor IDs unless the CTE is deliberately materialized once.
 #[derive(Debug)]
 struct CteDefinition {
+    /// The number of CTEs before this one in its WITH clause.
+    position: usize,
     /// Identifies materialized results shared by references to this CTE.
     cte_id: usize,
     /// Normalized CTE name.
@@ -303,6 +307,7 @@ impl<'a> CteScope<'a> {
             .count_select(&cte.select, &mut RecursiveRefScope::new())
                 > 0;
             definitions.push(CteDefinition {
+                position: definitions.len(),
                 cte_id: binder.alloc_cte_id(),
                 name,
                 select: cte.select,
@@ -318,7 +323,9 @@ impl<'a> CteScope<'a> {
             });
         }
         Ok(Self {
+            visible: Cell::new(definitions.len()),
             definitions,
+            recursive: with.recursive,
             outer,
             outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
         })
@@ -329,8 +336,7 @@ impl<'a> CteScope<'a> {
     fn find(&self, name: &str) -> Option<(&CteDefinition, &CteScope<'a>)> {
         let mut scope = self;
         loop {
-            if let Some(definition) = scope
-                .definitions
+            if let Some(definition) = scope.definitions[..scope.visible.get()]
                 .iter()
                 .find(|definition| definition.name == name)
             {
@@ -629,8 +635,20 @@ fn bind_cte(
             .collect();
         &visible_outer_query_refs
     };
+    // A CTE that does not see itself reads another CTE or a table with its name, so it
+    // is not recursive. PostgreSQL's `WITH t AS (SELECT a + 1 AS a FROM t)` reads table t.
+    let sees_all_ctes = defining_scope.recursive
+        || resolver
+            .catalog
+            .dialect
+            .plain_with_query_sees_itself_and_later_queries();
+    let visible_ctes = defining_scope.visible.replace(if sees_all_ctes {
+        defining_scope.definitions.len()
+    } else {
+        cte_definition.position
+    });
     cte_definition.being_bound.set(true);
-    let cte_query_plan = if cte_definition.references_itself {
+    let cte_query_plan = if cte_definition.references_itself && sees_all_ctes {
         bind_recursive_cte(
             cte_definition,
             &body_scope,
@@ -651,6 +669,7 @@ fn bind_cte(
         )
     };
     cte_definition.being_bound.set(false);
+    defining_scope.visible.set(visible_ctes);
 
     cte_table_from_plan(cte_definition, cte_query_plan?, resolver, binder)
 }
@@ -673,14 +692,12 @@ fn cte_table_from_plan(
 
     if let Some(columns) = explicit_columns {
         let result_column_count = cte_query_plan.select_result_columns().len();
-        if columns.len() != result_column_count {
-            crate::bail_parse_error!(
-                "table {} has {} columns but {} column names were provided",
-                cte_definition.name,
-                result_column_count,
-                columns.len()
-            );
-        }
+        resolver.catalog.dialect.checks().check_cte_column_names(
+            &cte_definition.name,
+            result_column_count,
+            columns.len(),
+            false,
+        )?;
     }
 
     match cte_query_plan {
@@ -891,14 +908,12 @@ fn set_recursive_input_table(
         .then_some(cte_definition.explicit_columns.as_slice());
     if let Some(columns) = explicit_columns {
         let result_column_count = initial_query.select_result_columns().len();
-        if columns.len() != result_column_count {
-            crate::bail_parse_error!(
-                "table {} has {} values for {} columns",
-                cte_definition.name,
-                result_column_count,
-                columns.len()
-            );
-        }
+        resolver.catalog.dialect.checks().check_cte_column_names(
+            &cte_definition.name,
+            result_column_count,
+            columns.len(),
+            true,
+        )?;
     }
 
     let input_table = JoinedTable::new_recursive_cte_input(
@@ -1061,12 +1076,17 @@ fn finish_recursive_cte_binding(
 ) -> Result<Plan> {
     if initial_query.select_result_columns().len() != recursive_query.select_result_columns().len()
     {
-        crate::bail_parse_error!(
-            "SELECTs to the left and right of {} do not have the same number of result columns",
-            recursive_compound_operator
-        );
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::CompoundColumnCount {
+                operator: &recursive_compound_operator.to_string(),
+            },
+        ));
     }
-    reject_aggregates_and_windows_in_recursive_query(&recursive_query)?;
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_recursive_term(recursive_term(&recursive_query)?)?;
     resolver.typing.unify_recursive_cte_columns(
         &cte_definition.name,
         &mut initial_query,
@@ -1092,7 +1112,14 @@ fn finish_recursive_cte_binding(
         }
     }
     let (limit, offset) = select.limit.clone().map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &body_scope.root(), resolver, binder, connection)
+        parse_limit(
+            limit,
+            (&[], &[]),
+            &body_scope.root(),
+            resolver,
+            binder,
+            connection,
+        )
     })?;
 
     Ok(Plan::RecursiveCte(Box::new(
@@ -1110,46 +1137,42 @@ fn finish_recursive_cte_binding(
     )))
 }
 
-fn reject_aggregates_and_windows_in_recursive_query(query: &Plan) -> Result<()> {
-    let has_windows = |arm: &super::plan::SelectPlan| {
-        arm.bound_clauses.as_ref().is_some_and(|clauses| {
-            clauses
-                .windows
-                .iter()
-                .any(|window| !window.functions.is_empty())
-        })
-    };
-    match query {
-        Plan::Select(select) => {
-            if !select.aggregates.is_empty() || select.group_by.is_some() {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if has_windows(select) {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
+/// What the recursive term `query` of a recursive CTE contains, for the dialect's check.
+/// Example: PostgreSQL fails `... UNION ALL SELECT count(*) FROM r` with 42P19.
+fn recursive_term(query: &Plan) -> Result<crate::dialect::RecursiveTerm> {
+    type Test = fn(&crate::translate::plan::SelectPlan) -> bool;
+    let (set_operation, any): (bool, &dyn Fn(Test) -> bool) = match query {
+        Plan::Select(select) => (false, &|test: Test| test(select)),
         Plan::CompoundSelect {
             left, right_most, ..
-        } => {
-            if left
-                .iter()
-                .any(|(select, _)| !select.aggregates.is_empty() || select.group_by.is_some())
-                || !right_most.aggregates.is_empty()
-                || right_most.group_by.is_some()
-            {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if left.iter().any(|(select, _)| has_windows(select)) || has_windows(right_most) {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
+        } => (true, &|test: Test| {
+            left.iter().any(|(select, _)| test(select)) || test(right_most)
+        }),
         Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => {
             return Err(crate::LimboError::InternalError(
                 "recursive CTE query is not a SELECT".to_string(),
             ));
         }
-    }
-    Ok(())
+    };
+    Ok(crate::dialect::RecursiveTerm {
+        set_operation,
+        aggregates: any(|select| !select.aggregates.is_empty()),
+        group_by: any(|select| select.group_by.is_some()),
+        window: any(|select| {
+            select.bound_clauses.as_ref().is_some_and(|clauses| {
+                clauses
+                    .windows
+                    .iter()
+                    .any(|window| !window.functions.is_empty())
+            })
+        }),
+        distinct: any(|select| {
+            select
+                .bound_clauses
+                .as_ref()
+                .is_some_and(|clauses| clauses.is_distinct())
+        }),
+    })
 }
 
 /// Plans one table of a FROM clause, and adds it to `table_references`.
@@ -1761,8 +1784,6 @@ fn add_join_group_table(
     let identifier = normalize_ident(resolver.schema().ident_rules(), alias.name().as_str());
     let (columns, column_types, join_columns) =
         parenthesized_join_output_columns(&mut subplan, resolver)?;
-    let dialect_column_types =
-        crate::translate::plan::query_dialect_column_types(&subplan, resolver)?;
     let mut joined_table = JoinedTable::new_from_clause_subquery(
         identifier.clone(),
         None,
@@ -1772,7 +1793,6 @@ fn add_join_group_table(
             plan: Box::new(subplan),
             columns,
             column_types,
-            dialect_column_types,
             // The source columns of the join keep the names.
             renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
@@ -2111,6 +2131,11 @@ fn parse_sequence_table(
     maybe_alias: Option<&As>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_reads_sequence_as_relation()?;
     roles::require_privilege(
         resolver,
         namespace,
@@ -2656,10 +2681,12 @@ fn unknown_table_error(
         );
     }
 
-    crate::bail_parse_error!(
-        "no such table: {}",
-        crate::util::table_name_for_error(qualified_name)
-    );
+    Err(resolver
+        .catalog
+        .dialect
+        .refusal_error(crate::dialect::Refusal::MissingRelation {
+            name: &crate::util::table_name_for_error(qualified_name),
+        }))
 }
 
 /// Plans one join of a FROM clause.
@@ -2830,6 +2857,18 @@ fn plan_join_constraint(
                         &table_references.joined_tables()[first_visible_table..cur_table_idx];
                     turso_assert!(!left_tables.is_empty());
                     let right_table = table_references.joined_tables().last().unwrap();
+                    resolver.catalog.dialect.checks().check_join_using_column(
+                        distinct_name.as_str(),
+                        &|| {
+                            let right = std::slice::from_ref(right_table);
+                            match columns_with_name(left_tables, distinct_name.as_str()) {
+                                0 => None,
+                                1 => (columns_with_name(right, distinct_name.as_str()) > 1)
+                                    .then_some(crate::dialect::JoinSide::Right),
+                                _ => Some(crate::dialect::JoinSide::Left),
+                            }
+                        },
+                    )?;
                     // SQLite checks the right side before it checks ambiguity on the left.
                     // This order decides which error an invalid USING clause reports.
                     let Some((right_col_idx, right_col)) =
@@ -2866,16 +2905,8 @@ fn plan_join_constraint(
                         is_rowid_alias: right_col.is_rowid_alias(),
                     };
 
-                    if !resolver.typing.has_typer() {
-                        // USING makes one merged column with a type from both sides, so the
-                        // pair must pass the result check even where a comparison is allowed.
-                        check_comparable_results(
-                            [&left_column.expr, &right_column_expr].into_iter(),
-                            &ExprContext::new(Some(&*table_references), resolver),
-                        )?;
-                    }
-                    // USING compares the two columns, as SQLite writes `left = right`.
-                    // A typed dialect's typer replaces this with its own comparison.
+                    // USING compares the two columns as SQLite's `left = right`. A typer
+                    // replaces it with its dialect's comparison.
                     let mut expr = Expr::Binary(
                         Box::new(left_column.expr),
                         ast::Operator::Equals,
@@ -2920,6 +2951,45 @@ fn plan_join_constraint(
     });
 
     Ok(())
+}
+
+/// How many columns named `name` one side of a join adds to the query. Copies merged
+/// by an earlier USING count as one.
+fn columns_with_name(tables: &[JoinedTable], name: &str) -> usize {
+    let rules = crate::translate::plan::rules_of_tables(tables);
+    let merged_by_using = |table: &&JoinedTable| {
+        table
+            .join_info
+            .as_ref()
+            .is_some_and(|join| join.merges_column(rules, name))
+    };
+    let columns_of = |table: &JoinedTable| match table.table.parenthesized_join_columns() {
+        // A parenthesized join keeps its column names here. A column that its own USING
+        // merged is not visible by name.
+        Some(columns) => columns
+            .iter()
+            .filter(|column| {
+                column.visibility != ParenthesizedJoinColumnVisibility::QualifiedOnly
+                    && !column.source.is_rowid()
+                    && column.source.matches_column_name(rules, name)
+            })
+            .count(),
+        None => (0..table.columns().len())
+            .filter(|index| {
+                !table.columns()[*index].hidden()
+                    && crate::schema::ident::same(
+                        rules,
+                        table.table.column_name_in_query(*index),
+                        name,
+                    )
+            })
+            .count(),
+    };
+    tables
+        .iter()
+        .filter(|table| !merged_by_using(table))
+        .map(columns_of)
+        .sum()
 }
 
 /// Find the left operand for one USING equality term.

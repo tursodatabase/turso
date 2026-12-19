@@ -377,22 +377,9 @@ impl TableConstraints {
 fn automatic_index_terms(
     table: &JoinedTable,
     constraints: &TableConstraints,
-    schema: &Schema,
 ) -> SmallVec<[ConstraintRef; 4]> {
     let columns = table.columns();
-    let can_use_term = |term: &Constraint| {
-        if !term.can_drive_index_seek(columns) {
-            return false;
-        }
-        let column = &columns[term
-            .table_col_pos
-            .expect("a term that can drive an index seek has a column")];
-        if schema.column_is_lossy(column, table.table.is_strict()) {
-            return false;
-        }
-        !column.index_order_differs_from_value_order(schema, table.table.is_strict())
-            || term.operator == ast::Operator::Equals.into()
-    };
+    let can_use_term = |term: &Constraint| term.can_drive_index_seek(columns);
     let usable_constraints: SmallVec<[&Constraint; 4]> = constraints
         .constraints
         .iter()
@@ -1301,13 +1288,6 @@ pub(super) fn table_constraints_from_where_clause(
                 }
                 if let Some(table_col_pos) = constraint.table_col_pos {
                     let constrained_column = &table_reference.table.columns()[table_col_pos];
-                    if constrained_column.index_order_differs_from_value_order(
-                        schema,
-                        table_reference.table.is_strict(),
-                    ) && constraint.operator != ast::Operator::Equals.into()
-                    {
-                        continue;
-                    }
                     let idx_col_aff = constrained_column.comparison_affinity();
                     if !constraint.satisfies_index_affinity(idx_col_aff) {
                         continue;
@@ -1359,7 +1339,7 @@ pub(super) fn table_constraints_from_where_clause(
         }
         true
     });
-    cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
+    cs.temporary_index_terms = automatic_index_terms(table_reference, &cs);
     Ok(cs)
 }
 
@@ -1953,16 +1933,6 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
             | BitwiseOr | LeftShift | RightShift | Concat,
             rhs,
         ) => implies(rhs, true) || implies(lhs, true),
-
-        // A typed call with a comparison gives the same result as that
-        // comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`), which is NULL when an
-        // input is NULL.
-        ast::Expr::TypedCall {
-            function: _function,
-            args,
-            result: _result,
-            comparison: Some(_comparison),
-        } => args.iter().any(|arg| implies(arg, true)),
 
         // These are also NULL when an input is NULL, and they are TRUE only
         // when both inputs are TRUE.

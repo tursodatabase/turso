@@ -44,7 +44,7 @@ pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 /// The texts are `true`, `false`, `yes`, `no`, `on`, `off`, each prefix of
 /// one of them that is not a prefix of another, `1` and `0`. The case of a
 /// letter does not matter.
-fn parse_bool(value: &str) -> Option<bool> {
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
     parse_bool_with_len(value.as_bytes(), value.len())
 }
 

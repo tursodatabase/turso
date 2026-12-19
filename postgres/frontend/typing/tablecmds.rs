@@ -17,29 +17,29 @@ use crate::typing::typer::Typer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForeignKeyOperators {
     /// Compares a parent key value (left) with a child value (right). The key checks use it.
-    pub(super) pfeqop: Oid,
+    pub(crate) pfeqop: Oid,
     /// Compares two parent key values: the `=` of the parent key's operator class.
     pub(super) ppeqop: Oid,
     /// Compares two values of the child column.
     pub(super) ffeqop: Oid,
     /// The type to cast a child value to before `pfeqop`. Set when the family has no operator
     /// for the child type. Then `pfeqop` and `ffeqop` are `ppeqop`.
-    pub(super) child_cast: Option<Oid>,
+    pub(crate) child_cast: Option<Oid>,
     /// The btree family of the parent key's operator class.
-    pub(super) opfamily: Oid,
+    pub(crate) opfamily: Oid,
     /// The input type of the parent key's operator class.
-    pub(super) opcintype: Oid,
+    pub(crate) opcintype: Oid,
     /// The parent key column's type without domains.
-    pub(super) pk_base_type: Oid,
+    pub(crate) pk_base_type: Oid,
     /// The child column's type without domains.
-    pub(super) fk_base_type: Oid,
+    pub(crate) fk_base_type: Oid,
 }
 
 impl Typer {
     /// Port of the type loop body of `ATAddForeignKeyConstraint`. Fails with 42804.
     // FIXME(pg-opclass): Turso indexes always use the type's default btree operator class,
     // so use that instead of pg_index.indclass.
-    pub(super) fn foreign_key_operators(
+    pub(crate) fn foreign_key_operators(
         &self,
         conname: &str,
         fk_attr: &str,
@@ -113,7 +113,7 @@ impl Typer {
 
 impl Typer {
     /// The type name for a cast in a foreign key check's query, with its schema.
-    fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
+    pub(crate) fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
         let row = self.type_row(typid)?;
         if row.typtype == TYPTYPE_PSEUDO {
             // FIXME(pg-catalog): PostgreSQL casts to the opclass input type, which can be

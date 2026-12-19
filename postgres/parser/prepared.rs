@@ -1,35 +1,32 @@
 //! `PREPARE`, `EXECUTE` and `DEALLOCATE` of SQL.
 //!
-//! A prepared statement is its query with the types of its parameters.
-//! `EXECUTE` binds each constant argument, cast to the type that `PREPARE`
-//! gave, to the parameter of the query. A client that sends `PREPARE` as a
-//! statement of its own, such as pg_dump, is the reason for this: a driver
-//! uses the extended query protocol instead.
+//! A prepared statement is its query plus the parameter types that `PREPARE` declares.
+//! Clients such as pg_dump send `PREPARE` and `EXECUTE` as statements. The caller decides
+//! the types and converts each `EXECUTE` argument.
 
-use pg_query::protobuf::a_const::Val;
-use pg_query::protobuf::{AConst, Node};
 use pg_query::{NodeEnum, NodeRef};
+use turso_ast as ast;
 
-use crate::type_name::written_type_name;
+use crate::translator::PostgreSQLTranslator;
 use crate::{ParseError, ParseResult};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_DUPLICATE_PSTATEMENT, ERRCODE_INVALID_SQL_STATEMENT_NAME, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_DUPLICATE_PSTATEMENT, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_SQL_STATEMENT_NAME, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_WINDOWING_ERROR,
 };
 
-/// A prepared statement: its query, as pg_query prints it, and how many
-/// parameters it has. Each parameter is an oid.
+/// A prepared statement: its query, as pg_query prints it, and its parameter types.
 #[derive(Debug, Clone)]
 pub struct PgPrepareStmt {
     pub name: String,
-    pub parameter_count: usize,
+    /// The types of `$1`, `$2`, ... as written. A higher parameter number has no type here.
+    pub parameter_types: Vec<ast::Type>,
     pub query: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct PgExecuteStmt {
     pub name: String,
-    /// The text of each argument, which is a constant: `None` for NULL.
-    pub args: Vec<Option<String>>,
+    pub args: Vec<pg_query::protobuf::Node>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,52 +49,33 @@ pub fn not_prepared(name: &str) -> ParseError {
     )
 }
 
-pub fn wrong_argument_count(name: &str) -> ParseError {
-    ParseError::sqlstate(
-        ERRCODE_SYNTAX_ERROR,
+/// PostgreSQL's message and DETAIL when EXECUTE gives the wrong number of arguments.
+pub fn wrong_argument_count(name: &str, expected: usize, given: usize) -> (String, String) {
+    (
         format!("wrong number of parameters for prepared statement \"{name}\""),
+        format!("Expected {expected} parameters but got {given}."),
     )
 }
 
-/// `PREPARE name [(type, ...)] AS query`. The types of the parameters must
-/// be written: PostgreSQL infers a type that is left out, and this does not.
-///
-/// FIXME(pg-catalog): Only `oid` is accepted, because the query is compiled
-/// without the types of its parameters, and each parameter is written as a
-/// cast to `oid` in the kept query. Typed parameters in the compiled query,
-/// with the input function of the type to read an argument, replace this
-/// limit.
-pub(crate) fn try_extract_prepare(
+/// `PREPARE name [(type, ...)] AS query`.
+pub fn try_extract_prepare(
     parse_result: &ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
     let Some((NodeRef::PrepareStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
     else {
         return Ok(None);
     };
-    for node in &stmt.argtypes {
-        let Some(NodeEnum::TypeName(type_name)) = node.node.as_ref() else {
-            return Err(ParseError::internal_error(
+    let translator = PostgreSQLTranslator::new();
+    let parameter_types = stmt
+        .argtypes
+        .iter()
+        .map(|node| match node.node.as_ref() {
+            Some(NodeEnum::TypeName(type_name)) => translator.translate_type_name(type_name),
+            _ => Err(ParseError::internal_error(
                 "a PREPARE parameter is not a type",
-            ));
-        };
-        let written = written_type_name(type_name).ok_or_else(|| {
-            ParseError::not_supported("PREPARE with a parameter of this type, only oid")
-        })?;
-        let is_oid = written.name == "oid"
-            && written
-                .schema
-                .as_deref()
-                .is_none_or(|schema| schema == "pg_catalog")
-            && written.modifiers.is_empty()
-            && written.array_dimensions == 0;
-        if !is_oid {
-            return Err(ParseError::not_supported(format!(
-                "PREPARE with a parameter of type {}, only oid",
-                written.qualified_name()
-            )));
-        }
-    }
-    let parameter_count = stmt.argtypes.len();
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let query = stmt
         .query
         .as_ref()
@@ -108,28 +86,14 @@ pub(crate) fn try_extract_prepare(
         .map_err(|error| {
             ParseError::not_supported(format!("this statement in PREPARE: {error}"))
         })?;
-    let mut parameters = parameters_of(&query)?;
-    if parameters
-        .iter()
-        .any(|(_, _, number)| *number as usize > parameter_count)
-    {
-        return Err(ParseError::not_supported(
-            "PREPARE with a parameter whose type is not written",
-        ));
-    }
-    parameters.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
-    let mut query = query;
-    for (_, end, _) in parameters {
-        query.insert_str(end, "::pg_catalog.oid");
-    }
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
-        parameter_count,
+        parameter_types,
         query,
     }))
 }
 
-/// `EXECUTE name [(constant, ...)]`.
+/// `EXECUTE name [(expression, ...)]`.
 pub fn try_extract_execute(
     parse_result: &ParseResult,
 ) -> Result<Option<PgExecuteStmt>, ParseError> {
@@ -137,15 +101,136 @@ pub fn try_extract_execute(
     else {
         return Ok(None);
     };
-    let args = stmt
-        .params
-        .iter()
-        .map(constant_text)
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(PgExecuteStmt {
         name: stmt.name.clone(),
-        args,
+        args: stmt.params.clone(),
     }))
+}
+
+/// Refuses an EXECUTE argument with a subquery, a parameter or a window function, with
+/// PostgreSQL's errors. Returns the called function names, for the caller to check.
+pub fn check_execute_arguments(
+    args: &[pg_query::protobuf::Node],
+) -> Result<Vec<String>, ParseError> {
+    let mut functions = Vec::new();
+    for arg in args {
+        let Some(node) = arg.node.as_ref() else {
+            continue;
+        };
+        for (node, ..) in node.nodes() {
+            match node {
+                NodeRef::SubLink(_) => {
+                    return Err(ParseError::sqlstate(
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
+                        "cannot use subquery in EXECUTE parameter",
+                    ));
+                }
+                NodeRef::ParamRef(param) => {
+                    return Err(ParseError::sqlstate(
+                        ERRCODE_UNDEFINED_PARAMETER,
+                        format!("there is no parameter ${}", param.number),
+                    ));
+                }
+                NodeRef::FuncCall(call) if call.over.is_some() => {
+                    return Err(ParseError::sqlstate(
+                        ERRCODE_WINDOWING_ERROR,
+                        "window functions are not allowed in EXECUTE parameters",
+                    ));
+                }
+                NodeRef::FuncCall(call) => {
+                    if let Some(NodeEnum::String(name)) =
+                        call.funcname.last().and_then(|name| name.node.as_ref())
+                    {
+                        functions.push(name.sval.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(functions)
+}
+
+/// Whether an EXECUTE argument has type unknown: a string constant or NULL.
+pub fn argument_is_unknown(arg: &pg_query::protobuf::Node) -> bool {
+    matches!(
+        arg.node.as_ref(),
+        Some(NodeEnum::AConst(constant)) if constant_type(constant) == Some(ConstantType::Unknown)
+    )
+}
+
+/// The type that PostgreSQL assigns to a constant.
+/// Example: `1` is integer, `3000000000` is bigint and `1.5` is numeric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstantType {
+    /// A string or NULL.
+    Unknown,
+    Integer,
+    Bigint,
+    Numeric,
+    Boolean,
+}
+
+/// An argument of EXECUTE that is a constant, or a cast of a constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstantArgument {
+    pub constant: ConstantType,
+    /// Whether the argument casts the constant (`'1'::int`). The cast gives the type.
+    pub cast: bool,
+}
+
+/// An EXECUTE argument that is a constant or a cast of one. None for anything else.
+pub fn constant_argument(arg: &pg_query::protobuf::Node) -> Option<ConstantArgument> {
+    match arg.node.as_ref()? {
+        NodeEnum::AConst(constant) => Some(ConstantArgument {
+            constant: constant_type(constant)?,
+            cast: false,
+        }),
+        NodeEnum::TypeCast(cast) => match cast.arg.as_ref()?.node.as_ref()? {
+            NodeEnum::AConst(constant) => Some(ConstantArgument {
+                constant: constant_type(constant)?,
+                cast: true,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type of `constant`. None for a bit string.
+fn constant_type(constant: &pg_query::protobuf::AConst) -> Option<ConstantType> {
+    use pg_query::protobuf::a_const::Val;
+    if constant.isnull {
+        return Some(ConstantType::Unknown);
+    }
+    match constant.val.as_ref()? {
+        Val::Sval(_) => Some(ConstantType::Unknown),
+        Val::Ival(_) => Some(ConstantType::Integer),
+        Val::Fval(float) if float.fval.parse::<i64>().is_ok() => Some(ConstantType::Bigint),
+        Val::Fval(_) => Some(ConstantType::Numeric),
+        Val::Boolval(_) => Some(ConstantType::Boolean),
+        Val::Bsval(_) => None,
+    }
+}
+
+/// Returns `SELECT (arg1), (arg2), ...`, one row with the value of each argument. With
+/// `types`, each value is cast to the type at the same position.
+pub fn arguments_query(
+    args: &[pg_query::protobuf::Node],
+    types: Option<&[String]>,
+) -> Result<String, ParseError> {
+    let columns = args
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            let expr = crate::policy_condition::deparse_expr(arg)?;
+            Ok(match types {
+                Some(types) => format!("CAST(({expr}) AS {})", types[index]),
+                None => format!("({expr})"),
+            })
+        })
+        .collect::<Result<Vec<_>, ParseError>>()?;
+    Ok(format!("SELECT {}", columns.join(", ")))
 }
 
 /// `DEALLOCATE [PREPARE] name` and `DEALLOCATE [PREPARE] ALL`.
@@ -157,66 +242,4 @@ pub(crate) fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDea
     Some(PgDeallocateStmt {
         name: (!stmt.isall).then(|| stmt.name.clone()),
     })
-}
-
-/// The byte span and the number of each parameter in `query`. The scanner
-/// finds every one, also in a part of the statement that the nodes of the
-/// parse tree do not list, such as the rows of a VALUES list.
-fn parameters_of(query: &str) -> Result<Vec<(usize, usize, i32)>, ParseError> {
-    use pg_query::protobuf::Token;
-
-    let scan = pg_query::scan(query).map_err(|error| ParseError::PgQuery(error.into()))?;
-    scan.tokens
-        .iter()
-        .filter(|token| token.token == Token::Param as i32)
-        .map(|token| {
-            let (start, end) = (token.start as usize, token.end as usize);
-            query
-                .get(start + 1..end)
-                .and_then(|digits| digits.parse::<i32>().ok())
-                .map(|number| (start, end, number))
-                .ok_or_else(|| ParseError::internal_error("a parameter is not $ and a number"))
-        })
-        .collect()
-}
-
-/// The text of a string or a number that is a constant of `EXECUTE`, which
-/// may be signed, and `None` for NULL.
-fn constant_text(node: &Node) -> Result<Option<String>, ParseError> {
-    let not_constant =
-        || ParseError::not_supported("EXECUTE with a parameter that is not a constant");
-    match node.node.as_ref() {
-        Some(NodeEnum::AConst(constant)) => text_of(constant),
-        Some(NodeEnum::AExpr(expr)) if expr.lexpr.is_none() => {
-            let sign = match expr.name.first().and_then(|name| name.node.as_ref()) {
-                Some(NodeEnum::String(sign)) if matches!(sign.sval.as_str(), "-" | "+") => {
-                    sign.sval.as_str()
-                }
-                _ => return Err(not_constant()),
-            };
-            match expr
-                .rexpr
-                .as_deref()
-                .and_then(|operand| operand.node.as_ref())
-            {
-                Some(NodeEnum::AConst(constant)) => {
-                    Ok(text_of(constant)?.map(|text| format!("{sign}{text}")))
-                }
-                _ => Err(not_constant()),
-            }
-        }
-        _ => Err(not_constant()),
-    }
-}
-
-fn text_of(constant: &AConst) -> Result<Option<String>, ParseError> {
-    match (constant.isnull, constant.val.as_ref()) {
-        (true, _) | (_, None) => Ok(None),
-        (_, Some(Val::Sval(text))) => Ok(Some(text.sval.clone())),
-        (_, Some(Val::Ival(number))) => Ok(Some(number.ival.to_string())),
-        (_, Some(Val::Fval(number))) => Ok(Some(number.fval.clone())),
-        (_, Some(Val::Boolval(_) | Val::Bsval(_))) => Err(ParseError::not_supported(
-            "EXECUTE with a boolean or a bit string argument",
-        )),
-    }
 }

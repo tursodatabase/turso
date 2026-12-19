@@ -1,0 +1,61 @@
+# Casts between int4 and oid or a reg* type. pg_cast makes them
+# binary-coercible, but an int4 is signed and an oid is unsigned: -5 as an
+# oid is 4294967291, and 4294967291 as an int4 is -5.
+
+@database :memory:
+
+setup ints {
+    CREATE TABLE ints (x int4);
+    INSERT INTO ints VALUES (-2147483648), (-5), (0), (1), (2147483647);
+}
+
+test negative-int4-constant-to-oid {
+    SELECT (-5)::int4::oid, 1::oid = (-5)::int4, hashoid((-2147483648)::int4::oid);
+}
+expect {
+    4294967291|f|-1524351049
+}
+
+test large-oid-constant-to-int4 {
+    SELECT 4294967291::oid::int4, ((-1)::int4::oid)::regtype::oid;
+}
+expect {
+    -5|4294967295
+}
+
+@setup ints
+test int4-column-to-oid-and-back {
+    SELECT x, x::oid, x::oid::int4 FROM ints ORDER BY x::oid;
+}
+expect {
+    0|0|0
+    1|1|1
+    2147483647|2147483647|2147483647
+    -2147483648|2147483648|-2147483648
+    -5|4294967291|-5
+}
+
+@setup ints
+test int4-column-to-regclass {
+    SELECT x::regclass::oid FROM ints WHERE x < 0 ORDER BY 1;
+}
+expect {
+    2147483648
+    4294967291
+}
+
+@setup ints
+test int4-column-compared-as-oid {
+    SELECT count(*) FROM ints WHERE x::oid > 2147483647::oid;
+}
+expect {
+    2
+}
+
+@setup ints
+test int4-column-equal-to-an-oid {
+    SELECT x FROM ints WHERE x::oid = 4294967291::oid;
+}
+expect {
+    -5
+}

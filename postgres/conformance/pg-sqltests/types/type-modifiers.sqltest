@@ -168,12 +168,17 @@ expect error {
     type modifier is not allowed for type "text\[\]"
 }
 
+@compat-gap "syntax:alter-table"
 test modifier-on-text-alter-column {
     create table t (a int); alter table t alter column a type text(3)
 }
 @sqlstate 42601
 expect error {
     type modifier is not allowed for type "text"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE \.\.\. ALTER COLUMN \.\.\. TYPE is not supported
 }
 
 test a-cast-to-a-varchar-of-length-zero-is-refused {
@@ -259,11 +264,16 @@ expect {
     abc|1.01
 }
 
+@compat-gap "type:numeric"
 test a-cast-with-three-modifiers-for-numeric-is-refused {
     SELECT 1::numeric(1, 2, 3);
 }
 @sqlstate 22023
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+    more than two type modifiers on numeric is not supported
+}
 
 test a-function-parameter-with-a-numeric-precision-above-the-limit-is-refused {
     CREATE FUNCTION refused_numeric_parameter(a numeric(1001)) RETURNS int LANGUAGE sql AS 'SELECT 1';

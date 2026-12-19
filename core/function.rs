@@ -133,11 +133,6 @@ pub enum ExtFunc {
         /// Whether an argument of a call can name the row of a table of the
         /// query. The argument is then a record of the columns of the row.
         takes_records: bool,
-        /// FIXME(pg-catalog): HACK. Set only by
-        /// `ExternalFunc::returning_argument_type`, for
-        /// date_trunc. The index of the argument
-        /// whose type the result has, instead of `return_type`.
-        returns_argument_type: Option<usize>,
         function: Arc<dyn crate::native_ext::ScalarFactory>,
     },
     NativeAggregate {
@@ -218,15 +213,9 @@ impl ExtFunc {
 
     /// How the type of the function's result follows from its arguments.
     fn result_type(&self) -> ResultType {
-        match self {
-            Self::NativeScalar {
-                returns_argument_type: Some(index),
-                ..
-            } => ResultType::Argument(*index),
-            _ => match self.return_type() {
-                Some(return_type) => ResultType::Declared(return_type),
-                None => ResultType::Unknown,
-            },
+        match self.return_type() {
+            Some(return_type) => ResultType::Declared(return_type),
+            None => ResultType::Unknown,
         }
     }
 
@@ -1086,7 +1075,7 @@ pub enum ScalarFunc {
     ConnTxnId,
     IsAutocommit,
     SequenceWatermark,
-    // Test type functions (for custom type system testing)
+    // A test function that the SQLite dialect can still call.
     TestUintEncode,
     /// Test-only: returns a monotonically increasing 64-bit integer on every
     /// evaluation. Used to verify that the planner does not deduplicate
@@ -1131,10 +1120,6 @@ pub enum ScalarFunc {
     Record,
     // Struct/Union construction and access
     StructPack,
-    StructExtractFunc,
-    UnionValueFunc,
-    UnionTagFunc,
-    UnionExtractFunc,
     // Sequence functions
     NextVal,
     CurrVal,
@@ -1252,11 +1237,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::ArrayOverlap
             | ScalarFunc::ArrayContainsAll
             | ScalarFunc::Record => true,
-            ScalarFunc::StructPack
-            | ScalarFunc::StructExtractFunc
-            | ScalarFunc::UnionValueFunc
-            | ScalarFunc::UnionTagFunc
-            | ScalarFunc::UnionExtractFunc => true,
+            ScalarFunc::StructPack => true,
             ScalarFunc::NextVal
             | ScalarFunc::CurrVal
             | ScalarFunc::CurrValOfComputedName
@@ -1282,8 +1263,6 @@ impl ScalarFunc {
             Self::ArrayElement => ResultType::ElementOfTheFirstArgument,
             // CAST is translated as an expression, never called by name.
             Self::Cast
-            | Self::StructExtractFunc
-            | Self::UnionExtractFunc
             // An integer, or a real with the 'subsec' modifier.
             | Self::UnixEpoch
             // A record type with the fields that the call names, which the
@@ -1292,7 +1271,6 @@ impl ScalarFunc {
             // A value of whatever struct or union type it is compared with or
             // stored in, such as `pos <> struct_pack(0, 0)` on a point column.
             | Self::StructPack
-            | Self::UnionValueFunc
             // Always NULL.
             | Self::Attach
             | Self::Detach => ResultType::Unknown,
@@ -1367,8 +1345,7 @@ impl ScalarFunc {
             | Self::IntToBoolean
             | Self::ArrayToString
             | Self::TestUintEncode
-            | Self::StatGet
-            | Self::UnionTagFunc => ResultType::Declared(ReturnType::Text),
+            | Self::StatGet => ResultType::Declared(ReturnType::Text),
             Self::RandomBlob
             | Self::ZeroBlob
             | Self::Unhex
@@ -1384,128 +1361,6 @@ impl ScalarFunc {
             | Self::ArrayRemove
             | Self::ArraySlice
             | Self::StringToArray => ResultType::Declared(ReturnType::Array),
-        }
-    }
-
-    /// Whether the function compares the elements of its array arguments
-    /// with each other or with its other arguments, as `array_position(a, x)`
-    /// does, or makes its arguments and their elements the elements of one
-    /// array, as `ARRAY[x, y]` and `array_append(a, x)` do. Then those values
-    /// must compare. A function that turns its arguments into text, such as
-    /// `concat`, compares nothing.
-    fn compares_or_combines_array_elements(&self) -> bool {
-        match self {
-            Self::Array
-            | Self::ArraySetElement
-            | Self::ArrayAppend
-            | Self::ArrayPrepend
-            | Self::ArrayCat
-            | Self::ArrayRemove
-            | Self::ArrayContains
-            | Self::ArrayPosition
-            | Self::ArrayOverlap
-            | Self::ArrayContainsAll => true,
-            Self::Cast
-            | Self::Changes
-            | Self::Char
-            | Self::Coalesce
-            | Self::Concat
-            | Self::ConcatWs
-            | Self::Glob
-            | Self::IfNull
-            | Self::Iif
-            | Self::Instr
-            | Self::Like
-            | Self::Abs
-            | Self::Upper
-            | Self::Lower
-            | Self::Random
-            | Self::RandomBlob
-            | Self::Trim
-            | Self::LTrim
-            | Self::RTrim
-            | Self::Round
-            | Self::Length
-            | Self::OctetLength
-            | Self::Min
-            | Self::Max
-            | Self::Nullif
-            | Self::Sign
-            | Self::Substr
-            | Self::Substring
-            | Self::Soundex
-            | Self::Date
-            | Self::Time
-            | Self::TotalChanges
-            | Self::DateTime
-            | Self::Subtype
-            | Self::Typeof
-            | Self::Unicode
-            | Self::Unistr
-            | Self::UnistrQuote
-            | Self::Quote
-            | Self::SqliteVersion
-            | Self::TursoVersion
-            | Self::SqliteSourceId
-            | Self::UnixEpoch
-            | Self::JulianDay
-            | Self::Hex
-            | Self::Unhex
-            | Self::GetByte
-            | Self::SetByte
-            | Self::ZeroBlob
-            | Self::LastInsertRowid
-            | Self::Replace
-            | Self::StrfTime
-            | Self::Printf
-            | Self::Likely
-            | Self::TimeDiff
-            | Self::Likelihood
-            | Self::TableColumnsJsonArray
-            | Self::BinRecordJsonObject
-            | Self::Attach
-            | Self::Detach
-            | Self::Unlikely
-            | Self::StatInit
-            | Self::StatPush
-            | Self::StatGet
-            | Self::ConnTxnId
-            | Self::IsAutocommit
-            | Self::SequenceWatermark
-            | Self::TestUintEncode
-            | Self::StringReverse
-            | Self::Gcd
-            | Self::Lcm
-            | Self::Repeat
-            | Self::Lpad
-            | Self::Rpad
-            | Self::BooleanToInt
-            | Self::IntToBoolean
-            | Self::EnumInvalidLabel
-            | Self::NumericFit
-            | Self::ArrayElement
-            | Self::ArrayLength
-            | Self::Cardinality
-            | Self::ArrayLower
-            | Self::ArrayUpper
-            | Self::ArraySlice
-            | Self::StringToArray
-            | Self::ArrayToString
-            | Self::Record
-            | Self::StructPack
-            | Self::StructExtractFunc
-            | Self::UnionValueFunc
-            | Self::UnionTagFunc
-            | Self::UnionExtractFunc
-            | Self::NextVal
-            | Self::CurrVal
-            | Self::CurrValOfComputedName
-            | Self::SetVal => false,
-            #[cfg(feature = "fs")]
-            #[cfg(not(target_family = "wasm"))]
-            Self::LoadExtension => false,
-            #[cfg(feature = "test_helper")]
-            Self::TestNondetCounter => false,
         }
     }
 
@@ -1629,10 +1484,6 @@ impl Display for ScalarFunc {
             Self::ArrayContainsAll => "array_contains_all",
             Self::Record => "record",
             Self::StructPack => "struct_pack",
-            Self::StructExtractFunc => "struct_extract",
-            Self::UnionValueFunc => "union_value",
-            Self::UnionTagFunc => "union_tag",
-            Self::UnionExtractFunc => "union_extract",
             Self::NextVal => "nextval",
             Self::CurrVal | Self::CurrValOfComputedName => "currval",
             Self::SetVal => "setval",
@@ -1768,7 +1619,6 @@ impl ScalarFunc {
             // SQL-standard string and math extensions
             Self::Gcd | Self::Lcm | Self::Repeat => &[2],
             Self::Lpad | Self::Rpad => &[2, 3],
-            // Test functions for custom types
             Self::TestUintEncode | Self::StringReverse => &[1],
             // Built-in type functions
             Self::BooleanToInt | Self::IntToBoolean => &[1],
@@ -1798,10 +1648,6 @@ impl ScalarFunc {
             // happens at INSERT time when the value is stored into a typed column.
             // Standalone calls produce a generic record blob.
             Self::StructPack | Self::Record => &[-1],
-            Self::StructExtractFunc => &[2], // struct_extract(col, 'field')
-            Self::UnionValueFunc => &[2],    // union_value('tag', value)
-            Self::UnionTagFunc => &[1],      // union_tag(col)
-            Self::UnionExtractFunc => &[2],  // union_extract(col, 'tag')
             // Sequence functions
             Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],
@@ -2081,8 +1927,8 @@ pub enum ReturnType {
     Real,
     Text,
     Blob,
-    /// A type created with CREATE TYPE, such as `date` or `uuid`. The function
-    /// returns the value the way reading a column of that type gives it.
+    /// A type that a native extension function names. Queries do not know its type, and a
+    /// STRICT table CHECK reads it as a declared type name.
     Custom(&'static str),
     /// An array. Its elements have the type of the elements of the function's
     /// array argument.
@@ -2099,12 +1945,6 @@ pub enum ResultType {
     Declared(ReturnType),
     /// The first argument, unchanged: `nullif(x, y)` and `likely(x)` return x.
     FirstArgument,
-    /// FIXME(pg-catalog): HACK. Only `ExternalFunc::returning_argument_type`
-    /// gives it, for date_trunc
-    /// (index 1), and jsonb_field, jsonb_extract_path and
-    /// jsonb_extract_path_op (index 0); a pg_proc and pg_operator lookup
-    /// replaces it. The argument at this index, unchanged.
-    Argument(usize),
     /// One of the arguments, unchanged: `coalesce`, `ifnull`, `min`, `max`.
     OneOfTheArguments,
     /// One of the values of `iif(c1, v1, c2, v2, ..., else)`: every second
@@ -2182,25 +2022,6 @@ impl Func {
             self,
             Self::Scalar(ScalarFunc::Min | ScalarFunc::Max | ScalarFunc::Nullif)
         )
-    }
-
-    /// [ScalarFunc::compares_or_combines_array_elements] for any function.
-    /// The other kinds of function take no array to compare or combine.
-    pub(crate) fn compares_or_combines_array_elements(&self) -> bool {
-        match self {
-            Self::Scalar(func) => func.compares_or_combines_array_elements(),
-            Self::Agg(_)
-            | Self::Window(_)
-            | Self::Math(_)
-            | Self::Vector(_)
-            | Self::AlterTable(_)
-            | Self::External(_)
-            | Self::Dialect(_) => false,
-            #[cfg(all(feature = "fts", not(target_family = "wasm")))]
-            Self::Fts(_) => false,
-            #[cfg(feature = "json")]
-            Self::Json(_) => false,
-        }
     }
 
     /// Whether the function is an aggregate, built in or from an extension.

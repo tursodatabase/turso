@@ -684,8 +684,8 @@ pub struct Connection {
     /// replay) can set it.
     triggers_enabled: CompiledFlag,
     /// Whether INSERT and UPDATE statements prepared on this connection write
-    /// the values they are given to custom-type columns as stored values,
-    /// without ENCODE. Set only on the connection VACUUM builds its copy of
+    /// the values they are given to array columns as stored values, without
+    /// ArrayEncode. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
     /// Number of active top-level write statements on this connection.
@@ -996,7 +996,6 @@ impl Connection {
     fn make_temp_database_opts(&self) -> DatabaseOpts {
         DatabaseOpts::new()
             .with_views(self.db.experimental_views_enabled())
-            .with_custom_types(self.db.experimental_custom_types_enabled())
             .with_index_method(self.db.experimental_index_method_enabled())
             .with_vacuum(self.db.experimental_vacuum_enabled())
             .with_without_rowid(self.db.experimental_without_rowid_enabled())
@@ -1341,7 +1340,8 @@ impl Connection {
     }
 
     /// Prepares `sql`, which is in SQLite syntax whatever the dialect of the
-    /// database is.
+    /// database is. Only the parser is SQLite's: the dialect resolves and types the
+    /// statement. The engine's own statements need [`StatementOrigin::is_engine`].
     pub fn prepare_sqlite(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
         self.prepare_with_text(sql, StatementOrigin::Root, SqlText::Engine)
     }
@@ -3115,6 +3115,8 @@ impl Connection {
                     self.db.dialect().as_ref(),
                 ) {
                     Ok(()) => {}
+                    // FIXME(pg-engine-errors): a duplicate is found by its message text. A
+                    // typed error replaces the match.
                     Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
                     Err(LimboError::ExtensionError(msg)) => {
                         eprintln!("Warning: {msg}");
@@ -3122,21 +3124,21 @@ impl Connection {
                     Err(e) => return Err(e),
                 }
             }
-
-            // The schema already holds every stored type.
-            match schema.populate_types_views_then_indices(
+            match schema.populate_views_then_indices(
                 &self.dialect(),
                 &syms,
-                &[],
                 unbuilt,
                 false,
+                crate::schema::StoredExpressionBind::Now,
             ) {
                 Ok(()) => {}
+                // FIXME(pg-engine-errors): a duplicate is found by its message text. A
+                // typed error replaces the match.
                 Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
                 Err(LimboError::ExtensionError(msg)) => eprintln!("Warning: {msg}"),
                 Err(e) => return Err(e),
             }
-            Ok(())
+            schema.check_no_pending_tables()
         })?
     }
 
@@ -3206,6 +3208,28 @@ impl Connection {
         self.schema.read().clone()
     }
 
+    /// Binds and types a stored expression as a schema load does, and keeps each SQL
+    /// function call as a call ([crate::translate::expr::analyze_stored_expression]).
+    /// For code that prints stored expressions. No statement runs the result.
+    pub fn analyze_stored_expression(
+        &self,
+        schema: &Schema,
+        namespace: crate::namespace::NamespaceId,
+        what: crate::AnalyzedExpression<'_>,
+        expr: &ast::Expr,
+    ) -> Result<ast::Expr> {
+        let syms = self.syms.read();
+        let stored_scope = schema.stored_schema_scope();
+        let resolver = schema.stored_schema_resolver(&stored_scope, &syms, self.dialect());
+        let mut expr = expr.clone();
+        let namespace = crate::namespace::NamespaceRef {
+            database_id: crate::MAIN_DB_ID,
+            id: namespace,
+        };
+        crate::translate::expr::analyze_stored_expression(&mut expr, what, namespace, &resolver)?;
+        Ok(expr)
+    }
+
     pub fn attached_database_names(&self) -> Vec<String> {
         self.qualifiers
             .attached_databases()
@@ -3220,10 +3244,6 @@ impl Connection {
 
     pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.db.experimental_index_method_enabled()
-    }
-
-    pub(crate) fn experimental_custom_types_enabled(&self) -> bool {
-        self.db.experimental_custom_types_enabled()
     }
 
     pub(crate) fn experimental_attach_enabled(&self) -> bool {
@@ -4106,6 +4126,8 @@ impl Connection {
         name: &str,
     ) -> Result<(NamespaceRef, Arc<crate::schema::Sequence>)> {
         let not_found = |seq_name: &str| {
+            // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal` that
+            // the dialect words replaces it.
             LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
         };
         let get = |namespace: NamespaceRef, seq_name: &str| {
@@ -4181,7 +4203,7 @@ impl Connection {
     }
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
-    pub(crate) fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
+    pub fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .read()
@@ -4814,7 +4836,7 @@ impl Connection {
     }
 
     /// Creates a HashSet of modules that have been loaded
-    pub(crate) fn get_syms_vtab_mods(&self) -> HashSet<String> {
+    pub fn get_syms_vtab_mods(&self) -> HashSet<String> {
         self.syms.read().vtab_modules.keys().cloned().collect()
     }
 
@@ -5722,18 +5744,6 @@ impl SymbolTable {
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
         self.function_named(name)
-            .filter(|func| func.func.matches_arg_count(arg_count))
-            .cloned()
-    }
-
-    /// The function registered under `id` that takes `arg_count` arguments.
-    pub(crate) fn resolve_function_id(
-        &self,
-        id: ast::FunctionId,
-        arg_count: usize,
-    ) -> Option<Arc<function::ExternalFunc>> {
-        self.functions_by_id
-            .get(&id)
             .filter(|func| func.func.matches_arg_count(arg_count))
             .cloned()
     }

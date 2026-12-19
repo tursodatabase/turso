@@ -597,34 +597,33 @@ pub(super) fn emit_offset(
     });
 }
 
-/// How each result column is shown to the client when it is an array: arrays are stored as record
-/// blobs, and ResultRow writes them as text with the OUTPUT of the element type. A column that is not
-/// an array has None. The SELECTs of a compound query give one type to each column together, so a
+/// Whether each result column is an array: arrays are stored as record blobs, and
+/// ResultRow writes them as text. A compound query's SELECTs share one type per column, so a
 /// column is an array when any of them says so, as a NULL in one of them does not.
 pub(super) fn array_decode_for_results(
     branches: &[&[ResultSetColumn]],
     table_references: &TableReferences,
     resolver: &Resolver,
-) -> Vec<Option<Option<crate::types::TextOutput>>> {
+) -> Vec<bool> {
     let env = TypeEnv::new(Some(table_references), resolver);
     let width = branches.first().map_or(0, |columns| columns.len());
-    let decode_of = |column: usize| {
-        branches.iter().find_map(|columns| {
-            let rc = columns.get(column)?;
-            let ty = rc
-                .values_type
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| type_of(&rc.expr, &env));
-            ty.is_array().then(|| ty.element_output(resolver.schema()))
+    let is_array = |column: usize| {
+        branches.iter().any(|columns| {
+            columns.get(column).is_some_and(|rc| {
+                rc.values_type
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| type_of(&rc.expr, &env))
+                    .is_array()
+            })
         })
     };
     // Most results have no array column. They get an empty list, which needs
     // no allocation.
-    let Some(first_array) = (0..width).find(|&column| decode_of(column).is_some()) else {
+    let Some(first_array) = (0..width).find(|&column| is_array(column)) else {
         return Vec::new();
     };
-    let mut decode = vec![None; first_array];
-    decode.extend((first_array..width).map(decode_of));
+    let mut decode = vec![false; first_array];
+    decode.extend((first_array..width).map(is_array));
     decode
 }

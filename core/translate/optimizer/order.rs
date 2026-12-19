@@ -5,7 +5,7 @@ use crate::translate::expr_context::ExprContext;
 use crate::vdbe::affinity::Affinity;
 use crate::Result;
 use crate::{
-    schema::{FromClauseSubquery, Index, Schema},
+    schema::{FromClauseSubquery, Index},
     translate::{
         collate::CollationSeq,
         emitter::Resolver,
@@ -384,7 +384,6 @@ pub(super) fn plan_satisfies_order_target(
                         &table_constraints[*table_index].constraints,
                         order_target,
                         target_col_idx,
-                        resolver,
                     )
                 } else {
                     btree_access_order_consumed(
@@ -395,7 +394,6 @@ pub(super) fn plan_satisfies_order_target(
                         &table_constraints[*table_index].constraints,
                         order_target,
                         target_col_idx,
-                        resolver,
                     )
                 }
             }
@@ -411,7 +409,6 @@ pub(super) fn plan_satisfies_order_target(
                 &table_constraints[*table_index].constraints,
                 order_target,
                 target_col_idx,
-                resolver,
             ),
             AccessMethodParams::Subquery { iter_dir } => {
                 let Table::FromClauseSubquery(from_clause_subquery) = &table_ref.table else {
@@ -754,7 +751,6 @@ fn finalized_scan_subquery_order_consumed(
                     purpose: OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order),
                 },
                 0,
-                resolver,
             )
             .consumed
         }
@@ -910,11 +906,10 @@ impl OrderConsumption {
 /// access path can satisfy.
 ///
 /// This is shared by both candidate scoring and final ORDER BY / GROUP BY
-/// elimination so they use the same column-matching, collation, custom-type,
+/// elimination so they use the same column-matching, collation, type-order,
 /// fixed-column and hidden-rowid-suffix rules. Index columns that an equality
 /// in the seek key fixes are skipped. `constraints` are all the WHERE terms of
 /// the table, see [column_fixed_by_equality].
-#[expect(clippy::too_many_arguments)]
 pub(super) fn btree_access_order_consumed(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,
@@ -923,7 +918,6 @@ pub(super) fn btree_access_order_consumed(
     constraints: &[Constraint],
     order_target: &OrderTarget,
     start_col: usize,
-    resolver: &Resolver,
 ) -> OrderConsumption {
     let target_columns = &order_target.columns[start_col..];
     // The access path can supply an order term only when a term of this
@@ -954,7 +948,6 @@ pub(super) fn btree_access_order_consumed(
                     table_ref,
                     constraints,
                     rowid_alias_col,
-                    resolver.schema(),
                 )
             };
             let rowid_col_idx = skip_fixed(0);
@@ -993,7 +986,6 @@ pub(super) fn btree_access_order_consumed(
             constraints,
             order_target,
             target_columns,
-            resolver,
             index
                 .columns
                 .iter()
@@ -1023,7 +1015,6 @@ fn temporary_index_order_consumed(
     constraints: &[Constraint],
     order_target: &OrderTarget,
     start_col: usize,
-    resolver: &Resolver,
 ) -> OrderConsumption {
     let target_columns = &order_target.columns[start_col..];
     if target_columns.is_empty() {
@@ -1069,7 +1060,6 @@ fn temporary_index_order_consumed(
         constraints,
         order_target,
         target_columns,
-        resolver,
         index_columns,
         column_count,
         table_ref.table.btree().is_some_and(|table| table.has_rowid),
@@ -1087,7 +1077,6 @@ fn index_columns_order_consumed<'a>(
     constraints: &[Constraint],
     order_target: &OrderTarget,
     target_columns: &[ColumnOrder],
-    resolver: &Resolver,
     index_columns: impl Iterator<Item = IndexOrderColumn<'a>>,
     column_count: usize,
     has_rowid: bool,
@@ -1111,7 +1100,6 @@ fn index_columns_order_consumed<'a>(
             table_ref,
             constraints,
             rowid_alias_col,
-            resolver.schema(),
         )
     };
     loop {
@@ -1174,7 +1162,6 @@ fn index_columns_order_consumed<'a>(
                     table_ref,
                     constraints,
                     rowid_alias_col,
-                    resolver.schema(),
                 )
             {
                 key_is_unique = false;
@@ -1182,17 +1169,6 @@ fn index_columns_order_consumed<'a>(
                 continue;
             }
             break;
-        }
-
-        if let ColumnTarget::Column(col_no) = &target_col.target {
-            if let Some(col) = table_ref.table.columns().get(*col_no) {
-                if col.index_order_differs_from_value_order(
-                    resolver.schema(),
-                    table_ref.table.is_strict(),
-                ) {
-                    break;
-                }
-            }
         }
 
         if target_col.collation != idx_col.collation {
@@ -1256,7 +1232,6 @@ fn skip_fixed_order_terms(
     table_ref: &JoinedTable,
     constraints: &[Constraint],
     rowid_alias_col: Option<usize>,
-    schema: &Schema,
 ) -> usize {
     while target_columns.get(col_idx).is_some_and(|target_col| {
         target_col.table_id == table_ref.internal_id
@@ -1266,7 +1241,6 @@ fn skip_fixed_order_terms(
                 table_ref,
                 constraints,
                 rowid_alias_col,
-                schema,
             )
     }) {
         col_idx += 1;
@@ -1296,14 +1270,7 @@ fn column_fixed_by_equality(
     table_ref: &JoinedTable,
     constraints: &[Constraint],
     rowid_alias_col: Option<usize>,
-    schema: &Schema,
 ) -> bool {
-    if let ColumnTarget::Column(col_no) = *target {
-        let column = &table_ref.table.columns()[col_no];
-        if schema.column_is_lossy(column, table_ref.table.is_strict()) {
-            return false;
-        }
-    }
     constraints.iter().any(|constraint| {
         let constrains_target = match *target {
             ColumnTarget::Column(col_no) => constraint.table_col_pos == Some(col_no),

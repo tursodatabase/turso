@@ -83,7 +83,7 @@ pub struct BuiltinCatalog {
     /// syntax.
     pub index_sql: &'static [&'static str],
     /// The built-in rows of the catalog.
-    pub(crate) rows: &'static dyn BuiltinRows,
+    pub rows: &'static dyn BuiltinRows,
 }
 
 /// The built-in rows of a [`BuiltinCatalog`]. A row has an index from 0 to

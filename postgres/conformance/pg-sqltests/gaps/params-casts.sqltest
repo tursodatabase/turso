@@ -539,3 +539,55 @@ test float4-input-of-a-value-too-small {
 }
 @sqlstate 22003
 expect error {}
+
+# A simple query has no parameters, so PostgreSQL refuses a parameter in it
+# (fixed_paramref_hook). tursopg types every statement with the hook of a
+# prepared statement, so the parameter is a NULL of type unknown. See
+# FIXME(pg-fixed-params) in postgres/frontend/typing/typer.rs.
+@compat-gap "syntax:parameter in a simple query"
+test parameter-in-a-simple-query {
+    SELECT $1;
+}
+@sqlstate 42P02
+expect error {
+    there is no parameter \$1
+}
+expect @tursopg {
+    
+}
+
+# PostgreSQL types the whole VALUES row before it converts the values to
+# their columns, so the two uses of $1 want two types. tursopg converts each
+# value before it binds the next one. See FIXME(pg-insert-row) in
+# core/translate/insert.rs.
+@compat-gap "syntax:parameter used for two column types"
+test parameter-for-an-integer-and-a-text-column {
+    CREATE TABLE pt (a int4, b text);
+    PREPARE p AS INSERT INTO pt VALUES ($1, $1);
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    inconsistent types deduced for parameter \$1
+}
+expect @tursopg {
+    1
+}
+
+# The first use of $1 leaves it unknown, and the second gives it the type
+# int4. PostgreSQL then runs check_variable_parameters over the statement,
+# and refuses the first use, whose node kept the type unknown. tursopg does
+# not run that check. See FIXME(pg-typer-contract) in
+# postgres/frontend/typing/statement.rs.
+@compat-gap "syntax:parameter typed by a later use"
+test parameter-typed-by-a-later-use {
+    PREPARE p AS SELECT $1 IS NULL AND $1 = 1;
+    SELECT 1;
+}
+@sqlstate 42P08
+expect error {
+    could not determine data type of parameter \$1
+}
+expect @tursopg {
+    1
+}

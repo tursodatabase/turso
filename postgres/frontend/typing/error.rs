@@ -7,16 +7,17 @@ use turso_pg_catalog::errcodes;
 /// A parse analysis error, with PostgreSQL 18's SQLSTATE, message, detail and hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Error {
-    pub(super) code: &'static str,
-    pub(super) message: String,
-    pub(super) detail: Option<String>,
-    pub(super) hint: Option<String>,
+    /// The SQLSTATE.
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) hint: Option<String>,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -25,12 +26,12 @@ impl Error {
         }
     }
 
-    pub(super) fn with_detail(mut self, detail: impl Into<String>) -> Self {
+    pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
-    pub(super) fn with_hint(mut self, hint: impl Into<String>) -> Self {
+    pub(crate) fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
     }
@@ -40,9 +41,8 @@ impl Error {
         Self::new(errcodes::ERRCODE_INTERNAL_ERROR, message)
     }
 
-    /// The 0A000 error for a statement that PostgreSQL accepts but the typer or core cannot
-    /// run yet.
-    pub(super) fn unsupported(message: impl Into<String>) -> Self {
+    /// A statement that PostgreSQL accepts but this typer or Turso cannot handle yet.
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
         Self::new(errcodes::ERRCODE_FEATURE_NOT_SUPPORTED, message)
     }
 }

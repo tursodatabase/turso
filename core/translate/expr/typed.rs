@@ -35,9 +35,6 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Raise(..)
         | ast::Expr::Default
-        | ast::Expr::Subscript { .. }
-        | ast::Expr::TypedConst { .. }
-        | ast::Expr::TypedCall { .. }
         // Name binding and the planner replace these before code generation.
         | ast::Expr::Id(_)
         | ast::Expr::Name(_)
@@ -791,7 +788,65 @@ fn translate_scalar_array_op(
     Ok(())
 }
 
+/// `lhs AND rhs` or `lhs OR rhs` as a value, with SQL three-valued logic. The right
+/// operand is skipped when the left decides the result.
+pub(super) fn translate_and_or(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    is_and: bool,
+    rhs: &ast::Expr,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let lhs_reg = program.alloc_register();
+    let rhs_reg = program.alloc_register();
+    let decided = program.allocate_label();
+    let done = program.allocate_label();
+    translate_expr(program, referenced_tables, lhs, lhs_reg, resolver)?;
+    program.emit_insn(if is_and {
+        Insn::IfNot {
+            reg: lhs_reg,
+            target_pc: decided,
+            jump_if_null: false,
+        }
+    } else {
+        Insn::If {
+            reg: lhs_reg,
+            target_pc: decided,
+            jump_if_null: false,
+        }
+    });
+    translate_expr_no_constant_opt(
+        program,
+        referenced_tables,
+        rhs,
+        rhs_reg,
+        resolver,
+        NoConstantOptReason::RegisterReuse,
+    )?;
+    program.emit_insn(if is_and {
+        Insn::And {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::Or {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    });
+    program.emit_insn(Insn::Goto { target_pc: done });
+    program.preassign_label_to_next_insn(decided);
+    program.emit_int(i64::from(!is_and), target_register);
+    program.preassign_label_to_next_insn(done);
+    Ok(target_register)
+}
+
 /// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
+/// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
 pub(crate) fn translate_row_count(
     program: &mut ProgramBuilder,
     count: &ast::Expr,
@@ -1032,9 +1087,10 @@ pub(crate) fn with_case_test<T>(
     result
 }
 
-/// Converts the values that a constraint error reports to text with each column's output
-/// function. Emit it right before the error, so only failing rows run the output functions.
-pub(super) fn emit_typed_constraint_values_output(
+/// Converts the values that a constraint error reports to text with each column type's
+/// output function, as in PostgreSQL's `Failing row contains (1, null)`. Emit it right
+/// before the instruction that raises the error, so only failing rows pay for it.
+pub(crate) fn emit_typed_constraint_values_output(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &BTreeTable,

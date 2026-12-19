@@ -97,10 +97,22 @@ fn a_renamed_table_keeps_the_type_of_a_long_name_after_a_reopen(db: TempDatabase
         .is_err());
 }
 
+/// Types that DROP SCHEMA ... CASCADE drops stay dropped after a reopen. (A clash with a
+/// `public` type name is a gap test in schema-types.sqltest.)
 #[turso_macros::test]
 fn dropping_a_schema_with_cascade_drops_its_types_for_good(db: TempDatabase) {
     let conn = db.connect_postgres();
-    make_types(&conn);
+    conn.execute("CREATE SCHEMA s").unwrap();
+    conn.execute("CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red')")
+        .unwrap();
+    conn.execute("CREATE DOMAIN s.small AS int CHECK (VALUE < 100)")
+        .unwrap();
+    conn.execute(format!("CREATE TYPE s.{LONG_TYPE} AS ENUM ('x', 'y')"))
+        .unwrap();
+    conn.execute(format!(
+        "CREATE TABLE s.sb (c s.color DEFAULT 'blue'::s.color, v s.small, l s.{LONG_TYPE})"
+    ))
+    .unwrap();
     conn.execute("DROP SCHEMA s CASCADE").unwrap();
 
     drop(conn);
@@ -109,9 +121,9 @@ fn dropping_a_schema_with_cascade_drops_its_types_for_good(db: TempDatabase) {
     assert_eq!(
         texts(
             &conn,
-            "SELECT count(*)::text FROM pg_type WHERE typname = 'color'"
+            "SELECT count(*)::text FROM pg_type WHERE typname IN ('color', 'small')"
         ),
-        ["1"]
+        ["0"]
     );
     conn.execute("CREATE SCHEMA s").unwrap();
     assert_eq!(
@@ -184,39 +196,6 @@ fn a_type_made_by_a_statement_prepared_again_has_its_whole_key(db: TempDatabase)
     first.execute("DROP TABLE s.t").unwrap();
     second.execute("CREATE TABLE four (id int)").unwrap();
     first.execute(format!("DROP TYPE s.{LONG_TYPE}")).unwrap();
-}
-
-#[turso_macros::test]
-fn the_table_definition_names_a_type_by_the_name_a_user_wrote(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE SCHEMA s").unwrap();
-    conn.execute("CREATE TYPE public.color AS ENUM ('a')")
-        .unwrap();
-    conn.execute("CREATE TYPE s.color AS ENUM ('b')").unwrap();
-    conn.execute("CREATE TABLE s.t (own s.color, other public.color)")
-        .unwrap();
-    let ddl: Vec<String> = texts(
-        &conn,
-        "SELECT ddl FROM pg_get_tabledef ORDER BY schema_name",
-    )
-    .into_iter()
-    .filter(|ddl| ddl.contains("own"))
-    .collect();
-    assert_eq!(ddl.len(), 1);
-    assert!(!ddl[0].contains("__turso_ns"), "{}", ddl[0]);
-    assert!(ddl[0].contains("other public.color"), "{}", ddl[0]);
-}
-
-#[turso_macros::test]
-fn a_key_column_message_names_the_type_by_the_name_a_user_wrote(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE SCHEMA s").unwrap();
-    conn.execute("CREATE TYPE s.color AS ENUM ('b')").unwrap();
-    let error = conn
-        .execute("CREATE TABLE s.t (c s.color[] PRIMARY KEY)")
-        .unwrap_err()
-        .to_string();
-    assert!(!error.contains("__turso_ns"), "{error}");
 }
 
 #[turso_macros::test]

@@ -23,13 +23,13 @@ use crate::typing::typer::{StatementTyper, Typer};
 
 impl Typer {
     /// Returns the type id of boolean, the type that WHERE, HAVING and CHECK require.
-    pub(super) fn boolean(&self) -> TypeId {
+    pub(crate) fn boolean(&self) -> TypeId {
         TypeId(BOOLOID)
     }
 
     /// Reads the strictness, volatility, leakproof flag and return type of `function` from
     /// pg_proc. [FunctionProperties::sequence] is always None here.
-    pub(super) fn function(&self, function: FunctionId) -> Result<FunctionProperties> {
+    pub(crate) fn function(&self, function: FunctionId) -> Result<FunctionProperties> {
         let procform = self.proc_row(function.0)?;
         let volatility = match procform.provolatile {
             'i' => FunctionVolatility::Immutable,
@@ -54,13 +54,13 @@ impl Typer {
 
 impl StatementTyper {
     /// Types one node whose children are typed.
-    pub(super) fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
+    pub(crate) fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
         self.parse(context).transform_expr(node)
     }
 
     /// Picks the pg_proc row of a call whose arguments are typed.
     /// Example: `abs(x)` with an int8 `x` picks `abs(bigint)`, which runs `int8abs`.
-    pub(super) fn call(
+    pub(crate) fn call(
         &mut self,
         call: &mut Expr,
         _shape: CallSyntax,
@@ -72,7 +72,7 @@ impl StatementTyper {
     /// Applies the rule of the clause that `expr` is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
     /// is an error. `LIMIT 2.5` is cast to int8 and returns 3 rows.
-    pub(super) fn finish(
+    pub(crate) fn finish(
         &mut self,
         expr: &mut Expr,
         place: ExprClauseKind,
@@ -117,7 +117,7 @@ impl StatementTyper {
     /// Converts `expr` to the type of the column `target`.
     /// Port of `transformAssignedExpr` and `cookDefault`.
     /// Example: `INSERT INTO t (i) VALUES (2.5)` stores 3 in an int4 column.
-    pub(super) fn assign(
+    pub(crate) fn assign(
         &mut self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
@@ -161,7 +161,7 @@ impl StatementTyper {
 
     /// Converts the typed body of an inlined SQL function to `result`, the call's type.
     /// The body is one SELECT of one expression (`check_sql_fn_retval`).
-    fn function_result(
+    pub(crate) fn function_result(
         &mut self,
         body: &mut Expr,
         result: ValueType,
@@ -236,7 +236,7 @@ impl StatementTyper {
     // Workaround for the missing SQL function executor. A subquery in the body still runs
     // for a NULL argument. No pg_catalog body has one that fails then.
     // FIXME(pg-fmgr-sql): the SQL function executor replaces this.
-    fn strict_function_body(
+    pub(crate) fn strict_function_body(
         &mut self,
         body: &mut Expr,
         parameters: &[DialectType],
@@ -294,7 +294,7 @@ impl StatementTyper {
     /// Picks the common type of `inputs` and converts each to it.
     /// Example: the column of `SELECT 1 UNION SELECT 2.5` is numeric.
     /// - `contexts`: the typing context of each input.
-    pub(super) fn unify(
+    pub(crate) fn unify(
         &mut self,
         inputs: &mut [&mut Expr],
         contexts: &[&dyn ColumnTypes],
@@ -542,7 +542,7 @@ impl StatementTyper {
     /// Casts each untyped column of a query's result list to text, unless the query is a set
     /// operation arm or an INSERT source (`resolveTargetListUnknowns`).
     /// Example: the column of `SELECT 'a'` is text.
-    pub(super) fn finish_result_list(
+    pub(crate) fn finish_result_list(
         &mut self,
         columns: &mut [&mut Expr],
         usage: ResultListUse,
@@ -573,7 +573,7 @@ impl StatementTyper {
     }
 
     /// Returns the type, typmod and collation of a typed `expr`.
-    pub(super) fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> Result<ValueType> {
+    pub(crate) fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> Result<ValueType> {
         Ok(value_type(
             nodes::expr_type(context, expr)?,
             nodes::expr_typmod(context, expr)?,
@@ -583,7 +583,7 @@ impl StatementTyper {
 
     /// The type that the recursive term of a recursive CTE reads for a column.
     /// An untyped column is text. It keeps its collation, as in `'foo' COLLATE "bar"`.
-    pub(super) fn recursive_column_type(&self, non_recursive: ValueType) -> ValueType {
+    pub(crate) fn recursive_column_type(&self, non_recursive: ValueType) -> ValueType {
         if non_recursive.ty.id.0 != UNKNOWNOID {
             return non_recursive;
         }
@@ -598,7 +598,7 @@ impl StatementTyper {
     /// Example: `WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1.5 FROM r ...)` fails
     /// because `x` is integer in the first term but numeric overall.
     /// - `overall`: the column's type after the union of both terms.
-    pub(super) fn check_recursive_column(
+    pub(crate) fn check_recursive_column(
         &self,
         name: &str,
         index: usize,
@@ -634,9 +634,10 @@ impl StatementTyper {
     }
 
     /// Returns each parameter's type. Fails when a parameter has no type.
-    pub(super) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
+    pub(crate) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
         // FIXME(pg-typer-contract): PostgreSQL refuses `$1 IS NULL AND $1 = 1` here with 42P08
-        // (check_variable_parameters). This hook gets no tree. A hook with the tree fixes it.
+        // (check_variable_parameters). This hook gets no tree. A hook with the typed tree
+        // fixes it.
         let mut types = Vec::with_capacity(self.params.types.len());
         for (index, ptype) in self.params.types.iter().enumerate() {
             if *ptype == INVALID_OID || *ptype == UNKNOWNOID {

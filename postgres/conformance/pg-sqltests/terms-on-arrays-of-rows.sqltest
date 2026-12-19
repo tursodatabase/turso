@@ -1,0 +1,56 @@
+# A WHERE term or a join term on a column whose type is an array of a row
+# type. tursopg cannot make an index on such a column, because it cannot read
+# the order of a row type. So no search on an index exists for the term, and
+# the statement reads each row and runs the operator of the term.
+# PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+setup t {
+    CREATE TABLE t (id int, ams pg_am[]);
+    INSERT INTO t VALUES (1, '{}'), (2, NULL);
+}
+
+@setup t
+test a-term-with-an-operator-of-the-btree-family-of-arrays {
+    SELECT 'eq', id FROM t WHERE ams = ams;
+    SELECT 'eq to a constant', id FROM t WHERE ams = '{}';
+    SELECT 'a constant eq', id FROM t WHERE '{}' = ams;
+    SELECT 'le', id FROM t WHERE ams <= ams;
+    SELECT 'lt', id FROM t WHERE ams < ams;
+    SELECT 'between', id FROM t WHERE ams BETWEEN ams AND ams;
+    SELECT 'in', id FROM t WHERE ams IN ('{}');
+    SELECT 'eq of an expression', id FROM t WHERE ams || ams = ams;
+}
+expect {
+    eq|1
+    eq to a constant|1
+    a constant eq|1
+    le|1
+    between|1
+    in|1
+    eq of an expression|1
+}
+
+@setup t
+test a-term-with-an-operator-that-is-in-no-btree-family {
+    SELECT 'overlap', id FROM t WHERE ams && ams;
+    SELECT 'contains', id FROM t WHERE ams @> ams;
+    SELECT 'ne', id FROM t WHERE ams <> ams;
+    SELECT 'not distinct', id FROM t WHERE ams IS NOT DISTINCT FROM ams ORDER BY id;
+}
+expect {
+    contains|1
+    not distinct|1
+    not distinct|2
+}
+
+@setup t
+test a-join-term {
+    SELECT x.id, y.id FROM t x JOIN t y ON x.ams = y.ams;
+    SELECT count(*) FROM t x JOIN t y ON x.ams && y.ams;
+}
+expect {
+    1|1
+    0
+}

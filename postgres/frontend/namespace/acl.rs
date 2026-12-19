@@ -39,7 +39,9 @@ use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::error::sqlstate_error;
 use crate::roles::predefined::privileges_on_all_schemas;
 use crate::roles::{schema_roles, RoleCatalog};
-use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+use crate::schema_state::{
+    change_schema_state, change_schema_state_and_namespaces, emit_catalog_apply, schema_state,
+};
 use crate::session::undefined_schema;
 
 const ACL_COLUMN: usize = 3;
@@ -95,6 +97,24 @@ impl NamespaceAcls {
         }
         Ok(Self { stored })
     }
+}
+
+/// The schema `name` of the main database, which the current role must have USAGE on.
+/// With `missing_ok`, None when it does not exist.
+pub(crate) fn lookup_explicit_namespace(
+    conn: &Connection,
+    name: &str,
+    missing_ok: bool,
+) -> turso_core::Result<Option<NamespaceId>> {
+    let namespace = match conn.qualifier(name) {
+        Some(qualifier) if !qualifier.is_database() && qualifier.database_id() == MAIN_DB_ID => {
+            qualifier.target.id
+        }
+        _ if missing_ok => return Ok(None),
+        _ => return Err(crate::session::undefined_schema(name)),
+    };
+    check_schema_usage(conn, name)?;
+    Ok(Some(namespace))
 }
 
 /// Fails with `permission denied for schema` when the current role of
@@ -277,7 +297,18 @@ pub(crate) fn role_has_namespace_privilege(
     role: RoleId,
     privilege: ast::Privilege,
 ) -> bool {
-    let roles = schema_roles(schema);
+    let acls = schema_state(schema).map(|state| &*state.namespace_acls);
+    role_has_privilege_in(schema_roles(schema), acls, namespace, role, privilege)
+}
+
+/// [role_has_namespace_privilege] over `roles` and `acls`. None when the database stores none.
+pub(crate) fn role_has_privilege_in(
+    roles: &RoleCatalog,
+    acls: Option<&NamespaceAcls>,
+    namespace: NamespaceId,
+    role: RoleId,
+    privilege: ast::Privilege,
+) -> bool {
     if roles.is_superuser(role) {
         return true;
     }
@@ -285,7 +316,7 @@ pub(crate) fn role_has_namespace_privilege(
     if !wanted.is_empty() && privileges_on_all_schemas(roles, role).contains(wanted) {
         return true;
     }
-    let (_, acl) = owner_and_acl(schema, namespace);
+    let (_, acl) = owner_and_acl_in(acls, namespace);
     !wanted.is_empty() && acl.grants(&acl_roles_of(roles, role), wanted)
 }
 
@@ -359,7 +390,15 @@ pub(crate) fn emit_grant_schemas(
 /// stored list, else the built-in one, else the default list, in which only
 /// the owner has privileges.
 fn owner_and_acl(schema: &Schema, namespace: NamespaceId) -> (i64, Acl) {
-    let stored = schema_state(schema).and_then(|state| state.namespace_acls.stored.get(&namespace));
+    owner_and_acl_in(
+        schema_state(schema).map(|state| &*state.namespace_acls),
+        namespace,
+    )
+}
+
+/// [owner_and_acl] from `acls`.
+fn owner_and_acl_in(acls: Option<&NamespaceAcls>, namespace: NamespaceId) -> (i64, Acl) {
+    let stored = acls.and_then(|acls| acls.stored.get(&namespace));
     let (owner, acl) = match stored {
         Some(stored) => (stored.owner, stored.acl.clone()),
         None => builtin_owner_and_acl(namespace),
@@ -532,7 +571,7 @@ struct NamespaceAclDropped {
 
 impl turso_core::CatalogApply for NamespaceAclDropped {
     fn apply(&self, schema: &mut Schema, _values: &[Value]) -> turso_core::Result<()> {
-        change_schema_state(schema, |state| {
+        change_schema_state_and_namespaces(schema, Some((self.namespace, None)), |state| {
             Arc::make_mut(&mut state.namespace_acls)
                 .stored
                 .remove(&self.namespace);
@@ -546,4 +585,27 @@ fn builtin_row(namespace: NamespaceId) -> Option<&'static PgNamespace> {
     u32::try_from(namespace_oid(namespace))
         .ok()
         .and_then(PgNamespace::by_oid)
+}
+
+/// Whose USAGE on a schema a qualified name lookup needs.
+#[derive(Debug, Clone)]
+pub(crate) enum UsageCheck {
+    /// Nobody: a lookup outside any statement or connection.
+    Nobody,
+    /// The statement's role, read at each lookup, because it can change while the statement
+    /// compiles.
+    Statement(turso_core::UsageRole),
+    /// A connection's current role, for a lookup while a statement runs.
+    Role(RoleId),
+}
+
+impl UsageCheck {
+    /// The role whose USAGE a lookup needs now, or None.
+    pub(crate) fn role(&self) -> Option<RoleId> {
+        match self {
+            UsageCheck::Nobody => None,
+            UsageCheck::Statement(usage_role) => usage_role.get(),
+            UsageCheck::Role(role) => Some(*role),
+        }
+    }
 }

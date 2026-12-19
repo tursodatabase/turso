@@ -131,6 +131,7 @@ test error-drop-type-on-a-built-in-type {
 @sqlstate 2BP01
 expect error {}
 
+@compat-gap "syntax:drop-type"
 test error-drop-type-used-by-a-cast-in-a-policy {
     CREATE TYPE err_policy_mood AS ENUM ('happy', 'sad');
     CREATE TABLE err_policy_t (m text);
@@ -139,6 +140,8 @@ test error-drop-type-used-by-a-cast-in-a-policy {
 }
 @sqlstate 2BP01
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # The statements below are valid PostgreSQL that tursopg refuses. A refusal
 # has SQLSTATE 0A000, never a syntax error or an internal error.
@@ -179,15 +182,12 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:array-slice"
 test error-unsupported-array-slice-without-lower-bound {
     SELECT (ARRAY[1, 2, 3])[:2];
 }
 expect {
     {1,2}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:from-function"
 test error-unsupported-coalesce-in-from {

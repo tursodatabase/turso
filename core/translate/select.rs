@@ -8,7 +8,7 @@ use super::plan::{
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
-use crate::dialect::{ClauseKind, ExistsQuery, ResultAliases};
+use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
@@ -121,73 +121,8 @@ pub(super) fn compile_query(
     emit_select_plan(plan, resolver, program, connection)
 }
 
-/// The source type of each value of the rows that `plan` gives an INSERT.
-/// The rows of a VALUES list can differ in type, so each of their values is
-/// converted here to its column in `value_columns`, and has no source type
-/// left.
-pub(super) fn insert_value_sources(
-    plan: &mut Plan,
-    value_columns: &[Option<&Column>],
-    resolver: &Resolver,
-) -> Result<Vec<crate::dialect::CastSource>> {
-    if let Plan::Select(select) = plan {
-        if !select.values.is_empty() {
-            cast_values_rows_to_columns(select, value_columns, resolver)?;
-            return Ok(vec![
-                crate::dialect::CastSource::Unnamed;
-                select.result_columns.len()
-            ]);
-        }
-    }
-    let (_, types) = crate::translate::plan::query_output_columns(
-        plan,
-        None,
-        crate::translate::plan::OutputColumnNames::AsWritten,
-        resolver,
-    )?;
-    let dialect_types = crate::translate::plan::query_dialect_column_types(plan, resolver)?;
-    Ok(types
-        .into_iter()
-        .zip(dialect_types)
-        .map(|(ty, dialect_type)| {
-            let mut source =
-                crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema());
-            if let crate::dialect::CastSource::Typed(_, source_dialect_type) = &mut source {
-                *source_dialect_type = dialect_type;
-            }
-            source
-        })
-        .collect())
-}
-
-fn cast_values_rows_to_columns(
-    select: &mut SelectPlan,
-    value_columns: &[Option<&Column>],
-    resolver: &Resolver,
-) -> Result<()> {
-    let env =
-        crate::translate::expr::expr_type::TypeEnv::new(Some(&select.table_references), resolver);
-    for row in &mut select.values {
-        for (value, column) in row.iter_mut().zip(value_columns) {
-            let Some(column) = column else {
-                continue;
-            };
-            let source = || {
-                crate::translate::expr::expr_type::cast_source_of(value, &env, resolver.schema())
-            };
-            let converted = crate::translate::emitter::new_values::assignment_cast(
-                value, &source, column, resolver,
-            )?;
-            if let Some(converted) = converted {
-                **value = converted;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// In a typed dialect, casts each value of an INSERT source to its target column's type.
-/// Example: `INSERT INTO t (a) SELECT 1.4` stores 1 when `a` is an int4 column.
+/// Casts each value of an INSERT source to the type of its target column, with the typer.
+/// Example: `INSERT INTO t (i) SELECT 1.6` stores 2 in an int4 column.
 pub(super) fn assign_insert_source(
     plan: &mut Plan,
     target_column: InsertTargetColumn<'_, '_>,
@@ -454,11 +389,18 @@ pub(super) fn bind_select_arms(
                             resolver,
                         ) =>
                 {
+                    let columns_as_written = std::cell::RefCell::new(Vec::new());
                     resolver.typing.finish_unevaluated_result_list(
                         &mut select.result_columns,
                         &select.table_references,
-                        |expr| keep_only_window_calls(expr, &clauses.windows, |_| true),
+                        |expr| {
+                            columns_as_written.borrow_mut().push(expr.clone());
+                            keep_only_window_calls(expr, &clauses.windows, |_| true)
+                        },
                     )?;
+                    if let Some(clauses) = &mut select.bound_clauses {
+                        clauses.columns_as_written = columns_as_written.into_inner();
+                    }
                 }
                 // An INSERT source and a recursive CTE term keep untyped columns. They get
                 // their types later from the target column or from the other term.
@@ -605,10 +547,12 @@ fn finish_compound_binding(
     let right_most_num_result_columns = last.result_columns.len();
     for (plan, operator) in &left {
         if plan.result_columns.len() != right_most_num_result_columns {
-            crate::bail_parse_error!(
-                "SELECTs to the left and right of {} do not have the same number of result columns",
-                operator
-            );
+            return Err(resolver
+                .catalog
+                .dialect
+                .refusal_error(Refusal::CompoundColumnCount {
+                    operator: &operator.to_string(),
+                }));
         }
     }
     crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
@@ -621,7 +565,14 @@ fn finish_compound_binding(
         ..*scope
     };
     let (limit, offset) = limit.map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &scope, resolver, binder, connection)
+        parse_limit(
+            limit,
+            (&[], last.table_references.outer_query_refs()),
+            &scope,
+            resolver,
+            binder,
+            connection,
+        )
     })?;
     last.non_from_clause_subqueries
         .extend(query.subqueries.into_inner());
@@ -836,12 +787,10 @@ fn bind_expanded_select(
     ) && !offset_counts_distinct_on_groups;
     let exists_query = ExistsQuery {
         offset: limit.as_ref().is_some_and(|l| l.offset.is_some()),
-        limit_not_positive_constant: limit
-            .as_ref()
-            .is_some_and(|l| limit_is_not_positive_constant(&l.expr, resolver)),
         having: group_by.as_ref().is_some_and(|g| g.having.is_some()),
-        // Binding finds the aggregates and the windows.
+        // Known only after binding.
         aggregates_or_windows: None,
+        limit_not_positive_constant: None,
         ..ExistsQuery::default()
     };
     let bind_as_never_evaluated = columns_never_evaluated
@@ -1062,6 +1011,7 @@ fn bind_select_clauses(
                     expr,
                     &plan.result_columns,
                     "GROUP BY",
+                    &*resolver.catalog.dialect,
                 )?;
                 if is_copy {
                     complete_copy_of_result_column(expr, &plan, resolver)?;
@@ -1137,7 +1087,17 @@ fn bind_select_clauses(
         }
 
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
-            parse_limit(l, scope, resolver, binder, connection)
+            parse_limit(
+                l,
+                (
+                    plan.table_references.joined_tables(),
+                    plan.table_references.outer_query_refs(),
+                ),
+                scope,
+                resolver,
+                binder,
+                connection,
+            )
         })?;
 
         // FIXME(pg-project-set): PostgreSQL runs set-returning calls in the select list after
@@ -1164,6 +1124,7 @@ fn bind_select_clauses(
             distinctness.as_ref(),
         );
     }
+    let subqueries_of_group_by = query.scalar_subqueries_of_group_by();
     let QueryBindContext {
         subqueries,
         aggregates,
@@ -1174,6 +1135,18 @@ fn bind_select_clauses(
     plan.non_from_clause_subqueries = subqueries.into_inner();
     plan.aggregates = aggregates.into_inner();
     let (windows, _) = windows.into_inner();
+    check_ungrouped_columns(
+        &plan,
+        group_by.as_ref(),
+        having_predicates.as_deref(),
+        &key,
+        &windows,
+        &subqueries_of_group_by,
+        resolver,
+    )?;
+    if matches!(distinctness, Some(ast::SelectDistinctness::Distinct)) {
+        check_order_by_of_distinct_is_in_select_list(&key, &plan, resolver)?;
+    }
     plan.group_by = group_by.map(|group| {
         Box::new(GroupBy {
             exprs: group.exprs.into_iter().map(|expr| *expr).collect(),
@@ -1197,6 +1170,7 @@ fn bind_select_clauses(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        columns_as_written: Vec::new(),
     }));
     Ok(Box::new(plan))
 }
@@ -1216,11 +1190,15 @@ pub(super) struct BoundSelectClauses {
     aggregates_before_order_by: usize,
     columns_never_evaluated: bool,
     exists_query: ExistsQuery,
+    /// The result columns before the typer dropped them from an EXISTS subquery.
+    /// The GROUP BY check of the enclosing query reads them. Example: PostgreSQL rejects
+    /// `SELECT a FROM t GROUP BY a HAVING EXISTS (SELECT t.b)`.
+    columns_as_written: Vec<ast::Expr>,
 }
 
 impl BoundSelectClauses {
     /// Whether the SELECT has DISTINCT or DISTINCT ON.
-    fn is_distinct(&self) -> bool {
+    pub(super) fn is_distinct(&self) -> bool {
         matches!(
             self.distinctness,
             Some(ast::SelectDistinctness::Distinct | ast::SelectDistinctness::DistinctOn(_))
@@ -1249,6 +1227,7 @@ pub(super) fn plan_bound_select(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        columns_as_written: _columns_as_written,
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();
@@ -1266,10 +1245,7 @@ pub(super) fn plan_bound_select(
             let ast::Expr::Cast { expr, .. } = &mut plan.result_columns[index].expr else {
                 unreachable!("the sequence view casts its state columns");
             };
-            **expr = ast::Expr::Register {
-                register,
-                custom_type: None,
-            };
+            **expr = ast::Expr::Register { register };
         }
     }
     super::row_security::plan_filters(
@@ -1311,9 +1287,6 @@ pub(super) fn plan_bound_select(
         .as_ref()
         .is_some_and(|gb| !gb.exprs.is_empty());
 
-    if matches!(distinctness, Some(ast::SelectDistinctness::Distinct)) {
-        check_order_by_of_distinct_is_in_select_list(&key, plan, resolver)?;
-    }
     // Remove duplicate ORDER BY expressions, keeping the first occurrence.
     // Duplicates are semantically redundant.
     let mut i = 0;
@@ -1401,6 +1374,8 @@ pub(super) fn plan_bound_select(
         if !is_aggregate_query {
             for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
                 if first_aggregate_without_over_clause(expr, resolver)?.is_some() {
+                    // FIXME(pg-engine-errors): 0A000 comes from this text.
+                    // Return NotSupported instead.
                     crate::bail_parse_error!(
                         "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported"
                     );
@@ -1431,6 +1406,7 @@ pub(super) fn plan_bound_select(
             .take(distinct_on_expr_count)
             .all(|(expr, _, _)| aggregate_call_name(expr, resolver).is_some());
         if !keys_are_aggregate_calls {
+            // FIXME(pg-engine-errors): 0A000 comes from this text. Return NotSupported instead.
             crate::bail_parse_error!(
                 "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported"
             );
@@ -1585,7 +1561,7 @@ pub(super) fn plan_bound_select(
 
     {
         trace_stack!("validate_plan");
-        validate_expr_correct_column_counts(plan)?;
+        validate_expr_correct_column_counts(plan, &*resolver.catalog.dialect)?;
     }
 
     // Return the unoptimized query plan
@@ -1815,8 +1791,10 @@ fn bind_window_clause(
     Ok(named_windows)
 }
 
-/// True when the dialect never runs the select list of the EXISTS query `exists_query`.
-/// Example: `EXISTS (SELECT 1/x FROM (VALUES (0)) v(x))` is true in PostgreSQL.
+/// True when the dialect never evaluates the result columns of this EXISTS subquery.
+/// Call it after binding, which finds the aggregates, windows and LIMIT. Example: in
+/// PostgreSQL, `EXISTS (SELECT 1/0 FROM t)` does not fail and `EXISTS (SELECT max(1/0) FROM t)`
+/// fails with division by zero.
 fn exists_drops_result_columns(
     plan: &SelectPlan,
     windows: &[crate::translate::plan::Window],
@@ -1829,6 +1807,11 @@ fn exists_drops_result_columns(
         .dialect
         .exists_drops_result_columns(&ExistsQuery {
             aggregates_or_windows: Some(computes_aggregates_or_windows),
+            limit_not_positive_constant: Some(
+                plan.limit
+                    .as_ref()
+                    .is_some_and(|limit| limit_is_not_positive_constant(limit, resolver)),
+            ),
             ..exists_query
         })
 }
@@ -1840,13 +1823,17 @@ fn exists_drops_result_columns(
 // as 0. Turso does not fold LIMIT, so only the literal 0 counts. Constant
 // folding in the planner would replace this check.
 fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool {
-    if let Expr::Literal(ast::Literal::Numeric(value))
-    | Expr::TypedConst {
-        value: ast::Literal::Numeric(value),
-        ..
-    } = limit
-    {
+    if let Expr::Literal(ast::Literal::Numeric(value)) = limit {
         return value.parse::<i64>().is_ok_and(|value| value <= 0);
+    }
+    if let Expr::Typed(typed) = limit {
+        if let ast::Typed::Const {
+            value: ast::Datum::Integer(value),
+            ..
+        } = typed.as_ref()
+        {
+            return *value <= 0;
+        }
     }
     !limit.is_constant(resolver)
 }
@@ -1976,25 +1963,6 @@ fn bind_values(
             &mut result_columns,
             &table_references,
         )?;
-        if crate::translate::plan::result_value_types(&result_columns).is_none() {
-            // The values of a column are one result, so they have one type.
-            crate::translate::collate::cast_values_columns(
-                &mut values,
-                &table_references,
-                resolver,
-            )?;
-            let context =
-                crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
-            for column in 0..len {
-                crate::translate::collate::check_comparable_results(
-                    values
-                        .iter()
-                        .filter_map(|row| row.get(column))
-                        .map(|v| v.as_ref()),
-                    &context,
-                )?;
-            }
-        }
     }
 
     let mut plan = SelectPlan {
@@ -2021,7 +1989,7 @@ fn bind_values(
         bound_clauses: None,
     };
 
-    validate_expr_correct_column_counts(&plan)?;
+    validate_expr_correct_column_counts(&plan, &*resolver.catalog.dialect)?;
     if !is_insert_source {
         set_values_types(&mut plan, resolver);
     }
@@ -2031,7 +1999,7 @@ fn bind_values(
 
 /// Records the type of each column of a VALUES list in its result column,
 /// which holds only a placeholder. A step that casts the rows afterwards
-/// calls it again.
+/// calls it again. Does nothing when the typer already typed the columns.
 pub(super) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     if crate::translate::plan::result_value_types(&plan.result_columns).is_some() {
         return;
@@ -2041,13 +2009,7 @@ pub(super) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
         .assert_no_untyped_result_columns(&plan.result_columns);
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
-        let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
-        let is_registered = matches!(
-            ty,
-            crate::translate::expr::expr_type::ExprType::Custom { .. }
-        );
-        plan.result_columns[column].values_type =
-            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
+        plan.result_columns[column].values_type = ty.is_array().then(|| Box::new(ty));
     }
 }
 
@@ -2104,7 +2066,10 @@ pub(super) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
 
 /// Validate that all expressions in the plan return the correct number of values;
 /// generally this only applies to parenthesized lists and subqueries.
-fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
+fn validate_expr_correct_column_counts(
+    plan: &SelectPlan,
+    dialect: &dyn crate::Dialect,
+) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         // In a typed dialect `SELECT (1, 2)` returns one value of a row type.
         if let ast::Expr::Typed(typed) = &result_column.expr {
@@ -2114,6 +2079,16 @@ fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
         }
         let vec_size = expr_vector_size(&result_column.expr)?;
         if vec_size != 1 {
+            if let ast::Expr::SubqueryResult {
+                query_type: ast::SubqueryType::RowValue { num_regs, .. },
+                ..
+            } = crate::translate::expr::unwrap_parens(&result_column.expr)?
+            {
+                return Err(dialect.refusal_error(Refusal::ScalarSubqueryColumnCount {
+                    columns: *num_regs,
+                    in_result_list: true,
+                }));
+            }
             crate::bail_parse_error!("row value misused");
         }
     }
@@ -2191,7 +2166,12 @@ fn bind_sort_term(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    if replace_column_number_with_copy_of_column_expr(expr, &plan.result_columns, clause)? {
+    if replace_column_number_with_copy_of_column_expr(
+        expr,
+        &plan.result_columns,
+        clause,
+        &*resolver.catalog.dialect,
+    )? {
         complete_copy_of_result_column(expr, plan, resolver)?;
         return Ok(());
     }
@@ -2372,6 +2352,7 @@ fn sort_by_distinct_on_exprs(
         .take(distinct_exprs.len())
         .all(|(expr, _, _)| is_distinct_expr(expr))
     {
+        // FIXME(pg-engine-errors): 42P10 comes from this text. A typed Refusal replaces it.
         crate::bail_parse_error!(
             "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
         );
@@ -2389,6 +2370,463 @@ fn sort_by_distinct_on_exprs(
     Ok(distinct_expr_count)
 }
 
+/// Calls [crate::dialect::DialectChecks::check_ungrouped_columns] for a grouped query.
+/// Example: PostgreSQL rejects `SELECT a, b FROM t GROUP BY a` with 42803. SQLite accepts it.
+fn check_ungrouped_columns(
+    plan: &SelectPlan,
+    group_by: Option<&ast::GroupBy>,
+    having: Option<&[ast::Expr]>,
+    key: &[(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)],
+    windows: &[crate::translate::plan::Window],
+    subqueries_of_group_by: &[(ast::TableInternalId, ast::TableInternalId)],
+    resolver: &Resolver,
+) -> Result<()> {
+    if group_by.is_none() && plan.aggregates.is_empty() {
+        return Ok(());
+    }
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_ungrouped_columns(&|| {
+            first_ungrouped_column(
+                plan,
+                group_by,
+                having,
+                key,
+                windows,
+                subqueries_of_group_by,
+                resolver,
+            )
+        })
+}
+
+/// Returns the first column that a grouped query reads outside an aggregate and GROUP BY.
+/// Only typed dialects call it, because the walk compares typed nodes.
+fn first_ungrouped_column<'a>(
+    plan: &'a SelectPlan,
+    group_by: Option<&ast::GroupBy>,
+    having: Option<&[ast::Expr]>,
+    key: &[(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)],
+    windows: &[crate::translate::plan::Window],
+    subqueries_of_group_by: &[(ast::TableInternalId, ast::TableInternalId)],
+    resolver: &Resolver,
+) -> Result<Option<crate::dialect::UngroupedColumn<'a>>> {
+    let query = GroupingQuery {
+        plan,
+        group_exprs: group_by
+            .map(|group_by| group_by.exprs.iter().map(|expr| &**expr).collect())
+            .unwrap_or_default(),
+        subqueries_of_group_by,
+        resolver,
+    };
+    // The typer finished the GROUP BY expressions as sort keys. Finish the result columns
+    // the same way, so that both sides have the same collation.
+    let mut columns: Vec<ast::Expr> = plan.result_columns.iter().map(|c| c.expr.clone()).collect();
+    for column in &mut columns {
+        resolver.typing.finish(
+            column,
+            crate::dialect::ExprClauseKind::SortOrGroup,
+            Some(&plan.table_references),
+        )?;
+    }
+    let exprs = columns
+        .iter()
+        .chain(having.into_iter().flatten())
+        .chain(key.iter().map(|(expr, _, _)| expr.as_ref()))
+        .chain(windows.iter().flat_map(|window| {
+            window
+                .partition_by
+                .iter()
+                .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+        }));
+    for expr in exprs {
+        let first = query.first_ungrouped_column(expr)?;
+        if first.is_some() {
+            return Ok(first);
+        }
+    }
+    Ok(None)
+}
+
+/// A grouped query, for [first_ungrouped_column].
+struct GroupingQuery<'a, 'q> {
+    plan: &'a SelectPlan,
+    group_exprs: Vec<&'q ast::Expr>,
+    /// Pairs of a scalar subquery and the GROUP BY subquery with the same text.
+    subqueries_of_group_by: &'q [(ast::TableInternalId, ast::TableInternalId)],
+    resolver: &'q Resolver<'q>,
+}
+
+impl<'a> GroupingQuery<'a, '_> {
+    /// The first ungrouped column that `expr` reads.
+    fn first_ungrouped_column(
+        &self,
+        expr: &ast::Expr,
+    ) -> Result<Option<crate::dialect::UngroupedColumn<'a>>> {
+        // PostgreSQL accepts `SELECT (SELECT t.a) FROM t GROUP BY (SELECT t.a)`.
+        let is_subquery_of_group_by = |e: &ast::Expr| {
+            let ast::Expr::SubqueryResult { subquery_id, .. } = e else {
+                return false;
+            };
+            self.subqueries_of_group_by
+                .iter()
+                .filter(|(id, _)| id == subquery_id)
+                .any(|(_, grouped_id)| {
+                    self.group_exprs.iter().any(|group_expr| {
+                        matches!(group_expr, ast::Expr::SubqueryResult { subquery_id, .. } if subquery_id == grouped_id)
+                    })
+                })
+        };
+        let mut first = None;
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if first.is_some()
+                || self
+                    .group_exprs
+                    .iter()
+                    .any(|group_expr| exprs_are_equivalent_as_written(group_expr, e))
+                || aggregate_call_name(e, self.resolver).is_some()
+                || is_subquery_of_group_by(e)
+            {
+                return Ok(WalkControl::SkipChildren);
+            }
+            match e {
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
+                    first = self.ungrouped(*table, *column, false);
+                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => {
+                    // PostgreSQL reads the left side before the subquery.
+                    if let Some(lhs) = lhs {
+                        first = self.first_ungrouped_column(lhs)?;
+                    }
+                    if first.is_none() {
+                        first = self.first_ungrouped_column_of_subquery(*subquery_id)?;
+                    }
+                    return Ok(WalkControl::SkipChildren);
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(first)
+    }
+
+    /// Returns the first ungrouped column that subquery `id` reads outside the grouped
+    /// query's aggregates. Example: `SELECT (SELECT t.b) FROM t GROUP BY a` returns `t.b`.
+    fn first_ungrouped_column_of_subquery(
+        &self,
+        id: ast::TableInternalId,
+    ) -> Result<Option<crate::dialect::UngroupedColumn<'a>>> {
+        let mut walk = SubqueryColumnWalk {
+            query: self,
+            enclosing: vec![self.plan],
+            in_aggregates: Vec::new(),
+            first: None,
+            is_complete: true,
+        };
+        let subquery_plan = walk.subquery(id)?;
+        if walk.first.is_some() {
+            return Ok(walk.first);
+        }
+        // The binder marks each outer column that a subquery reads. Each mark of an
+        // ungrouped column must be a read that the walk found inside an aggregate.
+        if let Some(subquery_plan) = subquery_plan {
+            crate::translate::expr::for_each_outer_read(subquery_plan, &mut |read| {
+                for column in read.col_used_mask.iter() {
+                    walk.is_complete &= walk.in_aggregates.contains(&(read.internal_id, column))
+                        || self.ungrouped(read.internal_id, column, true).is_none();
+                }
+                Ok(())
+            })?;
+        }
+        if !walk.is_complete {
+            // FIXME(pg-query-tree-walker): SubqueryColumnWalk names plan places one by one.
+            // A walker over every expression of a plan would replace this refusal.
+            return Err(crate::LimboError::NotSupported(
+                "a subquery that reads an ungrouped column of an outer query in a place that the \
+                 check of GROUP BY does not read is not supported"
+                    .to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Returns `table.column` when `table` is a table of the grouped query and GROUP BY
+    /// does not name the column.
+    fn ungrouped(
+        &self,
+        table: ast::TableInternalId,
+        column: usize,
+        from_outer_query: bool,
+    ) -> Option<crate::dialect::UngroupedColumn<'a>> {
+        let is_grouped_column = |table, column| {
+            self.group_exprs.iter().any(|expr| {
+                matches!(expr, ast::Expr::Column { table: t, column: c, .. } if *t == table && *c == column)
+            })
+        };
+        let joined = self
+            .plan
+            .table_references
+            .find_joined_table_by_internal_id(table)?;
+        if is_grouped_column(table, column) {
+            return None;
+        }
+        let primary_key_is_grouped = matches!(&joined.table, Table::BTree(btree)
+        if !btree.primary_key_columns.is_empty()
+            && btree.primary_key_columns.iter().all(|(name, _)| {
+                btree
+                    .get_column(name)
+                    .is_some_and(|(index, _)| is_grouped_column(table, index))
+            }));
+        Some(crate::dialect::UngroupedColumn {
+            table: &joined.identifier,
+            column: joined
+                .table
+                .get_column_at(column)
+                .map(|column| column.name.as_str())
+                .expect("a bound column is a column of its table"),
+            from_outer_query,
+            primary_key_is_grouped,
+        })
+    }
+}
+
+/// Finds the grouped query's ungrouped columns that a subquery reads. Only an aggregate
+/// of the grouped query hides a column, and only plain GROUP BY columns are grouped.
+/// Example: `SELECT (SELECT max(t.b)) FROM t GROUP BY a` passes, because max belongs to
+/// the outer query. `SELECT (SELECT max(t.b + u.x) FROM u) FROM t GROUP BY a` fails.
+struct SubqueryColumnWalk<'q, 'a, 'p> {
+    query: &'q GroupingQuery<'a, 'q>,
+    /// The queries around the walk's position, nearest last.
+    enclosing: Vec<&'p SelectPlan>,
+    /// The grouped query's columns found inside one of its aggregates.
+    in_aggregates: Vec<(ast::TableInternalId, usize)>,
+    /// The first ungrouped column found outside an aggregate.
+    first: Option<crate::dialect::UngroupedColumn<'a>>,
+    /// False when the walk met a subquery whose plan it cannot read.
+    is_complete: bool,
+}
+
+impl<'p> SubqueryColumnWalk<'_, '_, 'p> {
+    /// Walks subquery `id` and returns its plan.
+    fn subquery(&mut self, id: ast::TableInternalId) -> Result<Option<&'p Plan>> {
+        let Some(plan) = self.subquery_plan(id) else {
+            self.is_complete = false;
+            return Ok(None);
+        };
+        self.plan(plan)?;
+        Ok(Some(plan))
+    }
+
+    /// The plan of subquery `id`, when it is bound and not planned yet.
+    fn subquery_plan(&self, id: ast::TableInternalId) -> Option<&'p Plan> {
+        let subquery = self.enclosing.iter().rev().find_map(|select| {
+            select
+                .non_from_clause_subqueries
+                .iter()
+                .find(|subquery| subquery.internal_id == id)
+        })?;
+        match &subquery.state {
+            SubqueryState::Unevaluated { plan } => plan.as_deref(),
+            SubqueryState::Evaluated { .. } => None,
+        }
+    }
+
+    /// Walks `plan`, and each arm of a set operation.
+    fn plan(&mut self, plan: &'p Plan) -> Result<()> {
+        match plan {
+            Plan::Select(select) => self.select(select),
+            Plan::CompoundSelect {
+                left,
+                right_most,
+                limit,
+                offset,
+                // Each key is a result column number, so it reads no column.
+                order_by: _order_by,
+            } => {
+                for expr in offset.iter().chain(limit) {
+                    self.expr(expr, None)?;
+                }
+                for (arm, _) in left {
+                    self.select(arm)?;
+                }
+                self.select(right_most)
+            }
+            Plan::RecursiveCte(cte) => {
+                for expr in cte.offset.iter().chain(&cte.limit) {
+                    self.expr(expr, None)?;
+                }
+                self.plan(&cte.initial_query)?;
+                self.plan(&cte.recursive_query)
+            }
+            Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("a subquery of a query is a query")
+            }
+        }
+    }
+
+    /// Walks the clauses of `select`, then its tables.
+    fn select(&mut self, select: &'p SelectPlan) -> Result<()> {
+        // How many levels out the grouped query is. As in PostgreSQL, an aggregate belongs
+        // to the nearest query whose column it reads.
+        let level = select
+            .table_references
+            .outer_query_refs()
+            .iter()
+            .find(|outer| {
+                self.query
+                    .plan
+                    .table_references
+                    .find_joined_table_by_internal_id(outer.internal_id)
+                    .is_some()
+            })
+            .map(|outer| outer.scope_depth + 1);
+        self.enclosing.push(select);
+        let clauses = select.bound_clauses.as_deref();
+        let distinct_on = match clauses.and_then(|clauses| clauses.distinctness.as_ref()) {
+            Some(ast::SelectDistinctness::DistinctOn(exprs)) => exprs.as_slice(),
+            _ => &[],
+        };
+        let group_by = select.group_by.as_deref();
+        let exprs = clauses
+            .into_iter()
+            .flat_map(|clauses| &clauses.columns_as_written)
+            .chain(select.result_columns.iter().map(|column| &column.expr))
+            .chain(select.order_by.iter().map(|(expr, _, _)| &**expr))
+            .chain(group_by.into_iter().flat_map(|group_by| &group_by.exprs))
+            .chain(distinct_on.iter().map(|expr| &**expr))
+            .chain(
+                clauses
+                    .into_iter()
+                    .flat_map(|clauses| &clauses.windows)
+                    .flat_map(|window| {
+                        window
+                            .partition_by
+                            .iter()
+                            .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+                    }),
+            )
+            .chain(select.where_clause.iter().map(|term| &term.expr))
+            .chain(
+                group_by
+                    .into_iter()
+                    .flat_map(|group_by| group_by.having.iter().flatten()),
+            )
+            .chain(select.offset.as_deref())
+            .chain(select.limit.as_deref())
+            .chain(select.values.iter().flatten().map(|expr| &**expr));
+        for expr in exprs {
+            self.expr(expr, level)?;
+        }
+        for table in select.table_references.joined_tables() {
+            if let Table::FromClauseSubquery(subquery) = &table.table {
+                self.plan(&subquery.plan)?;
+            }
+            // The arguments of a function in FROM, such as `generate_series(1, t.b)`.
+            if let Operation::Scan(crate::translate::plan::Scan::VirtualTable {
+                constraints, ..
+            }) = &table.op
+            {
+                for argument in constraints {
+                    self.expr(argument, level)?;
+                }
+            }
+        }
+        self.enclosing.pop();
+        Ok(())
+    }
+
+    /// Walks `expr`. The grouped query is `level` queries out.
+    fn expr(&mut self, expr: &ast::Expr, level: Option<usize>) -> Result<()> {
+        let is_aggregate_of_query = |e: &ast::Expr| {
+            let ast::Expr::Typed(typed) = e else {
+                return false;
+            };
+            matches!(&**typed, ast::Typed::Aggregate { levels_up, .. } if Some(*levels_up) == level)
+        };
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if self.first.is_some() {
+                return Ok(WalkControl::SkipChildren);
+            }
+            if is_aggregate_of_query(e) {
+                self.keep_reads_in_aggregate(e)?;
+                return Ok(WalkControl::SkipChildren);
+            }
+            match e {
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
+                    self.first = self.query.ungrouped(*table, *column, true);
+                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => {
+                    // The left side first, as in PostgreSQL.
+                    if let Some(lhs) = lhs {
+                        self.expr(lhs, level)?;
+                    }
+                    self.subquery(*subquery_id)?;
+                    return Ok(WalkControl::SkipChildren);
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
+    }
+
+    /// Records the columns that an aggregate of the grouped query reads, also through
+    /// a subquery in the call.
+    fn keep_reads_in_aggregate(&mut self, call: &ast::Expr) -> Result<()> {
+        walk_expr(call, &mut |part: &ast::Expr| -> Result<WalkControl> {
+            match part {
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
+                    self.in_aggregates.push((*table, *column));
+                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => {
+                    if let Some(plan) = self.subquery_plan(*subquery_id) {
+                        crate::translate::expr::for_each_outer_read(plan, &mut |read| {
+                            let columns = read.col_used_mask.iter();
+                            self.in_aggregates
+                                .extend(columns.map(|column| (read.internal_id, column)));
+                            Ok(())
+                        })?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
+    }
+}
+
 /// DISTINCT ON drops rows after every result column was computed, and in a grouped query its
 /// expressions are computed from the group's row.
 fn check_distinct_on_can_run_after_the_sort(
@@ -2398,6 +2836,7 @@ fn check_distinct_on_can_run_after_the_sort(
 ) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         if expr_is_volatile(&result_column.expr, resolver)? {
+            // FIXME(pg-engine-errors): 0A000 comes from this text. Return NotSupported instead.
             crate::bail_parse_error!(
                 "SELECT DISTINCT ON with a volatile function in the select list is not supported"
             );
@@ -2410,6 +2849,7 @@ fn check_distinct_on_can_run_after_the_sort(
     };
     for (expr, _, _) in plan.order_by.iter().take(key_count) {
         if !expr_reads_only_grouped_values(expr, group_exprs, resolver)? {
+            // FIXME(pg-engine-errors): 0A000 comes from this text. Return NotSupported instead.
             crate::bail_parse_error!(
                 "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported"
             );
@@ -2502,6 +2942,7 @@ fn check_sort_name_is_one_output_column(
         .filter(|column| column.name(&plan.table_references) == Some(name.as_str()));
     if let Some(first) = columns_with_name.next() {
         if columns_with_name.any(|other| !exprs_are_equivalent(&first.expr, &other.expr)) {
+            // FIXME(pg-engine-errors): 42702 comes from this text. A typed Refusal replaces it.
             crate::bail_parse_error!("{clause} \"{name}\" is ambiguous");
         }
     }
@@ -2527,16 +2968,31 @@ fn replace_column_number_with_copy_of_column_expr(
     order_by_or_group_by_expr: &mut ast::Expr,
     columns: &[ResultSetColumn],
     clause_name: &str,
+    dialect: &dyn crate::Dialect,
 ) -> Result<bool> {
+    let out_of_range = |position: i64| {
+        dialect.refusal_error(Refusal::PositionNotInSelectList {
+            clause: clause_name,
+            position,
+            columns: columns.len(),
+            compound: false,
+        })
+    };
     match order_by_or_group_by_expr {
         ast::Expr::Collate(inner, _) => {
-            return replace_column_number_with_copy_of_column_expr(inner, columns, clause_name);
+            return replace_column_number_with_copy_of_column_expr(
+                inner,
+                columns,
+                clause_name,
+                dialect,
+            );
         }
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             return replace_column_number_with_copy_of_column_expr(
                 exprs[0].as_mut(),
                 columns,
                 clause_name,
+                dialect,
             );
         }
         _ => {}
@@ -2556,12 +3012,8 @@ fn replace_column_number_with_copy_of_column_expr(
         }
         ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {
             if let ast::Expr::Literal(ast::Literal::Numeric(num)) = inner.as_ref() {
-                if num.parse::<i32>().is_ok() {
-                    crate::bail_parse_error!(
-                        "1st {} term out of range - should be between 1 and {}",
-                        clause_name,
-                        columns.len()
-                    );
+                if let Ok(position) = num.parse::<i32>() {
+                    return Err(out_of_range(-i64::from(position)));
                 }
             }
             None
@@ -2575,11 +3027,7 @@ fn replace_column_number_with_copy_of_column_expr(
         // constant expressions, not column references.
         if let Ok(column_number) = num.parse::<i32>() {
             if column_number <= 0 || column_number as usize > columns.len() {
-                crate::bail_parse_error!(
-                    "1st {} term out of range - should be between 1 and {}",
-                    clause_name,
-                    columns.len()
-                );
+                return Err(out_of_range(i64::from(column_number)));
             }
             let ResultSetColumn { expr, .. } = &columns[column_number as usize - 1];
             *order_by_or_group_by_expr = expr.clone();
@@ -2600,11 +3048,13 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
+    let first_arm_name = resolver.catalog.dialect.compound_order_by_terms()
+        == crate::dialect::CompoundOrderByTerms::FirstArmName;
     match expr {
         // An explicit COLLATE wraps the column reference. Resolve the inner
         // reference and carry the collation so it overrides the referenced
         // column's own collation when the compound result is sorted.
-        ast::Expr::Collate(inner, collation_name) => {
+        ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
             let (col_idx, _) =
                 resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
             let collation = compound_order_by_collation(
@@ -2621,16 +3071,23 @@ fn resolve_compound_order_by_expr(
         ast::Expr::Literal(ast::Literal::Numeric(num)) => {
             if let Ok(column_number) = num.parse::<i32>() {
                 if column_number <= 0 || column_number as usize > num_result_columns {
-                    crate::bail_parse_error!(
-                        "{} ORDER BY term out of range - should be between 1 and {}",
-                        column_number,
-                        num_result_columns
-                    );
+                    return Err(resolver.catalog.dialect.refusal_error(
+                        Refusal::PositionNotInSelectList {
+                            clause: "ORDER BY",
+                            position: i64::from(column_number),
+                            columns: num_result_columns,
+                            compound: true,
+                        },
+                    ));
                 }
                 return Ok((column_number as usize - 1, None));
             }
         }
         _ => {}
+    }
+    if first_arm_name {
+        let index = compound_order_by_first_arm_name(expr, all_plans[0], resolver)?;
+        return Ok((index, None));
     }
 
     for plan in all_plans {
@@ -2692,6 +3149,34 @@ fn resolve_compound_order_by_expr(
         "{} ORDER BY term does not match any column in the result set",
         ordinal(term_number)
     );
+}
+
+/// The index of the first SELECT's result column that the ORDER BY term names.
+/// The term must name exactly one column.
+fn compound_order_by_first_arm_name(
+    expr: &ast::Expr,
+    first_arm: &SelectPlan,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let Some(name) = bare_name(expr) else {
+        return Err(crate::LimboError::NotSupported(
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
+        ));
+    };
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
+    let mut columns_with_name = first_arm
+        .result_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.name(&first_arm.table_references) == Some(name.as_str()))
+        .map(|(index, _)| index);
+    match (columns_with_name.next(), columns_with_name.next()) {
+        (Some(index), None) => Ok(index),
+        // FIXME(pg-engine-errors): 42702 comes from this text. A typed Refusal replaces it.
+        (Some(_), Some(_)) => crate::bail_parse_error!("ORDER BY \"{name}\" is ambiguous"),
+        // FIXME(pg-engine-errors): 42703 comes from this text. A typed Refusal replaces it.
+        (None, _) => crate::bail_parse_error!("column \"{name}\" does not exist"),
+    }
 }
 
 fn resolve_compound_order_by(

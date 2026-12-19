@@ -1,0 +1,243 @@
+# The sequence functions nextval, setval and currval: the typer chooses
+# their pg_proc rows, and the first argument is a regclass constant.
+
+@database :memory:
+
+test nextval-twice-in-one-row-then-currval {
+    CREATE SEQUENCE sf_a;
+    SELECT nextval('sf_a'), nextval('sf_a');
+    SELECT currval('sf_a');
+}
+expect {
+    1|2
+    2
+}
+
+# do_setval sets the current value of the session only when is_called is
+# true.
+test setval-with-is-called-false-keeps-currval {
+    CREATE SEQUENCE sf_b;
+    SELECT nextval('sf_b');
+    SELECT setval('sf_b', 40, false);
+    SELECT currval('sf_b');
+    SELECT nextval('sf_b');
+    SELECT currval('sf_b');
+}
+expect {
+    1
+    40
+    1
+    40
+    40
+}
+
+test setval-out-of-bounds {
+    CREATE SEQUENCE sf_c START 5 MAXVALUE 6;
+    SELECT setval('sf_c', 7);
+}
+@sqlstate 22003
+expect error {
+    setval: value 7 is out of bounds for sequence "sf_c" \(1\.\.6\)
+}
+
+# The functions are strict: a NULL argument gives NULL and changes nothing.
+test null-arguments-give-null {
+    CREATE SEQUENCE sf_c2 START 5;
+    SELECT nextval(NULL) IS NULL, setval('sf_c2', NULL) IS NULL, setval('sf_c2', 9, NULL) IS NULL, currval(NULL) IS NULL;
+    SELECT nextval('sf_c2');
+}
+expect {
+    t|t|t|t
+    5
+}
+
+test nextval-of-a-table {
+    CREATE TABLE sf_t (a int);
+    SELECT nextval('sf_t');
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "sf_t"
+}
+
+test currval-before-nextval {
+    CREATE SEQUENCE sf_d;
+    SELECT currval('sf_d');
+}
+@sqlstate 55000
+expect error {
+    currval of sequence "sf_d" is not yet defined in this session
+}
+
+test descending-sequence-after-setval {
+    CREATE SEQUENCE sf_h START 10 INCREMENT -2 MINVALUE 1 MAXVALUE 10;
+    SELECT nextval('sf_h'), nextval('sf_h');
+    SELECT setval('sf_h', 3), nextval('sf_h');
+}
+expect {
+    10|8
+    3|1
+}
+
+test descending-sequence-reaches-its-minimum {
+    CREATE SEQUENCE sf_i START 3 INCREMENT -2 MINVALUE 1 MAXVALUE 10;
+    SELECT nextval('sf_i'), nextval('sf_i');
+    SELECT nextval('sf_i');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached minimum value of sequence "sf_i" \(1\)
+}
+
+# Each call in each row of a multi-row INSERT gives a new value.
+test two-calls-in-each-row-of-a-multi-row-insert {
+    CREATE SEQUENCE sf_g;
+    CREATE TABLE sf_g_t (a bigint, b bigint);
+    INSERT INTO sf_g_t VALUES (nextval('sf_g'), nextval('sf_g')), (nextval('sf_g'), nextval('sf_g'));
+    SELECT a, b FROM sf_g_t ORDER BY a;
+}
+expect {
+    1|2
+    3|4
+}
+
+# A sequence is not transactional: a rollback does not undo nextval or
+# setval.
+test rollback-keeps-nextval-and-setval {
+    CREATE SEQUENCE sf_r;
+    BEGIN;
+    SELECT nextval('sf_r');
+    SELECT setval('sf_r', 10);
+    ROLLBACK;
+    SELECT nextval('sf_r');
+    BEGIN;
+    SELECT setval('sf_r', 20, false);
+    ROLLBACK;
+    SELECT nextval('sf_r');
+}
+expect {
+    1
+    10
+    11
+    20
+    20
+}
+
+test default-calls-nextval-in-each-insert-form {
+    CREATE SEQUENCE sf_q;
+    CREATE TABLE sf_q_t (id bigint DEFAULT nextval('public.sf_q'), x int);
+    INSERT INTO sf_q_t (x) VALUES (1);
+    INSERT INTO sf_q_t VALUES (DEFAULT, 2), (DEFAULT, 3);
+    INSERT INTO sf_q_t DEFAULT VALUES;
+    SELECT id, x FROM sf_q_t ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+    3|3
+    4|
+}
+
+@compat-gap "function:lastval"
+test lastval-gives-the-last-value-of-the-session {
+    CREATE SEQUENCE sf_e;
+    SELECT nextval('sf_e');
+    SELECT lastval();
+}
+expect {
+    1
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function lastval\(\) is not supported
+}
+
+@compat-gap "function:nextval"
+test nextval-of-a-sequence-that-is-not-a-constant {
+    CREATE SEQUENCE sf_f;
+    SELECT nextval(c) FROM (VALUES ('sf_f'::regclass)) v(c);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of a sequence function whose sequence is not a constant is not supported
+}
+
+# E-132: a ROLLBACK after a schema change undoes nextval
+# PostgreSQL does not undo nextval in a rollback. In tursopg, a transaction
+# that changes the schema is exclusive, and its rollback undoes nextval.
+@compat-gap "function:nextval"
+test rollback-after-a-schema-change-keeps-nextval {
+    CREATE SEQUENCE sf_rb;
+    BEGIN;
+    CREATE TABLE sf_rb_t (x int);
+    SELECT nextval('sf_rb');
+    ROLLBACK;
+    SELECT nextval('sf_rb');
+}
+expect {
+    1
+    2
+}
+expect @tursopg {
+    1
+    1
+}
+
+# The default of a serial column calls nextval for each row: in a multi-row
+# INSERT, for DEFAULT in VALUES and for each row of INSERT .. SELECT.
+test serial-default-gives-a-value-to-each-row {
+    CREATE TABLE sf_sv (id serial, x int);
+    INSERT INTO sf_sv (x) VALUES (1), (2);
+    INSERT INTO sf_sv VALUES (DEFAULT, 3), (DEFAULT, 4);
+    INSERT INTO sf_sv (x) SELECT x + 10 FROM sf_sv WHERE x <= 2 ORDER BY x;
+    INSERT INTO sf_sv (x) VALUES (5);
+    SELECT id, x FROM sf_sv ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+    3|3
+    4|4
+    5|11
+    6|12
+    7|5
+}
+
+test identity-default-gives-a-value-to-each-row {
+    CREATE TABLE sf_si (id int GENERATED BY DEFAULT AS IDENTITY, x int);
+    INSERT INTO sf_si (x) VALUES (1), (2);
+    INSERT INTO sf_si VALUES (10, 3);
+    INSERT INTO sf_si (x) SELECT x FROM sf_si ORDER BY x;
+    SELECT id, x FROM sf_si ORDER BY id, x;
+}
+expect {
+    1|1
+    2|2
+    3|1
+    4|2
+    5|3
+    10|3
+}
+
+# The default of a serial column of a table of another schema names the
+# sequence with its schema, so the table is loaded with its default.
+test serial-default-of-a-table-of-another-schema {
+    CREATE SCHEMA sf_ns;
+    CREATE TABLE sf_ns.t (id bigserial, x int);
+    INSERT INTO sf_ns.t (x) VALUES (1), (2);
+    SET search_path = sf_ns;
+    CREATE TABLE u (id serial, y int);
+    INSERT INTO u (y) VALUES (3);
+    SET search_path = public;
+    SELECT id, x FROM sf_ns.t ORDER BY id;
+    SELECT id, y FROM sf_ns.u;
+}
+expect {
+    1|1
+    2|2
+    1|3
+}

@@ -188,9 +188,9 @@ pub(crate) trait Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FuncCandidate {
     /// The oid of the function.
-    pub(super) oid: Oid,
+    pub(crate) oid: Oid,
     /// The types of its arguments.
-    pub(super) args: Vec<Oid>,
+    pub(crate) args: Vec<Oid>,
 }
 
 /// A relation name as SQL writes it: PostgreSQL's `RangeVar` node, of
@@ -198,29 +198,29 @@ pub(crate) struct FuncCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RangeVar {
     /// The name of the database, or None.
-    pub(super) catalogname: Option<String>,
+    pub(crate) catalogname: Option<String>,
     /// The name of the schema, or None.
-    pub(super) schemaname: Option<String>,
-    pub(super) relname: String,
+    pub(crate) schemaname: Option<String>,
+    pub(crate) relname: String,
 }
 
 /// An enum: its pg_type row and its pg_enum rows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnumType {
     /// The oid of the pg_type row.
-    pub(super) oid: Oid,
+    pub(crate) oid: Oid,
     /// The name of the type as `format_type_be` gives it.
-    pub(super) name: String,
+    pub(crate) name: String,
     /// The rows of pg_enum of the type, in the order of `enumsortorder`.
-    pub(super) labels: Vec<EnumLabel>,
+    pub(crate) labels: Vec<EnumLabel>,
 }
 
 /// A row of pg_enum.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnumLabel {
-    pub(super) oid: Oid,
-    pub(super) sort_order: f32,
-    pub(super) label: String,
+    pub(crate) oid: Oid,
+    pub(crate) sort_order: f32,
+    pub(crate) label: String,
 }
 
 impl EnumType {
@@ -284,7 +284,7 @@ pub(crate) struct ProcDescription {
     pub(super) argtypes: Vec<Oid>,
     /// `proargnames`: the name of each argument of `argtypes`, the empty
     /// name for an argument with no name. None when no argument has a name.
-    pub(super) argnames: Option<Vec<String>>,
+    pub(crate) argnames: Option<Vec<String>>,
     /// `proargmodes`: the mode of each argument of `argtypes`. None when
     /// every argument is IN.
     pub(super) argmodes: Option<Vec<char>>,
@@ -303,7 +303,7 @@ pub(crate) struct ProcDescription {
 impl ProcDescription {
     /// The description of the pg_proc row `row`, with the pg_aggregate row
     /// `aggregate` of an aggregate.
-    fn of_row(row: &ProcRow, aggregate: Option<AggregateRow>) -> Self {
+    pub(crate) fn of_row(row: &ProcRow, aggregate: Option<AggregateRow>) -> Self {
         let argtypes = row
             .proallargtypes
             .as_deref()

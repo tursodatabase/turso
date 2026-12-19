@@ -385,7 +385,6 @@ fn expr_children(e: &mut Expr) -> Vec<&mut Expr> {
         }
         Expr::Parenthesized(exprs) => exprs.iter_mut().map(|a| &mut **a).collect(),
         Expr::Raise(_, Some(expr)) => vec![expr],
-        Expr::Subscript { base, index } => vec![base, index],
         Expr::Array { elements } => elements.iter_mut().map(|a| &mut **a).collect(),
         _ => vec![],
     }
@@ -397,7 +396,7 @@ fn expr_actions(e: &Expr) -> Vec<ExprAction> {
     let mut actions = Vec::new();
     let child_count = match e {
         Expr::Between { .. } => 3,
-        Expr::Binary(..) | Expr::Subscript { .. } => 2,
+        Expr::Binary(..) => 2,
         Expr::Case { .. } => 0, // covered by One; branches vary in count
         Expr::Cast { .. }
         | Expr::Collate(..)

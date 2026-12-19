@@ -1,0 +1,531 @@
+# The keys of an index whose type only its btree comparison function orders:
+# numeric, float4, float8, char(n), interval, inet, cidr, macaddr and an enum.
+# The index has the
+# order of the function, a search finds each value that the function calls
+# equal to the key, and a unique index refuses such a value. The expected rows
+# and errors are PostgreSQL 18's.
+
+@database :memory:
+
+test numeric-key-orders-nan-above-infinity {
+    CREATE TABLE t (k numeric PRIMARY KEY);
+    INSERT INTO t VALUES ('NaN'), (1.5), ('-Infinity'), (0.00), ('Infinity'), (-1.5), (12345678901234567890.5), (0.0000000001), (1.50001);
+    SELECT k FROM t ORDER BY k;
+    SELECT k FROM t WHERE k > 1 ORDER BY k;
+    SELECT k FROM t WHERE k = 'NaN';
+}
+expect {
+    -Infinity
+    -1.5
+    0.00
+    0.0000000001
+    1.5
+    1.50001
+    12345678901234567890.5
+    Infinity
+    NaN
+    1.5
+    1.50001
+    12345678901234567890.5
+    Infinity
+    NaN
+    NaN
+}
+
+test numeric-unique-refuses-an-equal-value-of-another-scale {
+    CREATE TABLE t (k numeric UNIQUE);
+    INSERT INTO t VALUES (1.0);
+    INSERT INTO t VALUES (1.00);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_k_key"
+}
+
+test numeric-key-finds-a-value-of-another-scale {
+    CREATE TABLE t (k numeric(10,2) PRIMARY KEY, v int);
+    INSERT INTO t VALUES (1.00, 1), (2.50, 2), (0, 3);
+    SELECT v, k FROM t WHERE k = 1.0;
+    SELECT v FROM t WHERE k = 2.5000;
+    SELECT v FROM t WHERE k = 0.000;
+    SELECT v FROM t WHERE k BETWEEN 0.5 AND 2.5 ORDER BY k;
+}
+expect {
+    1|1.00
+    2
+    3
+    1
+    2
+}
+
+test numeric-primary-key-refuses-an-equal-value-of-another-scale {
+    CREATE TABLE t (k numeric(10,2) PRIMARY KEY, v int);
+    INSERT INTO t VALUES (2.50, 2);
+    INSERT INTO t VALUES (2.5, 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+test float4-key-orders-nan-last {
+    CREATE TABLE t (k float4 PRIMARY KEY);
+    INSERT INTO t VALUES ('NaN'), (1.5), ('-Infinity'), ('Infinity'), (-2.5), ('-0'), (3.4e38), (1e-45);
+    SELECT k FROM t ORDER BY k;
+    SELECT k FROM t WHERE k >= 0 ORDER BY k;
+}
+expect {
+    -Infinity
+    -2.5
+    -0
+    1e-45
+    1.5
+    3.4e+38
+    Infinity
+    NaN
+    -0
+    1e-45
+    1.5
+    3.4e+38
+    Infinity
+    NaN
+}
+
+test float4-primary-key-refuses-zero-after-negative-zero {
+    CREATE TABLE t (k float4 PRIMARY KEY);
+    INSERT INTO t VALUES ('-0');
+    INSERT INTO t VALUES (0);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+test float4-primary-key-refuses-a-second-nan {
+    CREATE TABLE t (k float4 PRIMARY KEY);
+    INSERT INTO t VALUES ('NaN');
+    INSERT INTO t VALUES ('NaN');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+test float8-primary-key-finds-zero-and-nan {
+    CREATE TABLE t (k float8 PRIMARY KEY, v int);
+    INSERT INTO t VALUES (1e308, 1), ('-0', 2), (-1e308, 3), (5e-324, 4), ('NaN', 5);
+    SELECT v FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = 0;
+    SELECT v FROM t WHERE k = 'NaN';
+    SELECT v FROM t WHERE k > 0 ORDER BY k;
+}
+expect {
+    3
+    2
+    4
+    1
+    5
+    2
+    5
+    4
+    1
+    5
+}
+
+test bpchar-key-ignores-trailing-spaces {
+    CREATE TABLE t (k char(4) PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('b', 1), ('', 2), ('ab', 3), ('a', 4), ('abc', 5);
+    SELECT v FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = 'a   ';
+    SELECT v FROM t WHERE k = '';
+    SELECT v FROM t WHERE k > 'a' ORDER BY k;
+}
+expect {
+    2
+    4
+    3
+    5
+    1
+    4
+    2
+    3
+    5
+    1
+}
+
+test bpchar-primary-key-refuses-a-value-with-another-count-of-spaces {
+    CREATE TABLE t (k char(4) PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('a', 4);
+    INSERT INTO t VALUES ('a ', 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+test bpchar-primary-key-refuses-spaces-after-the-empty-value {
+    CREATE TABLE t (k char(4) PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('', 2);
+    INSERT INTO t VALUES ('    ', 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+# A month is 30 days in the comparison, and the number that the function
+# compares needs more than 64 bits for the intervals of the most years.
+test interval-key-orders-by-the-length {
+    CREATE TABLE t (k interval PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('1 mon', 1), ('31 days', 2), ('29 days 23:59:59.999999', 3), ('-1 mon', 4), ('178000000 years', 5), ('-178000000 years', 6), ('0', 7), ('1 mon 1 us', 8);
+    SELECT v FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = '30 days';
+    SELECT v FROM t WHERE k = '720:00:00';
+    SELECT v FROM t WHERE k > '1 mon' ORDER BY k;
+}
+expect {
+    6
+    4
+    7
+    3
+    1
+    8
+    2
+    5
+    1
+    1
+    8
+    2
+    5
+}
+
+test interval-primary-key-refuses-a-month-as-days {
+    CREATE TABLE t (k interval PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('1 mon', 1);
+    INSERT INTO t VALUES ('30 days', 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+test inet-key-orders-families-and-masks {
+    CREATE TABLE t (k inet PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('10.0.0.1', 1), ('10.0.0.1/24', 2), ('10.0.0.0/8', 3), ('::1', 4), ('192.168.1.1', 5), ('0.0.0.0/0', 6), ('255.255.255.255', 7), ('::ffff:10.0.0.1', 8);
+    SELECT v FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = '10.0.0.1/32';
+    SELECT v FROM t WHERE k > '10.0.0.1' ORDER BY k;
+}
+expect {
+    6
+    3
+    2
+    1
+    5
+    7
+    4
+    8
+    1
+    5
+    7
+    4
+    8
+}
+
+test inet-primary-key-refuses-the-same-address-with-the-full-mask {
+    CREATE TABLE t (k inet PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('10.0.0.1', 1);
+    INSERT INTO t VALUES ('10.0.0.1/32', 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+test cidr-key-orders-networks {
+    CREATE TABLE t (k cidr PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('10.0.0.0/16', 1), ('10.0.0.0/8', 2), ('::/0', 3), ('192.168.0.0/24', 4);
+    SELECT v FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = '10/8';
+}
+expect {
+    2
+    1
+    4
+    3
+    2
+}
+
+test cidr-primary-key-refuses-an-equal-network {
+    CREATE TABLE t (k cidr PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('10.0.0.0/8', 2);
+    INSERT INTO t VALUES ('10/8', 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+test macaddr-key-orders-by-the-six-bytes {
+    CREATE TABLE t (k macaddr PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('ff:ff:ff:ff:ff:ff', 1), ('00:00:00:00:00:00', 2), ('08:00:2b:01:02:03', 3), ('08-00-2b-01-02-04', 4), ('0800.2b01.0202', 5), ('80:00:00:00:00:00', 6), ('7f:ff:ff:ff:ff:ff', 7), ('00:00:00:80:00:00', 8), ('00:00:00:7f:ff:ff', 9);
+    SELECT v, k FROM t ORDER BY k;
+    SELECT v FROM t WHERE k > '08:00:2b:01:02:03' ORDER BY k;
+    SELECT v FROM t WHERE k = '08002b010204';
+}
+expect {
+    2|00:00:00:00:00:00
+    9|00:00:00:7f:ff:ff
+    8|00:00:00:80:00:00
+    5|08:00:2b:01:02:02
+    3|08:00:2b:01:02:03
+    4|08:00:2b:01:02:04
+    7|7f:ff:ff:ff:ff:ff
+    6|80:00:00:00:00:00
+    1|ff:ff:ff:ff:ff:ff
+    4
+    7
+    6
+    1
+    4
+}
+
+test macaddr-primary-key-refuses-another-spelling-of-the-address {
+    CREATE TABLE t (k macaddr PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('08:00:2b:01:02:03', 1);
+    INSERT INTO t VALUES ('0800.2B01.0203', 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+# The labels are not in the order of their text, and one label has the text of
+# a number.
+test enum-key-orders-by-the-place-of-the-label {
+    CREATE TYPE size AS ENUM ('zero', 'b', 'a', '10', '9', '', 'B');
+    CREATE TABLE t (k size PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('B', 1), ('9', 2), ('a', 3), ('zero', 4), ('', 5), ('10', 6), ('b', 7);
+    SELECT v, k FROM t ORDER BY k;
+    SELECT v FROM t WHERE k > 'a' ORDER BY k;
+    SELECT v FROM t WHERE k < 'b' ORDER BY k DESC;
+    SELECT v FROM t WHERE k = '';
+}
+expect {
+    4|zero
+    7|b
+    3|a
+    6|10
+    2|9
+    5|
+    1|B
+    6
+    2
+    5
+    1
+    4
+    5
+}
+
+test enum-primary-key-refuses-an-equal-label {
+    CREATE TYPE size AS ENUM ('zero', 'b', 'a');
+    CREATE TABLE t (k size PRIMARY KEY, v int);
+    INSERT INTO t VALUES ('a', 1);
+    INSERT INTO t VALUES ('a', 9);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}
+
+# The keys that tursopg refuses. Each type has a btree operator class in
+# PostgreSQL, and tursopg has no comparison function for it that cannot fail.
+# The statement that defines the key gives the error, so each table that
+# tursopg makes takes rows. The tests of the types below the array of an enum
+# have rows, to show the order of PostgreSQL that a comparison function of
+# tursopg must give.
+@compat-gap "syntax:index-key-order"
+test jsonb-unique-key-is-refused-by-create-table {
+    CREATE TABLE t (id int, j jsonb UNIQUE);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    t_j_key
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test array-primary-key-is-refused-by-create-table {
+    CREATE TABLE t (a int[] PRIMARY KEY);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'p';
+}
+expect {
+    t_pkey
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test array-key-of-a-table-constraint-is-refused-by-create-table {
+    CREATE TABLE t (id int, a text[], UNIQUE (id, a));
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    t_id_a_key
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+# The table has no row, so no comparison gives the error.
+@compat-gap "syntax:index-key-order"
+test jsonb-key-is-refused-by-create-index-on-a-table-with-no-row {
+    CREATE TABLE t (id int, j jsonb);
+    CREATE INDEX t_j ON t (j);
+    SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_j
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test array-key-is-refused-by-create-unique-index-on-a-table-with-no-row {
+    CREATE TABLE t (id int, a int[]);
+    CREATE UNIQUE INDEX t_a ON t (id, a);
+    SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_a
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test jsonb-key-is-refused-by-add-unique-on-a-table-with-no-row {
+    CREATE TABLE t (id int, j jsonb);
+    ALTER TABLE t ADD UNIQUE (j);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    t_j_key
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+# A table with columns of these types and no key takes rows.
+test table-with-jsonb-and-array-columns-and-no-key-takes-rows {
+    CREATE TABLE t (id int, j jsonb, a int[]);
+    INSERT INTO t VALUES (1, '{"a": 1}', '{1,2}'), (2, '{"a": 1}', '{1,2}');
+    SELECT count(*) FROM t;
+    SELECT id FROM t ORDER BY j, a, id;
+}
+expect {
+    2
+    1
+    2
+}
+
+@compat-gap "syntax:index-key-order"
+test array-of-enum-key-is-refused-by-create-index {
+    CREATE TYPE size AS ENUM ('b', 'a');
+    CREATE TABLE t (id int, a size[]);
+    CREATE INDEX t_a ON t (a);
+    INSERT INTO t VALUES (1, '{a}'), (2, '{b}');
+    SELECT id FROM t WHERE a > '{b}';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test time-with-time-zone-key-is-refused-by-create-table {
+    CREATE TABLE t (k timetz PRIMARY KEY);
+    INSERT INTO t VALUES ('10:00+02'), ('09:00+00');
+    SELECT k FROM t ORDER BY k;
+}
+expect {
+    10:00:00+02
+    09:00:00+00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test money-key-is-refused-by-create-table {
+    CREATE TABLE t (k money UNIQUE);
+    INSERT INTO t VALUES ('2.50'), ('-1');
+    SELECT k FROM t ORDER BY k;
+}
+expect {
+    -$1.00
+    $2.50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test bit-string-keys-are-refused-by-create-table {
+    CREATE TABLE t (k bit(3), w varbit(5), UNIQUE (k, w));
+    INSERT INTO t VALUES ('101', '1'), ('011', '11');
+    SELECT k, w FROM t ORDER BY k, w;
+}
+expect {
+    011|11
+    101|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test pg-lsn-key-is-refused-by-create-table {
+    CREATE TABLE t (k pg_lsn PRIMARY KEY);
+    INSERT INTO t VALUES ('1/0'), ('0/FFFFFFFF');
+    SELECT k FROM t ORDER BY k;
+}
+expect {
+    0/FFFFFFFF
+    1/0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test macaddr8-key-is-refused-by-create-table {
+    CREATE TABLE t (k macaddr8 PRIMARY KEY);
+    INSERT INTO t VALUES ('08:00:2b:01:02:03:04:05'), ('00:00:00:00:00:00:00:01');
+    SELECT k FROM t ORDER BY k;
+}
+expect {
+    00:00:00:00:00:00:00:01
+    08:00:2b:01:02:03:04:05
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}

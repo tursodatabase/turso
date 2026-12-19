@@ -116,11 +116,6 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
-                            ast::Expr::TypedCall { args, .. } => {
-                                for arg in args.$iter().rev() {
-                                    stack.push(WalkItem::Expr(arg));
-                                }
-                            }
                             ast::Expr::Typed(typed) => {
                                 let first = stack.len();
                                 $typed_children(typed, &mut |child| {
@@ -189,17 +184,15 @@ macro_rules! define_walk_expr {
                             ast::Expr::Unary(_, expr) => {
                                 stack.push(WalkItem::Expr(expr));
                             }
-                            ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-                                unreachable!(
-                                    "Array and Subscript are desugared into function calls \
-                                     by the parser"
-                                )
+                            ast::Expr::Array { elements } => {
+                                for element in elements.$iter().rev() {
+                                    stack.push(WalkItem::Expr(element));
+                                }
                             }
                             ast::Expr::Id(_)
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
                             | ast::Expr::Literal(_)
-                            | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
@@ -381,11 +374,6 @@ pub(super) fn for_each_child_mut(
                 over_clause(over, visit)?;
             }
         }
-        ast::Expr::TypedCall { args, .. } => {
-            for arg in args.iter_mut() {
-                visit(arg)?;
-            }
-        }
         ast::Expr::Typed(typed) => typed.for_each_child_mut(&mut |child| visit(child))?,
         ast::Expr::Unresolved(unresolved) => {
             unresolved.for_each_child_mut(&mut |child| visit(child))?
@@ -439,14 +427,15 @@ pub(super) fn for_each_child_mut(
             }
         }
         ast::Expr::FieldAccess { base, .. } => visit(base)?,
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        ast::Expr::Array { elements } => {
+            for element in elements.iter_mut() {
+                visit(element)?;
+            }
         }
         ast::Expr::Id(_)
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Literal(_)
-        | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
@@ -514,26 +503,21 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 /// expression for other rows than the original plan: more rows, or fewer
 /// rows when it stops at the first match.
 ///
-/// An operator can fail when a custom type's function runs it: `date + 1`
-/// rejects text that is not a date. `env` gives the operands' types.
+/// `env` has the types of typed nodes.
 pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> bool {
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        can_fail |= runs_custom_type_function(expr, env);
         if let ast::Expr::Typed(typed) = expr {
             can_fail |= typed_node_can_fail(typed, env.typer());
-        }
-        if let ast::Expr::TypedCall { function, .. } = expr {
-            can_fail |= !env.dialect().typing().function(*function).leakproof;
         }
         // A CAST without a type name is SQLite's cast to NUMERIC, which
         // cannot fail.
         if let ast::Expr::Cast {
-            expr: operand,
             type_name: Some(type_name),
+            ..
         } = expr
         {
-            can_fail |= super::translator::cast_can_fail(operand, type_name, env);
+            can_fail |= super::translator::cast_can_fail(type_name);
         }
         if let ast::Expr::Column { table, column, .. } = expr {
             can_fail |= virtual_column_read_can_fail(*table, *column, env);
@@ -567,8 +551,7 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 
 /// Return whether reading a column can fail. A virtual generated column
 /// computes its expression on each read. In a STRICT table the read then also
-/// converts the value to the type of the column and runs the ENCODE of a
-/// custom type, which can fail.
+/// converts the value to the type of the column, which can fail.
 fn virtual_column_read_can_fail(
     table_id: ast::TableInternalId,
     column: usize,
@@ -675,25 +658,19 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// the same value for the whole statement, or a function that the dialect says
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(
-        expr,
-        &resolver.catalog,
-        |func| is_volatile_function(func, resolver.catalog.dialect.as_ref()),
-        |typed| {
-            typed_node_volatility(typed, resolver.catalog.typer())
-                == crate::dialect::FunctionVolatility::Volatile
-        },
-    )
+    expr_contains_function(expr, &resolver.catalog, is_volatile_function, |typed| {
+        typed_node_volatility(typed, resolver.catalog.typer())
+            == crate::dialect::FunctionVolatility::Volatile
+    })
 }
 
 /// Whether `func` is volatile: two calls of it with the same arguments within
 /// one statement can return different values, as for `random()`. A
-/// deterministic function, an aggregate, a window function, a date and time
-/// function and a function that `dialect` says is stable are not volatile.
-pub(crate) fn is_volatile_function(func: &Func, dialect: &dyn crate::dialect::Dialect) -> bool {
+/// deterministic function, an aggregate, a window function and a date/time function
+/// are not volatile.
+fn is_volatile_function(func: &Func) -> bool {
     is_nondeterministic_scalar_like_function(func)
         && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
-        && !dialect.is_stable_function(func)
 }
 
 fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
@@ -718,9 +695,9 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
     }
 }
 
-/// Whether the expression calls a function that `matches_function` accepts, or has a typed node
-/// that `matches_typed` accepts.
-pub(crate) fn expr_contains_function(
+/// Returns true if this expression calls a function that `matches_function` accepts, or
+/// has a typed node that `matches_typed` accepts.
+pub(super) fn expr_contains_function(
     expr: &ast::Expr,
     catalog: &crate::translate::catalog::CatalogContext<'_>,
     matches_function: impl Fn(&Func) -> bool,
@@ -754,12 +731,6 @@ pub(crate) fn expr_contains_function(
                 }
                 None
             }
-            ast::Expr::TypedCall {
-                function,
-                args,
-                result: _result,
-                comparison: _comparison,
-            } => Some(catalog.resolve_function_id(*function, args.len())?),
             _ => None,
         };
 

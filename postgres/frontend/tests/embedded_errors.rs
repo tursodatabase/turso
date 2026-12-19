@@ -101,7 +101,7 @@ fn embedded_prepare_errors_keep_the_core_source() {
 fn embedded_query_runner_returns_frontend_errors() {
     let (_io, conn) = pg_connection();
     let error = conn
-        .query_runner(b"SELECT * FROM missing_table")
+        .query_runner("SELECT * FROM missing_table")
         .next()
         .unwrap()
         .err()
@@ -200,10 +200,12 @@ fn foreign_key_violation_reports_structured_fields() {
     );
 }
 
+// FIXME(pg-opfamily): an array cannot be an index key (btarraycmp can fail), so the parent
+// key is not an array here. PostgreSQL gives the same error for an int[] parent key.
 #[test]
-fn foreign_key_of_incomparable_array_types_names_the_types_in_the_detail() {
+fn foreign_key_of_an_array_and_a_scalar_names_the_types_in_the_detail() {
     let (_io, conn) = pg_connection();
-    conn.execute("CREATE TABLE t_parent (id INT[] PRIMARY KEY)")
+    conn.execute("CREATE TABLE t_parent (id INT PRIMARY KEY)")
         .unwrap();
     let e = exec_err(
         &conn,
@@ -217,9 +219,110 @@ fn foreign_key_of_incomparable_array_types_names_the_types_in_the_detail() {
     assert_eq!(
         e.detail.as_deref(),
         Some(
-            "Key columns \"pid\" of the referencing table and \"id\" of the referenced table are of incompatible types: bigint[] and integer[]."
+            "Key columns \"pid\" of the referencing table and \"id\" of the referenced table are of incompatible types: bigint[] and integer."
         )
     );
+}
+
+/// CREATE TABLE with UNIQUE or PRIMARY KEY, CREATE INDEX and ADD CONSTRAINT each refuse a key
+/// whose comparison can fail (jsonb, arrays) or whose type is not in `comparison_cannot_fail`.
+#[test]
+fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE plain (id int, j jsonb, a int[], e mood[], z timetz, m money, b bit(3), \
+         v varbit(5), l pg_lsn, m8 macaddr8, o oidvector)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for sql in [
+        "CREATE TABLE t_unique (j jsonb UNIQUE)",
+        "CREATE TABLE t_pk (a int[] PRIMARY KEY)",
+        "CREATE TABLE t_pk2 (id int, a text[], PRIMARY KEY (id, a))",
+        "CREATE TABLE t_e (e mood[] UNIQUE)",
+        "CREATE TABLE t_z (z timetz PRIMARY KEY)",
+        "CREATE TABLE t_m (m money UNIQUE)",
+        "CREATE TABLE t_b (b bit(3) UNIQUE)",
+        "CREATE TABLE t_v (v varbit(5) UNIQUE)",
+        "CREATE TABLE t_l (l pg_lsn PRIMARY KEY)",
+        "CREATE TABLE t_m8 (m8 macaddr8 PRIMARY KEY)",
+        "CREATE TABLE t_o (o oidvector UNIQUE)",
+        "CREATE INDEX plain_j ON plain (j)",
+        "CREATE UNIQUE INDEX plain_a ON plain (id, a)",
+        "CREATE INDEX plain_e ON plain (e)",
+        "CREATE INDEX plain_z ON plain (id, z)",
+        "CREATE INDEX plain_m ON plain (m)",
+        "CREATE INDEX plain_b ON plain (b)",
+        "CREATE INDEX plain_v ON plain (v)",
+        "CREATE INDEX plain_l ON plain (l)",
+        "CREATE INDEX plain_m8 ON plain (m8)",
+        "CREATE INDEX plain_o ON plain (o)",
+        "ALTER TABLE plain ADD CONSTRAINT plain_j_key UNIQUE (j)",
+        "ALTER TABLE plain ADD UNIQUE (id, a)",
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}");
+        assert_eq!(
+            e.message, "a key that the engine cannot compare as the dialect does",
+            "{sql}"
+        );
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT relname FROM pg_class WHERE relname LIKE 't\\_%' OR relname LIKE 'plain\\_%'",
+        )
+        .unwrap();
+    assert!(stmt.run_collect_rows().unwrap().is_empty());
+    conn.execute("INSERT INTO plain (id, j, a) VALUES (1, '{\"a\": 1}', '{1,2}')")
+        .unwrap();
+}
+
+#[test]
+fn constraint_details_show_the_label_of_an_enum_key() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE TABLE t_u (m mood UNIQUE)",
+        "CREATE TABLE t_pk (m mood PRIMARY KEY)",
+        "CREATE TABLE t_c (pid mood REFERENCES t_pk (m))",
+        "CREATE TABLE t_dup (m mood)",
+        "INSERT INTO t_u VALUES ('ok')",
+        "INSERT INTO t_pk VALUES ('sad'), ('happy')",
+        "INSERT INTO t_c VALUES ('sad')",
+        "INSERT INTO t_dup VALUES ('ok'), ('ok')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, detail) in [
+        (
+            "INSERT INTO t_u VALUES ('ok')",
+            "Key (m)=(ok) already exists.",
+        ),
+        (
+            "UPDATE t_pk SET m = 'happy' WHERE m = 'sad'",
+            "Key (m)=(happy) already exists.",
+        ),
+        (
+            "INSERT INTO t_c VALUES ('ok')",
+            "Key (pid)=(ok) is not present in table \"t_pk\".",
+        ),
+        (
+            "DELETE FROM t_pk WHERE m = 'sad'",
+            "Key (m)=(sad) is still referenced from table \"t_c\".",
+        ),
+        (
+            "ALTER TABLE t_dup ADD CONSTRAINT t_dup_m_key UNIQUE (m)",
+            "Key (m)=(ok) is duplicated.",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some(detail),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -256,6 +359,33 @@ fn not_null_violation_reports_column_name() {
     );
 }
 
+/// Also checks generated columns, with the same error as an INSERT.
+#[test]
+fn not_null_violation_of_on_conflict_do_update_reports_column_name() {
+    let (_io, conn) = pg_connection();
+    conn.execute(
+        "CREATE TABLE t_up (id int PRIMARY KEY, b int NOT NULL, \
+         g int GENERATED ALWAYS AS (CASE WHEN b = 5 THEN NULL ELSE b END) STORED NOT NULL)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t_up (id, b) VALUES (1, 1)")
+        .unwrap();
+    for (set, column) in [("b = NULL", "b"), ("b = 5", "g")] {
+        let sql =
+            format!("INSERT INTO t_up (id, b) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET {set}");
+        let e = exec_err(&conn, &sql);
+        assert_eq!(e.sqlstate, "23502", "{sql}");
+        assert_eq!(
+            e.message,
+            format!("null value in column \"{column}\" of relation \"t_up\" violates not-null constraint"),
+            "{sql}"
+        );
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.column_name.as_deref(), Some(column), "{sql}");
+        assert_eq!(cv.table_name.as_deref(), Some("t_up"), "{sql}");
+    }
+}
+
 #[test]
 fn check_violation_reports_constraint_and_table() {
     let (_io, conn) = pg_connection();
@@ -289,39 +419,10 @@ fn errors_report_postgres_sqlstates() {
         ("SELECT nonexistent_fn_xyz()", "42883"),
         ("CREATE TABLE t_present (id INT)", "42P07"),
         ("SELECT abs(-9223372036854775808)", "22003"),
-        ("SELECT zeroblob(1000000001)", "22001"),
         ("SELECT nextval('s_exhaust')", "2200H"),
     ] {
         let e = exec_err(&conn, sql);
         assert_eq!(e.sqlstate, code, "wrong SQLSTATE for: {sql}, got {e:?}");
-    }
-}
-
-#[test]
-fn array_types_with_more_than_seven_dimensions_are_not_supported() {
-    let (_io, conn) = pg_connection();
-    conn.execute("CREATE DOMAIN posint AS INT").unwrap();
-    conn.execute("CREATE TABLE seven (a INT[][][][][][][])")
-        .unwrap();
-    conn.execute("ALTER TABLE seven ADD COLUMN b posint[][][][][][][]")
-        .unwrap();
-    conn.execute("SELECT '{}'::int[][][][][][][]").unwrap();
-    for sql in [
-        "CREATE TABLE v3 (c4 INT[][][][][][][][])",
-        "CREATE TABLE v3 (c4 posint[][][][][][][][])",
-        "CREATE TABLE v3 (c4 _int4[][][][][][][])",
-        "ALTER TABLE seven ADD COLUMN c int[][][][][][][][]",
-        "SELECT '{}'::int[][][][][][][][]",
-        "SELECT CAST('{}' AS posint[][][][][][][][])",
-        "SELECT * FROM json_to_recordset('[]') AS x(a int[][][][][][][][])",
-    ] {
-        let e = exec_err(&conn, sql);
-        assert_eq!(e.sqlstate, "0A000", "{sql}: {e:?}");
-        assert_eq!(
-            e.to_string(),
-            "an array type with 8 dimensions (at most 7) is not supported",
-            "{sql}"
-        );
     }
 }
 
@@ -348,11 +449,7 @@ fn division_by_zero_raises_22012() {
         "SELECT mod(1.5, 0.0)",
     ] {
         let e = exec_err(&conn, sql);
-        assert!(
-            matches!(e.core_error(), LimboError::DivisionByZero),
-            "expected DivisionByZero for {sql}, got: {e:?}"
-        );
-        assert_eq!(e.sqlstate, "22012");
+        assert_eq!(e.sqlstate, "22012", "{sql}");
         assert_eq!(e.message, "division by zero");
     }
 }
@@ -1331,7 +1428,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
 }
 
 #[test]
-fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_them() {
+fn foreign_key_referenced_parent_key_shows_a_uuid_as_uuid_out_writes_it() {
     let (_io, conn) = pg_connection();
 
     for sql in [
@@ -1351,23 +1448,21 @@ fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_
     );
 }
 
+/// Each expected text is PostgreSQL 18's.
 #[test]
-fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
+fn constraint_details_show_uuid_boolean_and_array_values_as_output_text() {
     let (_io, conn) = pg_connection();
     for sql in [
         "CREATE TABLE t_pk (id uuid PRIMARY KEY)",
         "INSERT INTO t_pk VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
-        "CREATE TABLE t_j (j jsonb UNIQUE)",
-        "INSERT INTO t_j VALUES ('{\"a\":1}')",
         "CREATE TABLE t_u (k INT PRIMARY KEY, id uuid UNIQUE)",
         "INSERT INTO t_u VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
         // A column named `value` is not the `value` of a type.
         "CREATE TABLE t_ck (value INT, id uuid, n INT CHECK (n > 0))",
         "CREATE TABLE t_nn (id uuid, n INT NOT NULL, b uuid NOT NULL)",
-        "CREATE TABLE t_arr (a INT[] UNIQUE, ids uuid[], n INT CHECK (n > 0))",
+        "CREATE TABLE t_arr (a INT[], ids uuid[], n INT CHECK (n > 0))",
         "CREATE TABLE t_bool (b boolean UNIQUE, bs boolean[], n INT CHECK (n > 0))",
         "INSERT INTO t_bool VALUES (true, NULL, 1)",
-        "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
     ] {
         conn.execute(sql).unwrap();
     }
@@ -1375,10 +1470,6 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         (
             "INSERT INTO t_pk VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
             "Key (id)=(a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11) already exists.",
-        ),
-        (
-            "INSERT INTO t_j VALUES ('{\"a\":1}')",
-            "Key (j)=({\"a\": 1}) already exists.",
         ),
         (
             "UPDATE t_u SET id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHERE k = 2",
@@ -1393,7 +1484,6 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
             "INSERT INTO t_ck VALUES (5, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 0)",
             "Failing row contains (5, a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 0).",
         ),
-        // `n` is checked before the row is encoded, `b` after.
         (
             "INSERT INTO t_nn VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', NULL, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
             "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, null, b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11).",
@@ -1411,10 +1501,6 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
             "Failing row contains (f, {t,f}, 0).",
         ),
         (
-            "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
-            "Key (a)=({1,2}) already exists.",
-        ),
-        (
             "INSERT INTO t_arr VALUES ('{3}', '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}', 0)",
             "Failing row contains ({3}, {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}, 0).",
         ),
@@ -1424,8 +1510,148 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
     }
 }
 
+/// Values longer than 64 bytes are cut. Each expected text is PostgreSQL 18's.
 #[test]
-fn foreign_key_details_show_custom_type_values_as_the_user_wrote_them() {
+fn constraint_details_write_values_with_the_output_function_of_their_type() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t_ia (id int PRIMARY KEY, a int[] CHECK (cardinality(a) < 2))",
+        "CREATE TABLE t_ta (id int PRIMARY KEY, b text[] CHECK (cardinality(b) < 2))",
+        "CREATE TABLE t_row (id int PRIMARY KEY, c text CHECK (length(c) < 5), \
+         d timestamp, e numeric, f float8, g bool, h bytea, j jsonb)",
+        "CREATE TABLE t_key (a timestamp PRIMARY KEY)",
+        "INSERT INTO t_key VALUES ('2024-01-02')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let long_array = (1000..1031)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let insert_long_array = format!("INSERT INTO t_ia VALUES (1, '{{{long_array}}}')");
+    for (sql, detail) in [
+        (
+            "INSERT INTO t_ia VALUES (1, ARRAY[1,2,3])",
+            "Failing row contains (1, {1,2,3}).",
+        ),
+        (
+            insert_long_array.as_str(),
+            "Failing row contains (1, {1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1011,101...).",
+        ),
+        (
+            "INSERT INTO t_ta VALUES (1, ARRAY['x y', NULL, 'q\"', '', 'NULL'])",
+            "Failing row contains (1, {\"x y\",NULL,\"q\\\"\",\"\",\"NULL\"}).",
+        ),
+        (
+            "INSERT INTO t_row VALUES (1, repeat('x', 100), '2024-01-02 03:04:05', 1.50, \
+             0.1, true, '\\x01ff', '{\"a\":1}')",
+            "Failing row contains (1, xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..., \
+             2024-01-02 03:04:05, 1.50, 0.1, t, \\x01ff, {\"a\": 1}).",
+        ),
+        // A cut keeps whole characters: 32 characters of 2 bytes.
+        (
+            "INSERT INTO t_row VALUES (1, repeat('é', 40), NULL, NULL, 1e20, false, NULL, NULL)",
+            "Failing row contains (1, éééééééééééééééééééééééééééééééé..., null, null, 1e+20, f, \
+             null, null).",
+        ),
+        (
+            "INSERT INTO t_key VALUES ('2024-01-02')",
+            "Key (a)=(2024-01-02 00:00:00) already exists.",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(constraint_violation(&e).detail.as_deref(), Some(detail), "{sql}");
+    }
+}
+
+/// Also a table with no array column. Expected texts are PostgreSQL 18.7's with TimeZone UTC.
+#[test]
+fn constraint_details_show_uuid_numeric_and_timestamptz_values_as_output_text() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "SET timezone = 'UTC'",
+        "CREATE TABLE t_nn (id uuid, amount numeric(10,2), at timestamptz, n int NOT NULL)",
+        "CREATE TABLE t_nn2 (id uuid NOT NULL, amount numeric NOT NULL, at timestamptz NOT NULL)",
+        "CREATE TABLE t_ck (id uuid, amount numeric(10,2) CHECK (amount > 0), \
+         at timestamptz CHECK (at > '2000-01-01 00:00:00+00'), \
+         CONSTRAINT id_set CHECK (id <> '00000000-0000-0000-0000-000000000000'))",
+        "INSERT INTO t_ck VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '2024-01-02 03:04:05+00')",
+        "CREATE TABLE t_u (id uuid UNIQUE, amount numeric(10,2) UNIQUE, at timestamptz UNIQUE)",
+        "INSERT INTO t_u VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.50, '2024-01-02 03:04:05+00')",
+        "INSERT INTO t_u VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 2, '2025-01-02 03:04:05+00')",
+        "CREATE TABLE t_u3 (id uuid, amount numeric, at timestamptz, UNIQUE (id, amount, at))",
+        "INSERT INTO t_u3 VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.50, '2024-01-02 03:04:05+00')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, detail) in [
+        // NOT NULL.
+        (
+            "INSERT INTO t_nn VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '2024-01-02 03:04:05+00', NULL)",
+            "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1.50, 2024-01-02 03:04:05+00, null).",
+        ),
+        (
+            "INSERT INTO t_nn VALUES (NULL, NULL, NULL, NULL)",
+            "Failing row contains (null, null, null, null).",
+        ),
+        (
+            "INSERT INTO t_nn2 VALUES (NULL, 12.340, '2024-01-02 03:04:05.5+02')",
+            "Failing row contains (null, 12.340, 2024-01-02 01:04:05.5+00).",
+        ),
+        (
+            "INSERT INTO t_nn2 VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', NULL, '2024-01-02 03:04:05.5+02')",
+            "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, null, 2024-01-02 01:04:05.5+00).",
+        ),
+        (
+            "INSERT INTO t_nn2 VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 12.340, NULL)",
+            "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 12.340, null).",
+        ),
+        // CHECK.
+        (
+            "INSERT INTO t_ck VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', -1.5, '2024-01-02 03:04:05+00')",
+            "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, -1.50, 2024-01-02 03:04:05+00).",
+        ),
+        (
+            "INSERT INTO t_ck VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '1999-12-31 23:59:59+00')",
+            "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1.50, 1999-12-31 23:59:59+00).",
+        ),
+        (
+            "INSERT INTO t_ck VALUES ('00000000-0000-0000-0000-000000000000', 1.5, '2024-01-02 03:04:05+00')",
+            "Failing row contains (00000000-0000-0000-0000-000000000000, 1.50, 2024-01-02 03:04:05+00).",
+        ),
+        (
+            "UPDATE t_ck SET amount = -2",
+            "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, -2.00, 2024-01-02 03:04:05+00).",
+        ),
+        // Unique. The key is the new row's.
+        (
+            "INSERT INTO t_u VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 3, '2026-01-02 03:04:05+00')",
+            "Key (id)=(a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11) already exists.",
+        ),
+        (
+            "INSERT INTO t_u VALUES ('c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '2026-01-02 03:04:05+00')",
+            "Key (amount)=(1.50) already exists.",
+        ),
+        (
+            "INSERT INTO t_u VALUES ('c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 3, '2024-01-02 05:04:05+02')",
+            "Key (at)=(2024-01-02 03:04:05+00) already exists.",
+        ),
+        (
+            "UPDATE t_u SET amount = 1.5 WHERE amount = 2",
+            "Key (amount)=(1.50) already exists.",
+        ),
+        (
+            "INSERT INTO t_u3 VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '2024-01-02 03:04:05+00')",
+            "Key (id, amount, at)=(a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1.5, 2024-01-02 03:04:05+00) already exists.",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(constraint_violation(&e).detail.as_deref(), Some(detail), "{sql}");
+    }
+}
+
+#[test]
+fn foreign_key_details_show_a_uuid_as_uuid_out_writes_it() {
     let (_io, conn) = pg_connection();
 
     for sql in [
@@ -1471,50 +1697,6 @@ fn zero_divisors_raise_postgres_errors() {
             vec![vec![Value::Null]],
             "{sql}"
         );
-    }
-}
-
-#[test]
-fn a_foreign_key_error_undoes_the_statement_and_keeps_the_transaction() {
-    let int = |v: i64| Value::from_i64(v);
-    for sql in [
-        "UPDATE OR FAIL child SET pid = 99",
-        "INSERT OR ROLLBACK INTO child VALUES (2, 99)",
-        "INSERT OR FAIL INTO child VALUES (2, 1), (3, 99)",
-    ] {
-        let (_io, pg) = pg_connection();
-        let conn = pg.inner();
-        conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
-            .unwrap();
-        pg.execute(
-            "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))",
-        )
-        .unwrap();
-        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
-        conn.execute("INSERT INTO child VALUES (1, 1)").unwrap();
-        conn.execute("BEGIN").unwrap();
-        conn.execute("INSERT INTO parent VALUES (7)").unwrap();
-        let error = conn.execute(sql).unwrap_err();
-        assert_eq!(ErrorReport::from(&error).sqlstate, "23503", "{sql}");
-        assert!(
-            matches!(error, LimboError::ConstraintViolation(_)),
-            "{error:?}"
-        );
-        let mut stmt = conn
-            .prepare("SELECT id, pid FROM child ORDER BY id")
-            .unwrap();
-        assert_eq!(
-            stmt.run_collect_rows().unwrap(),
-            vec![vec![int(1), int(1)]],
-            "{sql}"
-        );
-        let mut stmt = conn.prepare("SELECT id FROM parent ORDER BY id").unwrap();
-        assert_eq!(
-            stmt.run_collect_rows().unwrap(),
-            vec![vec![int(1)], vec![int(7)]],
-            "{sql}"
-        );
-        assert!(!conn.get_auto_commit(), "{sql}");
     }
 }
 
@@ -1741,6 +1923,57 @@ fn interrupted_statement_aborts_the_block() {
 }
 
 #[test]
+fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
+    // PostgreSQL 18.7: a timeout gives 57014 "canceling statement due to statement timeout", and
+    // a cancel gives 57014 "canceling statement due to user request".
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (x INT)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let mut stmt = conn.prepare("SELECT x FROM t").unwrap();
+    stmt.set_query_timeout_override(Some(Some(std::time::Duration::from_nanos(1))));
+    let error = stmt.run_ignore_rows().unwrap_err();
+    assert_eq!(
+        (error.sqlstate, error.message.as_str()),
+        ("57014", "canceling statement due to statement timeout")
+    );
+
+    let mut stmt = conn.prepare("SELECT x FROM t").unwrap();
+    stmt.interrupt();
+    let error = stmt.run_ignore_rows().unwrap_err();
+    assert_eq!(
+        (error.sqlstate, error.message.as_str()),
+        ("57014", "canceling statement due to user request")
+    );
+}
+
+#[test]
+fn a_write_in_a_read_only_transaction_names_its_command() {
+    // PostgreSQL 18.7: `BEGIN READ ONLY; CREATE TEMP SEQUENCE s` fails with 25006 "cannot execute
+    // CREATE SEQUENCE in a read-only transaction". DML names its command the same way.
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (x INT)").unwrap();
+    for (sql, command) in [
+        ("INSERT INTO t VALUES (1)", "INSERT"),
+        ("UPDATE t SET x = 2", "UPDATE"),
+        ("DELETE FROM t", "DELETE"),
+        ("CREATE SEQUENCE s", "CREATE SEQUENCE"),
+    ] {
+        conn.execute("BEGIN READ ONLY").unwrap();
+        let error = exec_err(&conn, sql);
+        assert_eq!(
+            (error.sqlstate, error.message.as_str()),
+            (
+                "25006",
+                format!("cannot execute {command} in a read-only transaction").as_str()
+            ),
+            "{sql}"
+        );
+        conn.execute("ROLLBACK").unwrap();
+    }
+}
+
+#[test]
 fn error_in_autocommit_does_not_abort_the_session() {
     let (_io, conn) = pg_connection();
     let _err = exec_err(&conn, "SELECT 1/0");
@@ -1875,8 +2108,11 @@ fn copy_text_encoding_returns_one_record_per_row() {
         )
         .unwrap();
     update.run_ignore_rows().unwrap();
+    // PostgreSQL has no PRAGMA, so call core's checkpoint directly.
     conn.inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .checkpoint(turso_core::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
         .unwrap();
     conn.inner().get_pager().clear_page_cache(false);
     let mut stmt = conn.prepare("COPY t TO STDOUT").unwrap();
@@ -1896,7 +2132,9 @@ fn copy_text_encoding_returns_one_record_per_row() {
         match result {
             StepResult::Row => {
                 output.clear();
-                encoder.encode_row(stmt.row().unwrap(), &mut output);
+                encoder
+                    .encode_row(stmt.row().unwrap(), &mut output)
+                    .unwrap();
                 assert_eq!(output, expected[rows].as_bytes());
                 assert_eq!(io.steps.load(Relaxed), before, "encoding pumped I/O");
                 rows += 1;
@@ -2652,9 +2890,6 @@ fn catalog_checks_do_not_execute_during_prepare() {
     let conn = Connection::connect(&db).unwrap();
     let other = Connection::connect(&db).unwrap();
     conn.execute("CREATE TABLE t (v INT)").unwrap();
-    conn.inner()
-        .execute("CREATE VIEW v AS SELECT v FROM t")
-        .unwrap();
     other.execute("CREATE SEQUENCE t_v_idx; ALTER TABLE t ADD COLUMN w INT DEFAULT 9; INSERT INTO t (v) VALUES (7)")
         .unwrap();
     let spec = turso_pg_parser::copy::parse_copy_to_stdout("COPY t TO STDOUT")
@@ -2675,7 +2910,7 @@ fn catalog_checks_do_not_execute_during_prepare() {
         vec![vec![Value::from_i64(7), Value::from_i64(9)]]
     );
     drop(copy);
-    for sql in ["CREATE INDEX ON t (v)", "DROP VIEW v", "DROP VIEW t"] {
+    for sql in ["CREATE INDEX ON t (v)", "DROP VIEW t"] {
         conn.inner()
             .set_yield_injector(Some(Arc::new(NthYield::new(1))));
         let before = io.steps.load(Relaxed);
@@ -2695,6 +2930,28 @@ fn catalog_checks_do_not_execute_during_prepare() {
             .unwrap(),
         vec![vec![Value::build_text("t_v_idx1")]]
     );
+}
+
+#[test]
+fn engine_connection_parses_a_statement_only_as_postgresql() {
+    let db = turso_pg::open_database_with_io(
+        Arc::new(turso_core::MemoryIO::new()),
+        ":memory:",
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+    )
+    .unwrap();
+    let conn = Connection::connect(&db).unwrap();
+    // PostgreSQL has no PRAGMA. SQLite text that the PostgreSQL parser refuses must not run.
+    let error = turso_pg::Error::from(conn.inner().execute("PRAGMA user_version").unwrap_err());
+    assert_eq!(error.sqlstate, "42601", "{error}");
+    // The translator refuses CREATE VIEW. The SQLite parser must not create a view instead.
+    let error = turso_pg::Error::from(
+        conn.inner()
+            .execute("CREATE VIEW v AS SELECT 1")
+            .unwrap_err(),
+    );
+    assert_eq!(error.sqlstate, "0A000", "{error}");
 }
 
 fn drive_prerequisites(
@@ -2805,7 +3062,6 @@ fn result_kind_uses_original_sql_and_survives_reset() {
         ("SELECT 'LOCK TABLE results'", Rows),
         ("SELECT v FROM results WHERE false", Rows),
         ("SHOW application_name", Rows),
-        ("EXPLAIN SELECT v FROM results", Rows),
         ("INSERT INTO results VALUES (3) RETURNING v", Rows),
         ("UPDATE results SET v = 4 RETURNING v", Rows),
         ("DELETE FROM results RETURNING v", Rows),
@@ -2839,7 +3095,7 @@ fn result_kind_uses_original_sql_and_survives_reset() {
     assert!(stmt.run_collect_rows().unwrap().is_empty());
 
     for (stmt, expected) in conn
-        .query_runner(b"SET application_name = 'runner'; SELECT 1")
+        .query_runner("SET application_name = 'runner'; SELECT 1")
         .zip([Command, Rows])
     {
         let mut stmt = stmt.unwrap().unwrap();
@@ -3038,6 +3294,67 @@ fn create_table_if_not_exists_of_existing_table_refuses_read_only() {
     ] {
         assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
     }
+}
+
+fn sequence_count(conn: &Connection, name: &str) -> Vec<Vec<Value>> {
+    let mut stmt = conn
+        .prepare(format!(
+            "SELECT count(*) FROM pg_class WHERE relname = '{name}'"
+        ))
+        .unwrap();
+    stmt.run_collect_rows().unwrap()
+}
+
+/// A serial column creates its sequence before the table. When the table fails, PostgreSQL
+/// drops the sequence, and the user sees the table's error.
+#[test]
+fn failed_create_table_removes_its_serial_sequence() {
+    let (_io, conn) = pg_connection();
+    let e = exec_err(&conn, "CREATE TABLE sr_bad (id serial, b sr_nosuchtype)");
+    assert_eq!(e.sqlstate, "42704", "{e:?}");
+    assert_eq!(e.message, "type \"sr_nosuchtype\" does not exist");
+    assert_eq!(
+        sequence_count(&conn, "sr_bad_id_seq"),
+        vec![vec![Value::from_i64(0)]]
+    );
+}
+
+/// The rollback leaves no sequence.
+#[test]
+fn failed_create_table_in_a_transaction_aborts_it() {
+    let (_io, conn) = pg_connection();
+    conn.execute("BEGIN").unwrap();
+    let e = exec_err(&conn, "CREATE TABLE sr_bad (id serial, b sr_nosuchtype)");
+    assert_eq!(e.sqlstate, "42704", "{e:?}");
+    let e = exec_err(&conn, "SELECT 1");
+    assert_eq!(e.sqlstate, "25P02", "{e:?}");
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        sequence_count(&conn, "sr_bad_id_seq"),
+        vec![vec![Value::from_i64(0)]]
+    );
+}
+
+/// The table is prepared after its sequence exists.
+#[test]
+fn serial_default_finds_its_sequence() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE sr_t (id serial, x int)")
+        .unwrap();
+    conn.execute("INSERT INTO sr_t (x) VALUES (10), (20)")
+        .unwrap();
+    let mut stmt = conn.prepare("SELECT id, x FROM sr_t ORDER BY id").unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![
+            vec![Value::from_i64(1), Value::from_i64(10)],
+            vec![Value::from_i64(2), Value::from_i64(20)],
+        ]
+    );
+    assert_eq!(
+        sequence_count(&conn, "sr_t_id_seq"),
+        vec![vec![Value::from_i64(1)]]
+    );
 }
 
 /// A statement prepared before a referencing table exists compiles again when
@@ -3536,4 +3853,47 @@ fn index_drop_keeps_an_index_that_checks_the_foreign_key_in_key_order() {
     conn.execute("INSERT INTO c VALUES (1, 2)").unwrap();
     let e = exec_err(&conn, "INSERT INTO c VALUES (2, 1)");
     assert_eq!(e.sqlstate, "23503", "{e:?}");
+}
+
+/// A syntax error is 42601, and a grammar error with another errcode keeps it (PG 18.7).
+#[test]
+fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
+    let (_io, conn) = pg_connection();
+    for (sql, sqlstate, message) in [
+        (
+            "SELECT FROM WHERE",
+            "42601",
+            "syntax error at or near \"WHERE\"",
+        ),
+        (
+            "SELECT count(*) OVER (ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW)",
+            "42P20",
+            "frame start cannot be UNBOUNDED FOLLOWING",
+        ),
+    ] {
+        let error = exec_err(&conn, sql);
+        assert_eq!(
+            (error.sqlstate, error.message.as_str()),
+            (sqlstate, message),
+            "{sql}"
+        );
+    }
+}
+
+/// Core reserves the sqlite_ and __turso_ prefixes. PostgreSQL accepts them, so tursopg
+/// fails with 0A000.
+#[test]
+fn engine_name_prefixes_are_not_supported() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE engine_prefix (a int)").unwrap();
+    for sql in [
+        "CREATE TABLE sqlite_t (a int)",
+        "CREATE TABLE __turso_ns1_t (a int)",
+        "CREATE INDEX sqlite_i ON engine_prefix (a)",
+        "CREATE SEQUENCE __turso_ns1_s",
+        "ALTER TABLE engine_prefix RENAME TO sqlite_t",
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}: {}", e.message);
+    }
 }

@@ -69,6 +69,21 @@ impl TyperHandle {
         }
     }
 
+    /// Calls [StatementTypingState::keep_written_calls].
+    pub(super) fn keep_written_calls(&self) {
+        if let Some(typing) = &self.0 {
+            typing.keep_written_calls();
+        }
+    }
+
+    /// Returns [StatementTypingState::written_calls], or an empty list without a typer.
+    pub(super) fn written_calls(&self) -> Vec<WrittenCall> {
+        match &self.0 {
+            Some(typing) => typing.written_calls(),
+            None => Vec::new(),
+        }
+    }
+
     /// Calls [StatementTypingState::finish_expr].
     pub(crate) fn finish(
         &self,
@@ -442,6 +457,20 @@ pub(crate) struct StatementTypingState {
     /// The dialect aggregate of each aggregate call. Name binding resolves it from the argument
     /// types, and the planner reads it with [Self::aggregate].
     aggregates: RefCell<Vec<(Expr, crate::sync::Arc<crate::dialect::DialectAggregate>)>>,
+    /// The typer's choice for each unqualified call, with its written name and argument
+    /// count. None unless the statement stores its expression text
+    /// ([crate::translate::stored_names::statement_with_call_schemas]).
+    written_calls: RefCell<Option<Vec<WrittenCall>>>,
+}
+
+/// An unqualified call and what the typer resolved it to: a function, or a type for a
+/// cast written as a call.
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenCall {
+    pub(crate) name: String,
+    /// The number of written arguments.
+    pub(crate) args: usize,
+    pub(crate) target: crate::dialect::CallTarget,
 }
 
 impl std::fmt::Debug for StatementTypingState {
@@ -457,10 +486,35 @@ impl StatementTypingState {
             typer: RefCell::new(typer),
             subquery_columns: RefCell::default(),
             aggregates: RefCell::default(),
+            written_calls: RefCell::default(),
         }
     }
 
-    /// Stores the dialect aggregate of `call`, for the planner to read with [Self::aggregate].
+    /// Starts recording the typer's choice for each unqualified call.
+    fn keep_written_calls(&self) {
+        self.written_calls.borrow_mut().get_or_insert_default();
+    }
+
+    /// Whether the statement records its unqualified calls.
+    pub(super) fn keeps_written_calls(&self) -> bool {
+        self.written_calls.borrow().is_some()
+    }
+
+    /// Records an unqualified call.
+    pub(super) fn add_written_call(&self, call: WrittenCall) {
+        self.written_calls
+            .borrow_mut()
+            .as_mut()
+            .expect("the statement keeps its written calls")
+            .push(call);
+    }
+
+    /// The recorded calls, or none when the statement does not record them.
+    fn written_calls(&self) -> Vec<WrittenCall> {
+        self.written_calls.borrow().clone().unwrap_or_default()
+    }
+
+    /// Keeps the call site and function of the aggregate call `call`, for the planner.
     pub(super) fn add_aggregate(
         &self,
         call: &Expr,
@@ -703,7 +757,6 @@ impl StatementTypingState {
             // the type of the value, as [ast::Typed::Param] does.
             Expr::Register {
                 register: _register,
-                custom_type: _custom_type,
             } => Err(crate::dialect::typer::typer_gap_error(
                 "an argument that the statement computed before",
             )),

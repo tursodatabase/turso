@@ -17,7 +17,7 @@ use crate::sync::Arc;
 use crate::Connection;
 
 use crate::schema::type_key::TypeKey;
-use crate::schema::{Column, Schema, ROWID_SENTINEL};
+use crate::schema::{Column, GeneratedType, Schema, Table, ROWID_SENTINEL};
 use crate::security::permission::{
     Action, ColumnSet, ColumnUse, Object, PermissionDenied, RecordedPermissions,
     RelationPermissions,
@@ -25,7 +25,10 @@ use crate::security::permission::{
 use crate::security::roles::RoleId;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{walk_expr, WalkControl};
+use crate::translate::expr::{
+    bind_column_default, bind_stored_generated_column, bind_stored_self_reference, walk_expr,
+    DefaultBind, SelfReference, WalkControl,
+};
 use crate::translate::plan::{ColumnUsedMask, NonFromClauseSubquery, SubqueryState};
 use crate::translate::row_security::translate_access_statement;
 use crate::vdbe::builder::ProgramBuilder;
@@ -89,6 +92,8 @@ pub(super) fn check_statement_privileges(
         // Only the owner may drop a function. The dialect, which keeps the
         // functions and their owners, checks it when it finds the function.
         ast::Stmt::DropFunction { .. } => return Ok(()),
+        // The dialect knows these objects, so it checks the privileges itself.
+        ast::Stmt::DialectCatalog { .. } => return Ok(()),
         ast::Stmt::AlterSequenceOwnedBy { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()
@@ -504,6 +509,78 @@ pub(super) fn require_write_privileges(
         }
     }
     select_columns(&target, columns, read);
+}
+
+/// Binds the DEFAULT, CHECK, generated column and index expressions of `table` again, with the
+/// SQL function bodies bound as the statement's role, and refuses the write when one does not
+/// bind. Example: `DEFAULT f()`, where the body of f calls `app.g()` and the role has no USAGE
+/// on `app`.
+// FIXME(pg-fmgr-sql): workaround. The schema binds these expressions once, with no role
+// (Schema::bind_schema_expressions), and the statement runs that form. PostgreSQL binds an
+// SQL function body at each call, as the caller. Binding per statement replaces this.
+pub(super) fn bind_stored_expressions_as_caller(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &Table,
+) -> Result<()> {
+    // SQLite has no function with an SQL body, and a superuser binds as the schema did.
+    if !resolver.catalog.dialect.binds_names_at_create()
+        || resolver.catalog.usage_role().statement_role().is_none()
+    {
+        return Ok(());
+    }
+    let Some(btree) = table.btree() else {
+        return Ok(());
+    };
+    let bind = |expr: &ast::Expr, kind: SelfReference| {
+        bind_stored_self_reference(&mut expr.clone(), table, namespace, kind, resolver)
+    };
+    let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
+        s.get_indices(namespace.id, btree.name.as_str())
+            .filter(|index| index.has_expressions())
+            .cloned()
+            .collect()
+    });
+    // PostgreSQL stores the objects that the expression itself names, so only the function
+    // bodies need USAGE.
+    resolver
+        .catalog
+        .without_usage_checks(|| -> Result<()> {
+            for check in &btree.check_constraints {
+                bind(&check.expr, SelfReference::Check)?;
+            }
+            for (position, column) in btree.columns().iter().enumerate() {
+                if let Some(default) = column.default.as_deref() {
+                    let bind = DefaultBind::Stored;
+                    bind_column_default(&mut default.clone(), bind, column, resolver)?;
+                }
+                if let GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } =
+                    column.generated_type()
+                {
+                    let mut expr = (**expr).clone();
+                    bind_stored_generated_column(&mut expr, table, position, namespace, resolver)?;
+                }
+            }
+            for index in &indexes {
+                if let Some(where_clause) = index.where_clause.as_deref() {
+                    bind(where_clause, SelfReference::PartialIndexWhere)?;
+                }
+                for key in index
+                    .columns
+                    .iter()
+                    .filter_map(|column| column.expression())
+                {
+                    bind(key, SelfReference::IndexExpression)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|cause| {
+            LimboError::NotSupported(format!(
+                "a write by a role that cannot bind an SQL function body of the table's DEFAULT, \
+                 CHECK, generated column or index expressions is not supported: {cause}"
+            ))
+        })
 }
 
 /// Records that the statement reads the values at `read` of table `name` of
@@ -1094,15 +1171,20 @@ pub(super) fn translate_grant(
         let Some((namespace, kind)) =
             crate::translate::alter::owned_relation(resolver, qualified_name, &normalized_name)
         else {
-            bail_parse_error!(
-                "relation \"{}\" does not exist",
-                crate::util::table_name_for_error(qualified_name)
-            );
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::MissingRelation {
+                    name: &crate::util::table_name_for_error(qualified_name),
+                },
+            ));
         };
         if kind == ast::RelationKind::Index {
+            // FIXME(pg-engine-errors): PostgreSQL's message text is in core. A typed `Refusal`
+            // would let the dialect write it.
             bail_parse_error!("\"{normalized_name}\" is an index");
         }
         if *on_sequences && kind != ast::RelationKind::Sequence {
+            // FIXME(pg-engine-errors): PostgreSQL's message text is in core. A typed `Refusal`
+            // would let the dialect write it.
             bail_parse_error!("\"{normalized_name}\" is not a sequence");
         }
         // Only the main database has dialect schema state to store the

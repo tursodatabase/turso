@@ -44,20 +44,20 @@ use crate::functions::PgFunction;
 
 // The oids of pg_type rows that ports name (`catalog/pg_type_d.h`).
 pub(super) const BOOLOID: Oid = 16;
-const BYTEAOID: Oid = 17;
-const NAMEOID: Oid = 19;
-pub(super) const INT8OID: Oid = 20;
-pub(super) const INT2OID: Oid = 21;
+pub(crate) const BYTEAOID: Oid = 17;
+pub(crate) const NAMEOID: Oid = 19;
+pub(crate) const INT8OID: Oid = 20;
+pub(crate) const INT2OID: Oid = 21;
 #[cfg(test)]
 pub(super) const INT2VECTOROID: Oid = 22;
-pub(super) const INT4OID: Oid = 23;
+pub(crate) const INT4OID: Oid = 23;
 pub(super) const TEXTOID: Oid = 25;
 pub(super) const OIDOID: Oid = 26;
 #[cfg(test)]
 pub(super) const OIDVECTOROID: Oid = 30;
 pub(super) const JSONOID: Oid = 114;
 pub(super) const FLOAT4OID: Oid = 700;
-pub(super) const FLOAT8OID: Oid = 701;
+pub(crate) const FLOAT8OID: Oid = 701;
 const BPCHAROID: Oid = 1042;
 const VARCHAROID: Oid = 1043;
 const TIMEOID: Oid = 1083;
@@ -68,7 +68,7 @@ const TIMETZOID: Oid = 1266;
 const BITOID: Oid = 1560;
 const VARBITOID: Oid = 1562;
 pub(super) const NUMERICOID: Oid = 1700;
-pub(super) const RECORDOID: Oid = 2249;
+pub(crate) const RECORDOID: Oid = 2249;
 pub(super) const CSTRINGOID: Oid = 2275;
 const ANYOID: Oid = 2276;
 pub(super) const ANYARRAYOID: Oid = 2277;
@@ -85,13 +85,13 @@ const ANYCOMPATIBLENONARRAYOID: Oid = 5079;
 const ANYCOMPATIBLERANGEOID: Oid = 5080;
 
 // `pg_type.typtype` (`TYPTYPE_*`).
-const TYPTYPE_BASE: char = 'b';
-pub(super) const TYPTYPE_COMPOSITE: char = 'c';
-pub(super) const TYPTYPE_DOMAIN: char = 'd';
-const TYPTYPE_ENUM: char = 'e';
-const TYPTYPE_MULTIRANGE: char = 'm';
-const TYPTYPE_PSEUDO: char = 'p';
-const TYPTYPE_RANGE: char = 'r';
+pub(crate) const TYPTYPE_BASE: char = 'b';
+pub(crate) const TYPTYPE_COMPOSITE: char = 'c';
+pub(crate) const TYPTYPE_DOMAIN: char = 'd';
+pub(crate) const TYPTYPE_ENUM: char = 'e';
+pub(crate) const TYPTYPE_MULTIRANGE: char = 'm';
+pub(crate) const TYPTYPE_PSEUDO: char = 'p';
+pub(crate) const TYPTYPE_RANGE: char = 'r';
 
 /// `pg_type.typstorage` of a type that is never compressed or moved out of
 /// line (`TYPSTORAGE_PLAIN`).
@@ -793,13 +793,13 @@ pub(super) fn get_type_io_param(row: &TypeRow) -> Oid {
 }
 
 /// `get_typlen`: `pg_type.typlen`, or 0 for a type that does not exist.
-fn get_typlen(session: &dyn Session, typid: Oid) -> Result<i16> {
+pub(crate) fn get_typlen(session: &dyn Session, typid: Oid) -> Result<i16> {
     Ok(type_row(session, typid)?.map_or(0, |row| row.typlen))
 }
 
 /// `get_typtype`: `pg_type.typtype`, or `'\0'` for a type that does not
 /// exist.
-pub(super) fn get_typtype(session: &dyn Session, typid: Oid) -> Result<char> {
+pub(crate) fn get_typtype(session: &dyn Session, typid: Oid) -> Result<char> {
     Ok(type_row(session, typid)?.map_or('\0', |row| row.typtype))
 }
 
@@ -841,7 +841,7 @@ pub(super) fn type_is_array(session: &dyn Session, typid: Oid) -> Result<bool> {
 /// `get_element_type`: the element type of a true array type, or
 /// `InvalidOid` for another type. `name`, `point` and the other types of a
 /// fixed length that have a `typelem` are not true arrays.
-pub(super) fn get_element_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
+pub(crate) fn get_element_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
     Ok(type_row(session, typid)?.map_or(INVALID_OID, |row| true_array_element(&row)))
 }
 
@@ -866,14 +866,14 @@ fn get_base_element_type(session: &dyn Session, mut typid: Oid) -> Result<Oid> {
 }
 
 /// `getBaseType`: the type under a stack of domains, or the type itself.
-pub(super) fn get_base_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
+pub(crate) fn get_base_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
     Ok(get_base_type_and_typmod(session, typid, -1)?.0)
 }
 
 /// `getBaseTypeAndTypmod`: the type under a stack of domains and the type
 /// modifier that the lowest domain gives it, or the type itself and
 /// `typmod`.
-pub(super) fn get_base_type_and_typmod(
+pub(crate) fn get_base_type_and_typmod(
     session: &dyn Session,
     mut typid: Oid,
     mut typmod: i32,
@@ -891,7 +891,7 @@ pub(super) fn get_base_type_and_typmod(
 
 /// `get_range_subtype`: the type of the bounds of a range type, or
 /// `InvalidOid` for another type.
-fn get_range_subtype(session: &dyn Session, range: Oid) -> Result<Oid> {
+pub(crate) fn get_range_subtype(session: &dyn Session, range: Oid) -> Result<Oid> {
     if range >= FIRST_NORMAL_OBJECT_ID {
         assert_no_user_range(session, range)?;
         return Ok(INVALID_OID);
@@ -901,7 +901,7 @@ fn get_range_subtype(session: &dyn Session, range: Oid) -> Result<Oid> {
 
 /// `get_multirange_range`: the range type of a multirange type, or
 /// `InvalidOid` for another type.
-fn get_multirange_range(session: &dyn Session, multirange: Oid) -> Result<Oid> {
+pub(crate) fn get_multirange_range(session: &dyn Session, multirange: Oid) -> Result<Oid> {
     if multirange >= FIRST_NORMAL_OBJECT_ID {
         assert_no_user_range(session, multirange)?;
         return Ok(INVALID_OID);
@@ -925,7 +925,7 @@ fn assert_no_user_range(session: &dyn Session, typid: Oid) -> Result<()> {
 }
 
 /// `format_type_be`: the name of a type as an error message gives it.
-pub(super) fn format_type_be(session: &dyn Session, type_oid: Oid) -> Result<String> {
+pub(crate) fn format_type_be(session: &dyn Session, type_oid: Oid) -> Result<String> {
     let name = format_type_extended(session, type_oid, -1, 0, |_, _| {
         unreachable!("no type modifier is given")
     })?;

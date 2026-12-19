@@ -5,18 +5,14 @@ use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, Table};
-use crate::schema::{RangeOffsets, TypeDef};
 use crate::sync::Arc;
 use crate::translate::aggregation::{translate_aggregation_step, AggArgumentSource};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{Resolver, TranslateCtx};
-use crate::translate::expr::expr_type::{
-    type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
-};
+use crate::translate::expr::expr_type::{type_of, without_wrappers, ExprType, TypeEnv};
 use crate::translate::expr::{
-    custom_operator_call, emit_operator_call_on_registers, expr_is_nondeterministic,
-    translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
-    WalkControl,
+    expr_is_nondeterministic, translate_expr, translate_expr_no_constant_opt, walk_expr,
+    walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
@@ -1142,7 +1138,8 @@ fn emit_frame_offset(
                 unreachable!("RANGE offsets require exactly one ORDER BY expression");
             };
             let context = ExprContext::new(Some(&plan.table_references), resolver);
-            check_range_offset_type(order_expr, is_constant.then_some(expr), &context.type_env())?
+            check_range_offset_type(order_expr, is_constant.then_some(expr), &context.type_env())?;
+            false
         }
         crate::ast::FrameMode::Rows | crate::ast::FrameMode::Groups => true,
     };
@@ -1865,7 +1862,6 @@ impl EmitWindow {
                         registers
                             .end_offset_reg
                             .expect("bounded RANGE end has an offset register"),
-                        FrameBoundPosition::End,
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
@@ -1969,7 +1965,6 @@ impl EmitWindow {
                         RangeCmp::Ge,
                         cursors.csr_current,
                         registers.end_offset_reg.expect("checked above"),
-                        FrameBoundPosition::End,
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
@@ -2688,7 +2683,6 @@ fn emit_window_range_test(
     op: RangeCmp,
     csr1: CursorID,
     offset_reg: usize,
-    offset_bound: FrameBoundPosition,
     csr2: CursorID,
     target_pc: BranchOffset,
     resolver: &Resolver,
@@ -2728,23 +2722,7 @@ fn emit_window_range_test(
     } else {
         (op, false)
     };
-    let offset_expr = frame_offset_expr(&window.frame, offset_bound);
     let context = ExprContext::new(Some(&plan.table_references), resolver);
-    let env = context.type_env();
-    // The offset is added with the ORDER BY value's own `+` or `-`, chosen by
-    // the value's type as in any other arithmetic: numeric adds exactly.
-    // None means SQLite's operator runs.
-    let operator = if subtract {
-        crate::ast::Operator::Subtract
-    } else {
-        crate::ast::Operator::Add
-    };
-    let arithmetic = Expr::Binary(
-        Box::new(order_expr.clone()),
-        operator,
-        Box::new(offset_expr.clone()),
-    );
-    let type_arithmetic = custom_operator_call(&arithmetic, &env)?;
     let collation = context.expr_collation(order_expr)?;
     let big_null = matches!(
         (sort_order, nulls_order),
@@ -2788,25 +2766,21 @@ fn emit_window_range_test(
         });
     }
 
-    // For SQLite's operator, text and blobs sort at or above the empty
-    // string, so only numeric values fall through to Add/Subtract. NULL
-    // arithmetic remains NULL. A type's own operator always runs: numeric
-    // and date values are texts, and their `+` and `-` read them.
+    // Text and blobs sort at or above the empty string, so only numeric
+    // values fall through to Add/Subtract. NULL arithmetic remains NULL.
     let label_after_arithmetic = program.allocate_label();
-    if type_arithmetic.is_none() {
-        let reg_empty = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            value: String::new(),
-            dest: reg_empty,
-        });
-        program.emit_insn(Insn::Ge {
-            lhs: reg1,
-            rhs: reg_empty,
-            target_pc: label_after_arithmetic,
-            flags: crate::vdbe::insn::CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    }
+    let reg_empty = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        value: String::new(),
+        dest: reg_empty,
+    });
+    program.emit_insn(Insn::Ge {
+        lhs: reg1,
+        rhs: reg_empty,
+        target_pc: label_after_arithmetic,
+        flags: crate::vdbe::insn::CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
 
     // SQLite performs this comparison before arithmetic in the two cases
     // where overflow to +/-infinity cannot change a successful result.
@@ -2821,9 +2795,7 @@ fn emit_window_range_test(
             collation.clone(),
         );
     }
-    if let Some(call) = &type_arithmetic {
-        emit_operator_call_on_registers(program, call, &[reg1, offset_reg], reg1, resolver)?;
-    } else if subtract {
+    if subtract {
         program.emit_insn(Insn::Subtract {
             lhs: reg1,
             rhs: offset_reg,
@@ -2851,155 +2823,43 @@ fn emit_window_range_test(
 }
 
 /// Fails unless a RANGE frame ordered by `order_expr` may have the offset
-/// `offset`. A custom type takes the offsets its RangeOffsets kind takes, as
-/// PostgreSQL's `in_range` functions do: `RANGE BETWEEN 1 PRECEDING` works
-/// over a bigint, but not over a date, a uuid or a type made with CREATE
-/// TYPE. Arrays take none, and neither do values whose type nothing declares,
-/// since they may be custom-type values. Other values sort with SQLite's
-/// comparison. They take any offset of a SQLite type, checked when the
-/// statement runs as in SQLite, and smallint and bigint offsets, which are
-/// plain integers. Other custom types are refused there: `x + CAST(1 AS
-/// numeric(5,2))` is a numeric, which doesn't compare with x's numbers.
-///
-/// A domain is checked as the type it is based on, on either side.
-///
-/// A parameter or a string is read as the column's type when the statement
-/// runs, as PostgreSQL does. Returns whether the column takes only integer
-/// offsets: the offset must then be made an integer when the statement runs,
-/// so that '1' is 1 and '1.5' is an error.
+/// `offset`. Any SQLite type works and is checked at run time, as in SQLite. Arrays,
+/// row values and values of unknown type are refused.
 ///
 /// `offset` is None when it is not a constant: the frame then reads it as
 /// NULL, as SQLite does.
-fn check_range_offset_type(
-    order_expr: &Expr,
-    offset: Option<&Expr>,
-    env: &TypeEnv,
-) -> Result<bool> {
-    let schema = env.schema();
-    let order_type = without_domain(type_of(order_expr, env), schema);
+fn check_range_offset_type(order_expr: &Expr, offset: Option<&Expr>, env: &TypeEnv) -> Result<()> {
+    let order_type = type_of(order_expr, env);
+    if !takes_range_offsets(&order_type) {
+        crate::bail_parse_error!(
+            "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {order_type}"
+        );
+    }
     let offset_type = match offset.map(without_wrappers) {
         // A parameter's type comes from where it is used, as a string's does,
         // though `type_of` gives it SQLite's ANY.
-        Some(Expr::Parameter(parameter)) if parameter.custom_type().is_none() => ExprType::Untyped,
-        Some(offset) => without_domain(type_of(offset, env), schema),
+        Some(Expr::Parameter(_)) => ExprType::Untyped,
+        Some(offset) => type_of(offset, env),
         None => ExprType::Null,
     };
-    let column = range_type(&order_type);
-    match (column, range_type(&offset_type)) {
-        (RangeType::Custom(RangeOffsets::None), _) => crate::bail_parse_error!(
-            "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {order_type}"
-        ),
-        (
-            RangeType::ReadWhenRun | RangeType::Sqlite(_),
-            RangeType::ReadWhenRun
-            | RangeType::Sqlite(_)
-            | RangeType::Custom(RangeOffsets::Integer),
-        ) => {}
-        (
-            RangeType::ReadWhenRun | RangeType::Sqlite(_),
-            RangeType::Custom(RangeOffsets::None | RangeOffsets::Numeric),
-        ) => {
-            crate::bail_parse_error!(
-                "RANGE with offset PRECEDING/FOLLOWING is not supported for offset type \
-                 {offset_type} over a value without a custom type; cast the offset to \
-                 integer or real"
-            )
-        }
-        (
-            RangeType::Custom(RangeOffsets::Integer | RangeOffsets::Numeric),
-            RangeType::ReadWhenRun,
-        ) => {}
-        (
-            RangeType::Custom(RangeOffsets::Integer | RangeOffsets::Numeric),
-            RangeType::Sqlite(RangeOffsets::None),
-        ) => {
-            let ExprType::Builtin(builtin) = offset_type else {
-                unreachable!("an offset of a SQLite type has a built-in type")
-            };
-            crate::bail_parse_error!(
-                "RANGE with offset PRECEDING/FOLLOWING is not supported for column type \
-                 {order_type} and an offset of SQLite type {}; cast the offset to integer",
-                builtin.sqlite_name()
-            )
-        }
-        (
-            RangeType::Custom(offsets @ (RangeOffsets::Integer | RangeOffsets::Numeric)),
-            RangeType::Sqlite(kind @ (RangeOffsets::Integer | RangeOffsets::Numeric))
-            | RangeType::Custom(kind),
-        ) => {
-            if !offsets.takes(kind) {
-                crate::bail_parse_error!(
-                    "RANGE with offset PRECEDING/FOLLOWING is not supported for column type \
-                     {order_type} and offset type {offset_type}; cast the offset to integer"
-                );
-            }
-        }
+    if !takes_range_offsets(&offset_type) {
+        crate::bail_parse_error!(
+            "RANGE with offset PRECEDING/FOLLOWING is not supported for offset type \
+             {offset_type} over a value without a custom type; cast the offset to \
+             integer or real"
+        );
     }
-    Ok(column == RangeType::Custom(RangeOffsets::Integer))
+    Ok(())
 }
 
-/// A type as the RANGE offset check sees it, as the ORDER BY value or as the
-/// offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RangeType {
-    /// NULL, a string or a parameter. As an offset over a custom type, its value
-    /// is read as that type when the statement runs, as PostgreSQL does, and a
-    /// NULL fails there as any other NULL offset. As the ORDER BY value it sorts
-    /// with SQLite's comparison.
-    ReadWhenRun,
-    /// A SQLite type, which is this kind of number. The ORDER BY value sorts
-    /// with SQLite's comparison, so the frame takes any number, checked when
-    /// the statement runs, as in SQLite.
-    Sqlite(RangeOffsets),
-    /// A custom type, or a value that may be one, which is this kind of number.
-    Custom(RangeOffsets),
-}
-
-/// `ty` is not a domain. An integer written in the statement is an integer
-/// and a decimal such as 1.5 is a numeric, as in PostgreSQL. A real is
-/// inexact, and SQLite's `CAST(x AS numeric)` may give one. SQLite's ANY, such
-/// as a CASE that mixes SQLite types, may hold a real too. An array, or a value
-/// whose type nothing declares or isn't known yet, such as the result of `+`
-/// on an array, may be a custom type's value, so it takes no offsets and is no
-/// offset; neither is a row value such as `(a, b)`.
-fn range_type(ty: &ExprType) -> RangeType {
+/// Whether a value of `ty` can be a RANGE frame's ORDER BY value or offset: a SQLite
+/// type, or a value read at run time.
+fn takes_range_offsets(ty: &ExprType) -> bool {
     match ty {
-        ExprType::Null | ExprType::Untyped => RangeType::ReadWhenRun,
-        ExprType::Builtin(BuiltinType::Integer | BuiltinType::Boolean) => {
-            RangeType::Sqlite(RangeOffsets::Integer)
+        ExprType::Null | ExprType::Untyped | ExprType::Builtin(_) => true,
+        ExprType::Array { .. } | ExprType::Unknown | ExprType::NotKnownYet | ExprType::RowValue => {
+            false
         }
-        ExprType::Builtin(BuiltinType::Decimal) => RangeType::Sqlite(RangeOffsets::Numeric),
-        ExprType::Builtin(
-            BuiltinType::Real
-            | BuiltinType::Numeric
-            | BuiltinType::Text
-            | BuiltinType::Blob
-            | BuiltinType::Any,
-        ) => RangeType::Sqlite(RangeOffsets::None),
-        ExprType::Custom { type_def, .. } => RangeType::Custom(declared_range_offsets(type_def)),
-        ExprType::Array { .. }
-        | ExprType::Unknown
-        | ExprType::NotKnownYet
-        | ExprType::RowValue
-        | ExprType::Record { .. } => RangeType::Custom(RangeOffsets::None),
-    }
-}
-
-fn declared_range_offsets(type_def: &TypeDef) -> RangeOffsets {
-    type_def
-        .range_offsets
-        .expect("a type that is not a domain declares its RANGE offsets")
-}
-
-/// The `N` of the frame's `N PRECEDING` or `N FOLLOWING` bound.
-fn frame_offset_expr(frame: &crate::translate::plan::Frame, bound: FrameBoundPosition) -> &Expr {
-    let bound = match bound {
-        FrameBoundPosition::Start => &frame.start,
-        FrameBoundPosition::End => &frame.end,
-    };
-    match bound {
-        FrameBound::Preceding(offset) | FrameBound::Following(offset) => offset,
-        _ => unreachable!("a RANGE offset comes from an N PRECEDING or N FOLLOWING bound"),
     }
 }
 
@@ -3094,7 +2954,6 @@ fn emit_window_op(
                             RangeCmp::Le,
                             cursors.csr_current,
                             reg,
-                            FrameBoundPosition::Start,
                             cursor_for_op,
                             label_done,
                             &t_ctx.resolver,
@@ -3106,7 +2965,6 @@ fn emit_window_op(
                             RangeCmp::Ge,
                             cursor_for_op,
                             reg,
-                            FrameBoundPosition::Start,
                             cursors.csr_current,
                             label_done,
                             &t_ctx.resolver,
@@ -3119,7 +2977,6 @@ fn emit_window_op(
                     RangeCmp::Gt,
                     cursor_for_op,
                     reg,
-                    FrameBoundPosition::End,
                     cursors.csr_current,
                     label_done,
                     &t_ctx.resolver,

@@ -30,28 +30,28 @@ pub(super) struct TypeCacheEntry {
 /// The btree family member that an index search on a key runs ([Typer::key_member]).
 /// Example: `x < 5::int8` on an int4 key runs `<(integer,bigint)` of the family `integer_ops`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct KeyMember {
+pub(crate) struct KeyMember {
     /// Read as `key <strategy> other operand`.
-    pub(super) strategy: Strategy,
-    family: OperatorFamily,
+    pub(crate) strategy: Strategy,
+    pub(crate) family: OperatorFamily,
     /// The key's type, pg_amop.amoplefttype.
-    pub(super) key: TypeId,
+    pub(crate) key: TypeId,
     /// The other operand's type, pg_amop.amoprighttype.
-    pub(super) probe: TypeId,
+    pub(crate) probe: TypeId,
 }
 
 /// The hash functions of both operand types of a hash-joinable operator.
 /// Values that the operator calls equal get the same hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HashFunctions {
-    pub(super) left: FunctionId,
-    pub(super) right: FunctionId,
+pub(crate) struct HashFunctions {
+    pub(crate) left: FunctionId,
+    pub(crate) right: FunctionId,
 }
 
 impl Typer {
     /// The hash functions for a hash join on `operator`, or None when it cannot hash.
     /// Port of `op_hashjoinable` and `get_op_hash_functions`.
-    pub(super) fn hash_functions(
+    pub(crate) fn hash_functions(
         &self,
         operator: OperatorId,
         left: TypeId,
@@ -98,7 +98,7 @@ impl Typer {
 
     /// Returns the default equality, `<`, comparison and hash of `ty`, for ORDER BY, GROUP BY
     /// and DISTINCT. Example: `ORDER BY p` on a point column fails because point has no `<`.
-    pub(super) fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
+    pub(crate) fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
         let argtype = ty.ty.id.0;
         let typentry = self.lookup_type_cache(argtype)?;
         if need == KeyRequirement::Order && !oid_is_valid(typentry.lt_opr) {
@@ -145,10 +145,11 @@ impl Typer {
     }
 
     /// The btree member that an index search on a key of type `key` runs for `operator`,
-    /// or None. The caller checks the key's collation.
+    /// or None. The caller checks the key's collation. Unlike PostgreSQL, it does not call the
+    /// planner support function, so LIKE with a constant prefix gets None.
     /// - `key_is_right`: the key is the right operand, so the member is the commutator.
     ///   Example: `5 > x` searches the key `x` with `x < 5`.
-    pub(super) fn key_member(
+    pub(crate) fn key_member(
         &self,
         operator: OperatorId,
         key: TypeId,
@@ -190,7 +191,7 @@ impl Typer {
     }
 
     /// The btree comparison function of `family` for `left` and `right`, if any.
-    fn family_compare(
+    pub(crate) fn family_compare(
         &self,
         family: OperatorFamily,
         left: TypeId,
@@ -354,7 +355,7 @@ impl Typer {
 
     /// Port of `ResolveOpClass` for an index key with no operator class. Fails with 42704.
     /// Example: `CREATE INDEX ON t (p)` fails for a point column: point has no btree class.
-    fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
+    pub(crate) fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
         let opclass = self.get_default_opclass(type_id, BTREE_AM_OID)?;
         if !oid_is_valid(opclass) {
             return Err(Error::new(

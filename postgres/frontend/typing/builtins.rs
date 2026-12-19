@@ -39,11 +39,6 @@ impl Catalog for Builtins {
         INDEXES.types_by_name.get(&(name, namespace)).copied()
     }
 
-    /// A built-in relation has its row type in the built-in pg_type rows.
-    fn relation_lacks_row_type(&self, _name: &str, _namespace: Oid) -> bool {
-        false
-    }
-
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow> {
         PgProc::by_oid(oid).map(proc_row)
     }

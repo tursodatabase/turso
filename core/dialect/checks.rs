@@ -1,8 +1,8 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, Dependent, TypeRef};
+use super::Dependent;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, TypeDef};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Table};
 use crate::translate::expr::SelfReference;
 use crate::{ast, Connection, Result};
 
@@ -19,6 +19,16 @@ pub trait DialectChecks {
     /// Checks whether this dialect permits ATTACH and DETACH.
     fn validate_attach(&self) -> Result<()>;
 
+    /// Checks a statement that was prepared again after a schema change. The values that
+    /// the client bound before keep the `old` parameter types' stored form. Example: `$1`
+    /// of `WHERE a = $1` was int, and `t` was created again with `a text`. PostgreSQL fails
+    /// with 0A000 when a type changed.
+    fn check_reprepared_parameters(
+        &self,
+        old: Option<&[ast::DialectType]>,
+        new: Option<&[ast::DialectType]>,
+    ) -> Result<()>;
+
     /// Checks whether `PRAGMA capture_data_changes_conn` may create its change
     /// tables in a database of this dialect.
     ///
@@ -28,63 +38,19 @@ pub trait DialectChecks {
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
 
-    /// Refuses the registered type `type_def`, with `array_dimensions` array
-    /// dimensions, as the declared type of the column `column` of a table. It
-    /// runs after the statement is known to create the column.
-    ///
-    /// PostgreSQL refuses a pseudo-type such as void or anyelement, which
-    /// types an expression and never a column. SQLite registers no such type.
-    fn check_column_type(
+    /// Checks the type that a statement declares for a parameter, such as the `int` of
+    /// `PREPARE p (int) AS SELECT $1`. Only the PostgreSQL parser writes such types.
+    fn check_declared_parameter_type(
         &self,
-        column: &str,
-        type_def: &TypeDef,
-        array_dimensions: u32,
+        schema: &Schema,
+        parameter: &ast::Parameter,
+        ty: &ast::Type,
     ) -> Result<()>;
 
-    /// Checks that a stored expression of kind `kind` is immutable. SQLite accepts everything
-    /// here. PostgreSQL refuses a generated column, an index expression and an index predicate
-    /// that are not immutable (42P17).
-    fn check_schema_expression_is_immutable(
-        &self,
-        kind: SelfReference,
-        calls_not_immutable: &dyn Fn() -> Result<bool>,
-    ) -> Result<()>;
-
-    /// Refuses the registered type `type_def` as the base type of a domain.
-    fn check_domain_base_type(&self, type_def: &TypeDef) -> Result<()>;
-
-    /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
-    /// before the table is created. `type_name` is the custom type of the
-    /// column, or `None` when its type is not known at that point.
-    ///
-    /// The new table types its columns with SQLite declared types, so a column
-    /// of a custom type would become a plain column that compares and accepts
-    /// values differently. SQLite has no custom types and accepts every
-    /// column. PostgreSQL refuses the statement, which PostgreSQL itself
-    /// executes with the type kept.
-    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()>;
-
-    /// Called when a string literal that nothing read is compared with a value
-    /// of a registered type that is stored as a blob and converts no operand.
-    /// The engine compares the literal as written, which is text, and a blob
-    /// is never equal to text, so the comparison is false for every row. A
-    /// dialect may refuse it. A string literal in a statement is read by
-    /// [super::Dialect::choose_operator] before this, so this is reached only
-    /// for an expression that is compiled without that step.
-    fn check_string_literal_comparison(&self, type_name: &str) -> Result<()>;
-
-    /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `cast_target` is the type that the
-    /// DEFAULT is cast to: `column_type`, or the type it is based on when it
-    /// is a domain. An error names `column_type`. `source` gives the type of
-    /// the DEFAULT.
-    fn check_column_default(
-        &self,
-        column_name: &str,
-        source: &dyn Fn() -> CastSource,
-        column_type: &TypeRef,
-        cast_target: &TypeRef,
-    ) -> Result<()>;
+    /// Refuses a new object name that uses the engine's reserved prefix
+    /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
+    /// Every dialect refuses it, each with its own error.
+    fn check_reserved_object_name(&self, name: &str) -> Result<()>;
 
     /// Refuses a foreign key of a new table whose target cannot be its
     /// parent key. `problem` finds what is wrong with the table or columns
@@ -100,51 +66,44 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
-    /// Refuses the foreign key `fk` of the table `child` when a column of the
-    /// key has a type that cannot be compared with the type of the column of
-    /// `parent` that it references. PostgreSQL refuses such a foreign key.
-    /// SQLite accepts a foreign key whatever the types of its columns are.
-    ///
-    /// Core calls this in CREATE TABLE and in ALTER TABLE ADD FOREIGN KEY,
-    /// after this dialect's [Self::check_foreign_key_target] accepted the
-    /// target of the key and after the check of the REFERENCES privilege, as
-    /// PostgreSQL does. Each column of the key is a column of `child`.
-    /// `parent` is the same table as `child` when the key references its own
-    /// table. The primary key of a new table can name a column that the table
-    /// does not have: a later check reports that.
-    fn check_foreign_key_column_types(
+    /// Checks a grouped query that reads a column outside an aggregate and GROUP BY.
+    /// Example: `SELECT a, b FROM t GROUP BY a` reads `b` from one row of the group in
+    /// SQLite. PostgreSQL fails with 42803.
+    /// - `first_ungrouped`: finds that column. It walks the query, so call it only if needed.
+    fn check_ungrouped_columns<'a>(
         &self,
-        schema: &Schema,
-        fk: &ForeignKey,
-        child: &BTreeTable,
-        parent: &BTreeTable,
+        first_ungrouped: &dyn Fn() -> Result<Option<UngroupedColumn<'a>>>,
     ) -> Result<()>;
 
-    /// Fails when `condition` cannot be the condition of `construct`, such as
-    /// CHECK, because of its type. `condition` can also be an argument of
-    /// `construct`, such as NOT, AND or OR. `source` gives the type of
-    /// `condition` without its domains. `domain` gives the name of the domain
-    /// that is the type of `condition`, or None when its type is not a domain.
-    /// `condition_type` is the type of conditions of the schema (see
-    /// `Schema::type_of_conditions`).
+    /// Checks a JOIN USING or NATURAL JOIN column whose name appears twice on one side.
+    /// - `side_with_name_twice`: finds that side. Call it only if needed.
     ///
-    /// SQLite takes a value of any type as a condition.
-    fn check_condition_type(
+    /// Example: `(t CROSS JOIN (SELECT 1 AS a) x) JOIN u USING (a)` where `t` has `a`.
+    /// SQLite joins on the first `a`. PostgreSQL fails with 42702.
+    fn check_join_using_column(
         &self,
-        construct: &str,
-        condition: &ast::Expr,
-        source: &dyn Fn() -> CastSource,
-        domain: &dyn Fn() -> Option<String>,
-        condition_type: &TypeRef,
+        column: &str,
+        side_with_name_twice: &dyn Fn() -> Option<JoinSide>,
     ) -> Result<()>;
 
-    /// Fails when an index key cannot have a column of the type `column_type`.
-    /// `base_type` is the type of the values of the column: `column_type`
-    /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
-    /// KEY constraints of CREATE TABLE and ALTER TABLE also make an index.
+    /// Checks a statement that names `table`.
+    /// - `is_stored_root_table`: whether it is a schema table or a root namespace table.
+    ///   It looks up the schema, so call it only if needed.
     ///
-    /// SQLite indexes values of any type.
-    fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+    /// SQLite keeps user tables in the root namespace. In PostgreSQL it holds only
+    /// internal tables. Example: `SELECT * FROM sqlite_schema` works in SQLite and fails
+    /// with 42P01 in PostgreSQL.
+    fn check_names_stored_root_table(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+        is_stored_root_table: &dyn Fn() -> bool,
+    ) -> Result<()>;
+
+    /// Checks a qualified column name in an index or generated column expression.
+    /// Example: `CREATE INDEX ON t ((t.a + 1))` works in PostgreSQL. SQLite fails with
+    /// "the "." operator prohibited in index expressions".
+    fn check_qualified_name_in_schema_expression(&self, place: &str) -> Result<()>;
 
     /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
     /// the objects that depend on the table (see
@@ -192,6 +151,194 @@ pub trait DialectChecks {
         column_index: usize,
     ) -> Result<()>;
 
-    /// Checks a CREATE TABLE column with an array type (`INTEGER[]`). SQLite refuses it.
+    /// Checks an INSERT whose value count differs from its target column count. If it
+    /// accepts, the remaining columns get their defaults. Example: `INSERT INTO t VALUES (1)`
+    /// into a table with 3 columns works in PostgreSQL and fails in SQLite.
+    fn check_insert_value_count(
+        &self,
+        table: &Table,
+        targets: InsertTargets,
+        columns: usize,
+        values: usize,
+    ) -> Result<()>;
+
+    /// Checks a LIMIT or OFFSET that names a column. Example: `SELECT (SELECT 1 LIMIT t.a)
+    /// FROM t` works in PostgreSQL. SQLite refuses every column name there.
+    /// - `column`: binds the expression in the query's scope and says whose column it names.
+    fn check_row_count_column(
+        &self,
+        clause: &str,
+        column: &mut dyn FnMut() -> Result<RowCountColumn>,
+    ) -> Result<()>;
+
+    /// Checks the column name list of a CTE. Example: `WITH c(x) AS (SELECT 1, 2)` works in
+    /// PostgreSQL, where the second column keeps its name. SQLite needs one name per column.
+    fn check_cte_column_names(
+        &self,
+        cte: &str,
+        columns: usize,
+        names: usize,
+        recursive: bool,
+    ) -> Result<()>;
+
+    /// Checks an ON CONFLICT target that matches a partial unique index only by implication.
+    /// Example: with `UNIQUE INDEX ON t (a) WHERE b > 0`, PostgreSQL accepts
+    /// `ON CONFLICT (a) WHERE b > 0 AND b < 5`. SQLite needs the index's WHERE text.
+    fn check_conflict_target_predicate(&self) -> Result<()>;
+
+    /// Checks a COLLATE clause whose name core reads as one of its own collations, such as
+    /// `CREATE INDEX i ON t (a COLLATE nocase)`. PostgreSQL refuses it, because its
+    /// collations are pg_collation rows.
+    fn check_collate_clause(&self, place: CollatePlace) -> Result<()>;
+
+    /// Checks a WITHOUT ROWID table. Its rows are in SQLite's order of the stored keys,
+    /// so PostgreSQL, whose types have their own sort order, refuses it.
+    fn check_without_rowid_table(&self) -> Result<()>;
+
+    /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
+    /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
+    fn check_reads_sequence_as_relation(&self) -> Result<()>;
+
+    /// Checks an array column type such as `INTEGER[]`. SQLite refuses it.
     fn check_array_column_type(&self) -> Result<()>;
+
+    /// Checks a column's declared type in CREATE TABLE or ALTER TABLE. SQLite checks STRICT
+    /// tables ([crate::dialect::sqlite_column_type_check]). PostgreSQL accepts here,
+    /// because its typer checks the type later.
+    fn check_column_type(
+        &self,
+        column: &crate::ast::ColumnDefinition,
+        table_name: &str,
+        is_strict: bool,
+    ) -> Result<()>;
+
+    /// Checks that a stored expression returns the same value each time for the same row.
+    /// Example: `b timestamptz GENERATED ALWAYS AS (now()) STORED` fails with 42P17 in
+    /// PostgreSQL. SQLite refuses only non-deterministic functions, in core.
+    /// - `calls_not_immutable`: walks the expression, so call it only if needed.
+    fn check_schema_expression_is_immutable(
+        &self,
+        kind: SelfReference,
+        calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()>;
+
+    /// Checks the recursive term of a recursive CTE. Core runs it once per queued row.
+    /// Example: a window function such as `SELECT row_number() OVER () FROM c` in the
+    /// recursive term works in PostgreSQL. SQLite fails with "cannot use window functions
+    /// in recursive queries".
+    fn check_recursive_term(&self, term: RecursiveTerm) -> Result<()>;
+
+    /// Checks a RETURNING subquery that reads the table being written. Example: for
+    /// `INSERT INTO t VALUES (1), (2) RETURNING (SELECT count(*) FROM t)` on an empty `t`,
+    /// SQLite returns 1 and 2. PostgreSQL returns 0 and 0, which core cannot compute, so
+    /// the PostgreSQL frontend fails with 0A000.
+    fn check_returning_subquery_reads_target(&self, table: &str) -> Result<()>;
+
+    /// Checks an UPDATE ... FROM whose RETURNING names a FROM table. Example:
+    /// `UPDATE t SET a = 2 FROM u WHERE t.a = u.a RETURNING u.a` works in PostgreSQL.
+    /// SQLite fails with "no such column: u.a". Core keeps only the target row, so the
+    /// PostgreSQL frontend fails with 0A000.
+    /// - `binds_with_from`: binds RETURNING with the FROM tables too.
+    fn check_returning_names_from_table(
+        &self,
+        binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
+}
+
+/// SQLite's check of the recursive term of a recursive CTE.
+pub fn sqlite_recursive_term_check(term: RecursiveTerm) -> Result<()> {
+    if term.aggregates || term.group_by {
+        crate::bail_parse_error!("recursive aggregate queries not supported");
+    }
+    if term.window {
+        crate::bail_parse_error!("cannot use window functions in recursive queries");
+    }
+    Ok(())
+}
+
+/// SQLite's check of the column name count of a CTE.
+pub fn sqlite_cte_column_names_check(
+    cte: &str,
+    columns: usize,
+    names: usize,
+    recursive: bool,
+) -> Result<()> {
+    if names == columns {
+        return Ok(());
+    }
+    Err(crate::LimboError::ParseError(if recursive {
+        format!("table {cte} has {columns} values for {names} columns")
+    } else {
+        format!("table {cte} has {columns} columns but {names} column names were provided")
+    }))
+}
+
+/// What the recursive term of a recursive CTE contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecursiveTerm {
+    pub set_operation: bool,
+    /// A SELECT of the term calls its own aggregate.
+    pub aggregates: bool,
+    pub group_by: bool,
+    pub window: bool,
+    pub distinct: bool,
+}
+
+/// A column that a grouped query reads outside an aggregate and GROUP BY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UngroupedColumn<'a> {
+    /// The table's name in the query.
+    pub table: &'a str,
+    pub column: &'a str,
+    /// A subquery reads the column from the grouped outer query.
+    pub from_outer_query: bool,
+    /// The query groups by the whole primary key, so each group has one row.
+    pub primary_key_is_grouped: bool,
+}
+
+/// Where a COLLATE clause names an engine collation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollatePlace {
+    /// `CREATE INDEX i ON t (a COLLATE x)`.
+    IndexKey,
+    /// `UNIQUE (a COLLATE x)` or a PRIMARY KEY.
+    ConstraintKey,
+    /// An ORDER BY term of a set operation ([super::CompoundOrderByTerms::AnyArm]).
+    CompoundOrderBy,
+}
+
+/// Which query owns the column that a LIMIT or OFFSET names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCountColumn {
+    /// The query that has the LIMIT or OFFSET.
+    OfQuery,
+    /// Only an enclosing query.
+    OfEnclosingQuery,
+}
+
+/// The target columns of an INSERT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertTargets {
+    ColumnList,
+    /// No column list. Every writable column, in table order.
+    AllColumns,
+}
+
+/// SQLite's error for an INSERT whose value count differs from its column count.
+pub fn sqlite_insert_value_count_error(
+    table: &Table,
+    columns: usize,
+    values: usize,
+) -> crate::LimboError {
+    crate::LimboError::ParseError(format!(
+        "table {} has {columns} columns but {values} values were supplied",
+        table.legacy_name()
+    ))
+}
+
+/// A side of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSide {
+    Left,
+    Right,
 }

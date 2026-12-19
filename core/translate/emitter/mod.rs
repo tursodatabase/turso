@@ -9,8 +9,8 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bound_to_table, emit_constraint_values_output, emit_schema_condition_flag,
-        emit_stored_column, emit_table_column, translate_check_constraint_jumps,
+        bound_to_table, emit_schema_condition_flag, emit_stored_column, emit_table_column,
+        emit_typed_constraint_values_output, translate_check_constraint_jumps,
         translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
@@ -160,8 +160,7 @@ pub struct Resolver<'a> {
     /// operates as a side-channel since limbo rewrites the AST rather than
     /// redirecting column reads at codegen time.
     pub(super) register_columns: HashMap<usize, RegisterColumn>,
-    /// The planned subqueries that give one row, and the types of the result
-    /// columns of the planned IN subqueries.
+    /// The planned subqueries that return one row.
     pub(super) subqueries: Rc<PlannedSubqueries>,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
@@ -230,18 +229,18 @@ pub struct RegisterColumn {
 impl RegisterColumn {
     /// A column of the table being written, with its affinity, collation and
     /// type.
-    pub(super) fn table_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    pub(super) fn table_column(column: &Column, is_strict: bool) -> Self {
         Self {
             affinity: column.affinity(),
             collation: crate::translate::collate::column_collation(column),
-            column_type: column_type(column, is_strict, schema),
+            column_type: column_type(column, is_strict),
         }
     }
 
     /// NEW.x or OLD.x in a trigger. It has the collation and type of column x
     /// but, as in SQLite, no affinity unless x is the rowid alias.
     /// See https://www.sqlite.org/forum/forumpost/819f2d6627
-    pub(super) fn trigger_row_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    pub(super) fn trigger_row_column(column: &Column, is_strict: bool) -> Self {
         Self {
             affinity: if column.is_rowid_alias() {
                 Affinity::Integer
@@ -249,7 +248,7 @@ impl RegisterColumn {
                 Affinity::None
             },
             collation: crate::translate::collate::column_collation(column),
-            column_type: column_type(column, is_strict, schema),
+            column_type: column_type(column, is_strict),
         }
     }
 
@@ -262,20 +261,17 @@ impl RegisterColumn {
     }
 }
 
-/// The planned subqueries of a resolver: the ones that give one row, and the
-/// types of the result columns of the ones on the right of IN, each keyed by
-/// its internal ID. A forked resolver starts a new, empty layer on top of its
+/// The planned single-row subqueries of a resolver, by internal ID. A forked resolver
+/// starts a new, empty layer on top of its
 /// parent's layer instead of copying it: deeply nested subqueries fork
 /// thousands of times, and copying every entry on each fork made planning
 /// them quadratic. What a fork adds stays out of its parent, because a fork
 /// can compile a separate program (a trigger or a foreign key action) whose
-/// internal IDs repeat the parent's. A fork forks both kinds, so one layer
-/// holds both.
+/// internal IDs repeat the parent's.
 #[derive(Default)]
 pub(super) struct PlannedSubqueries {
     parent: Option<Rc<PlannedSubqueries>>,
     row_values: RefCell<HashMap<TableInternalId, Rc<RowValueSubquery>>>,
-    in_column_types: RefCell<HashMap<TableInternalId, Rc<Vec<ExprType>>>>,
 }
 
 impl PlannedSubqueries {
@@ -289,27 +285,15 @@ impl PlannedSubqueries {
             .insert(subquery_id, Rc::new(subquery));
     }
 
-    /// The subquery `subquery_id` that gives one row.
+    /// The single-row subquery `subquery_id`, from the nearest layer that has it.
     pub(super) fn row_value(&self, subquery_id: TableInternalId) -> Option<Rc<RowValueSubquery>> {
-        self.find(|layer| &layer.row_values, subquery_id)
-    }
-
-    pub(super) fn insert_in_column_types(
-        &self,
-        subquery_id: TableInternalId,
-        types: Vec<ExprType>,
-    ) {
-        self.in_column_types
-            .borrow_mut()
-            .insert(subquery_id, Rc::new(types));
-    }
-
-    /// The types of the result columns of the IN subquery `subquery_id`.
-    pub(super) fn in_column_types(
-        &self,
-        subquery_id: TableInternalId,
-    ) -> Option<Rc<Vec<ExprType>>> {
-        self.find(|layer| &layer.in_column_types, subquery_id)
+        let mut layer = self;
+        loop {
+            if let Some(entry) = layer.row_values.borrow().get(&subquery_id) {
+                return Some(entry.clone());
+            }
+            layer = layer.parent.as_deref()?;
+        }
     }
 
     fn fork(self: &Rc<Self>) -> Rc<Self> {
@@ -317,22 +301,6 @@ impl PlannedSubqueries {
             parent: Some(self.clone()),
             ..Self::default()
         })
-    }
-
-    /// The entry `subquery_id` of the map that `map` selects, from this layer
-    /// or the nearest parent layer that has it.
-    fn find<T>(
-        &self,
-        map: impl Fn(&Self) -> &RefCell<HashMap<TableInternalId, Rc<T>>>,
-        subquery_id: TableInternalId,
-    ) -> Option<Rc<T>> {
-        let mut layer = self;
-        loop {
-            if let Some(entry) = map(layer).borrow().get(&subquery_id) {
-                return Some(entry.clone());
-            }
-            layer = layer.parent.as_deref()?;
-        }
     }
 }
 
@@ -347,8 +315,7 @@ pub(super) struct RowValueSubqueryColumn {
     /// Lets comparisons follow SQLite's affinity rules, as in
     /// `(SELECT text_col FROM ...) > some_numeric_expr`.
     pub(super) affinity: Affinity,
-    /// The column's type, which decides custom-type operators: in
-    /// `d - (SELECT e FROM u)` with `e` a date, the result is a number of days.
+    /// The column's type, as `type_of` returns it for a read of the column.
     pub(super) expr_type: ExprType,
 }
 
@@ -401,21 +368,6 @@ impl SelfTableScope {
             .as_ref()
             .and_then(|affinities| affinities.get(column).copied())
     }
-
-    fn column_type_str(&self, column: usize) -> Option<String> {
-        match &self.context {
-            SelfTableContext::ForDML { table, .. } => {
-                table.columns().get(column).map(|c| c.ty_str.clone())
-            }
-            SelfTableContext::ForSelect {
-                table_ref_id,
-                referenced_tables,
-            } => referenced_tables
-                .find_table_by_internal_id(*table_ref_id)
-                .and_then(|(_, table_ref)| table_ref.columns().get(column))
-                .map(|c| c.ty_str.clone()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -430,7 +382,6 @@ impl Resolver<'static> {
             Box::leak(Box::new(RwLock::new(DatabaseCatalog::new()))),
             Box::leak(Box::new(crate::Qualifiers::default())),
             Box::leak(Box::new(SymbolTable::new())),
-            true,
             DoubleQuotedDml::Enabled,
             Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
@@ -464,7 +415,6 @@ impl<'a> Resolver<'a> {
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
-        enable_custom_types: bool,
         dqs_dml: DoubleQuotedDml,
         dialect: Arc<dyn crate::dialect::Dialect>,
         search_path: Option<&[String]>,
@@ -478,7 +428,6 @@ impl<'a> Resolver<'a> {
             attached_databases,
             qualifiers,
             symbol_table,
-            enable_custom_types,
             dialect,
             search_path,
         );
@@ -622,6 +571,21 @@ impl<'a> Resolver<'a> {
         fork
     }
 
+    /// Forks the resolver for an engine statement inside this one, such as the
+    /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The dialect does not resolve or type
+    /// it ([`StatementOrigin::is_engine`]).
+    pub(super) fn fork_for_internal_statement(&self) -> Resolver<'a> {
+        let catalog = self.catalog.for_internal_statement();
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
+        let mut fork = self.fork();
+        fork.catalog = catalog;
+        fork.role_is_not_superuser = false;
+        fork.row_security_role = RoleId::SUPERUSER;
+        fork.origin = StatementOrigin::InternalHelper;
+        fork.typing = typing;
+        fork
+    }
+
     /// Counts a SELECT until the binder leaves its scope.
     pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.fork_shared.query_nesting_depth.get();
@@ -636,27 +600,14 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// Forks the resolver for an internal statement about SQLite tables, such as the
-    /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The fork has no typer.
-    pub(super) fn fork_for_internal_statement(&self) -> Resolver<'a> {
-        let catalog = self.catalog.for_internal_statement();
-        let typing = crate::translate::typing::TyperHandle::start(&catalog);
-        let mut fork = self.fork();
-        fork.catalog = catalog;
-        fork.role_is_not_superuser = false;
-        fork.row_security_role = RoleId::SUPERUSER;
-        fork.origin = StatementOrigin::InternalHelper;
-        fork.typing = typing;
-        fork
-    }
-
     /// The outermost SELECT opens a scope but does not count as nesting.
     pub(super) fn remaining_query_depth(&self) -> usize {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
     }
 
-    pub(super) fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
-        self.catalog.require_custom_types(feature)
+    /// The error for an array, record or struct feature, which SQLite mode removed.
+    pub(super) fn refuse_removed_feature(&self, feature: &str) -> crate::LimboError {
+        crate::LimboError::ParseError(format!("{feature} are not supported in SQLite mode"))
     }
 
     pub(super) fn with_self_table_context<T>(
@@ -713,13 +664,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    pub(super) fn self_table_column_type_str(&self, column: usize) -> Option<String> {
-        self.self_table_scope
-            .borrow()
-            .as_ref()
-            .and_then(|scope| scope.column_type_str(column))
-    }
-
     /// A new trigger factory for the statement that this resolver compiles.
     /// A body compiles with a fork of this resolver (see
     /// [Self::fork_for_trigger_body]), so the statements of the body get their
@@ -767,14 +711,6 @@ impl<'a> Resolver<'a> {
         arg_count: usize,
     ) -> Result<Option<Func>, LimboError> {
         self.catalog.resolve_function(func_name, arg_count)
-    }
-
-    pub(super) fn resolve_function_id(
-        &self,
-        function: ast::FunctionId,
-        arg_count: usize,
-    ) -> Result<Func, LimboError> {
-        self.catalog.resolve_function_id(function, arg_count)
     }
 
     pub(crate) fn enable_expr_to_reg_cache(&mut self) {
@@ -2116,11 +2052,7 @@ pub(super) fn emit_limit_counter(
     resolver: &Resolver,
 ) -> Result<()> {
     match limit {
-        Expr::Literal(Literal::Numeric(n))
-        | Expr::TypedConst {
-            value: Literal::Numeric(n),
-            ..
-        } => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.add_comment(program.offset(), "LIMIT counter");
                 program.emit_insn(Insn::Integer {
@@ -2172,11 +2104,7 @@ pub(super) fn emit_offset_counter(
     resolver: &Resolver,
 ) -> Result<usize> {
     match offset {
-        Expr::Literal(Literal::Numeric(n))
-        | Expr::TypedConst {
-            value: Literal::Numeric(n),
-            ..
-        } => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.emit_insn(Insn::Integer {
                     value,
@@ -2635,7 +2563,7 @@ fn emit_check_constraint_bytecode(
                     if resolver.catalog.dialect.constraint_errors_show_values() {
                         let row_names: Vec<&str> =
                             column_mappings.iter().map(|(name, _)| *name).collect();
-                        emit_constraint_values_output(
+                        emit_typed_constraint_values_output(
                             program,
                             resolver,
                             &table,

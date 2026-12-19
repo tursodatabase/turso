@@ -373,7 +373,7 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_match" => Ok(Some(Func::Fts(FtsFunc::Match))),
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
-        // Test type functions (for custom type system testing)
+        // A test function that the SQLite dialect can still call.
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),
@@ -412,10 +412,6 @@ pub(crate) fn resolve_builtin_function_name(
         "record" => Ok(Some(Func::Scalar(ScalarFunc::Record))),
         // Struct/Union functions
         "struct_pack" => Ok(Some(Func::Scalar(ScalarFunc::StructPack))),
-        "struct_extract" => Ok(Some(Func::Scalar(ScalarFunc::StructExtractFunc))),
-        "union_value" => Ok(Some(Func::Scalar(ScalarFunc::UnionValueFunc))),
-        "union_tag" => Ok(Some(Func::Scalar(ScalarFunc::UnionTagFunc))),
-        "union_extract" => Ok(Some(Func::Scalar(ScalarFunc::UnionExtractFunc))),
         // Sequence functions
         "nextval" => Ok(Some(Func::Scalar(ScalarFunc::NextVal))),
         "currval" => Ok(Some(Func::Scalar(ScalarFunc::CurrVal))),
@@ -1163,11 +1159,7 @@ pub fn call_builtin_scalar(
                 args[1].get_value(),
             ))
         }
-        ScalarFunc::StructPack
-        | ScalarFunc::StructExtractFunc
-        | ScalarFunc::UnionValueFunc
-        | ScalarFunc::UnionTagFunc
-        | ScalarFunc::UnionExtractFunc => Err(LimboError::InternalError(format!(
+        ScalarFunc::StructPack => Err(LimboError::InternalError(format!(
             "{func} should be desugared to a dedicated instruction, not Function"
         ))),
     }
@@ -1175,6 +1167,8 @@ pub fn call_builtin_scalar(
 
 /// The stored form of a boolean: 1 or 0 for an integer or a text that is a
 /// boolean, and an error for another value.
+// FIXME(pg-engine-errors): the PostgreSQL frontend picks the SQLSTATE from this text.
+// A typed error, with the text written by the dialect, replaces it.
 fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,

@@ -101,7 +101,8 @@ impl StmtClass {
             | Stmt::DropType { .. }
             | Stmt::DropDomain { .. }
             | Stmt::DropSequence { .. }
-            | Stmt::AlterSequenceOwnedBy { .. } => Some(Self::Schema),
+            | Stmt::AlterSequenceOwnedBy { .. }
+            | Stmt::DialectCatalog { .. } => Some(Self::Schema),
             Stmt::Analyze { .. }
             | Stmt::Attach { .. }
             | Stmt::Begin { .. }

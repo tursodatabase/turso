@@ -448,7 +448,6 @@ impl MaintenanceCompiler<'_> {
             connection.attached_databases(),
             qualifiers,
             syms,
-            connection.experimental_custom_types_enabled(),
             connection.get_dqs_dml().into(),
             connection.dialect().get_internal_dialect(),
             None,

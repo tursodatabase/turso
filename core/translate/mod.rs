@@ -44,7 +44,7 @@ pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
 mod stmt_journal;
-mod stored_names;
+pub(crate) mod stored_names;
 mod subprogram;
 mod subquery;
 mod transaction;
@@ -297,10 +297,7 @@ impl Connection {
         let syms = self.syms.read();
         let qualifiers = self.qualifiers(&schema);
         let AnalyzedStatement {
-            stmt,
-            resolver,
-            parameters,
-            ..
+            stmt, parameters, ..
         } = analyze_top_level(
             &schema,
             self,
@@ -310,30 +307,25 @@ impl Connection {
             QueryMode::Normal,
             crate::statement::StatementOrigin::Root,
         )?;
-        let returning = |output: &subquery::BoundReturning, tables: &plan::TableReferences| {
-            output
-                .columns
+        // A typer types each result column when binding completes the list. Untyped
+        // statements have no types.
+        let types = |columns: &[plan::ResultSetColumn]| -> Vec<Option<ast::DialectType>> {
+            columns
                 .iter()
-                .map(|column| expr::expr_dialect_type(&column.expr, Some(tables), &resolver))
+                .map(|column| column.value_type.map(|value_type| value_type.ty))
                 .collect()
         };
-        let columns = match stmt {
+        let columns = match &stmt {
             Statement::Query(BoundStatement::Select(query)) => {
-                plan::query_dialect_column_types(&query.plan, &resolver)?
-                    .into_iter()
-                    .collect()
+                types(plan::naming_select(&query.plan).0)
             }
-            Statement::Query(BoundStatement::Insert(insert)) => {
-                returning(&insert.returning, &insert.table_references)
-            }
+            Statement::Query(BoundStatement::Insert(insert)) => types(&insert.returning.columns),
             Statement::Query(BoundStatement::Update(update)) => update
                 .returning
                 .as_ref()
-                .map(|(tables, output)| returning(output, tables))
+                .map(|(_, output)| types(&output.columns))
                 .unwrap_or_default(),
-            Statement::Query(BoundStatement::Delete(delete)) => {
-                returning(&delete.returning, &delete.tables)
-            }
+            Statement::Query(BoundStatement::Delete(delete)) => types(&delete.returning.columns),
             Statement::Other { .. } => bail_parse_error!("expected a query"),
         };
         Ok((columns, parameters.count()))
@@ -444,7 +436,6 @@ fn new_resolver<'a>(
         connection.attached_databases(),
         qualifiers,
         syms,
-        connection.experimental_custom_types_enabled(),
         connection.get_dqs_dml().into(),
         if is_engine_statement {
             connection.dialect().get_internal_dialect()
@@ -557,7 +548,7 @@ fn translate_inner(
     // Subqueries are numbered per program, and a trigger body or foreign-key
     // action is compiled into a program of its own with the resolver of the
     // statement that fires it. So the same number can name a subquery of
-    // each, and the statement's row-value and IN subqueries are set aside while
+    // each, and the statement's row-value subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
     // resolver of each other statement is new and has nothing to set aside,
     // and a set-aside for it allocates an empty layer for each prepare.
@@ -620,6 +611,7 @@ fn analyze_statement(
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreateFunction { .. }
             | ast::Stmt::DropFunction { .. }
+            | ast::Stmt::DialectCatalog { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -761,13 +753,6 @@ fn translate_statement(
                         resolver,
                     )
                 };
-            }
-            if connection.experimental_custom_types_enabled() {
-                program.result_column_types = Some(result_column_types::result_column_types(
-                    &program.result_columns,
-                    &program.table_references,
-                    resolver,
-                ));
             }
         }
     }
@@ -925,13 +910,10 @@ fn translate_other_statement(
 ) -> Result<()> {
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
-            translate_alter_table(alter, resolver, program, connection, input)?;
+            translate_alter_table(alter, resolver, program, connection, input, stored_names)?;
         }
-        ast::Stmt::AlterType { type_name, body } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
+        ast::Stmt::AlterType { .. } => {
+            bail_parse_error!("Custom types are not supported in SQLite mode");
         }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
@@ -953,7 +935,7 @@ fn translate_other_statement(
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
         ast::Stmt::CreateIndex { .. } => {
-            translate_create_index(program, connection, resolver, *stmt)?;
+            translate_create_index(program, connection, resolver, *stmt, input)?;
         }
         ast::Stmt::CreateTable {
             temporary,
@@ -1084,72 +1066,14 @@ fn translate_other_statement(
         } => user_function::translate_drop_function(
             if_exists, &functions, resolver, program, connection,
         )?,
-        ast::Stmt::CreateType {
-            if_not_exists,
-            type_name,
-            body,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_create_type(
-                &type_name,
-                &body,
-                if_not_exists,
-                resolver,
-                connection,
-                program,
-            )?
+        ast::Stmt::DialectCatalog { sql } => {
+            user_function::translate_dialect_catalog(&sql, resolver, program, connection)?
         }
-        ast::Stmt::CreateDomain {
-            if_not_exists,
-            domain_name,
-            base_type,
-            default,
-            not_null,
-            constraints,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_create_domain(
-                &domain_name,
-                &base_type,
-                not_null,
-                &constraints,
-                default,
-                if_not_exists,
-                resolver,
-                connection,
-                program,
-            )?
-        }
-        ast::Stmt::DropType {
-            if_exists,
-            type_name,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_drop_type(
-                &type_name, if_exists, false, resolver, connection, program,
-            )?
-        }
-        ast::Stmt::DropDomain {
-            if_exists,
-            domain_name,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_drop_type(
-                &domain_name,
-                if_exists,
-                true,
-                resolver,
-                connection,
-                program,
-            )?
+        ast::Stmt::CreateType { .. }
+        | ast::Stmt::CreateDomain { .. }
+        | ast::Stmt::DropType { .. }
+        | ast::Stmt::DropDomain { .. } => {
+            bail_parse_error!("Custom types are not supported in SQLite mode");
         }
         ast::Stmt::Pragma { .. } => {
             bail_parse_error!("PRAGMA statement cannot be evaluated in a nested context")
@@ -1217,7 +1141,7 @@ fn translate_other_statement(
             schema::translate_drop_schema(&name, resolver, connection, program)?;
         }
         ast::Stmt::CreatePolicy(policy) => {
-            row_security::translate_create_policy(&policy, resolver, program, connection)?;
+            row_security::translate_create_policy(&policy, input, resolver, program, connection)?;
         }
         ast::Stmt::DropPolicy {
             if_exists,
@@ -1264,6 +1188,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Grant(_) => "grant",
         ast::Stmt::CreateFunction { .. } => "create_function",
         ast::Stmt::DropFunction { .. } => "drop_function",
+        ast::Stmt::DialectCatalog { .. } => "dialect_catalog",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",

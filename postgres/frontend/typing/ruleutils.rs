@@ -15,7 +15,7 @@ use crate::typing::typer::Typer;
 impl Typer {
     /// Port of `generate_function_name` for a call without named arguments.
     /// - `has_variadic`: the call wrote VARIADIC.
-    fn generate_function_name(
+    pub(crate) fn generate_function_name(
         &self,
         funcid: Oid,
         argtypes: &[Oid],
@@ -53,7 +53,12 @@ impl Typer {
     }
 
     /// Port of `generate_operator_name`. `arg1` is 0 for a prefix operator.
-    fn generate_operator_name(&self, operid: Oid, arg1: Oid, arg2: Oid) -> Result<String> {
+    pub(crate) fn generate_operator_name(
+        &self,
+        operid: Oid,
+        arg1: Oid,
+        arg2: Oid,
+    ) -> Result<String> {
         let operform = self.operator_row(operid)?;
         let oprname = QualifiedName::unqualified(&operform.oprname);
         let found = match operform.oprkind {
@@ -78,7 +83,7 @@ impl Typer {
     }
 
     /// Port of `generate_collation_name`.
-    fn generate_collation_name(&self, collid: Oid) -> Result<String> {
+    pub(crate) fn generate_collation_name(&self, collid: Oid) -> Result<String> {
         let collform = self.catalog.collation_by_oid(collid).ok_or_else(|| {
             Error::internal(format!("cache lookup failed for collation {collid}"))
         })?;
@@ -118,17 +123,17 @@ impl Typer {
     }
 
     /// `get_typcollation`, for the printer of a constant.
-    fn type_collation(&self, typid: Oid) -> Oid {
+    pub(crate) fn type_collation(&self, typid: Oid) -> Oid {
         self.get_typcollation(typid)
     }
 
     /// `get_base_element_type`, for the printer of `x op ANY (array)`.
-    fn base_element_type(&self, typid: Oid) -> Oid {
+    pub(crate) fn base_element_type(&self, typid: Oid) -> Oid {
         self.get_base_element_type(typid)
     }
 
     /// Returns the name and schema oid of the function `funcid`.
-    fn function_name(&self, funcid: Oid) -> Result<(String, Oid)> {
+    pub(crate) fn function_name(&self, funcid: Oid) -> Result<(String, Oid)> {
         let row = self.proc_row(funcid)?;
         Ok((row.proname.into_owned(), row.pronamespace))
     }

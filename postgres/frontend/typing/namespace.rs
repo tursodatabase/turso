@@ -20,7 +20,7 @@ impl SearchPath {
     /// Builds the path from the `search_path` setting. Puts pg_catalog first when the
     /// setting does not name it, as PostgreSQL does. Example: with `search_path = app`,
     /// `lower('A')` calls `pg_catalog.lower` even when `app.lower(text)` exists.
-    pub(super) fn new(schemas: &[Oid]) -> Self {
+    pub(crate) fn new(schemas: &[Oid]) -> Self {
         let mut path = Vec::with_capacity(schemas.len() + 1);
         if !schemas.contains(&PG_CATALOG_NAMESPACE) {
             path.push(PG_CATALOG_NAMESPACE);
@@ -29,7 +29,7 @@ impl SearchPath {
         Self(path)
     }
 
-    pub(super) fn schemas(&self) -> &[Oid] {
+    pub(crate) fn schemas(&self) -> &[Oid] {
         &self.0
     }
 
@@ -235,7 +235,7 @@ pub(super) fn funcname_get_candidates(
 impl crate::typing::typer::Typer {
     /// `FuncnameGetCandidates` for a qualified or unqualified name. `nargs` None matches any
     /// count. With `missing_ok`, a missing schema returns no candidates.
-    fn funcname_get_candidates(
+    pub(crate) fn funcname_get_candidates(
         &self,
         schema: Option<&str>,
         name: &str,
@@ -270,7 +270,7 @@ impl crate::typing::typer::Typer {
 
     /// The candidates of a call with `nargs` arguments, in the form that func_get_detail uses.
     /// Each is the argument types for the call, and whether it expands VARIADIC.
-    fn call_candidates(
+    pub(crate) fn call_candidates(
         &self,
         schema: &str,
         name: &str,
@@ -296,7 +296,7 @@ impl crate::typing::typer::Typer {
             .collect())
     }
 
-    fn search_path(&self) -> &SearchPath {
+    pub(crate) fn search_path(&self) -> &SearchPath {
         &self.path
     }
 }
@@ -402,20 +402,7 @@ pub(super) fn type_of_namespace(
     typname: &str,
     namespace: Oid,
 ) -> Result<Option<Oid>> {
-    if let Some(typoid) = catalog.type_by_name(typname, namespace) {
-        return Ok(Some(typoid));
-    }
-    // FIXME(pg-rowtype): PostgreSQL makes a row type for each table and view, so a table
-    // name is also a type name. Turso has none. Row types in pg_type replace this refusal.
-    let array_of = typname.strip_prefix('_');
-    if catalog.relation_lacks_row_type(typname, namespace)
-        || array_of.is_some_and(|relname| catalog.relation_lacks_row_type(relname, namespace))
-    {
-        return Err(Error::unsupported(format!(
-            "the row type of the relation \"{typname}\" is not supported"
-        )));
-    }
-    Ok(None)
+    Ok(catalog.type_by_name(typname, namespace))
 }
 
 /// Port of `TypeIsVisible`.

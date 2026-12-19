@@ -10,7 +10,7 @@ use crate::ast::{self, Expr, Over, TableInternalId};
 use crate::dialect::ClauseKind;
 use crate::translate::bind::BindContext;
 use crate::translate::plan::BitSet;
-use crate::translate::plan::{Window, WindowFunction};
+use crate::translate::plan::{JoinedTable, OuterQueryReference, Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
     expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Valid ways to refer to the rowid of a btree table.
-pub(crate) const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
+pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
 /// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
 /// an equivalent call is there, as SQLite's analyzeAggregate adds it to the
@@ -1340,6 +1340,8 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
 }
 
 pub(super) fn parse_row_id<F>(
+    dialect: &dyn crate::Dialect,
+    rules: &dyn crate::schema::ident::IdentRules,
     column_name: &str,
     table_id: TableInternalId,
     fn_check: F,
@@ -1347,10 +1349,7 @@ pub(super) fn parse_row_id<F>(
 where
     F: FnOnce() -> bool,
 {
-    if ROWID_STRS
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(column_name))
-    {
+    if names_row_id(dialect, rules, column_name) {
         if fn_check() {
             crate::bail_parse_error!("ROWID is ambiguous");
         }
@@ -1363,15 +1362,31 @@ where
     Ok(None)
 }
 
+/// Whether `name` reads the rowid of a table that has no column with that name.
+pub(super) fn names_row_id(
+    dialect: &dyn crate::Dialect,
+    rules: &dyn crate::schema::ident::IdentRules,
+    name: &str,
+) -> bool {
+    dialect
+        .row_id_names()
+        .iter()
+        .any(|row_id_name| crate::schema::ident::same(rules, row_id_name, name))
+}
+
 #[allow(clippy::type_complexity)]
 #[turso_macros::trace_stack]
+/// Binds the LIMIT and OFFSET of a query. `tables` are the query's FROM tables and the
+/// enclosing tables it can read.
 pub(super) fn parse_limit(
     mut limit: Limit,
+    tables: (&[JoinedTable], &[OuterQueryReference]),
     scope: &BindScope,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
+    let query_scope = scope;
     // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
     // subquery in them can read the CTEs of the query.
     let scope = BindScope {
@@ -1389,7 +1404,75 @@ pub(super) fn parse_limit(
             ),
             ..scope
         };
-        bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)?;
+        // A failed bind can leave the expression half bound, so the check below binds a
+        // copy as written.
+        let written = expr.clone();
+        if let Err(error) =
+            bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)
+        {
+            resolver
+                .catalog
+                .dialect
+                .checks()
+                .check_row_count_column(clause, &mut || {
+                    row_count_column(
+                        &written,
+                        tables,
+                        &scope,
+                        query_scope,
+                        resolver,
+                        binder,
+                        connection,
+                    )
+                })?;
+            return Err(error);
+        }
     }
     Ok((Some(limit.expr), limit.offset))
+}
+
+/// Binds a copy of a LIMIT or OFFSET with the query's tables, then also with the enclosing
+/// tables, and returns which query owns the column it names, or the second bind's error.
+/// Example: PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
+fn row_count_column(
+    written: &Expr,
+    (joined_tables, outer_query_refs): (&[JoinedTable], &[OuterQueryReference]),
+    scope: &BindScope,
+    query_scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<crate::dialect::RowCountColumn> {
+    let query = crate::translate::expr::QueryBindContext::default();
+    let scope = BindScope {
+        query: Some(&query),
+        ..*scope
+    };
+    let mut own_tables = TableReferences::new(joined_tables.to_vec(), vec![]);
+    if bind_names_and_subqueries(
+        &mut written.clone(),
+        Some(&mut own_tables),
+        &scope,
+        resolver,
+        binder,
+        connection,
+    )
+    .is_ok()
+    {
+        return Ok(crate::dialect::RowCountColumn::OfQuery);
+    }
+    let mut all_tables = TableReferences::new(joined_tables.to_vec(), outer_query_refs.to_vec());
+    let scope = BindScope {
+        parent: query_scope.parent,
+        ..scope
+    };
+    bind_names_and_subqueries(
+        &mut written.clone(),
+        Some(&mut all_tables),
+        &scope,
+        resolver,
+        binder,
+        connection,
+    )?;
+    Ok(crate::dialect::RowCountColumn::OfEnclosingQuery)
 }

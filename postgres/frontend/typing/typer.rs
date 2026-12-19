@@ -28,7 +28,7 @@ pub(crate) struct Typer {
 }
 
 impl Typer {
-    pub(super) fn new(
+    pub(crate) fn new(
         catalog: Arc<dyn Catalog>,
         env: Arc<dyn Environment>,
         path: SearchPath,
@@ -36,7 +36,7 @@ impl Typer {
         Self { catalog, env, path }
     }
 
-    fn searching(&self, path: SearchPath) -> Self {
+    pub(crate) fn searching(&self, path: SearchPath) -> Self {
         Self {
             path,
             ..self.clone()
@@ -44,12 +44,12 @@ impl Typer {
     }
 
     /// Port of `TypeIsVisible`.
-    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
+    pub(crate) fn type_is_visible(&self, typid: Oid) -> Result<bool> {
         crate::typing::namespace::type_is_visible(&*self.catalog, &self.path, typid)
     }
 
     /// Returns the typer for one statement.
-    pub(super) fn statement(&self) -> StatementTyper {
+    pub(crate) fn statement(&self) -> StatementTyper {
         StatementTyper {
             typer: self.clone(),
             params: Params { types: Vec::new() },

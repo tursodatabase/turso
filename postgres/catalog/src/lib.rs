@@ -73,11 +73,12 @@ pub use text_out::push_array;
 /// The oid of the schema pg_catalog in `pg_namespace`.
 pub const PG_CATALOG_NAMESPACE: Oid = 11;
 
-/// The oid of the built-in row of `pg_database` that the ports read for the
-/// database of a session (`MyDatabaseId` of PostgreSQL). It is the row of
-/// `postgres`, the database that `initdb` makes for connections. The table
-/// `pg_database` of the frontend does not show this row: it shows a row of
-/// its own, with another oid and another locale.
+/// The PostgreSQL release of the catalog files in `upstream/`. Clients such as psql choose
+/// their catalog queries by the server version, so the server reports this one.
+pub const PG_VERSION: &str = "18.4";
+
+/// The `pg_database` oid of the session's database. A tursopg file holds one database:
+/// the built-in `postgres` row, renamed to the database's name.
 pub const MY_DATABASE_ID: Oid = 5;
 
 impl PgType {
@@ -96,6 +97,14 @@ impl PgType {
         });
         INDEX.get(&namespace)?.get(name).copied()
     }
+}
+
+/// The SQL body text of a built-in function. None when it has no `prosqlbody`.
+pub fn sql_body_text(function: Oid) -> Option<&'static str> {
+    PG_PROC_SQL_BODIES
+        .binary_search_by_key(&function, |(oid, _)| *oid)
+        .ok()
+        .map(|position| PG_PROC_SQL_BODIES[position].1)
 }
 
 /// Whether the object with the oid `oid` in the catalog with the oid
@@ -159,6 +168,15 @@ mod tests {
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
+    }
+
+    #[test]
+    fn the_version_is_the_release_of_the_upstream_files() {
+        let tag = include_str!("../upstream/VERSION")
+            .lines()
+            .find_map(|line| line.strip_prefix("tag: REL_"))
+            .expect("upstream/VERSION names the tag");
+        assert_eq!(PG_VERSION, tag.replace('_', "."));
     }
 
     #[test]

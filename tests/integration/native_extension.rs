@@ -1440,7 +1440,7 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
     ))
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     schema
         .handle_schema_row(
             "table",
@@ -1500,7 +1500,11 @@ fn c_module_creation_converts_core_arguments_at_the_callback() {
                 );
                 if valid {
                     let table = result.unwrap();
-                    let mut cursor = table.open(conn.clone()).unwrap();
+                    let mut cursor = table
+                        .open(conn.clone(), || -> turso_core::dialect::StatementTimes {
+                            unreachable!("a module of an extension does not read the times")
+                        })
+                        .unwrap();
                     assert!(matches!(
                         cursor.filter(0, None, &mut []).unwrap(),
                         IOResult::Done(true)

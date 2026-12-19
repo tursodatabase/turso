@@ -11,6 +11,7 @@
 // contract (the outer `Statement::step()` must return
 // `StepResult::IO` rather than blocking).
 
+use crate::dialect::StoredTable;
 use crate::dialect::{
     AccessStatement, CatalogCmd, CmdContext, CmdOrigin, CreateSequence, DropSequence, NewOwner,
     OwnerColumn,
@@ -127,12 +128,14 @@ fn emit_sequence_initial_row(
     let sql = sequence_backing_table_sql(seq_name);
 
     // Open the newly-created table by its root page register and insert the initial row.
-    let seq_btree = Arc::new(BTreeTable::from_stored_sql(
-        resolver.catalog.dialect.as_ref(),
-        &sql,
-        0,
-        false,
-    )?);
+    // This is a SQLite table, so the dialect reads its SQL with engine types.
+    let seq_btree = Arc::new(resolver.with_schema(database_id, |schema| {
+        resolver
+            .catalog
+            .dialect
+            .parse_table_sql(schema, &sql, 0)
+            .map(StoredTable::into_table)
+    })?);
     let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,
@@ -1161,10 +1164,11 @@ pub(super) fn translate_create_sequence(
         && normalized_name.starts_with(MANGLED_NAME_PREFIX)
         && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            seq_name.name.as_str()
-        );
+        resolver
+            .catalog
+            .dialect
+            .checks()
+            .check_reserved_object_name(seq_name.name.as_str())?;
     }
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_name, if_not_exists)? {
@@ -1178,6 +1182,7 @@ pub(super) fn translate_create_sequence(
         if if_not_exists {
             return Ok(());
         }
+        // FIXME(pg-engine-errors): 42P07 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{}\" already exists", normalized_name);
     }
 
@@ -1324,6 +1329,7 @@ pub(super) fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
     };
     if let Some(usage) = schema::find_object_using_sequence(
@@ -1356,6 +1362,7 @@ pub(super) fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
     }
 
@@ -1454,9 +1461,11 @@ pub(super) fn translate_alter_sequence_owned_by(
 ) -> Result<()> {
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{normalized_name}\" does not exist");
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
+        // FIXME(pg-engine-errors): 0A000 comes from this text. Return NotSupported instead.
         bail_parse_error!("cannot change ownership of identity sequence");
     }
     let owner_column = match owner {
@@ -1472,6 +1481,8 @@ pub(super) fn translate_alter_sequence_owned_by(
                 })
             });
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
+                // FIXME(pg-engine-errors): 42P01 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!("relation \"{normalized_table}\" does not exist");
             };
             if table_namespace.database_id != namespace.database_id
@@ -1483,6 +1494,8 @@ pub(super) fn translate_alter_sequence_owned_by(
                 .get_column(column.as_str())
                 .map(|(_, column)| column.name.clone())
             else {
+                // FIXME(pg-engine-errors): 42703 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!(
                     "column \"{}\" of relation \"{normalized_table}\" does not exist",
                     column.as_str()
@@ -1497,6 +1510,8 @@ pub(super) fn translate_alter_sequence_owned_by(
                     )
                 });
             if sequence_owner.is_some() && table_owner.is_some() && sequence_owner != table_owner {
+                // FIXME(pg-engine-errors): 55000 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!("sequence must have same owner as table it is linked to");
             }
             Some(OwnerColumn {
@@ -1583,20 +1598,24 @@ pub(super) fn sequence_called_by(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
-    // FIXME(pg-catalog): the typer doesn't type function calls yet, so this
-    // never sees a typed nextval, currval or setval. When it does, it must
-    // leave them untyped or this must match their pg_proc ids, or the
-    // dependency on the sequence is lost.
+    // The expression is untyped (as written or stored), so find the sequence by the
+    // function name and the dialect's reading of the first argument.
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };
     if !is_sequence_function(name.as_str()) {
         return None;
     }
-    let ast::Expr::Literal(ast::Literal::String(text)) = args.first()?.as_ref() else {
-        return None;
-    };
-    resolve_sequence_name(&crate::util::dequote(text), resolver)
+    let dialect = &resolver.catalog.dialect;
+    match dialect.sequence_named_by(args.first()?)? {
+        crate::dialect::SequenceArgument::Name(text) => {
+            resolve_sequence_name(&crate::util::dequote(text), resolver)
+        }
+        // A typed constant such as `'s'::regclass`. The typer finds its sequence.
+        crate::dialect::SequenceArgument::Value(value) => {
+            resolver.catalog.typer().sequence_of(&value).ok()
+        }
+    }
 }
 
 pub(super) fn is_sequence_function(name: &str) -> bool {

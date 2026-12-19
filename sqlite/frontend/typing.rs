@@ -21,7 +21,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Cast {
             type_name: Some(type_name),
             ..
-        } => cast_type(type_name, typer.schema()),
+        } => cast_type(type_name),
         ast::Expr::Unary(op, inner) => match op {
             ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
             ast::UnaryOperator::BitwiseNot => ExprType::Builtin(BuiltinType::Integer),
@@ -43,9 +43,6 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             typer,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, typer),
-        ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => {
-            unreachable!("SQLite does not construct typed nodes")
-        }
         ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
             unreachable!("SQLite does not construct typed or unresolved nodes")
         }
@@ -125,8 +122,8 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             ..
         } => ExprType::RowValue,
         ast::Expr::Collate(..) => unreachable!("without_wrappers looks through COLLATE"),
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        ast::Expr::Array { .. } => {
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     }
 }
@@ -216,7 +213,6 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
         Func::Scalar(ScalarFunc::StringToArray) => {
             ExprType::array(ExprType::Builtin(BuiltinType::Text), 1)
         }
-        Func::Scalar(ScalarFunc::Record) => typer.record_type(args),
         Func::Agg(AggFunc::ArrayAgg) => ExprType::array(
             args.first()
                 .map_or(ExprType::Builtin(BuiltinType::Any), |arg| {
@@ -242,7 +238,6 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
     match result_type {
         ResultType::Declared(return_type) => declared_return_type(return_type, args, typer),
         ResultType::FirstArgument => first_argument().unwrap_or(any),
-        ResultType::Argument(index) => args.get(index).map_or(any, |arg| typer.type_of(arg)),
         ResultType::OneOfTheArguments => common_type(args.iter().map(|arg| arg.as_ref()), typer),
         ResultType::OneOfTheIifValues => {
             common_type(iif_values(args).map(|arg| arg.as_ref()), typer)
@@ -336,11 +331,7 @@ fn declared_return_type(
 /// that a decimal written in the statement mixed with an integer stays a
 /// decimal. String literals count as text. Any other mix is `Any`.
 fn common_type<'e>(exprs: impl Iterator<Item = &'e ast::Expr>, typer: &ExprTyper) -> ExprType {
-    let exprs: Vec<&ast::Expr> = exprs.collect();
-    if let Some(ty) = typer.chosen_common_type(&exprs) {
-        return ty;
-    }
-    common_of_types(exprs.into_iter().map(|expr| typer.type_of(expr)))
+    common_of_types(exprs.map(|expr| typer.type_of(expr)))
 }
 
 fn common_of_types(types: impl Iterator<Item = ExprType>) -> ExprType {
@@ -378,10 +369,8 @@ fn common_element_type(a: ExprType, b: ExprType) -> ExprType {
 fn common_scalar_type(a: ExprType, b: ExprType) -> ExprType {
     use BuiltinType::{Decimal, Integer, Numeric, Real, Text};
     match (a, b) {
-        (ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }, _)
-        | (_, ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }) => {
-            ExprType::Unknown
-        }
+        (ExprType::Unknown | ExprType::RowValue, _)
+        | (_, ExprType::Unknown | ExprType::RowValue) => ExprType::Unknown,
         (ExprType::NotKnownYet, _) | (_, ExprType::NotKnownYet) => ExprType::NotKnownYet,
         (ExprType::Untyped, ExprType::Untyped) => ExprType::Untyped,
         (
@@ -432,10 +421,7 @@ fn arithmetic_type(lhs: &ExprType, rhs: &ExprType) -> ExprType {
     let has_no_number_type = |ty: &ExprType| {
         matches!(
             ty,
-            ExprType::Array { .. }
-                | ExprType::RowValue
-                | ExprType::Record { .. }
-                | ExprType::Unknown
+            ExprType::Array { .. } | ExprType::RowValue | ExprType::Unknown
         )
     };
     if has_no_number_type(lhs) || has_no_number_type(rhs) {

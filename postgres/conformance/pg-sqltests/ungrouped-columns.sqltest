@@ -1,0 +1,454 @@
+# A query that groups its rows reads a column only through a GROUP BY
+# expression or inside an aggregate (check_ungrouped_columns of
+# PostgreSQL). The expected answers come from PostgreSQL 18.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE g (a int4, b int4, c text);
+    INSERT INTO g VALUES (1, 2, 'x'), (1, 3, 'y');
+}
+
+@setup rows
+test select-list-column-not-in-group-by-errors {
+    SELECT a, b FROM g GROUP BY a;
+}
+@sqlstate 42803
+expect error {
+    column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test order-by-column-not-in-group-by-errors {
+    SELECT a FROM g GROUP BY a ORDER BY b;
+}
+@sqlstate 42803
+expect error {
+    column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test having-column-not-in-group-by-errors {
+    SELECT a, count(*) FROM g GROUP BY a HAVING b > 1;
+}
+@sqlstate 42803
+expect error {
+    column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test column-of-a-grouped-expression-errors {
+    SELECT a FROM g GROUP BY a + 1;
+}
+@sqlstate 42803
+expect error {
+    column "g.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test column-next-to-an-aggregate-without-group-by-errors {
+    SELECT b, count(*) FROM g;
+}
+@sqlstate 42803
+expect error {
+    column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test order-by-column-of-an-aggregate-query-errors {
+    SELECT count(*) FROM g ORDER BY a;
+}
+@sqlstate 42803
+expect error {
+    column "g.a" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test column-of-a-table-alias-errors {
+    SELECT x.a, x.b FROM g AS x GROUP BY x.a;
+}
+@sqlstate 42803
+expect error {
+    column "x.b" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test result-alias-in-group-by-groups-its-column {
+    SELECT a AS z, b FROM g GROUP BY z;
+}
+@sqlstate 42803
+expect error {
+    column "g.b" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test subquery-reads-an-ungrouped-column-of-the-outer-query-errors {
+    SELECT a, (SELECT b) FROM g GROUP BY a;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-with-the-text-of-a-group-by-subquery {
+    SELECT (SELECT b) + 1 AS k, count(*) FROM g GROUP BY (SELECT b) ORDER BY k;
+}
+expect {
+    3|1
+    4|1
+}
+
+@setup rows
+test subquery-that-is-part-of-a-group-by-expression-errors {
+    SELECT (SELECT b), count(*) FROM g GROUP BY (SELECT b) + 1;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test grouped-expression-and-aggregate-are-accepted {
+    SELECT b + 1, count(*) FROM g GROUP BY b + 1 ORDER BY b + 1;
+}
+expect {
+    3|1
+    4|1
+}
+
+@setup rows
+test subquery-reads-a-grouped-column-of-the-outer-query {
+    SELECT a, (SELECT a), (SELECT max(b)) FROM g GROUP BY a;
+}
+expect {
+    1|1|3
+}
+
+@setup rows
+test where-subquery-reads-an-ungrouped-column {
+    SELECT a FROM g WHERE b IN (SELECT b) GROUP BY a;
+}
+expect {
+    1
+}
+
+@setup rows
+test group-by-column-number {
+    SELECT a FROM g GROUP BY 1;
+}
+expect {
+    1
+}
+
+# PostgreSQL accepts the column, because the query groups by the primary
+# key of its table. tursopg does not record the dependency of a query on the
+# primary key, so it refuses the column.
+@compat-gap "syntax:functional dependency on a primary key"
+test column-of-a-table-grouped-by-its-primary-key {
+    CREATE TABLE p (id int4 PRIMARY KEY, v text);
+    INSERT INTO p VALUES (1, 'q');
+    SELECT id, v FROM p GROUP BY id;
+}
+expect {
+    1|q
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+test aggregate-with-distinct-and-an-order-by-that-is-no-argument-errors {
+    SELECT array_agg(DISTINCT a ORDER BY b) FROM g;
+}
+@sqlstate 42P10
+expect error {
+    in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list
+}
+
+@setup rows
+test aggregate-with-distinct-and-an-order-by-of-its-argument {
+    SELECT array_agg(DISTINCT a ORDER BY a DESC), array_agg(DISTINCT a + 1 ORDER BY a + 1) FROM g;
+}
+expect {
+    {1}|{2}
+}
+
+# A list in parentheses without ROW in GROUP BY is a list of items, not a
+# row value (flatten_grouping_sets of PostgreSQL), also when it is nested.
+@setup rows
+test group-by-a-list-in-parentheses-groups-by-each-item {
+    INSERT INTO g VALUES (1, 2, 'z');
+    SELECT a, b, count(*) FROM g GROUP BY (a, b) ORDER BY a, b;
+    SELECT a, b, count(*) FROM g GROUP BY ((a), (b)) ORDER BY a, b;
+    SELECT a, b, count(*) FROM g GROUP BY ((a, b)) ORDER BY a, b;
+}
+expect {
+    1|2|2
+    1|3|1
+    1|2|2
+    1|3|1
+    1|2|2
+    1|3|1
+}
+
+@setup rows
+test group-by-a-list-in-parentheses-does-not-group-by-other-columns {
+    SELECT a, c FROM g GROUP BY (a, b);
+}
+@sqlstate 42803
+expect error {
+    column "g.c" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+# FIXME(pg-grouping-sets): tursopg refuses ROLLUP, CUBE, GROUPING SETS and
+# GROUPING() with 0A000.
+@compat-gap "syntax:grouping-sets"
+test rollup-adds-a-row-for-the-total {
+    SELECT a, sum(b) FROM (VALUES (1, 2), (1, 3), (2, 5)) AS t (a, b) GROUP BY ROLLUP (a) ORDER BY a;
+}
+expect {
+    1|5
+    2|5
+    |10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ROLLUP is not supported
+}
+
+@compat-gap "syntax:grouping-sets"
+test grouping-sets-with-grouping {
+    SELECT a, b, GROUPING(a, b) FROM (VALUES (1, 2)) AS t (a, b) GROUP BY GROUPING SETS ((a), (b)) ORDER BY 3;
+}
+expect {
+    1||1
+    |2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    GROUPING\(\) is not supported
+}
+
+# A subquery that calls an aggregate of the outer query makes the outer query
+# a query that groups its rows. PostgreSQL then looks for the columns of the
+# outer query in each subquery (check_ungrouped_columns_walker goes into a
+# subquery with sublevels_up). Only an aggregate of the outer query hides a
+# column there.
+
+@setup rows
+test subquery-reads-an-ungrouped-column-next-to-an-aggregate-of-the-outer-query-errors {
+    SELECT (SELECT b + max(a)) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+test subquery-adds-an-ungrouped-interval-to-an-aggregate-of-the-outer-query-errors {
+    CREATE TABLE ty (c_interval interval, c_date date, c_time time);
+    INSERT INTO ty VALUES ('1 day', '2024-02-29', '10:00');
+    SELECT (SELECT c_interval + max(DISTINCT c_date)) FROM ty;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "ty.c_interval" from outer query
+}
+
+test in-subquery-adds-an-ungrouped-time-to-an-aggregate-of-the-outer-query-errors {
+    CREATE TABLE ty (c_interval interval, c_date date, c_time time);
+    INSERT INTO ty VALUES ('1 day', '2024-02-29', '10:00');
+    SELECT max(DISTINCT '23:59:59.5'::time) IN (SELECT c_time + avg(DISTINCT c_interval)) FROM ty;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "ty.c_time" from outer query
+}
+
+@setup rows
+test subquery-two-levels-down-reads-an-ungrouped-column-next-to-an-aggregate-errors {
+    SELECT (SELECT (SELECT b + max(a))) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-below-the-subquery-of-an-aggregate-reads-an-ungrouped-column-errors {
+    SELECT (SELECT max(a) + (SELECT b)) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-two-levels-down-reads-an-ungrouped-column-errors {
+    SELECT max(a), (SELECT (SELECT b)) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-reads-an-ungrouped-column-in-its-where-errors {
+    SELECT (SELECT max(g.a) FROM g AS i WHERE i.a = g.b) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-reads-an-ungrouped-column-in-its-from-errors {
+    SELECT (SELECT s.v + max(a) FROM (SELECT b AS v) AS s) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-reads-an-ungrouped-column-in-an-argument-of-a-function-in-from-errors {
+    SELECT (SELECT x + max(a) FROM generate_series(b, b) AS x) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-reads-an-ungrouped-column-in-an-arm-of-a-set-operation-errors {
+    SELECT (SELECT max(a) UNION ALL SELECT b LIMIT 1) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-of-having-reads-an-ungrouped-column-next-to-an-aggregate-errors {
+    SELECT 1 FROM g HAVING (SELECT b + max(a)) > 0;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test subquery-of-order-by-reads-an-ungrouped-column-next-to-an-aggregate-errors {
+    SELECT count(*) FROM g ORDER BY (SELECT b + max(a));
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+# PostgreSQL checks the result columns of an EXISTS query before its planner
+# drops them.
+@setup rows
+test exists-subquery-reads-an-ungrouped-column-next-to-an-aggregate-errors {
+    SELECT EXISTS (SELECT b + max(a)) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test exists-subquery-reads-an-ungrouped-column-errors {
+    SELECT count(*), EXISTS (SELECT (SELECT b)) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+# In a subquery, PostgreSQL looks only for a GROUP BY expression that is a
+# column.
+@setup rows
+test subquery-reads-a-grouped-expression-that-is-not-a-column-errors {
+    SELECT (SELECT (b + 1) + max(a)) FROM g GROUP BY b + 1;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+# The aggregate belongs to the query of m, so it does not hide g.b from the
+# outer query, which count(*) makes a query that groups its rows.
+@setup rows
+test aggregate-of-a-subquery-reads-an-ungrouped-column-of-the-outer-query-errors {
+    SELECT count(*), (SELECT (SELECT max(m.a + g.b)) FROM g AS m) FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+# PostgreSQL reports the first column in the order of the select list, and
+# reads the left side of IN before the subquery.
+@setup rows
+test ungrouped-column-of-a-subquery-before-an-ungrouped-column-errors {
+    SELECT (SELECT b + max(a)), c FROM g;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "g.b" from outer query
+}
+
+@setup rows
+test ungrouped-column-before-an-ungrouped-column-of-a-subquery-errors {
+    SELECT c, (SELECT b + max(a)) FROM g;
+}
+@sqlstate 42803
+expect error {
+    column "g.c" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test ungrouped-left-side-of-in-before-an-ungrouped-column-of-its-subquery-errors {
+    SELECT c IN (SELECT b::text || max(a)::text) FROM g;
+}
+@sqlstate 42803
+expect error {
+    column "g.c" must appear in the GROUP BY clause or be used in an aggregate function
+}
+
+@setup rows
+test subquery-reads-columns-that-the-outer-query-groups-by-or-aggregates {
+    SELECT (SELECT b + max(a)) FROM g GROUP BY b ORDER BY 1;
+    SELECT (SELECT max(a + b) + min(b)) FROM g;
+    SELECT (SELECT i.b + max(g.a) FROM g AS i ORDER BY i.b LIMIT 1) FROM g;
+    SELECT (SELECT (SELECT max(a + b))) FROM g;
+    SELECT (SELECT max(a) FILTER (WHERE b > 2)) FROM g;
+    SELECT (SELECT max((SELECT a + b))) FROM g;
+    SELECT (SELECT max(a) FILTER (WHERE EXISTS (SELECT 1 WHERE b > 2))) FROM g;
+    SELECT (SELECT v FROM (SELECT max(a + b) AS v) AS s) FROM g;
+    SELECT (SELECT max(a) + (SELECT min(b))) FROM g;
+    SELECT (SELECT (SELECT max(m.a + g.b)) FROM g AS m) FROM g ORDER BY 1;
+    SELECT a FROM g GROUP BY a HAVING (SELECT g.a + max(g.b)) > 0 ORDER BY (SELECT g.a + min(g.b));
+    SELECT (SELECT max(a) UNION ALL SELECT min(b) ORDER BY 1 LIMIT 1) FROM g;
+    SELECT EXISTS (SELECT max(a + b)), EXISTS (SELECT max(a + (SELECT b))) FROM g;
+    SELECT EXISTS (SELECT b + max(a)) FROM g GROUP BY b;
+}
+expect {
+    3
+    4
+    6
+    3
+    4
+    1
+    4
+    1
+    4
+    3
+    3
+    4
+    1
+    1
+    t|t
+    t
+    t
+}

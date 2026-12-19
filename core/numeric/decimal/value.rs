@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::fmt::{self, Write};
 
 use crate::alloc::TursoVecExt;
-use crate::{LimboError, Numeric, Value, ValueBlob};
+use crate::{LimboError, ValueBlob};
 
 pub(super) const NBASE: i32 = 10_000;
 pub(super) const DEC_DIGITS: i32 = 4;
@@ -184,24 +184,7 @@ impl Ord for Decimal {
 }
 
 impl Decimal {
-    /// The numeric value of an integer, a real, text such as `1.5`, or a
-    /// stored numeric. With `postgres`, text may be `NaN` or an infinity, and a
-    /// blob is a stored numeric.
-    pub(super) fn from_value_with(value: &Value, postgres: bool) -> crate::Result<Self> {
-        let (allow_special, stored_form) = (postgres, postgres);
-        match value {
-            Value::Numeric(Numeric::Integer(i)) => Ok(Self::from_i64(*i)),
-            Value::Numeric(Numeric::Float(f)) => Self::from_f64(f64::from(*f)),
-            Value::Text(text) => Self::parse(text.as_str(), allow_special),
-            Value::Blob(blob) if stored_form => Self::from_blob(blob),
-            Value::Blob(_) => Err(LimboError::Constraint(
-                "invalid input syntax for type numeric: a blob is not a number".to_string(),
-            )),
-            Value::Null => unreachable!("the caller handles NULL"),
-        }
-    }
-
-    pub(super) fn zero() -> Self {
+    fn zero() -> Self {
         Self {
             sign: Sign::Positive,
             weight: 0,
@@ -216,32 +199,6 @@ impl Decimal {
             sign,
             ..Self::zero()
         }
-    }
-
-    pub(super) fn from_f64(value: f64) -> crate::Result<Self> {
-        value.to_string().parse()
-    }
-
-    pub(super) fn from_i64(value: i64) -> Self {
-        let mut rest = value.unsigned_abs();
-        let mut digits = Vec::new();
-        while rest > 0 {
-            digits.push((rest % NBASE as u64) as i16);
-            rest /= NBASE as u64;
-        }
-        digits.reverse();
-        let mut decimal = Self {
-            sign: if value < 0 {
-                Sign::Negative
-            } else {
-                Sign::Positive
-            },
-            weight: digits.len() as i32 - 1,
-            dscale: 0,
-            digits,
-        };
-        decimal.strip();
-        decimal
     }
 
     /// Compares the absolute values of two finite numbers.
@@ -704,21 +661,10 @@ mod tests {
             "-INF",
         ] {
             assert!(Decimal::parse(input, true).is_ok(), "{input:?}");
-            for error in [
-                Decimal::from_str(input).unwrap_err(),
-                Decimal::from_value_with(&Value::from_text(input), false).unwrap_err(),
-            ] {
-                assert!(
-                    matches!(&error, LimboError::InvalidTextRepresentation(text) if text == input),
-                    "{input:?}: {error:?}"
-                );
-            }
-        }
-        for (real, text) in [(f64::INFINITY, "inf"), (f64::NEG_INFINITY, "-inf")] {
-            let error = Decimal::from_value_with(&Value::from_f64(real), false).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("invalid input syntax for type numeric: \"{text}\"")
+            let error = Decimal::from_str(input).unwrap_err();
+            assert!(
+                matches!(&error, LimboError::InvalidTextRepresentation(text) if text == input),
+                "{input:?}: {error:?}"
             );
         }
     }
@@ -788,24 +734,6 @@ mod tests {
                     "{left} {right}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn integers_become_decimals() {
-        for value in [
-            0,
-            1,
-            -1,
-            9999,
-            10000,
-            -10000,
-            123_456_789,
-            i64::MAX,
-            i64::MIN,
-        ] {
-            assert_eq!(Decimal::from_i64(value).to_string(), value.to_string());
-            assert_eq!(Decimal::from_i64(value), decimal(&value.to_string()));
         }
     }
 

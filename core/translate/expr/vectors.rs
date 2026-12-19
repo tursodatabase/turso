@@ -80,7 +80,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             ast::Unresolved::Row(args) => args.len(),
             _ => 1,
         },
-        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
+        Expr::FunctionCall { args, .. } => {
             for arg in args.iter() {
                 let evs_arg = expr_vector_size(arg)?;
                 if evs_arg != 1 {
@@ -146,7 +146,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Literal(_) | Expr::TypedConst { .. } => 1,
+        Expr::Literal(_) => 1,
         Expr::Name(_) => 1,
         Expr::NotNull(expr) => {
             let evs_expr = expr_vector_size(expr)?;
@@ -176,8 +176,8 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             SubqueryType::RowValue { num_regs, .. } => *num_regs,
         },
         Expr::Default => 1,
-        Expr::Array { .. } | Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        Expr::Array { .. } => {
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     })
 }
