@@ -1208,7 +1208,7 @@ impl Statement {
             || attached_leaked
             || self.state.auto_txn_cleanup != vdbe::TxnCleanup::None;
         if conn.get_auto_commit() && has_implicit_txn_state {
-            conn.rollback_current_txn_state(&main_pager, true);
+            conn.rollback_txn_state_before_retry(&main_pager, true);
             self.state.auto_txn_cleanup = vdbe::TxnCleanup::None;
         }
 

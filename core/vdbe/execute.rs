@@ -3956,7 +3956,6 @@ pub(crate) fn halt(
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
-    let mv_store = state.mv_store(connection).cloned();
     let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
     // halt() runs while the statement is still stepping, so it is always
     // counted in n_active_root_statements here.
@@ -4073,19 +4072,8 @@ pub(crate) fn halt(
         if can_autocommit_now && connection.foreign_keys_enabled() {
             let deferred_violations = connection.clear_deferred_fk_violations();
             if deferred_violations.total() > 0 {
-                if connection.rollback_calls_hook() {
-                    connection.note_rollback();
-                }
                 vtab_rollback_all(connection)?;
-                if let Some(mv_store) = mv_store.as_ref() {
-                    if let Some(tx_id) = connection.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), connection, MAIN_DB_ID);
-                    }
-                    pager.end_read_tx();
-                } else {
-                    pager.rollback_tx(connection);
-                }
-                connection.set_tx_state(TransactionState::None);
+                connection.rollback_current_txn_state(pager, true);
                 return Err(LimboError::ForeignKeyConstraint(
                     "FOREIGN KEY constraint failed".to_string(),
                 )
@@ -5660,30 +5648,29 @@ pub(super) fn op_auto_commit(
 
         match tx_op {
             TxOp::Rollback => {
-                let calls_rollback_hook = conn.rollback_calls_hook();
-                if let Some(mv_store) = mv_store.as_ref() {
-                    if let Some(tx_id) = conn.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
+                conn.roll_back_transaction(|| -> Result<()> {
+                    if let Some(mv_store) = mv_store.as_ref() {
+                        if let Some(tx_id) = conn.get_mv_tx_id() {
+                            mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
+                        }
+                        pager.end_read_tx();
+                        conn.rollback_attached_mvcc_txs(true);
+                    } else {
+                        pager.rollback_tx(&conn);
                     }
-                    pager.end_read_tx();
-                    conn.rollback_attached_mvcc_txs(true);
-                } else {
-                    pager.rollback_tx(&conn);
-                }
-                conn.rollback_attached_wal_txns();
-                conn.rollback_temp_schema();
-                vtab_rollback_all(&conn)?;
-                conn.index_methods_on_transaction_rolled_back();
-                if let Some(hooks) = conn.hooks() {
-                    hooks.transaction_rolled_back(&conn);
-                }
-                conn.set_tx_state(TransactionState::None);
-                conn.auto_commit.store(true, Ordering::SeqCst);
-                conn.set_tx_read_only(false);
-                conn.set_cdc_transaction_id(-1);
-                if calls_rollback_hook {
-                    conn.note_rollback();
-                }
+                    conn.rollback_attached_wal_txns();
+                    conn.rollback_temp_schema();
+                    vtab_rollback_all(&conn)?;
+                    conn.index_methods_on_transaction_rolled_back();
+                    if let Some(hooks) = conn.hooks() {
+                        hooks.transaction_rolled_back(&conn);
+                    }
+                    conn.set_tx_state(TransactionState::None);
+                    conn.auto_commit.store(true, Ordering::SeqCst);
+                    conn.set_tx_read_only(false);
+                    conn.set_cdc_transaction_id(-1);
+                    Ok(())
+                })?;
             }
             TxOp::Commit => {
                 if conn.tx_is_poisoned() {
@@ -5692,11 +5679,7 @@ pub(super) fn op_auto_commit(
                     // undo only that statement. Letting COMMIT proceed would
                     // persist a partial statement, so COMMIT rolls back the
                     // whole transaction and reports the abandoned write.
-                    let calls_rollback_hook = conn.rollback_calls_hook();
                     conn.rollback_manual_txn_cleanup(pager, true);
-                    if calls_rollback_hook {
-                        conn.note_rollback();
-                    }
                     vtab_rollback_all(&conn)?;
                     return Err(LimboError::TxError(
                         "cannot commit - an unfinished write statement was abandoned".to_string(),

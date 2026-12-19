@@ -4674,12 +4674,8 @@ impl Program {
     }
 
     fn rollback_current_txn(&self, connection: &Arc<Connection>, pager: &Arc<Pager>) {
-        let calls_rollback_hook = connection.rollback_calls_hook();
         connection.rollback_current_txn_state(pager, true);
         connection.set_cdc_transaction_id(-1);
-        if calls_rollback_hook {
-            connection.note_rollback();
-        }
     }
 
     /// MVCC sequence operations run in a separate inner tx, which temporarily

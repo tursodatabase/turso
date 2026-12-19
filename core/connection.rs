@@ -2531,38 +2531,36 @@ impl Connection {
                 "cannot close a connection while a commit is in progress",
             ));
         }
+        let pager = self.pager.load();
         // SQLite 3.50.4 calls the rollback hook when sqlite3_close() rolls
         // back an open transaction (sqlite3LeaveMutexAndCloseZombie calls
         // sqlite3RollbackAll), though its documentation says that it does not.
-        if self.rollback_calls_hook() {
-            self.note_rollback();
-        }
-        self.closed.store(true, Ordering::SeqCst);
-        let pager = self.pager.load();
-
-        match self.get_tx_state() {
-            TransactionState::None => {
-                // No active transaction
-            }
-            _ => {
-                if self.mvcc_enabled() {
-                    if let Some(mv_store) = self.mv_store().as_ref() {
-                        if let Some(tx_id) = self.get_mv_tx_id() {
-                            mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
-                        }
-                    }
-                    pager.end_read_tx();
-                } else {
-                    pager.rollback_tx(self);
+        self.roll_back_transaction(|| {
+            self.closed.store(true, Ordering::SeqCst);
+            match self.get_tx_state() {
+                TransactionState::None => {
+                    // No active transaction
                 }
-                // Roll back all attached DB transactions regardless of main
-                // DB mode — a :memory: attached DB may use WAL even when the
-                // main DB uses MVCC.
-                self.rollback_attached_mvcc_txs(false);
-                self.rollback_attached_wal_txns();
-                self.set_tx_state(TransactionState::None);
+                _ => {
+                    if self.mvcc_enabled() {
+                        if let Some(mv_store) = self.mv_store().as_ref() {
+                            if let Some(tx_id) = self.get_mv_tx_id() {
+                                mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
+                            }
+                        }
+                        pager.end_read_tx();
+                    } else {
+                        pager.rollback_tx(self);
+                    }
+                    // Roll back all attached DB transactions regardless of main
+                    // DB mode — a :memory: attached DB may use WAL even when the
+                    // main DB uses MVCC.
+                    self.rollback_attached_mvcc_txs(false);
+                    self.rollback_attached_wal_txns();
+                    self.set_tx_state(TransactionState::None);
+                }
             }
-        }
+        });
         self.index_methods_on_transaction_rolled_back();
         self.call_pending_rollback_hook();
         self.clear_mvcc_log_meta();
@@ -5121,24 +5119,27 @@ impl Connection {
         Ok(())
     }
 
-    /// Whether a rollback of the transaction must call the rollback hook:
-    /// a hook is set, and an explicit transaction is open or the transaction
-    /// writes. This is the condition of SQLite's sqlite3RollbackAll. The
-    /// caller asks before the rollback changes the transaction state.
-    pub(crate) fn rollback_calls_hook(&self) -> bool {
-        self.data_change_hooks.has_rollback_hook()
-            && (!self.get_auto_commit() || self.has_write_transaction())
+    /// Runs `rollback`, which rolls back the transaction, and records the
+    /// rollback for the rollback hook when SQLite's sqlite3RollbackAll would
+    /// call the hook: a hook is set, and an explicit transaction is open or
+    /// the transaction writes. The condition uses the state before the
+    /// rollback. The statement that rolled back calls the hook with
+    /// [Self::call_pending_rollback_hook] when it has finished its own
+    /// clean-up. Each rollback of a transaction goes through this function,
+    /// mostly in [Self::rollback_current_txn_state], so that none of them
+    /// skips the hook.
+    pub(crate) fn roll_back_transaction<T>(&self, rollback: impl FnOnce() -> T) -> T {
+        let calls_rollback_hook = self.data_change_hooks.has_rollback_hook()
+            && (!self.get_auto_commit() || self.has_write_transaction());
+        let result = rollback();
+        if calls_rollback_hook {
+            self.data_change_hooks.note_rollback();
+        }
+        result
     }
 
-    /// Records a rollback for the rollback hook. The statement that rolled
-    /// back calls the hook with [Self::call_pending_rollback_hook] when it
-    /// has finished its own clean-up.
-    pub(crate) fn note_rollback(&self) {
-        self.data_change_hooks.note_rollback();
-    }
-
-    /// Calls the rollback hook for a rollback that [Self::note_rollback]
-    /// recorded. A statement calls this when it no longer counts as an
+    /// Calls the rollback hook for a rollback that
+    /// [Self::roll_back_transaction] recorded. A statement calls this when it no longer counts as an
     /// active statement, so that a query of the hook runs, and ends its own
     /// transaction, like a query that the application runs after the step.
     pub(crate) fn call_pending_rollback_hook(&self) {
@@ -5618,8 +5619,23 @@ impl Connection {
     }
 
     /// Roll back the current main-db transaction state and any attached-db
-    /// transaction state on this connection.
+    /// transaction state on this connection, and record the rollback for
+    /// the rollback hook (see [Self::roll_back_transaction]).
     pub(crate) fn rollback_current_txn_state(
+        &self,
+        pager: &Arc<Pager>,
+        clear_attached_schemas: bool,
+    ) {
+        self.roll_back_transaction(|| {
+            self.rollback_txn_state_before_retry(pager, clear_attached_schemas)
+        });
+    }
+
+    /// Like [Self::rollback_current_txn_state], but without the rollback
+    /// hook, for a statement that runs again at once after a schema change.
+    /// The statement would call the hook only when it ends, after the commit
+    /// of its second run.
+    pub(crate) fn rollback_txn_state_before_retry(
         &self,
         pager: &Arc<Pager>,
         clear_attached_schemas: bool,
@@ -5682,16 +5698,18 @@ impl Connection {
         if main_has_implicit_state {
             self.rollback_current_txn_state(pager, clear_attached_schemas);
         } else {
-            if self.next_attached_mv_tx().is_some() {
-                self.rollback_attached_mvcc_txs(clear_attached_schemas);
-            }
-            self.rollback_attached_wal_txns();
-            self.rollback_temp_schema();
-            self.index_methods_on_transaction_rolled_back();
-            self.set_tx_state(TransactionState::None);
-            self.auto_commit.store(true, Ordering::SeqCst);
-            self.set_tx_read_only(false);
-            self.set_defer_foreign_keys(false);
+            self.roll_back_transaction(|| {
+                if self.next_attached_mv_tx().is_some() {
+                    self.rollback_attached_mvcc_txs(clear_attached_schemas);
+                }
+                self.rollback_attached_wal_txns();
+                self.rollback_temp_schema();
+                self.index_methods_on_transaction_rolled_back();
+                self.set_tx_state(TransactionState::None);
+                self.auto_commit.store(true, Ordering::SeqCst);
+                self.set_tx_read_only(false);
+                self.set_defer_foreign_keys(false);
+            });
         }
 
         self.finish_transaction(pager, true)
