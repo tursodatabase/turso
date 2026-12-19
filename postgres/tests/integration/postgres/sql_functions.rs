@@ -213,6 +213,45 @@ fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
     assert!(message.contains("is in PL/pgSQL"), "{message}");
 }
 
+/// CREATE FUNCTION refuses a trigger function whose body tursopg cannot
+/// run, so only a damaged database contains one. The test makes a damaged
+/// database: it replaces the statement of a trigger function in
+/// `__turso_internal_functions` with a statement whose body has PERFORM.
+/// When the database opens again, a call of the function fails with the
+/// error for a damaged row.
+#[test]
+fn a_trigger_function_row_with_a_body_that_tursopg_cannot_run_is_corrupt() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    )
+    .unwrap();
+    drop(conn);
+    db.connect_limbo()
+        .prepare_engine_schema_statement(
+            "UPDATE __turso_internal_functions SET sql = 'CREATE FUNCTION keep_row() \
+             RETURNS trigger LANGUAGE plpgsql AS ''BEGIN PERFORM 1; RETURN NEW; END'''",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let error = match conn.prepare("SELECT keep_row()") {
+        Ok(mut stmt) => stmt
+            .run_collect_rows()
+            .expect_err("a call of a damaged function"),
+        Err(error) => error,
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("the stored definition of function keep_row cannot be read"),
+        "{error}"
+    );
+}
+
 #[test]
 fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     let db = TempDatabase::builder().build();

@@ -486,7 +486,7 @@ pub(crate) fn create_statement(
 ) -> turso_core::Result<ast::Stmt> {
     let (schema_name, namespace) = creation_namespace(conn, stmt.schema.as_deref())?;
     check_catalog_qualified_calls(conn, &stmt.definition.catalog_qualified_calls)?;
-    let definition = Definition::new(stmt.definition.clone())?;
+    let definition = Definition::new(stmt.definition.clone(), &stmt.sql)?;
     check_name_is_not_built_in(conn, &stmt.name, definition.parameters.len())?;
     definition.check_body_compiles(conn)?;
 
@@ -586,7 +586,7 @@ pub(crate) fn created_definition(conn: &Connection, sql: &str) -> turso_core::Re
     }
     let (_, parsed) = parse_function_definition(sql)
         .map_err(|error| LimboError::ParseError(error.to_string()))?;
-    Definition::new(parsed)
+    Definition::new(parsed, sql)
 }
 
 /// The name of the function or the table `name` of schema `schema`, as the
@@ -1129,7 +1129,15 @@ impl SqlFunction {
                          definition of function {defined_name} with {defined_count} parameters"
                     )));
                 }
-                Definition::new(parsed)
+                // CREATE FUNCTION accepted the statement, so only a damaged
+                // row has a definition that fails, such as a body that the
+                // PL/pgSQL compiler refuses.
+                Definition::new(parsed, sql).map_err(|error| match error {
+                    LimboError::Corrupt(_) => error,
+                    error => LimboError::Corrupt(format!(
+                        "the stored definition of function {name} cannot be read: {error}"
+                    )),
+                })
             });
         Self {
             oid,
@@ -1226,10 +1234,11 @@ impl SqlFunction {
 }
 
 impl Definition {
-    /// Checks the definition that a CREATE FUNCTION statement gives and
-    /// numbers the parameters that the body of a function in SQL reads by
-    /// name.
-    fn new(parsed: FunctionDefinition) -> turso_core::Result<Self> {
+    /// Checks the definition that the CREATE FUNCTION statement `sql` gives
+    /// as `parsed`, and numbers the parameters that the body of a function in
+    /// SQL reads by name. The body of a trigger function in PL/pgSQL is
+    /// refused when tursopg cannot run it.
+    fn new(parsed: FunctionDefinition, sql: &str) -> turso_core::Result<Self> {
         let FunctionDefinition {
             parameters,
             return_type,
@@ -1245,6 +1254,7 @@ impl Definition {
                 FunctionBody::Sql(Self::sql_body_reading(body, &parameters)?)
             }
             FunctionBody::Plpgsql if return_type == "trigger" && parameters.is_empty() => {
+                crate::plpgsql::check_trigger_function(sql)?;
                 FunctionBody::Plpgsql
             }
             // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so

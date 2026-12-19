@@ -8403,7 +8403,7 @@ fn is_bare_star(node: &pg_query::protobuf::Node) -> bool {
 
 /// The target of `select` when the SELECT has one target and no other
 /// clause, such as FROM or WHERE: then it computes one value.
-pub(crate) fn single_target(
+pub fn single_target(
     select: &pg_query::protobuf::SelectStmt,
 ) -> Option<&pg_query::protobuf::ResTarget> {
     use pg_query::protobuf::node::Node;
@@ -12018,7 +12018,8 @@ impl FunctionVolatility {
 /// None if the statement is another kind. Errors for a function that
 /// tursopg cannot define: a function in the SQL language, whose body is one
 /// SELECT of one expression without FROM, can be inlined where it is called,
-/// and a trigger function in PL/pgSQL can return NEW, OLD or NULL.
+/// and a trigger function in PL/pgSQL must compile. The frontend checks the
+/// statements of the body of a trigger function.
 fn try_extract_create_function(
     sql: &str,
     parse_result: &ParseResult,
