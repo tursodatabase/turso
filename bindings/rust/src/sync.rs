@@ -3096,6 +3096,59 @@ mod tests {
         }
     }
 
+    /// Pull test: local and remote drop the same column, then local pulls.
+    /// Local replays its own DROP COLUMN after the remote changes, so the
+    /// replay must skip a column that the table no longer has.
+    #[tokio::test]
+    async fn test_sync_pull_drop_column_that_remote_dropped() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(x TEXT PRIMARY KEY, y TEXT, b TEXT)")
+            .await
+            .unwrap();
+
+        let db = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+
+        server.db_sql("ALTER TABLE t DROP COLUMN b").await.unwrap();
+        conn.execute("ALTER TABLE t DROP COLUMN b", ())
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO t(x, y) VALUES ('b', 'beta')", ())
+            .await
+            .unwrap();
+
+        db.pull().await.unwrap();
+        let mut rows = conn
+            .query("SELECT name FROM pragma_table_info('t') ORDER BY cid", ())
+            .await
+            .unwrap();
+        let mut columns = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            columns.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(columns, vec!["x".to_string(), "y".to_string()]);
+        let mut rows = conn.query("SELECT x, y FROM t", ()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "b");
+        assert_eq!(row.get::<String>(1).unwrap(), "beta");
+        assert!(rows.next().await.unwrap().is_none());
+
+        db.push().await.unwrap();
+        assert_eq!(
+            server.db_sql("SELECT x, y FROM t").await.unwrap(),
+            vec![vec![
+                Value::Text("b".to_string()),
+                Value::Text("beta".to_string())
+            ]]
+        );
+    }
+
     /// Read-only consumer: pull + checkpoint loop with concurrent readers must
     /// not panic with `frame_count must be not less than frame_watermark` when
     /// a checkpoint backfills every frame and the next write tx restarts the
