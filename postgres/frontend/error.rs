@@ -553,11 +553,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_DUPLICATE_TABLE
     } else if msg.starts_with("role \"") && msg.ends_with("\" already exists") {
         ERRCODE_DUPLICATE_OBJECT
-    } else if msg.contains("no such column")
-        || msg.contains("column not found")
-        || msg.starts_with("cannot join using column ")
-    {
-        ERRCODE_UNDEFINED_COLUMN
     } else if msg.contains("no such function") || msg.contains("no such window") {
         ERRCODE_UNDEFINED_FUNCTION
     } else if msg.starts_with("cannot cast type ") {
@@ -600,8 +595,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_WRONG_OBJECT_TYPE
     } else if msg.starts_with("cannot change ownership of identity sequence") {
         ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.starts_with("column \"") && msg.ends_with("\" does not exist") {
-        ERRCODE_UNDEFINED_COLUMN
     } else if msg.starts_with("function ") && msg.ends_with(" does not exist") {
         ERRCODE_UNDEFINED_FUNCTION
     } else if msg.starts_with("there is no parameter $") {
@@ -632,10 +625,7 @@ fn is_refused_trigger_assignment(msg: &str) -> bool {
 
 /// Whether a parse error reports that an object already exists, for example
 /// `table t already exists`. The kind at the start and the suffix are checked,
-/// so the name in between can contain the "no such ..." phrases. The message
-/// for a missing INSERT column (`table t has no column named c`) has the same
-/// start and can end with ` already exists` when the column name does, so it
-/// is excluded.
+/// so the name in between can contain the "no such ..." phrases.
 fn is_duplicate_object_error(msg: &str) -> bool {
     const KINDS: [&str; 7] = [
         "table ",
@@ -646,9 +636,7 @@ fn is_duplicate_object_error(msg: &str) -> bool {
         "schema ",
         "sequence ",
     ];
-    msg.ends_with(" already exists")
-        && KINDS.iter().any(|kind| msg.starts_with(kind))
-        && !msg.contains(" has no column named ")
+    msg.ends_with(" already exists") && KINDS.iter().any(|kind| msg.starts_with(kind))
 }
 
 fn is_identity_write_error(msg: &str) -> bool {
@@ -859,11 +847,6 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            ("no such column: c", ERRCODE_UNDEFINED_COLUMN),
-            (
-                "cannot join using column c - column not present in both tables",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
             ("no such function: f", ERRCODE_UNDEFINED_FUNCTION),
             ("table t already exists", ERRCODE_DUPLICATE_TABLE),
             ("type t already exists", ERRCODE_DUPLICATE_OBJECT),
@@ -913,11 +896,6 @@ mod tests {
                 "cannot change ownership of identity sequence",
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
-            (
-                "column \"c\" of relation \"t\" does not exist",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
-            ("column \"c\" does not exist", ERRCODE_UNDEFINED_COLUMN),
             ("function f does not exist", ERRCODE_UNDEFINED_FUNCTION),
             ("there is no parameter $1", ERRCODE_UNDEFINED_PARAMETER),
             (
@@ -951,10 +929,6 @@ mod tests {
             (
                 "view no such function already exists",
                 ERRCODE_DUPLICATE_TABLE,
-            ),
-            (
-                "table plain has no column named no such column already exists",
-                ERRCODE_UNDEFINED_COLUMN,
             ),
             ("malformed JSON", ERRCODE_INVALID_TEXT_REPRESENTATION),
             (

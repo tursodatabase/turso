@@ -2788,6 +2788,7 @@ pub(crate) async fn read_last_change_id<Ctx>(
         Err(
             LimboError::ParseError(..)
             | LimboError::UndefinedTable(..)
+            | LimboError::UndefinedColumn(..)
             | LimboError::UndefinedSequence { .. },
         ) => return Ok((0, None)),
         Err(err) => return Err(err.into()),

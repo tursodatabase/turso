@@ -145,7 +145,7 @@ impl ExprProperties for ExprContext<'_, '_> {
             let column = table
                 .columns()
                 .get(column)
-                .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
+                .ok_or_else(|| LimboError::UndefinedColumn("column not found".to_string()))?;
             return Ok(column_collation(column));
         }
         // A column that a register holds has the collation of the register.
@@ -251,7 +251,7 @@ impl ExprProperties for TableMetadata<'_> {
             .ok_or_else(|| LimboError::UndefinedTable("table not found".to_string()))?;
         let column = table
             .get_column_at(column)
-            .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
+            .ok_or_else(|| LimboError::UndefinedColumn("column not found".to_string()))?;
         Ok(column_collation(column))
     }
 
