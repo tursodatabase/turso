@@ -302,7 +302,8 @@ impl CatalogLookup for CatalogSession {
         Ok(false)
     }
 
-    /// Always false: CREATE TRIGGER is refused, and foreign keys use no triggers.
+    /// Always false: the session reads no row of pg_trigger (see
+    /// `pg_get_triggerdef_worker`), and foreign keys use no triggers.
     fn trigger_exists(&self, _trigid: Oid) -> Result<bool> {
         Ok(false)
     }

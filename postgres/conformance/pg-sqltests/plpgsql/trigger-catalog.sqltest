@@ -48,7 +48,6 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:catalog"
 test pg-trigger-after-drop-trigger {
     CREATE TABLE t (a int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -59,8 +58,38 @@ test pg-trigger-after-drop-trigger {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# tgargs holds each argument followed by a zero byte. A quoted name keeps its
+# case.
+test pg-trigger-arguments {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f('a', 'it''s', 42);
+    CREATE TRIGGER "Quoted" BEFORE UPDATE ON t FOR EACH ROW EXECUTE PROCEDURE f();
+    SELECT tgname, tgtype, tgnargs, tgargs, tgattr, tgenabled, tgisinternal, tgparentid, tgconstraint, tgdeferrable, tgqual IS NULL
+    FROM pg_trigger WHERE NOT tgisinternal ORDER BY oid;
+}
+expect {
+    tr|7|3|\x61006974277300343200||O|f|0|0|f|t
+    Quoted|19|0|\x||O|f|0|0|f|t
+}
+
+# A trigger depends on its function, and goes away with its table.
+test pg-depend-rows-of-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    SELECT refclassid::regclass, refobjid IN ('t'::regclass, (SELECT oid FROM pg_proc WHERE proname = 'f')), refobjsubid, deptype
+    FROM pg_depend WHERE classid = 'pg_trigger'::regclass ORDER BY deptype;
+    DROP TABLE t;
+    SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal;
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_trigger'::regclass;
+}
+expect {
+    pg_class|t|0|a
+    pg_proc|t|0|n
+    0
+    0
 }
 
 @compat-gap "function:pg_get_triggerdef"
@@ -179,8 +208,8 @@ test psql-describe-table-triggers {
 expect {
     tr|CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()|O|f|
 }
-@sqlstate 0A000
-expect @tursopg error {
+expect @tursopg {
+    tr||O|f|
 }
 
 # The trigger query of pg_dump, with names in place of oids.
@@ -202,6 +231,6 @@ test pg-dump-trigger-discovery {
 expect {
     public.t|tr|CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.f()|O|f
 }
-@sqlstate 0A000
-expect @tursopg error {
+expect @tursopg {
+    public.t|tr||O|f
 }

@@ -8,15 +8,18 @@
 use turso_core::{ast, CatalogEffect, CmdContext, ProgramBuilder};
 use turso_pg_parser::extension_stmt::PgExtensionStmt;
 use turso_pg_parser::translator::{PgCreateFunctionStmt, PgDropFunctionStmt};
+use turso_pg_parser::triggers::{PgCreateTriggerStmt, PgDropTriggerStmt};
 use turso_pg_parser::type_stmt::PgTypeStmt;
 
-use crate::{extension_catalog, function_catalog, user_types};
+use crate::{extension_catalog, function_catalog, triggers, user_types};
 
 /// A parsed statement about an object that only the frontend's catalog knows.
 pub(crate) enum CatalogStatement {
     CreateFunction(Box<PgCreateFunctionStmt>),
     DropFunction(PgDropFunctionStmt),
     Extension(PgExtensionStmt),
+    CreateTrigger(PgCreateTriggerStmt),
+    DropTrigger(PgDropTriggerStmt),
     Type(PgTypeStmt),
 }
 
@@ -43,6 +46,11 @@ impl CatalogStatement {
             Self::Extension(stmt) => {
                 extension_catalog::emit_extension_statement(program, ctx, stmt)
             }
+            Self::CreateTrigger(stmt) => {
+                triggers::emit_create(program, ctx, stmt)?;
+                Ok(CatalogEffect::ChangesCatalog)
+            }
+            Self::DropTrigger(stmt) => triggers::emit_drop(program, ctx, stmt),
             Self::Type(stmt) => user_types::emit_type_statement(program, ctx, stmt, sql),
         }
     }
@@ -92,7 +100,9 @@ mod tests {
         let stmt = match frontend_stmt(sql, &parse_result).unwrap() {
             Some(FrontendStmt::CreateFunction(stmt)) => CatalogStatement::CreateFunction(stmt),
             Some(FrontendStmt::DropFunction(stmt)) => CatalogStatement::DropFunction(stmt),
-            _ => unreachable!("the tests are about functions"),
+            Some(FrontendStmt::CreateTrigger(stmt)) => CatalogStatement::CreateTrigger(stmt),
+            Some(FrontendStmt::DropTrigger(stmt)) => CatalogStatement::DropTrigger(stmt),
+            _ => unreachable!("the tests are about functions and triggers"),
         };
         stmt.into_stmt(sql.to_string())
     }
@@ -190,5 +200,53 @@ mod tests {
 
         assert_eq!(error, Some("2BP01"));
         conn.execute("INSERT INTO t DEFAULT VALUES").unwrap();
+    }
+
+    const KEEP: &str = "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql \
+                        AS 'BEGIN RETURN NEW; END'";
+    const TRIGGER: &str =
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep()";
+
+    #[test]
+    fn drop_function_sees_a_new_trigger_that_executes_the_function() {
+        let (conn, error) = run_after_a_change(
+            &["CREATE TABLE t (a int)", KEEP],
+            "DROP FUNCTION keep()",
+            &[TRIGGER],
+        );
+
+        assert_eq!(error, Some("2BP01"));
+        assert_eq!(count(&conn, "pg_trigger"), 1);
+    }
+
+    #[test]
+    fn create_trigger_sees_that_the_schema_lost_the_function() {
+        let (conn, error) = run_after_a_change(
+            &["CREATE TABLE t (a int)", KEEP],
+            TRIGGER,
+            &["DROP FUNCTION keep()"],
+        );
+
+        assert_eq!(error, Some("42883"));
+        assert_eq!(count(&conn, "pg_trigger"), 0);
+    }
+
+    #[test]
+    fn drop_trigger_sees_that_the_table_has_a_new_owner() {
+        let (conn, error) = run_after_a_change(
+            &[
+                "CREATE TABLE t (a int)",
+                KEEP,
+                TRIGGER,
+                "CREATE ROLE alice",
+                "ALTER TABLE t OWNER TO alice",
+                "SET ROLE alice",
+            ],
+            "DROP TRIGGER tr ON t",
+            &["CREATE ROLE bob", "ALTER TABLE t OWNER TO bob"],
+        );
+
+        assert_eq!(error, Some("42501"));
+        assert_eq!(count(&conn, "pg_trigger"), 1);
     }
 }

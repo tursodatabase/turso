@@ -25,7 +25,7 @@ use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::{walk_expr_mut, CmdContext, Connection, LimboError, WalkControl, MAIN_DB_ID};
-use turso_pg_catalog::{CatalogTable as _, PgProc, PG_CATALOG_NAMESPACE};
+use turso_pg_catalog::{CatalogTable as _, PgProc, PgTrigger, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -399,10 +399,15 @@ pub(crate) fn check_drop(
         .map(|function| Address::whole(i64::from(PgProc::OID), function.oid))
         .collect();
     let dependents = state.depends.dependents(&targets);
-    if let Some((object, referenced)) = dependents.normal.first() {
-        // PostgreSQL drops the dependent object too, or the default of a
-        // column, which tursopg cannot do.
-        if stmt.cascade {
+    if stmt.cascade {
+        // CASCADE drops the triggers that execute the functions, without the
+        // NOTICE of PostgreSQL. PostgreSQL drops the other dependent objects
+        // too, or the default of a column, which tursopg cannot do.
+        let other = dependents
+            .normal
+            .iter()
+            .find(|(object, _)| object.catalog_oid != i64::from(PgTrigger::OID));
+        if let Some((object, referenced)) = other {
             return Err(not_supported(format!(
                 "DROP FUNCTION ... CASCADE when an object depends on the function \
                  ({} depends on {})",
@@ -410,6 +415,7 @@ pub(crate) fn check_drop(
                 depends::object_description(conn, state, *referenced)?
             )));
         }
+    } else if !dependents.normal.is_empty() {
         let lines = depends::dependent_lines(conn, state, &dependents)?;
         return Err(match targets.as_slice() {
             [function] => LimboError::dependent_objects(

@@ -106,11 +106,24 @@ impl Dialect for PostgresDialect {
 
     fn compile_trigger_body(
         &self,
-        _trigger: &turso_core::schema::Trigger,
+        trigger: &turso_core::schema::Trigger,
         _builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
-        // FIXME(pg-triggers): tursopg refuses CREATE TRIGGER, so a database has no trigger
-        // to compile. Calling trigger functions from pg_trigger replaces this.
+        // FIXME(pg-plpgsql): The body of a trigger of pg_trigger calls its
+        // trigger function, and tursopg cannot run one. A compiled PL/pgSQL
+        // function replaces this refusal.
+        if crate::triggers::PgTriggerData::of(trigger).is_some() {
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "the statement fires trigger \"{}\", and tursopg cannot run a trigger function yet",
+                    trigger.name
+                ),
+                None,
+            ));
+        }
+        // tursopg creates no trigger in sqlite_schema, so such a trigger comes
+        // from another frontend. Its commands are SQLite commands.
         Err(LimboError::NotSupported(
             "triggers are not supported".to_string(),
         ))
@@ -444,12 +457,15 @@ impl Dialect for PostgresDialect {
         namespace: NamespaceId,
         table: &str,
     ) -> Vec<Arc<turso_core::schema::Trigger>> {
-        // FIXME(pg-triggers): tursopg keeps its triggers in sqlite_schema.
-        // PostgreSQL keeps them in the catalog pg_trigger. When tursopg
-        // stores pg_trigger, a read of its rows replaces this.
-        schema
-            .get_triggers_for_table(namespace, table)
-            .cloned()
+        // The triggers of pg_trigger, and the triggers of sqlite_schema, which
+        // compile_trigger_body refuses: a statement does not skip them.
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table));
+        class
+            .into_iter()
+            .flat_map(|class| class.reltriggers.iter())
+            .map(|(trigger, _)| Arc::clone(trigger))
+            .chain(schema.get_triggers_for_table(namespace, table).cloned())
             .collect()
     }
 

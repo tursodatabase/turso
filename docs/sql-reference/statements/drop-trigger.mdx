@@ -28,6 +28,12 @@ DROP TRIGGER removes the named trigger from the database. The trigger must exist
 
 Dropping a trigger does not affect any data in the table the trigger was associated with. It only removes the trigger definition from the schema.
 
+## PostgreSQL frontend
+
+In the PostgreSQL frontend, `DROP TRIGGER [IF EXISTS] name ON table [CASCADE |
+RESTRICT]` removes a trigger of `CREATE TRIGGER ... EXECUTE FUNCTION` from the
+table. A trigger name is unique for each table, as in PostgreSQL.
+
 ## Examples
 
 ### Drop a Trigger

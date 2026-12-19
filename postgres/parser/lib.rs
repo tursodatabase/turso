@@ -35,6 +35,7 @@ pub mod extension_stmt;
 mod stored_index;
 mod stored_table;
 pub mod translator;
+pub mod triggers;
 mod type_name;
 pub mod type_stmt;
 

@@ -346,7 +346,7 @@ fn lookup_namespaces(conn: &Arc<Connection>, schema_name: Option<&str>) -> Vec<N
 
 /// PostgreSQL's error for a relation name, written with or without a
 /// schema, that names no relation.
-fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
+pub(crate) fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
     let name = match schema_name {
         Some(schema_name) => format!("{schema_name}.{name}"),
         None => name.to_string(),
@@ -381,7 +381,7 @@ fn is_constraint_index(schema: &Schema, namespaces: &[NamespaceId], name: &str) 
 
 /// Fails unless the current role has the privileges of the owner of
 /// `class`, which the error names as `kind_name` and its name.
-fn check_owner(
+pub(crate) fn check_owner(
     conn: &Connection,
     schema: &Schema,
     class: &RelationClass,

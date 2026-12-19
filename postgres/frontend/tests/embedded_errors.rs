@@ -4102,7 +4102,8 @@ fn drop_type_lists_the_objects_that_use_the_type() {
 }
 
 /// DROP FUNCTION lists each object that uses the function, in PostgreSQL's
-/// order. With several functions, the uses of the last one come first.
+/// order. With several functions, the uses of the last one come first. DROP
+/// SCHEMA lists the functions of the schema with their uses.
 #[test]
 fn drop_function_lists_the_objects_that_use_the_function() {
     for (statements, drop, message, detail) in [
@@ -4131,6 +4132,22 @@ fn drop_function_lists_the_objects_that_use_the_function() {
             "cannot drop desired object(s) because other objects depend on them",
             "default value for column b of table t depends on function g()\n\
              default value for column a of table t depends on function f()",
+        ),
+        (
+            &[
+                "CREATE SCHEMA app",
+                "CREATE FUNCTION app.f() RETURNS trigger LANGUAGE plpgsql \
+                 AS 'BEGIN RETURN NEW; END'",
+                "CREATE FUNCTION app.g() RETURNS trigger LANGUAGE plpgsql \
+                 AS 'BEGIN RETURN NEW; END'",
+                "CREATE TABLE t (a int)",
+                "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION app.f()",
+            ][..],
+            "DROP SCHEMA app",
+            "cannot drop schema app because other objects depend on it",
+            "function app.f() depends on schema app\n\
+             trigger tr on table t depends on function app.f()\n\
+             function app.g() depends on schema app",
         ),
     ] {
         let (_io, conn) = pg_connection();

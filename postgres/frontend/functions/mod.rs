@@ -27,7 +27,7 @@ pub(crate) use date::anytime_typmod_check;
 mod datetime;
 mod dbsize;
 mod domains;
-mod encode;
+pub(crate) mod encode;
 mod enum_funcs;
 pub(crate) mod extension;
 pub(crate) mod float;
