@@ -1,0 +1,386 @@
+// Translated from PostgreSQL 18.4, src/backend/nodes/nodeFuncs.c and src/backend/nodes/makefuncs.c. See licenses/postgres-license.md.
+
+//! Port of nodeFuncs.c and makefuncs.c: a typed node's type, typmod and collation, and
+//! constructors for the nodes that the typer writes.
+
+use turso_ast::{
+    self as ast, CoercionForm, CollationId, ColumnTypes, Datum, DialectType, Expr, Operator,
+    SubqueryType, TypeId, TypeMod, Typed, UnaryOperator,
+};
+
+use crate::typing::catalog::Oid;
+use crate::typing::error::{Error, Result};
+use crate::typing::oids::*;
+
+/// Wraps a typed node as an expression.
+pub(super) fn typed(node: Typed) -> Expr {
+    Expr::Typed(Box::new(node))
+}
+
+/// Returns the AST's [DialectType] for a type oid and typmod.
+pub(super) fn dialect_type(typid: Oid, typmod: i32) -> DialectType {
+    DialectType {
+        id: TypeId(typid),
+        modifier: TypeMod(typmod),
+    }
+}
+
+/// `makeConst` for a value that is not NULL.
+pub(super) fn make_const(typid: Oid, typmod: i32, collation: Oid, value: Datum) -> Expr {
+    typed(Typed::Const {
+        value,
+        ty: dialect_type(typid, typmod),
+        collation: CollationId(collation),
+    })
+}
+
+/// An int4 constant, as `makeConst(INT4OID, ...)` writes it.
+pub(super) fn make_int4_const(value: i32) -> Expr {
+    make_const(INT4OID, -1, INVALID_OID, Datum::Integer(i64::from(value)))
+}
+
+/// `makeBoolConst` for a value that is not NULL.
+pub(super) fn make_bool_const(value: bool) -> Expr {
+    make_const(BOOLOID, -1, INVALID_OID, Datum::Integer(i64::from(value)))
+}
+
+/// `makeBoolExpr` for AND and OR.
+pub(super) fn make_bool_expr(or: bool, left: Expr, right: Expr) -> Expr {
+    let operator = if or { Operator::Or } else { Operator::And };
+    Expr::Binary(Box::new(left), operator, Box::new(right))
+}
+
+/// `makeBoolExpr(NOT_EXPR, ...)`.
+pub(super) fn make_not(arg: Expr) -> Expr {
+    Expr::Unary(UnaryOperator::Not, Box::new(arg))
+}
+
+pub(super) fn as_typed(expr: &Expr) -> Option<&Typed> {
+    match expr {
+        Expr::Typed(node) => Some(node),
+        _ => None,
+    }
+}
+
+/// `IsA(node, Const)`.
+pub(super) fn is_const(expr: &Expr) -> bool {
+    matches!(as_typed(expr), Some(Typed::Const { .. }))
+}
+
+/// `IsA(node, Param)`.
+pub(super) fn is_param(expr: &Expr) -> bool {
+    matches!(as_typed(expr), Some(Typed::Param { .. }))
+}
+
+/// The `exprType` error for a node that has no type.
+pub(super) fn unrecognized(expr: &Expr) -> Error {
+    // FIXME(pg-typed-call): window and set-returning calls have no typed node. They stay
+    // core's untyped call nodes. A typed node for these calls would replace this 0A000 error.
+    if matches!(
+        expr,
+        Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
+    ) {
+        return Error::unsupported(
+            "a window function call or a set-returning function call is not supported in this place",
+        );
+    }
+    let name: &'static str = expr.into();
+    Error::internal(format!("unrecognized node type: {name}"))
+}
+
+/// Port of `expression_returns_set`.
+// FIXME(pg-typed-call): no typed node returns a set. Set-returning calls stay core's untyped
+// call nodes, and `make_op` rejects set-returning operators. So this is always false.
+pub(super) fn expression_returns_set(_expr: &Expr) -> bool {
+    false
+}
+
+/// Port of `exprType`.
+pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
+    Ok(match expr {
+        Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.id.0,
+        Expr::Binary(_, Operator::And | Operator::Or, _)
+        | Expr::Unary(UnaryOperator::Not, _)
+        | Expr::IsNull(_)
+        | Expr::NotNull(_) => BOOLOID,
+        Expr::SubqueryResult {
+            subquery_id,
+            query_type,
+            ..
+        } => match query_type {
+            SubqueryType::RowValue { column, .. } => {
+                sublink_column(cx, *subquery_id, *column)?.ty.id.0
+            }
+            // The column that an ARRAY sublink collects. The ArraySubLink has the array type.
+            SubqueryType::Array { .. } => sublink_column(cx, *subquery_id, 0)?.ty.id.0,
+            SubqueryType::Exists { .. } | SubqueryType::In { .. } => BOOLOID,
+        },
+        Expr::Typed(node) => match &**node {
+            Typed::Const { ty, .. }
+            | Typed::Param { ty, .. }
+            | Typed::ExecParam { ty, .. }
+            | Typed::Relabel { ty, .. }
+            | Typed::ArrayCoerce { ty, .. }
+            | Typed::CaseTest { ty, .. }
+            | Typed::CoerceToDomainValue { ty, .. }
+            | Typed::SqlValueFunction { ty, .. } => ty.id.0,
+            Typed::Func { result, .. }
+            | Typed::NullIf { result, .. }
+            | Typed::Aggregate { result, .. }
+            | Typed::SubscriptingRef { result, .. } => result.id.0,
+            Typed::Op { result, .. } => result.0,
+            Typed::CoerceViaIo { ty, .. }
+            | Typed::CoerceToDomain { ty, .. }
+            | Typed::Case { ty, .. }
+            | Typed::Array { ty, .. }
+            | Typed::Row { ty, .. }
+            | Typed::Coalesce { ty, .. }
+            | Typed::MinMax { ty, .. }
+            | Typed::ArraySubLink { ty, .. } => ty.0,
+            Typed::Collate { arg, .. } => expr_type(cx, arg)?,
+            Typed::InlinableCall { call, body: _ } => expr_type(cx, call)?,
+            Typed::DistinctFrom { .. }
+            | Typed::ScalarArrayOp { .. }
+            | Typed::BooleanTest { .. }
+            | Typed::RowNullTest { .. } => BOOLOID,
+        },
+        _ => return Err(unrecognized(expr)),
+    })
+}
+
+/// Port of `exprTypmod`. Returns -1 when there is none.
+pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
+    Ok(match expr {
+        Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.modifier.0,
+        Expr::SubqueryResult {
+            subquery_id,
+            query_type: SubqueryType::RowValue { column, .. },
+            ..
+        } => sublink_column(cx, *subquery_id, *column)?.ty.modifier.0,
+        Expr::SubqueryResult {
+            subquery_id,
+            query_type: SubqueryType::Array { .. },
+            ..
+        } => sublink_column(cx, *subquery_id, 0)?.ty.modifier.0,
+        Expr::Typed(node) => match &**node {
+            Typed::Const { ty, .. }
+            | Typed::Param { ty, .. }
+            | Typed::ExecParam { ty, .. }
+            | Typed::Relabel { ty, .. }
+            | Typed::ArrayCoerce { ty, .. }
+            | Typed::CaseTest { ty, .. }
+            | Typed::CoerceToDomainValue { ty, .. }
+            | Typed::SqlValueFunction { ty, .. } => ty.modifier.0,
+            Typed::SubscriptingRef { result, .. } => result.modifier.0,
+            // Only a length coercion has a typmod. The typer stores it in the node.
+            Typed::Func { result, .. } => result.modifier.0,
+            Typed::NullIf { left, .. } => expr_typmod(cx, left)?,
+            Typed::Collate { arg, .. } => expr_typmod(cx, arg)?,
+            Typed::InlinableCall { call, body: _ } => expr_typmod(cx, call)?,
+            Typed::ArraySubLink { subquery, .. } => expr_typmod(cx, subquery)?,
+            Typed::Case {
+                ty, whens, default, ..
+            } => {
+                let Some(default) = default else {
+                    return Ok(-1);
+                };
+                let mut results = std::iter::once(default).chain(whens.iter().map(|when| &when.1));
+                common_typmod(cx, ty.0, &mut results)?
+            }
+            Typed::Array {
+                ty,
+                element,
+                elements,
+                multidims,
+                ..
+            } => {
+                let commontype = if *multidims { ty.0 } else { element.0 };
+                common_typmod(cx, commontype, &mut elements.iter())?
+            }
+            Typed::Coalesce { ty, args, .. } | Typed::MinMax { ty, args, .. } => {
+                common_typmod(cx, ty.0, &mut args.iter())?
+            }
+            Typed::Op { .. }
+            | Typed::Aggregate { .. }
+            | Typed::DistinctFrom { .. }
+            | Typed::ScalarArrayOp { .. }
+            | Typed::CoerceViaIo { .. }
+            | Typed::Row { .. }
+            | Typed::BooleanTest { .. }
+            | Typed::RowNullTest { .. } => -1,
+            Typed::CoerceToDomain { .. } => -1,
+        },
+        _ => -1,
+    })
+}
+
+/// The typmod that all `exprs` share with type `commontype`, or -1.
+fn common_typmod(
+    cx: &dyn ColumnTypes,
+    commontype: Oid,
+    exprs: &mut dyn Iterator<Item = &Expr>,
+) -> Result<i32> {
+    let Some(first) = exprs.next() else {
+        return Ok(-1);
+    };
+    if expr_type(cx, first)? != commontype {
+        return Ok(-1);
+    }
+    let typmod = expr_typmod(cx, first)?;
+    if typmod < 0 {
+        return Ok(-1);
+    }
+    for expr in exprs {
+        if expr_type(cx, expr)? != commontype || expr_typmod(cx, expr)? != typmod {
+            return Ok(-1);
+        }
+    }
+    Ok(typmod)
+}
+
+/// Port of `exprCollation`. 0 when the type has none.
+pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
+    Ok(match expr {
+        Expr::Column { table, column, .. } => cx.column_type(*table, *column).collation.0,
+        Expr::Binary(_, Operator::And | Operator::Or, _)
+        | Expr::Unary(UnaryOperator::Not, _)
+        | Expr::IsNull(_)
+        | Expr::NotNull(_) => INVALID_OID,
+        Expr::SubqueryResult {
+            subquery_id,
+            query_type,
+            ..
+        } => match query_type {
+            SubqueryType::RowValue { column, .. } => {
+                sublink_column(cx, *subquery_id, *column)?.collation.0
+            }
+            SubqueryType::Array { .. } => sublink_column(cx, *subquery_id, 0)?.collation.0,
+            SubqueryType::Exists { .. } | SubqueryType::In { .. } => INVALID_OID,
+        },
+        Expr::Typed(node) => match &**node {
+            Typed::Const { collation, .. }
+            | Typed::Param { collation, .. }
+            | Typed::ExecParam { collation, .. }
+            | Typed::Func { collation, .. }
+            | Typed::Aggregate { collation, .. }
+            | Typed::Op { collation, .. }
+            | Typed::NullIf { collation, .. }
+            | Typed::Relabel { collation, .. }
+            | Typed::CoerceViaIo { collation, .. }
+            | Typed::ArrayCoerce { collation, .. }
+            | Typed::Collate { collation, .. }
+            | Typed::Case { collation, .. }
+            | Typed::CaseTest { collation, .. }
+            | Typed::CoerceToDomain { collation, .. }
+            | Typed::CoerceToDomainValue { collation, .. }
+            | Typed::Array { collation, .. }
+            | Typed::Coalesce { collation, .. }
+            | Typed::MinMax { collation, .. }
+            | Typed::SubscriptingRef { collation, .. }
+            | Typed::ArraySubLink { collation, .. } => collation.0,
+            Typed::InlinableCall { call, body: _ } => expr_collation(cx, call)?,
+            Typed::SqlValueFunction { ty, .. } => {
+                if ty.id.0 == NAMEOID {
+                    C_COLLATION_OID
+                } else {
+                    INVALID_OID
+                }
+            }
+            Typed::DistinctFrom { .. }
+            | Typed::ScalarArrayOp { .. }
+            | Typed::Row { .. }
+            | Typed::BooleanTest { .. }
+            | Typed::RowNullTest { .. } => INVALID_OID,
+        },
+        _ => return Err(unrecognized(expr)),
+    })
+}
+
+/// The subquery result column that an `Expr::SubqueryResult` reads.
+fn sublink_column(
+    cx: &dyn ColumnTypes,
+    subquery_id: ast::TableInternalId,
+    column: usize,
+) -> Result<ast::ValueType> {
+    cx.subquery_columns(subquery_id)
+        .get(column)
+        .copied()
+        .ok_or_else(|| Error::internal("subquery has too few columns"))
+}
+
+/// Port of `applyRelabelType` with `overwrite_ok`.
+pub(super) fn apply_relabel_type(
+    cx: &dyn ColumnTypes,
+    mut arg: Expr,
+    rtype: Oid,
+    rtypmod: i32,
+    rcollid: Oid,
+    rformat: CoercionForm,
+) -> Result<Expr> {
+    loop {
+        match arg {
+            Expr::Typed(node) if matches!(*node, Typed::Relabel { .. }) => {
+                let Typed::Relabel { arg: inner, .. } = *node else {
+                    unreachable!("the guard matched a Relabel");
+                };
+                arg = inner;
+            }
+            other => {
+                arg = other;
+                break;
+            }
+        }
+    }
+    if let Expr::Typed(node) = &mut arg {
+        if let Typed::Const { ty, collation, .. } = &mut **node {
+            *ty = dialect_type(rtype, rtypmod);
+            *collation = CollationId(rcollid);
+            return Ok(arg);
+        }
+    }
+    if expr_type(cx, &arg)? == rtype
+        && expr_typmod(cx, &arg)? == rtypmod
+        && expr_collation(cx, &arg)? == rcollid
+    {
+        return Ok(arg);
+    }
+    Ok(typed(Typed::Relabel {
+        arg,
+        ty: dialect_type(rtype, rtypmod),
+        collation: CollationId(rcollid),
+        format: rformat,
+    }))
+}
+
+/// Calls `visit` on each direct child of a typed node (`expression_tree_walker`).
+/// A subquery's query is not a child.
+pub(super) fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
+    match expr {
+        Expr::Binary(left, _, right) => {
+            visit(left);
+            visit(right);
+        }
+        Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg),
+        Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs),
+        Expr::Typed(node) => node.for_each_child(visit),
+        _ => {}
+    }
+}
+
+/// [for_each_child] with mutable sub-expressions.
+pub(super) fn for_each_child_mut<'a>(
+    expr: &'a mut Expr,
+    visit: &mut dyn FnMut(&'a mut Expr) -> Result<()>,
+) -> Result<()> {
+    match expr {
+        Expr::Binary(left, _, right) => {
+            visit(left)?;
+            visit(right)?;
+        }
+        Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg)?,
+        Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs)?,
+        Expr::Typed(node) => node.for_each_child_mut(visit)?,
+        _ => {}
+    }
+    Ok(())
+}

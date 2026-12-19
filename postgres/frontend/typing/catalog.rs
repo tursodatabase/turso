@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 
 /// The identifier of a catalog row.
-pub(super) type Oid = u32;
+pub(crate) type Oid = u32;
 
 /// The system-cache searches that the typer makes. The dialect of the
 /// engine holds the typer and is shared between threads, so a catalog is

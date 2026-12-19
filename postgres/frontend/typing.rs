@@ -802,9 +802,152 @@ mod builtins;
     reason = "the ports of PostgreSQL's functions have no caller until a later pull request of the stack wires them into the frontend"
 )]
 mod catalog;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod coerce;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod collate;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod env;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod error;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod expr;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod func;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod funcapi;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod keywords;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod lsyscache;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod namespace;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod nodes;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod oids;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod oper;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod parse_type;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod pg_proc;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod ruleutils;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod statement;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod subscript;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod tablecmds;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod typcache;
+#[allow(
+    dead_code,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+mod typer;
 
 pub(crate) use builtins::Builtins;
 pub(crate) use catalog::AggregateRow;
 pub(crate) use catalog::Catalog;
+#[allow(
+    unused_imports,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+pub(crate) use catalog::Oid;
 pub(crate) use catalog::ProcRow;
 pub(crate) use catalog::TypeRow;
+#[allow(
+    unused_imports,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+pub(crate) use coerce::CoercionContext;
+#[allow(
+    unused_imports,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+pub(crate) use env::Environment;
+#[allow(
+    unused_imports,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+pub(crate) use error::{Error, Result};
+#[allow(
+    unused_imports,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+pub(crate) use namespace::SearchPath;
+#[allow(
+    unused_imports,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+pub(crate) use tablecmds::ForeignKeyOperators;
+#[allow(
+    unused_imports,
+    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
+)]
+pub(crate) use typer::{StatementTyper, Typer};
+
+#[cfg(test)]
+mod tests;
