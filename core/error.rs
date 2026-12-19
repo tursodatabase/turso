@@ -246,6 +246,18 @@ pub enum LimboError {
     UndefinedParameter(u32),
     #[error("No such index: {name}")]
     UndefinedIndex { name: String },
+    /// A statement creates a table, a view, an index or a sequence whose name
+    /// another one has.
+    #[error("{0}")]
+    DuplicateTable(String),
+    #[error("{0}")]
+    DuplicateColumn(String),
+    #[error("{0}")]
+    DuplicateSchema(String),
+    /// A statement creates an object that exists and that is none of the
+    /// other duplicates, such as a type, an enum label or a trigger.
+    #[error("{0}")]
+    DuplicateObject(String),
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
@@ -810,7 +822,11 @@ impl LimboError {
             | Self::UndefinedColumn(..)
             | Self::UndefinedFunction(..)
             | Self::UndefinedParameter(..)
-            | Self::UndefinedCast(..) => true,
+            | Self::UndefinedCast(..)
+            | Self::DuplicateTable(..)
+            | Self::DuplicateColumn(..)
+            | Self::DuplicateSchema(..)
+            | Self::DuplicateObject(..) => true,
             Self::Corrupt(..)
             | Self::NotADB
             | Self::InternalError(..)

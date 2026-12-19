@@ -3112,7 +3112,7 @@ impl Connection {
                     self.db.dialect().as_ref(),
                 ) {
                     Ok(()) => {}
-                    Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
+                    Err(LimboError::DuplicateTable(_)) => {}
                     Err(LimboError::ExtensionError(msg)) => {
                         eprintln!("Warning: {msg}");
                     }
@@ -3129,7 +3129,7 @@ impl Connection {
                 false,
             ) {
                 Ok(()) => {}
-                Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
+                Err(LimboError::DuplicateTable(_)) => {}
                 Err(LimboError::ExtensionError(msg)) => eprintln!("Warning: {msg}"),
                 Err(e) => return Err(e),
             }

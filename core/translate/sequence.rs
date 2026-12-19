@@ -1111,7 +1111,11 @@ pub(super) fn translate_create_sequence(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" already exists", normalized_name);
+        bail_error!(
+            DuplicateTable,
+            "sequence \"{}\" already exists",
+            normalized_name
+        );
     }
 
     // Validate parameters early (gives immediate error instead of deferred)
