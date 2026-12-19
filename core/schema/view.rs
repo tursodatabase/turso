@@ -216,7 +216,7 @@ fn view_source_from_select_table(
                 join_info: None,
             })
         }
-        ast::SelectTable::TableCall(name, _, alias) => {
+        ast::SelectTable::TableCall(name, _, alias, _) => {
             let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
             let table_alias = alias
                 .as_ref()

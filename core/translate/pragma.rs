@@ -128,7 +128,8 @@ fn resolve_index_pragma_namespace(
     }
 
     let has_index = |schema: &Schema, namespace: NamespaceId, name: &str| {
-        !matches!(find_index_by_name(schema, namespace, name), Ok(None))
+        let typer = resolver.catalog.typer_if_any();
+        !matches!(find_index_by_name(schema, namespace, name, typer), Ok(None))
     };
     let namespace = resolver.resolve_unqualified_existing(index_name, has_index)?;
     if resolver.with_schema(namespace.database_id, |schema| {
@@ -1143,6 +1144,7 @@ fn query_pragma(
                         schema,
                         index_namespace.id,
                         &index_name,
+                        resolver.catalog.typer_if_any(),
                     )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             program.emit_int(seqno as i64, base_reg);
@@ -1185,6 +1187,7 @@ fn query_pragma(
                         schema,
                         index_namespace.id,
                         &index_name,
+                        resolver.catalog.typer_if_any(),
                     )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             let desc = matches!(col.order, ast::SortOrder::Desc);
@@ -1262,7 +1265,10 @@ fn query_pragma(
                     if let Some(table) = schema.get_table(table_namespace.id, &table_name) {
                         let btree = table.btree();
                         let without_rowid_pk_index = match &btree {
-                            Some(bt) => without_rowid_primary_key_index(bt)?,
+                            Some(bt) => without_rowid_primary_key_index(
+                                bt,
+                                resolver.catalog.typer_if_any(),
+                            )?,
                             None => None,
                         };
 
@@ -1963,20 +1969,22 @@ fn find_index_or_without_rowid_primary_key(
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = find_index_by_name(schema, namespace, name)? {
+    if let Some(index) = find_index_by_name(schema, namespace, name, typer)? {
         return Ok(Some(index));
     }
     let Some(table) = schema.get_btree_table(namespace, name) else {
         return Ok(None);
     };
-    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+    Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
 fn find_index_by_name(
     schema: &Schema,
     namespace: NamespaceId,
     index_name: &str,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Option<Arc<Index>>> {
     if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
@@ -1988,10 +1996,13 @@ fn find_index_by_name(
     else {
         return Ok(None);
     };
-    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+    Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
-fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> {
+fn without_rowid_primary_key_index(
+    table: &BTreeTable,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+) -> Result<Option<Index>> {
     if table.has_rowid {
         return Ok(None);
     }
@@ -2009,6 +2020,7 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
         primary_key.and_then(|us| us.conflict_clause),
         primary_key.map_or(&[], |us| us.columns.as_slice()),
         primary_key.and_then(|us| us.constraint_name.clone()),
+        typer,
     )?;
     Ok(Some(index))
 }

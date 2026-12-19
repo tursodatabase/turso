@@ -22,7 +22,7 @@ pub(in crate::translate) fn emit_row_from_cursor(
     for (idx, column) in columns.iter().enumerate() {
         if !column.is_virtual_generated() {
             emit_stored_column(program, cursor_id, idx, column_regs[idx], resolver)?;
-            maybe_apply_affinity(column.ty(), column_regs[idx], program);
+            maybe_apply_affinity(column, column_regs[idx], program);
         }
     }
     if !table.has_virtual_columns() {

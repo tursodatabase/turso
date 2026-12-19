@@ -280,6 +280,7 @@ fn untyped_array_of_the_value(name: &str, args: &[OperandType]) -> Option<Functi
         return None;
     }
     let array = ast::Type {
+        namespace: None,
         name: element.name.clone(),
         size: element.size.clone(),
         array_dimensions: 1,
@@ -496,6 +497,7 @@ fn registered_number(arg: &OperandType) -> Option<&'static str> {
 
 fn type_named(name: &str) -> ast::Type {
     ast::Type {
+        namespace: None,
         name: name.to_string(),
         size: None,
         array_dimensions: 0,

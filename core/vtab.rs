@@ -16,6 +16,8 @@ pub(crate) enum VirtualTableType {
     Pragma(PragmaVirtualTable),
     External(crate::ext::ExtensionTable),
     Internal(Arc<RwLock<dyn InternalVirtualTable>>),
+    /// A typed dialect's function call in FROM, such as `SELECT * FROM generate_series(1, 3)`.
+    Function(Arc<FunctionScan>),
 }
 
 #[derive(Clone, Debug)]
@@ -45,7 +47,7 @@ impl VirtualTable {
         match &self.vtab_type {
             VirtualTableType::Pragma(_) => true,
             VirtualTableType::External(table) => table.readonly(),
-            VirtualTableType::Internal(_) => true,
+            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => true,
         }
     }
 
@@ -82,8 +84,8 @@ impl VirtualTable {
         ident_rules: &'static dyn crate::schema::ident::IdentRules,
     ) -> crate::Result<Self> {
         Ok(VirtualTable {
+            columns: Self::columns_from_definitions(&name, columns, None)?,
             name,
-            columns: Self::columns_from_definitions(columns)?,
             strict: false,
             kind,
             vtab_type: VirtualTableType::Internal(table),
@@ -131,7 +133,7 @@ impl VirtualTable {
             )));
         };
 
-        let (columns, strict) = Self::resolve_columns(dialect, schema)?;
+        let (columns, strict) = Self::resolve_columns(dialect, name, schema)?;
         let vtab = VirtualTable {
             name: name.to_owned(),
             columns,
@@ -172,9 +174,10 @@ impl VirtualTable {
         let module = syms.vtab_modules.get(module_name);
         let (vtab_type, schema) =
             crate::ext::create_virtual_table(module_name, module, args, VTabKind::VirtualTable)?;
-        let (columns, strict) = Self::resolve_columns(dialect, schema)?;
+        let table_name = tbl_name.unwrap_or(module_name);
+        let (columns, strict) = Self::resolve_columns(dialect, table_name, schema)?;
         let vtab = VirtualTable {
-            name: tbl_name.unwrap_or(module_name).to_owned(),
+            name: table_name.to_owned(),
             columns,
             strict,
             kind: VTabKind::VirtualTable,
@@ -189,6 +192,7 @@ impl VirtualTable {
 
     fn resolve_columns(
         dialect: &(impl crate::dialect::Dialect + ?Sized),
+        table: &str,
         schema: String,
     ) -> crate::Result<(Vec<Column>, bool)> {
         if let ast::Cmd::Stmt(ast::Stmt::CreateTable {
@@ -201,7 +205,7 @@ impl VirtualTable {
             LimboError::ParseError("Failed to parse schema from virtual table module".to_string())
         })? {
             Ok((
-                Self::columns_from_definitions(&columns)?,
+                Self::columns_from_definitions(table, &columns, dialect.typer(None))?,
                 options.contains_strict(),
             ))
         } else {
@@ -211,8 +215,12 @@ impl VirtualTable {
         }
     }
 
+    /// The columns that `definitions` of the table `table` declare. With a typer, a column with
+    /// a SQLite type name that the dialect does not have is an error.
     pub(crate) fn columns_from_definitions(
+        table: &str,
         definitions: &[ast::ColumnDefinition],
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> crate::Result<Vec<Column>> {
         // A table keeps its columns for as long as the schema has it. A collect
         // of results does not know the length: the list has room for at least
@@ -221,11 +229,51 @@ impl VirtualTable {
         columns.try_reserve_exact(definitions.len())?;
         for definition in definitions {
             // The room is reserved, so the push does not allocate.
-            columns.push(Column::from_definition(
-                definition,
-                FromDefinitionFlags::empty(),
-                false,
-            )?);
+            // A virtual table column has a built-in type, so no search path is needed.
+            let typing = crate::schema::ColumnTyping {
+                typer,
+                search_order: &[],
+                usage_role: &crate::UsageRole::none(),
+            };
+            let mut column = if typer.is_some() {
+                // HIDDEN marks the column and is not part of the type name, so strip it before
+                // the typer sees it.
+                let hidden = definition.col_type.as_ref().is_some_and(|col_type| {
+                    col_type
+                        .name
+                        .split(' ')
+                        .any(|word| word.eq_ignore_ascii_case("HIDDEN"))
+                });
+                let mut definition = definition.clone();
+                if let Some(col_type) = definition.col_type.as_mut() {
+                    col_type.name = col_type
+                        .name
+                        .split(' ')
+                        .filter(|word| !word.eq_ignore_ascii_case("HIDDEN"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+                let mut column = Column::from_definition(
+                    &definition,
+                    FromDefinitionFlags::empty(),
+                    false,
+                    typing,
+                )
+                .map_err(|error| {
+                            LimboError::NotSupported(format!(
+                                "the dialect cannot type column \"{}\" of virtual table \"{table}\": {error}",
+                                definition.col_name.as_str()
+                            ))
+                        })?;
+                column.set_hidden(hidden);
+                column
+            } else {
+                // SQLite reads the affinity from the declared type with HIDDEN in it.
+                Column::from_definition(definition, FromDefinitionFlags::empty(), false, typing)?
+            };
+            // The module sets each rowid, so no virtual table column is a rowid alias.
+            column.set_rowid_alias(false);
+            columns.push(column);
         }
         // Like SQLite, HIDDEN marks the column and is not part of its declared type.
         for column in columns.iter_mut().filter(|column| column.hidden()) {
@@ -250,6 +298,9 @@ impl VirtualTable {
             VirtualTableType::Internal(table) => {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))
             }
+            VirtualTableType::Function(scan) => Ok(VirtualTableCursor::new_internal(Arc::new(
+                RwLock::new(FunctionScanCursor::new(scan.clone(), conn)),
+            ))),
         }
     }
 
@@ -261,7 +312,9 @@ impl VirtualTable {
         match &self.vtab_type {
             VirtualTableType::Pragma(_) => Err(LimboError::ReadOnly.into()),
             VirtualTableType::External(table) => table.update(args, state),
-            VirtualTableType::Internal(_) => Err(LimboError::ReadOnly.into()),
+            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
+                Err(LimboError::ReadOnly.into())
+            }
         }
     }
 
@@ -269,7 +322,7 @@ impl VirtualTable {
         match &self.vtab_type {
             VirtualTableType::Pragma(_) => Ok(()),
             VirtualTableType::External(table) => table.destroy(),
-            VirtualTableType::Internal(_) => Ok(()),
+            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => Ok(()),
         }
     }
 
@@ -282,6 +335,9 @@ impl VirtualTable {
             VirtualTableType::Pragma(table) => table.best_index(constraints),
             VirtualTableType::External(table) => table.best_index(constraints, order_by),
             VirtualTableType::Internal(table) => table.read().best_index(constraints, order_by),
+            VirtualTableType::Function(_) => {
+                unreachable!("the planner keeps the arguments of a function in FROM")
+            }
         }
     }
 
@@ -291,9 +347,11 @@ impl VirtualTable {
                 "Pragma virtual tables do not support transactions".to_string(),
             )),
             VirtualTableType::External(table) => table.begin(),
-            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
-                "Internal virtual tables currently do not support transactions".to_string(),
-            )),
+            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
+                Err(LimboError::ExtensionError(
+                    "Internal virtual tables currently do not support transactions".to_string(),
+                ))
+            }
         }
     }
 
@@ -303,9 +361,11 @@ impl VirtualTable {
                 "Pragma virtual tables do not support transactions".to_string(),
             )),
             VirtualTableType::External(table) => table.commit(),
-            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
-                "Internal virtual tables currently do not support transactions".to_string(),
-            )),
+            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
+                Err(LimboError::ExtensionError(
+                    "Internal virtual tables currently do not support transactions".to_string(),
+                ))
+            }
         }
     }
 
@@ -315,9 +375,11 @@ impl VirtualTable {
                 "Pragma virtual tables do not support transactions".to_string(),
             )),
             VirtualTableType::External(table) => table.rollback(),
-            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
-                "Internal virtual tables currently do not support transactions".to_string(),
-            )),
+            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
+                Err(LimboError::ExtensionError(
+                    "Internal virtual tables currently do not support transactions".to_string(),
+                ))
+            }
         }
     }
 
@@ -327,9 +389,11 @@ impl VirtualTable {
                 "Pragma virtual tables do not support renaming".to_string(),
             )),
             VirtualTableType::External(table) => table.rename(new_name),
-            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
-                "Internal virtual tables currently do not support renaming".to_string(),
-            )),
+            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
+                Err(LimboError::ExtensionError(
+                    "Internal virtual tables currently do not support renaming".to_string(),
+                ))
+            }
         }
     }
 }
@@ -784,6 +848,121 @@ impl Drop for ExtVirtualTableCursor {
     }
 }
 
+/// A FROM call of a function that the typer chose. The main loop evaluates the arguments
+/// ([crate::translate::plan::Scan::VirtualTable]) for each row of the tables before it.
+#[derive(Debug)]
+pub(crate) struct FunctionScan {
+    pub(crate) site: crate::dialect::CallSite,
+    pub(crate) code: Arc<dyn crate::dialect::DialectTableFunc>,
+    pub(crate) strict: bool,
+    /// True when the function returns a set, as generate_series does. Else it returns one row.
+    pub(crate) returns_set: bool,
+    /// The type of each column, without the ordinality column.
+    pub(crate) columns: Vec<ast::ValueType>,
+    /// The column names from the call's column definition list, if it has one.
+    pub(crate) definitions: Option<Vec<String>>,
+    /// WITH ORDINALITY: one more column with the row number from 1.
+    pub(crate) ordinality: bool,
+}
+
+struct FunctionScanCursor {
+    scan: Arc<FunctionScan>,
+    conn: Arc<Connection>,
+    /// The rows that are left. A cursor must be Sync. The lock is never contended.
+    rows: Option<std::sync::Mutex<crate::dialect::TableFuncRows>>,
+    row: Vec<Value>,
+    /// The current row number, from 1.
+    ordinal: i64,
+}
+
+impl FunctionScanCursor {
+    fn new(scan: Arc<FunctionScan>, conn: Arc<Connection>) -> Self {
+        Self {
+            scan,
+            conn,
+            rows: None,
+            row: Vec::new(),
+            ordinal: 0,
+        }
+    }
+}
+
+impl InternalVirtualTableCursor for FunctionScanCursor {
+    fn filter(
+        &mut self,
+        args: &[Value],
+        _idx_str: Option<String>,
+        _idx_num: i32,
+    ) -> Result<bool, LimboError> {
+        self.ordinal = 0;
+        self.rows = None;
+        let scan = &self.scan;
+        if scan.strict && args.iter().any(|arg| matches!(arg, Value::Null)) {
+            // A strict function is not called with a NULL argument. A set is then empty, and a
+            // single row is NULL: `FROM generate_series(1, NULL)` returns no rows.
+            if !scan.returns_set {
+                let nulls = vec![Value::Null; scan.columns.len()];
+                self.rows = Some(std::sync::Mutex::new(Box::new(std::iter::once(Ok(nulls)))));
+            }
+        } else {
+            let context = crate::dialect::CallContext {
+                site: &scan.site,
+                connection: &self.conn,
+            };
+            self.rows = Some(std::sync::Mutex::new(scan.code.rows(
+                &context,
+                &scan.columns,
+                scan.definitions.as_deref(),
+                args,
+            )?));
+        }
+        self.next()
+    }
+
+    fn next(&mut self) -> Result<bool, LimboError> {
+        let Some(rows) = self.rows.as_mut() else {
+            return Ok(false);
+        };
+        let rows = rows
+            .get_mut()
+            .expect("the rows of a function in FROM are never shared");
+        match rows.next() {
+            Some(row) => {
+                let row = row?;
+                crate::turso_assert_eq!(
+                    row.len(),
+                    self.scan.columns.len(),
+                    "a function in FROM gives a value for each of its columns"
+                );
+                self.row = row;
+                self.ordinal += 1;
+                Ok(true)
+            }
+            None => {
+                self.rows = None;
+                Ok(false)
+            }
+        }
+    }
+
+    fn rowid(&self) -> i64 {
+        self.ordinal
+    }
+
+    fn column(&self, column: usize) -> Result<Value, LimboError> {
+        Ok(match self.row.get(column) {
+            Some(value) => value.clone(),
+            None => {
+                assert!(
+                    self.scan.ordinality && column == self.row.len(),
+                    "a function in FROM has no column {column}"
+                );
+                Value::from_i64(self.ordinal)
+            }
+        })
+    }
+}
+
 pub trait InternalVirtualTable: std::fmt::Debug + Send + Sync {
     fn name(&self) -> String;
     fn open(
@@ -813,6 +992,7 @@ pub fn column_definition(name: &str, declared_type: &str) -> ast::ColumnDefiniti
     ast::ColumnDefinition {
         col_name: ast::Name::exact(name.to_string()),
         col_type: (!declared_type.is_empty()).then(|| ast::Type {
+            namespace: None,
             name: declared_type.to_string(),
             size: None,
             array_dimensions: 0,

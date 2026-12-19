@@ -59,7 +59,7 @@ pub struct NamespaceRef {
 }
 
 impl NamespaceRef {
-    pub(crate) const fn root_of(database_id: usize) -> Self {
+    pub const fn root_of(database_id: usize) -> Self {
         Self {
             database_id,
             id: NamespaceId::ROOT,

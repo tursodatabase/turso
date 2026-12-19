@@ -7,6 +7,7 @@ use crate::sync::RwLock;
 use crate::sync::{atomic, Arc};
 use bumpalo::Bump;
 use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd, Reverse};
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -16,7 +17,7 @@ use crate::alloc::*;
 use crate::io::TempFile;
 #[cfg(anodized_panic)]
 use crate::types::compare_immutable_iter;
-use crate::types::{cmp_in_column, IOCompletions, ValueIterator};
+use crate::types::{cmp_in_column, try_cmp_in_column, IOCompletions, ValueIterator};
 use crate::{
     error::LimboError,
     io::{start_in_group, Buffer, Completion, CompletionGroup, File, IO},
@@ -159,8 +160,7 @@ pub struct Sorter {
     current: Option<ImmutableRecord>,
     /// The number of values in the key.
     key_len: usize,
-    /// The key info.
-    pub index_key_info: Rc<Vec<KeyInfo>>,
+    keys: Rc<SorterKeys>,
     /// Sorted chunks stored on disk.
     chunks: Vec<SortedChunk>,
     /// The heap of records consumed from the chunks and their corresponding chunk index.
@@ -194,6 +194,16 @@ pub struct Sorter {
     temp_store: crate::TempStore,
 }
 
+/// The keys of one sorter, shared by the records of its chunk heap.
+struct SorterKeys {
+    key_info: Vec<KeyInfo>,
+    /// True when a key has a typed dialect's order, whose comparison can fail.
+    dialect: bool,
+    /// The first comparison error while the chunk heap ordered its records. The heap cannot
+    /// return an error, so the sorter checks this after each heap change.
+    heap_error: RefCell<Option<LimboError>>,
+}
+
 impl Sorter {
     pub fn new(
         order: &[SortOrder],
@@ -205,7 +215,7 @@ impl Sorter {
         temp_store: crate::TempStore,
     ) -> Result<Self> {
         turso_assert_eq!(order.len(), collations.len());
-        let index_key_info = order
+        let key_info = order
             .iter()
             .zip(collations)
             .zip(nulls_orders)
@@ -214,13 +224,20 @@ impl Sorter {
                 collation,
                 nulls_order: nulls,
             })
-            .try_collect()?;
+            .try_collect::<Vec<KeyInfo>>()?;
+        let dialect = key_info
+            .iter()
+            .any(|key| matches!(key.collation, CollationSeq::Dialect(_)));
         let this = Self {
             arena: Bump::new(),
             records: vec![],
             current: None,
             key_len: order.len(),
-            index_key_info: Rc::new(index_key_info),
+            keys: Rc::new(SorterKeys {
+                key_info,
+                dialect,
+                heap_error: RefCell::new(None),
+            }),
             chunks: vec![],
             chunk_heap: TursoAllocExt::new(),
             max_buffer_size: max_buffer_size_bytes,
@@ -243,6 +260,18 @@ impl Sorter {
         self.records.is_empty() && self.chunks.is_empty()
     }
 
+    pub fn key_info(&self) -> &[KeyInfo] {
+        &self.keys.key_info
+    }
+
+    /// Fails with the comparison error from when the chunk heap ordered its records.
+    fn check_heap_comparisons(&self) -> Result<()> {
+        match self.keys.dialect.then(|| self.keys.heap_error.take()) {
+            Some(Some(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) const fn has_more(&self) -> bool {
         self.current.is_some()
     }
@@ -253,7 +282,7 @@ impl Sorter {
             .then_some(self.records.len()) as in_memory_rows,
         ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || in_memory_rows.is_none_or(|rows| {
             self.records.len() + usize::from(self.current.is_some()) == rows
-                && records_in_order(self.records.iter().rev(), &self.index_key_info)
+                && records_in_order(self.records.iter().rev(), &self.keys.key_info)
         }),
     )]
     pub fn sort(&mut self) -> IOResultOr<()> {
@@ -264,7 +293,7 @@ impl Sorter {
                         // Sort ascending then reverse - we pop from end so this gives ascending output.
                         // NOTE: We can't just sort descending because stable sort preserves insertion
                         // order for equal elements, and descending sort doesn't reverse equal elements.
-                        self.sort_records();
+                        self.sort_records()?;
                         self.records.reverse();
                         self.sort_state = SortState::Next;
                     } else {
@@ -355,7 +384,7 @@ impl Sorter {
                 return true;
             };
             !matches!(
-                compare_immutable_iter(a, b, &self.index_key_info),
+                compare_immutable_iter(a, b, &self.keys.key_info),
                 Ok(Ordering::Greater)
             )
         };
@@ -415,7 +444,7 @@ impl Sorter {
                         &self.arena,
                         record,
                         self.key_len,
-                        &self.index_key_info,
+                        &self.keys.key_info,
                     )?;
                     let record_ref = self.arena.try_alloc(sortable_record)?;
                     // SAFETY: try_alloc returns a valid, aligned, non-null pointer.
@@ -505,6 +534,7 @@ impl Sorter {
             self.current = None;
             return Ok(IOResult::Done(()));
         };
+        self.check_heap_comparisons()?;
         if let Some(ref error) = head.deserialization_error {
             return Err(error.clone().into());
         }
@@ -560,10 +590,11 @@ impl Sorter {
                     Reverse(BoxedSortableRecord::new(
                         record,
                         self.key_len,
-                        self.index_key_info.clone(),
+                        self.keys.clone(),
                     )?),
                     chunk_idx,
                 ))?;
+                self.check_heap_comparisons()?;
                 Ok(None)
             }
             ChunkNextResult::Done(None) => Ok(None),
@@ -585,7 +616,7 @@ impl Sorter {
             return Ok(None);
         }
 
-        self.sort_records();
+        self.sort_records()?;
 
         let chunk_file = match &self.temp_file {
             Some(temp_file) => temp_file.file.clone(),
@@ -635,12 +666,23 @@ impl Sorter {
 
     /// Sorts the in-memory records by key. The sort is stable, so records
     /// with equal keys keep the order of their inserts.
-    #[turso_macros::spec(ensures: records_in_order(self.records.iter(), &self.index_key_info))]
-    fn sort_records(&mut self) {
-        let key_info: &[KeyInfo] = &self.index_key_info;
+    #[turso_macros::spec(ensures: |out| {
+        out.is_err() || records_in_order(self.records.iter(), &self.keys.key_info)
+    })]
+    fn sort_records(&mut self) -> Result<()> {
+        let key_info: &[KeyInfo] = &self.keys.key_info;
+        if self.keys.dialect {
+            // A typed comparison can fail, and the standard sort cannot handle that.
+            let mut spare = Vec::try_with_capacity_ext(self.records.len())?;
+            // SAFETY: All pointers in records are valid (arena hasn't been reset).
+            return try_merge_sort(&mut self.records, &mut spare, &mut |a, b| unsafe {
+                a.as_ref().try_full_cmp(b.as_ref(), key_info)
+            });
+        }
         // SAFETY: All pointers in records are valid (arena hasn't been reset).
         self.records
             .sort_by(|a, b| unsafe { a.as_ref().cmp_keys(b.as_ref(), key_info) });
+        Ok(())
     }
 }
 
@@ -1080,6 +1122,56 @@ impl ArenaSortableRecord {
     }
 }
 
+impl ArenaSortableRecord {
+    /// Compares the full keys, for keys whose comparison can fail.
+    fn try_full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Result<Ordering> {
+        for ((self_val, other_val), key_info) in self
+            .key_values()
+            .iter()
+            .zip(other.key_values().iter())
+            .zip(key_info.iter())
+        {
+            let cmp = try_cmp_in_column(self_val, other_val, key_info)?;
+            if cmp != Ordering::Equal {
+                return Ok(cmp);
+            }
+        }
+        Ok(Ordering::Equal)
+    }
+}
+
+/// A stable sort with a comparison that can fail. `spare` is working space.
+/// After an error, the order of `items` is undefined.
+fn try_merge_sort<T: Copy>(
+    items: &mut [T],
+    spare: &mut Vec<T>,
+    compare: &mut impl FnMut(&T, &T) -> Result<Ordering>,
+) -> Result<()> {
+    if items.len() < 2 {
+        return Ok(());
+    }
+    let middle = items.len() / 2;
+    try_merge_sort(&mut items[..middle], spare, compare)?;
+    try_merge_sort(&mut items[middle..], spare, compare)?;
+    spare.clear();
+    spare.try_reserve(items.len())?;
+    let (mut left, mut right) = (0, middle);
+    while left < middle && right < items.len() {
+        // Take from the right only when it is less, so equal items keep their order.
+        if compare(&items[right], &items[left])? == Ordering::Less {
+            spare.push(items[right]);
+            right += 1;
+        } else {
+            spare.push(items[left]);
+            left += 1;
+        }
+    }
+    spare.extend_from_slice(&items[left..middle]);
+    spare.extend_from_slice(&items[right..]);
+    items.copy_from_slice(spare);
+    Ok(())
+}
+
 /// Returns true when each record is not greater than the next one by the full key comparison.
 /// Only the specs use this function.
 #[cfg(anodized_panic)]
@@ -1089,9 +1181,12 @@ fn records_in_order<'a>(
 ) -> bool {
     // SAFETY: the callers pass records whose arena is not reset.
     let records: Vec<&ArenaSortableRecord> = records.map(|r| unsafe { r.as_ref() }).collect();
-    records
-        .windows(2)
-        .all(|pair| pair[0].full_cmp(pair[1], key_info) != Ordering::Greater)
+    records.windows(2).all(|pair| {
+        !matches!(
+            pair[0].try_full_cmp(pair[1], key_info),
+            Ok(Ordering::Greater)
+        )
+    })
 }
 
 /// Heap-allocated record for external merge sort. Used when records are read
@@ -1102,7 +1197,7 @@ struct BoxedSortableRecord {
     /// or two columns (an index key has its column and the rowid), and the
     /// values of such a key need no allocation.
     key_values: SmallVec<[ValueRef<'static>; 2]>,
-    index_key_info: Rc<Vec<KeyInfo>>,
+    keys: Rc<SorterKeys>,
     deserialization_error: Option<LimboError>,
     /// Order-preserving prefix of the first key column; see [normalized_first_key].
     norm_key: u64,
@@ -1111,11 +1206,7 @@ struct BoxedSortableRecord {
 }
 
 impl BoxedSortableRecord {
-    fn new(
-        record: ImmutableRecord,
-        key_len: usize,
-        index_key_info: Rc<Vec<KeyInfo>>,
-    ) -> Result<Self> {
+    fn new(record: ImmutableRecord, key_len: usize, keys: Rc<SorterKeys>) -> Result<Self> {
         let mut value_iterator = record.iter()?;
         let mut key_values = SmallVec::new();
         key_values
@@ -1146,11 +1237,11 @@ impl BoxedSortableRecord {
             }
         }
 
-        let (norm_key, norm_decisive) = normalized_first_key(&key_values, &index_key_info);
+        let (norm_key, norm_decisive) = normalized_first_key(&key_values, &keys.key_info);
         Ok(Self {
             record,
             key_values,
-            index_key_info,
+            keys,
             deserialization_error,
             norm_key,
             norm_decisive,
@@ -1165,9 +1256,20 @@ impl BoxedSortableRecord {
             .key_values
             .iter()
             .zip(other.key_values.iter())
-            .zip(self.index_key_info.iter())
+            .zip(self.keys.key_info.iter())
         {
-            let cmp = cmp_in_column(&self_val, &other_val, key_info);
+            let cmp = match &key_info.collation {
+                CollationSeq::Dialect(_) => {
+                    match try_cmp_in_column(&self_val, &other_val, key_info) {
+                        Ok(cmp) => cmp,
+                        Err(error) => {
+                            self.keys.heap_error.borrow_mut().get_or_insert(error);
+                            return Ordering::Equal;
+                        }
+                    }
+                }
+                _ => cmp_in_column(&self_val, &other_val, key_info),
+            };
             if cmp != Ordering::Equal {
                 return cmp;
             }

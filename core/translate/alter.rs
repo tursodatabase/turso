@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    Dialect, DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -11,7 +11,7 @@ use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
-use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
+use crate::{turso_assert, turso_assert_eq, turso_assert_ne};
 use compact_str::CompactString;
 
 use super::{
@@ -34,14 +34,14 @@ use crate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
-            bind_self_reference, emit_stored_column, expr_type::column_type,
+            bind_generated_column, bind_self_reference, emit_stored_column, expr_type::column_type,
             translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
             SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         fkeys::{emit_fk_restrict_halt, fk_constraint_info},
         foreign_key_check::emit_check_of_child,
-        index::{check_index_key_column, expression_type_ordering},
+        index::{check_index_key_column, check_typed_index_key, expression_type_ordering},
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
@@ -1030,11 +1030,17 @@ pub(super) fn translate_alter_table(
                 .col_type
                 .as_ref()
                 .is_some_and(|ty| rowid_alias_dialect.typing().can_be_rowid_alias(ty));
+            let typing = crate::schema::ColumnTyping {
+                typer: resolver.catalog.typer_if_any(),
+                search_order: resolver.catalog.search_order(),
+                usage_role: resolver.catalog.usage_role(),
+            };
             let mut column = Column::from_definition(
                 &col_def,
                 FromDefinitionFlags::empty()
                     .with(FromDefinitionFlags::InStrictTable, btree.is_strict),
                 can_be_rowid_alias,
+                typing,
             )?;
 
             if btree.columns().len() >= crate::types::MAX_COLUMN {
@@ -1079,22 +1085,27 @@ pub(super) fn translate_alter_table(
             // TODO: All quoted ids will be quoted with `[]`, we should store some info from the parsed AST
             btree.columns_mut().push(column.clone());
             let self_table = Table::BTree(Arc::new(btree.clone()));
+            let new_column = btree.columns().len() - 1;
             for constraint in &constraints {
-                let (expr, kind) = match &constraint.constraint {
-                    ast::ColumnConstraint::Check { expr, .. } => (expr, SelfReference::Check),
-                    ast::ColumnConstraint::Generated { expr, .. } => {
-                        (expr, SelfReference::GeneratedColumn)
-                    }
-                    _ => continue,
-                };
-                bind_self_reference(
-                    &mut expr.as_ref().clone(),
-                    &self_table,
-                    TableInternalId::SELF_TABLE,
-                    namespace,
-                    kind,
-                    resolver,
-                )?;
+                match &constraint.constraint {
+                    ast::ColumnConstraint::Check { expr, .. } => bind_self_reference(
+                        &mut expr.as_ref().clone(),
+                        &self_table,
+                        TableInternalId::SELF_TABLE,
+                        namespace,
+                        SelfReference::Check,
+                        resolver,
+                    )?,
+                    ast::ColumnConstraint::Generated { expr, .. } => bind_generated_column(
+                        &mut expr.as_ref().clone(),
+                        &self_table,
+                        new_column,
+                        TableInternalId::SELF_TABLE,
+                        namespace,
+                        resolver,
+                    )?,
+                    _ => {}
+                }
             }
 
             btree.replace_column_foreign_keys(
@@ -1167,11 +1178,38 @@ pub(super) fn translate_alter_table(
                     .default
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
-                computes_default_for_existing_rows = (has_non_constant_default
-                    || dialect_converts_default(&column, resolver)?)
-                    && connection
-                        .dialect()
-                        .add_column_computes_default_for_existing_rows();
+                let rewrites_rows = connection
+                    .dialect()
+                    .add_column_computes_default_for_existing_rows();
+                computes_default_for_existing_rows = if column.value_type().is_some() {
+                    // FIXME(pg-attmissingval): old rows get the DEFAULT by SQLite rules. Until we
+                    // have attmissingval, rewrite the table with the typed default.
+                    let typed_default = column.default.is_some();
+                    if typed_default && !rewrites_rows {
+                        return Err(LimboError::NotSupported(
+                            "ADD COLUMN with a DEFAULT, in a typed dialect that does not \
+                             compute the default for the rows that exist"
+                                .to_string(),
+                        ));
+                    }
+                    // PostgreSQL casts each existing row's NULL to the column's domain, so a
+                    // domain with NOT NULL fails the ADD COLUMN on a table that has rows.
+                    let domain_without_default = column.default.is_none()
+                        && matches!(
+                            resolver.typing.implicit_null_default(&column, resolver)?,
+                            Some(ast::Expr::Typed(typed))
+                                if matches!(*typed, ast::Typed::CoerceToDomain { .. })
+                        );
+                    // A NOT NULL column with no default is checked on the NULL that each row gets.
+                    rewrites_rows
+                        && (has_non_constant_default
+                            || typed_default
+                            || domain_without_default
+                            || column.notnull())
+                } else {
+                    (has_non_constant_default || dialect_converts_default(&column, resolver)?)
+                        && rewrites_rows
+                };
                 // A default computed for each row is checked for NULL row by row
                 // in emit_column_constraints_validation.
                 let needs_notnull_check = column.notnull()
@@ -1525,11 +1563,17 @@ pub(super) fn translate_alter_table(
                             btree.is_strict,
                             &resolver.catalog,
                         )?;
+                        let typing = crate::schema::ColumnTyping {
+                            typer: resolver.catalog.typer_if_any(),
+                            search_order: resolver.catalog.search_order(),
+                            usage_role: resolver.catalog.usage_role(),
+                        };
                         let replacement_column = btree.column_for_alter(
                             column_index,
                             &definition,
                             resolver.schema(),
                             &*connection.dialect(),
+                            typing,
                         )?;
                         let old_column = &btree.columns()[column_index];
                         // Switching between a rowid alias and a key with an automatic
@@ -1676,9 +1720,8 @@ pub(super) fn translate_alter_table(
                     altered_table,
                     &table_indexes,
                     column_index,
-                    resolver.schema(),
-                    resolver.catalog.symbol_table,
-                    resolver.catalog.dialect.as_ref(),
+                    namespace,
+                    resolver,
                 )?;
             }
 
@@ -2038,6 +2081,12 @@ fn translate_add_constraint(
                 else {
                     return Ok(());
                 };
+                schema::check_foreign_key_column_types(
+                    dialect.typer(Some(s)),
+                    &fk,
+                    &btree,
+                    &parent,
+                )?;
                 dialect
                     .checks()
                     .check_foreign_key_column_types(s, &fk, &btree, &parent)
@@ -2210,7 +2259,13 @@ fn emit_unique_index_of_added_set(
         key_collation(key.collation, &ty, schema)?;
         // The automatic index is an index like the index of CREATE INDEX, so it
         // accepts the same columns.
-        check_index_key_column(column, &key.name, table, &resolver.catalog)?;
+        check_index_key_column(
+            column,
+            &key.name,
+            table,
+            resolver,
+            program.is_mvcc_enabled(),
+        )?;
         columns.try_push((position, key.sort_order))?;
     }
     // A load of the table text keeps only the first of two UNIQUE or PRIMARY
@@ -2268,6 +2323,7 @@ fn emit_unique_index_of_added_set(
         set.conflict_clause,
         &set.columns,
         set.constraint_name.clone(),
+        resolver.catalog.dialect.typer(Some(resolver.schema())),
     )?);
     let index_cursor_id = program.alloc_cursor_index(None, &index)?;
     emit_refill_index(
@@ -2637,12 +2693,19 @@ fn reject_change_of_indexed_column_order(
     rewritten_table: &BTreeTable,
     indexes: &[Arc<Index>],
     column_index: usize,
-    schema: &Schema,
-    syms: &SymbolTable,
-    dialect: &dyn Dialect,
+    namespace: NamespaceRef,
+    resolver: &Resolver,
 ) -> Result<()> {
+    let schema = resolver.schema();
+    let syms = resolver.catalog.symbol_table;
+    let dialect = resolver.catalog.dialect.as_ref();
     let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
+    // Bind a key expression over a typed column to the new table, so it gets the new type.
+    let typed_table = new_column
+        .value_type()
+        .is_some()
+        .then(|| Table::BTree(Arc::new(rewritten_table.clone())));
     for index in indexes {
         for (pos, index_column) in index.columns.iter().enumerate() {
             let order_changes = if index_column.pos_in_table == column_index {
@@ -2657,8 +2720,28 @@ fn reject_change_of_indexed_column_order(
                         )));
                     }
                     Some(_) => false,
-                    None => index_column.collation != new_column.collation(),
+                    None => {
+                        index_column.collation
+                            != new_column.key_collation(
+                                dialect.typer(Some(schema)),
+                                crate::dialect::KeyRequirement::Order,
+                            )?
+                    }
                 }
+            } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
+                // Only a key that sorts by its stored value is accepted, so the order does not
+                // change.
+                let mut key = key.clone();
+                bind_self_reference(
+                    &mut key,
+                    table,
+                    TableInternalId::SELF_TABLE,
+                    namespace,
+                    SelfReference::IndexExpression,
+                    resolver,
+                )?;
+                check_typed_index_key(index_column, Some(&key), rewritten_table, resolver)?;
+                false
             } else if index_column.pos_in_table == EXPR_INDEX_SENTINEL {
                 // An index expression sorts in the order of its type, which
                 // the column's new type can change, as for `x * 2`. The bound
@@ -3575,7 +3658,8 @@ impl TargetQualifiers {
                         }
                     }
                 }
-                ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _)
+                ast::SelectTable::Table(name, _, _)
+                | ast::SelectTable::TableCall(name, _, _, _)
                     if !is_cte =>
                 {
                     other_table_has_column |=
@@ -4156,7 +4240,7 @@ impl TriggerColumnRename<'_> {
             ast::SelectTable::Sub(from_clause, _) => {
                 self.joined_tables(from_clause, outer_target_qualifiers)?;
             }
-            ast::SelectTable::TableCall(_, args, _) => {
+            ast::SelectTable::TableCall(_, args, _, _) => {
                 for arg in args {
                     self.expr(
                         arg,
@@ -4917,7 +5001,7 @@ impl DropColumnCheck<'_> {
         match select_table {
             ast::SelectTable::Select { select, .. } => self.select(select, &[]),
             ast::SelectTable::Sub(from_clause, _) => self.joined_tables(from_clause, &[]),
-            ast::SelectTable::TableCall(_, args, _) => {
+            ast::SelectTable::TableCall(_, args, _, _) => {
                 for arg in args {
                     if let Some(bad) = self.expr(arg, &[])? {
                         return Ok(Some(bad));
@@ -4945,7 +5029,7 @@ impl DropColumnCheck<'_> {
             ast::SelectTable::Table(qualified_name, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
-            ast::SelectTable::TableCall(qualified_name, _, alias) => {
+            ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
             ast::SelectTable::Select { select, .. } => {
