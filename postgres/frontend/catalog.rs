@@ -35,8 +35,8 @@ use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_FUNCTION,
+    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
@@ -2537,15 +2537,13 @@ impl SnapshotRows for PgAttributeTable {
             attrelid INTEGER,
             attname name,
             atttypid INTEGER,
-            attstattarget INTEGER,
             attlen INTEGER,
             attnum INTEGER,
-            attndims INTEGER,
-            attcacheoff INTEGER,
             atttypmod INTEGER,
+            attndims INTEGER,
             attbyval BOOLEAN,
-            attstorage \"char\",
             attalign \"char\",
+            attstorage \"char\",
             attcompression \"char\",
             attnotnull BOOLEAN,
             atthasdef BOOLEAN,
@@ -2556,6 +2554,7 @@ impl SnapshotRows for PgAttributeTable {
             attislocal BOOLEAN,
             attinhcount INTEGER,
             attcollation INTEGER,
+            attstattarget INTEGER,
             attacl TEXT,
             attoptions TEXT,
             attfdwoptions TEXT,
@@ -2606,15 +2605,13 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(table_oid),                         // attrelid
                     Value::Text(col_name.into()),                       // attname
                     Value::from_i64(type_oid),                          // atttypid
-                    Value::from_i64(-1),                                // attstattarget
                     Value::from_i64(-1),                                // attlen
                     Value::from_i64(attnum),                            // attnum
-                    Value::from_i64(i64::from(col.array_dimensions())), // attndims
-                    Value::from_i64(-1),                                // attcacheoff
                     Value::from_i64(attribute_typmod(col)),             // atttypmod
+                    Value::from_i64(i64::from(col.array_dimensions())), // attndims
                     Value::from_i64(1),                                 // attbyval
-                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("i".into()),                            // attalign (int)
+                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("".into()),
                     Value::from_i64(notnull),      // attnotnull
                     Value::from_i64(has_def),      // atthasdef
@@ -2625,6 +2622,7 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(1),            // attislocal
                     Value::from_i64(0),            // attinhcount
                     Value::from_i64(0),            // attcollation
+                    Value::Null,                   // attstattarget
                     acl,                           // attacl
                     Value::Null,                   // attoptions
                     Value::Null,                   // attfdwoptions
@@ -2712,14 +2710,12 @@ fn simple_attribute_row(
         Value::build_text(column.name.clone()),
         Value::from_i64(attribute_type_oid(schema, column, true)),
         Value::from_i64(-1),
-        Value::from_i64(-1),
         Value::from_i64(position as i64 + 1),
-        Value::from_i64(i64::from(column.array_dimensions())),
-        Value::from_i64(-1),
         Value::from_i64(attribute_typmod(column)),
+        Value::from_i64(i64::from(column.array_dimensions())),
         Value::from_i64(1),
-        Value::build_text("p"),
         Value::build_text("i"),
+        Value::build_text("p"),
         Value::build_text(""),
         Value::from_i64(i64::from(column.notnull())),
         Value::from_i64(0),
@@ -2730,6 +2726,7 @@ fn simple_attribute_row(
         Value::from_i64(1),
         Value::from_i64(0),
         Value::from_i64(0),
+        Value::Null,
         Value::Null,
         Value::Null,
         Value::Null,
@@ -3017,6 +3014,7 @@ impl SnapshotRows for PgProcTable {
             procost REAL,
             prorows REAL,
             provariadic INTEGER,
+            prosupport TEXT,
             prokind \"char\",
             prosecdef BOOLEAN,
             proleakproof BOOLEAN,
@@ -3058,6 +3056,7 @@ impl SnapshotRows for PgProcTable {
                     Value::from_f64(proc.cost),
                     Value::from_f64(proc.rows),
                     Value::from_i64(proc.variadic_type),
+                    Value::build_text(support_function_name(proc.oid)),
                     Value::build_text(proc.kind),
                     Value::from_i64(0),
                     Value::from_i64(i64::from(proc.leakproof)),
@@ -3137,6 +3136,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::from_f64(definition.hints.cost),                          // procost
                 Value::from_f64(0.0),                                            // prorows
                 Value::from_i64(0),                                              // provariadic
+                Value::build_text("-"),                                          // prosupport
                 Value::build_text("f"),                                          // prokind
                 Value::from_i64(0),                                              // prosecdef
                 Value::from_i64(definition.hints.leakproof.into()),              // proleakproof
@@ -3163,6 +3163,16 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// `prosupport` of the built-in function `oid`, as the type regproc
+/// prints it: the name of the planner support function, or `-` for none.
+fn support_function_name(oid: i64) -> &'static str {
+    u32::try_from(oid)
+        .ok()
+        .and_then(turso_pg_catalog::PgProc::by_oid)
+        .and_then(|row| turso_pg_catalog::PgProc::by_oid(row.prosupport))
+        .map_or("-", |support| support.proname)
+}
+
 /// Virtual table implementation for pg_catalog.pg_database
 /// Returns one row per database, deriving the name from the database file path.
 #[derive(Debug)]
@@ -3177,14 +3187,16 @@ impl SnapshotRows for PgDatabaseTable {
             datlocprovider \"char\",
             datistemplate BOOLEAN,
             datallowconn BOOLEAN,
+            dathasloginevt BOOLEAN,
             datconnlimit INTEGER,
             datfrozenxid INTEGER,
             datminmxid INTEGER,
             dattablespace INTEGER,
             datcollate TEXT,
             datctype TEXT,
-            daticulocale TEXT,
+            datlocale TEXT,
             daticurules TEXT,
+            datcollversion TEXT,
             datacl TEXT,
             tableoid INTEGER HIDDEN
         ) STRICT";
@@ -3202,14 +3214,16 @@ impl SnapshotRows for PgDatabaseTable {
             Value::build_text("c"),           // datlocprovider (libc)
             Value::from_i64(0),               // datistemplate
             Value::from_i64(1),               // datallowconn
+            Value::from_i64(0),               // dathasloginevt
             Value::from_i64(-1),              // datconnlimit (unlimited)
             Value::from_i64(0),               // datfrozenxid
             Value::from_i64(0),               // datminmxid
             Value::from_i64(1663),            // dattablespace (pg_default)
             Value::build_text("en_US.UTF-8"), // datcollate
             Value::build_text("en_US.UTF-8"), // datctype
-            Value::Null,                      // daticulocale
+            Value::Null,                      // datlocale
             Value::Null,                      // daticurules
+            Value::Null,                      // datcollversion
             Value::Null,                      // datacl
         ]]
     }
@@ -3853,6 +3867,14 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             create: PgGetTableDefTable::new,
         },
     );
+    options = options.native_module(
+        "__turso_internal_sequence_data",
+        VTabKind::TableValuedFunction,
+        CatalogModule {
+            schema: PgGetSequenceDataTable::schema,
+            create: PgGetSequenceDataTable::new,
+        },
+    );
 
     options = options.native_module(
         "pg_input_error_info",
@@ -3913,7 +3935,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             create_sql: "CREATE TABLE pg_collation (
                 oid INTEGER, collname name, collnamespace INTEGER, collowner INTEGER,
                 collprovider \"char\", collisdeterministic INTEGER, collencoding INTEGER,
-                collcollate TEXT, collctype TEXT, colliculocale TEXT, collicurules TEXT,
+                collcollate TEXT, collctype TEXT, colllocale TEXT, collicurules TEXT,
                 collversion TEXT, tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),
@@ -3934,7 +3956,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_publication",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication (oid INTEGER, pubname name, pubowner INTEGER, puballtables INTEGER, pubinsert INTEGER, pubupdate INTEGER, pubdelete INTEGER, pubtruncate INTEGER, pubviaroot INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication (oid INTEGER, pubname name, pubowner INTEGER, puballtables INTEGER, pubinsert INTEGER, pubupdate INTEGER, pubdelete INTEGER, pubtruncate INTEGER, pubviaroot INTEGER, pubgencols \"char\", tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_publication_namespace",
@@ -4066,7 +4088,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             oid INTEGER, subdbid INTEGER, subskiplsn TEXT, subname name, subowner INTEGER,
             subenabled BOOLEAN, subbinary BOOLEAN, substream \"char\", subtwophasestate \"char\",
             subdisableonerr BOOLEAN, subpasswordrequired BOOLEAN, subrunasowner BOOLEAN,
-            subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
+            subfailover BOOLEAN, subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
             suborigin TEXT, tableoid INTEGER HIDDEN
         ) STRICT",
         ),
@@ -4923,6 +4945,168 @@ impl VirtualTable for PgInputErrorInfoTable {
             estimated_rows: 1,
             constraint_usages: usages,
         })
+    }
+}
+
+/// The table function `pg_get_sequence_data(sequence_oid regclass)` of
+/// PostgreSQL 18. It returns one row `(last_value, is_called)`. As in
+/// PostgreSQL, the two values are NULL when the oid is not the oid of a
+/// sequence, and when the role does not have SELECT on the sequence.
+///
+/// The translator casts the argument to regclass, so it is an oid or NULL here.
+#[derive(Debug)]
+struct PgGetSequenceDataTable;
+
+impl PgGetSequenceDataTable {
+    fn new() -> Self {
+        Self
+    }
+
+    fn schema() -> String {
+        "CREATE TABLE __turso_internal_sequence_data (
+            last_value BIGINT,
+            is_called BOOLEAN,
+            sequence_oid INTEGER HIDDEN
+        )"
+        .to_string()
+    }
+}
+
+const SEQUENCE_DATA_OID_COLUMN: u32 = 2;
+
+impl VirtualTable for PgGetSequenceDataTable {
+    type Cursor = PgGetSequenceDataCursor;
+
+    fn open(&self, conn: Arc<Connection>) -> Result<Self::Cursor> {
+        Ok(PgGetSequenceDataCursor {
+            conn,
+            statement: None,
+            row: [Value::Null, Value::Null],
+        })
+    }
+
+    fn best_index(
+        &self,
+        constraints: &[ConstraintInfo],
+        _order_by: &[OrderByInfo],
+    ) -> Result<IndexInfo, ResultCode> {
+        use turso_ext::{ConstraintOp, ConstraintUsage};
+
+        let constraint_usages = constraints
+            .iter()
+            .map(|constraint| {
+                let is_argument = constraint.usable
+                    && constraint.op == ConstraintOp::Eq
+                    && constraint.column_index == SEQUENCE_DATA_OID_COLUMN;
+                ConstraintUsage {
+                    argv_index: is_argument.then_some(1),
+                    omit: is_argument,
+                }
+            })
+            .collect();
+        Ok(IndexInfo {
+            idx_num: 0,
+            idx_str: None,
+            order_by_consumed: false,
+            estimated_cost: 1.0,
+            estimated_rows: 1,
+            constraint_usages,
+        })
+    }
+}
+
+struct PgGetSequenceDataCursor {
+    conn: Arc<Connection>,
+    /// The statement that reads the sequence, while it waits for I/O.
+    statement: Option<Statement>,
+    row: [Value; 2],
+}
+
+impl PgGetSequenceDataCursor {
+    /// The statement that reads the state of the sequence that `argument`
+    /// names. None when `argument` names no sequence that the role may read.
+    fn sequence_statement(&self, argument: &Value) -> Result<Option<Statement>> {
+        let Some(oid) = argument.as_int() else {
+            return Ok(None);
+        };
+        let schema = self.conn.current_schema();
+        let Some(class) = crate::classes::class_catalog(&schema)
+            .and_then(|catalog| catalog.get_by_oid(oid))
+            .filter(|class| class.relkind == RelationKind::Sequence)
+        else {
+            return Ok(None);
+        };
+        let may_select = self.conn.current_role_is_superuser()
+            || crate::classes::role_has_relation_privilege(
+                &schema,
+                class.relnamespace,
+                class.relname.as_str(),
+                self.conn.current_role(),
+                ast::Privilege::Select,
+            );
+        if !may_select {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT last_value, is_called FROM {}.{}",
+            quote_identifier(schema_name_of(&schema, class.relnamespace)),
+            quote_identifier(class.relname.as_str())
+        );
+        self.conn.prepare_internal(&sql).map(Some)
+    }
+}
+
+impl VirtualTableCursor for PgGetSequenceDataCursor {
+    fn next(&mut self) -> turso_core::types::IOResultOr<bool> {
+        Ok(IOResult::Done(false))
+    }
+
+    fn rowid(&self) -> i64 {
+        0
+    }
+
+    fn column(&mut self, column: usize) -> turso_core::types::IOResultOr<Value> {
+        Ok(IOResult::Done(
+            self.row.get(column).cloned().unwrap_or(Value::Null),
+        ))
+    }
+
+    fn filter(
+        &mut self,
+        args: &[Value],
+        _idx_str: Option<&str>,
+        _idx_num: i32,
+    ) -> turso_core::types::IOResultOr<bool> {
+        let Some(argument) = args.first() else {
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_FUNCTION,
+                "function pg_get_sequence_data() does not exist",
+                None,
+            )
+            .into());
+        };
+        // The engine calls filter again with the same arguments after the
+        // statement waited for I/O.
+        if self.statement.is_none() {
+            self.row = [Value::Null, Value::Null];
+            self.statement = self.sequence_statement(argument)?;
+        }
+        if let Some(statement) = &mut self.statement {
+            let cells = &mut self.row;
+            let result = statement.run_with_row_callback_nonblock(|row| {
+                *cells = [row.get_value(0).clone(), row.get_value(1).clone()];
+                Ok(())
+            });
+            match result {
+                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+                Ok(IOResult::Done(())) => self.statement = None,
+                Err(error) => {
+                    self.statement = None;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(IOResult::Done(true))
     }
 }
 
@@ -5881,7 +6065,7 @@ mod tests {
         assert_eq!(column_index::<PgClassTable>("relnamespace"), 2);
         assert_eq!(column_index::<PgClassTable>("relkind"), 17);
         assert_eq!(column_index::<PgAttributeTable>("attname"), 1);
-        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 26);
+        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 25);
     }
     use tempfile::tempdir;
     use turso_core::{ConnectOpts, SessionRole};

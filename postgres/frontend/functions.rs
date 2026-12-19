@@ -1039,10 +1039,12 @@ fn exec_pg_is_visible(_oid: i64) -> Boolean {
     Boolean(true)
 }
 
-/// PostgreSQL version advertised by version(). The major version matches the
-/// server_version startup parameter pgwire's DefaultServerParameterProvider
-/// sends, so the two claims agree.
-const SERVER_VERSION: &str = "16.6";
+/// The PostgreSQL version that version() and the `server_version` startup
+/// parameter of the server give. It is the version in `postgres/version`,
+/// which the catalogs of `turso_pg_catalog` come from. A client such as
+/// psql chooses the catalog columns that it reads by this version, so it
+/// must be the version of the catalogs.
+pub const SERVER_VERSION: &str = "18.7";
 
 /// Clients sometimes gate connection setup on this string: knex and TypeORM regex
 /// parse it as `^PostgreSQL ([\d.]+)`, so it must lead with a numeric version.

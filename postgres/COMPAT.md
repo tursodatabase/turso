@@ -95,10 +95,12 @@ The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
 `pg_namespace`, `pg_attribute`, `pg_type` (the built-in types that tursopg supports, with the values of PostgreSQL 18, the array of each, and the enum and domain types of the schema; a type without a row is not supported),
 `pg_enum`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_tables`, `pg_sequence`, `pg_sequences`,
 `pg_database`, `pg_roles` (built-in `postgres` superuser and `pg_database_owner`, and roles from `CREATE ROLE`), `pg_auth_members` (memberships from `GRANT role TO role`), `pg_proc`, `pg_am`,
-`pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info`. Present but
+`pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info` and
+`pg_get_sequence_data` (only as a function in FROM). Present but
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
+`pg_attribute`, `pg_proc` and `pg_database` have the columns of PostgreSQL 18, in its order.
 `pg_namespace` lists `pg_toast`, but `CREATE TYPE pg_toast.e AS ENUM ('a')` fails with
 `schema "pg_toast" does not exist`, where PostgreSQL creates the type.
 `pg_class` is a virtual table with all 34 PostgreSQL 18 columns and a hidden
