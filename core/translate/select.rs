@@ -2497,16 +2497,15 @@ fn check_sort_name_is_one_output_column(
     if aliases != ResultAliases::WholeTerm {
         return Ok(());
     }
-    let Some(name) = bare_name(expr) else {
+    let Some((name, indexes)) = result_columns_with_name(expr, plan, resolver) else {
         return Ok(());
     };
-    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
-    let mut columns_with_name = plan
-        .result_columns
-        .iter()
-        .filter(|column| column.name(&plan.table_references) == Some(name.as_str()));
-    if let Some(first) = columns_with_name.next() {
-        if columns_with_name.any(|other| !exprs_are_equivalent(&first.expr, &other.expr)) {
+    if let Some((&first, others)) = indexes.split_first() {
+        let first = &plan.result_columns[first].expr;
+        if others
+            .iter()
+            .any(|&other| !exprs_are_equivalent(first, &plan.result_columns[other].expr))
+        {
             crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
         }
     }
@@ -2607,8 +2606,10 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
-    let first_arm_name = resolver.catalog.dialect.compound_order_by_terms()
-        == crate::dialect::CompoundOrderByTerms::FirstArmName;
+    let first_arm_name = match resolver.catalog.dialect.compound_order_by_terms() {
+        crate::dialect::CompoundOrderByTerms::AnyArm => false,
+        crate::dialect::CompoundOrderByTerms::FirstArmName => true,
+    };
     match expr {
         // An explicit COLLATE wraps the column reference. Resolve the inner
         // reference and carry the collation so it overrides the referenced
@@ -2715,25 +2716,34 @@ fn compound_order_by_first_arm_name(
     first_arm: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let Some(name) = bare_name(expr) else {
+    let Some((name, indexes)) = result_columns_with_name(expr, first_arm, resolver) else {
         return Err(crate::LimboError::NotSupported(
             "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
         ));
     };
-    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
-    let mut columns_with_name = first_arm
+    match indexes[..] {
+        [index] => Ok(index),
+        [_, _, ..] => crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous"),
+        [] => crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist"),
+    }
+}
+
+/// The name that `expr` is, and the indexes of the result columns of `plan` that have this
+/// name. `None` when `expr` is not a bare name.
+fn result_columns_with_name(
+    expr: &ast::Expr,
+    plan: &SelectPlan,
+    resolver: &Resolver,
+) -> Option<(String, Vec<usize>)> {
+    let name = normalize_ident(resolver.schema().ident_rules(), bare_name(expr)?.as_str());
+    let indexes = plan
         .result_columns
         .iter()
         .enumerate()
-        .filter(|(_, column)| column.name(&first_arm.table_references) == Some(name.as_str()))
-        .map(|(index, _)| index);
-    match (columns_with_name.next(), columns_with_name.next()) {
-        (Some(index), None) => Ok(index),
-        (Some(_), Some(_)) => {
-            crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous")
-        }
-        (None, _) => crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist"),
-    }
+        .filter(|(_, column)| column.name(&plan.table_references) == Some(name.as_str()))
+        .map(|(index, _)| index)
+        .collect();
+    Some((name, indexes))
 }
 
 fn resolve_compound_order_by(
