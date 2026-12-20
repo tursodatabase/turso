@@ -4938,6 +4938,216 @@ fn test_passive_checkpoint_preserves_late_dropped_root_tracking() {
     );
 }
 
+/// A DROP TABLE that prepared its schema before a passive checkpoint published the
+/// new root page of the table, and that commits after the publish, must not remove
+/// that root page from `dropped_root_pages`. Otherwise the B-tree stays allocated
+/// but nothing refers to it, and a later checkpoint never frees it.
+#[test]
+fn test_passive_checkpoint_preserves_drop_committed_after_root_publication() {
+    use turso_core::StepResult;
+
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE driver(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    setup.execute("INSERT INTO t VALUES (1, 'live')").unwrap();
+    let root_page = get_rows(
+        &setup,
+        "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'",
+    )[0][0]
+        .as_int()
+        .unwrap();
+    assert!(root_page < 0);
+
+    let checkpointer = db.connect();
+    checkpointer
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let checkpoint_injector =
+        FixedYieldInjector::new([CheckpointYieldPoint::AfterCollectTableRows.point()]);
+    checkpointer.set_yield_injector(Some(checkpoint_injector.clone()));
+    let mut checkpoint = checkpointer
+        .prepare("INSERT INTO driver VALUES (1)")
+        .unwrap();
+    let io = checkpoint.get_pager().io.clone();
+    let mut checkpoint_yielded = false;
+    for _ in 0..200_000 {
+        match checkpoint.step().unwrap() {
+            StepResult::Yield if checkpoint_injector.is_empty() => {
+                checkpoint_yielded = true;
+                break;
+            }
+            StepResult::IO => io.step().unwrap(),
+            StepResult::Yield => {}
+            StepResult::Done => {
+                panic!("checkpoint completed before AfterCollectTableRows yielded")
+            }
+            other => panic!("unexpected checkpoint result before yield: {other:?}"),
+        }
+    }
+    assert!(checkpoint_yielded);
+
+    // The DROP prepares its schema while t still has its negative root page, and
+    // pauses in its commit until the checkpoint has published the real one.
+    let dropper = db.connect();
+    let drop_injector = FixedYieldInjector::new([CommitYieldPoint::LogRecordPrepared.point()]);
+    dropper.set_yield_injector(Some(drop_injector.clone()));
+    let mut drop_table = dropper.prepare("DROP TABLE t").unwrap();
+    assert!(matches!(drop_table.step().unwrap(), StepResult::Yield));
+    assert!(drop_injector.is_empty());
+
+    checkpointer.set_yield_injector(None);
+    checkpoint.run_ignore_rows().unwrap();
+    drop(checkpoint);
+
+    dropper.set_yield_injector(None);
+    drop_table.run_ignore_rows().unwrap();
+    drop(drop_table);
+
+    let observer = db.connect();
+    assert!(get_rows(
+        &observer,
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 't'"
+    )
+    .is_empty());
+    assert_integrity_ok(&observer);
+
+    // Recovery finds the dropped root page in the logical log.
+    drop((setup, checkpointer, dropper, observer));
+    db.restart();
+    let observer = db.connect();
+    assert_integrity_ok(&observer);
+
+    // The next checkpoint frees the B-tree of t, so no page stays allocated for it.
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_integrity_ok(&observer);
+    assert!(db.get_db().clone_schema().dropped_root_pages.is_empty());
+}
+
+/// A transaction that copied the schema before a passive checkpoint freed the B-tree of a
+/// dropped table, and that changes the schema after the free, must not list the freed root
+/// page as dropped again when it commits.
+#[test]
+fn test_passive_checkpoint_free_survives_schema_change_of_older_transaction() {
+    check_passive_checkpoint_free_survives_schema_change(false);
+}
+
+/// Same as above, but the checkpoint gives the freed root page to a table that it creates
+/// in the same pass, so the page stays allocated.
+#[test]
+fn test_passive_checkpoint_reused_root_survives_schema_change_of_older_transaction() {
+    check_passive_checkpoint_free_survives_schema_change(true);
+}
+
+fn check_passive_checkpoint_free_survives_schema_change(reuse_root_page: bool) {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup.execute("INSERT INTO t VALUES (1, 'live')").unwrap();
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let root_page_of = |name: &str| {
+        get_rows(
+            &setup,
+            &format!("SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = '{name}'"),
+        )[0][0]
+            .as_int()
+            .unwrap()
+    };
+    let root_page = root_page_of("t");
+    assert!(root_page > 0);
+    setup.execute("DROP TABLE t").unwrap();
+    assert!(db
+        .get_db()
+        .clone_schema()
+        .dropped_root_pages
+        .contains(&root_page));
+    if reuse_root_page {
+        setup
+            .execute("CREATE TABLE u(id INTEGER PRIMARY KEY)")
+            .unwrap();
+    }
+
+    // The transaction copies the schema, which lists the root page of t as dropped.
+    let writer = db.connect();
+    writer.execute("BEGIN").unwrap();
+    get_rows(&writer, "SELECT count(*) FROM sqlite_schema");
+
+    setup.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert!(db.get_db().clone_schema().dropped_root_pages.is_empty());
+    if reuse_root_page {
+        assert_eq!(root_page_of("u"), root_page);
+    }
+
+    writer
+        .execute("CREATE TABLE w(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    writer.execute("COMMIT").unwrap();
+
+    assert!(db.get_db().clone_schema().dropped_root_pages.is_empty());
+    assert_integrity_ok(&db.connect());
+}
+
+/// A transaction that copied the schema while a table and its index had negative root
+/// pages, and that drops them after a passive checkpoint gave them real root pages, must
+/// list these root pages as dropped when it commits.
+#[test]
+fn test_passive_checkpoint_root_publication_before_drop_in_older_transaction() {
+    check_root_publication_before_drop_in_older_transaction("DROP TABLE t", 2);
+}
+
+/// Same as above, for a DROP INDEX.
+#[test]
+fn test_passive_checkpoint_root_publication_before_drop_index_in_older_transaction() {
+    check_root_publication_before_drop_in_older_transaction("DROP INDEX t_v", 1);
+}
+
+fn check_root_publication_before_drop_in_older_transaction(drop_sql: &str, dropped: usize) {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup.execute("CREATE INDEX t_v ON t(v)").unwrap();
+    setup.execute("INSERT INTO t VALUES (1, 'live')").unwrap();
+
+    // The transaction copies the schema while t and t_v have negative root pages.
+    let dropper = db.connect();
+    dropper.execute("BEGIN").unwrap();
+    get_rows(&dropper, "SELECT count(*) FROM sqlite_schema");
+
+    setup.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    let root_pages = get_rows(
+        &setup,
+        "SELECT rootpage FROM sqlite_schema WHERE name IN ('t', 't_v')",
+    );
+    assert!(root_pages.iter().all(|row| row[0].as_int().unwrap() > 0));
+
+    dropper.execute(drop_sql).unwrap();
+    dropper.execute("COMMIT").unwrap();
+    assert_eq!(db.get_db().clone_schema().dropped_root_pages.len(), dropped);
+    assert_integrity_ok(&db.connect());
+
+    // The next checkpoint frees the dropped B-trees.
+    setup.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert!(db.get_db().clone_schema().dropped_root_pages.is_empty());
+    assert_integrity_ok(&db.connect());
+}
+
 /// Runs `during` while an auto-checkpoint that materializes `t` is paused before its pager
 /// commit, then lets the checkpoint finish. `t` (and every table or index created with it)
 /// has a negative placeholder rootpage until that checkpoint publishes its real root.

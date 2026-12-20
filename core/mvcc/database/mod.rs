@@ -3951,7 +3951,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 if schema_did_change {
                     if self.db_id == crate::MAIN_DB_ID {
                         let schema = self.connection.schema.read().clone();
-                        self.connection.db.update_schema_if_newer(schema);
+                        self.connection.db.update_mvcc_schema_if_newer(schema);
                     } else {
                         self.connection.publish_database_schema(self.db_id);
                     }
