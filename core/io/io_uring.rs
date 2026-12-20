@@ -7,8 +7,8 @@ use super::{
 use crate::error::io_error;
 use crate::io::clock::{Clock, DefaultClock, MonotonicInstant, WallClockInstant};
 use crate::io::unix::{
-    is_ignorable_dir_sync_errno, open_parent_dir, parent_dir_for_open, unix_shared_wal_lock_byte,
-    unix_shared_wal_map, unix_shared_wal_unlock_byte,
+    open_parent_dir, parent_dir_for_open, unix_shared_wal_lock_byte, unix_shared_wal_map,
+    unix_shared_wal_unlock_byte,
 };
 use crate::storage::wal::CKPT_BATCH_PAGES;
 use crate::sync::atomic::{AtomicBool, Ordering};
@@ -533,14 +533,14 @@ impl RingState {
             }
             DirSyncPhase::DirSync => {
                 state.dir_fd = None;
-                if result >= 0 || is_ignorable_dir_sync_errno(-result) {
-                    state.dir_needs_sync.store(false, Ordering::Release);
-                    completion_from_key(user_data).complete(0);
-                } else {
-                    let err = std::io::Error::from_raw_os_error(-result);
-                    completion_from_key(user_data)
-                        .error(CompletionError::IOError(err.kind(), "io_uring_cqe"));
+                if result < 0 {
+                    debug!(
+                        "ignoring parent directory fsync error: {}",
+                        std::io::Error::from_raw_os_error(-result)
+                    );
                 }
+                state.dir_needs_sync.store(false, Ordering::Release);
+                completion_from_key(user_data).complete(0);
             }
         }
         Ok(())
@@ -906,7 +906,7 @@ impl File for UringFile {
         let fd = io_uring::types::Fd(self.file.as_raw_fd());
         if let Some(parent_dir) = &self.parent_dir {
             if self.dir_needs_sync.load(Ordering::Acquire) {
-                let dir_fd = open_parent_dir(parent_dir)?;
+                let dir_fd = open_parent_dir(parent_dir);
                 let key = get_key(c.clone());
                 let sync = io_uring::opcode::Fsync::new(fd).build().user_data(key);
                 let mut state = self.state.lock();
@@ -1046,10 +1046,8 @@ mod tests {
             Err(LimboError::IoBackendUnavailable(_)) => return,
             Err(e) => panic!("unexpected UringIO::new error: {e}"),
         };
-        let eloop_kind = std::io::Error::from_raw_os_error(libc::ELOOP).kind();
         let root = tempfile::tempdir().unwrap();
         let sub = root.path().join("sub");
-        let sub_moved = root.path().join("sub_moved");
         std::fs::create_dir(&sub).unwrap();
         let db_path = sub.join("test.db");
 
@@ -1061,30 +1059,9 @@ mod tests {
         io.wait_for_completion(w).unwrap();
         assert!(file.dir_needs_sync.load(Ordering::SeqCst));
 
-        std::fs::rename(&sub, &sub_moved).unwrap();
-        std::os::unix::fs::symlink("sub", &sub).unwrap();
-
-        for _ in 0..2 {
-            let err = file
-                .sync(Completion::new_sync(|_| {}), crate::io::FileSyncType::Fsync)
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    LimboError::CompletionError(CompletionError::IOError(kind, "open_parent_dir"))
-                        if kind == eloop_kind
-                ),
-                "expected ELOOP from open_parent_dir, got {err:?}"
-            );
-            assert!(file.dir_needs_sync.load(Ordering::SeqCst));
-            assert!(io.state.lock().dir_sync_states.is_empty());
-        }
-
-        std::fs::remove_file(&sub).unwrap();
-        std::fs::rename(&sub_moved, &sub).unwrap();
         let s1 = file
             .sync(Completion::new_sync(|_| {}), crate::io::FileSyncType::Fsync)
-            .expect("first sync must submit after parent dir restored");
+            .expect("first sync must submit");
         assert!(file.dir_needs_sync.load(Ordering::SeqCst));
         {
             let state = io.state.lock();
@@ -1097,16 +1074,11 @@ mod tests {
         assert!(!file.dir_needs_sync.load(Ordering::SeqCst));
         assert!(io.state.lock().dir_sync_states.is_empty());
 
-        std::fs::rename(&sub, &sub_moved).unwrap();
-        std::os::unix::fs::symlink("sub", &sub).unwrap();
         let s2 = file
             .sync(Completion::new_sync(|_| {}), crate::io::FileSyncType::Fsync)
-            .expect("subsequent sync must not reopen parent dir");
+            .expect("subsequent sync must submit");
         assert!(io.state.lock().dir_sync_states.is_empty());
         io.wait_for_completion(s2).unwrap();
-
-        std::fs::remove_file(&sub).unwrap();
-        std::fs::rename(&sub_moved, &sub).unwrap();
         drop(file);
 
         let existing = io
@@ -1115,13 +1087,52 @@ mod tests {
         assert!(!existing.dir_needs_sync.load(Ordering::SeqCst));
         assert!(existing.parent_dir.is_none());
 
-        std::fs::rename(&sub, &sub_moved).unwrap();
-        std::os::unix::fs::symlink("sub", &sub).unwrap();
         let s3 = existing
             .sync(Completion::new_sync(|_| {}), crate::io::FileSyncType::Fsync)
-            .expect("sync on non-Create open must not open parent dir");
+            .expect("sync on non-Create open must submit");
         assert!(io.state.lock().dir_sync_states.is_empty());
         io.wait_for_completion(s3).unwrap();
+        drop(existing);
+
+        let sub_eloop = root.path().join("sub_eloop");
+        let sub_eloop_moved = root.path().join("sub_eloop_moved");
+        std::fs::create_dir(&sub_eloop).unwrap();
+        let eloop_db_path = sub_eloop.join("eloop.db");
+        let eloop_file = io
+            .open_uring_file(eloop_db_path.to_str().unwrap(), OpenFlags::Create)
+            .unwrap();
+        let buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let w = eloop_file
+            .pwrite(0, buf, Completion::new_write(|_| {}))
+            .unwrap();
+        io.wait_for_completion(w).unwrap();
+        assert!(eloop_file.dir_needs_sync.load(Ordering::SeqCst));
+
+        std::fs::rename(&sub_eloop, &sub_eloop_moved).unwrap();
+        std::os::unix::fs::symlink("sub_eloop", &sub_eloop).unwrap();
+
+        let ok_seen = Arc::new(AtomicBool::new(false));
+        let ok_cb = ok_seen.clone();
+        let s4 = eloop_file
+            .sync(
+                Completion::new_sync(move |res| {
+                    assert_eq!(res, Ok(0));
+                    ok_cb.store(true, Ordering::SeqCst);
+                }),
+                crate::io::FileSyncType::Fsync,
+            )
+            .expect("first sync must ignore parent dir ELOOP");
+        {
+            let state = io.state.lock();
+            assert_eq!(state.dir_sync_states.len(), 1);
+            let dir_state = state.dir_sync_states.values().next().unwrap();
+            assert_eq!(dir_state.phase, DirSyncPhase::FileSync);
+            assert!(dir_state.dir_fd.is_none());
+        }
+        io.wait_for_completion(s4).unwrap();
+        assert!(ok_seen.load(Ordering::SeqCst));
+        assert!(!eloop_file.dir_needs_sync.load(Ordering::SeqCst));
+        assert!(io.state.lock().dir_sync_states.is_empty());
     }
 
     #[test]
@@ -1274,7 +1285,7 @@ mod tests {
             Err(e) => panic!("unexpected UringIO::new error: {e}"),
         };
         let dir = tempfile::tempdir().unwrap();
-        let dir_fd = open_parent_dir(dir.path()).unwrap();
+        let dir_fd = open_parent_dir(dir.path());
         assert!(dir_fd.is_some());
         let dir_needs_sync = Arc::new(AtomicBool::new(true));
         let group_calls = Arc::new(AtomicUsize::new(0));
@@ -1331,33 +1342,8 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
 
-        {
-            let dir_fd = open_parent_dir(dir.path()).unwrap();
-            let dir_needs_sync = Arc::new(AtomicBool::new(true));
-            let err_seen = Arc::new(AtomicBool::new(false));
-            let err_cb = err_seen.clone();
-            let c = Completion::new_sync(move |res| {
-                assert!(res.is_err());
-                err_cb.store(true, Ordering::SeqCst);
-            });
-            let key = get_key(c);
-            let dstate = DirSyncState {
-                dir_fd,
-                dir_needs_sync: dir_needs_sync.clone(),
-                phase: DirSyncPhase::DirSync,
-            };
-            let mut state = io.state.lock();
-            unsafe {
-                state
-                    .handle_dir_sync_completion(&io.ring, dstate, key, -libc::EIO)
-                    .unwrap();
-            }
-            assert!(dir_needs_sync.load(Ordering::SeqCst));
-            assert!(err_seen.load(Ordering::SeqCst));
-        }
-
-        for errno in [libc::EINVAL, libc::EROFS] {
-            let dir_fd = open_parent_dir(dir.path()).unwrap();
+        for errno in [libc::EIO, libc::EINVAL, libc::EROFS] {
+            let dir_fd = open_parent_dir(dir.path());
             let dir_needs_sync = Arc::new(AtomicBool::new(true));
             let ok_seen = Arc::new(AtomicBool::new(false));
             let ok_cb = ok_seen.clone();
@@ -1384,7 +1370,7 @@ mod tests {
         {
             use crate::sync::atomic::AtomicUsize;
 
-            let dir_fd = open_parent_dir(dir.path()).unwrap();
+            let dir_fd = open_parent_dir(dir.path());
             let dir_needs_sync = Arc::new(AtomicBool::new(true));
             let calls = Arc::new(AtomicUsize::new(0));
             let calls_cb = calls.clone();
@@ -1412,7 +1398,7 @@ mod tests {
         }
 
         {
-            let dir_fd = open_parent_dir(dir.path()).unwrap();
+            let dir_fd = open_parent_dir(dir.path());
             let dir_needs_sync = Arc::new(AtomicBool::new(true));
             let err_seen = Arc::new(AtomicBool::new(false));
             let err_cb = err_seen.clone();

@@ -31,7 +31,19 @@ impl UnixIO {
         debug!("Using IO backend 'syscall'");
         Ok(Self {})
     }
+}
 
+impl Clock for UnixIO {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        DefaultClock.current_time_monotonic()
+    }
+
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        DefaultClock.current_time_wall_clock()
+    }
+}
+
+impl UnixIO {
     fn open_unix_file(&self, path: &str, flags: OpenFlags) -> Result<Arc<UnixFile>> {
         trace!("open_file(path = {})", path);
         let mut file = std::fs::File::options();
@@ -59,16 +71,6 @@ impl UnixIO {
             unix_file.lock_file(true)?;
         }
         Ok(unix_file)
-    }
-}
-
-impl Clock for UnixIO {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        DefaultClock.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        DefaultClock.current_time_wall_clock()
     }
 }
 
@@ -123,34 +125,38 @@ pub(crate) fn parent_dir_for_open(path: &str, flags: OpenFlags) -> Option<PathBu
         .then(|| resolve_parent_dir(path))
 }
 
-pub(crate) fn open_parent_dir(dir: &Path) -> Result<Option<OwnedFd>> {
+pub(crate) fn open_parent_dir(dir: &Path) -> Option<OwnedFd> {
     match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(dir)
     {
-        Ok(file) => Ok(Some(OwnedFd::from(file))),
-        Err(err) => match err.kind() {
-            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory => {
-                debug!(
-                    "skipping parent directory sync for '{}': {}",
-                    dir.display(),
-                    err
-                );
-                Ok(None)
-            }
-            _ => Err(io_error(err, "open_parent_dir")),
-        },
+        Ok(file) => Some(OwnedFd::from(file)),
+        Err(err) => {
+            debug!(
+                "skipping parent directory sync for '{}': {}",
+                dir.display(),
+                err
+            );
+            None
+        }
     }
 }
 
-pub(crate) fn is_ignorable_dir_sync_errno(errno: i32) -> bool {
-    matches!(errno, libc::EINVAL | libc::EROFS)
+#[cfg(test)]
+thread_local! {
+    static SYNCED_PARENT_DIRS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn sync_parent_dir(dir: &Path, sync_type: FileSyncType) -> Result<()> {
-    let Some(dir_fd) = open_parent_dir(dir)? else {
-        return Ok(());
+#[cfg(test)]
+fn record_synced_parent_dir(dir: &Path) {
+    SYNCED_PARENT_DIRS.with(|dirs| dirs.borrow_mut().push(dir.to_path_buf()));
+}
+
+fn sync_parent_dir(dir: &Path, sync_type: FileSyncType) {
+    let Some(dir_fd) = open_parent_dir(dir) else {
+        return;
     };
 
     #[cfg(target_vendor = "apple")]
@@ -158,19 +164,15 @@ fn sync_parent_dir(dir: &Path, sync_type: FileSyncType) -> Result<()> {
         loop {
             let rc = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_FULLFSYNC) };
             if rc != -1 {
-                return Ok(());
+                #[cfg(test)]
+                record_synced_parent_dir(dir);
+                return;
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
                 continue;
             }
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY | libc::EROFS)
-            ) {
-                break;
-            }
-            return Err(io_error(err, "sync_parent_dir"));
+            break;
         }
     }
     #[cfg(not(target_vendor = "apple"))]
@@ -179,16 +181,20 @@ fn sync_parent_dir(dir: &Path, sync_type: FileSyncType) -> Result<()> {
     loop {
         let rc = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
         if rc != -1 {
-            return Ok(());
+            #[cfg(test)]
+            record_synced_parent_dir(dir);
+            return;
         }
         let err = std::io::Error::last_os_error();
         if err.kind() == ErrorKind::Interrupted {
             continue;
         }
-        if err.raw_os_error().is_some_and(is_ignorable_dir_sync_errno) {
-            return Ok(());
-        }
-        return Err(io_error(err, "sync_parent_dir"));
+        debug!(
+            "ignoring parent directory fsync error for '{}': {}",
+            dir.display(),
+            err
+        );
+        return;
     }
 }
 
@@ -589,7 +595,7 @@ impl File for UnixFile {
 
             if let Some(parent_dir) = &self.parent_dir {
                 if self.dir_needs_sync.load(Ordering::Acquire) {
-                    sync_parent_dir(parent_dir, sync_type)?;
+                    sync_parent_dir(parent_dir, sync_type);
                     self.dir_needs_sync.store(false, Ordering::Release);
                 }
             }
@@ -757,19 +763,27 @@ mod tests {
         );
     }
 
+    fn take_synced_parent_dirs() -> Vec<PathBuf> {
+        SYNCED_PARENT_DIRS.with(|dirs| std::mem::take(&mut *dirs.borrow_mut()))
+    }
+
     #[test]
-    fn test_open_parent_dir_handles_existing_missing_not_a_dir_and_permission_denied() {
+    fn test_open_parent_dir_handles_errors() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        assert!(open_parent_dir(dir.path()).unwrap().is_some());
+        assert!(open_parent_dir(dir.path()).is_some());
 
         let missing = dir.path().join("does_not_exist");
-        assert!(open_parent_dir(&missing).unwrap().is_none());
+        assert!(open_parent_dir(&missing).is_none());
 
         let regular_file = dir.path().join("regular.db");
         std::fs::write(&regular_file, b"seed").unwrap();
-        assert!(open_parent_dir(&regular_file).unwrap().is_none());
+        assert!(open_parent_dir(&regular_file).is_none());
+
+        let eloop = dir.path().join("eloop");
+        std::os::unix::fs::symlink("eloop", &eloop).unwrap();
+        assert!(open_parent_dir(&eloop).is_none());
 
         if unsafe { libc::geteuid() } != 0 {
             struct RestorePerms(PathBuf);
@@ -784,20 +798,17 @@ mod tests {
             std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o300)).unwrap();
             let _restore = RestorePerms(restricted.clone());
 
-            assert!(open_parent_dir(&restricted)
-                .expect("permission denied must not error")
-                .is_none());
+            assert!(open_parent_dir(&restricted).is_none());
         }
     }
 
     #[test]
     fn test_first_sync_executes_parent_dir_sync_and_clears_flag() {
-        let eloop_kind = std::io::Error::from_raw_os_error(libc::ELOOP).kind();
         for sync_type in [FileSyncType::Fsync, FileSyncType::FullFsync] {
             let root = tempfile::tempdir().unwrap();
             let sub = root.path().join("sub");
-            let sub_moved = root.path().join("sub_moved");
             std::fs::create_dir(&sub).unwrap();
+            let canonical_sub = std::fs::canonicalize(&sub).unwrap();
             let db_path = sub.join("test.db");
 
             let io = UnixIO::new().unwrap();
@@ -809,43 +820,19 @@ mod tests {
             io.wait_for_completion(w).unwrap();
             assert!(file.dir_needs_sync.load(Ordering::SeqCst));
 
-            std::fs::rename(&sub, &sub_moved).unwrap();
-            std::os::unix::fs::symlink("sub", &sub).unwrap();
-
-            for _ in 0..2 {
-                let c = Completion::new_sync(|_| {});
-                let err = file.sync(c.clone(), sync_type).unwrap_err();
-                assert!(
-                    matches!(
-                        err,
-                        LimboError::CompletionError(CompletionError::IOError(
-                            kind,
-                            "open_parent_dir"
-                        )) if kind == eloop_kind
-                    ),
-                    "expected ELOOP from open_parent_dir, got {err:?}"
-                );
-                assert!(!c.finished());
-                assert!(file.dir_needs_sync.load(Ordering::SeqCst));
-            }
-
-            std::fs::remove_file(&sub).unwrap();
-            std::fs::rename(&sub_moved, &sub).unwrap();
+            let _ = take_synced_parent_dirs();
             let c1 = file
                 .sync(Completion::new_sync(|_| {}), sync_type)
-                .expect("first sync must succeed after parent dir restored");
+                .expect("first sync must succeed");
             io.wait_for_completion(c1).unwrap();
+            assert_eq!(take_synced_parent_dirs(), vec![canonical_sub]);
             assert!(!file.dir_needs_sync.load(Ordering::SeqCst));
 
-            std::fs::rename(&sub, &sub_moved).unwrap();
-            std::os::unix::fs::symlink("sub", &sub).unwrap();
             let c2 = file
                 .sync(Completion::new_sync(|_| {}), sync_type)
-                .expect("subsequent sync must not reopen parent dir");
+                .expect("subsequent sync must succeed");
             io.wait_for_completion(c2).unwrap();
-
-            std::fs::remove_file(&sub).unwrap();
-            std::fs::rename(&sub_moved, &sub).unwrap();
+            assert!(take_synced_parent_dirs().is_empty());
             drop(file);
 
             let existing = io
@@ -854,12 +841,37 @@ mod tests {
             assert!(!existing.dir_needs_sync.load(Ordering::SeqCst));
             assert!(existing.parent_dir.is_none());
 
-            std::fs::rename(&sub, &sub_moved).unwrap();
-            std::os::unix::fs::symlink("sub", &sub).unwrap();
             let c3 = existing
                 .sync(Completion::new_sync(|_| {}), sync_type)
-                .expect("sync on non-Create open must not open parent dir");
+                .expect("sync on non-Create open must succeed");
             io.wait_for_completion(c3).unwrap();
+            assert!(take_synced_parent_dirs().is_empty());
+            drop(existing);
+
+            let sub_eloop = root.path().join("sub_eloop");
+            let sub_eloop_moved = root.path().join("sub_eloop_moved");
+            std::fs::create_dir(&sub_eloop).unwrap();
+            let eloop_db_path = sub_eloop.join("eloop.db");
+            let eloop_file = io
+                .open_unix_file(eloop_db_path.to_str().unwrap(), OpenFlags::Create)
+                .unwrap();
+            let buf = Arc::new(crate::Buffer::new_temporary(4096));
+            let w = eloop_file
+                .pwrite(0, buf, Completion::new_write(|_| {}))
+                .unwrap();
+            io.wait_for_completion(w).unwrap();
+            assert!(eloop_file.dir_needs_sync.load(Ordering::SeqCst));
+
+            std::fs::rename(&sub_eloop, &sub_eloop_moved).unwrap();
+            std::os::unix::fs::symlink("sub_eloop", &sub_eloop).unwrap();
+
+            let _ = take_synced_parent_dirs();
+            let c4 = eloop_file
+                .sync(Completion::new_sync(|_| {}), sync_type)
+                .expect("first sync must ignore parent dir ELOOP");
+            io.wait_for_completion(c4).unwrap();
+            assert!(!eloop_file.dir_needs_sync.load(Ordering::SeqCst));
+            assert!(take_synced_parent_dirs().is_empty());
         }
     }
 
