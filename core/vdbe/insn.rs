@@ -10,7 +10,7 @@ pub fn to_u32(v: usize) -> u32 {
 }
 
 use super::{execute, BranchOffset, CursorID, FuncCtx, InsnFunction, PageIdx};
-use crate::ast::{ResolveType, SortOrder};
+use crate::ast::{Name, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::{
@@ -22,25 +22,58 @@ use crate::{
     vdbe::affinity::Affinity,
     PreparedProgram, Value,
 };
+use compact_str::CompactString;
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
 
+/// What `Insn::Halt` does when it stops a statement with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltAction {
+    /// Raise the error of the halt with this action (see
+    /// `LimboError::error_action`). A failed constraint keeps the action in
+    /// its violation. Every other error can only abort.
+    Error(crate::error::ErrorAction),
+    /// `RAISE(ABORT | FAIL | ROLLBACK)`: raise a `LimboError::Raise` with
+    /// this action.
+    Raise(crate::error::ErrorAction),
+    /// `RAISE(IGNORE)`: skip the row that fired the trigger.
+    Ignore,
+}
+
+impl HaltAction {
+    /// The action of a halt that raises a plain error, or no error.
+    pub const ABORT: Self = Self::Error(crate::error::ErrorAction::Abort);
+}
+
+impl std::fmt::Display for HaltAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Error(action) => write!(f, "{action}"),
+            Self::Raise(action) => write!(f, "RAISE({action})"),
+            Self::Ignore => f.write_str("RAISE(IGNORE)"),
+        }
+    }
+}
+
 /// The program run by an `Insn::Program` instruction.
 ///
 /// Most callers already have a finished trigger or foreign-key action program.
-/// Recursive foreign-key actions are different: while compiling one action
-/// program, the generated SQL can need to emit a call back to that same action
-/// program before it has finished compiling.
+/// Recursive foreign-key actions and trigger bodies are different: while
+/// compiling one action program or trigger body, the generated SQL can need to
+/// emit a call back to that same program before it has finished compiling.
 #[derive(Debug, Clone)]
 pub enum Subprogram {
     /// A finished trigger or foreign-key action program.
     PreparedProgram(Arc<PreparedProgram>),
-    /// A recursive foreign-key action program that is still being compiled.
+    /// A recursive foreign-key action program or trigger body that is still
+    /// being compiled.
     ///
     /// Example: `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`.
     /// The action that deletes child rows from `t` can itself delete more rows
     /// from `t`, so it must call the same action program that is being built.
+    /// A trigger body that writes the table of its trigger calls itself in the
+    /// same way, but that call does not run (see `op_program`).
     /// The slot is filled after compilation finishes. The stored reference is
     /// weak so the finished program does not own itself.
     Pending(Arc<OnceLock<Weak<PreparedProgram>>>),
@@ -51,15 +84,12 @@ impl Subprogram {
     ///
     /// `Pending` must have been filled during compilation before execution
     /// reaches the instruction. If it has not been filled, compilation emitted
-    /// a recursive foreign-key action call without connecting it to the
-    /// finished action program.
+    /// a recursive call without connecting it to the finished program.
     pub(super) fn prepared_program(&self) -> crate::Result<Arc<PreparedProgram>> {
         match self {
             Self::PreparedProgram(program) => Ok(program.clone()),
             Self::Pending(program) => program.get().and_then(Weak::upgrade).ok_or_else(|| {
-                crate::LimboError::InternalError(
-                    "recursive foreign-key action subprogram was not resolved".into(),
-                )
+                crate::LimboError::InternalError("recursive subprogram was not resolved".into())
             }),
         }
     }
@@ -78,7 +108,7 @@ impl CmpInsFlags {
         (self.0 & flag) != 0
     }
 
-    pub fn null_eq(mut self) -> Self {
+    pub(crate) fn null_eq(mut self) -> Self {
         self.0 |= CmpInsFlags::NULL_EQ;
         self
     }
@@ -88,21 +118,21 @@ impl CmpInsFlags {
         self
     }
 
-    pub fn has_jump_if_null(&self) -> bool {
+    pub(super) fn has_jump_if_null(&self) -> bool {
         self.has(CmpInsFlags::JUMP_IF_NULL)
     }
 
-    pub fn has_nulleq(&self) -> bool {
+    pub(crate) fn has_nulleq(&self) -> bool {
         self.has(CmpInsFlags::NULL_EQ)
     }
 
-    pub fn with_affinity(mut self, affinity: Affinity) -> Self {
+    pub(crate) fn with_affinity(mut self, affinity: Affinity) -> Self {
         let aff_code = affinity.as_char_code();
         self.0 = (self.0 & !Self::AFFINITY_MASK) | aff_code;
         self
     }
 
-    pub fn get_affinity(&self) -> Affinity {
+    pub(super) fn get_affinity(&self) -> Affinity {
         let aff_code = self.0 & Self::AFFINITY_MASK;
         Affinity::from_char_code(aff_code)
     }
@@ -111,10 +141,10 @@ impl CmpInsFlags {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IdxInsertFlags(pub u8);
 impl IdxInsertFlags {
-    pub const APPEND: u8 = 0x01; // Hint: insert likely at the end
-    pub const NCHANGE: u8 = 0x02; // Increment the change counter
-    pub const USE_SEEK: u8 = 0x04; // Skip seek if last one was same key
-    pub const NO_OP_DUPLICATE: u8 = 0x08; // Do not error on duplicate key
+    const APPEND: u8 = 0x01; // Hint: insert likely at the end
+    pub(super) const NCHANGE: u8 = 0x02; // Increment the change counter
+    pub(super) const USE_SEEK: u8 = 0x04; // Skip seek if last one was same key
+    pub(super) const NO_OP_DUPLICATE: u8 = 0x08; // Do not error on duplicate key
     pub fn new() -> Self {
         IdxInsertFlags(0)
     }
@@ -129,7 +159,7 @@ impl IdxInsertFlags {
         }
         self
     }
-    pub fn use_seek(mut self, seek: bool) -> Self {
+    pub(crate) fn use_seek(mut self, seek: bool) -> Self {
         if seek {
             self.0 |= IdxInsertFlags::USE_SEEK;
         } else {
@@ -137,7 +167,7 @@ impl IdxInsertFlags {
         }
         self
     }
-    pub fn nchange(mut self, change: bool) -> Self {
+    pub(crate) fn nchange(mut self, change: bool) -> Self {
         if change {
             self.0 |= IdxInsertFlags::NCHANGE;
         } else {
@@ -149,7 +179,7 @@ impl IdxInsertFlags {
     /// This is a bit of a hack we use to make ephemeral indexes for UNION work --
     /// instead we should allow overwriting index interior cells, which we currently don't;
     /// this should (and will) be fixed in a future PR.
-    pub fn no_op_duplicate(mut self) -> Self {
+    pub(crate) fn no_op_duplicate(mut self) -> Self {
         self.0 |= IdxInsertFlags::NO_OP_DUPLICATE;
         self
     }
@@ -159,12 +189,12 @@ impl IdxInsertFlags {
 pub struct InsertFlags(pub u8);
 
 impl InsertFlags {
-    pub const UPDATE_ROWID_CHANGE: u8 = 0x01; // Flag indicating this is part of an UPDATE statement where the row's rowid is changed
-    pub const REQUIRE_SEEK: u8 = 0x02; // Flag indicating that a seek is required to insert the row
-    pub const EPHEMERAL_TABLE_INSERT: u8 = 0x04; // Flag indicating that this is an insert into an ephemeral table
-    pub const SET_LAST_ROWID: u8 = 0x08; // Flag indicating that this insert sets last_insert_rowid(). As in SQLite, only INSERT sets it
-    pub const SKIP_STATEMENT_CHANGE_COUNT: u8 = 0x10; // Flag indicating that changes() must not count this insert
-    pub const SKIP_ALL_CHANGE_COUNTS: u8 = 0x20; // Flag indicating that neither changes() nor total_changes() must count this insert
+    pub(super) const UPDATE_ROWID_CHANGE: u8 = 0x01; // Flag indicating this is part of an UPDATE statement where the row's rowid is changed
+    pub(crate) const REQUIRE_SEEK: u8 = 0x02; // Flag indicating that a seek is required to insert the row
+    pub(super) const EPHEMERAL_TABLE_INSERT: u8 = 0x04; // Flag indicating that this is an insert into an ephemeral table
+    pub(super) const SET_LAST_ROWID: u8 = 0x08; // Flag indicating that this insert sets last_insert_rowid(). As in SQLite, only INSERT sets it
+    pub(crate) const SKIP_STATEMENT_CHANGE_COUNT: u8 = 0x10; // Flag indicating that changes() must not count this insert
+    pub(super) const SKIP_ALL_CHANGE_COUNTS: u8 = 0x20; // Flag indicating that neither changes() nor total_changes() must count this insert
 
     pub fn new() -> Self {
         InsertFlags(0)
@@ -179,22 +209,22 @@ impl InsertFlags {
         self
     }
 
-    pub fn update_rowid_change(mut self) -> Self {
+    pub(crate) fn update_rowid_change(mut self) -> Self {
         self.0 |= InsertFlags::UPDATE_ROWID_CHANGE;
         self
     }
 
-    pub fn is_ephemeral_table_insert(mut self) -> Self {
+    pub(crate) fn is_ephemeral_table_insert(mut self) -> Self {
         self.0 |= InsertFlags::EPHEMERAL_TABLE_INSERT;
         self
     }
 
-    pub fn set_last_rowid(mut self) -> Self {
+    pub(crate) fn set_last_rowid(mut self) -> Self {
         self.0 |= InsertFlags::SET_LAST_ROWID;
         self
     }
 
-    pub fn skip_statement_change_count(mut self) -> Self {
+    pub(crate) fn skip_statement_change_count(mut self) -> Self {
         self.0 |= InsertFlags::SKIP_STATEMENT_CHANGE_COUNT;
         self
     }
@@ -245,18 +275,18 @@ impl<T: Copy + std::fmt::Display> std::fmt::Display for RegisterOrLiteral<T> {
 #[derive(Debug, Clone)]
 pub struct HashBuildData {
     pub cursor_id: CursorID,
-    pub key_start_reg: usize,
-    pub num_keys: usize,
-    pub hash_table_id: usize,
-    pub mem_budget: usize,
-    pub collations: Vec<CollationSeq>,
+    pub(crate) key_start_reg: usize,
+    pub(crate) num_keys: usize,
+    pub(crate) hash_table_id: usize,
+    pub(crate) mem_budget: usize,
+    pub(crate) collations: Vec<CollationSeq>,
     /// Starting register for payload columns to store in the hash entry.
     /// When Some: payload_start_reg..payload_start_reg+num_payload-1 contain values to cache.
-    pub payload_start_reg: Option<usize>,
+    pub(crate) payload_start_reg: Option<usize>,
     /// Number of payload columns to read
-    pub num_payload: usize,
+    pub(crate) num_payload: usize,
     /// Whether to track which entries are matched (for FULL OUTER JOIN).
-    pub track_matched: bool,
+    pub(crate) track_matched: bool,
 }
 
 /// Key columns of a seek that use `IS` instead of `=`, so NULL may match in
@@ -290,7 +320,7 @@ impl From<BitSet> for NullMatchingMask {
 #[derive(Debug, Clone)]
 pub struct RenameTableData {
     pub db: usize,
-    pub namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     pub from: String,
     pub to: String,
 }
@@ -299,69 +329,70 @@ pub struct RenameTableData {
 #[derive(Debug, Clone)]
 pub struct SequenceComputeNextData {
     pub db: usize,
-    pub namespace: NamespaceId,
-    pub seq_name: String,
-    pub in_value_reg: usize,
-    pub in_is_called_reg: usize,
-    pub was_empty_reg: usize,
-    pub out_value_reg: usize,
+    pub(crate) namespace: NamespaceId,
+    pub(crate) seq_name: String,
+    pub(crate) in_value_reg: usize,
+    pub(crate) in_is_called_reg: usize,
+    pub(crate) was_empty_reg: usize,
+    pub(crate) out_value_reg: usize,
 }
 
 /// Data for AddColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AddColumnData {
     pub db: usize,
-    pub namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     pub table: String,
     pub column: Column,
-    pub check_constraints: Vec<CheckConstraint>,
-    pub foreign_keys: Vec<Arc<ForeignKey>>,
+    pub(crate) check_constraints: Vec<CheckConstraint>,
+    pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
 }
 
 /// Data for AddConstraint instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AddConstraintData {
     pub db: usize,
-    pub namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     pub table: String,
     /// The UNIQUE sets, foreign keys and CHECK constraints of the table with
     /// the added constraint, as a load of the new table SQL reads them.
-    pub unique_sets: crate::alloc::Vec<UniqueSet>,
-    pub foreign_keys: crate::alloc::Vec<Arc<ForeignKey>>,
-    pub check_constraints: crate::alloc::Vec<CheckConstraint>,
+    pub(crate) unique_sets: crate::alloc::Vec<UniqueSet>,
+    pub(crate) foreign_keys: crate::alloc::Vec<Arc<ForeignKey>>,
+    pub(crate) check_constraints: crate::alloc::Vec<CheckConstraint>,
     /// The automatic index of an added UNIQUE constraint, without its root
     /// page, and the register that has the root page.
-    pub automatic_index: Option<(Arc<Index>, usize)>,
+    pub(crate) automatic_index: Option<(Arc<Index>, usize)>,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AlterColumnData {
     pub db: usize,
-    pub namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     pub table: String,
-    pub column_index: usize,
-    pub definition: crate::ast::ColumnDefinition,
-    pub rename: bool,
-    pub rewritten_triggers: Vec<(NamespaceRef, String, String)>,
-    pub renamed_index_methods: Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
+    pub(crate) column_index: usize,
+    pub(crate) definition: crate::ast::ColumnDefinition,
+    pub(crate) rename: bool,
+    pub(crate) rewritten_triggers: Vec<(NamespaceRef, String, String)>,
+    pub(crate) renamed_index_methods:
+        Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
 }
 
 /// Data for IntegrityCk instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct IntegrityCkData {
     pub db: usize,
-    pub max_errors: usize,
-    pub roots: Vec<i64>,
-    pub dropped_roots: Vec<i64>,
-    pub message_register: usize,
+    pub(crate) max_errors: usize,
+    pub(crate) roots: Vec<i64>,
+    pub(crate) dropped_roots: Vec<i64>,
+    pub(crate) message_register: usize,
 }
 
 /// Data for AddSequence instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AddSequenceData {
     pub db: usize,
-    pub namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     /// The sequence to add to the schema of `namespace`.
     pub sequence: Sequence,
 }
@@ -372,19 +403,19 @@ pub struct SorterOpenData {
     pub cursor_id: CursorID, // P1
     pub columns: usize,      // P2
     /// Combined order, collation, and nulls ordering per column.
-    pub order_collations_nulls:
+    pub(crate) order_collations_nulls:
         crate::alloc::Vec<(SortOrder, CollationSeq, Option<crate::ast::NullsOrder>)>,
 }
 
 /// Data for AggStep instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AggStepData {
-    pub acc_reg: usize,
+    pub(crate) acc_reg: usize,
     pub col: usize,
     /// The register of the second argument of the aggregate: the delimiter of group_concat, the
     /// value of a JSON object, the fraction of a percentile, or for array_agg a register that
     /// holds 1 when the argument is an array (0 or no register: it is not).
-    pub delimiter: usize,
+    pub(crate) delimiter: usize,
     pub func: AccumulatorFunc,
     /// The collation MIN, MAX, mode and percentile compare the argument with.
     /// BINARY for the aggregates that do not compare values.
@@ -393,7 +424,7 @@ pub struct AggStepData {
     /// the minimum or maximum of an earlier row, and to 0 otherwise. Bare
     /// columns of the query take their values from the rows where it is 0,
     /// as SQLite's OP_CollSeq register does. None for the other aggregates.
-    pub minmax_keeps_best_reg: Option<usize>,
+    pub(crate) minmax_keeps_best_reg: Option<usize>,
 }
 
 /// Which of SUM, TOTAL, or AVG an `IvmSumFinalize` instruction computes. The
@@ -427,15 +458,15 @@ pub enum IvmSumKind {
 ///   empty-group result and AVG's divisor.
 #[derive(Debug, Clone)]
 pub struct IvmSumData {
-    pub arg_reg: usize,
+    pub(crate) arg_reg: usize,
     /// The row's z-set weight: an integer, negative for a retraction.
-    pub weight_reg: usize,
-    pub int_wrapped_reg: usize,
-    pub int_wrap_count_reg: usize,
-    pub float_sum_reg: usize,
-    pub float_err_reg: usize,
-    pub non_int_count_reg: usize,
-    pub non_null_count_reg: usize,
+    pub(crate) weight_reg: usize,
+    pub(crate) int_wrapped_reg: usize,
+    pub(crate) int_wrap_count_reg: usize,
+    pub(crate) float_sum_reg: usize,
+    pub(crate) float_err_reg: usize,
+    pub(crate) non_int_count_reg: usize,
+    pub(crate) non_null_count_reg: usize,
 }
 
 /// Data for the `IvmSumFinalize` instruction (boxed to keep Insn small): the
@@ -444,13 +475,13 @@ pub struct IvmSumData {
 #[derive(Debug, Clone)]
 pub struct IvmSumFinalizeData {
     pub kind: IvmSumKind,
-    pub int_wrapped_reg: usize,
-    pub int_wrap_count_reg: usize,
-    pub float_sum_reg: usize,
-    pub float_err_reg: usize,
-    pub non_int_count_reg: usize,
-    pub non_null_count_reg: usize,
-    pub dest_reg: usize,
+    pub(crate) int_wrapped_reg: usize,
+    pub(crate) int_wrap_count_reg: usize,
+    pub(crate) float_sum_reg: usize,
+    pub(crate) float_err_reg: usize,
+    pub(crate) non_int_count_reg: usize,
+    pub(crate) non_null_count_reg: usize,
+    pub(crate) dest_reg: usize,
 }
 
 /// What `||` does with an array operand.
@@ -467,10 +498,10 @@ pub enum ArrayConcatMode {
 /// Data for ArrayEncode instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct ArrayEncodeData {
-    pub reg: usize,
+    pub(crate) reg: usize,
     /// The declared element type name, for error messages.
-    pub element_type: Arc<str>,
-    pub element_kind: crate::types::StrictType,
+    pub(crate) element_type: Arc<str>,
+    pub(crate) element_kind: crate::types::StrictType,
     pub target: ArrayEncodeTarget,
 }
 
@@ -505,11 +536,11 @@ impl std::fmt::Display for ArrayEncodeTarget {
 /// Data for HashDistinct instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct HashDistinctData {
-    pub hash_table_id: usize,
-    pub key_start_reg: usize,
-    pub num_keys: usize,
-    pub collations: Vec<CollationSeq>,
-    pub target_pc: BranchOffset,
+    pub(crate) hash_table_id: usize,
+    pub(crate) key_start_reg: usize,
+    pub(crate) num_keys: usize,
+    pub(crate) collations: Vec<CollationSeq>,
+    pub(crate) target_pc: BranchOffset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,35 +553,49 @@ pub enum ClearBtreeCount {
 #[derive(Debug, Clone)]
 pub struct ConstraintInfo {
     pub kind: crate::ConstraintKind,
-    pub constraint_name: Option<String>,
-    pub index_name: Option<String>,
-    pub table_name: String,
-    pub column_names: Vec<String>,
-    pub violation_regs: Vec<usize>,
-    pub row_col_names: Vec<String>,
-    pub foreign_key: Option<crate::ForeignKeyViolation>,
+    pub(crate) constraint_name: Option<String>,
+    pub(crate) index_name: Option<String>,
+    /// The table of the constraint. A [Name] keeps a name of up to 24 bytes
+    /// inline.
+    pub(crate) table_name: Name,
+    /// The columns of the constraint. Most constraints have one column, so
+    /// the list keeps one name inline.
+    pub(crate) column_names: smallvec::SmallVec<[Name; 1]>,
+    /// The registers of the values that the error reports. A key of one or
+    /// two columns, such as a rowid, fits inline.
+    pub(crate) violation_regs: smallvec::SmallVec<[usize; 2]>,
+    /// Whether `violation_regs` hold the whole row, which PostgreSQL shows
+    /// as "Failing row contains", and not the key of `column_names`. The
+    /// names of the columns of the row are not kept: only the translation
+    /// reads them, see `emit_constraint_values_output`.
+    pub(crate) row_values: bool,
+    pub(crate) foreign_key: Option<crate::ForeignKeyViolation>,
 }
 
 impl ConstraintInfo {
-    pub fn primary_key(
+    pub(crate) fn primary_key<'a>(
         table: &str,
         name: Option<String>,
-        cols: Vec<String>,
-        regs: Vec<usize>,
+        cols: impl IntoIterator<Item = &'a str>,
+        regs: impl IntoIterator<Item = usize>,
     ) -> Self {
         Self {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
             index_name: None,
-            table_name: table.to_string(),
-            column_names: cols,
-            violation_regs: regs,
-            row_col_names: vec![],
+            table_name: Name::exact_str(table),
+            column_names: cols.into_iter().map(Name::exact_str).collect(),
+            violation_regs: regs.into_iter().collect(),
+            row_values: false,
             foreign_key: None,
         }
     }
 
-    pub fn unique_index(table: &BTreeTable, index: &Index, regs: Vec<usize>) -> Self {
+    pub(crate) fn unique_index(
+        table: &BTreeTable,
+        index: &Index,
+        regs: impl IntoIterator<Item = usize>,
+    ) -> Self {
         let kind = if table.is_primary_key_index(index) {
             crate::ConstraintKind::PrimaryKey
         } else {
@@ -560,61 +605,62 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.as_str().to_string()),
-            table_name: table.name.key(),
-            column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
-            violation_regs: regs,
-            row_col_names: vec![],
+            table_name: Name::exact_str(&table.name.rules().key(table.name.as_str())),
+            column_names: index
+                .columns
+                .iter()
+                .map(|col| Name::exact_str(&col.name))
+                .collect(),
+            violation_regs: regs.into_iter().collect(),
+            row_values: false,
             foreign_key: None,
         }
     }
 
-    pub fn not_null(table: &str, col: String) -> Self {
+    pub(crate) fn not_null(table: &str, col: &str) -> Self {
         Self {
             kind: crate::ConstraintKind::NotNull,
             constraint_name: None,
             index_name: None,
-            table_name: table.to_string(),
-            column_names: vec![col],
-            violation_regs: vec![],
-            row_col_names: vec![],
+            table_name: Name::exact_str(table),
+            column_names: smallvec::smallvec![Name::exact_str(col)],
+            violation_regs: smallvec::SmallVec::new(),
+            row_values: false,
             foreign_key: None,
         }
     }
 
-    pub fn check(
-        table: &str,
-        name: Option<String>,
-        regs: Vec<usize>,
-        row_names: Vec<String>,
-    ) -> Self {
+    /// A CHECK constraint, with the registers of the whole row.
+    pub fn check(table: &str, name: Option<String>, regs: impl IntoIterator<Item = usize>) -> Self {
+        let violation_regs: smallvec::SmallVec<[usize; 2]> = regs.into_iter().collect();
         Self {
             kind: crate::ConstraintKind::Check,
             constraint_name: name,
             index_name: None,
-            table_name: table.to_string(),
-            column_names: vec![],
-            violation_regs: regs,
-            row_col_names: row_names,
+            table_name: Name::exact_str(table),
+            column_names: smallvec::SmallVec::new(),
+            row_values: !violation_regs.is_empty(),
+            violation_regs,
             foreign_key: None,
         }
     }
 
     /// A child row references a key that no row of `parent_table` has.
-    pub fn fk(
+    pub(crate) fn fk<'a>(
         child_table: &str,
         name: Option<String>,
-        cols: Vec<String>,
-        regs: Vec<usize>,
+        cols: impl IntoIterator<Item = &'a str>,
+        regs: impl IntoIterator<Item = usize>,
         parent_table: String,
     ) -> Self {
         Self {
             kind: crate::ConstraintKind::ForeignKey,
             constraint_name: name,
             index_name: None,
-            table_name: child_table.to_string(),
-            column_names: cols,
-            violation_regs: regs,
-            row_col_names: vec![],
+            table_name: Name::exact_str(child_table),
+            column_names: cols.into_iter().map(Name::exact_str).collect(),
+            violation_regs: regs.into_iter().collect(),
+            row_values: false,
             foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
         }
     }
@@ -638,12 +684,45 @@ pub enum FkCount {
 
 impl FkCount {
     /// The change to the counter.
-    pub fn delta(&self) -> isize {
+    pub(super) fn delta(&self) -> isize {
         match self {
             Self::Violation { .. } | Self::PendingAction => 1,
             Self::Repair => -1,
         }
     }
+}
+
+/// The counter that an `FkCounter` or `FkIfZero` instruction uses. The
+/// statement chooses it from the kind of the key and from `PRAGMA
+/// defer_foreign_keys` when it is prepared, and a change of the pragma
+/// prepares the statement again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FkCounterKind {
+    /// The counter of the statement, for an immediate key while the pragma is
+    /// OFF. The end of the statement fails while it is above zero.
+    Statement,
+    /// A counter of the transaction. COMMIT fails while the sum of the two
+    /// counters of the transaction is above zero.
+    Transaction(DeferredFkCounter),
+}
+
+/// A foreign key counter of the transaction.
+///
+/// A decrement changes only the counter of its key, and its guard reads only
+/// that counter. So a repair of one kind of key cannot take back a violation
+/// of the other kind. SQLite (3.54) counts all violations in its second
+/// counter while the pragma is ON, so in SQLite a statement that removes a
+/// row that no statement counted can take back the count of a deferred key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredFkCounter {
+    /// For DEFERRABLE INITIALLY DEFERRED keys, also while the pragma is ON.
+    /// SQLite's `nDeferredCons`.
+    DeferredKeys,
+    /// For immediate keys whose check `PRAGMA defer_foreign_keys` defers to
+    /// COMMIT. SQLite calls these deferred immediate constraints
+    /// (`nDeferredImmCons`), but SQLite also counts deferred keys there while
+    /// the pragma is ON.
+    ImmediateKeys,
 }
 
 // The opcodes the dispatch loop matches directly come first.
@@ -1282,17 +1361,24 @@ pub enum Insn {
         start_reg: u32, // P1
         count: u32,     // P2
         dest_reg: u32,  // P3
-        index_name: Option<String>,
-        affinity_str: Option<String>,
+        /// The name of the index of the record, for EXPLAIN. Most names are
+        /// short, so the name is kept inline.
+        index_name: Option<CompactString>,
+        /// One affinity character for each column. Most tables have few
+        /// columns, so the string is kept inline.
+        affinity_str: Option<CompactString>,
     },
 
     /// Halt the program.
     Halt {
         constraint_info: Option<Box<ConstraintInfo>>,
         err_code: usize,
-        description: String,
-        /// Override the program's resolve_type for error handling.
-        on_error: Option<ResolveType>,
+        /// Most descriptions are short, such as the `table.column` of a
+        /// constraint, so the text is kept inline.
+        description: CompactString,
+        /// What the halt does with its error. A halt without an error
+        /// (`err_code` 0) only reads it for `RAISE(IGNORE)`.
+        on_error: HaltAction,
         /// If set, read the error description from this register instead of
         /// the static `description` field (used by RAISE with expression messages).
         description_reg: Option<u32>,
@@ -1301,11 +1387,13 @@ pub enum Insn {
     /// Halt the program if P3 is null.
     HaltIfNull {
         constraint_info: Option<Box<ConstraintInfo>>,
-        target_reg: usize,   // P3
-        description: String, // p4
-        err_code: usize,     // p1
-        /// Override the program's resolve_type for error handling.
-        on_error: Option<ResolveType>, // p2
+        target_reg: usize, // P3
+        /// The `table.column` of the constraint. Most are short, so the text
+        /// is kept inline.
+        description: CompactString, // p4
+        err_code: usize,   // p1
+        /// The action of the NOT NULL error (see `LimboError::error_action`).
+        on_error: crate::error::ErrorAction, // p2
     },
 
     /// Fail the statement because a row it writes fails a condition of a
@@ -1710,7 +1798,9 @@ pub enum Insn {
         key_reg: usize,    // Must be int.
         record_reg: usize, // Blob of record data.
         flag: InsertFlags, // Flags used by insert, for now not used.
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
     },
 
     Int64 {
@@ -1722,7 +1812,9 @@ pub enum Insn {
 
     Delete {
         cursor_id: CursorID,
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
         /// Whether the DELETE is part of an UPDATE statement. If so, it doesn't count towards the change counter.
         is_part_of_update: bool,
     },
@@ -2286,7 +2378,9 @@ pub enum Insn {
     Affinity {
         start_reg: usize,
         count: NonZeroUsize,
-        affinities: String,
+        /// One affinity character for each register. Most affinity strings
+        /// are short, so the string is kept inline.
+        affinities: CompactString,
     },
 
     /// Store the number of entries (an integer value) in the table or index opened by cursor P1 in register P2.
@@ -2374,22 +2468,22 @@ pub enum Insn {
         detail: Box<crate::translate::eqp::EqpDetail>, // P4: structured plan that `Display`s to the detail text
     },
     // Add one to a foreign key counter, or take one back (P1 is +1 or -1).
-    // If P2 is non-zero, the database counter changes (deferred foreign keys).
-    // Otherwise the statement counter changes (immediate foreign keys).
+    // P2 names the counter: 0 is the statement counter, 1 is the counter of
+    // deferred keys and 2 is the counter of immediate keys that `PRAGMA
+    // defer_foreign_keys` defers.
     FkCounter {
         count: FkCount,
-        deferred: bool,
+        counter: FkCounterKind,
     },
-    // This opcode tests if a foreign key constraint-counter is currently zero. If so, jump to instruction P2. Otherwise, fall through to the next instruction.
-    // If P1 is non-zero, then the jump is taken if the database constraint-counter is zero (the one that counts deferred constraint violations).
-    // If P1 is zero, the jump is taken if the statement constraint-counter is zero (immediate foreign key constraint violations).
+    // Jump to P1 if the foreign key counter that P2 names (as for FkCounter)
+    // is zero. Otherwise, fall through to the next instruction.
     FkIfZero {
-        deferred: bool,
+        counter: FkCounterKind,
         target_pc: BranchOffset,
     },
     // Check if there are any unresolved foreign key constraint violations.
     // If P1 is zero, check the statement constraint-counter (immediate FK violations).
-    // If P1 is non-zero, check the database constraint-counter (deferred FK violations).
+    // If P1 is non-zero, check the counters of the transaction (deferred FK violations).
     // If violations exist, throw SQLITE_CONSTRAINT_FOREIGNKEY.
     FkCheck {
         deferred: bool,
@@ -2572,6 +2666,45 @@ pub enum Insn {
         version: crate::CdcVersion,
         cdc_mode: String,
     },
+
+    /// Calls typed dialect code on the registers from `start_reg`, one for each argument, and
+    /// writes the result to `dest`. A strict call with a NULL argument writes NULL without calling
+    /// the code.
+    DialectCall {
+        call: Arc<crate::dialect::DialectCall>,
+        start_reg: usize,
+        dest: usize,
+    },
+
+    /// Starts a loop over the elements of the non-NULL array in `array_reg`, using the dialect's
+    /// code. `loop_reg` names the loop.
+    DialectArrayOpen {
+        array: Arc<crate::dialect::DialectArray>,
+        array_reg: usize,
+        loop_reg: usize,
+    },
+
+    /// Writes the next element of loop `loop_reg` to `dest`, or jumps to `target_pc_when_done`.
+    DialectArrayNext {
+        loop_reg: usize,
+        dest: usize,
+        target_pc_when_done: BranchOffset,
+    },
+
+    /// Adds `value_reg` as the next element of the array that loop `loop_reg` builds.
+    DialectArrayPush {
+        loop_reg: usize,
+        value_reg: usize,
+    },
+
+    /// Ends loop `loop_reg`. The dialect's code builds an array from the added elements, with the
+    /// dimensions of the array in `source_reg`, and writes it to `dest`.
+    DialectArrayClose {
+        array: Arc<crate::dialect::DialectArray>,
+        loop_reg: usize,
+        source_reg: usize,
+        dest: usize,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2594,13 +2727,13 @@ impl InsnVariants {
     // This function is used for testing
     #[allow(dead_code)]
     #[inline(always)]
-    pub(crate) const fn to_function_fast(self) -> InsnFunction {
+    const fn to_function_fast(self) -> InsnFunction {
         INSN_VTABLE[self as usize]
     }
 
     // This function is used for generating `INSN_VTABLE`.
     // We need to keep this function to make sure we implement all opcodes
-    pub(crate) const fn to_function(self) -> InsnFunction {
+    const fn to_function(self) -> InsnFunction {
         match self {
             InsnVariants::Init => execute::op_init,
             InsnVariants::Null => execute::op_null,
@@ -2830,6 +2963,11 @@ impl InsnVariants {
             InsnVariants::VacuumInto => execute::op_vacuum_into,
             InsnVariants::Vacuum => execute::op_vacuum,
             InsnVariants::InitCdcVersion => execute::op_init_cdc_version,
+            InsnVariants::DialectCall => execute::op_dialect_call,
+            InsnVariants::DialectArrayOpen => execute::op_dialect_array_open,
+            InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
+            InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
+            InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
         }
     }
 }
@@ -2867,12 +3005,12 @@ impl Insn {
     // SAFETY: If the enumeration specifies a primitive representation,
     // then the discriminant may be reliably accessed via unsafe pointer casting
     #[inline(always)]
-    pub(crate) const fn discriminant(&self) -> u8 {
+    const fn discriminant(&self) -> u8 {
         unsafe { *(self as *const Self as *const u8) }
     }
 
     #[inline(always)]
-    pub const fn to_function(&self) -> InsnFunction {
+    pub(super) const fn to_function(&self) -> InsnFunction {
         // dont use this because its still using match
         // InsnVariants::from(self).to_function_fast()
         INSN_VTABLE[self.discriminant() as usize]
@@ -2884,7 +3022,7 @@ impl Insn {
     /// Row writes such as Insert and Delete are not listed: writing a table
     /// needs a write Transaction, and the same opcodes also fill ephemeral
     /// tables, as in a recursive CTE.
-    pub fn is_readonly(&self) -> bool {
+    pub(super) fn is_readonly(&self) -> bool {
         match self {
             Self::Checkpoint { .. }
             | Self::VCreate { .. }
@@ -2929,8 +3067,9 @@ impl Insn {
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,
-            // A recursive foreign-key action is treated as writable while it's still being
-            // compiled; only fully-prepared subprograms can declare themselves read-only.
+            // A recursive foreign-key action or trigger body is treated as writable while it's
+            // still being compiled; only fully-prepared subprograms can declare themselves
+            // read-only.
             Self::Program { program, .. } => match program {
                 Subprogram::PreparedProgram(p) => p.is_readonly(),
                 Subprogram::Pending(_) => false,
@@ -2941,7 +3080,7 @@ impl Insn {
 
     /// Returns true if this opcode reads or writes a database file. These are
     /// the opcodes that set SQLite's `Vdbe.bIsReader`.
-    pub fn reads_database_file(&self) -> bool {
+    pub(super) fn reads_database_file(&self) -> bool {
         matches!(
             self,
             Self::Transaction { .. }

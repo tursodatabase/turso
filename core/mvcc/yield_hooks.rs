@@ -34,7 +34,7 @@ impl YieldPoint {
 
 pub(crate) struct YieldContext {
     pub(crate) injector: Option<Arc<dyn YieldInjector>>,
-    pub(crate) failure_injector: Option<Arc<dyn FailureInjector>>,
+    pub(super) failure_injector: Option<Arc<dyn FailureInjector>>,
     pub(crate) instance_id: u64,
     pub(crate) selection_key: u64,
 }
@@ -87,7 +87,7 @@ pub(crate) fn count_installed_injector(installed: bool) {
     }
 }
 
-pub(crate) fn maybe_inject_transition_yield<T, P: YieldPointMarker>(
+pub(super) fn maybe_inject_transition_yield<T, P: YieldPointMarker>(
     injector: Option<&Arc<dyn YieldInjector>>,
     instance_id: u64,
     selection_key: u64,
@@ -117,7 +117,7 @@ pub(crate) fn maybe_inject_io_yield<T, P: YieldPointMarker>(
     None
 }
 
-pub(crate) fn maybe_inject_transition_failure<P: YieldPointMarker>(
+pub(super) fn maybe_inject_transition_failure<P: YieldPointMarker>(
     injector: Option<&Arc<dyn FailureInjector>>,
     instance_id: u64,
     selection_key: u64,

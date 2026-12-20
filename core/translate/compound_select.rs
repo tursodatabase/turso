@@ -1,11 +1,12 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{CompoundOperator, Expr, SortOrder};
+use crate::dialect::{KeyRequirement, LimitOffsetEvaluation};
 use crate::schema::ident::Ident;
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
-use crate::translate::collate::{compound_column_collation, CollationSeq};
+use crate::translate::collate::{compound_column_collation, dialect_key_collation, CollationSeq};
 use crate::translate::emitter::{
-    emit_limit_counter, emit_offset_counter,
+    emit_limit_counter, emit_offset_counter, emit_typed_counters,
     select::{emit_materialized_build_inputs, emit_query},
     LimitCtx, Resolver, TranslateCtx,
 };
@@ -33,7 +34,7 @@ use tracing::Level;
 /// functions that are not inlined, so that their values are not in this frame
 /// while the SELECTs are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_compound_select(
+pub(super) fn emit_program_for_compound_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &mut Plan,
@@ -129,6 +130,7 @@ fn prepare_compound_select<'a>(
             program,
             limit.clone(),
             offset.clone(),
+            &right_most.query_destination,
             &right_most_ctx.resolver,
         )?),
         _ => None,
@@ -136,7 +138,16 @@ fn prepare_compound_select<'a>(
 
     let real_query_destination = right_most.query_destination.clone();
     let num_result_cols = right_most.result_columns.len();
-    let collations = compound_collations(left, right_most, resolver)?;
+    // Typed columns use dialect types. Without a typer, SQLite's rules apply.
+    let collations = match crate::translate::plan::result_value_types(&right_most.result_columns) {
+        Some(types) => typed_compound_keys(left, &types, order_by_owned.as_deref(), resolver)?,
+        None => {
+            resolver
+                .typing
+                .assert_no_untyped_result_columns(&right_most.result_columns);
+            compound_collations(left, right_most, resolver)?
+        }
+    };
 
     // When ORDER BY is present, redirect compound output to a collection index,
     // then sort and emit to the real destination afterwards.
@@ -161,7 +172,8 @@ fn prepare_compound_select<'a>(
         | QueryDestination::EphemeralIndex { .. } => Some(program.alloc_registers(num_result_cols)),
         QueryDestination::ResultRows
         | QueryDestination::ExistsSubqueryResult { .. }
-        | QueryDestination::RowValueSubqueryResult { .. } => None,
+        | QueryDestination::RowValueSubqueryResult { .. }
+        | QueryDestination::ArraySubqueryResult { .. } => None,
         other => {
             return Err(LimboError::InternalError(format!(
                 "Unexpected query destination: {other:?} for compound select"
@@ -680,6 +692,8 @@ fn destination_index_for_dedupe(
 }
 
 // Creates an ephemeral index that will be used to deduplicate the results of any sub-selects
+// A typed dialect can call two different rows equal, and PostgreSQL keeps the first, so the index
+// is unique for such keys. Example: `SELECT 1.0 UNION SELECT 1.00` returns 1.0.
 fn create_dedupe_index(
     program: &mut ProgramBuilder,
     right_select: &SelectPlan,
@@ -701,7 +715,9 @@ fn create_dedupe_index(
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),
-        unique: false,
+        unique: collations
+            .iter()
+            .any(|collation| matches!(collation, CollationSeq::Dialect(_))),
         has_rowid: false,
         where_clause: None,
         prefilter: None,
@@ -846,7 +862,7 @@ fn read_intersect_rows(
 }
 
 /// Sets where a SELECT plan writes its rows, including each query in a compound SELECT.
-pub(crate) fn set_select_plan_destination(plan: &mut Plan, destination: &QueryDestination) {
+pub(super) fn set_select_plan_destination(plan: &mut Plan, destination: &QueryDestination) {
     match plan {
         Plan::CompoundSelect {
             left, right_most, ..
@@ -903,6 +919,37 @@ fn create_collection_index(
         is_table: false,
     });
     Ok((cursor_id, index))
+}
+
+/// [compound_collations] for a typed dialect. Each column has one type in every arm.
+/// ORDER BY columns use the type's order, and duplicate removal uses its equality.
+fn typed_compound_keys(
+    left: &[(SelectPlan, CompoundOperator)],
+    types: &[crate::ast::ValueType],
+    order_by: Option<&[CompoundOrderByKey]>,
+    resolver: &Resolver,
+) -> crate::Result<Vec<CollationSeq>> {
+    let removes_duplicates = left
+        .iter()
+        .any(|(_, operator)| *operator != CompoundOperator::UnionAll);
+    let typer = resolver.catalog.typer();
+    types
+        .iter()
+        .enumerate()
+        .map(|(column, ty)| {
+            let sorts = order_by.is_some_and(|keys| keys.iter().any(|key| key.0 == column));
+            let need = if sorts {
+                KeyRequirement::Order
+            } else if removes_duplicates {
+                KeyRequirement::Equality
+            } else {
+                // No instruction compares rows by this column, so its type needs no equality.
+                // UNION ALL accepts a json column. With ORDER BY, only the sorter orders the rows.
+                return Ok(CollationSeq::BINARY);
+            };
+            dialect_key_collation(typer, *ty, need)
+        })
+        .collect()
 }
 
 /// The collation of each compound result column. Every ephemeral index of the
@@ -1081,7 +1128,15 @@ fn emit_compound_order_by(
 
     // Now emit LIMIT/OFFSET for the sorted output
     let limit = limit
-        .map(|limit| CompoundLimit::emit_counters(program, limit, offset, &right_most_ctx.resolver))
+        .map(|limit| {
+            CompoundLimit::emit_counters(
+                program,
+                limit,
+                offset,
+                real_destination,
+                &right_most_ctx.resolver,
+            )
+        })
         .transpose()?;
 
     // Sort and emit results
@@ -1172,17 +1227,33 @@ impl CompoundLimit {
         program: &mut ProgramBuilder,
         limit: Box<Expr>,
         offset: Option<Box<Expr>>,
+        destination: &QueryDestination,
         resolver: &Resolver,
     ) -> crate::Result<Self> {
         let reg_limit = program.alloc_register();
-        emit_limit_counter(program, &limit, reg_limit, resolver)?;
-        let offset = match offset {
-            Some(offset) => {
-                let reg_offset = program.alloc_register();
-                emit_offset_counter(program, &offset, reg_offset, reg_limit, resolver)?;
-                Some((offset, reg_offset))
+        let offset = match resolver.catalog.dialect.limit_offset_evaluation() {
+            LimitOffsetEvaluation::ByDialect => {
+                let counter = emit_typed_counters(
+                    program,
+                    &limit,
+                    reg_limit,
+                    offset.as_deref(),
+                    destination,
+                    resolver,
+                )?;
+                offset.zip(counter.map(|counter| counter.offset))
             }
-            None => None,
+            LimitOffsetEvaluation::MustBeInteger => {
+                emit_limit_counter(program, &limit, reg_limit, resolver)?;
+                match offset {
+                    Some(offset) => {
+                        let reg_offset = program.alloc_register();
+                        emit_offset_counter(program, &offset, reg_offset, reg_limit, resolver)?;
+                        Some((offset, reg_offset))
+                    }
+                    None => None,
+                }
+            }
         };
         Ok(Self {
             limit,

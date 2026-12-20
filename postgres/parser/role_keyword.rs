@@ -43,7 +43,7 @@ impl RoleKeyword {
     /// The translator and the engine write a name bare or in double quotes,
     /// never in backquotes. So a column with the spelling of the keyword
     /// stays a column in the kept text, whatever rewrites that text.
-    pub const fn word(self) -> &'static str {
+    const fn word(self) -> &'static str {
         match self {
             Self::CurrentUser => "`CURRENT_USER`",
             Self::CurrentRole => "`CURRENT_ROLE`",

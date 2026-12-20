@@ -2,6 +2,7 @@ use super::*;
 use crate::dialect::CastDecision;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::types::StrictType;
+use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
 #[derive(Debug)]
@@ -98,7 +99,12 @@ pub fn resolve_expr(
     // translation of some functions depends on where they are called, such as
     // `union_value()` on the column it writes.
     let reusable = expr.is_constant(resolver)
-        && !walk::expr_contains_function(expr, &resolver.catalog, |_| true)?;
+        && !walk::expr_contains_function(
+            expr,
+            &resolver.catalog,
+            |_| true,
+            |typed| typed.function().is_some(),
+        )?;
     if reusable {
         if let Some(reg) = program.reusable_constant_register(expr) {
             return Ok(reg);
@@ -191,7 +197,17 @@ fn translate_expr_by_kind(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    resolver.typing.assert_no_untyped_nodes(expr);
     match expr {
+        // The typer wrote the node, and the dialect provides its functions.
+        ast::Expr::Typed(typed) => typed::translate_typed_node(
+            program,
+            referenced_tables,
+            expr,
+            typed,
+            target_register,
+            resolver,
+        ),
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -290,6 +306,9 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Unresolved(_) => {
+            unreachable!("name binding replaces each unresolved node")
+        }
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
         }
@@ -330,7 +349,7 @@ fn translate_expr_by_kind(
                 else {
                     unreachable!("an aggregate of an enclosing query is a function call");
                 };
-                crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
+                crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str());
             };
             program.emit_insn(Insn::Copy {
                 src_reg: cached,
@@ -395,7 +414,7 @@ fn translate_subquery_result_expr(
         unreachable!("translate_subquery_result_expr expects Expr::SubqueryResult");
     };
     match query_type {
-        SubqueryType::Exists { result_reg } => {
+        SubqueryType::Exists { result_reg } | SubqueryType::Array { result_reg } => {
             program.emit_insn(Insn::Copy {
                 src_reg: *result_reg,
                 dst_reg: target_register,
@@ -406,6 +425,7 @@ fn translate_subquery_result_expr(
         SubqueryType::In {
             cursor_id,
             affinity_str,
+            tests: _tests,
         } => {
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
@@ -428,8 +448,8 @@ fn translate_subquery_result_expr(
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
                 let read_as = read_untyped_operand_as(lhs_column, resolver.schema(), || {
                     let column_types = resolver
-                        .in_subquery_column_types
-                        .get(*subquery_id)
+                        .subqueries
+                        .in_column_types(*subquery_id)
                         .ok_or_else(|| {
                             LimboError::InternalError(format!(
                                 "IN subquery {subquery_id} has no result column types"
@@ -491,7 +511,7 @@ fn translate_subquery_result_expr(
                     program.emit_insn(Insn::Affinity {
                         start_reg: lhs_column_regs_start,
                         count,
-                        affinities: affinity_str.as_ref().clone(),
+                        affinities: CompactString::from(affinity_str.as_str()),
                     });
                 }
             }
@@ -638,9 +658,10 @@ fn translate_subquery_result_expr(
                     constraint_info: None,
                     target_reg: row_count_reg,
                     err_code: SQLITE_ERROR,
-                    description: "more than one row returned by a subquery used as an expression"
-                        .to_string(),
-                    on_error: None,
+                    description: CompactString::const_new(
+                        "more than one row returned by a subquery used as an expression",
+                    ),
+                    on_error: crate::error::ErrorAction::Abort,
                 });
             }
             program.emit_insn(Insn::Copy {
@@ -872,12 +893,14 @@ fn translate_cast_expr(
     let ast::Expr::Cast { expr, type_name } = expr else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
+    // A new step that can fail must also make `cast_can_fail` answer "can
+    // fail", or a plan that stops at the first matching row hides its error.
+    let env = TypeEnv::new(referenced_tables, resolver);
     let applied = apply_dialect_cast(
-        referenced_tables,
         expr,
         type_name.as_ref(),
         crate::dialect::CastContext::Explicit,
-        resolver,
+        &env,
     )?;
     let operand = match &applied {
         CastDecision::Applied(operand) => operand,
@@ -897,7 +920,7 @@ fn translate_cast_expr(
     )?;
 
     if let (CastDecision::EngineRules, Some(tn)) = (&applied, type_name) {
-        let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+        let source = type_of(expr, &env);
         let target = custom_type_cast_chain(tn, resolver.schema())?;
         check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
         emit_output_before_cast(program, &source, tn, target_register, resolver)?;
@@ -1024,6 +1047,7 @@ fn translate_array_element(
     dest: usize,
     inner: bool,
 ) -> Result<usize> {
+    assert_engine_arrays(resolver);
     let subscript = subscript_of_type(referenced_tables, resolver, &args[0]);
     let array_reg = program.alloc_register();
     match args[0].as_ref() {
@@ -1072,6 +1096,7 @@ fn translate_make_array(
     dest: usize,
     elements_are_arrays: bool,
 ) -> Result<usize> {
+    assert_engine_arrays(resolver);
     let start_reg = program.alloc_registers(args.len());
     for (i, arg) in args.iter().enumerate() {
         translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
@@ -1102,27 +1127,66 @@ fn subscript_of_type(
     }
 }
 
+/// Whether the CAST of `operand` to `type_name` can fail for some value of
+/// `operand`. Only the engine's affinity cast, with no custom type at either
+/// end, never fails. Each other step of [translate_cast_expr] can reject a
+/// value, so this answers "can fail" for all of them, also where a step
+/// happens to accept every value.
+pub(super) fn cast_can_fail(operand: &ast::Expr, type_name: &ast::Type, env: &TypeEnv) -> bool {
+    // Every check before the last returns "can fail", so the order does not
+    // change the answer. The cheap checks come first: the dialect's decision
+    // can copy the operand.
+    if type_name.array_dimensions > 0 {
+        return true;
+    }
+    // An error here also fails the translation of the CAST, so the answer
+    // only picks a plan; "can fail" keeps the plan the query had.
+    if !matches!(custom_type_cast_chain(type_name, env.schema()), Ok(None)) {
+        return true;
+    }
+    let source = type_of(operand, env);
+    let source_element = match &source {
+        ExprType::Array { element, .. } => &**element,
+        source => source,
+    };
+    if matches!(source_element, ExprType::Custom { .. }) {
+        return true;
+    }
+    match apply_dialect_cast(
+        operand,
+        Some(type_name),
+        crate::dialect::CastContext::Explicit,
+        env,
+    ) {
+        Ok(CastDecision::EngineRules) => false,
+        // The dialect's conversion can reject a value, such as `'abc'::int`
+        // in PostgreSQL.
+        // FIXME(pg-catalog): This counts every cast that the dialect applies
+        // as one that can fail, also casts that cannot, such as int4 to int8.
+        // A lookup in pg_cast and pg_proc replaces this: the pg_cast entry of
+        // int4 to int8 uses the function int8(integer), which pg_proc marks
+        // proleakproof, so it raises no error. text to int4 has no pg_cast
+        // entry; it uses the input function of int4, which can fail.
+        Ok(CastDecision::Applied(_)) => true,
+        // The translation of the CAST raises the same error.
+        Err(_) => true,
+    }
+}
+
 /// What the dialect decides about the CAST of `operand`. A CAST without a
 /// type name is SQLite's, and goes by the rules of the engine.
-pub(crate) fn apply_dialect_cast(
-    referenced_tables: Option<&TableReferences>,
+fn apply_dialect_cast(
     operand: &ast::Expr,
     type_name: Option<&ast::Type>,
     context: crate::dialect::CastContext,
-    resolver: &Resolver,
+    env: &TypeEnv,
 ) -> Result<CastDecision> {
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
 
     use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
-    let source = || {
-        cast_source_of(
-            operand,
-            &TypeEnv::new(referenced_tables, resolver),
-            resolver.schema(),
-        )
-    };
+    let source = || cast_source_of(operand, env, env.schema());
     let target = cast_target_of(
         type_ref_of_name(
             &crate::util::dequote(&type_name.name),
@@ -1131,15 +1195,12 @@ pub(crate) fn apply_dialect_cast(
                 .into_iter()
                 .map(|param| *param)
                 .collect(),
-            resolver.schema(),
+            env.schema(),
         ),
-        resolver.schema(),
+        env.schema(),
     )?;
 
-    resolver
-        .catalog
-        .dialect
-        .apply_cast(operand, &source, &target, context)
+    env.dialect().apply_cast(operand, &source, &target, context)
 }
 
 /// Emits a CAST of the value in `reg` to the custom type `type_name`, whose
@@ -1304,7 +1365,7 @@ fn translate_function_call_expr(
         );
     }
     let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
     };
     let collation = if func.needs_collation() {
         first_collation(
@@ -1339,14 +1400,22 @@ fn translate_function_call_expr(
         // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
         // with no AggInfo (expr.c).
         func if func.is_aggregate() && filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str())
         }
         func if func.is_aggregate() => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         Func::Agg(_) => unreachable!("is_aggregate() is true for every built-in aggregate"),
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         Func::External(_) | Func::Dialect(_) => {
             let argument_types: Vec<String> = match &func_ctx.func {
@@ -1478,6 +1547,7 @@ fn translate_function_call_expr(
                     false,
                 ),
                 ScalarFunc::ArraySetElement => {
+                    assert_engine_arrays(resolver);
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
                                 [array_reg <- 0, index_reg <- 1, value_reg <- 2],
                                 Insn::ArraySetElement { array_reg, index_reg, value_reg, dest: target_register })
@@ -2010,8 +2080,8 @@ fn translate_function_call_expr(
                 | ScalarFunc::BooleanToInt
                 | ScalarFunc::IntToBoolean
                 | ScalarFunc::EnumInvalidLabel
-                | ScalarFunc::NumericFit
-                | ScalarFunc::ArrayLength
+                | ScalarFunc::NumericFit => translate_call(program),
+                ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayLower
                 | ScalarFunc::ArrayUpper
                 | ScalarFunc::ArrayAppend
@@ -2025,7 +2095,10 @@ fn translate_function_call_expr(
                 | ScalarFunc::ArrayToString
                 | ScalarFunc::ArrayOverlap
                 | ScalarFunc::ArrayContainsAll
-                | ScalarFunc::Cardinality => translate_call(program),
+                | ScalarFunc::Cardinality => {
+                    assert_engine_arrays(resolver);
+                    translate_call(program)
+                }
                 ScalarFunc::Record => {
                     // A record is stored as an array of the values of its
                     // fields. The names of the fields are in its type.
@@ -2252,7 +2325,7 @@ fn translate_function_call_star_expr(
     let func_type = resolver.resolve_function(name.as_str(), args_count)?;
 
     if func_type.is_none() {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
     }
 
     let func = func_type.unwrap();
@@ -2260,13 +2333,21 @@ fn translate_function_call_star_expr(
     // Check if this function supports the (*) syntax by verifying it can be called with 0 args
     let args = match &func {
         Func::Agg(_) if filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str())
         }
         Func::Agg(_) => {
-            crate::bail_parse_error!("misuse of window function {}(*)", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}(*)",
+                name.as_str()
+            )
         }
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         // For functions that need star expansion (json_object, jsonb_object),
         // expand the * to all columns from the referenced tables as key-value pairs
@@ -2357,7 +2438,7 @@ fn translate_id_expr(
     // As in SQLite, only a double-quoted name may be read as a string, so in a
     // custom type's `ENCODE value * f` an unknown `f` is an error, not 'f'.
     if !resolver.dqs_dml.is_enabled() || !id.quoted_with('"') {
-        crate::bail_parse_error!("no such column: {}", id.as_str());
+        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
     }
     // DQS enabled: treat double-quoted identifiers as string literals (SQLite compatibility)
     program.emit_insn(Insn::String8 {
@@ -2658,7 +2739,7 @@ fn translate_column_expr(
                         .get_type_def(&column.ty_str, table.is_strict())
                         .is_some())
                 {
-                    maybe_apply_affinity(column.ty(), target_register, program);
+                    maybe_apply_affinity(column, target_register, program);
                 }
             }
             Ok(target_register)
@@ -2684,7 +2765,7 @@ fn translate_column_expr(
                         default: None,
                     });
                     if let Some(col) = from_clause_subquery.columns.get(*column) {
-                        maybe_apply_affinity(col.ty(), target_register, program);
+                        maybe_apply_affinity(col, target_register, program);
                     }
                     return Ok(target_register);
                 }
@@ -2723,7 +2804,7 @@ fn translate_column_expr(
                                 default: None,
                             });
                             if let Some(col) = from_clause_subquery.columns.get(*column) {
-                                maybe_apply_affinity(col.ty(), target_register, program);
+                                maybe_apply_affinity(col, target_register, program);
                             }
                             return Ok(target_register);
                         }
@@ -2820,10 +2901,10 @@ fn translate_rowid_expr(
         return Ok(target_register);
     }
     let Table::BTree(btree) = table else {
-        crate::bail_parse_error!("no such column: rowid");
+        crate::bail_error!(UndefinedColumn, "no such column: rowid");
     };
     if !btree.has_rowid {
-        crate::bail_parse_error!("no such column: rowid");
+        crate::bail_error!(UndefinedColumn, "no such column: rowid");
     }
 
     if is_from_outer_query_scope {
@@ -3113,8 +3194,8 @@ fn translate_raise_expr(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: 0,
-                description: String::new(),
-                on_error: Some(ResolveType::Ignore),
+                description: CompactString::default(),
+                on_error: crate::vdbe::insn::HaltAction::Ignore,
                 description_reg: None,
             });
         }
@@ -3122,6 +3203,8 @@ fn translate_raise_expr(
             if !in_trigger && *resolve_type != ResolveType::Abort {
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
+
+            let action = crate::error::ErrorAction::from_resolve_type(*resolve_type);
             let err_code = if in_trigger {
                 SQLITE_CONSTRAINT_TRIGGER
             } else {
@@ -3133,8 +3216,8 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: sanitize_string(s),
-                            on_error: Some(*resolve_type),
+                            description: sanitize_string(s).into(),
+                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: None,
                         });
                     }
@@ -3145,8 +3228,8 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: String::new(),
-                            on_error: Some(*resolve_type),
+                            description: CompactString::default(),
+                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: Some(crate::vdbe::insn::to_u32(reg)),
                         });
                     }
@@ -3283,6 +3366,16 @@ fn translate_parameter_expr(
     let ast::Expr::Parameter(parameter) = expr else {
         unreachable!("translate_parameter_expr expects Expr::Parameter");
     };
+    emit_parameter(program, parameter, target_register)?;
+    Ok(target_register)
+}
+
+/// Loads the value of `parameter` into `target_register`.
+pub(super) fn emit_parameter(
+    program: &mut ProgramBuilder,
+    parameter: &ast::Parameter,
+    target_register: usize,
+) -> Result<()> {
     match &parameter.kind {
         ast::ParameterKind::CallerColumn { .. } => {
             // The caller gives the value, so the statement does not bind it.
@@ -3299,14 +3392,14 @@ fn translate_parameter_expr(
         | ast::ParameterKind::Numbered
         | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
-            let index = program.register_parameter(parameter);
+            let index = program.parameters.register_parameter(parameter)?;
             program.emit_insn(Insn::Variable {
                 index,
                 dest: target_register,
             });
         }
     }
-    Ok(target_register)
+    Ok(())
 }
 
 #[inline(never)]

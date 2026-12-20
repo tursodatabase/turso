@@ -6,9 +6,9 @@ use tracing_subscriber::{reload, EnvFilter};
 const LOG_LEVEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const LOG_LEVEL_FILE: &str = "RUST_LOG";
 
-pub type LogLevelReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
+type LogLevelReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 
-pub struct Tracer {
+pub(crate) struct Tracer {
     _guard: WorkerGuard,
 }
 

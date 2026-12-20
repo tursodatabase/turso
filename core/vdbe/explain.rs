@@ -1,68 +1,112 @@
 use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
+use crate::translate::plan::BitSet;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
+    insn::{
+        ClearBtreeCount, DeferredFkCounter, FkCounterKind, HaltAction, IntegrityCkData,
+        RegisterOrLiteral, SorterOpenData, TypeText,
+    },
 };
-use crate::HashSet;
 
 use super::{Insn, InsnReference, PreparedProgram, Value};
 use crate::function::{Func, ScalarFunc};
 use crate::translate::eqp::EqpCteMaterialization;
 
 pub const EXPLAIN_COLUMNS: [&str; 8] = ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"];
-pub const EXPLAIN_COLUMNS_TYPE: [&str; 8] = [
+pub(crate) const EXPLAIN_COLUMNS_TYPE: [&str; 8] = [
     "INTEGER", "TEXT", "INTEGER", "INTEGER", "INTEGER", "TEXT", "INTEGER", "TEXT",
 ];
 
 pub const EXPLAIN_QUERY_PLAN_COLUMNS: [&str; 4] = ["id", "parent", "notused", "detail"];
-pub const EXPLAIN_QUERY_PLAN_COLUMNS_TYPE: [&str; 4] = ["INTEGER", "INTEGER", "INTEGER", "TEXT"];
+pub(crate) const EXPLAIN_QUERY_PLAN_COLUMNS_TYPE: [&str; 4] =
+    ["INTEGER", "INTEGER", "INTEGER", "TEXT"];
 
 pub const EXPLAIN_QUERY_PLAN_JSON_COLUMNS: [&str; 1] = ["plan_json"];
-pub const EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE: [&str; 1] = ["TEXT"];
+pub(crate) const EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE: [&str; 1] = ["TEXT"];
 
 #[derive(Debug, Clone, Default)]
-pub struct ExplainInfo {
+pub(crate) struct ExplainInfo {
+    /// The notes that only EXPLAIN and EXPLAIN QUERY PLAN make. None in the
+    /// programs of other statements, which thus keep 8 bytes and not 48.
+    notes: Option<Box<ExplainNotes>>,
+    /// Cursor IDs opened as ephemeral (OpenEphemeral / OpenAutoindex / OpenDup).
+    /// Cursor IDs are small, so the set keeps the first 64 of them inline.
+    pub(super) ephemeral_cursors: BitSet,
+}
+
+/// The notes of the program of an EXPLAIN or an EXPLAIN QUERY PLAN.
+#[derive(Debug, Clone, Default)]
+struct ExplainNotes {
     /// map of instruction index to manual comment
-    pub comments: Vec<(InsnReference, &'static str)>,
+    comments: Vec<(InsnReference, &'static str)>,
     /// Shared CTEs materialized before the main query, for `EXPLAIN QUERY PLAN`
     /// consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
-    pub cte_materializations: Vec<EqpCteMaterialization>,
-    /// Cursor IDs opened as ephemeral (OpenEphemeral / OpenAutoindex / OpenDup).
-    pub ephemeral_cursors: HashSet<usize>,
+    cte_materializations: Vec<EqpCteMaterialization>,
 }
 
 impl ExplainInfo {
-    pub fn comment_at(&self, insn_index: InsnReference) -> Option<&'static str> {
-        self.comments
+    pub(super) fn comment_at(&self, insn_index: InsnReference) -> Option<&'static str> {
+        self.notes
+            .as_ref()?
+            .comments
             .iter()
             .find(|(offset, _)| *offset == insn_index)
             .map(|(_, comment)| *comment)
     }
 
-    pub(crate) fn build_ephemeral_cursors(&mut self, insns: &[Insn]) {
-        self.ephemeral_cursors.clear();
+    /// Adds `comment` to the instruction at `insn_index`.
+    pub(super) fn add_comment(&mut self, insn_index: InsnReference, comment: &'static str) {
+        self.notes_mut().comments.push((insn_index, comment));
+    }
+
+    /// The shared CTEs materialized before the main query, for `EXPLAIN QUERY
+    /// PLAN` consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
+    pub(crate) fn cte_materializations(&self) -> &[EqpCteMaterialization] {
+        self.notes
+            .as_ref()
+            .map_or(&[], |notes| notes.cte_materializations.as_slice())
+    }
+
+    pub(super) fn add_cte_materialization(&mut self, cte: EqpCteMaterialization) {
+        self.notes_mut().cte_materializations.push(cte);
+    }
+
+    /// The notes, which the first note makes.
+    fn notes_mut(&mut self) -> &mut ExplainNotes {
+        self.notes.get_or_insert_with(Box::default)
+    }
+
+    pub(super) fn build_ephemeral_cursors(
+        &mut self,
+        insns: &[Insn],
+    ) -> Result<(), crate::alloc::TryReserveError> {
+        self.ephemeral_cursors = BitSet::default();
         for insn in insns {
             match insn {
                 Insn::OpenEphemeral { cursor_id, .. } => {
-                    self.ephemeral_cursors.insert(*cursor_id);
+                    self.ephemeral_cursors.set(*cursor_id)?;
                 }
                 Insn::OpenAutoindex { cursor_id } => {
-                    self.ephemeral_cursors.insert(*cursor_id);
+                    self.ephemeral_cursors.set(*cursor_id)?;
                 }
                 Insn::OpenDup { new_cursor_id, .. } => {
-                    self.ephemeral_cursors.insert(*new_cursor_id);
+                    self.ephemeral_cursors.set(*new_cursor_id)?;
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
-    pub(crate) fn remap_insn_indices(&mut self, old_to_new: &[usize]) {
-        for (offset, _) in self.comments.iter_mut() {
+    pub(super) fn remap_insn_indices(&mut self, old_to_new: &[usize]) {
+        let Some(notes) = self.notes.as_mut() else {
+            return;
+        };
+        for (offset, _) in notes.comments.iter_mut() {
             *offset = old_to_new[*offset as usize] as InsnReference;
         }
-        for cte in self.cte_materializations.iter_mut() {
+        for cte in notes.cte_materializations.iter_mut() {
             for node_id in cte.node_ids.iter_mut() {
                 *node_id = old_to_new[*node_id];
             }
@@ -70,7 +114,7 @@ impl ExplainInfo {
     }
 }
 
-pub fn insn_to_row(
+fn insn_to_row(
     program: &PreparedProgram,
     insn: &Insn,
 ) -> (&'static str, i64, i64, i64, Value, i64, String) {
@@ -88,7 +132,7 @@ pub fn insn_to_row(
             CursorType::ViewDelta { view_name, .. } => view_name.clone(),
             CursorType::Sorter => "sorter".to_string(),
         };
-        if ephemeral_cursors.contains(&cursor_id) {
+        if ephemeral_cursors.get(cursor_id) {
             format!("ephemeral({name})")
         } else {
             name
@@ -1064,11 +1108,15 @@ pub fn insn_to_row(
                 (
                     "Halt",
                     *err_code as i64,
-                    on_error.map_or(0, |rt| rt.bit_value() as i64),
+                    0,
                     p3,
                     Value::build_text(description.clone()),
                     0,
-                    "".to_string(),
+                    if *err_code != 0 || *on_error == HaltAction::Ignore {
+                        on_error.to_string()
+                    } else {
+                        String::new()
+                    },
                 )
             }
             Insn::HaltIfNull {
@@ -1080,11 +1128,11 @@ pub fn insn_to_row(
             } => (
                 "HaltIfNull",
                 *err_code as i64,
-                on_error.map_or(0, |rt| rt.bit_value() as i64),
+                0,
                 *target_reg as i64,
                 Value::build_text(description.clone()),
                 0,
-                "".to_string(),
+                on_error.to_string(),
             ),
             Insn::RowSecurityViolation { denial } => (
                 "RowSecurityViolation",
@@ -2760,19 +2808,19 @@ pub fn insn_to_row(
             0,
             String::new(),
         ),
-        Insn::FkCounter{count, deferred } => (
+        Insn::FkCounter{count, counter } => (
         "FkCounter",
             count.delta() as i64,
-            *deferred as i64,
+            fk_counter_operand(*counter),
             0,
             Value::build_text(""),
             0,
             String::new(),
         ),
-        Insn::FkIfZero{target_pc, deferred } => (
+        Insn::FkIfZero{target_pc, counter } => (
         "FkIfZero",
             target_pc.as_debug_int() as i64,
-            *deferred as i64,
+            fk_counter_operand(*counter),
             0,
             Value::build_text(""),
             0,
@@ -3001,10 +3049,90 @@ pub fn insn_to_row(
             0,
             format!("ensure turso_cdc_version({cdc_table_name}, {version}); set cdc={cdc_mode}"),
         ),
+        Insn::DialectCall {
+            call,
+            start_reg,
+            dest,
+        } => (
+            "DialectCall",
+            i64::from(call.strict),
+            *start_reg as i64,
+            *dest as i64,
+            Value::build_text(match call.site.function {
+                Some(function) => format!("function {}", function.0),
+                None => format!("{:?}", call.func),
+            }),
+            0,
+            match call.site.arguments.len() {
+                0 => format!("r[{dest}]=code()"),
+                1 => format!("r[{dest}]=code(r[{start_reg}])"),
+                count => format!(
+                    "r[{dest}]=code(r[{start_reg}..{}])",
+                    start_reg + count - 1
+                ),
+            },
+        ),
+        Insn::DialectArrayOpen {
+            array: _,
+            array_reg,
+            loop_reg,
+        } => (
+            "DialectArrayOpen",
+            *array_reg as i64,
+            *loop_reg as i64,
+            0,
+            Value::build_text(""),
+            0,
+            format!("loop r[{loop_reg}] over the elements of r[{array_reg}]"),
+        ),
+        Insn::DialectArrayNext {
+            loop_reg,
+            dest,
+            target_pc_when_done,
+        } => (
+            "DialectArrayNext",
+            *loop_reg as i64,
+            target_pc_when_done.as_debug_int() as i64,
+            *dest as i64,
+            Value::build_text(""),
+            0,
+            format!(
+                "r[{dest}]=next element of loop r[{loop_reg}], or goto {}",
+                target_pc_when_done.as_debug_int()
+            ),
+        ),
+        Insn::DialectArrayPush {
+            loop_reg,
+            value_reg,
+        } => (
+            "DialectArrayPush",
+            *loop_reg as i64,
+            *value_reg as i64,
+            0,
+            Value::build_text(""),
+            0,
+            format!("loop r[{loop_reg}] keeps r[{value_reg}]"),
+        ),
+        Insn::DialectArrayClose {
+            array: _,
+            loop_reg,
+            source_reg,
+            dest,
+        } => (
+            "DialectArrayClose",
+            *loop_reg as i64,
+            *source_reg as i64,
+            *dest as i64,
+            Value::build_text(""),
+            0,
+            format!(
+                "r[{dest}]=array like r[{source_reg}] with the elements of loop r[{loop_reg}]"
+            ),
+        ),
     }
 }
 
-pub fn insn_to_row_with_comment(
+pub(super) fn insn_to_row_with_comment(
     program: &PreparedProgram,
     insn: &Insn,
     manual_comment: Option<&str>,
@@ -3021,7 +3149,7 @@ pub fn insn_to_row_with_comment(
     )
 }
 
-pub fn insn_to_str(
+pub(super) fn insn_to_str(
     program: &PreparedProgram,
     addr: InsnReference,
     insn: &Insn,
@@ -3040,4 +3168,15 @@ pub fn insn_to_str(
         p5,
         manual_comment.map_or(comment.to_string(), |mc| format!("{comment}; {mc}"))
     )
+}
+
+/// The operand that names `counter` in `FkCounter` and `FkIfZero`. The
+/// values 0 and 1 are the same as SQLite's P1 for an immediate and a deferred
+/// key.
+fn fk_counter_operand(counter: FkCounterKind) -> i64 {
+    match counter {
+        FkCounterKind::Statement => 0,
+        FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys) => 1,
+        FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys) => 2,
+    }
 }

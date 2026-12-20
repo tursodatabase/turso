@@ -1,6 +1,7 @@
 use crate::schema::ident::Ident;
 use crate::translate::expr_context::ExprContext;
 use crate::{alloc::TursoVecExt, sync::Arc};
+use compact_str::CompactString;
 
 use crate::alloc::*;
 use crate::ast::{self, SortOrder};
@@ -54,29 +55,29 @@ fn result_column_custom_type_info<'a>(
 
 // Metadata for handling ORDER BY operations
 #[derive(Debug)]
-pub struct SortMetadata {
+pub(super) struct SortMetadata {
     // cursor id for the Sorter table where the sorted rows are stored
-    pub sort_cursor: usize,
+    sort_cursor: usize,
     // register where the sorter data is inserted and later retrieved from
-    pub reg_sorter_data: usize,
+    reg_sorter_data: usize,
     // We need to emit result columns in the order they are present in the SELECT, but they may not be in the same order in the ORDER BY sorter.
     // This vector holds the indexes of the result columns in the ORDER BY sorter.
     // This vector must be the same length as the result columns.
-    pub remappings: Vec<OrderByRemapping>,
+    remappings: Vec<OrderByRemapping>,
     /// Whether we append an extra ascending "Sequence" key to the ORDER BY sort keys.
     /// This is used *only* when a GROUP BY is present *and* ORDER BY is not purely
     /// aggregates/constants, so that rows that tie on ORDER BY terms are output in
     /// the same relative order the underlying row stream produced them.
-    pub has_sequence: bool,
+    has_sequence: bool,
     /// Whether to use heap-sort with BTreeIndex instead of full-collection sort through Sorter
-    pub use_heap_sort: bool,
+    use_heap_sort: bool,
 }
-pub struct EmitOrderBy;
+pub(super) struct EmitOrderBy;
 
 impl EmitOrderBy {
     /// Initialize resources needed for ORDER BY processing
     #[expect(clippy::too_many_arguments)]
-    pub fn init(
+    pub(super) fn init(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
         result_columns: &[ResultSetColumn],
@@ -128,7 +129,7 @@ impl EmitOrderBy {
                     ));
                 }
                 let collation = ExprContext::new(Some(referenced_tables), &t_ctx.resolver)
-                    .expr_collation(column)?;
+                    .sort_key_collation(column)?;
                 let pos_in_table = index_columns.len();
                 // Have enough space pre-allocatoed to push without realloc
                 index_columns.push(IndexColumn {
@@ -231,7 +232,7 @@ impl EmitOrderBy {
     /// Emits the bytecode for outputting rows from an ORDER BY sorter.
     /// This is called when the main query execution loop has finished processing,
     /// and we can now emit rows from the ORDER BY sorter.
-    pub fn emit(
+    pub(super) fn emit(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
         plan: &SelectPlan,
@@ -381,7 +382,7 @@ impl EmitOrderBy {
     }
 
     /// Emits the bytecode for inserting a row into an ORDER BY sorter.
-    pub fn sorter_insert(
+    pub(super) fn sorter_insert(
         program: &mut ProgramBuilder,
         t_ctx: &TranslateCtx,
         plan: &SelectPlan,
@@ -470,7 +471,7 @@ impl EmitOrderBy {
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: *sort_cursor,
-                table_name: "".to_string(),
+                table_name: CompactString::default(),
                 is_part_of_update: false,
             });
             program.preassign_label_to_next_insn(insert_label);
@@ -601,7 +602,7 @@ impl EmitOrderBy {
     }
 }
 
-pub(crate) fn sorter_open_data<'a>(
+pub(super) fn sorter_open_data<'a>(
     cursor_id: usize,
     terms: impl IntoIterator<Item = (&'a ast::Expr, SortOrder, Option<ast::NullsOrder>)>,
     tables: &TableReferences,
@@ -615,7 +616,7 @@ pub(crate) fn sorter_open_data<'a>(
         order_collations_nulls: Vec::try_with_capacity_ext(capacity)?,
     };
     for (expr, direction, nulls) in terms {
-        let collation = ExprContext::new(Some(tables), resolver).expr_collation(expr)?;
+        let collation = ExprContext::new(Some(tables), resolver).sort_key_collation(expr)?;
         data.order_collations_nulls
             .try_push((direction, collation, nulls))?;
     }
@@ -625,7 +626,7 @@ pub(crate) fn sorter_open_data<'a>(
 
 /// Emits the bytecode for inserting a row into a sorter.
 /// This can be either a GROUP BY sorter or an ORDER BY sorter.
-pub fn sorter_insert(
+pub(super) fn sorter_insert(
     program: &mut ProgramBuilder,
     start_reg: usize,
     column_count: usize,
@@ -650,15 +651,15 @@ pub fn sorter_insert(
 /// ORDER BY columns are emitted first, then the result columns.
 /// If a result column is an exact duplicate of a sort key, we skip it.
 /// If we skip a result column, we need to keep track which ORDER BY column it matches.
-pub struct OrderByRemapping {
-    pub orderby_sorter_idx: usize,
-    pub deduplicated: bool,
+struct OrderByRemapping {
+    orderby_sorter_idx: usize,
+    deduplicated: bool,
 }
 
 /// In case any of the ORDER BY sort keys are exactly equal to a result column, we can skip emitting that result column.
 /// If we skip a result column, we need to keep track what index in the ORDER BY sorter the result columns have,
 /// because the result columns should be emitted in the SELECT clause order, not the ORDER BY clause order.
-pub fn order_by_deduplicate_result_columns(
+fn order_by_deduplicate_result_columns(
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     result_columns: &[ResultSetColumn],
     has_sequence: bool,

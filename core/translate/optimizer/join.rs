@@ -50,20 +50,20 @@ use crate::{
 /// the same for each table and for each join order, so the join order search
 /// and the access method search read them from here.
 pub(crate) struct JoinPlanningContext<'a> {
-    pub maybe_order_target: Option<&'a OrderTarget>,
+    pub(super) maybe_order_target: Option<&'a OrderTarget>,
     /// Stop growing a join plan after it costs more than another query form.
-    pub cost_limit: Option<Cost>,
+    pub(super) cost_limit: Option<Cost>,
     /// Whether this table read may build an automatic index.
-    pub allow_automatic_index: bool,
-    pub resolver: &'a Resolver<'a>,
+    pub(super) allow_automatic_index: bool,
+    pub(super) resolver: &'a Resolver<'a>,
     pub schema: &'a Schema,
-    pub analyze_stats: &'a AnalyzeStats,
-    pub available_indexes: &'a AvailableIndexes,
-    pub table_references: &'a TableReferences,
-    pub subqueries: &'a [NonFromClauseSubquery],
+    pub(super) analyze_stats: &'a AnalyzeStats,
+    pub(super) available_indexes: &'a AvailableIndexes,
+    pub(super) table_references: &'a TableReferences,
+    pub(super) subqueries: &'a [NonFromClauseSubquery],
     /// The WHERE terms. The constraints of a table give positions in these
     /// terms.
-    pub where_clause: &'a [WhereTerm],
+    pub(super) where_clause: &'a [WhereTerm],
     pub params: &'a CostModelParams,
 }
 
@@ -327,9 +327,9 @@ fn count_subquery_calls_after_join(
 
 #[derive(Clone)]
 pub(super) struct CorrelatedSubqueryEstimate {
-    pub subquery_id: TableInternalId,
-    pub calls: f64,
-    pub eval_after_table: Option<TableInternalId>,
+    pub(super) subquery_id: TableInternalId,
+    pub(super) calls: f64,
+    pub(super) eval_after_table: Option<TableInternalId>,
 }
 
 /// Count subquery calls for the chosen join plan.
@@ -460,11 +460,11 @@ pub struct JoinN {
     /// Tuple: (table_number, access_method_index)
     pub data: SmallVec<[(usize, usize); JOIN_TABLES_INLINE]>,
     /// The estimated number of rows returned by joining these n tables together.
-    pub output_cardinality: f64,
+    pub(super) output_cardinality: f64,
     /// Estimated execution cost of this N-ary join.
-    pub cost: Cost,
+    pub(super) cost: Cost,
     /// Estimated output rows after each table access in `data`.
-    pub prefix_cardinalities: SmallVec<[f64; JOIN_TABLES_INLINE]>,
+    pub(super) prefix_cardinalities: SmallVec<[f64; JOIN_TABLES_INLINE]>,
 }
 
 /// The number of tables for which a [JoinN] keeps its data without a heap
@@ -485,10 +485,12 @@ struct WhereTermInfo {
 /// What the join order search reads about the `WHERE` terms. The search does
 /// not change the terms, so this is built once for each search.
 struct WhereTermsInfo {
-    /// One entry for each `WHERE` term, in the same order.
-    terms: Vec<WhereTermInfo>,
+    /// One entry for each `WHERE` term, in the same order. Most searches have
+    /// one term, so the list keeps the entry of one term inline.
+    terms: SmallVec<[WhereTermInfo; 1]>,
     /// For each table, the union of the table masks of the terms that read it.
-    table_connections: Vec<TableMask>,
+    /// Most searches have one table, so the list keeps one entry inline.
+    table_connections: SmallVec<[TableMask; 1]>,
     /// The unconsumed terms that do more work than one simple condition.
     terms_with_extra_work: Vec<ExtraWorkTerm>,
 }
@@ -509,11 +511,11 @@ struct ExtraWorkTerm {
 }
 
 impl JoinN {
-    pub fn table_numbers(&self) -> impl Iterator<Item = usize> + use<'_> {
+    pub(super) fn table_numbers(&self) -> impl Iterator<Item = usize> + use<'_> {
         self.data.iter().map(|(table_number, _)| *table_number)
     }
 
-    pub fn best_access_methods(&self) -> impl Iterator<Item = usize> + use<'_> {
+    pub(super) fn best_access_methods(&self) -> impl Iterator<Item = usize> + use<'_> {
         self.data
             .iter()
             .map(|(_, access_method_index)| *access_method_index)
@@ -1363,18 +1365,18 @@ fn build_self_constraint_selectivity(
 
 /// The result of [compute_best_join_order].
 #[derive(Debug)]
-pub struct BestJoinOrderResult {
+pub(super) struct BestJoinOrderResult {
     /// The best plan overall.
-    pub best_plan: JoinN,
+    pub(super) best_plan: JoinN,
     /// The best plan for the given order target, if it isn't the overall best.
-    pub best_ordered_plan: Option<JoinN>,
+    pub(super) best_ordered_plan: Option<JoinN>,
 }
 
 /// Compute the best way to join a given set of tables.
 /// Returns the best [JoinN] if one exists, otherwise returns None.
 #[expect(clippy::too_many_arguments)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn compute_best_join_order<'a>(
+fn compute_best_join_order<'a>(
     joined_tables: &[JoinedTable],
     initial_input_cardinality: f64,
     maybe_order_target: Option<&OrderTarget>,
@@ -1418,7 +1420,7 @@ pub fn compute_best_join_order<'a>(
 /// inputs of the statement, and the choices that change the cost of a table
 /// read, such as an order target for sort elimination or simple MIN/MAX
 /// planning.
-pub(crate) fn compute_best_join_order_with_context<'a>(
+pub(super) fn compute_best_join_order_with_context<'a>(
     joined_tables: &[JoinedTable],
     initial_input_cardinality: f64,
     planning_context: JoinPlanningContext<'_>,
@@ -1444,7 +1446,9 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
 
     // The search does not change the WHERE terms, so the multi-index planning
     // work that depends only on a table and the terms is done once per table.
-    let multi_index_work: Vec<MultiIndexTableWork> = joined_tables
+    // Most searches have one table, so this list and the list of table row
+    // estimates keep the entry of one table inline.
+    let multi_index_work: SmallVec<[MultiIndexTableWork; 1]> = joined_tables
         .iter()
         .map(|_| MultiIndexTableWork::default())
         .collect();
@@ -1460,7 +1464,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         resolver,
         num_tables,
     )?;
-    let table_rows: Vec<TableRows> = base_table_rows
+    let table_rows: SmallVec<[TableRows; 1]> = base_table_rows
         .iter()
         .map(|rows| TableRows::new(*rows, params))
         .collect();
@@ -1498,7 +1502,8 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // table is in the order. The search builds many join orders, so it copies
     // the members from here, and does not read them from the joined tables
     // each time. In this order, they are also the naive left-to-right plan.
-    let members: Vec<JoinOrderMember> = joined_tables
+    // Most queries join few tables, so the list keeps them inline.
+    let members: SmallVec<[JoinOrderMember; JOIN_TABLES_INLINE]> = joined_tables
         .iter()
         .enumerate()
         .map(|(i, t)| JoinOrderMember {
@@ -1524,7 +1529,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                 constraints,
                 order_target,
                 planning_context.resolver,
-            ),
+            )?,
             _ => false,
         };
 
@@ -1756,7 +1761,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                                     constraints,
                                     order_target,
                                     planning_context.resolver,
-                                )
+                                )?
                             } else {
                                 false
                             };
@@ -1807,7 +1812,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                                 constraints,
                                 order_target,
                                 planning_context.resolver,
-                            )
+                            )?
                         } else {
                             false
                         };
@@ -1886,7 +1891,7 @@ fn tables_are_connected(
 }
 
 /// Above this threshold, use greedy O(n²) ordering instead of exhaustive O(2^n) DP.
-pub const GREEDY_JOIN_THRESHOLD: usize = 12;
+const GREEDY_JOIN_THRESHOLD: usize = 12;
 
 /// Greedy Operator Ordering (GOO) for join optimization. O(n²) time, O(n) space.
 ///
@@ -2050,8 +2055,12 @@ fn compute_greedy_join_order(
 }
 
 /// For each table, the union of the table masks of the WHERE terms that read it.
-fn table_connections(num_tables: usize, where_terms: &[WhereTermInfo]) -> Result<Vec<TableMask>> {
-    let mut connections = vec![TableMask::default(); num_tables];
+fn table_connections(
+    num_tables: usize,
+    where_terms: &[WhereTermInfo],
+) -> Result<SmallVec<[TableMask; 1]>> {
+    let mut connections: SmallVec<[TableMask; 1]> =
+        smallvec::smallvec![TableMask::default(); num_tables];
     for term in where_terms {
         for table in term.table_mask.iter() {
             if let Some(connected) = connections.get_mut(table) {
@@ -2451,10 +2460,10 @@ fn build_where_term_info(
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
-) -> Result<Vec<WhereTermInfo>> {
+) -> Result<SmallVec<[WhereTermInfo; 1]>> {
     // A collect into a `Result` does not know the number of terms, so its
     // list starts with room for 4 entries, also for one term.
-    let mut terms = Vec::with_capacity(where_clause.len());
+    let mut terms = SmallVec::with_capacity(where_clause.len());
     for term in where_clause {
         let equal_tables = if term.consumed {
             None
@@ -4187,7 +4196,7 @@ mod tests {
             unmatched_right_rows_plan: None,
             table,
             internal_id: table_id_counter.next(),
-            identifier: "t1".to_string(),
+            identifier: "t1".into(),
             has_alias: false,
             join_info: None,
             col_used_mask: ColumnUsedMask::default(),
@@ -4293,7 +4302,7 @@ mod tests {
             unmatched_right_rows_plan: None,
             table,
             internal_id: table_id_counter.next(),
-            identifier: "t1".to_string(),
+            identifier: "t1".into(),
             has_alias: false,
             join_info: None,
             col_used_mask: ColumnUsedMask::default(),
@@ -4416,7 +4425,7 @@ mod tests {
             unmatched_right_rows_plan: None,
             table,
             internal_id: table_id_counter.next(),
-            identifier: "t1".to_string(),
+            identifier: "t1".into(),
             has_alias: false,
             join_info: None,
             col_used_mask: ColumnUsedMask::default(),
@@ -4624,7 +4633,7 @@ mod tests {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier: name,
+            identifier: name.into(),
             has_alias: false,
             internal_id,
             join_info,

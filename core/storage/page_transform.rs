@@ -59,7 +59,7 @@ impl PageCodecContext {
         Self { page_no, location }
     }
 
-    pub(crate) fn from_page_idx(page_idx: usize, location: PageLocation) -> Result<Self> {
+    pub(super) fn from_page_idx(page_idx: usize, location: PageLocation) -> Result<Self> {
         let page_no = u32::try_from(page_idx).map_err(|_| LimboError::IntegerOverflow)?;
         Ok(Self::new(page_no, location))
     }
@@ -120,23 +120,23 @@ impl dyn PageCodec {
         self
     }
 
-    pub(crate) fn is_builtin_encryption(&self) -> bool {
+    fn is_builtin_encryption(&self) -> bool {
         self.as_any().is::<EncryptionPageCodec>()
     }
 }
 
-pub(crate) fn page_codec_from_encryption(context: EncryptionContext) -> Arc<dyn PageCodec> {
+pub(super) fn page_codec_from_encryption(context: EncryptionContext) -> Arc<dyn PageCodec> {
     Arc::new(EncryptionPageCodec::new(context))
 }
 
-pub(crate) fn page_codec_encryption_context(codec: &dyn PageCodec) -> Option<&EncryptionContext> {
+pub(super) fn page_codec_encryption_context(codec: &dyn PageCodec) -> Option<&EncryptionContext> {
     codec
         .as_any()
         .downcast_ref::<EncryptionPageCodec>()
         .map(|codec| &codec.context)
 }
 
-pub(crate) fn page_codec_completion_error(
+pub(super) fn page_codec_completion_error(
     codec: &dyn PageCodec,
     page_idx: usize,
 ) -> CompletionError {

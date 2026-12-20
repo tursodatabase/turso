@@ -18,11 +18,11 @@ bitflags! {
 }
 
 impl StorageClassMask {
-    pub const fn from_numeric() -> Self {
+    const fn from_numeric() -> Self {
         Self::NUMERIC
     }
 
-    pub const fn from_text() -> Self {
+    const fn from_text() -> Self {
         Self::TEXT
     }
 
@@ -30,20 +30,20 @@ impl StorageClassMask {
         Self::BLOB
     }
 
-    pub const fn from_null() -> Self {
+    pub(in crate::translate) const fn from_null() -> Self {
         Self::empty()
     }
 
-    pub fn has_numeric(&self) -> bool {
+    pub(in crate::translate) fn has_numeric(&self) -> bool {
         self.contains(Self::NUMERIC)
     }
 
-    pub fn has_text(&self) -> bool {
+    pub(in crate::translate) fn has_text(&self) -> bool {
         self.contains(Self::TEXT)
     }
 
     #[allow(dead_code)]
-    pub fn has_blob(&self) -> bool {
+    fn has_blob(&self) -> bool {
         self.contains(Self::BLOB)
     }
 }
@@ -62,6 +62,9 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             database: _database,
             table: _table,
         } => Affinity::Integer,
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            crate::translate::expr::panic_sqlite_rule_on_typed_node("affinity rules", expr.into())
+        }
         ast::Expr::Parameter(ast::Parameter {
             kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
             ..
@@ -151,6 +154,12 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         }
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             expr_data_type(exprs.first().unwrap(), metadata)
+        }
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            crate::translate::expr::panic_sqlite_rule_on_typed_node(
+                "storage class rules",
+                expr.into(),
+            )
         }
         // A literal's storage class is its data type; reuse the literal->Value
         // inference rather than re-deriving the class from the AST here.
@@ -257,7 +266,7 @@ pub(crate) fn do_comparison_affinity(lhs: Affinity, rhs: Affinity) -> Affinity {
 }
 
 /// Returns the [Affinity] to be used to compare two terms.
-pub fn comparison_affinity(
+pub(crate) fn comparison_affinity(
     lhs: impl HasComparableAffinity,
     rhs: impl HasComparableAffinity,
     metadata: &impl ExprProperties,

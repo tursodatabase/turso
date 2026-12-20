@@ -1,0 +1,50 @@
+CREATE TEMP TABLE ty (i integer)
+SELECT '0x1p2'::float8
+SELECT '0x1p0'::float4
+SELECT '0x0a'::cidr
+SELECT '0x0a/8'::cidr
+SELECT ' 00000000-0000-0000-0000-000000000000'::uuid
+SELECT '00000000-0000-0000-0000-000000000000 '::uuid
+SELECT ' 0.1'::float8
+SELECT '1:2:3:4:5:6'::macaddr8
+SELECT 'aa-bb:cc-dd:ee-ff'::macaddr
+SELECT '1e+2'::numeric
+SELECT '[2:4]={1,2,3}'::int[]
+SELECT '\xZZ'::bytea
+SELECT '"\ud800"'::json
+SELECT '"\ud800"'::jsonb
+SELECT '"\u0000"'::jsonb
+SELECT '1e400'::json
+SELECT '32768'::int2
+SELECT 'bad'::date
+SELECT 'bad'::int
+SELECT 'bad'::bool
+SELECT '{1,bad}'::int[]
+SELECT '{1,2'::int[]
+SELECT 'can''t'::text
+SELECT 'bad'::text::int
+SELECT NULL::uuid
+SELECT $1::uuid
+SELECT '1'::int + 'bad'
+SELECT 'not a number'::int + nonexistent
+SELECT 'bad'::uuid = 'also bad'
+SELECT pg_typeof('not a uuid')
+SELECT 1::int + '1'::text
+SELECT ('0x1p2'::float8 + 1)::int
+SELECT 1 = ANY('{2,bad}')
+SELECT '1'::int = ANY('{1,2,3}')
+SELECT '12'::int::text
+SELECT '2023-02-29'::date
+SELECT '0x1p1'::float4 < 1.0
+SELECT 'bad'::text::date
+SELECT 'NULL'::int
+SELECT 'null'::json
+SELECT 'a''b'::uuid
+SELECT '1'::point
+SELECT NULL::point
+SELECT NULL::money
+SELECT 'ab '::character
+SELECT B'0111'
+SELECT B'012'
+SELECT X'AB'
+SELECT X'XX'

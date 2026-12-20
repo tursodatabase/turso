@@ -9,7 +9,7 @@ use crate::resolve::{resolve_function, ArgCoercion, ArgType, PgCatalog, Resoluti
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
 use turso_core::{LimboError, Result};
-use turso_pg_parser::sqlstate::SQLSTATE_INDETERMINATE_DATATYPE;
+use turso_pg_catalog::errcodes::ERRCODE_INDETERMINATE_DATATYPE;
 
 /// Chooses the `pg_proc` row of the call, as PostgreSQL does, when the
 /// frontend runs the function under the `prosrc` of its rows. The call then
@@ -79,7 +79,7 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 ///
 /// FIXME(pg-expression-types): A value that has no type, such as a NULL, a
 /// subquery or a column of a table that is not STRICT, fails here, and an
-/// engine type is read as the PostgreSQL type it most often stands for. Typing
+/// engine type is read as the PostgreSQL type it most often stands for. TyperHandle
 /// every value removes both.
 pub(crate) fn argument_type(
     name: &str,
@@ -103,7 +103,7 @@ pub(crate) fn argument_type(
         },
         OperandType::Unnamed => {
             return Err(sqlstate_error(
-                SQLSTATE_INDETERMINATE_DATATYPE,
+                ERRCODE_INDETERMINATE_DATATYPE,
                 format!(
                     "could not determine data type of argument {} of {name}()",
                     index + 1
@@ -117,7 +117,7 @@ pub(crate) fn argument_type(
         return Ok(Some(ArgType::Known(oid)));
     }
     Ok(crate::pg_type::built_in_type(oid)
-        .map(|ty| ty.array_oid)
+        .map(|ty| i64::from(ty.catalog().typarray))
         .filter(|oid| *oid != 0)
         .map(ArgType::Known))
 }
@@ -125,6 +125,7 @@ pub(crate) fn argument_type(
 /// The type to cast an argument to, `None` for a type that has no name here.
 fn cast_type(oid: i64) -> Option<ast::Type> {
     Some(ast::Type {
+        namespace: None,
         name: pg_type_name(oid)?.to_string(),
         size: None,
         array_dimensions: 0,

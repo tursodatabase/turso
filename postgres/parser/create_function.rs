@@ -8,11 +8,6 @@
 
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
-use crate::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_TOO_MANY_ARGUMENTS,
-    SQLSTATE_UNDEFINED_OBJECT,
-};
 use crate::{FunctionTypeUse, ParseError};
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode, TypeName,
@@ -20,6 +15,11 @@ use pg_query::protobuf::{
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
+    ERRCODE_UNDEFINED_OBJECT,
+};
 
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
 /// the error for the first feature that tursopg does not support. Ok when
@@ -48,7 +48,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     let returns_set = stmt.return_type.as_ref().is_some_and(|t| t.setof);
     if options.contains_key("rows") && !returns_set {
         return Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "ROWS is not applicable when function does not return a set".to_string(),
         ));
     }
@@ -56,7 +56,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     // checked.
     if parameters.len() > FUNC_MAX_ARGS {
         return Err(ParseError::sqlstate(
-            SQLSTATE_TOO_MANY_ARGUMENTS,
+            ERRCODE_TOO_MANY_ARGUMENTS,
             format!("functions cannot have more than {FUNC_MAX_ARGS} arguments"),
         ));
     }
@@ -113,7 +113,7 @@ fn function_options(
         if let Some(def) = by_name.get(name) {
             if numeric_value(def)? <= 0.0 {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("{clause} must be positive"),
                 ));
             }
@@ -148,7 +148,7 @@ fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
         Some(Node::Integer(integer)) => Ok(integer.ival as f64),
         Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
             ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("invalid number: {}", float.fval),
             )
         }),
@@ -170,14 +170,14 @@ fn function_language(
             return Ok("sql".to_string());
         }
         return Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
             "no language specified".to_string(),
         ));
     };
     let language = string_value(def)?;
     if !matches!(language, "sql" | "plpgsql" | "c" | "internal") {
         return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("language \"{language}\" does not exist"),
         ));
     }
@@ -218,7 +218,7 @@ fn check_parameter_type(
         .ok_or_else(|| ParseError::internal_error("function parameter without a type"))?;
     match classify_type(type_name)? {
         TypeClass::Pseudo(name) if is_sql => Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
             format!("SQL functions cannot have arguments of type {name}"),
         )),
         TypeClass::NotBuiltIn { schema, name } => Err(ParseError::UnresolvedFunctionType {
@@ -242,7 +242,7 @@ fn check_result_type(
     is_sql: bool,
 ) -> Result<Option<TypeClass>, ParseError> {
     let invalid =
-        |message: String| ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message);
+        |message: String| ParseError::sqlstate(ERRCODE_INVALID_FUNCTION_DEFINITION, message);
     let Some(type_name) = &stmt.return_type else {
         if parameters
             .iter()
@@ -304,7 +304,7 @@ fn function_body<'a>(
     is_sql: bool,
 ) -> Result<Option<&'a str>, ParseError> {
     let invalid = |message: &str| {
-        ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message.to_string())
+        ParseError::sqlstate(ERRCODE_INVALID_FUNCTION_DEFINITION, message.to_string())
     };
     let Some(as_item) = options.get("as") else {
         if stmt.sql_body.is_none() {
@@ -336,7 +336,7 @@ fn function_body<'a>(
 fn parse_body(body: &str) -> Result<pg_query::ParseResult, ParseError> {
     pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| {
         ParseError::sqlstate(
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
             match error {
                 pg_query::Error::Parse(message) => message,
                 error => error.to_string(),
@@ -409,7 +409,7 @@ fn check_parameter_name(
     });
     if used {
         return Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
             format!("parameter name \"{}\" used more than once", parameter.name),
         ));
     }

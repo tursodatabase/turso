@@ -274,7 +274,7 @@ pub(crate) use serializer::{
 
 /// Logical log size in bytes at which a committing transaction will trigger a checkpoint.
 /// Default to the size of 1000 SQLite WAL frames; disable by setting a negative value.
-pub const DEFAULT_LOG_CHECKPOINT_THRESHOLD: i64 = 4120 * 1000;
+pub(super) const DEFAULT_LOG_CHECKPOINT_THRESHOLD: i64 = 4120 * 1000;
 
 /// Chain state of a serialized logical-log frame, delivered to
 /// [`OnSerializationComplete`] observers.
@@ -288,11 +288,11 @@ pub const DEFAULT_LOG_CHECKPOINT_THRESHOLD: i64 = 4120 * 1000;
 pub struct LogTxFrameInfo {
     /// Writer offset of the frame's first byte (the log's `offset` before this
     /// write; includes the 56-byte log-header region for the first write).
-    pub logical_start_offset: u64,
+    logical_start_offset: u64,
     /// Committed running CRC immediately before this frame.
-    pub start_crc32c: u32,
+    start_crc32c: u32,
     /// Running CRC after this frame (equals the frame's trailer CRC).
-    pub end_crc32c: u32,
+    end_crc32c: u32,
 }
 
 /// Optional callback invoked after serialization with shared ownership of the
@@ -352,7 +352,7 @@ const TX_HEADER_SIZE: usize = TX_HEADER_SIZE_V2;
 // LML3 extension frames keep the recovery fields first, then append portable
 // metadata. Compact frames use the 24-byte recovery header and normal
 // FRAME_MAGIC; extension frames use EXT_FRAME_MAGIC and this 40-byte header.
-pub(crate) const TX_EXT_HEADER_SIZE: usize =
+const TX_EXT_HEADER_SIZE: usize =
     TX_HEADER_SIZE + 8 /* extension_size */ + 4 /* extension_record_count */ + 4 /* frame_flags */;
 const TX_TRAILER_SIZE: usize = 8; // crc32c(4) + END_MAGIC(4)
 const TX_MIN_FRAME_SIZE: usize = TX_HEADER_SIZE + TX_TRAILER_SIZE; // 32
@@ -361,7 +361,7 @@ const EXTENSION_RECORD_HEADER_SIZE: usize = 8; // type(u16) + flags(u16) + len(u
 const EXTENSION_TYPE_PORTABLE_CHANGES: u16 = 1;
 
 /// Total bytes pre-reserved at the front of a `LogRecord::buf`.
-pub(crate) const LOG_RECORD_PREFIX_SIZE: usize = LOG_HDR_SIZE + TX_HEADER_SIZE;
+pub(in crate::mvcc) const LOG_RECORD_PREFIX_SIZE: usize = LOG_HDR_SIZE + TX_HEADER_SIZE;
 
 fn encrypted_payload_chunk_count(payload_size: usize, chunk_size: usize) -> usize {
     if payload_size == 0 {
@@ -458,7 +458,7 @@ pub struct LogHeader {
     version: u8,
     flags: u8,
     hdr_len: u16,
-    pub(crate) salt: u64,
+    salt: u64,
     hdr_crc32c: u32,
     reserved: [u8; LOG_HDR_RESERVED_SIZE],
 }
@@ -605,7 +605,7 @@ pub struct LogicalLog {
     /// Running CRC state for chained checksums. Seeded from the header salt;
     /// updated after each committed frame. The next frame's CRC is computed as
     /// `crc32c_append(running_crc, frame_bytes)`.
-    pub running_crc: u32,
+    pub(super) running_crc: u32,
     /// Pending CRC from a deferred-offset write. Applied by
     /// `advance_offset_after_success` so that an abandoned write
     /// doesn't corrupt the chain.
@@ -671,13 +671,13 @@ impl LogicalLog {
         Self::new_internal(file, io, encryption_ctx, encrypted_payload_chunk_size)
     }
 
-    pub(crate) fn set_header(&mut self, header: LogHeader) {
+    pub(super) fn set_header(&mut self, header: LogHeader) {
         self.finish_pending_header_change();
         self.running_crc = derive_initial_crc(header.salt);
         self.header = Some(header);
     }
 
-    pub(crate) fn encryption_ctx(&self) -> Option<&EncryptionContext> {
+    pub(super) fn encryption_ctx(&self) -> Option<&EncryptionContext> {
         self.encryption_ctx.as_ref()
     }
 
@@ -934,7 +934,10 @@ impl LogicalLog {
         Ok(c)
     }
 
-    pub fn upgrade_header_for_log_tx(&mut self, tx: &LogRecord) -> Result<Option<Completion>> {
+    pub(super) fn upgrade_header_for_log_tx(
+        &mut self,
+        tx: &LogRecord,
+    ) -> Result<Option<Completion>> {
         #[cfg(feature = "conn_raw_api")]
         let portable_changes_enabled =
             tx.portable_changes_enabled || !tx.portable_changes.is_empty();
@@ -978,7 +981,7 @@ impl LogicalLog {
     /// If `on_serialization_complete` is provided, it is called with shared
     /// ownership of the framed bytes and the frame's [`LogTxFrameInfo`] chain
     /// state after framing but before the disk write.
-    pub fn log_tx_deferred_offset(
+    pub(super) fn log_tx_deferred_offset(
         &mut self,
         tx: LogRecord,
         on_serialization_complete: OnSerializationComplete<'_>,
@@ -987,7 +990,7 @@ impl LogicalLog {
     }
 
     #[aristo::intent("the in-memory log offset advances only after the corresponding frame pwrite has completed durably", id = "aristos:logical_log_inmemory_offset_advances_after_durable_write", verify = "full")]
-    pub fn advance_offset_after_success(&mut self, bytes: u64) {
+    pub(super) fn advance_offset_after_success(&mut self, bytes: u64) {
         self.offset = self
             .offset
             .checked_add(bytes)
@@ -1003,7 +1006,7 @@ impl LogicalLog {
     ///
     /// This must be called on the abort path so no later write chains its
     /// running CRC from a value staged for a write that never confirmed.
-    pub fn discard_pending_write(&mut self) {
+    pub(super) fn discard_pending_write(&mut self) {
         self.pending_running_crc = None;
     }
 
@@ -1079,7 +1082,7 @@ impl LogicalLog {
         Ok((header, c))
     }
 
-    pub fn update_header(&mut self) -> Result<Completion> {
+    pub(super) fn update_header(&mut self) -> Result<Completion> {
         self.finish_pending_header_change();
         let header = self.current_or_new_header()?;
         self.write_header_and_publish_on_success(header, None)
@@ -1139,7 +1142,7 @@ impl LogicalLog {
     /// write and truncate can run as a group without an ordering dependency.
     /// Either completion order leaves a header-sized file with the fresh header
     /// bytes at offset zero.
-    pub fn reset_to_fresh_header(&mut self) -> Result<Completion> {
+    pub(super) fn reset_to_fresh_header(&mut self) -> Result<Completion> {
         // Regenerate salt so stale frames from before the reset cannot validate
         // against this new CRC chain.
         self.finish_pending_header_change();
@@ -1183,7 +1186,7 @@ impl LogicalLog {
     /// against a header or offset the file does not have. An operation still
     /// in flight stays pending.
     #[aristo::intent("the in-memory log header is published only after the on-disk header pwrite has completed durably", id = "aristos:logical_log_header_publish_after_fsync", verify = "full")]
-    pub fn publish_finished_header_change(&mut self) {
+    pub(super) fn publish_finished_header_change(&mut self) {
         let Some(pending) = self.pending_header_change.take() else {
             return;
         };
@@ -1385,7 +1388,7 @@ fn find_extension_payload(
 
 /// Parse all ops from a decrypted plaintext buffer.
 /// Validates that `plaintext.len() == payload_size` and that every byte is consumed.
-pub(crate) fn parse_ops_from_plaintext(
+pub(in crate::mvcc) fn parse_ops_from_plaintext(
     plaintext: &[u8],
     payload_size: usize,
     op_count: u32,
@@ -1857,7 +1860,7 @@ impl StreamingLogicalLogReader {
 
     /// Returns the running CRC state after all validated frames. Used during recovery
     /// to hand off the chain state to the writer so it can continue appending.
-    pub fn running_crc(&self) -> u32 {
+    pub(in crate::mvcc) fn running_crc(&self) -> u32 {
         self.running_crc
     }
 
@@ -1878,12 +1881,12 @@ impl StreamingLogicalLogReader {
     /// IOResult. The open state machine prefers
     /// [`StreamingLogicalLogReader::try_read_header_nonblock`] so the
     /// MVCC log-header read on open does not block.
-    pub(crate) fn try_read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<HeaderReadResult> {
+    fn try_read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<HeaderReadResult> {
         let io = io.clone();
         io.block(|| self.try_read_header_nonblock())
     }
 
-    pub(crate) fn try_read_header_nonblock(&mut self) -> IOResultOr<HeaderReadResult> {
+    pub(in crate::mvcc) fn try_read_header_nonblock(&mut self) -> IOResultOr<HeaderReadResult> {
         self.file_size = self.file.size()? as usize;
         if self.file_size < LOG_HDR_SIZE {
             return Ok(IOResult::Done(HeaderReadResult::NoLog));
@@ -1931,10 +1934,7 @@ impl StreamingLogicalLogReader {
     }
 
     #[cfg(test)]
-    pub(crate) fn next_frame_blocking(
-        &mut self,
-        io: &Arc<dyn crate::IO>,
-    ) -> Result<Option<Vec<ParsedOp>>> {
+    fn next_frame_blocking(&mut self, io: &Arc<dyn crate::IO>) -> Result<Option<Vec<ParsedOp>>> {
         let io = io.clone();
         io.block(|| self.next_frame())
     }
@@ -1981,7 +1981,7 @@ impl StreamingLogicalLogReader {
             _ => true,
         },
     )]
-    pub(crate) fn next_frame(&mut self) -> IOResultOr<Option<Vec<ParsedOp>>> {
+    pub(in crate::mvcc) fn next_frame(&mut self) -> IOResultOr<Option<Vec<ParsedOp>>> {
         loop {
             // EOF fast-path, only meaningful when starting a fresh frame.
             // When a frame is in progress we must resume it regardless of
@@ -2874,7 +2874,7 @@ impl StreamingLogicalLogReader {
         Ok(on_disk_size)
     }
 
-    pub(crate) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
+    pub(in crate::mvcc) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
         &self,
         parsed_op: ParsedOp,
         get_index_info: &mut impl FnMut(MVTableId, IndexOpKind) -> Result<Arc<IndexInfo>>,
@@ -3151,7 +3151,7 @@ impl StreamingLogicalLogReader {
     /// Non-blocking: a pread in flight is tracked in `self.in_flight_read`
     /// and the method yields its completion until done. Re-entry picks up
     /// where it left off without re-issuing the read.
-    pub fn read_more_data(&mut self, need: usize) -> IOResultOr<()> {
+    fn read_more_data(&mut self, need: usize) -> IOResultOr<()> {
         loop {
             // Resume hook: a pread that was issued by a previous call to
             // this method completed; observe its result and advance.
@@ -3377,7 +3377,7 @@ impl ParsedOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum IndexOpKind {
+pub(in crate::mvcc) enum IndexOpKind {
     Upsert,
     Delete,
 }

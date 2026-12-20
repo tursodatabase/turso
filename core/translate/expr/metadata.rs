@@ -2,10 +2,10 @@ use super::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
-    pub jump_if_condition_is_true: bool,
-    pub jump_target_when_true: BranchOffset,
-    pub jump_target_when_false: BranchOffset,
-    pub jump_target_when_null: BranchOffset,
+    pub(crate) jump_if_condition_is_true: bool,
+    pub(crate) jump_target_when_true: BranchOffset,
+    pub(crate) jump_target_when_false: BranchOffset,
+    pub(crate) jump_target_when_null: BranchOffset,
 }
 
 impl ConditionMetadata {

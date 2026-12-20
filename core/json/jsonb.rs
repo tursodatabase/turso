@@ -511,19 +511,19 @@ pub enum ElementType {
     RESERVED3 = 15,
 }
 
-pub enum IteratorState {
+pub(super) enum IteratorState {
     Array(ArrayIteratorState),
     Object(ObjectIteratorState),
     Primitive(Jsonb),
 }
 
-pub enum JsonIndentation<'a> {
+enum JsonIndentation<'a> {
     Indentation(Cow<'a, str>),
     None,
 }
 
 impl JsonIndentation<'_> {
-    pub fn is_pretty(&self) -> bool {
+    fn is_pretty(&self) -> bool {
         match self {
             Self::Indentation(_) => true,
             Self::None => false,
@@ -532,7 +532,7 @@ impl JsonIndentation<'_> {
 }
 
 impl ElementType {
-    pub fn is_valid_key(&self) -> bool {
+    fn is_valid_key(&self) -> bool {
         matches!(self, Self::TEXT | Self::TEXT5 | Self::TEXTJ | Self::TEXTRAW)
     }
 }
@@ -591,12 +591,12 @@ impl TryFrom<u8> for ElementType {
 type PayloadSize = usize;
 
 #[derive(Debug, Clone)]
-pub enum ArrayPositionKind {
+enum ArrayPositionKind {
     SpecificIndex(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum JsonLocationKind {
+pub(crate) enum JsonLocationKind {
     ObjectProperty(usize),
     DocumentRoot,
     ArrayEntry,
@@ -605,18 +605,18 @@ pub enum JsonLocationKind {
 /// The traversal results of the segments of a path, from the root. Most
 /// paths have few segments, so the stack is inline for up to 4 of them and
 /// a path operation does not allocate it.
-pub type TraversalStack = smallvec::SmallVec<[JsonTraversalResult; 4]>;
+type TraversalStack = smallvec::SmallVec<[JsonTraversalResult; 4]>;
 
 #[derive(Debug, Clone)]
 pub struct JsonTraversalResult {
     field_key_index: JsonLocationKind,
-    pub field_value_index: usize,
+    field_value_index: usize,
     delta: isize,
     array_position_info: Option<ArrayPositionKind>,
 }
 
 #[derive(Debug, Clone)]
-pub enum SegmentVariant<'a> {
+enum SegmentVariant<'a> {
     Single(&'a PathElement<'a>),
     KeyWithArrayIndex(&'a PathElement<'a>, &'a PathElement<'a>),
 }
@@ -710,7 +710,7 @@ impl PathOperation for SetOperation {
     }
 }
 
-pub struct DeleteOperation;
+pub(super) struct DeleteOperation;
 
 impl PathOperation for DeleteOperation {
     fn operation_mode(&self) -> PathOperationMode {
@@ -794,7 +794,7 @@ impl JsonTraversalResult {
         }
     }
 
-    pub fn with_array_index(
+    fn with_array_index(
         field_value_index: usize,
         field_key_index: JsonLocationKind,
         delta: isize,
@@ -808,14 +808,14 @@ impl JsonTraversalResult {
         }
     }
 
-    pub fn has_specific_index(&self) -> bool {
+    fn has_specific_index(&self) -> bool {
         matches!(
             self.array_position_info,
             Some(ArrayPositionKind::SpecificIndex(_))
         )
     }
 
-    pub fn get_array_index(&self) -> Option<usize> {
+    fn get_array_index(&self) -> Option<usize> {
         match self.array_position_info {
             Some(ArrayPositionKind::SpecificIndex(idx)) => Some(idx),
             _ => None,
@@ -837,18 +837,18 @@ pub enum PathOperationMode {
 
 impl PathOperationMode {
     /// Returns true if this mode allows replacing existing values
-    pub fn allows_replace(&self) -> bool {
+    fn allows_replace(&self) -> bool {
         matches!(self, Self::ReplaceExisting | Self::Upsert)
     }
 
     /// Returns true if this mode allows creating new paths
-    pub fn allows_insert(&self) -> bool {
+    fn allows_insert(&self) -> bool {
         matches!(self, Self::InsertNew | Self::Upsert)
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct JsonbHeader(ElementType, PayloadSize);
+pub(super) struct JsonbHeader(ElementType, PayloadSize);
 
 pub(crate) enum HeaderFormat {
     Inline([u8; 1]),    // Small payloads embedded directly in the header
@@ -873,11 +873,11 @@ impl JsonbHeader {
         Self(element_type, payload_size)
     }
 
-    pub fn make_null() -> Self {
+    pub(super) fn make_null() -> Self {
         Self(ElementType::NULL, 0)
     }
 
-    pub fn make_obj() -> Self {
+    fn make_obj() -> Self {
         Self(ElementType::OBJECT, 0)
     }
 
@@ -979,7 +979,7 @@ impl JsonbHeader {
         }
     }
 
-    pub fn into_bytes(self) -> HeaderFormat {
+    pub(super) fn into_bytes(self) -> HeaderFormat {
         let (element_type, payload_size) = (self.0, self.1);
 
         match payload_size {
@@ -1052,9 +1052,9 @@ impl ObjectIteratorState {
     }
 }
 
-pub type ArrayIteratorItem = (usize, ArrayIteratorState);
+type ArrayIteratorItem = (usize, ArrayIteratorState);
 /// The key element of a member, in the document, its index and the state after it.
-pub type ObjectIteratorItem<'a> = (&'a [u8], usize, ObjectIteratorState);
+type ObjectIteratorItem<'a> = (&'a [u8], usize, ObjectIteratorState);
 
 impl Jsonb {
     pub fn empty() -> Self {
@@ -1074,27 +1074,27 @@ impl Jsonb {
         self.data.len()
     }
 
-    pub fn make_empty_array(size: usize) -> Result<Self> {
+    pub(crate) fn make_empty_array(size: usize) -> Result<Self> {
         let mut jsonb = Self::new(size.max(1))?;
         jsonb.write_element_header(0, ElementType::ARRAY, 0, false)?;
         Ok(jsonb)
     }
 
-    pub fn make_empty_obj(size: usize) -> Result<Self> {
+    pub(crate) fn make_empty_obj(size: usize) -> Result<Self> {
         let mut jsonb = Self::new(size.max(1))?;
         jsonb.write_element_header(0, ElementType::OBJECT, 0, false)?;
         Ok(jsonb)
     }
 
-    pub fn append_to_array_unsafe(&mut self, data: &[u8]) {
+    pub(super) fn append_to_array_unsafe(&mut self, data: &[u8]) {
         self.data.extend_from_slice(data);
     }
 
-    pub fn append_jsonb_to_end(&mut self, mut data: ValueBlob) {
+    pub(crate) fn append_jsonb_to_end(&mut self, mut data: ValueBlob) {
         self.data.append(&mut data);
     }
 
-    pub fn finalize_unsafe(&mut self, element_type: ElementType) -> Result<()> {
+    pub(crate) fn finalize_unsafe(&mut self, element_type: ElementType) -> Result<()> {
         self.write_element_header(0, element_type, self.len() - 1, false)?;
         Ok(())
     }
@@ -1115,17 +1115,15 @@ impl Jsonb {
     fn element_end(&self, cursor: usize, sizes: &[usize]) -> Result<usize> {
         let mut end = cursor;
         for size in sizes {
-            end = end
-                .checked_add(*size)
-                .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            end = end.checked_add(*size).ok_or(LimboError::MalformedJson)?;
         }
         if end > self.data.len() {
-            return Err(LimboError::ParseError("malformed JSON".to_string()));
+            return Err(LimboError::MalformedJson);
         }
         Ok(end)
     }
 
-    pub fn element_type(&self) -> Result<ElementType> {
+    pub(super) fn element_type(&self) -> Result<ElementType> {
         match self.read_header(0) {
             Ok((header, offset)) => {
                 let end = offset
@@ -1134,10 +1132,10 @@ impl Jsonb {
                 if end.is_some() {
                     Ok(header.0)
                 } else {
-                    bail_parse_error!("malformed JSON")
+                    Err(LimboError::MalformedJson)
                 }
             }
-            Err(_) => bail_parse_error!("malformed JSON"),
+            Err(_) => Err(LimboError::MalformedJson),
         }
     }
 
@@ -1148,7 +1146,7 @@ impl Jsonb {
     }
 
     /// Returns the JSON text of `element`, an element of this document.
-    pub(crate) fn element_to_string(&self, element: PathTarget) -> Result<String> {
+    pub(super) fn element_to_string(&self, element: PathTarget) -> Result<String> {
         let mut result = String::with_capacity((element.end - element.start) * 2);
         self.serialize_value(&mut result, element.start, 0, &JsonIndentation::None)?;
         Ok(result)
@@ -1163,28 +1161,28 @@ impl Jsonb {
     /// element moves to the start of the buffer, and the bytes after it are
     /// cut off. The buffer keeps its capacity, so this is for a caller that
     /// reads the element and then drops it.
-    pub(crate) fn keep_only_element(&mut self, element: PathTarget) {
+    pub(super) fn keep_only_element(&mut self, element: PathTarget) {
         self.data.copy_within(element.start..element.end, 0);
         self.data.truncate(element.end - element.start);
     }
 
-    pub fn scalar_payload_text(&self) -> Result<Cow<'_, str>> {
+    pub(super) fn scalar_payload_text(&self) -> Result<Cow<'_, str>> {
         let (JsonbHeader(_, len), header_size) = self.read_header(0)?;
         // The 8-byte size format lets a crafted header declare a length
         // near usize::MAX, so the end must be computed without overflow.
         let payload_end = header_size
             .checked_add(len)
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(LimboError::MalformedJson)?;
         let payload = self
             .data
             .get(header_size..payload_end)
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(LimboError::MalformedJson)?;
         Ok(utf8_lossy(payload))
     }
 
     /// Returns the payload of the element at the start of the document, or
     /// None when its header is malformed or the payload runs past the end.
-    pub fn scalar_payload(&self) -> Option<&[u8]> {
+    pub(super) fn scalar_payload(&self) -> Option<&[u8]> {
         scalar_payload(&self.data)
     }
 
@@ -1384,7 +1382,7 @@ impl Jsonb {
             ElementType::TEXTRAW | ElementType::TEXTJ | ElementType::TEXT5 => {
                 self.serialize_string(string, cursor, len, &element_type, true)
             }
-            _ => bail_parse_error!("malformed JSON"),
+            _ => Err(LimboError::MalformedJson),
         }
     }
 
@@ -1481,7 +1479,7 @@ impl Jsonb {
                         // Handle escape sequences
                         b'\\' => {
                             let Some(&next_ch) = word_slice.get(i + 1) else {
-                                bail_parse_error!("malformed JSON");
+                                return Err(LimboError::MalformedJson);
                             };
                             match next_ch {
                                 // Single quote
@@ -1504,7 +1502,7 @@ impl Jsonb {
                                 // Hex escapes like \x27
                                 b'x' => {
                                     if i + 3 >= word_slice.len() {
-                                        bail_parse_error!("malformed JSON");
+                                        return Err(LimboError::MalformedJson);
                                     }
                                     string.push_str("\\u00");
                                     string.push(word_slice[i + 2] as char);
@@ -1538,7 +1536,7 @@ impl Jsonb {
                                         word_slice.get(i + 2..i + 4),
                                         Some([0x80, 0xa8 | 0xa9])
                                     ) {
-                                        bail_parse_error!("malformed JSON");
+                                        return Err(LimboError::MalformedJson);
                                     }
                                     i += 4;
                                 }
@@ -1674,7 +1672,7 @@ impl Jsonb {
             // Signed integer with at least one digit after sign - output as-is
             string.push_str(hex_str);
         } else {
-            bail_parse_error!("malformed JSON");
+            return Err(LimboError::MalformedJson);
         }
 
         Ok(())
@@ -2407,8 +2405,7 @@ impl Jsonb {
                     // A number holds at most one dot, and none inside
                     // the exponent. SQLite reports the offending dot.
                     if seen_dot || in_exponent {
-                        return Err(PError::Message {
-                            msg: "malformed JSON".to_string(),
+                        return Err(PError::Malformed {
                             location: Some(pos),
                         });
                     }
@@ -2428,8 +2425,7 @@ impl Jsonb {
                     // A second exponent marker is reported like a
                     // repeated dot.
                     if in_exponent {
-                        return Err(PError::Message {
-                            msg: "malformed JSON".to_string(),
+                        return Err(PError::Malformed {
                             location: Some(pos),
                         });
                     }
@@ -2448,8 +2444,7 @@ impl Jsonb {
 
                     // Exponent must have at least one digit
                     if pos >= input.len() || !input[pos].is_ascii_digit() {
-                        return Err(PError::Message {
-                            msg: "malformed JSON".to_string(),
+                        return Err(PError::Malformed {
                             location: Some(pos - 1),
                         });
                     }
@@ -2534,7 +2529,7 @@ impl Jsonb {
         Ok(pos)
     }
 
-    pub fn deserialize_null_or_nan(
+    fn deserialize_null_or_nan(
         &mut self,
         input: &[u8],
         mut pos: usize,
@@ -2638,7 +2633,7 @@ impl Jsonb {
         Ok(Self::from_str_tracking(input)?.0)
     }
 
-    pub fn from_str_tracking(input: &str) -> PResult<(Self, ParseInfo)> {
+    pub(super) fn from_str_tracking(input: &str) -> PResult<(Self, ParseInfo)> {
         let mut result = Self::new(input.len() + PARSE_CAPACITY_SLACK)?;
         let info = result.parse_reserved(input.as_bytes())?;
         Ok((result, info))
@@ -2649,7 +2644,7 @@ impl Jsonb {
     /// an old document does not allocate when the buffer is large enough.
     /// After an error, the document is incomplete.
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-    pub fn parse_text(&mut self, input: &str) -> PResult<ParseInfo> {
+    pub(super) fn parse_text(&mut self, input: &str) -> PResult<ParseInfo> {
         self.data.clear();
         self.data
             .try_reserve(input.len() + PARSE_CAPACITY_SLACK)
@@ -2681,7 +2676,7 @@ impl Jsonb {
         Ok(info)
     }
 
-    pub fn from_str_with_mode(input: &str, mode: Conv) -> PResult<Self> {
+    pub(super) fn from_str_with_mode(input: &str, mode: Conv) -> PResult<Self> {
         // Parse directly as JSON if it's already JSON subtype or strict mode is on
         if matches!(mode, Conv::ToString) {
             Jsonb::from_string_literal(input)
@@ -2696,7 +2691,7 @@ impl Jsonb {
     /// `\` and `"` escaped and with quotes around it, without that text: the
     /// payload is the escaped text, and the element is TEXT5 when `text` has a
     /// control character, TEXTJ when it has an escape, and TEXT otherwise.
-    pub fn from_string_literal(text: &str) -> PResult<Self> {
+    pub(super) fn from_string_literal(text: &str) -> PResult<Self> {
         let mut jsonb = Self::empty();
         append_string_literal(&mut jsonb.data, text)?;
         Ok(jsonb)
@@ -2714,7 +2709,7 @@ impl Jsonb {
     /// makes it. A JSON number with a fraction or an exponent, the text of
     /// most REAL values, is a FLOAT element with `text` as its payload, so it
     /// does not need the parser.
-    pub fn from_number_text(text: &str) -> PResult<Self> {
+    pub(super) fn from_number_text(text: &str) -> PResult<Self> {
         let mut jsonb = Self::empty();
         append_number_text(&mut jsonb.data, text)?;
         Ok(jsonb)
@@ -2722,12 +2717,12 @@ impl Jsonb {
 
     /// Appends the element for the SQL value `val` to the end of the
     /// document, as [super::append_dbtype_as_jsonb] writes it.
-    pub(crate) fn append_sql_value(&mut self, val: ValueRef<'_>, strict: Conv) -> Result<()> {
+    pub(super) fn append_sql_value(&mut self, val: ValueRef<'_>, strict: Conv) -> Result<()> {
         super::append_dbtype_as_jsonb(&mut self.data, val, strict)
     }
 
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbCopy)]
-    pub fn from_raw_data(data: &[u8]) -> std::result::Result<Self, TryReserveError> {
+    pub(crate) fn from_raw_data(data: &[u8]) -> std::result::Result<Self, TryReserveError> {
         Ok(Self {
             data: value_blob_from_slice(data)?,
         })
@@ -2735,13 +2730,13 @@ impl Jsonb {
 
     /// Makes this document a copy of `source`. The copy uses the buffer that
     /// this document has already.
-    pub fn copy_from(&mut self, source: &Jsonb) -> std::result::Result<(), TryReserveError> {
+    pub(super) fn copy_from(&mut self, source: &Jsonb) -> std::result::Result<(), TryReserveError> {
         self.set_data(&source.data)
     }
 
     /// Replaces the bytes of the document with `bytes`, in the buffer that it
     /// has already. If the buffer cannot grow, the document does not change.
-    pub(crate) fn set_data(&mut self, bytes: &[u8]) -> std::result::Result<(), TryReserveError> {
+    pub(super) fn set_data(&mut self, bytes: &[u8]) -> std::result::Result<(), TryReserveError> {
         self.data
             .try_reserve(bytes.len().saturating_sub(self.data.len()))?;
         self.data.clear();
@@ -2753,12 +2748,12 @@ impl Jsonb {
         self.data
     }
 
-    pub fn element_type_at(&self, idx: usize) -> Result<ElementType> {
+    pub(super) fn element_type_at(&self, idx: usize) -> Result<ElementType> {
         let (JsonbHeader(element_type, _), _) = self.read_header(idx)?;
         Ok(element_type)
     }
 
-    pub fn array_len(&self) -> Result<usize> {
+    pub(crate) fn array_len(&self) -> Result<usize> {
         array_len(&self.data)
     }
 
@@ -2766,7 +2761,7 @@ impl Jsonb {
     /// allows it to create. Returns the elements that each step found, None
     /// when a step finds nothing, or the error of a malformed step that the
     /// walk reaches.
-    pub fn navigate_path(
+    fn navigate_path(
         &mut self,
         path: &JsonPath,
         mode: PathOperationMode,
@@ -2851,7 +2846,7 @@ impl Jsonb {
     /// Applies `operation` to the element at `path`. Returns whether the path
     /// found the element and the operation succeeded on it, or the error of
     /// a malformed step that the walk reaches.
-    pub fn operate_on_path<T>(&mut self, path: &JsonPath, operation: &mut T) -> Result<bool>
+    pub(super) fn operate_on_path<T>(&mut self, path: &JsonPath, operation: &mut T) -> Result<bool>
     where
         T: PathOperation,
     {
@@ -3423,10 +3418,10 @@ impl Jsonb {
         let (header, skip_header) = self.read_header(pos)?;
         pos.checked_add(skip_header)
             .and_then(|p| p.checked_add(header.1))
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))
+            .ok_or(LimboError::MalformedJson)
     }
 
-    pub fn patch(&mut self, patch: &Jsonb) -> Result<()> {
+    pub(super) fn patch(&mut self, patch: &Jsonb) -> Result<()> {
         self.merge_patch_at(0, patch, 0)?;
         Ok(())
     }
@@ -3535,7 +3530,7 @@ impl Jsonb {
         Ok(None)
     }
 
-    pub fn array_iterator(&self) -> Result<ArrayIteratorState> {
+    pub(super) fn array_iterator(&self) -> Result<ArrayIteratorState> {
         let (hdr, off) = self.read_header(0)?;
         match hdr {
             JsonbHeader(ElementType::ARRAY, len) => Ok(ArrayIteratorState {
@@ -3550,7 +3545,7 @@ impl Jsonb {
     /// Copies the next element of the array into `element`, and returns its
     /// index and the state after it. The copy uses the buffer of `element`,
     /// so that a loop over the array does not allocate for each element.
-    pub fn array_iterator_next(
+    pub(super) fn array_iterator_next(
         &self,
         st: &ArrayIteratorState,
         element: &mut Jsonb,
@@ -3581,7 +3576,7 @@ impl Jsonb {
         Ok(Some((st.index, next)))
     }
 
-    pub fn object_iterator(&self) -> Result<ObjectIteratorState> {
+    pub(super) fn object_iterator(&self) -> Result<ObjectIteratorState> {
         let (hdr, off) = self.read_header(0)?;
         match hdr {
             JsonbHeader(ElementType::OBJECT, len) => Ok(ObjectIteratorState {
@@ -3597,7 +3592,7 @@ impl Jsonb {
     /// returns its key element, which stays in this document, its index and
     /// the state after it. As in [Self::array_iterator_next], the copy uses
     /// the buffer of `value`.
-    pub fn object_iterator_next(
+    pub(super) fn object_iterator_next(
         &self,
         st: &ObjectIteratorState,
         value: &mut Jsonb,
@@ -3647,7 +3642,7 @@ impl Jsonb {
     /// an array or an object. `start..end` is an element or a member value
     /// that [Self::array_iterator_next] or [Self::object_iterator_next]
     /// returned, so its header and its size are already checked.
-    pub fn container_iterator_at(&self, start: usize, end: usize) -> Option<IteratorState> {
+    pub(super) fn container_iterator_at(&self, start: usize, end: usize) -> Option<IteratorState> {
         let (JsonbHeader(element_type, _), header_len) = self.read_header(start).ok()?;
         let payload_start = start + header_len;
         match element_type {
@@ -3728,7 +3723,7 @@ pub(crate) fn append_string_literal(
 /// Appends to `data` the JSONB INT element for `int`, as [Jsonb::from_i64]
 /// makes it.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-pub(crate) fn append_i64(
+pub(super) fn append_i64(
     data: &mut ValueBlob,
     int: i64,
 ) -> std::result::Result<(), TryReserveError> {
@@ -3749,7 +3744,7 @@ pub(crate) fn append_i64(
 /// Appends to `data` the element for `text`, as [Jsonb::from_number_text]
 /// makes it.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-pub(crate) fn append_number_text(data: &mut ValueBlob, text: &str) -> PResult<()> {
+pub(super) fn append_number_text(data: &mut ValueBlob, text: &str) -> PResult<()> {
     if !is_json_float(text.as_bytes()) {
         let json = Jsonb::from_str(text)?;
         data.try_reserve(json.data.len())
@@ -3896,12 +3891,12 @@ fn find_object_member(
     while pos < object.end {
         let (JsonbHeader(key_type, key_len), key_header_size) = JsonbHeader::from_slice(pos, data)?;
         if !key_type.is_valid_key() {
-            bail_parse_error!("malformed JSON");
+            return Err(LimboError::MalformedJson);
         }
         let key_start = pos + key_header_size;
         let value = match key_start.checked_add(key_len) {
             Some(value) if value < object.end => value,
-            _ => bail_parse_error!("malformed JSON"),
+            _ => return Err(LimboError::MalformedJson),
         };
         let value_end = element_end_within(data, value, object.end)?;
         if compare((&data[key_start..value], key_type), (path_key, quoted)) {
@@ -3968,12 +3963,12 @@ fn element_end_within(data: &[u8], pos: usize, limit: usize) -> Result<usize> {
             }
         }
     }
-    bail_parse_error!("malformed JSON")
+    Err(LimboError::MalformedJson)
 }
 
 /// The number of elements of the array at the start of `element`, or 0 when
 /// the element is not an array.
-pub(crate) fn array_len(element: &[u8]) -> Result<usize> {
+pub(super) fn array_len(element: &[u8]) -> Result<usize> {
     let (header, header_skip) = JsonbHeader::from_slice(0, element)?;
     if header.0 != ElementType::ARRAY {
         return Ok(0);
@@ -3981,7 +3976,7 @@ pub(crate) fn array_len(element: &[u8]) -> Result<usize> {
 
     let end = header_skip
         .checked_add(header.1)
-        .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+        .ok_or(LimboError::MalformedJson)?;
     let mut count = 0;
     let mut pos = header_skip;
     while pos < end {
@@ -3989,7 +3984,7 @@ pub(crate) fn array_len(element: &[u8]) -> Result<usize> {
         pos = pos
             .checked_add(header_size)
             .and_then(|pos| pos.checked_add(header.1))
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(LimboError::MalformedJson)?;
         count += 1;
     }
 
@@ -3997,7 +3992,7 @@ pub(crate) fn array_len(element: &[u8]) -> Result<usize> {
 }
 
 /// [Jsonb::scalar_payload] for the element at the start of `element`.
-pub(crate) fn scalar_payload(element: &[u8]) -> Option<&[u8]> {
+pub(super) fn scalar_payload(element: &[u8]) -> Option<&[u8]> {
     let (JsonbHeader(_, len), header_size) = JsonbHeader::from_slice(0, element).ok()?;
     let payload_end = header_size.checked_add(len)?;
     element.get(header_size..payload_end)
@@ -4007,7 +4002,7 @@ pub(crate) fn scalar_payload(element: &[u8]) -> Option<&[u8]> {
 /// its JSON text has no escape: the element is TEXT, TEXTJ or TEXTRAW, and the
 /// payload has no `"`, `\` or control character. The JSON text of the string
 /// is then the payload in quotes, and its decoded text is the payload.
-pub(crate) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
+pub(super) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
     let (JsonbHeader(element_type, len), header_size) = JsonbHeader::from_slice(0, element).ok()?;
     if !matches!(
         element_type,
@@ -4022,14 +4017,14 @@ pub(crate) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
 
 /// Whether the JSON text of the string `text` has an escape: `text` has a
 /// control character, a `"` or a `\`.
-pub(crate) fn needs_escape(text: &[u8]) -> bool {
+pub(super) fn needs_escape(text: &[u8]) -> bool {
     text.iter().any(|&byte| ESCAPED_IN_TEXT[byte as usize])
 }
 
 /// Returns `bytes` as text, like [String::from_utf8_lossy]. Valid UTF-8, the
 /// usual case, is checked with [validate_utf8], which is faster than the
 /// byte-at-a-time decoder of the lossy conversion.
-pub(crate) fn utf8_lossy(bytes: &[u8]) -> Cow<'_, str> {
+pub(super) fn utf8_lossy(bytes: &[u8]) -> Cow<'_, str> {
     match validate_utf8(bytes) {
         Some(text) => Cow::Borrowed(text),
         None => String::from_utf8_lossy(bytes),
@@ -4690,7 +4685,7 @@ fn validate_float_payload(
     Ok(())
 }
 
-pub fn unescape_string(input: &str) -> String {
+pub(super) fn unescape_string(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut code_point = String::with_capacity(5);
@@ -4816,8 +4811,8 @@ pub fn unescape_string(input: &str) -> String {
 /// answer this after the fact because trailing commas and comments
 /// leave no trace in it.
 #[derive(Debug, Default)]
-pub struct ParseInfo {
-    pub has_json5: bool,
+pub(super) struct ParseInfo {
+    pub(super) has_json5: bool,
 }
 
 fn is_unquoted_key_char(input: &[u8], pos: usize) -> bool {
@@ -4862,7 +4857,7 @@ fn json5_whitespace_len(input: &[u8]) -> usize {
 /// implementation did: an outlined call here costs more than the
 /// check itself and showed up as a double-digit parser regression.
 #[inline(always)]
-pub fn skip_whitespace_tracking(input: &[u8], pos: usize, info: &mut ParseInfo) -> usize {
+fn skip_whitespace_tracking(input: &[u8], pos: usize, info: &mut ParseInfo) -> usize {
     // Fast path for non-whitespace, non-comment
     if pos >= input.len() || WS_TABLE[input[pos] as usize] == 0 {
         return pos;

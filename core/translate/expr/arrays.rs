@@ -2,6 +2,15 @@ use super::*;
 use crate::function::{AccumulatorFunc, AggFunc};
 use crate::types::StrictType;
 use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
+use compact_str::CompactString;
+
+/// Asserts that the statement has no typer. This array code is for SQLite, which reaches it with
+/// `CAST(x AS T[])` and `ADD COLUMN a T[]`. Typed dialects have their own array operations.
+pub(crate) fn assert_engine_arrays(resolver: &Resolver) {
+    resolver
+        .typing
+        .assert_no_typer("a typed statement reached the engine's array code");
+}
 
 /// What an array leaf loop accepts in place of an array blob.
 #[derive(Clone, Copy)]
@@ -87,8 +96,8 @@ pub(crate) fn emit_array_leaf_loop(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: SQLITE_ERROR,
-        description: "expected an array, but the value is not an array".to_string(),
-        on_error: None,
+        description: CompactString::const_new("expected an array, but the value is not an array"),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(is_array_label);
@@ -329,6 +338,10 @@ pub(crate) fn emit_custom_type_encode_columns(
         // Handle array columns: encode input (text or blob) -> record blob for storage
         if col.is_array() {
             emit_array_encode(program, reg, col, resolver, table_name)?;
+            continue;
+        }
+        // The typer already converted the value to the column's type, so no custom type ENCODE.
+        if col.value_type().is_some() {
             continue;
         }
 

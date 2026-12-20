@@ -8,7 +8,7 @@ use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, Dependent, Dialect, DialectChecks,
+    CastDecision, CastSource, Catalog, ClauseKind, Dependent, Dialect, DialectChecks, DialectTyper,
     DialectTyping, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
     ForeignKeyOrder, FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext,
     SqliteCatalog, TypeRef, Visibility,
@@ -16,10 +16,11 @@ use crate::dialect::{
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
 };
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
+use crate::trigger_body::TriggerBodyBuilder;
 use crate::vdbe::Register;
 use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 
@@ -40,12 +41,17 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        _builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        // A trigger comes from SQL, which this dialect cannot parse.
+        Err(asked_to_parse(&trigger.sql))
     }
 
     fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
-        |_, _| super::ForeignKeyComparison::StoredValues
+        |_, _, _| super::ForeignKeyComparison::StoredValues
     }
 
     fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
@@ -118,6 +124,10 @@ impl Dialect for DialectThatCannotParse {
         self
     }
 
+    fn typer<'a>(&'a self, _schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
+        None
+    }
+
     fn format_error(&self, error: LimboError) -> LimboError {
         error.into_sqlite_error()
     }
@@ -144,6 +154,14 @@ impl Dialect for DialectThatCannotParse {
         body: &CreateTableBody,
     ) -> Result<String> {
         format_table_sql(tbl_name, body)
+    }
+
+    fn qualify_calls_in_ddl(
+        &self,
+        _statement: &str,
+        _calls: &[crate::dialect::CallQualifier],
+    ) -> Result<String> {
+        unreachable!("the typer of this dialect gives no schema for a function")
     }
 
     fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
@@ -177,7 +195,9 @@ impl Dialect for DialectThatCannotParse {
         name: &str,
         _args: &[Value],
     ) -> Result<Value> {
-        Err(LimboError::ParseError(format!("no such function: {name}")))
+        Err(LimboError::UndefinedFunction(format!(
+            "no such function: {name}"
+        )))
     }
 
     fn requires_custom_types(&self) -> bool {
@@ -359,6 +379,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
         false
+    }
+
+    fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
+        crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
@@ -544,6 +568,10 @@ impl DialectTyping for DialectThatCannotParse {
         None
     }
 
+    fn can_be_rowid_alias(&self, _ty: &crate::ast::Type) -> bool {
+        false
+    }
+
     fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }
@@ -664,6 +692,20 @@ impl DialectChecks for DialectThatCannotParse {
         _column_index: usize,
     ) -> Result<()> {
         Ok(())
+    }
+
+    fn check_schema_expression_is_immutable(
+        &self,
+        _kind: crate::dialect::SelfReference,
+        _calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_array_column_type(&self) -> Result<()> {
+        Err(LimboError::ParseError(
+            "Array column types are not supported in SQLite mode".to_string(),
+        ))
     }
 }
 

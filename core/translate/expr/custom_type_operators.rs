@@ -451,7 +451,7 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
 
 /// The types of the bound arguments `args` of a function call, as the dialect
 /// sees them.
-pub(crate) fn argument_types(
+pub(super) fn argument_types(
     args: &[Box<ast::Expr>],
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
@@ -694,6 +694,9 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::RowId { .. }
         | ast::Expr::Subquery(_)
         | ast::Expr::Parameter(_) => (Vec::new(), Vec::new()),
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => unreachable!(
+            "a typed dialect chooses its own operators, so this code never sees its nodes"
+        ),
         ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -1133,6 +1136,7 @@ fn call_for(
         )));
     };
     let result = ast::Type {
+        namespace: None,
         name: result.to_string(),
         size: None,
         array_dimensions: 0,

@@ -15,7 +15,7 @@ use super::{ProgramBuilder, Resolver};
 
 /// Which columns of a row hold a value that the statement gave. The other
 /// columns hold stored values.
-pub(crate) enum StatementValues<'a> {
+pub(in crate::translate) enum StatementValues<'a> {
     /// Every column, as in an INSERT.
     All,
     /// The columns of the mask, as the SET columns of an UPDATE.
@@ -26,7 +26,7 @@ pub(crate) enum StatementValues<'a> {
 
 impl StatementValues<'_> {
     /// The values of a row that an INSERT writes.
-    pub(crate) fn of_insert(program: &ProgramBuilder) -> Self {
+    pub(in crate::translate) fn of_insert(program: &ProgramBuilder) -> Self {
         if program.flags.writes_stored_values() {
             Self::Stored
         } else {
@@ -51,7 +51,7 @@ impl StatementValues<'_> {
     bans = ["$T::input_type_check_table_ref($$$)", "CastContext::Assignment"],
     scope = ["core/translate/**/*.rs"],
 )]
-pub(crate) fn emit_input_conversion(
+pub(in crate::translate) fn emit_input_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
@@ -61,6 +61,9 @@ pub(crate) fn emit_input_conversion(
     sources: &[CastSource],
 ) -> Result<()> {
     if table.is_strict {
+        resolver.typing.assert_no_typer(
+            "STRICT tables are a SQLite feature. Typed dialects cannot have STRICT tables.",
+        );
         let only_columns = match values {
             StatementValues::Stored => return Ok(()),
             StatementValues::All => None,
@@ -98,6 +101,7 @@ pub(crate) fn emit_input_conversion(
         .iter()
         .filter(|column| !column.is_virtual_generated())
         .map(|column| column.affinity());
+    // Typed columns have no affinity. The typer already converted their values.
     if affinities
         .clone()
         .all(|affinity| affinity == Affinity::Blob)
@@ -119,7 +123,7 @@ pub(crate) fn emit_input_conversion(
 /// the column, as [emit_input_conversion] converts the values of a row, and
 /// makes it the stored value of the column (see [emit_stored_values]). The
 /// value has no known source type. Returns the register of the value.
-pub(crate) fn emit_converted_value(
+pub(in crate::translate) fn emit_converted_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
@@ -174,7 +178,7 @@ pub(crate) fn emit_converted_value(
 /// form for its BEFORE triggers: SQLite checks the types of the row before it
 /// fires them, so a generated value of a wrong type fails before a trigger
 /// runs.
-pub(crate) fn emit_generated_column_type_check(
+pub(in crate::translate) fn emit_generated_column_type_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
@@ -223,7 +227,7 @@ pub(crate) fn emit_generated_column_type_check(
 /// `UPDATE t SET c = c` needs.
 ///
 /// An array keeps the value that the statement gives (see the FIXME below).
-pub(crate) fn emit_stored_values(
+pub(in crate::translate) fn emit_stored_values(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &BTreeTable,
@@ -271,7 +275,7 @@ pub(crate) fn emit_stored_values(
 
 /// Converts the value in `reg` to the type of `column` as the dialect does a
 /// cast on assignment. `source` gives the source of the value.
-pub(crate) fn emit_assignment_cast(
+pub(in crate::translate) fn emit_assignment_cast(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     column: &Column,
@@ -304,7 +308,7 @@ pub(crate) fn emit_assignment_cast(
 /// of its elements as the dialect does a cast on assignment, or None when the
 /// dialect leaves it to the rules of the engine. An element is a text that
 /// nothing has read yet.
-pub(crate) fn element_assignment_cast(
+pub(in crate::translate) fn element_assignment_cast(
     value: &ast::Expr,
     column: &Column,
     resolver: &Resolver,
@@ -322,7 +326,7 @@ pub(crate) fn element_assignment_cast(
 /// `value` converted to the type of `column` as the dialect does a cast on
 /// assignment, or None when the dialect leaves the value to the rules of the
 /// engine: the type check and the ENCODE of the column.
-pub(crate) fn assignment_cast(
+pub(in crate::translate) fn assignment_cast(
     value: &ast::Expr,
     source: &dyn Fn() -> CastSource,
     column: &Column,

@@ -565,16 +565,11 @@ expect @tursopg error {
     casts of type cardinal_number are not supported
 }
 
-@compat-gap "type:information-schema-type"
 test regtype-of-an-information-schema-type {
     SELECT 'information_schema.cardinal_number'::regtype;
 }
 expect {
     information_schema.cardinal_number
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "information_schema.cardinal_number" is not supported
 }
 
 # D-45: wrong arg type to function

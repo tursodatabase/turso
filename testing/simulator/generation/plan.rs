@@ -28,7 +28,7 @@ use crate::{
 };
 
 impl InteractionPlan {
-    pub fn generator<'a>(
+    pub(crate) fn generator<'a>(
         &'a mut self,
         rng: &'a mut impl rand::Rng,
     ) -> impl InteractionPlanIterator {
@@ -44,7 +44,7 @@ impl InteractionPlan {
     }
 
     /// Appends a new [Interactions] and outputs the next set of [Interaction] to take
-    pub fn generate_next_interaction(
+    fn generate_next_interaction(
         &mut self,
         rng: &mut impl rand::Rng,
         env: &mut SimulatorEnv,
@@ -147,7 +147,7 @@ impl InteractionPlan {
     }
 }
 
-pub struct PlanGenerator<'a, R: rand::Rng> {
+struct PlanGenerator<'a, R: rand::Rng> {
     plan: &'a mut InteractionPlan,
     peek: Option<Interaction>,
     /// Connection of the COMMIT that was last returned ahead of `peek`.
@@ -327,7 +327,7 @@ impl<'a, R: rand::Rng> InteractionPlanIterator for PlanGenerator<'a, R> {
 }
 
 impl Interactions {
-    pub(crate) fn interactions(&self, id: NonZeroUsize) -> Vec<Interaction> {
+    fn interactions(&self, id: NonZeroUsize) -> Vec<Interaction> {
         let ret = match &self.interactions {
             InteractionsType::Property(property) => {
                 property.interactions(self.connection_index, id)

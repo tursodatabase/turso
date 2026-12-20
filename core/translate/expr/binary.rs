@@ -234,7 +234,7 @@ fn emit_binary_expr_scalar(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_expr_row_valued(
+fn emit_binary_expr_row_valued(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs_start: usize,
@@ -433,7 +433,7 @@ pub(super) fn emit_binary_expr_row_valued(
     Ok(())
 }
 
-pub(super) fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
+fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
     program.emit_insn(Insn::Not {
         reg: target_register,
         dest: target_register,
@@ -523,7 +523,9 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         Expr::Parenthesized(exprs) => exprs.len(),
         Expr::SubqueryResult { query_type, .. } => match query_type {
             ast::SubqueryType::RowValue { num_regs, .. } => *num_regs,
-            ast::SubqueryType::Exists { .. } | ast::SubqueryType::In { .. } => 1,
+            ast::SubqueryType::Exists { .. }
+            | ast::SubqueryType::In { .. }
+            | ast::SubqueryType::Array { .. } => 1,
         },
         // Its width is known once it is planned, when the expression holding
         // it is checked again.
@@ -559,6 +561,15 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::RowId { .. }
         | Expr::Unary(..)
         | Expr::Parameter(_) => 1,
+        // A typed row value has one component per field. Every other typed node is one value.
+        Expr::Typed(typed) => match typed.as_ref() {
+            ast::Typed::Row { args, .. } => args.len(),
+            _ => 1,
+        },
+        Expr::Unresolved(unresolved) => match unresolved.as_ref() {
+            ast::Unresolved::Row(args) => args.len(),
+            _ => 1,
+        },
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -566,7 +577,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_insn(
+fn emit_binary_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,
@@ -721,6 +732,7 @@ pub(super) fn emit_binary_insn(
             let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
             let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
             if lhs_is_array || rhs_is_array {
+                assert_engine_arrays(resolver);
                 // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
                 let mode = match (lhs_is_array, rhs_is_array) {
                     (true, false) if !is_null_literal(rhs_expr) => {
@@ -762,7 +774,7 @@ pub(super) fn emit_binary_insn(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_condition_insn(
+fn emit_binary_condition_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,

@@ -25,10 +25,10 @@ pub struct InProcessServer {
     bootstrap_base: Arc<Remote>,
     replace_once: AtomicBool,
     empty_base: bool,
-    pub metadata_write_failure: Arc<AtomicU8>,
-    pub host_files: Option<SharedHostFiles>,
-    pub bootstrap_failure: Arc<AtomicU8>,
-    pub force_page_updates: bool,
+    pub(crate) metadata_write_failure: Arc<AtomicU8>,
+    pub(crate) host_files: Option<SharedHostFiles>,
+    pub(crate) bootstrap_failure: Arc<AtomicU8>,
+    pub(crate) force_page_updates: bool,
     /// Set when every pull is answered with the whole database as pages. Counts the pulls,
     /// so each answer has a new revision.
     page_pulls: Option<AtomicUsize>,
@@ -37,7 +37,7 @@ pub struct InProcessServer {
 type SharedHostFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
 impl InProcessServer {
-    pub fn new(remote: Arc<Remote>) -> Self {
+    pub(crate) fn new(remote: Arc<Remote>) -> Self {
         Self {
             bootstrap_base: remote.clone(),
             remote,
@@ -51,19 +51,19 @@ impl InProcessServer {
         }
     }
 
-    pub fn with_empty_base(remote: Arc<Remote>) -> Self {
+    pub(crate) fn with_empty_base(remote: Arc<Remote>) -> Self {
         let mut server = Self::new(remote);
         server.empty_base = true;
         server
     }
 
-    pub fn with_replacement(remote: Arc<Remote>) -> Self {
+    pub(crate) fn with_replacement(remote: Arc<Remote>) -> Self {
         let server = Self::new(remote);
         server.replace_once.store(true, Ordering::SeqCst);
         server
     }
 
-    pub fn with_bootstrap_base(remote: Arc<Remote>, bootstrap_base: Arc<Remote>) -> Self {
+    pub(crate) fn with_bootstrap_base(remote: Arc<Remote>, bootstrap_base: Arc<Remote>) -> Self {
         Self {
             remote,
             bootstrap_base,
@@ -78,7 +78,7 @@ impl InProcessServer {
     }
 
     /// Answers every pull with the whole remote database as pages.
-    pub fn pages_only(remote: Arc<Remote>) -> Self {
+    pub(crate) fn pages_only(remote: Arc<Remote>) -> Self {
         let mut server = Self::new(remote);
         server.page_pulls = Some(AtomicUsize::new(0));
         server

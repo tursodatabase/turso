@@ -36,6 +36,8 @@ turso_pg_typing = { workspace = true }
 turso_pg_parser = { workspace = true }
 turso_pg_tz = { workspace = true }
 turso_sqlite = { workspace = true }
+turso_ast = { workspace = true }
+getrandom = { workspace = true }
 
 [dev-dependencies]
 pg_query = { workspace = true }

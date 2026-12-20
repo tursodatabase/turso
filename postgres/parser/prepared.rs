@@ -10,12 +10,11 @@ use pg_query::protobuf::a_const::Val;
 use pg_query::protobuf::{AConst, Node};
 use pg_query::{NodeEnum, NodeRef};
 
-use crate::sqlstate::{
-    SQLSTATE_DUPLICATE_PREPARED_STATEMENT, SQLSTATE_INVALID_SQL_STATEMENT_NAME,
-    SQLSTATE_SYNTAX_ERROR,
-};
 use crate::type_name::written_type_name;
 use crate::{ParseError, ParseResult};
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DUPLICATE_PSTATEMENT, ERRCODE_INVALID_SQL_STATEMENT_NAME, ERRCODE_SYNTAX_ERROR,
+};
 
 /// A prepared statement: its query, as pg_query prints it, and how many
 /// parameters it has. Each parameter is an oid.
@@ -41,21 +40,21 @@ pub struct PgDeallocateStmt {
 
 pub fn already_prepared(name: &str) -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_DUPLICATE_PREPARED_STATEMENT,
+        ERRCODE_DUPLICATE_PSTATEMENT,
         format!("prepared statement \"{name}\" already exists"),
     )
 }
 
 pub fn not_prepared(name: &str) -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_INVALID_SQL_STATEMENT_NAME,
+        ERRCODE_INVALID_SQL_STATEMENT_NAME,
         format!("prepared statement \"{name}\" does not exist"),
     )
 }
 
 pub fn wrong_argument_count(name: &str) -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_SYNTAX_ERROR,
+        ERRCODE_SYNTAX_ERROR,
         format!("wrong number of parameters for prepared statement \"{name}\""),
     )
 }
@@ -68,7 +67,7 @@ pub fn wrong_argument_count(name: &str) -> ParseError {
 /// cast to `oid` in the kept query. Typed parameters in the compiled query,
 /// with the input function of the type to read an argument, replace this
 /// limit.
-pub fn try_extract_prepare(
+pub(crate) fn try_extract_prepare(
     parse_result: &ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
     let Some((NodeRef::PrepareStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
@@ -150,7 +149,7 @@ pub fn try_extract_execute(
 }
 
 /// `DEALLOCATE [PREPARE] name` and `DEALLOCATE [PREPARE] ALL`.
-pub fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocateStmt> {
+pub(crate) fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocateStmt> {
     let (NodeRef::DeallocateStmt(stmt), ..) = parse_result.protobuf.nodes().into_iter().next()?
     else {
         return None;

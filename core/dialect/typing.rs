@@ -34,6 +34,10 @@ pub trait DialectTyping {
     // Remove it when columns do too.
     fn declared_type(&self, name: &str) -> Option<ast::DialectType>;
 
+    /// Whether a column of the written type `ty` can be the rowid alias, the
+    /// only primary key of a table with a rowid.
+    fn can_be_rowid_alias(&self, ty: &ast::Type) -> bool;
+
     /// The common type of values of types `inputs`, as of a column of a UNION
     /// or a VALUES list, or None to leave the column to the engine's rules.
     /// The engine calls it only with types that this dialect assigned.
@@ -58,23 +62,11 @@ pub struct FunctionInfo {
     /// The function returns NULL when any of its arguments is NULL
     /// (pg_proc.proisstrict in PostgreSQL).
     pub strict: bool,
-    pub volatility: Volatility,
+    pub volatility: super::FunctionVolatility,
     /// The function fails on no argument values (pg_proc.proleakproof in
     /// PostgreSQL), so the engine may run it on rows that the original plan
     /// does not read.
     pub leakproof: bool,
-}
-
-/// For how long calls of a function with the same arguments return the same
-/// value (pg_proc.provolatile in PostgreSQL).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Volatility {
-    /// Always.
-    Immutable,
-    /// For the whole statement.
-    Stable,
-    /// Not even for two calls in one statement.
-    Volatile,
 }
 
 /// A part of a statement that the dialect did not type, which the engine's

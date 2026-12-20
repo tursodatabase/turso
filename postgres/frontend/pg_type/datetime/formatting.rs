@@ -84,7 +84,7 @@ pub(super) enum Dch {
 
 #[derive(Debug)]
 pub(super) struct KeyWord {
-    pub(super) name: &'static str,
+    name: &'static str,
     pub(super) id: Dch,
 }
 
@@ -94,7 +94,7 @@ const fn key(name: &'static str, id: Dch) -> KeyWord {
 
 /// `DCH_keywords`, in PostgreSQL's order: of the keywords that start with the
 /// same character, the first that the text starts with is the one.
-pub(super) const DCH_KEYWORDS: &[KeyWord] = &[
+const DCH_KEYWORDS: &[KeyWord] = &[
     key("A.D.", Dch::AUpperD),
     key("A.M.", Dch::AUpperM),
     key("AD", Dch::AdUpper),
@@ -210,9 +210,9 @@ pub(super) const DCH_KEYWORDS: &[KeyWord] = &[
 ];
 
 pub(super) const SUFFIX_FM: u8 = 0x01;
-pub(super) const SUFFIX_TH_UPPER: u8 = 0x02;
-pub(super) const SUFFIX_TH_LOWER: u8 = 0x04;
-pub(super) const SUFFIX_SP: u8 = 0x08;
+const SUFFIX_TH_UPPER: u8 = 0x02;
+const SUFFIX_TH_LOWER: u8 = 0x04;
+const SUFFIX_SP: u8 = 0x08;
 pub(super) const SUFFIX_TM: u8 = 0x10;
 
 /// `DCH_suff`: the prefixes `FM` and `TM`, and the postfixes `TH`, `th` and `SP`.

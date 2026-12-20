@@ -43,7 +43,7 @@ pub enum OracleResult {
 }
 
 impl OracleResult {
-    pub fn is_pass(&self) -> bool {
+    pub(crate) fn is_pass(&self) -> bool {
         matches!(
             self,
             OracleResult::Pass | OracleResult::PassWithUnnestingInvariant
@@ -58,7 +58,7 @@ impl OracleResult {
         matches!(self, OracleResult::Warning(_))
     }
 
-    pub fn is_fail(&self) -> bool {
+    pub(crate) fn is_fail(&self) -> bool {
         matches!(self, OracleResult::Fail(_))
     }
 }
@@ -89,7 +89,7 @@ pub enum QueryResult {
 }
 
 impl QueryResult {
-    pub fn is_error(&self) -> bool {
+    pub(crate) fn is_error(&self) -> bool {
         matches!(self, QueryResult::Error(_))
     }
 }
@@ -117,7 +117,7 @@ pub enum HiddenRowids {
 impl HiddenRowids {
     /// `Ignore` in MVCC mode while the run avoids
     /// [`KnownGap::MvccAssignsOtherRowids`], `Compare` otherwise.
-    pub fn for_run(mvcc: bool, avoided: &AvoidedGaps) -> Self {
+    pub(crate) fn for_run(mvcc: bool, avoided: &AvoidedGaps) -> Self {
         if mvcc && avoided.contains(KnownGap::MvccAssignsOtherRowids) {
             HiddenRowids::Ignore
         } else {
@@ -141,7 +141,7 @@ impl DifferentialOracle {
     /// Like `Oracle::check`, but in each result column `i` with
     /// `chosen[i] == Some(chosen_value)` any two values equal under
     /// `chosen_value` match. See `chosen_value_columns`.
-    pub fn check_with_chosen_values(
+    fn check_with_chosen_values(
         &self,
         stmt: &GeneratedStatement,
         turso_result: &QueryResult,
@@ -359,7 +359,7 @@ impl DifferentialOracle {
     /// Like `execute_sqlite`, but also returns whether a TEXT value in the
     /// result is not valid UTF-8. The result holds such a value with U+FFFD in
     /// place of the bad bytes. See `format_invalid_utf8_warning`.
-    pub fn execute_sqlite_reporting_invalid_utf8(
+    fn execute_sqlite_reporting_invalid_utf8(
         conn: &rusqlite::Connection,
         sql: &str,
     ) -> (QueryResult, bool) {
@@ -795,7 +795,7 @@ fn merge_replacement_runs(result: &QueryResult) -> QueryResult {
 /// open before it (`transaction_was_open`). A statement can end a transaction
 /// with a rollback that its text does not show, for example a conflict
 /// resolved with ROLLBACK, and that rollback can undo DDL.
-pub fn transaction_ended(
+pub(crate) fn transaction_ended(
     turso_conn: &Arc<turso_core::Connection>,
     transaction_was_open: bool,
 ) -> bool {
@@ -813,7 +813,7 @@ pub fn transaction_ended(
 /// its whole database fail with "foreign key mismatch". When both engines
 /// fail the check of a database, each of its tables is checked on its own,
 /// so that only the tables with such a foreign key go unchecked.
-pub fn foreign_key_violations_differ(
+pub(crate) fn foreign_key_violations_differ(
     turso_conn: &Arc<turso_core::Connection>,
     sqlite_conn: &rusqlite::Connection,
     rowids: HiddenRowids,
@@ -919,7 +919,7 @@ fn foreign_key_violations(
 /// engine, names the table column behind each result column, with its
 /// declared type and collation. An expression has none, so it compares
 /// exactly.
-pub fn chosen_value_columns(
+pub(crate) fn chosen_value_columns(
     sqlite_conn: &rusqlite::Connection,
     sql: &str,
 ) -> Vec<Option<ChosenValue>> {
@@ -1420,7 +1420,7 @@ fn from_items(
                 };
                 (alias(as_).or(Some(table_name)), chosen)
             }
-            SelectTable::TableCall(qualified, _, as_) => (
+            SelectTable::TableCall(qualified, _, as_, _) => (
                 alias(as_).or_else(|| Some(lowercase(&qualified.name))),
                 Vec::new(),
             ),

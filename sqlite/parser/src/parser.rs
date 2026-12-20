@@ -885,15 +885,13 @@ impl<'a> Parser<'a> {
     fn parse_bracket_quoted_name(&mut self) -> Result<Name> {
         eat_assert!(self, TK_LBRACKET);
         let start = self.lexer.offset;
-        let rest = &self.lexer.input[start..];
-        let end_pos = rest
-            .iter()
-            .position(|&b| b == b']')
+        let end = self
+            .bracket_quoted_name_end(start)
             .ok_or(Error::ParseUnexpectedEOF)?;
-        let raw = &self.lexer.input[start..start + end_pos];
+        let raw = &self.lexer.input[start..end - 1];
         let name = String::from_utf8_lossy(raw).into_owned();
         // Advance lexer past the closing `]`
-        self.lexer.offset = start + end_pos + 1;
+        self.lexer.offset = end;
         Ok(Name::bracketed(name))
     }
 
@@ -1416,6 +1414,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Some(Type {
+            namespace: None,
             name: type_name,
             size,
             array_dimensions,
@@ -2322,7 +2321,7 @@ impl<'a> Parser<'a> {
             let mut leaf = false;
             if tok.token_type == TK_NOT {
                 if self.domain_default_ends_at_not_null
-                    && self.peeked_token_is_followed_by(TK_NULL)?
+                    && self.peeked_token_is_followed_by(&[TK_NULL])?
                 {
                     break;
                 }
@@ -2429,20 +2428,6 @@ impl<'a> Parser<'a> {
         let result = parse(self);
         self.domain_default_ends_at_not_null = ends_at_not_null;
         result
-    }
-
-    fn peeked_token_is_followed_by(&mut self, token_type: TokenType) -> Result<bool> {
-        debug_assert!(self.peekable);
-        self.peekable = false;
-        let followed =
-            self.try_parse(
-                |p| match p.consume_lexer_without_whitespaces_or_comments() {
-                    None => Ok(false),
-                    Some(tok) => Ok(tok?.token_type == token_type),
-                },
-            );
-        self.peekable = true;
-        followed
     }
 
     /// The operator of a binary expression whose operator is a single token
@@ -3201,7 +3186,7 @@ impl<'a> Parser<'a> {
                     let exprs = self.parse_expr_list()?;
                     eat_expect!(self, TK_RP);
                     let alias = self.parse_as()?;
-                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias)))
+                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias, None)))
                 }
                 _ => {
                     let alias = self.parse_as()?;
@@ -3307,11 +3292,12 @@ impl<'a> Parser<'a> {
             }
             tt => {
                 // dot STAR case
-                if tt == TK_ID
+                if (tt == TK_ID
                     || tt == TK_STRING
                     || tt == TK_INDEXED
                     || tt == TK_JOIN_KW
-                    || tt == TK_LBRACKET
+                    || tt == TK_LBRACKET)
+                    && self.peeked_name_is_followed_by_dot_star(tt)
                 {
                     if let Ok(res) = self.mark(|p| -> Result<ResultColumn> {
                         let name = p.parse_nm()?;
@@ -3338,12 +3324,63 @@ impl<'a> Parser<'a> {
                     if text.is_empty() {
                         None
                     } else {
-                        Some(As::ImplicitColumnName(Name::exact(text.to_string())))
+                        Some(As::ImplicitColumnName(Name::exact_str(text)))
                     }
                 });
                 Ok(ResultColumn::Expr(expr, alias))
             }
         }
+    }
+
+    /// Whether `.` and `*` follow the name that the peeked token `peeked`
+    /// starts, as in `t.*` or `[t].*`. The parser stays where it is.
+    /// [Self::parse_select_column] tries `name.*` only when this is true,
+    /// because a try that fails builds a parse error, and the error
+    /// allocates its message.
+    fn peeked_name_is_followed_by_dot_star(&mut self, peeked: TokenType) -> bool {
+        let start_offset = self.lexer.offset;
+        if peeked == TK_LBRACKET {
+            let Some(end) = self.bracket_quoted_name_end(start_offset) else {
+                return false;
+            };
+            self.lexer.offset = end;
+        }
+        // The parse of the expression reports a lexer error after the name,
+        // as it did before this check.
+        let followed = self
+            .peeked_token_is_followed_by(&[TK_DOT, TK_STAR])
+            .unwrap_or(false);
+        self.lexer.offset = start_offset;
+        followed
+    }
+
+    /// The offset after the `]` that ends the bracket-quoted name whose text
+    /// starts at `start`, after its `[`. The name ends at the first `]`. None
+    /// when no `]` follows.
+    fn bracket_quoted_name_end(&self, start: usize) -> Option<usize> {
+        let end = self.lexer.input[start..].iter().position(|&b| b == b']')?;
+        Some(start + end + 1)
+    }
+
+    /// Whether the tokens after the peeked token are `token_types`, in this
+    /// order. The lexer reads them and then goes back, so the parser stays
+    /// where it is.
+    fn peeked_token_is_followed_by(&mut self, token_types: &[TokenType]) -> Result<bool> {
+        debug_assert!(self.peekable);
+        self.peekable = false;
+        let followed = self.try_parse(|p| {
+            for &token_type in token_types {
+                let Some(tok) = p.consume_lexer_without_whitespaces_or_comments() else {
+                    return Ok(false);
+                };
+                if tok?.token_type != token_type {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+        self.peekable = true;
+        followed
     }
 
     fn parse_select_columns(&mut self) -> Result<Vec<ResultColumn>> {
@@ -6446,7 +6483,7 @@ mod tests {
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
-                                    type_name: Some(Type {
+                                    type_name: Some(Type { namespace: None,
                                         name: "INTEGER".to_owned(),
                                         size: None,
                                         array_dimensions: 0,
@@ -6475,7 +6512,7 @@ mod tests {
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
-                                    type_name: Some(Type {
+                                    type_name: Some(Type { namespace: None,
                                         name: "VARCHAR".to_owned(),
                                         size: Some(TypeSize::MaxSize(Box::new(Expr::Literal(
                                             Literal::Numeric("255".to_owned()),
@@ -6506,7 +6543,7 @@ mod tests {
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
-                                    type_name: Some(Type {
+                                    type_name: Some(Type { namespace: None,
                                         name: "DECIMAL".to_owned(),
                                         size: Some(TypeSize::TypeSize(
                                             Box::new(Expr::Literal(Literal::Numeric(
@@ -9874,6 +9911,7 @@ mod tests {
                                         Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
                                     ],
                                     None,
+                                    None,
                                 )),
                                 joins: vec![]
                             }),
@@ -10608,6 +10646,7 @@ mod tests {
                                                 Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
                                             ],
                                             None,
+                                            None,
                                         )),
                                         constraint: None,
                                     }
@@ -11245,7 +11284,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11260,7 +11299,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11282,7 +11321,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11306,7 +11345,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11331,7 +11370,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11356,7 +11395,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11378,7 +11417,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11401,7 +11440,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11424,7 +11463,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11447,7 +11486,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11470,7 +11509,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11493,7 +11532,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11516,7 +11555,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11539,7 +11578,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11566,7 +11605,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11607,7 +11646,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11648,7 +11687,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11689,7 +11728,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11730,7 +11769,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11771,7 +11810,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11812,7 +11851,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11853,7 +11892,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11883,7 +11922,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11913,7 +11952,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11943,7 +11982,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11973,7 +12012,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11995,7 +12034,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -12019,7 +12058,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -12043,7 +12082,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -12069,7 +12108,7 @@ mod tests {
                         old: Name::exact("bar".to_owned()),
                         new: ColumnDefinition {
                             col_name: Name::exact("baz".to_owned()),
-                            col_type: Some(Type {
+                            col_type: Some(Type { namespace: None,
                                 name: "INTEGER".to_owned(),
                                 size: None,
                                 array_dimensions: 0,
@@ -12235,7 +12274,7 @@ mod tests {
                         columns: vec![
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12277,7 +12316,7 @@ mod tests {
                         columns: vec![
                             ColumnDefinition {
                                 col_name: Name::exact("bar".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12295,7 +12334,7 @@ mod tests {
                             },
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12341,7 +12380,7 @@ mod tests {
                             },
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12381,7 +12420,7 @@ mod tests {
                             },
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -13527,7 +13566,7 @@ mod tests {
                         columns: vec![
                             ColumnDefinition {
                                 col_name: Name::from_string("\"enabled\""),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -13861,6 +13900,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cmd, again);
+    }
+
+    /// The PostgreSQL translator writes -1 as a literal with a sign. A sign
+    /// before such a literal after DEFAULT must be written so that it parses
+    /// again.
+    #[test]
+    fn test_default_of_a_sign_before_a_signed_number_parses_again() {
+        let mut cmd = Parser::new(b"ALTER TABLE t ADD COLUMN n DEFAULT -1")
+            .next()
+            .unwrap()
+            .unwrap();
+        let Cmd::Stmt(Stmt::AlterTable(AlterTable {
+            body: AlterTableBody::AddColumn(definition),
+            ..
+        })) = &mut cmd
+        else {
+            panic!("ALTER TABLE ADD COLUMN parses as such");
+        };
+        let ColumnConstraint::Default(default) = &mut definition.constraints[0].constraint else {
+            panic!("the constraint is the DEFAULT");
+        };
+        **default = Expr::Unary(
+            UnaryOperator::Negative,
+            Box::new(Expr::Literal(Literal::Numeric("-1".to_owned()))),
+        );
+        let written = cmd.to_string();
+        assert!(
+            Parser::new(written.as_bytes()).next().unwrap().is_ok(),
+            "{written}"
+        );
     }
 
     #[test]

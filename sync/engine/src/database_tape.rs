@@ -33,16 +33,16 @@ pub struct DatabaseTape {
 const DEFAULT_CDC_TABLE_NAME: &str = "turso_cdc";
 const DEFAULT_CDC_MODE: &str = "full";
 const DEFAULT_CHANGES_BATCH_SIZE: usize = 100;
-pub const CDC_PRAGMA_NAME: &str = "capture_data_changes_conn";
+pub(crate) const CDC_PRAGMA_NAME: &str = "capture_data_changes_conn";
 
 #[derive(Debug, Clone)]
-pub struct DatabaseTapeOpts {
-    pub cdc_table: Option<String>,
-    pub cdc_mode: Option<String>,
-    pub disable_auto_checkpoint: bool,
+pub(crate) struct DatabaseTapeOpts {
+    pub(crate) cdc_table: Option<String>,
+    pub(crate) cdc_mode: Option<String>,
+    pub(crate) disable_auto_checkpoint: bool,
     /// How long the tape's connections wait for a lock held by another connection before
     /// they fail with `Busy`.
-    pub busy_timeout: std::time::Duration,
+    pub(crate) busy_timeout: std::time::Duration,
 }
 
 /// Async, coro-threaded counterpart to
@@ -147,7 +147,10 @@ impl DatabaseTape {
         };
         Self::new_with_opts(database, opts)
     }
-    pub fn new_with_opts(database: Arc<turso_core::Database>, opts: DatabaseTapeOpts) -> Self {
+    pub(crate) fn new_with_opts(
+        database: Arc<turso_core::Database>,
+        opts: DatabaseTapeOpts,
+    ) -> Self {
         tracing::debug!("create local sync database with options {:?}", opts);
         let cdc_table_name = opts.cdc_table.unwrap_or(DEFAULT_CDC_TABLE_NAME.to_string());
         let cdc_mode = opts.cdc_mode.unwrap_or(DEFAULT_CDC_MODE.to_string());
@@ -162,7 +165,7 @@ impl DatabaseTape {
             busy_timeout: opts.busy_timeout,
         }
     }
-    pub fn with_encryption_key(mut self, key: Option<turso_core::EncryptionKey>) -> Self {
+    pub(crate) fn with_encryption_key(mut self, key: Option<turso_core::EncryptionKey>) -> Self {
         self.encryption_key = key;
         self
     }
@@ -210,7 +213,7 @@ impl DatabaseTape {
             format!("SELECT version FROM turso_cdc_version WHERE table_name = '{cdc_table}'");
         let mut stmt = match connection.prepare(&query) {
             Ok(stmt) => stmt,
-            Err(turso_core::LimboError::ParseError(err)) if err.contains("no such table") => {
+            Err(turso_core::LimboError::UndefinedTable(_)) => {
                 return Ok(turso_core::CdcVersion::V1)
             }
             Err(err) => return Err(err.into()),
@@ -233,11 +236,11 @@ impl DatabaseTape {
 
     /// Builds an iterator which emits [DatabaseTapeOperation] by extracting data from CDC table
     /// Name of the CDC table this tape reads/writes (default `turso_cdc`).
-    pub fn cdc_table(&self) -> &str {
+    pub(crate) fn cdc_table(&self) -> &str {
         &self.cdc_table
     }
 
-    pub fn iterate_changes(
+    pub(crate) fn iterate_changes(
         &self,
         opts: DatabaseChangesIteratorOpts,
     ) -> Result<DatabaseChangesIterator> {
@@ -295,7 +298,7 @@ impl DatabaseTape {
 pub struct DatabaseWalSession {
     page_size: usize,
     next_wal_frame_no: u64,
-    pub wal_session: WalSession,
+    pub(crate) wal_session: WalSession,
     prepared_frame: Option<(u32, Vec<u8>)>,
 }
 
@@ -327,11 +330,11 @@ impl DatabaseWalSession {
         })
     }
 
-    pub fn frames_count(&self) -> Result<u64> {
+    pub(crate) fn frames_count(&self) -> Result<u64> {
         Ok(self.wal_session.conn().wal_state()?.max_frame)
     }
 
-    pub fn append_page(&mut self, page_no: u32, page: &[u8]) -> Result<()> {
+    pub(crate) fn append_page(&mut self, page_no: u32, page: &[u8]) -> Result<()> {
         if page.len() != self.page_size {
             return Err(Error::DatabaseTapeError(format!(
                 "page.len() must be equal to page_size: {} != {}",
@@ -348,7 +351,7 @@ impl DatabaseWalSession {
         Ok(())
     }
 
-    pub async fn rollback_page<Ctx>(
+    async fn rollback_page<Ctx>(
         &mut self,
         coro: &Coro<Ctx>,
         page_no: u32,
@@ -379,7 +382,7 @@ impl DatabaseWalSession {
         Ok(())
     }
 
-    pub async fn rollback_changes_after<Ctx>(
+    pub(crate) async fn rollback_changes_after<Ctx>(
         &mut self,
         coro: &Coro<Ctx>,
         frame_watermark: u64,
@@ -444,13 +447,13 @@ impl DatabaseChangesIteratorMode {
             "SELECT * FROM {table_name} WHERE change_id {operation} ?{upper_bound} ORDER BY change_id {order} LIMIT {limit}",
         )
     }
-    pub fn first_id(&self) -> i64 {
+    fn first_id(&self) -> i64 {
         match self {
             DatabaseChangesIteratorMode::Apply => -1,
             DatabaseChangesIteratorMode::Revert => i64::MAX,
         }
     }
-    pub fn next_id(&self, id: i64) -> i64 {
+    fn next_id(&self, id: i64) -> i64 {
         match self {
             DatabaseChangesIteratorMode::Apply => id + 1,
             DatabaseChangesIteratorMode::Revert => id - 1,
@@ -460,15 +463,15 @@ impl DatabaseChangesIteratorMode {
 
 #[derive(Debug, Clone)]
 pub struct DatabaseChangesIteratorOpts {
-    pub first_change_id: Option<i64>,
+    pub(crate) first_change_id: Option<i64>,
     pub batch_size: usize,
     pub mode: DatabaseChangesIteratorMode,
-    pub ignore_schema_changes: bool,
+    pub(crate) ignore_schema_changes: bool,
     /// Exclusive upper bound on `change_id`: only rows with `change_id < bound`
     /// are returned. `None` means unbounded. The sync push loop sets this to the
     /// CDC sequence watermark so snapshot-isolation reordering cannot make it skip
     /// a not-yet-committed lower change id.
-    pub max_change_id_exclusive: Option<i64>,
+    pub(crate) max_change_id_exclusive: Option<i64>,
 }
 
 impl Default for DatabaseChangesIteratorOpts {
@@ -533,7 +536,7 @@ impl DatabaseChangesIterator {
             );
             let stmt = match self.conn.prepare(&query) {
                 Ok(stmt) => stmt,
-                Err(LimboError::ParseError(err)) if err.contains("no such table") => return Ok(()),
+                Err(LimboError::UndefinedTable(_)) => return Ok(()),
                 Err(err) => return Err(err.into()),
             };
             self.query_stmt = Some(stmt);
@@ -577,7 +580,7 @@ impl DatabaseChangesIterator {
 
 #[derive(Clone)]
 pub struct DatabaseReplaySessionOpts {
-    pub use_implicit_rowid: bool,
+    pub(crate) use_implicit_rowid: bool,
 }
 
 impl std::fmt::Debug for DatabaseReplaySessionOpts {
@@ -594,7 +597,7 @@ struct CachedStmt {
 }
 
 pub struct DatabaseReplaySession {
-    pub(crate) conn: Arc<turso_core::Connection>,
+    conn: Arc<turso_core::Connection>,
     cached_delete_stmt: HashMap<(String, bool), CachedStmt>,
     cached_insert_stmt: HashMap<(String, usize), CachedStmt>,
     cached_update_stmt: HashMap<(String, Vec<bool>), CachedStmt>,
@@ -685,7 +688,7 @@ impl DatabaseReplaySession {
     pub fn conn(&self) -> Arc<turso_core::Connection> {
         self.conn.clone()
     }
-    pub async fn replay<Ctx>(
+    pub(crate) async fn replay<Ctx>(
         &mut self,
         coro: &Coro<Ctx>,
         operation: DatabaseTapeOperation,
@@ -988,7 +991,7 @@ mod tests {
     };
 
     #[test]
-    pub fn test_database_tape_connect() {
+    fn test_database_tape_connect() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
 
@@ -1029,7 +1032,7 @@ mod tests {
     // in `DatabaseSyncEngine::apply_changes_internal` hands it a connection that is
     // only ever used for replay and then dropped, so there is nothing to restore.
     #[test]
-    pub fn test_database_replay_session_turns_off_triggers_and_does_not_restore_on_drop() {
+    fn test_database_replay_session_turns_off_triggers_and_does_not_restore_on_drop() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1061,7 +1064,7 @@ mod tests {
     // connection) keeps being used after its replay loop ends. It must restore
     // triggers whether the body succeeds or fails.
     #[test]
-    pub fn test_replay_without_triggers_restores_on_success() {
+    fn test_replay_without_triggers_restores_on_success() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1092,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_replay_without_triggers_restores_on_error() {
+    fn test_replay_without_triggers_restores_on_error() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1125,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_stmt_replay_allows_zero_bind_dml() {
+    fn test_database_tape_stmt_replay_allows_zero_bind_dml() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1178,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_create_table_is_idempotent() {
+    fn test_schema_refresh_create_table_is_idempotent() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1232,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_implicit_rowid_replay_upserts_primary_key_rows() {
+    fn test_implicit_rowid_replay_upserts_primary_key_rows() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1302,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_implicit_rowid_replay_prefers_explicit_primary_key() {
+    fn test_implicit_rowid_replay_prefers_explicit_primary_key() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1384,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_composite_primary_key() {
+    fn test_database_tape_replay_composite_primary_key() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1510,7 +1513,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_delete_key_rules() {
+    fn test_database_tape_replay_delete_key_rules() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -1628,7 +1631,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_iterate_changes() {
+    fn test_database_tape_iterate_changes() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
 
@@ -1697,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_iterate_changes_in_mvcc_mode() {
+    fn test_database_tape_iterate_changes_in_mvcc_mode() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
 
@@ -1775,7 +1778,7 @@ mod tests {
     /// what stops the push loop from skipping a change id a concurrent
     /// transaction commits below the current max under snapshot isolation.
     #[test]
-    pub fn test_mvcc_cdc_change_id_sequence_backed_and_watermark_bounds_scan() {
+    fn test_mvcc_cdc_change_id_sequence_backed_and_watermark_bounds_scan() {
         fn row_change_ids(changes: &[DatabaseTapeOperation]) -> Vec<i64> {
             changes
                 .iter()
@@ -1870,7 +1873,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_changes_preserve_rowid() {
+    fn test_database_tape_replay_changes_preserve_rowid() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -1951,7 +1954,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_changes_do_not_preserve_rowid() {
+    fn test_database_tape_replay_changes_do_not_preserve_rowid() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2032,7 +2035,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_changes_delete() {
+    fn test_database_tape_replay_changes_delete() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2108,7 +2111,7 @@ mod tests {
     /// could with one (see #10149): two writes to `audit` always mean two
     /// separate rows.
     #[test]
-    pub fn test_database_tape_replay_session_applies_trigger_write_once_no_audit_pk() {
+    fn test_database_tape_replay_session_applies_trigger_write_once_no_audit_pk() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2192,7 +2195,7 @@ mod tests {
     /// (triggers are never pushed, only their writes are). A "skip trigger
     /// rows" fix would get this case wrong.
     #[test]
-    pub fn test_database_tape_replay_session_applies_trigger_write_without_the_trigger() {
+    fn test_database_tape_replay_session_applies_trigger_write_without_the_trigger() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2292,7 +2295,7 @@ mod tests {
     /// silently absorb an extra step from the destination's own trigger
     /// re-firing and hide the bug.
     #[test]
-    pub fn test_database_tape_replay_session_applies_trigger_counter_step_once() {
+    fn test_database_tape_replay_session_applies_trigger_counter_step_once() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2370,7 +2373,7 @@ mod tests {
     /// the child. Unlike the trigger case this is harmless: re-deleting an
     /// already-deleted (or already-cascaded) child row is a no-op.
     #[test]
-    pub fn test_database_tape_replay_fk_cascade_delete_is_harmless_on_remote() {
+    fn test_database_tape_replay_fk_cascade_delete_is_harmless_on_remote() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2454,7 +2457,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_schema_changes() {
+    fn test_database_tape_replay_schema_changes() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2607,7 +2610,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_create_index() {
+    fn test_database_tape_replay_create_index() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2693,7 +2696,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_quoted_create_index_idempotent() {
+    fn test_database_tape_replay_quoted_create_index_idempotent() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -2770,7 +2773,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_alter_table() {
+    fn test_database_tape_replay_alter_table() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2846,7 +2849,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_non_overlapping_updates() {
+    fn test_database_tape_replay_non_overlapping_updates() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -2944,7 +2947,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_ddl_changes_idempotent() {
+    fn test_database_tape_replay_ddl_changes_idempotent() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3045,7 +3048,7 @@ mod tests {
     /// Target DB starts empty and receives all changes (including DDL) via replay.
     /// Verifies schema has new column and all data rows are correct.
     #[test]
-    pub fn test_database_tape_replay_alter_table_add_column_after_inserts() {
+    fn test_database_tape_replay_alter_table_add_column_after_inserts() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3154,7 +3157,7 @@ mod tests {
     /// Without the fix, INSERT INTO t VALUES (?,?) fails on a 3-column table.
     /// With the fix, INSERT INTO t(x, y) VALUES (?,?) works.
     #[test]
-    pub fn test_database_tape_replay_pre_alter_inserts_into_post_alter_schema() {
+    fn test_database_tape_replay_pre_alter_inserts_into_post_alter_schema() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3248,7 +3251,7 @@ mod tests {
     /// Without the fix, update_query indexes out of bounds into the `columns` bool slice.
     /// With the fix, only the columns present in the CDC record are referenced.
     #[test]
-    pub fn test_database_tape_replay_pre_alter_updates_into_post_alter_schema() {
+    fn test_database_tape_replay_pre_alter_updates_into_post_alter_schema() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3338,7 +3341,7 @@ mod tests {
     /// Target: already has post-ALTER schema. Replay data only.
     /// Tests that both pre-ALTER (2-col) and post-ALTER (3-col) records work correctly.
     #[test]
-    pub fn test_database_tape_replay_mixed_pre_and_post_alter_records() {
+    fn test_database_tape_replay_mixed_pre_and_post_alter_records() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3440,7 +3443,7 @@ mod tests {
     /// Target: already has t(x PK, y, z) with the row present.
     /// Replay data changes — delete should work via PK regardless of column count mismatch.
     #[test]
-    pub fn test_database_tape_replay_pre_alter_deletes_into_post_alter_schema() {
+    fn test_database_tape_replay_pre_alter_deletes_into_post_alter_schema() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3532,7 +3535,7 @@ mod tests {
     /// Pre-ALTER INSERT with use_implicit_rowid=true into post-ALTER target.
     /// Tests the rowid-preserving path: INSERT INTO t(col1, col2, rowid) VALUES (?,?,?).
     #[test]
-    pub fn test_database_tape_replay_pre_alter_inserts_preserve_rowid() {
+    fn test_database_tape_replay_pre_alter_inserts_preserve_rowid() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3627,7 +3630,7 @@ mod tests {
     /// This simulates the case where both local and remote independently added
     /// the same column, and the pull replay must be idempotent.
     #[test]
-    pub fn test_database_tape_replay_alter_table_add_column_idempotent() {
+    fn test_database_tape_replay_alter_table_add_column_idempotent() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3724,7 +3727,7 @@ mod tests {
     /// Both databases independently add the same column, then replay each other's
     /// changes. This tests bidirectional idempotency of ALTER TABLE ADD COLUMN.
     #[test]
-    pub fn test_database_tape_replay_alter_table_add_column_both_sides() {
+    fn test_database_tape_replay_alter_table_add_column_both_sides() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -3840,7 +3843,7 @@ mod tests {
     /// before every upsert is what keeps both rows: interleaved per-row order
     /// would have the second delete remove the row the first upsert wrote.
     #[test]
-    pub fn test_pk_swap_in_one_txn_replays_both_rows() {
+    fn test_pk_swap_in_one_txn_replays_both_rows() {
         let temp_file = NamedTempFile::new().unwrap();
         let db_path = temp_file.path().to_str().unwrap();
 
@@ -3946,7 +3949,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_database_tape_replay_update_of_table_with_virtual_column() {
+    fn test_database_tape_replay_update_of_table_with_virtual_column() {
         let temp_file1 = NamedTempFile::new().unwrap();
         let db_path1 = temp_file1.path().to_str().unwrap();
         let temp_file2 = NamedTempFile::new().unwrap();
@@ -4018,7 +4021,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_of_table_with_generated_column_adds_missing_column() {
+    fn test_schema_refresh_of_table_with_generated_column_adds_missing_column() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id STRING PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)))",
@@ -4042,7 +4045,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_replaces_changed_generated_column() {
+    fn test_schema_refresh_replaces_changed_generated_column() {
         let setup = &[
             "CREATE TABLE core (id STRING PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)))",
             "INSERT INTO core (id, sort) VALUES ('a', 'Hello')",
@@ -4096,7 +4099,7 @@ mod tests {
     /// add it again at the end. `note` comes after `twice`, so that changes the
     /// column order. The replay must fail instead.
     #[test]
-    pub fn test_create_table_replay_keeps_column_order_around_changed_generated_column() {
+    fn test_create_table_replay_keeps_column_order_around_changed_generated_column() {
         let error = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, next INT AS (a + 1), twice INT AS (next * 2), note TEXT)",
@@ -4126,7 +4129,7 @@ mod tests {
     /// column `next`, which `twice` uses. Both are the last columns, so the
     /// replay drops `twice` first and adds both again in the same order.
     #[test]
-    pub fn test_create_table_replay_redefines_generated_column_that_another_uses() {
+    fn test_create_table_replay_redefines_generated_column_that_another_uses() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, next INT AS (a + 1), twice INT AS (next * 2))",
@@ -4146,7 +4149,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_drops_removed_generated_column() {
+    fn test_schema_refresh_drops_removed_generated_column() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id STRING PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)))",
@@ -4162,7 +4165,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_add_column_replay_skips_existing_generated_column() {
+    fn test_add_column_replay_skips_existing_generated_column() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id STRING PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)))",
@@ -4181,7 +4184,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_matches_column_names_case_insensitively() {
+    fn test_schema_refresh_matches_column_names_case_insensitively() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id STRING PRIMARY KEY, Note TEXT)",
@@ -4197,7 +4200,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_add_column_replay_matches_column_names_case_insensitively() {
+    fn test_add_column_replay_matches_column_names_case_insensitively() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id STRING PRIMARY KEY, Note TEXT)",
@@ -4215,7 +4218,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_add_column_replay_fails_when_local_table_is_missing() {
+    fn test_add_column_replay_fails_when_local_table_is_missing() {
         let error = replay_on_table_with_generated_columns(
             &[],
             vec![DatabaseTapeOperation::SchemaReplay(
@@ -4238,7 +4241,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_of_table_with_indexed_generated_column_adds_missing_column() {
+    fn test_schema_refresh_of_table_with_indexed_generated_column_adds_missing_column() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id STRING PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)))",
@@ -4263,7 +4266,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_drops_column_that_remote_dropped() {
+    fn test_schema_refresh_drops_column_that_remote_dropped() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, b TEXT)",
@@ -4280,7 +4283,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_renames_column_that_remote_renamed() {
+    fn test_schema_refresh_renames_column_that_remote_renamed() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, b TEXT)",
@@ -4304,7 +4307,7 @@ mod tests {
 
     #[test]
     #[ignore = "Turso currently rejects case-only renames, see https://github.com/tursodatabase/turso/issues/9429"]
-    pub fn test_schema_refresh_renames_column_whose_name_changed_only_in_case() {
+    fn test_schema_refresh_renames_column_whose_name_changed_only_in_case() {
         let rows = replay_on_table_with_generated_columns(
             &["CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, b TEXT)"],
             vec![table_refresh(
@@ -4320,7 +4323,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_renames_column_that_generated_column_uses() {
+    fn test_schema_refresh_renames_column_that_generated_column_uses() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, v TEXT AS (a || '!'), b TEXT)",
@@ -4339,7 +4342,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_drops_generated_column_before_the_column_it_uses() {
+    fn test_schema_refresh_drops_generated_column_before_the_column_it_uses() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, v TEXT AS (a || '!'), b TEXT)",
@@ -4356,7 +4359,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_schema_refresh_drops_renames_and_adds_columns_in_one_refresh() {
+    fn test_schema_refresh_drops_renames_and_adds_columns_in_one_refresh() {
         let rows = replay_on_table_with_generated_columns(
             &[
                 "CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, b TEXT, c TEXT)",
