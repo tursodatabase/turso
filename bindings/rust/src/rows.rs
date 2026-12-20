@@ -45,11 +45,11 @@ impl Rows {
 
     /// Fetch the next row of this result set.
     pub async fn next(&mut self) -> Result<Option<Row>> {
-        struct Next {
-            stmt: Statement,
+        struct Next<'a> {
+            stmt: &'a Statement,
         }
 
-        impl Future for Next {
+        impl Future for Next<'_> {
             type Output = Result<Option<Row>>;
 
             fn poll(
@@ -60,11 +60,9 @@ impl Rows {
             }
         }
 
-        assert_send_sync!(Next);
+        assert_send_sync!(Next<'static>);
 
-        let next = Next {
-            stmt: self.inner.clone(),
-        };
+        let next = Next { stmt: &self.inner };
 
         let result = next.await;
         if !matches!(result, Ok(Some(_))) {
