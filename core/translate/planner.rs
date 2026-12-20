@@ -1448,7 +1448,7 @@ pub(super) fn parse_limit(
 /// query comes before a column of an enclosing query. It returns `error`, the error of the
 /// bind without tables, when the copy names a hidden rowid or no column. Example:
 /// PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn row_count_column(
     written: &Expr,
     error: &crate::LimboError,
@@ -1489,9 +1489,22 @@ fn row_count_column(
     let subqueries = query.subqueries.borrow();
     walk_expr(&bound, &mut |expr: &Expr| -> Result<WalkControl> {
         match expr {
-            Expr::Column { table, .. } => read(table, false),
-            Expr::RowId { table, .. } => read(table, true),
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::Column {
+                database: _database,
+                table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            } => read(table, false),
+            Expr::RowId {
+                database: _database,
+                table,
+            } => read(table, true),
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let subquery = subqueries
                     .iter()
                     .find(|subquery| subquery.internal_id == *subquery_id)
