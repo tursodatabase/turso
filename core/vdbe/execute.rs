@@ -1463,12 +1463,7 @@ pub(super) fn op_open_read(
         }
         CursorType::BTreeTable(table) => {
             // Regular table
-            if !table.has_rowid && connection.get_mv_tx_id_for_db(*db).is_some() {
-                return Err(LimboError::ParseError(
-                    "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
-                )
-                .into());
-            }
+            check_table_cursor(table, connection.get_mv_tx_id_for_db(*db).is_some())?;
             let btree_cursor: Box<BTreeCursor> = if table.has_rowid {
                 BTreeCursor::new_table_boxed(
                     pager,
@@ -14074,13 +14069,8 @@ pub(super) fn op_open_write(
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
         } else {
-            if matches!(cursor_type, CursorType::BTreeTable(table_rc) if !table_rc.has_rowid)
-                && connection.get_mv_tx_id_for_db(*db).is_some()
-            {
-                return Err(LimboError::ParseError(
-                    "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
-                )
-                .into());
+            if let CursorType::BTreeTable(table_rc) = cursor_type {
+                check_table_cursor(table_rc, connection.get_mv_tx_id_for_db(*db).is_some())?;
             }
             let num_columns = match cursor_type {
                 CursorType::BTreeTable(table_rc) => table_rc.columns().len(),
@@ -16812,12 +16802,7 @@ pub(super) fn op_open_dup(
         .expect("cursor_id should exist in cursor_ref");
     match cursor_type {
         CursorType::BTreeTable(table) => {
-            if !table.has_rowid && connection.get_mv_tx_id().is_some() {
-                return Err(LimboError::ParseError(
-                    "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
-                )
-                .into());
-            }
+            check_table_cursor(table, connection.get_mv_tx_id().is_some())?;
             let cursor: Box<BTreeCursor> = if table.has_rowid {
                 BTreeCursor::new_table_boxed(
                     pager,
@@ -16877,6 +16862,32 @@ pub(super) fn op_open_dup(
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Refuses a cursor on a WITHOUT ROWID table that Turso cannot read or write.
+fn check_table_cursor(table: &crate::schema::BTreeTable, in_mvcc_tx: bool) -> Result<()> {
+    if table.has_rowid {
+        return Ok(());
+    }
+    if in_mvcc_tx {
+        return Err(LimboError::ParseError(
+            "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
+        ));
+    }
+    // SQLite stores a column again in the record for each entry of
+    // PRIMARY KEY(...) that names it again with another collation. Turso reads
+    // and writes one field for each column, so it would read wrong values from
+    // such a table and write records that SQLite reads as corrupt. An entry
+    // that names a column again with the same collation is safe: SQLite leaves
+    // it out of the record and of the key, and so does
+    // BTreeTable::primary_key_key_positions.
+    if table.primary_key_repeats_column_with_other_collation() {
+        return Err(LimboError::ParseError(
+            "a PRIMARY KEY that names a column more than once with different collations is not supported on WITHOUT ROWID tables"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Execute the [Insn::Once] instruction.

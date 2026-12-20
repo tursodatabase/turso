@@ -7428,16 +7428,23 @@ impl BTreeTable {
     /// field that it compares. A rowid table keeps every entry.
     pub(crate) fn primary_key_key_positions(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.primary_key_columns.len())
-            .filter(|&position| self.has_rowid || !self.primary_key_repeats_column(position))
+            .filter(|&position| self.has_rowid || !self.primary_key_repeats_column(position, true))
+    }
+
+    /// True when PRIMARY KEY(...) names a column again with a collation that is
+    /// different from the collation of an earlier entry for that column.
+    pub(crate) fn primary_key_repeats_column_with_other_collation(&self) -> bool {
+        (0..self.primary_key_columns.len())
+            .any(|position| self.primary_key_repeats_column(position, false))
     }
 
     /// True when an earlier entry of PRIMARY KEY(...) names the column of the
-    /// entry at `position` with the same collation.
-    ///
+    /// entry at `position`, with the same collation if `same_collation` is
+    /// true, else with a different collation.
     /// Both entries name the same column, so the part of
     /// [Self::primary_key_collation] that comes from the column is the same
     /// for both, and the text collations decide. This needs no typer.
-    fn primary_key_repeats_column(&self, position: usize) -> bool {
+    fn primary_key_repeats_column(&self, position: usize, same_collation: bool) -> bool {
         let rules = self.name.rules();
         let name = &self.primary_key_columns[position].0;
         let column = self.primary_key_column(position);
@@ -7455,10 +7462,11 @@ impl BTreeTable {
             .enumerate()
             .any(|(earlier, (other, _))| {
                 crate::schema::ident::same(rules, name, other)
-                    && self
+                    && (self
                         .primary_key_constraint_collation(earlier)
                         .or(column_collation)
-                        == collation
+                        == collation)
+                        == same_collation
             })
     }
 

@@ -206,3 +206,22 @@ expect {
     1|1|2
     1|1|3
 }
+
+# SQLite stores the column a second time in the record for an entry of
+# PRIMARY KEY(...) that repeats it with another collation. Turso does not read
+# or write that layout, so a statement that opens such a table fails.
+test without-rowid-insert-primary-key-repeats-column-with-other-collation-rejected {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE nocase, b, a)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('A', 1);
+}
+expect error {
+    a PRIMARY KEY that names a column more than once with different collations is not supported on WITHOUT ROWID tables
+}
+
+test without-rowid-select-primary-key-repeats-column-rejected {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a COLLATE nocase, b, a)) WITHOUT ROWID;
+    SELECT * FROM t;
+}
+expect error {
+    a PRIMARY KEY that names a column more than once with different collations is not supported on WITHOUT ROWID tables
+}
