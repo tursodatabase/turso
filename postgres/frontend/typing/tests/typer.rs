@@ -1769,6 +1769,11 @@ fn set_operations_and_values() {
         vec![col("tc"), col("tp")],
     );
     t.query(
+        "SELECT tc FROM t UNION SELECT tp FROM t UNION SELECT t FROM t",
+        &[UnifyKind::Union, UnifyKind::Union],
+        vec![col("tc"), col("tp"), col("t")],
+    );
+    t.query(
         "SELECT tc FROM t UNION ALL SELECT tp FROM t UNION SELECT t FROM t",
         &[UnifyKind::UnionAll, UnifyKind::Union],
         vec![col("tc"), col("tp"), col("t")],

@@ -695,6 +695,7 @@ set_operations_and_values	query	SELECT i4 FROM t INTERSECT SELECT i8 FROM t		20 
 set_operations_and_values	query	SELECT i4 FROM t INTERSECT SELECT b FROM t		ERROR 42804: INTERSECT types integer and boolean cannot be matched
 set_operations_and_values	query	SELECT tc FROM t EXCEPT SELECT tp FROM t		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
 set_operations_and_values	query	SELECT tc FROM t UNION SELECT tp FROM t		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+set_operations_and_values	query	SELECT tc FROM t UNION SELECT tp FROM t UNION SELECT t FROM t		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
 set_operations_and_values	query	SELECT tc FROM t UNION ALL SELECT tp FROM t UNION SELECT t FROM t		25 -1 100
 set_operations_and_values	query	SELECT tc FROM t UNION ALL SELECT tp FROM t UNION ALL SELECT tc FROM t		25 -1 950
 set_operations_and_values	query	SELECT d FROM t EXCEPT SELECT ts FROM t		1114 -1 0

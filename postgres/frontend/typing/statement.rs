@@ -341,6 +341,9 @@ impl StatementTyperState {
 
     /// Port of the part of `transformSetOperationTree` that types one column of a set operation.
     /// Types it as a left-deep tree of two-input operations, as PostgreSQL does.
+    /// - `inputs`: one input per arm, up to the last operation. The caller makes one call per
+    ///   operation, from the left, as core does. Only the call of an operation checks its
+    ///   collations. Example: in `tc UNION tp UNION t` the first call fails with 42P21.
     /// - `all`: whether the last operation is UNION ALL.
     fn unify_set_operation(
         &mut self,
@@ -427,7 +430,7 @@ impl StatementTyperState {
                 -1
             };
             // Only UNION ALL accepts different implicit collations, and then the column has none.
-            // An earlier call already checked the operations to the left, so they do not fail.
+            // The earlier call of an operation to the left checked it, with its own kind.
             let none_ok = all || index + 1 < inputs.len();
             let rescolcoll = state.common_collation(&self.typer, none_ok)?;
             left = Some(value_type(rescoltype, rescoltypmod, rescolcoll));
