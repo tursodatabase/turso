@@ -17,12 +17,11 @@
 //! each function that it finds.
 //!
 //! PostgreSQL reads the system catalogs of the database through the caches
-//! of the backend. Here a function that reads pg_type gets the session of
-//! the call, which has the rows of the types that a user created
-//! ([Session::type_row]). The rows of pg_opclass, pg_amop, pg_amproc,
-//! pg_cast, pg_range and pg_attribute are the built-in rows only: tursopg
-//! refuses CREATE OPERATOR CLASS, CREATE CAST and range types, and a table
-//! has no row type (`pg_class.reltype` is 0).
+//! of the backend. Here a function that reads pg_type gets a [TypeLookup],
+//! which has the rows of the types that a user created. The session of a
+//! call and the typer are both one. The rows of pg_opclass, pg_amop,
+//! pg_amproc, pg_cast, pg_range and pg_attribute are the built-in rows only:
+//! tursopg refuses CREATE OPERATOR CLASS, CREATE CAST and range types.
 
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
@@ -195,6 +194,25 @@ impl<'a> FmgrInfo<'a> {
     }
 }
 
+/// The catalog rows that the ports of this file read and that a user can add.
+#[turso_macros::delegatable(module = crate::functions::lsyscache)]
+pub(crate) trait TypeLookup {
+    /// `SearchSysCache1(TYPEOID, typid)`: the pg_type row with the oid
+    /// `typid`, or None when no type has the oid. The functions of this file
+    /// ask only for the oid of a type that a user created: a built-in oid
+    /// names the same row in every database.
+    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>>;
+
+    /// `TypeIsVisible` of `namespace.c`: whether the name of the type
+    /// `typid` without its schema finds this type through the search path.
+    /// The type exists.
+    fn type_is_visible(&self, typid: Oid) -> Result<bool>;
+
+    /// `get_namespace_name` of `lsyscache.c`: the name of the schema with
+    /// the oid `nspid`, or None when no schema has the oid.
+    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>>;
+}
+
 /// What `lookup_type_cache` of PostgreSQL gives for a type: columns of its
 /// pg_type row, its default B-tree and hash operator classes, and the
 /// operators and functions of those. A field is `InvalidOid` when the type
@@ -250,7 +268,7 @@ pub(super) struct TypeCacheEntry {
 // FIXME(pg-typcache): a cache of the entries of the types of users per
 // session, cleared when the schema changes (TypeCacheRelCallback), would
 // replace the work of each call.
-pub(super) fn lookup_type_cache(session: &dyn Session, type_id: Oid) -> Result<TypeCacheEntry> {
+pub(super) fn lookup_type_cache(session: &dyn TypeLookup, type_id: Oid) -> Result<TypeCacheEntry> {
     if type_id >= FIRST_NORMAL_OBJECT_ID {
         return make_type_cache_entry(session, type_id, true);
     }
@@ -277,7 +295,7 @@ pub(super) fn lookup_type_cache(session: &dyn Session, type_id: Oid) -> Result<T
 /// is known when the hash functions are looked up, as in a call of
 /// `lookup_type_cache` that asks for both.
 fn make_type_cache_entry(
-    session: &dyn Session,
+    session: &dyn TypeLookup,
     type_id: Oid,
     eq_opr_first: bool,
 ) -> Result<TypeCacheEntry> {
@@ -463,7 +481,7 @@ struct ElementProperties {
 }
 
 impl ElementProperties {
-    fn of(session: &dyn Session, typentry: &TypeCacheEntry) -> Result<Self> {
+    fn of(session: &dyn TypeLookup, typentry: &TypeCacheEntry) -> Result<Self> {
         let mut properties = Self::default();
 
         // cache_array_element_properties
@@ -516,7 +534,7 @@ impl ElementProperties {
 
 /// The properties that all columns of the composite type with the pg_class
 /// oid `typrelid` have. A dropped column does not count.
-fn composite_properties(session: &dyn Session, typrelid: Oid) -> Result<Properties> {
+fn composite_properties(session: &dyn TypeLookup, typrelid: Oid) -> Result<Properties> {
     let mut properties = Properties {
         equality: true,
         compare: true,
@@ -545,7 +563,7 @@ fn composite_properties(session: &dyn Session, typrelid: Oid) -> Result<Properti
 /// classes, the one of a preferred type of the type's category wins.
 /// `varchar` is binary-coercible to `text` and to `bpchar`, and gets the
 /// class of `text` that way.
-fn get_default_opclass(session: &dyn Session, type_id: Oid, am_id: Oid) -> Result<Oid> {
+fn get_default_opclass(session: &dyn TypeLookup, type_id: Oid, am_id: Oid) -> Result<Oid> {
     let mut result = INVALID_OID;
     let mut nexact = 0;
     let mut ncompatible = 0;
@@ -589,14 +607,14 @@ fn get_default_opclass(session: &dyn Session, type_id: Oid, am_id: Oid) -> Resul
 }
 
 /// `IsPreferredType` of `parse_coerce.c`.
-fn is_preferred_type(session: &dyn Session, category: char, type_id: Oid) -> Result<bool> {
+fn is_preferred_type(session: &dyn TypeLookup, category: char, type_id: Oid) -> Result<bool> {
     let row = existing_type_row(session, type_id)?;
     Ok(category == row.typcategory && row.typispreferred)
 }
 
 /// `IsBinaryCoercible` of `parse_coerce.c`: whether a value of the type
 /// `srctype` is a value of the type `targettype` with no conversion.
-fn is_binary_coercible(session: &dyn Session, srctype: Oid, targettype: Oid) -> Result<bool> {
+fn is_binary_coercible(session: &dyn TypeLookup, srctype: Oid, targettype: Oid) -> Result<bool> {
     if srctype == targettype {
         return Ok(true);
     }
@@ -642,7 +660,7 @@ fn is_binary_coercible(session: &dyn Session, srctype: Oid, targettype: Oid) -> 
 
 /// `typeOrDomainTypeRelid` of `parse_type.c`: the pg_class oid of a
 /// composite type or of a domain over one, or `InvalidOid` for another type.
-fn type_or_domain_type_relid(session: &dyn Session, type_id: Oid) -> Result<Oid> {
+fn type_or_domain_type_relid(session: &dyn TypeLookup, type_id: Oid) -> Result<Oid> {
     if type_id == INVALID_OID {
         return Ok(INVALID_OID);
     }
@@ -750,7 +768,7 @@ pub(super) struct TypeIoData {
 /// `get_type_io_data`: what a caller needs to read or write values of the
 /// type `typid`.
 pub(super) fn get_type_io_data(
-    session: &dyn Session,
+    session: &dyn TypeLookup,
     typid: Oid,
     which_func: IOFuncSelector,
 ) -> Result<TypeIoData> {
@@ -772,7 +790,7 @@ pub(super) fn get_type_io_data(
 
 /// `getTypeInputInfo`: the input function of the type `type_id` and the
 /// second argument of that function.
-pub(super) fn get_type_input_info(session: &dyn Session, type_id: Oid) -> Result<(Oid, Oid)> {
+pub(super) fn get_type_input_info(session: &dyn TypeLookup, type_id: Oid) -> Result<(Oid, Oid)> {
     let row = existing_type_row(session, type_id)?;
     // Every type is defined and has an input function: tursopg has no
     // shell types (CREATE TYPE with a name only).
@@ -795,19 +813,19 @@ pub(crate) fn get_type_io_param(row: &TypeRow) -> Oid {
 }
 
 /// `get_typlen`: `pg_type.typlen`, or 0 for a type that does not exist.
-fn get_typlen(session: &dyn Session, typid: Oid) -> Result<i16> {
+fn get_typlen(session: &dyn TypeLookup, typid: Oid) -> Result<i16> {
     Ok(type_row(session, typid)?.map_or(0, |row| row.typlen))
 }
 
 /// `get_typtype`: `pg_type.typtype`, or `'\0'` for a type that does not
 /// exist.
-pub(super) fn get_typtype(session: &dyn Session, typid: Oid) -> Result<char> {
+pub(super) fn get_typtype(session: &dyn TypeLookup, typid: Oid) -> Result<char> {
     Ok(type_row(session, typid)?.map_or('\0', |row| row.typtype))
 }
 
 /// `type_is_rowtype`: whether the type is `record`, a composite type or a
 /// domain over one.
-pub(super) fn type_is_rowtype(session: &dyn Session, typid: Oid) -> Result<bool> {
+pub(super) fn type_is_rowtype(session: &dyn TypeLookup, typid: Oid) -> Result<bool> {
     if typid == RECORDOID {
         return Ok(true);
     }
@@ -821,41 +839,41 @@ pub(super) fn type_is_rowtype(session: &dyn Session, typid: Oid) -> Result<bool>
 }
 
 /// `type_is_enum`.
-fn type_is_enum(session: &dyn Session, typid: Oid) -> Result<bool> {
+fn type_is_enum(session: &dyn TypeLookup, typid: Oid) -> Result<bool> {
     Ok(get_typtype(session, typid)? == TYPTYPE_ENUM)
 }
 
 /// `type_is_range`.
-fn type_is_range(session: &dyn Session, typid: Oid) -> Result<bool> {
+fn type_is_range(session: &dyn TypeLookup, typid: Oid) -> Result<bool> {
     Ok(get_typtype(session, typid)? == TYPTYPE_RANGE)
 }
 
 /// `type_is_multirange`.
-fn type_is_multirange(session: &dyn Session, typid: Oid) -> Result<bool> {
+fn type_is_multirange(session: &dyn TypeLookup, typid: Oid) -> Result<bool> {
     Ok(get_typtype(session, typid)? == TYPTYPE_MULTIRANGE)
 }
 
 /// `type_is_array`: whether the type is a true array type.
-pub(super) fn type_is_array(session: &dyn Session, typid: Oid) -> Result<bool> {
+pub(super) fn type_is_array(session: &dyn TypeLookup, typid: Oid) -> Result<bool> {
     Ok(get_element_type(session, typid)? != INVALID_OID)
 }
 
 /// `get_element_type`: the element type of a true array type, or
 /// `InvalidOid` for another type. `name`, `point` and the other types of a
 /// fixed length that have a `typelem` are not true arrays.
-pub(super) fn get_element_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
+pub(super) fn get_element_type(session: &dyn TypeLookup, typid: Oid) -> Result<Oid> {
     Ok(type_row(session, typid)?.map_or(INVALID_OID, |row| true_array_element(&row)))
 }
 
 /// `get_array_type`: the array type whose elements are of the type `typid`,
 /// or `InvalidOid`.
-pub(super) fn get_array_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
+pub(super) fn get_array_type(session: &dyn TypeLookup, typid: Oid) -> Result<Oid> {
     Ok(type_row(session, typid)?.map_or(INVALID_OID, |row| row.typarray))
 }
 
 /// `get_base_element_type`: [get_element_type] of the base type of a
 /// domain, or of the type itself.
-fn get_base_element_type(session: &dyn Session, mut typid: Oid) -> Result<Oid> {
+fn get_base_element_type(session: &dyn TypeLookup, mut typid: Oid) -> Result<Oid> {
     loop {
         let Some(row) = type_row(session, typid)? else {
             return Ok(INVALID_OID);
@@ -868,7 +886,7 @@ fn get_base_element_type(session: &dyn Session, mut typid: Oid) -> Result<Oid> {
 }
 
 /// `getBaseType`: the type under a stack of domains, or the type itself.
-pub(super) fn get_base_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
+pub(super) fn get_base_type(session: &dyn TypeLookup, typid: Oid) -> Result<Oid> {
     Ok(get_base_type_and_typmod(session, typid, -1)?.0)
 }
 
@@ -876,7 +894,7 @@ pub(super) fn get_base_type(session: &dyn Session, typid: Oid) -> Result<Oid> {
 /// modifier that the lowest domain gives it, or the type itself and
 /// `typmod`.
 pub(super) fn get_base_type_and_typmod(
-    session: &dyn Session,
+    session: &dyn TypeLookup,
     mut typid: Oid,
     mut typmod: i32,
 ) -> Result<(Oid, i32)> {
@@ -893,7 +911,7 @@ pub(super) fn get_base_type_and_typmod(
 
 /// `get_range_subtype`: the type of the bounds of a range type, or
 /// `InvalidOid` for another type.
-fn get_range_subtype(session: &dyn Session, range: Oid) -> Result<Oid> {
+fn get_range_subtype(session: &dyn TypeLookup, range: Oid) -> Result<Oid> {
     if range >= FIRST_NORMAL_OBJECT_ID {
         assert_no_user_range(session, range)?;
         return Ok(INVALID_OID);
@@ -903,7 +921,7 @@ fn get_range_subtype(session: &dyn Session, range: Oid) -> Result<Oid> {
 
 /// `get_multirange_range`: the range type of a multirange type, or
 /// `InvalidOid` for another type.
-fn get_multirange_range(session: &dyn Session, multirange: Oid) -> Result<Oid> {
+fn get_multirange_range(session: &dyn TypeLookup, multirange: Oid) -> Result<Oid> {
     if multirange >= FIRST_NORMAL_OBJECT_ID {
         assert_no_user_range(session, multirange)?;
         return Ok(INVALID_OID);
@@ -917,7 +935,7 @@ fn get_multirange_range(session: &dyn Session, multirange: Oid) -> Result<Oid> {
 /// pg_range has the built-in rows only: tursopg refuses range types of
 /// users, so the type `typid` of a user is neither a range nor a
 /// multirange.
-fn assert_no_user_range(session: &dyn Session, typid: Oid) -> Result<()> {
+fn assert_no_user_range(session: &dyn TypeLookup, typid: Oid) -> Result<()> {
     let typtype = get_typtype(session, typid)?;
     assert!(
         typtype != TYPTYPE_RANGE && typtype != TYPTYPE_MULTIRANGE,
@@ -927,7 +945,7 @@ fn assert_no_user_range(session: &dyn Session, typid: Oid) -> Result<()> {
 }
 
 /// `format_type_be`: the name of a type as an error message gives it.
-pub(super) fn format_type_be(session: &dyn Session, type_oid: Oid) -> Result<String> {
+pub(super) fn format_type_be(session: &dyn TypeLookup, type_oid: Oid) -> Result<String> {
     let name = format_type_extended(session, type_oid, -1, 0, |_, _| {
         unreachable!("no type modifier is given")
     })?;
@@ -945,7 +963,7 @@ pub(super) fn format_type_be(session: &dyn Session, type_oid: Oid) -> Result<Str
 /// The result is None only for a type that does not exist, with
 /// [FORMAT_TYPE_INVALID_AS_NULL].
 pub(super) fn format_type_extended(
-    session: &dyn Session,
+    session: &dyn TypeLookup,
     type_oid: Oid,
     typemod: i32,
     flags: u16,
@@ -1073,7 +1091,7 @@ fn print_typmod(
 
 /// `get_namespace_name`: the name of the schema of a type that exists. A
 /// built-in schema has the same name in every database.
-fn get_namespace_name(session: &dyn Session, nspid: Oid) -> Result<String> {
+fn get_namespace_name(session: &dyn TypeLookup, nspid: Oid) -> Result<String> {
     if nspid < FIRST_NORMAL_OBJECT_ID {
         if let Some(row) = PgNamespace::by_oid(nspid) {
             return Ok(row.nspname.to_string());
@@ -1122,7 +1140,7 @@ pub(crate) fn is_true_array_type(row: &TypeRow) -> bool {
 /// `cache lookup failed` when the type does not exist. SQL can give such
 /// an oid, as in `array_in('{1}', 99999, -1)`, so it is an error and not a
 /// panic.
-pub(super) fn existing_type_row(session: &dyn Session, typid: Oid) -> Result<TypeRow> {
+pub(super) fn existing_type_row(session: &dyn TypeLookup, typid: Oid) -> Result<TypeRow> {
     type_row(session, typid)?.ok_or_else(|| cache_lookup_failed(typid))
 }
 
@@ -1136,7 +1154,7 @@ fn cache_lookup_failed(typid: Oid) -> LimboError {
 /// The pg_type row of `typid`: `SearchSysCache1(TYPEOID, ...)`. None when
 /// no type has the oid. A built-in oid names the same row in every
 /// database, so only the row of a type of a user needs the session.
-fn type_row(session: &dyn Session, typid: Oid) -> Result<Option<TypeRow>> {
+fn type_row(session: &dyn TypeLookup, typid: Oid) -> Result<Option<TypeRow>> {
     if typid < FIRST_NORMAL_OBJECT_ID {
         return Ok(Builtins.type_by_oid(typid));
     }
