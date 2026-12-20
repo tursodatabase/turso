@@ -2614,7 +2614,7 @@ fn resolve_compound_order_by_expr(
         // An explicit COLLATE wraps the column reference. Resolve the inner
         // reference and carry the collation so it overrides the referenced
         // column's own collation when the compound result is sorted.
-        ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
+        ast::Expr::Collate(inner, collation_name) => {
             let (col_idx, _) =
                 resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
             let collation = compound_order_by_collation(
@@ -2623,6 +2623,11 @@ fn resolve_compound_order_by_expr(
                 TextCollation::new(collation_name.as_str())?,
                 resolver,
             )?;
+            // PostgreSQL refuses a COLLATE term only after it finds that the column's type
+            // takes a collation. `ORDER BY a COLLATE "C"` on an int column fails with 42804.
+            if first_arm_name {
+                return Err(invalid_compound_order_by_term());
+            }
             return Ok((col_idx, Some(collation)));
         }
         // Case 1: Numeric column reference (e.g., ORDER BY 1). As in SQLite's

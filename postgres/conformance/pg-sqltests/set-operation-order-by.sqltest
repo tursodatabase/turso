@@ -216,3 +216,17 @@ test order-by-a-cast-of-a-column-to-the-type-of-its-first-select {
 expect error {
     invalid UNION/INTERSECT/EXCEPT ORDER BY clause
 }
+
+# PostgreSQL checks the COLLATE against the column's type before it refuses the
+# term. tursopg reports the error with 42601, as for a plain SELECT.
+@compat-gap "syntax:collate"
+@setup t
+test order-by-a-collate-of-a-column-whose-type-has-no-collation {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a COLLATE "C";
+}
+@sqlstate 42804
+expect error {}
+@sqlstate 42601
+expect @tursopg error {
+    collations are not supported by type int4
+}
