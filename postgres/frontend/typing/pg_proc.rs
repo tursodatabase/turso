@@ -1,3 +1,5 @@
+// Translated from PostgreSQL 18.4, src/backend/catalog/pg_proc.c. See licenses/postgres-license.md.
+
 //! The checks that PostgreSQL makes on a function's declared types when it creates the
 //! function (catalog/pg_proc.c).
 
