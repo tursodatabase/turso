@@ -1092,7 +1092,14 @@ fn finish_recursive_cte_binding(
         }
     }
     let (limit, offset) = select.limit.clone().map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &body_scope.root(), resolver, binder, connection)
+        parse_limit(
+            limit,
+            (&[], &[]),
+            &body_scope.root(),
+            resolver,
+            binder,
+            connection,
+        )
     })?;
 
     Ok(Plan::RecursiveCte(Box::new(

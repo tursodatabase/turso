@@ -621,7 +621,14 @@ fn finish_compound_binding(
         ..*scope
     };
     let (limit, offset) = limit.map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &scope, resolver, binder, connection)
+        parse_limit(
+            limit,
+            (&[], last.table_references.outer_query_refs()),
+            &scope,
+            resolver,
+            binder,
+            connection,
+        )
     })?;
     last.non_from_clause_subqueries
         .extend(query.subqueries.into_inner());
@@ -1137,7 +1144,17 @@ fn bind_select_clauses(
         }
 
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
-            parse_limit(l, scope, resolver, binder, connection)
+            parse_limit(
+                l,
+                (
+                    plan.table_references.joined_tables(),
+                    plan.table_references.outer_query_refs(),
+                ),
+                scope,
+                resolver,
+                binder,
+                connection,
+            )
         })?;
 
         // FIXME(pg-project-set): PostgreSQL runs set-returning calls in the select list after
