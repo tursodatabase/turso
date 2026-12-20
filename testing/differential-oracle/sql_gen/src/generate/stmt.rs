@@ -2527,7 +2527,8 @@ fn generate_update_returning<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Vec<Expr>, GenError> {
-    let columns = ctx.tables_in_scope()[0].table.columns.clone();
+    let table = ctx.tables_in_scope()[0].table.clone();
+    let columns = returnable_columns(generator, ctx, &table);
     let qualifier = (generator.policy().dialect == Dialect::Postgres && ctx.has_multiple_tables())
         .then(|| ctx.tables_in_scope()[0].qualifier.clone());
 
@@ -2542,6 +2543,72 @@ fn generate_update_returning<C: Capabilities>(
         exprs.push(Expr::column_ref(ctx, qualifier.clone(), col.name.clone()));
     }
     Ok(exprs)
+}
+
+/// The columns of `table` that the RETURNING of an UPDATE names. While the
+/// policy avoids [`KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite`],
+/// a parent key column whose new value SQLite can convert to the affinity
+/// of a child column is left out.
+fn returnable_columns<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+) -> Vec<ColumnDef> {
+    let gap = KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite;
+    if !generator.policy().avoids(gap) {
+        return table.columns.clone();
+    }
+    let schema = generator.schema();
+    let mut converted: Vec<&String> = Vec::new();
+    for child in &schema.tables {
+        for fk in &child.foreign_keys {
+            if !schema
+                .parent_of(fk)
+                .is_some_and(|parent| same_table(parent, table))
+            {
+                continue;
+            }
+            let Some(parent_columns) = schema.referenced_columns(fk) else {
+                continue;
+            };
+            for (child_name, parent_name) in fk.columns.iter().zip(parent_columns) {
+                let child_column = child.columns.iter().find(|c| &c.name == child_name);
+                let parent_column = table.columns.iter().find(|c| c.name == parent_name);
+                if let (Some(child_column), Some(parent_column)) = (child_column, parent_column)
+                    && converts_parent_value(parent_column.data_type, child_column.data_type)
+                {
+                    converted.push(&parent_column.name);
+                }
+            }
+        }
+    }
+    if converted.is_empty() {
+        return table.columns.clone();
+    }
+    ctx.record_avoided_gap(gap);
+    table
+        .columns
+        .iter()
+        .filter(|c| !converted.contains(&&c.name))
+        .cloned()
+        .collect()
+}
+
+/// Whether SQLite 3.50.2 can convert a new value of a parent key column of
+/// type `parent` to the affinity of its child column of type `child`
+/// ([`KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite`]). The
+/// declared type NULL has NUMERIC affinity. The SQLite of the fuzzer showed
+/// no conversion for an INTEGER or NUMERIC parent column.
+fn converts_parent_value(parent: DataType, child: DataType) -> bool {
+    let numeric_child = matches!(
+        child,
+        DataType::Integer | DataType::Real | DataType::Numeric | DataType::Null
+    );
+    let numeric_parent = matches!(
+        parent,
+        DataType::Integer | DataType::Numeric | DataType::Null
+    );
+    numeric_child && !numeric_parent
 }
 
 // ---- DELETE features ----

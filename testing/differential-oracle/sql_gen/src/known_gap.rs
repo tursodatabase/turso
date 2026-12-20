@@ -353,6 +353,36 @@ pub enum KnownGap {
     /// transaction is open, and no ON CONFLICT clause in a trigger body.
     /// Delete the gap when the bundled SQLite is 3.54 or later.
     UpsertKeepsEarlierRowsAfterErrorInBundledSqlite,
+    /// No issue needed: a bug of the SQLite that rusqlite bundles in this
+    /// workspace (3.50.2), fixed by SQLite check-in 5d9e5cddec (Git mirror
+    /// 61974281e434) and in 3.54; SQLite 3.54 and Turso agree. When a
+    /// statement writes a new parent key while a counter of foreign key
+    /// violations is not zero, SQLite looks for the child rows of the new
+    /// key (`fkScanChildren`) with an index on the child column. With one
+    /// column in the index, `codeAllEqualityTerms` uses the register of the
+    /// new value itself and converts it in place to the affinity of the
+    /// child column. RETURNING and AFTER triggers then read the converted
+    /// value. The stored value does not change. `PRAGMA foreign_keys=ON;
+    /// CREATE TABLE p (a INTEGER PRIMARY KEY, b TEXT UNIQUE); CREATE TABLE c
+    /// (x INTEGER REFERENCES p(b) DEFERRABLE INITIALLY DEFERRED); CREATE
+    /// INDEX cx ON c(x); BEGIN; INSERT INTO c VALUES (99); INSERT INTO p
+    /// VALUES (4, '5'); UPDATE p SET b = 1 RETURNING b, typeof(b);` returns
+    /// `1|integer` in SQLite 3.50.2, and `1|text` in Turso and SQLite 3.54.
+    /// An INSERT of a parent row (`INSERT INTO p VALUES (4, 1) RETURNING b,
+    /// typeof(b)` in place of the last two statements), the DO UPDATE of an
+    /// upsert, and an AFTER INSERT or AFTER UPDATE trigger on `p` that reads
+    /// `NEW.b` show the same difference. It shows when the child column is
+    /// INTEGER, REAL or NUMERIC and the parent column is neither INTEGER nor
+    /// NUMERIC.
+    ///
+    /// Avoided by not returning, from an UPDATE, a parent key column whose
+    /// child column has such an affinity. The generator does not track the
+    /// counters or the indexes, so it does this for every such key. The
+    /// generator writes no RETURNING clause for an INSERT or an upsert now;
+    /// a generator for one must leave out the same columns. AFTER triggers
+    /// are not avoided. Delete the gap when the bundled SQLite is 3.54 or
+    /// later.
+    ChildScanConvertsNewParentKeyInBundledSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
     /// SQLite accepts any order. For example, after `CREATE TABLE p (a, b,
@@ -424,6 +454,7 @@ impl KnownGap {
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
+            | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt
@@ -465,6 +496,7 @@ impl KnownGap {
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
+            | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,

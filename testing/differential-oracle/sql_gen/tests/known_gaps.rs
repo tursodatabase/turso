@@ -826,6 +826,74 @@ fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avo
     assert!(inserts(all_but_gap) > 0);
 }
 
+/// The SQL of every UPDATE of `table` in `statements`.
+fn updates_of<'a>(statements: &'a [Stmt], table: &'a str) -> impl Iterator<Item = String> + 'a {
+    statements.iter().filter_map(move |stmt| match stmt {
+        Stmt::Update(update) if update.table == table => Some(update.to_string()),
+        _ => None,
+    })
+}
+
+#[test]
+fn no_update_returns_a_parent_key_with_a_numeric_child_while_the_gap_is_avoided() {
+    // The INTEGER column `x` references the TEXT column `t.b`, and the TEXT
+    // column `y` references the TEXT column `u.b`.
+    let parent = |name: &str| {
+        Table::new(
+            name,
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Text).unique(),
+            ],
+        )
+    };
+    let child = |name: &str, column: &str, data_type, parent: &str| {
+        Table::new(name, vec![ColumnDef::new(column, data_type)]).with_foreign_key(ForeignKey {
+            columns: vec![column.to_string()],
+            parent_database: None,
+            parent_table: parent.to_string(),
+            parent_columns: vec!["b".to_string()],
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
+            deferred: false,
+        })
+    };
+    let schema = SchemaBuilder::new()
+        .table(parent("t"))
+        .table(child("c", "x", DataType::Integer, "t"))
+        .table(parent("u"))
+        .table(child("d", "y", DataType::Text, "u"))
+        .build();
+    let gap = KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite;
+    let returned_keys = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.update_config.returning_probability = 1.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_update,
+        );
+        let returns_b = |table| {
+            updates_of(&statements, table)
+                .filter(|sql| {
+                    sql.split_once(" RETURNING ")
+                        .is_some_and(|(_, columns)| columns.split(", ").any(|c| c == "b"))
+                })
+                .count()
+        };
+        (returns_b("t"), returns_b("u"), count)
+    };
+    let (numeric_child, text_child, count) = returned_keys(AvoidedGaps::all());
+    assert_eq!(numeric_child, 0);
+    assert!(text_child > 0);
+    assert!(count > 0);
+    assert!(returned_keys(AvoidedGaps::none()).0 > 0);
+}
+
 #[test]
 fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
     // Nothing references `t` yet, but a later statement can add a key with
