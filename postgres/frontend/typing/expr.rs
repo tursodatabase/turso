@@ -13,6 +13,8 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::anytime_typmod_check;
+use crate::functions::anytimestamp_typmod_check;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     format_type_be, get_array_type, get_base_type_and_typmod, get_element_type, lookup_type_cache,
@@ -1124,22 +1126,11 @@ fn transform_sql_value_function(
     };
     let typmod = match (precision, is_time) {
         (None, _) => -1,
-        (Some(typmod), Some(is_time)) => {
-            // anytime_typmod_check and anytimestamp_typmod_check.
-            let name = if is_time { "TIME" } else { "TIMESTAMP" };
-            if typmod < 0 {
-                return Err(Report::new(
-                    errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
-                    format!(
-                        "{name}({typmod}){} precision must not be negative",
-                        if istz { " WITH TIME ZONE" } else { "" }
-                    ),
-                )
-                .into());
-            }
-            // PostgreSQL warns here, as for `CURRENT_TIME(7)`. The typer cannot emit a warning.
-            typmod.min(MAX_TIME_PRECISION)
-        }
+        // FIXME(pg-warnings): for `CURRENT_TIME(7)`, PostgreSQL also raises the WARNING
+        // "TIME(7) WITH TIME ZONE precision reduced to maximum allowed, 6". The typer has no
+        // way to raise a warning. A way to raise one from the typer replaces this.
+        (Some(typmod), Some(true)) => anytime_typmod_check(istz, typmod)?,
+        (Some(typmod), Some(false)) => anytimestamp_typmod_check(istz, typmod)?,
         (Some(_), None) => {
             unreachable!("the grammar gives a precision only to a function that has one")
         }
@@ -1149,9 +1140,6 @@ fn transform_sql_value_function(
         ty: dialect_type(type_oid, typmod),
     }))
 }
-
-/// `MAX_TIME_PRECISION` and `MAX_TIMESTAMP_PRECISION`.
-const MAX_TIME_PRECISION: i32 = 6;
 
 /// Port of `exprIsNullConstant`.
 // FIXME(pg-typer-hooks): PostgreSQL tests the syntax, where `NULL::unknown` differs
