@@ -1163,8 +1163,9 @@ enum ParentProbePass {
 }
 
 /// Probe the child side for a given parent key
-/// On OLD pass: increments the FK violation counter, or emits an immediate
-/// HALT for a RESTRICT key that the dialect checks before the actions
+/// On OLD pass: increments the FK violation counter, or, for a RESTRICT key
+/// that the dialect checks before the actions, emits `Insn::FkRestrict`,
+/// whose violation the end of the statement reports
 /// On NEW pass: decrements the FK violation counter
 fn emit_fk_parent_key_probe(
     program: &mut ProgramBuilder,
@@ -1199,8 +1200,8 @@ fn emit_fk_parent_key_probe(
         |p| match pass {
             // OLD key referenced by a child: removing/changing this parent key
             // creates a violation unless a later row or statement repairs it.
-            // A RESTRICT key that does not fail at once is also checked at its
-            // turn, in `fire_fk_update_actions`.
+            // A RESTRICT key that is not checked before the actions is also
+            // checked at its turn, in `fire_fk_update_actions`.
             ParentProbePass::Old => emit_fk_referenced_parent_violation(
                 p,
                 resolver,
@@ -2316,7 +2317,8 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
 
             // Count the child rows that reference the old parent key, for
             // every action, like SQLite's fkScanChildren. A RESTRICT that the
-            // dialect checks before the actions fails at once. A CASCADE, SET
+            // dialect checks before the actions keeps its violation for the
+            // end of the statement instead. A CASCADE, SET
             // NULL or SET DEFAULT action subtracts one for each child row that
             // it deletes or updates. A child row that the action does not
             // change (for example due to an affinity mismatch or
@@ -2408,7 +2410,8 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
 /// unless a later step of the statement removes it.
 ///
 /// For an `ON DELETE RESTRICT` key of a dialect that checks such keys before
-/// the actions of the other keys, a child row fails the statement at once.
+/// the actions of the other keys, a child row is a RESTRICT violation that
+/// the end of the statement reports.
 fn emit_fk_delete_parent_existence_check_single(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
@@ -2441,8 +2444,8 @@ fn emit_fk_delete_parent_existence_check_single(
 /// Reports that a DELETE or UPDATE removes the parent key in
 /// `parent_key_regs`, in the order of `fk_ref.parent_cols`, while a row of
 /// `fk_ref`'s child table still references it. `action` is the action of the
-/// key for that statement. A key that [restrict_fails_at_once] emits
-/// `Insn::FkRestrict`. Otherwise the child row is counted, and a later step of
+/// key for that statement. A key for which [restrict_is_checked_before_actions]
+/// holds emits `Insn::FkRestrict`. Otherwise the child row is counted, and a later step of
 /// the statement, or a later statement for a deferred key, can take the count
 /// back.
 ///
@@ -2456,9 +2459,9 @@ fn emit_fk_referenced_parent_violation(
     parent_key_regs: Vec<usize>,
     action: RefAct,
 ) -> Result<()> {
-    let fails_at_once = restrict_fails_at_once(resolver, action);
+    let checked_before_actions = restrict_is_checked_before_actions(resolver, action);
 
-    if !fails_at_once {
+    if !checked_before_actions {
         let counter = resolver.fk_counter(&fk_ref.fk);
         let action_removes_reference = match action {
             RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
@@ -2495,12 +2498,12 @@ fn emit_fk_referenced_parent_violation(
         foreign_key: Some(Box::new(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
-            restrict: fails_at_once,
+            restrict: checked_before_actions,
         })),
     };
     emit_typed_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
 
-    if fails_at_once {
+    if checked_before_actions {
         program.emit_insn(Insn::FkRestrict {
             constraint_info: Some(Box::new(info)),
         });
@@ -2510,12 +2513,13 @@ fn emit_fk_referenced_parent_violation(
     }
 }
 
-/// Whether a foreign key with `action` fails a statement at once when the
-/// statement removes a parent key that a child row references. This holds for
-/// a RESTRICT key of a dialect that checks RESTRICT before the actions of the
-/// other keys. For another dialect the child row is counted, and the RESTRICT
-/// key is checked at its turn (see [restrict_is_checked_at_its_turn]).
-fn restrict_fails_at_once(resolver: &Resolver, action: RefAct) -> bool {
+/// Whether a foreign key with `action` is a RESTRICT key that is checked
+/// before the actions of the other keys when a statement removes a parent key
+/// that a child row references. This holds for a RESTRICT key of a dialect
+/// that checks RESTRICT before the actions. For another dialect the child row
+/// is counted, and the RESTRICT key is checked at its turn (see
+/// [restrict_is_checked_at_its_turn]).
+fn restrict_is_checked_before_actions(resolver: &Resolver, action: RefAct) -> bool {
     resolver.fk_action_is_restrict(action)
         && resolver.facts().foreign_keys.checks_restrict_before_actions
 }

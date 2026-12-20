@@ -201,6 +201,200 @@ expect error {
     update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_pid_fkey" on table "c"
 }
 
+# PostgreSQL checks RESTRICT in an AFTER ROW trigger at the end of the
+# statement. A unique or NOT NULL violation that a row of the statement
+# causes comes first, also when it comes from a later row.
+test fk-on-update-restrict-yields-to-a-unique-violation-of-a-later-row {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = 3;
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "p_pkey"
+}
+
+test fk-on-update-restrict-yields-to-a-not-null-violation-of-a-later-row {
+    CREATE TABLE p (id int PRIMARY KEY, v int NOT NULL);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1, 1), (2, 2);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = id + 10, v = CASE id WHEN 2 THEN NULL ELSE v END;
+}
+@sqlstate 23502
+expect error {
+    null value in column "v" of relation "p" violates not-null constraint
+}
+
+# ON CONFLICT DO UPDATE checks the foreign keys of the row before its unique
+# constraints, but the unique violation of the same row still comes first.
+test fk-on-update-restrict-yields-to-a-unique-violation-of-an-upsert {
+    CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE);
+    CREATE TABLE c (pu int REFERENCES p (u) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1, 0), (2, 6);
+    INSERT INTO c VALUES (0);
+    INSERT INTO p VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET u = 6;
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "p_u_key"
+}
+
+test fk-on-update-restrict-yields-to-a-primary-key-violation-of-an-upsert {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (8), (6);
+    INSERT INTO c VALUES (8);
+    INSERT INTO p VALUES (8) ON CONFLICT (id) DO UPDATE SET id = 6;
+}
+@sqlstate 23505
+expect error {}
+
+# The RESTRICT key of row 1 fires before the CASCADE key of row 2, so its
+# violation comes before the CHECK violation of the cascaded update.
+test fk-on-update-restrict-comes-before-a-failed-action-of-a-later-row {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c1 (pid int REFERENCES p (id) ON UPDATE RESTRICT);
+    CREATE TABLE c2 (pid int REFERENCES p (id) ON UPDATE CASCADE CHECK (pid < 10));
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c1 VALUES (1);
+    INSERT INTO c2 VALUES (2);
+    UPDATE p SET id = id + 10;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c1_pid_fkey" on table "c1"
+}
+
+# The CHECK violation comes first when the RESTRICT violation comes from the
+# same cascaded update: PostgreSQL fires the RESTRICT key of g only after the
+# update of every row of c.
+test fk-on-update-restrict-of-a-cascaded-row-yields-to-a-check-violation {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE, n int, tag int, UNIQUE (pid, n), CHECK (pid < 10 OR tag = 0));
+    CREATE TABLE g (gp int, gn int, FOREIGN KEY (gp, gn) REFERENCES c (pid, n) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1, 0), (1, 2, 1);
+    INSERT INTO g VALUES (1, 1);
+    UPDATE p SET id = 11;
+}
+@sqlstate 23514
+expect error {
+    new row for relation "c" violates check constraint "c_check"
+}
+
+# The RESTRICT key of g fires only after the CASCADE keys of p, so the CHECK
+# violation of the cascade to c2 comes first. The cascade to c, which breaks
+# the RESTRICT key of g, runs before it.
+test fk-on-update-restrict-of-a-sibling-cascade-yields-to-a-check-violation {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE, n int, UNIQUE (pid, n));
+    CREATE TABLE g (gp int, gn int, FOREIGN KEY (gp, gn) REFERENCES c (pid, n) ON UPDATE RESTRICT);
+    CREATE TABLE c2 (pid int REFERENCES p (id) ON UPDATE CASCADE CHECK (pid < 10));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1);
+    INSERT INTO g VALUES (1, 1);
+    INSERT INTO c2 VALUES (1);
+    UPDATE p SET id = 11;
+}
+@sqlstate 23514
+expect error {
+    new row for relation "c2" violates check constraint "c2_pid_check"
+}
+
+# The same with the cascades on two rows: the RESTRICT key of g, which the
+# cascade of row 1 breaks, fires after the CASCADE keys of row 2.
+test fk-on-update-restrict-of-a-cascade-of-an-earlier-row-yields-to-a-check-violation {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE, n int, UNIQUE (pid, n));
+    CREATE TABLE g (gp int, gn int, FOREIGN KEY (gp, gn) REFERENCES c (pid, n) ON UPDATE RESTRICT);
+    CREATE TABLE c2 (pid int REFERENCES p (id) ON UPDATE CASCADE CHECK (pid < 10));
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1, 1);
+    INSERT INTO g VALUES (1, 1);
+    INSERT INTO c2 VALUES (2);
+    UPDATE p SET id = id + 10;
+}
+@sqlstate 23514
+expect error {
+    new row for relation "c2" violates check constraint "c2_pid_check"
+}
+
+# The RESTRICT key of c1 fires before the CASCADE key of c2, also when the
+# cascade fails with a value error and not with a constraint violation.
+test fk-on-update-restrict-comes-before-a-value-error-of-an-action {
+    CREATE TABLE p (id varchar(10) PRIMARY KEY);
+    CREATE TABLE c1 (pid varchar(10) REFERENCES p ON UPDATE RESTRICT);
+    CREATE TABLE c2 (pid varchar(3) REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('a'), ('b');
+    INSERT INTO c1 VALUES ('a');
+    INSERT INTO c2 VALUES ('b');
+    UPDATE p SET id = id || 'xyzw';
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c1_pid_fkey" on table "c1"
+}
+
+# The cascade of row 1 breaks the RESTRICT key of g, but PostgreSQL fires
+# that key after the RESTRICT key of c1, which row 2 breaks.
+test fk-on-update-restrict-of-a-later-row-comes-before-one-of-a-cascade {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE, n int, UNIQUE (pid, n));
+    CREATE TABLE g (gp int, gn int, FOREIGN KEY (gp, gn) REFERENCES c (pid, n) ON UPDATE RESTRICT);
+    CREATE TABLE c1 (pid int REFERENCES p (id) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1, 1);
+    INSERT INTO g VALUES (1, 1);
+    INSERT INTO c1 VALUES (2);
+    UPDATE p SET id = id + 10;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c1_pid_fkey" on table "c1"
+}
+
+# The same, and the cascade of row 3 then fails. The RESTRICT key of c1
+# still comes first.
+test fk-on-update-restrict-of-a-later-row-comes-before-a-failed-action {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE, n int, UNIQUE (pid, n));
+    CREATE TABLE g (gp int, gn int, FOREIGN KEY (gp, gn) REFERENCES c (pid, n) ON UPDATE RESTRICT);
+    CREATE TABLE c1 (pid int REFERENCES p (id) ON UPDATE RESTRICT);
+    CREATE TABLE c2 (pid int REFERENCES p (id) ON UPDATE CASCADE CHECK (pid < 10));
+    INSERT INTO p VALUES (1), (2), (3);
+    INSERT INTO c VALUES (1, 1);
+    INSERT INTO g VALUES (1, 1);
+    INSERT INTO c1 VALUES (2);
+    INSERT INTO c2 VALUES (3);
+    UPDATE p SET id = id + 10;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c1_pid_fkey" on table "c1"
+}
+
+# The cascade to c breaks the RESTRICT key of g on its row 1, and its row 2
+# then cascades to d, which fails. PostgreSQL fires the RESTRICT key of g
+# before the cascade to d, so its violation comes first.
+test fk-on-update-restrict-of-a-cascaded-row-comes-before-a-failed-action-of-a-later-cascaded-row {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE CASCADE, n int, UNIQUE (pid, n));
+    CREATE TABLE g (gp int, gn int, FOREIGN KEY (gp, gn) REFERENCES c (pid, n) ON UPDATE RESTRICT);
+    CREATE TABLE d (dp int, dn int, FOREIGN KEY (dp, dn) REFERENCES c (pid, n) ON UPDATE CASCADE, CHECK (dp < 10));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1), (1, 2);
+    INSERT INTO g VALUES (1, 1);
+    INSERT INTO d VALUES (1, 2);
+    UPDATE p SET id = 11;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "c" violates RESTRICT setting of foreign key constraint "g_gp_gn_fkey" on table "g"
+}
+
 # Multiple foreign keys on the same row, cascade chains, and self-references.
 
 # Several RI-induced updates on the same child row must all apply.

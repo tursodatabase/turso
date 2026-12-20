@@ -122,10 +122,13 @@ pub struct ForeignKeyFacts {
     /// the DELETE removes the child row and works.
     pub order: ForeignKeyOrder,
 
-    /// Whether RESTRICT fails a statement before the row changes and before the action of any
-    /// other key runs. If not, RESTRICT is one step in [Self::order], and fails only if a child
-    /// row still references the old key at its turn. In the example of [Self::order], the DELETE
-    /// fails in PostgreSQL.
+    /// Whether RESTRICT looks for a child row that references the old key
+    /// before the row changes and before the action of any other key runs. The
+    /// end of the statement reports the violation, so a unique or NOT NULL
+    /// violation of a later row comes first. If not, RESTRICT is one step in
+    /// [Self::order], and fails only if a child row still references the old
+    /// key at its turn. In the example of [Self::order], the DELETE fails in
+    /// PostgreSQL.
     pub checks_restrict_before_actions: bool,
 
     /// Whether DROP TABLE and TRUNCATE run the foreign key actions on the rows that they remove,
