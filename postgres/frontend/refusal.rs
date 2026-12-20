@@ -137,5 +137,16 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             ),
             None,
         ),
+        Refusal::InsertValueCount {
+            columns, values, ..
+        } => sqlstate_error(
+            ERRCODE_SYNTAX_ERROR,
+            if values > columns {
+                "INSERT has more expressions than target columns"
+            } else {
+                "INSERT has more target columns than expressions"
+            },
+            None,
+        ),
     }
 }

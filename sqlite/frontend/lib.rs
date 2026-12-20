@@ -574,6 +574,10 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
+        Err(refusal.sqlite_error())
+    }
+
     // Core already refuses a non-deterministic function in a schema expression, as SQLite does:
     // `CREATE INDEX i ON t (random())`.
     fn check_schema_expression_is_immutable(

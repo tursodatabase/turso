@@ -557,6 +557,10 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
+        Err(refusal.sqlite_error())
+    }
+
     fn check_schema_expression_is_immutable(
         &self,
         _kind: crate::dialect::SelfReference,

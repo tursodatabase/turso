@@ -180,6 +180,11 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
+    /// Checks an INSERT without a column list that has fewer values than the table has
+    /// columns, such as `INSERT INTO t VALUES (1)` into a table of 3 columns. PostgreSQL
+    /// gives the other columns their defaults. SQLite refuses with `refusal`.
+    fn check_insert_fewer_values(&self, refusal: super::Refusal<'_>) -> Result<()>;
+
     /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
     /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;

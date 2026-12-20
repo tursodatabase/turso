@@ -978,6 +978,10 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
+    fn check_insert_fewer_values(&self, _refusal: turso_core::dialect::Refusal<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn validate_attach(&self) -> Result<()> {
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
