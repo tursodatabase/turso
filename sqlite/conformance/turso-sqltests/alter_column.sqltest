@@ -1045,6 +1045,26 @@ expect error {
     PRIMARY KEY constraint cannot be altered
 }
 
+# NOT NULL makes the statement read the rows, with the new name of the key column.
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test alter-column-renames-without-rowid-primary-key-column-and-checks-rows {
+    CREATE TABLE t (k text, c, PRIMARY KEY (k)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('b', 1), ('a', 2);
+    ALTER TABLE t ALTER COLUMN k TO k2 text NOT NULL CHECK (k2 <> '');
+    INSERT INTO t VALUES ('c', 3);
+    SELECT * FROM t;
+    SELECT c FROM t WHERE k2 = 'b';
+    PRAGMA integrity_check;
+}
+expect {
+    a|2
+    b|1
+    c|3
+    1
+    ok
+}
+
 # A table-level constraint stays in the stored CREATE TABLE, so its column can be redefined.
 @cross-check-integrity
 test alter-column-keeps-table-level-unique {

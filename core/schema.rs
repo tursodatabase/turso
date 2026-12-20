@@ -6861,9 +6861,15 @@ impl BTreeTable {
     }
 
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.
-    /// Does not touch the column itself.
+    /// Does not touch the column itself. Call it before `columns_mut`, whose
+    /// drop finds the key columns of a WITHOUT ROWID table by these names.
     pub(crate) fn rename_column_in_keys(&mut self, old_name: &str, new_name: &str) {
         let rules = self.name.rules();
+        for (name, _) in &mut self.primary_key_columns {
+            if crate::schema::ident::same(rules, &*name, old_name) {
+                *name = new_name.to_string();
+            }
+        }
         for key in self.unique_sets.iter_mut().flat_map(|set| &mut set.columns) {
             if crate::schema::ident::same(rules, &key.name, old_name) {
                 key.name = new_name.to_string();

@@ -18126,17 +18126,8 @@ pub(super) fn op_alter_column(
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
-                // Rename the key column before columns_mut(), whose drop rebuilds the
-                // WITHOUT ROWID key order from primary_key_columns by name.
-                for (pk_name, _ord) in &mut btree.primary_key_columns {
-                    if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &pk_name,
-                        &old_column_name,
-                    ) {
-                        pk_name.clone_from(&new_name);
-                    }
-                }
+                // Update the UNIQUE/PRIMARY KEY lists and this table's FOREIGN KEY child columns
+                btree.rename_column_in_keys(&old_column_name, &new_name);
 
                 for column in btree.columns_mut().iter_mut() {
                     if let Some(expr) = column.generated_expr_mut() {
@@ -18204,9 +18195,6 @@ pub(super) fn op_alter_column(
                         idx.index_method = Some(attachment.clone());
                     }
                 }
-
-                // Update the UNIQUE/PRIMARY KEY lists and this table's FOREIGN KEY child columns
-                btree.rename_column_in_keys(&old_column_name, &new_name);
 
                 // Update CHECK constraint expressions to reference the new column name
                 for check in &mut btree.check_constraints {
