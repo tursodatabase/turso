@@ -1783,6 +1783,43 @@ fn view_and_trigger_of_attached_database_do_not_see_a_virtual_table_of_main() {
 }
 
 #[test]
+fn renamed_virtual_table_can_be_written_and_dropped() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "rows",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: events.clone(),
+            writable: true,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+
+    for db in ["main"] {
+        conn.execute(format!("CREATE VIRTUAL TABLE {db}.v USING rows"))
+            .unwrap();
+        conn.execute(format!("ALTER TABLE {db}.v RENAME TO v9"))
+            .unwrap();
+        events.lock().clear();
+        query(&format!("INSERT INTO {db}.v9(value) VALUES (1)"));
+        conn.execute("BEGIN").unwrap();
+        query(&format!("INSERT INTO {db}.v9(value) VALUES (2)"));
+        conn.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            *events.lock(),
+            vec!["begin", "write", "commit", "begin", "write", "rollback"]
+        );
+        // DROP TABLE finds the table by its new name.
+        conn.execute(format!("DROP TABLE {db}.v9")).unwrap();
+        assert_eq!(events.lock().last(), Some(&"destroy"));
+        assert!(query(&format!("SELECT name FROM {db}.sqlite_schema")).is_empty());
+    }
+}
+
+#[test]
 fn native_cursors_close_at_done_in_explicit_transactions_and_triggers() {
     let queue = Arc::new(Mutex::new(Vec::new()));
     let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
@@ -1863,6 +1900,35 @@ fn native_writes_yield_and_keep_existing_transaction_callbacks() {
     assert_eq!(*rows.lock(), vec![(1, 14)]);
     conn.execute("DROP TABLE store").unwrap();
     assert_eq!(events.lock().last(), Some(&"destroy"));
+}
+
+/// SQLite does not call commit or rollback on a virtual table after it
+/// calls destroy on it in the same transaction.
+#[test]
+fn transaction_end_does_not_call_a_dropped_virtual_table() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+            "native_store",
+            VTabKind::VirtualTable,
+            RowsModule {
+                queue: queue.clone(),
+                rows: rows.clone(),
+                events: events.clone(),
+                writable: true,
+            },
+        ));
+        conn.execute("CREATE VIRTUAL TABLE store USING native_store")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn.prepare("INSERT INTO store(value) VALUES (1)").unwrap();
+        collect(&mut insert, &queue);
+        conn.execute("DROP TABLE store").unwrap();
+        conn.execute(end).unwrap();
+        assert_eq!(*events.lock(), vec!["begin", "write", "destroy"], "{end}");
+    }
 }
 
 /// A write to a virtual table needs a statement journal, also for one row,
