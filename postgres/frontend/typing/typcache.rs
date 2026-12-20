@@ -264,7 +264,7 @@ impl Typer {
         }
         // Array and record operators work only when the elements or fields have them.
         if (eq_opr == ARRAY_EQ_OP && !self.array_element_entry(type_id, |e| e.eq_opr)?)
-            || (eq_opr == RECORD_EQ_OP && !self.record_fields_have(type_id, false)?)
+            || (eq_opr == RECORD_EQ_OP && !self.record_fields_have(type_id)?)
         {
             eq_opr = INVALID_OID;
         }
@@ -278,13 +278,13 @@ impl Typer {
         };
         let mut lt_opr = member(BT_LESS_STRATEGY);
         if (lt_opr == ARRAY_LT_OP && !self.array_element_entry(type_id, |e| e.cmp_proc)?)
-            || (lt_opr == RECORD_LT_OP && !self.record_fields_have(type_id, true)?)
+            || (lt_opr == RECORD_LT_OP && !self.record_fields_have(type_id)?)
         {
             lt_opr = INVALID_OID;
         }
         let mut gt_opr = member(BT_GREATER_STRATEGY);
         if (gt_opr == ARRAY_GT_OP && !self.array_element_entry(type_id, |e| e.cmp_proc)?)
-            || (gt_opr == RECORD_GT_OP && !self.record_fields_have(type_id, true)?)
+            || (gt_opr == RECORD_GT_OP && !self.record_fields_have(type_id)?)
         {
             gt_opr = INVALID_OID;
         }
@@ -295,7 +295,7 @@ impl Typer {
             INVALID_OID
         };
         if (cmp_proc == F_BTARRAYCMP && !self.array_element_entry(type_id, |e| e.cmp_proc)?)
-            || (cmp_proc == F_BTRECORDCMP && !self.record_fields_have(type_id, true)?)
+            || (cmp_proc == F_BTRECORDCMP && !self.record_fields_have(type_id)?)
         {
             cmp_proc = INVALID_OID;
         }
@@ -427,8 +427,9 @@ impl Typer {
         Ok(oid_is_valid(field(&self.lookup_type_cache(elem_type)?)))
     }
 
-    /// Port of `cache_record_field_properties`.
-    fn record_fields_have(&self, type_id: Oid, _compare: bool) -> Result<bool> {
+    /// Port of `cache_record_field_properties`. True for `record`, whose fields are known only
+    /// at run time. Fails with 0A000 for a composite type.
+    fn record_fields_have(&self, type_id: Oid) -> Result<bool> {
         if type_id == RECORDOID {
             // A record's fields are known only at run time.
             return Ok(true);

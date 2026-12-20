@@ -685,10 +685,6 @@ impl Parse<'_> {
             },
             None => QualifiedName::unqualified(funcname_text),
         };
-        // FIXME(pg-variadic): the AST does not mark `VARIADIC` on the last argument, so no
-        // call has it. A flag in the call node replaces this.
-        let mut func_variadic = false;
-
         if fargs.len() > FUNC_MAX_ARGS {
             return Err(too_many_arguments());
         }
@@ -713,14 +709,16 @@ impl Parse<'_> {
             && !agg_star
             && !agg_distinct
             && !over
-            && !func_variadic
             && (actual_arg_types[0] == RECORDOID || self.is_complex(actual_arg_types[0])?);
 
+        // FIXME(pg-variadic): the AST does not mark `VARIADIC` on the last argument, so no
+        // call has it and the lookup always expands variadic parameters. A flag in the call
+        // node replaces this.
         let detail = self.func_get_detail(
             funcname,
             fargs.first(),
             &actual_arg_types,
-            !func_variadic,
+            true,
             true,
             false,
         )?;
@@ -938,7 +936,6 @@ impl Parse<'_> {
 
         if !oid_is_valid(detail.vatype) {
             assert_eq!(detail.nvargs, 0);
-            func_variadic = false;
         }
         // Variadic arguments become one array, unless the parameter is VARIADIC "any".
         if detail.nvargs > 0 && detail.vatype != ANYOID {
@@ -962,12 +959,7 @@ impl Parse<'_> {
                 multidims: false,
                 collation: CollationId::NONE,
             }));
-            assert!(!func_variadic);
-            func_variadic = true;
         }
-        // The typed node has no funcvariadic flag. Only VARIADIC "any" needs it, and the AST
-        // cannot write that call.
-        let _ = func_variadic;
 
         if !defaults.is_empty() {
             // PostgreSQL's planner adds the defaults to the call. Core has no such step,

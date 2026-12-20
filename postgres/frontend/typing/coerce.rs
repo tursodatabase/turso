@@ -229,7 +229,6 @@ impl Parse<'_> {
                     target_type_id,
                     ccontext,
                     cformat,
-                    false,
                 );
             }
             // Binary-coercible, such as varchar to text. A RelabelType still carries the new type.
@@ -241,7 +240,6 @@ impl Parse<'_> {
                     target_type_id,
                     ccontext,
                     cformat,
-                    false,
                 );
             }
             return Ok(typed(Typed::Relabel {
@@ -321,29 +319,22 @@ impl Parse<'_> {
             target_type_id,
             ccontext,
             cformat,
-            false,
         )
     }
 
     /// Port of `coerce_to_domain`. Returns `arg` when `type_id` is not a domain.
-    /// With `hide_input_coercion`, `arg`'s node is shown as implicit.
-    #[expect(clippy::too_many_arguments)]
     fn coerce_to_domain(
         &mut self,
-        mut arg: Expr,
+        arg: Expr,
         base_type_id: Oid,
         base_type_mod: i32,
         type_id: Oid,
         ccontext: CoercionContext,
         cformat: CoercionForm,
-        hide_input_coercion: bool,
     ) -> Result<Expr> {
         assert!(oid_is_valid(base_type_id));
         if base_type_id == type_id {
             return Ok(arg);
-        }
-        if hide_input_coercion {
-            hide_coercion_node(&mut arg);
         }
         // Apply the base type's typmod first, so the domain checks see the stored value.
         let arg = if base_type_mod >= 0 {
