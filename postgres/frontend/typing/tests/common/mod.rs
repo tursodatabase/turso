@@ -169,6 +169,10 @@ pub(super) fn tru() -> Expr {
     Expr::Literal(Literal::True)
 }
 
+pub(super) fn fals() -> Expr {
+    Expr::Literal(Literal::False)
+}
+
 /// A column of the table `t`, bound.
 pub(super) fn col(name: &str) -> Expr {
     Expr::Column {
@@ -1049,6 +1053,36 @@ impl T {
             Ok(format!("{} :: {}", render(&expr), render_value_type(ty)))
         })();
         self.compare("expr", sql, "", result);
+    }
+
+    /// [T::expr] for a case where the typer must differ from PostgreSQL's parse analysis.
+    /// The typer must give `typer_answer`, and PostgreSQL must give something else.
+    pub(super) fn expr_differs(&self, sql: &str, mut expr: Expr, typer_answer: &str) {
+        let mut typer = self.typer.statement();
+        let result = (|| {
+            bind(&mut typer, &mut expr, &CX)?;
+            typer.finish_expr(&mut expr, ExprClauseKind::Result, &CX)?;
+            typer.finish_result_list(&mut [&mut expr], ResultListUse::Query, &CX)?;
+            let ty = typer.value_type(&expr, &CX)?;
+            Ok(format!("{} :: {}", render(&expr), render_value_type(ty)))
+        })();
+        let actual = result.unwrap_or_else(|error| render_error(&error));
+        let key = ("expr".to_string(), sql.to_string(), String::new());
+        let message = match self.expected.get(&key) {
+            None => format!("expr {sql}\n  no result of PostgreSQL: run expected/generate.py"),
+            Some(expected) if *expected == actual => {
+                format!("expr {sql}\n  the typer no longer differs from PostgreSQL: {actual}")
+            }
+            Some(_) if actual != typer_answer => {
+                format!("expr {sql}\n  wanted:     {typer_answer}\n  typer:      {actual}")
+            }
+            Some(_) => {
+                self.compared.borrow_mut().insert(key);
+                return;
+            }
+        };
+        self.compared.borrow_mut().insert(key);
+        self.failures.borrow_mut().push(message);
     }
 
     /// `SELECT 1 FROM t WHERE sql`: the typed tree of the condition.

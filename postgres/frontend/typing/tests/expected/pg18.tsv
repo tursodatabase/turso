@@ -167,6 +167,9 @@ boolean_expressions	expr	i4 AND b		ERROR 42804: argument of AND must be type boo
 boolean_expressions	expr	b OR t		ERROR 42804: argument of OR must be type boolean, not type text
 boolean_expressions	expr	b AND 't'		(and (var 11) (const 16 -1 0 "t")) :: 16 -1 0
 boolean_expressions	expr	b AND NULL		(and (var 11) (const 16 -1 0 null)) :: 16 -1 0
+boolean_expressions	expr	true OR b		(or (const 16 -1 0 "t") (var 11)) :: 16 -1 0
+boolean_expressions	expr	false AND b		(and (const 16 -1 0 "f") (var 11)) :: 16 -1 0
+boolean_expressions	expr	b OR true		(or (var 11) (const 16 -1 0 "t")) :: 16 -1 0
 boolean_expressions	expr	b AND 'x'		ERROR 22P02: invalid input syntax for type boolean: "x"
 boolean_expressions	expr	b IS TRUE		(booltest IsTrue (var 11)) :: 16 -1 0
 boolean_expressions	expr	b IS NOT UNKNOWN		(booltest IsNotUnknown (var 11)) :: 16 -1 0
