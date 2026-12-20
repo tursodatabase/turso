@@ -48,3 +48,50 @@ expect error {
 expect @tursopg error {
     no such column: u.zz
 }
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-star-of-from {
+    UPDATE t SET b = 2 FROM u WHERE t.a = u.a RETURNING u.*;
+}
+expect {
+    1|10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-star-of-an-aliased-from-table {
+    UPDATE t SET b = 2 FROM u AS v WHERE t.a = v.a RETURNING v.*;
+}
+expect {
+    1|10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+test update-from-returning-a-star-of-a-missing-table-errors {
+    UPDATE t SET b = 2 FROM u WHERE t.a = u.a RETURNING zz.*;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "zz"
+}
+
+@setup rows
+test update-from-returning-a-star-of-the-target {
+    UPDATE t SET b = 2 FROM u WHERE t.a = u.a RETURNING t.*;
+}
+expect {
+    1|2
+}
+
+@setup rows
+test update-returning-a-star-of-the-target {
+    UPDATE t SET b = 3 RETURNING t.*;
+}
+expect {
+    1|3
+}

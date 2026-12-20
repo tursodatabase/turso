@@ -2679,7 +2679,7 @@ impl PostgreSQLTranslator {
                 returning: self.translate_returning(
                     insert.returning_clause.as_ref(),
                     relation,
-                    true,
+                    &[],
                 )?,
             });
         };
@@ -2755,7 +2755,7 @@ impl PostgreSQLTranslator {
         };
 
         let returning =
-            self.translate_returning(insert.returning_clause.as_ref(), relation, true)?;
+            self.translate_returning(insert.returning_clause.as_ref(), relation, &[])?;
         let with = self.translate_with_clause(&insert.with_clause)?;
 
         Ok(ast::Stmt::Insert {
@@ -2917,7 +2917,7 @@ impl PostgreSQLTranslator {
         let returning = self.translate_returning(
             update.returning_clause.as_ref(),
             relation,
-            update.from_clause.is_empty(),
+            &update.from_clause,
         )?;
         let with = self.translate_with_clause(&update.with_clause)?;
 
@@ -2957,7 +2957,7 @@ impl PostgreSQLTranslator {
         };
 
         let returning =
-            self.translate_returning(delete.returning_clause.as_ref(), relation, true)?;
+            self.translate_returning(delete.returning_clause.as_ref(), relation, &[])?;
         let with = self.translate_with_clause(&delete.with_clause)?;
 
         Ok(ast::Stmt::Delete {
@@ -6728,13 +6728,13 @@ impl PostgreSQLTranslator {
         ))))
     }
 
-    /// `only_target_in_scope` is false when the FROM clause of an UPDATE adds
-    /// tables that RETURNING can name.
+    /// `from_clause` is the FROM clause of an UPDATE, whose tables RETURNING can
+    /// name. It is empty for other statements.
     fn translate_returning(
         &self,
         returning_clause: Option<&pg_query::protobuf::ReturningClause>,
         target: &pg_query::protobuf::RangeVar,
-        only_target_in_scope: bool,
+        from_clause: &[pg_query::protobuf::Node],
     ) -> Result<Vec<ast::ResultColumn>, ParseError> {
         let Some(returning_clause) = returning_clause else {
             return Ok(vec![]);
@@ -6764,10 +6764,8 @@ impl PostgreSQLTranslator {
                 columns.push(ast::ResultColumn::Star);
                 continue;
             }
-            if only_target_in_scope {
-                if let Some(error) = star_qualified_by_other_table(node, target) {
-                    return Err(error);
-                }
+            if let Some(error) = star_qualified_by_other_table(node, target, from_clause) {
+                return Err(error);
             }
             columns.extend(self.translate_target_list(std::slice::from_ref(node))?);
         }
@@ -8480,13 +8478,16 @@ fn is_star_qualified_by(node: &pg_query::protobuf::Node, target_qualifiers: &[&s
     )
 }
 
-/// The error of PostgreSQL for `qualifier.*` that cannot name the target,
-/// when the target is the only table in scope. None when the node is not
-/// such a star, or when only the schema that the target resolves to decides
-/// it, which the translator does not know.
+/// The error for `qualifier.*` in RETURNING that does not name the target.
+/// It is 0A000 when the qualifier names an entry of `from_clause`, the FROM
+/// clause of an UPDATE, because core returns only the target row. Otherwise
+/// it is the error of PostgreSQL. None when the node is not such a star, or
+/// when only the schema that the target resolves to decides it, which the
+/// translator does not know.
 fn star_qualified_by_other_table(
     node: &pg_query::protobuf::Node,
     target: &pg_query::protobuf::RangeVar,
+    from_clause: &[pg_query::protobuf::Node],
 ) -> Option<ParseError> {
     use pg_query::protobuf::node::Node;
     let Some(Node::ResTarget(res_target)) = &node.node else {
@@ -8512,6 +8513,13 @@ fn star_qualified_by_other_table(
         [_, table] => (*table, true),
         _ => return None,
     };
+    if !schema_qualified && from_entry_names(from_clause).contains(&table) {
+        // FIXME(pg-update-from-returning): core keeps only the target row for RETURNING,
+        // not the joined FROM rows.
+        return Some(ParseError::not_supported(
+            "RETURNING a column of a table of FROM in UPDATE",
+        ));
+    }
     if table != target.relname {
         return Some(ParseError::sqlstate(
             ERRCODE_UNDEFINED_TABLE,
@@ -8529,6 +8537,42 @@ fn star_qualified_by_other_table(
         ERRCODE_UNDEFINED_TABLE,
         format!("invalid reference to FROM-clause entry for table \"{table}\""),
     ))
+}
+
+/// The names by which a query can name the entries of `from_clause`: the
+/// alias of an entry, or the table name of a table without an alias. A join
+/// without an alias shows the names of its two sides.
+fn from_entry_names(from_clause: &[pg_query::protobuf::Node]) -> Vec<&str> {
+    use pg_query::protobuf::node::Node;
+    fn add<'a>(item: &'a pg_query::protobuf::Node, names: &mut Vec<&'a str>) {
+        let alias = |alias: &'a Option<pg_query::protobuf::Alias>| {
+            alias
+                .as_ref()
+                .map(|alias| alias.aliasname.as_str())
+                .filter(|name| !name.is_empty())
+        };
+        match &item.node {
+            Some(Node::RangeVar(table)) => {
+                names.push(alias(&table.alias).unwrap_or(&table.relname));
+            }
+            Some(Node::RangeSubselect(item)) => names.extend(alias(&item.alias)),
+            Some(Node::RangeFunction(item)) => names.extend(alias(&item.alias)),
+            Some(Node::JoinExpr(join)) => match alias(&join.alias) {
+                Some(name) => names.push(name),
+                None => {
+                    for side in [&join.larg, &join.rarg].into_iter().flatten() {
+                        add(side, names);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    for item in from_clause {
+        add(item, &mut names);
+    }
+    names
 }
 
 /// The error of PostgreSQL for a LATERAL item in the FROM clause of an UPDATE
