@@ -8479,11 +8479,11 @@ fn is_star_qualified_by(node: &pg_query::protobuf::Node, target_qualifiers: &[&s
 }
 
 /// The error for `qualifier.*` in RETURNING that does not name the target.
-/// It is 0A000 when the qualifier names an entry of `from_clause`, the FROM
-/// clause of an UPDATE, because core returns only the target row. Otherwise
-/// it is the error of PostgreSQL. None when the node is not such a star, or
-/// when only the schema that the target resolves to decides it, which the
-/// translator does not know.
+/// When `from_clause`, the FROM clause of an UPDATE, is not empty, it is
+/// 0A000, because core returns only the target row and the star can name an
+/// entry of FROM. Otherwise it is the error of PostgreSQL. None when the node
+/// is not such a star, or when only the schema that the target resolves to
+/// decides it, which the translator does not know.
 fn star_qualified_by_other_table(
     node: &pg_query::protobuf::Node,
     target: &pg_query::protobuf::RangeVar,
@@ -8501,6 +8501,13 @@ fn star_qualified_by_other_table(
     if !matches!(last.node, Some(Node::AStar(_))) {
         return None;
     }
+    if !from_clause.is_empty() {
+        // FIXME(pg-update-from-returning): core keeps only the target row for RETURNING,
+        // not the joined FROM rows.
+        return Some(ParseError::not_supported(
+            "RETURNING a column of a table of FROM in UPDATE",
+        ));
+    }
     let names = qualifier
         .iter()
         .map(|field| match &field.node {
@@ -8513,13 +8520,6 @@ fn star_qualified_by_other_table(
         [_, table] => (*table, true),
         _ => return None,
     };
-    if !schema_qualified && from_entry_names(from_clause).contains(&table) {
-        // FIXME(pg-update-from-returning): core keeps only the target row for RETURNING,
-        // not the joined FROM rows.
-        return Some(ParseError::not_supported(
-            "RETURNING a column of a table of FROM in UPDATE",
-        ));
-    }
     if table != target.relname {
         return Some(ParseError::sqlstate(
             ERRCODE_UNDEFINED_TABLE,
@@ -8537,42 +8537,6 @@ fn star_qualified_by_other_table(
         ERRCODE_UNDEFINED_TABLE,
         format!("invalid reference to FROM-clause entry for table \"{table}\""),
     ))
-}
-
-/// The names by which a query can name the entries of `from_clause`: the
-/// alias of an entry, or the table name of a table without an alias. A join
-/// without an alias shows the names of its two sides.
-fn from_entry_names(from_clause: &[pg_query::protobuf::Node]) -> Vec<&str> {
-    use pg_query::protobuf::node::Node;
-    fn add<'a>(item: &'a pg_query::protobuf::Node, names: &mut Vec<&'a str>) {
-        let alias = |alias: &'a Option<pg_query::protobuf::Alias>| {
-            alias
-                .as_ref()
-                .map(|alias| alias.aliasname.as_str())
-                .filter(|name| !name.is_empty())
-        };
-        match &item.node {
-            Some(Node::RangeVar(table)) => {
-                names.push(alias(&table.alias).unwrap_or(&table.relname));
-            }
-            Some(Node::RangeSubselect(item)) => names.extend(alias(&item.alias)),
-            Some(Node::RangeFunction(item)) => names.extend(alias(&item.alias)),
-            Some(Node::JoinExpr(join)) => match alias(&join.alias) {
-                Some(name) => names.push(name),
-                None => {
-                    for side in [&join.larg, &join.rarg].into_iter().flatten() {
-                        add(side, names);
-                    }
-                }
-            },
-            _ => {}
-        }
-    }
-    let mut names = Vec::new();
-    for item in from_clause {
-        add(item, &mut names);
-    }
-    names
 }
 
 /// The error of PostgreSQL for a LATERAL item in the FROM clause of an UPDATE
