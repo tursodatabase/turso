@@ -11,6 +11,24 @@ setup rows {
 }
 
 @setup rows
+test not-null-column-without-default-on-a-table-with-rows {
+    ALTER TABLE t ADD COLUMN c int NOT NULL;
+}
+@sqlstate 23502
+expect error {
+    column "c" of relation "t" contains null values
+}
+
+@setup rows
+test not-null-column-with-default-null-on-a-table-with-rows {
+    ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT NULL;
+}
+@sqlstate 23502
+expect error {
+    column "c" of relation "t" contains null values
+}
+
+@setup rows
 test not-null-column-with-a-default-fills-the-rows {
     ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT 5;
     SELECT a, c FROM t ORDER BY a;

@@ -281,6 +281,10 @@ fn constraint_message(violation: &ConstraintViolation, report: &ErrorReport) -> 
         ConstraintKind::ForeignKey => format!(
             "insert or update on table \"{table}\" violates foreign key constraint \"{constraint}\""
         ),
+        ConstraintKind::NotNull if violation.existing_row => {
+            let column = report.column_name.as_deref().unwrap_or("");
+            format!("column \"{column}\" of relation \"{table}\" contains null values")
+        }
         ConstraintKind::NotNull => {
             let column = report.column_name.as_deref().unwrap_or("");
             format!("null value in column \"{column}\" of relation \"{table}\" violates not-null constraint")
