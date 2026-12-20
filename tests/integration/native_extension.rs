@@ -1784,6 +1784,212 @@ fn view_and_trigger_of_attached_database_do_not_see_a_virtual_table_of_main() {
 }
 
 #[test]
+fn create_virtual_table_writes_to_the_database_that_its_name_names() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(turso_core::DatabaseOpts::new().with_attach(true))
+            .native_module(
+                "rows",
+                VTabKind::VirtualTable,
+                RowsModule {
+                    queue: queue.clone(),
+                    rows: Arc::new(Mutex::new(vec![(1, 4)])),
+                    events: Arc::new(Mutex::new(Vec::new())),
+                    writable: false,
+                },
+            ),
+    );
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+
+    // Like SQLite, the database is checked before the module.
+    for sql in [
+        "CREATE VIRTUAL TABLE nosuch.w USING rows",
+        "CREATE VIRTUAL TABLE nosuch.w USING nosuchmodule",
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(
+            err.to_string().contains("no such database: nosuch"),
+            "{err}"
+        );
+    }
+    conn.execute("CREATE VIRTUAL TABLE temp.w2 USING rows")
+        .unwrap();
+    assert!(query("SELECT name FROM main.sqlite_schema").is_empty());
+    assert_eq!(
+        query("SELECT name FROM temp.sqlite_schema"),
+        vec![vec![Value::build_text("w2")]]
+    );
+    assert_eq!(
+        query("SELECT value FROM temp.w2"),
+        vec![vec![Value::from_i64(4)]]
+    );
+    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.w2 USING nosuchmodule")
+        .unwrap();
+    let err = conn
+        .execute("CREATE VIRTUAL TABLE temp.w2 USING rows")
+        .unwrap_err();
+    assert!(err.to_string().contains("table w2 already exists"), "{err}");
+
+    conn.execute("ATTACH ':memory:' AS aux").unwrap();
+    conn.execute("CREATE VIRTUAL TABLE aux.v USING rows")
+        .unwrap();
+    assert!(query("SELECT name FROM main.sqlite_schema").is_empty());
+    assert_eq!(
+        query("SELECT name FROM aux.sqlite_schema"),
+        vec![vec![Value::build_text("v")]]
+    );
+    assert_eq!(
+        query("SELECT value FROM aux.v"),
+        vec![vec![Value::from_i64(4)]]
+    );
+    conn.execute("DROP TABLE aux.v").unwrap();
+    assert!(query("SELECT name FROM aux.sqlite_schema").is_empty());
+}
+
+#[test]
+fn create_virtual_table_checks_its_name_as_create_table_does() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "rows",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: false,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("CREATE INDEX i ON t(x)").unwrap();
+    conn.execute("CREATE TEMP VIEW tv AS SELECT 1").unwrap();
+
+    // IF NOT EXISTS is satisfied by a view, as it is for CREATE TABLE.
+    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.tv USING rows")
+        .unwrap();
+    for (sql, message) in [
+        (
+            "CREATE VIRTUAL TABLE temp.tv USING rows",
+            "view tv already exists",
+        ),
+        (
+            "CREATE VIRTUAL TABLE IF NOT EXISTS i USING rows",
+            "there is already an index named i",
+        ),
+        (
+            "CREATE VIRTUAL TABLE sqlite_v USING rows",
+            "reserved for internal use: sqlite_v",
+        ),
+        (
+            "CREATE VIRTUAL TABLE temp.sqlite_v USING rows",
+            "reserved for internal use: sqlite_v",
+        ),
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
+    assert_eq!(
+        query("SELECT name FROM main.sqlite_schema ORDER BY name"),
+        vec![vec![Value::build_text("i")], vec![Value::build_text("t")]]
+    );
+    assert_eq!(
+        query("SELECT name FROM temp.sqlite_schema"),
+        vec![vec![Value::build_text("tv")]]
+    );
+}
+
+#[test]
+fn virtual_tables_of_the_same_name_in_main_and_temp_are_different_tables() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let module = |rows: Vec<(i64, i64)>, events: &Arc<Mutex<Vec<&'static str>>>| RowsModule {
+        queue: queue.clone(),
+        rows: Arc::new(Mutex::new(rows)),
+        events: events.clone(),
+        writable: true,
+    };
+    let main_events = Arc::new(Mutex::new(Vec::new()));
+    let temp_events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .native_module(
+                "main_rows",
+                VTabKind::VirtualTable,
+                module(vec![(1, 10)], &main_events),
+            )
+            .native_module(
+                "temp_rows",
+                VTabKind::VirtualTable,
+                module(vec![(1, 20)], &temp_events),
+            ),
+    );
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+    conn.execute("CREATE VIRTUAL TABLE w USING main_rows")
+        .unwrap();
+    conn.execute("CREATE VIRTUAL TABLE temp.w USING temp_rows")
+        .unwrap();
+    assert_eq!(
+        query("SELECT value FROM main.w"),
+        vec![vec![Value::from_i64(10)]]
+    );
+    assert_eq!(
+        query("SELECT value FROM temp.w"),
+        vec![vec![Value::from_i64(20)]]
+    );
+
+    // The transaction callbacks of the table in main find that table.
+    query("INSERT INTO main.w(value) VALUES (11)");
+    assert_eq!(*main_events.lock(), vec!["begin", "write", "commit"]);
+
+    // A reload of the schema of main keeps the table of main.
+    conn.db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+        .execute("CREATE TABLE unrelated(x)")
+        .unwrap();
+    assert_eq!(
+        query("SELECT value FROM main.w"),
+        vec![vec![Value::from_i64(10)], vec![Value::from_i64(11)]]
+    );
+
+    conn.execute("DROP TABLE temp.w").unwrap();
+    assert_eq!(temp_events.lock().last(), Some(&"destroy"));
+    assert_eq!(main_events.lock().last(), Some(&"commit"));
+    conn.execute("DROP TABLE main.w").unwrap();
+    assert_eq!(main_events.lock().last(), Some(&"destroy"));
+}
+
+#[test]
+fn drop_table_finds_a_virtual_table_whose_rename_was_rolled_back() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "rows",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: events.clone(),
+            writable: false,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+
+    for db in ["main", "temp"] {
+        conn.execute(format!("CREATE VIRTUAL TABLE {db}.v USING rows"))
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute(format!("ALTER TABLE {db}.v RENAME TO v9"))
+            .unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        // The rollback restores the old name, so DROP TABLE finds the table by it.
+        conn.execute(format!("DROP TABLE {db}.v")).unwrap();
+        assert_eq!(events.lock().last(), Some(&"destroy"));
+        assert!(query(&format!("SELECT name FROM {db}.sqlite_schema")).is_empty());
+    }
+}
+
+#[test]
 fn renamed_virtual_table_can_be_written_and_dropped() {
     let queue = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1799,7 +2005,7 @@ fn renamed_virtual_table_can_be_written_and_dropped() {
     ));
     let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
 
-    for db in ["main"] {
+    for db in ["main", "temp"] {
         conn.execute(format!("CREATE VIRTUAL TABLE {db}.v USING rows"))
             .unwrap();
         conn.execute(format!("ALTER TABLE {db}.v RENAME TO v9"))
