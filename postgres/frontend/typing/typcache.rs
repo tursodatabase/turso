@@ -7,6 +7,7 @@ use turso_ast::typed::{KeyOrder, KeyRequirement, OperatorFamily, Strategy};
 use turso_ast::{FunctionId, OperatorId, TypeId, ValueType};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     ARRAY_EQ_OP, ARRAY_GT_OP, ARRAY_LT_OP, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
     BT_GREATER_STRATEGY_NUMBER, BT_LESS_STRATEGY_NUMBER, F_BTARRAYCMP, F_BTRECORDCMP, F_HASH_ARRAY,
@@ -16,9 +17,9 @@ use crate::functions::lsyscache::{
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{AmopRow, Oid};
-use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
+use turso_core::Result;
 
 /// A type's default operators and support functions, as `lookup_type_cache` returns them for
 /// the flags that the typer reads. 0 means none.
@@ -110,30 +111,33 @@ impl TyperState {
         let argtype = ty.ty.id.0;
         let typentry = self.lookup_type_cache(argtype)?;
         if need == KeyRequirement::Order && !oid_is_valid(typentry.lt_opr) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify an ordering operator for type {}",
                     self.format_type_be(argtype)?
                 ),
             )
-            .with_hint("Use an explicit ordering operator or modify the query."));
+            .hint("Use an explicit ordering operator or modify the query.")
+            .into());
         }
         if !oid_is_valid(typentry.eq_opr) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify an equality operator for type {}",
                     self.format_type_be(argtype)?
                 ),
-            ));
+            )
+            .into());
         }
         if need == KeyRequirement::RecursiveUnion && !oid_is_valid(typentry.hash_proc) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                 "could not implement recursive UNION",
             )
-            .with_detail("All column datatypes must be hashable."));
+            .detail("All column datatypes must be hashable.")
+            .into());
         }
         let some = |oid: Oid| oid_is_valid(oid).then_some(oid);
         // The family gives an order only when the type has `<` and a comparison function.
@@ -221,23 +225,25 @@ impl TyperState {
         if (need_lt && !oid_is_valid(typentry.lt_opr))
             || (need_gt && !oid_is_valid(typentry.gt_opr))
         {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify an ordering operator for type {}",
                     self.format_type_be(argtype)?
                 ),
             )
-            .with_hint("Use an explicit ordering operator or modify the query."));
+            .hint("Use an explicit ordering operator or modify the query.")
+            .into());
         }
         if need_eq && !oid_is_valid(typentry.eq_opr) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify an equality operator for type {}",
                     self.format_type_be(argtype)?
                 ),
-            ));
+            )
+            .into());
         }
         Ok(typentry)
     }
@@ -246,10 +252,11 @@ impl TyperState {
     pub(super) fn lookup_type_cache(&self, type_id: Oid) -> Result<TypeCacheEntry> {
         let typtup = self.type_row(type_id)?;
         if !typtup.typisdefined {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type \"{}\" is only a shell", typtup.typname),
-            ));
+            )
+            .into());
         }
         let (btree_opf, btree_opintype) = self.default_opclass_family(type_id, BTREE_AM_OID)?;
         let (hash_opf, hash_opintype) = self.default_opclass_family(type_id, HASH_AM_OID)?;
@@ -362,10 +369,9 @@ impl TyperState {
         if !oid_is_valid(opclass) {
             return Ok((INVALID_OID, INVALID_OID));
         }
-        let row = self
-            .catalog
-            .opclass_by_oid(opclass)
-            .ok_or_else(|| Error::internal(format!("cache lookup failed for opclass {opclass}")))?;
+        let row = self.catalog.opclass_by_oid(opclass).ok_or_else(|| {
+            Report::internal(format!("cache lookup failed for opclass {opclass}"))
+        })?;
         Ok((row.opcfamily, row.opcintype))
     }
 
@@ -374,16 +380,16 @@ impl TyperState {
     pub(super) fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
         let opclass = self.get_default_opclass(type_id, BTREE_AM_OID)?;
         if !oid_is_valid(opclass) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!(
                     "data type {} has no default operator class for access method \"btree\"",
                     self.format_type_be(type_id)?
                 ),
             )
-            .with_hint(
+            .hint(
                 "You must specify an operator class for the index or define a default operator class for the data type.",
-            ));
+            ).into());
         }
         Ok(opclass)
     }
@@ -414,13 +420,14 @@ impl TyperState {
             }
         }
         if nexact > 1 {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DUPLICATE_OBJECT,
                 format!(
                     "there are multiple default operator classes for data type {}",
                     self.format_type_be(type_id)?
                 ),
-            ));
+            )
+            .into());
         }
         if nexact == 1
             || ncompatiblepreferred == 1
@@ -453,10 +460,11 @@ impl TyperState {
         }
         if self.holds_composite(type_id)? {
             // FIXME(pg-composite): needs the composite type's fields from pg_attribute.
-            return Err(Error::unsupported(format!(
+            return Err(Report::unsupported(format!(
                 "comparison of values of composite type {} is not supported",
                 self.format_type_be(type_id)?
-            )));
+            ))
+            .into());
         }
         Ok(false)
     }

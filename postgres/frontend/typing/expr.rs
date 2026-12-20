@@ -13,6 +13,7 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     BOOLOID, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER,
     BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
@@ -21,7 +22,6 @@ use crate::functions::lsyscache::{
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
-use crate::typing::error::{Error, Result};
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
     as_typed, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
@@ -29,6 +29,7 @@ use crate::typing::nodes::{
 };
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
+use turso_core::{LimboError, Result};
 
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,9 +103,7 @@ impl ParseState<'_> {
             Expr::Qualified(_, column) if column.as_str() == "*" => {
                 // FIXME(pg-composite): `t.*` in an expression is a whole-row value. A typed node
                 // for a whole row replaces this refusal.
-                Err(Error::unsupported(
-                    "a reference to a whole row is not supported",
-                ))
+                Err(Report::unsupported("a reference to a whole row is not supported").into())
             }
             Expr::Unresolved(node) => self.transform_unresolved(*node),
             Expr::Binary(left, Operator::And, right) => {
@@ -157,9 +156,7 @@ impl ParseState<'_> {
             }
             other => {
                 let name: &'static str = (&other).into();
-                Err(Error::unsupported(format!(
-                    "the expression {name} is not supported"
-                )))
+                Err(Report::unsupported(format!("the expression {name} is not supported")).into())
             }
         }
     }
@@ -178,9 +175,10 @@ impl ParseState<'_> {
                 if matches!(right, Expr::SubqueryResult { .. } | Expr::Subquery(_)) {
                     // FIXME(pg-typer-hooks): `op ANY (subquery)` compares each column.
                     // Core's subquery node has no place for that. Such a node replaces this.
-                    return Err(Error::unsupported(
+                    return Err(Report::unsupported(
                         "a comparison with ANY or ALL of a subquery is not supported",
-                    ));
+                    )
+                    .into());
                 }
                 self.make_scalar_array_op(&name, !all, left, right)
             }
@@ -214,12 +212,13 @@ impl ParseState<'_> {
             } => self.transform_a_expr_between(&lhs, not, true, &start, &end),
             Unresolved::Row(args) => {
                 if args.len() > MAX_TUPLE_ATTRIBUTE_NUMBER {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_TOO_MANY_COLUMNS,
                         format!(
                             "ROW expressions can have at most {MAX_TUPLE_ATTRIBUTE_NUMBER} entries"
                         ),
-                    ));
+                    )
+                    .into());
                 }
                 // Without a cast, a row has the type record: `pg_typeof(ROW(1, 2))` is record.
                 Ok(typed(Typed::Row {
@@ -261,10 +260,11 @@ impl ParseState<'_> {
     ) -> Result<Expr> {
         let columns = self.cx.subquery_columns(subquery_id);
         let [column] = columns.as_slice() else {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 "subquery must return only one column",
-            ));
+            )
+            .into());
         };
         let element_type = column.ty.id.0;
         let array_type = self.get_promoted_array_type(element_type);
@@ -297,9 +297,10 @@ impl ParseState<'_> {
                     // FIXME(pg-row-compare): `(a, b) = (SELECT ...)` compares the row with every
                     // column. Core's subquery node reads one column. A subquery node that
                     // carries a comparison per column replaces this.
-                    return Err(Error::unsupported(
+                    return Err(Report::unsupported(
                         "the comparison of a row with a subquery is not supported",
-                    ));
+                    )
+                    .into());
                 }
                 if is_row_expr(&rexpr) {
                     let (largs, rargs) = (row_args(lexpr.clone()), row_args(rexpr));
@@ -325,9 +326,7 @@ impl ParseState<'_> {
             // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` compares each field with one
             // column. Core keeps the left side as one value and cannot read a row field by
             // field. A row node that core can read replaces this.
-            return Err(Error::unsupported(
-                "IN of a row with a subquery is not supported",
-            ));
+            return Err(Report::unsupported("IN of a row with a subquery is not supported").into());
         }
         let [comparison] = <[Expr; 1]>::try_from(comparisons)
             .expect("one comparison for a left side that is not a row");
@@ -376,10 +375,11 @@ impl ParseState<'_> {
         let (operator, function, left, right, result, _) =
             op_parts(self.make_op(opname, Some(ltree), rtree)?);
         if result != BOOLOID {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 "IS DISTINCT FROM requires = operator to yield boolean",
-            ));
+            )
+            .into());
         }
         Ok(typed(Typed::DistinctFrom {
             operator,
@@ -398,10 +398,11 @@ impl ParseState<'_> {
         rargs: Vec<Expr>,
     ) -> Result<Expr> {
         if largs.len() != rargs.len() {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 "unequal number of entries in row expressions",
-            ));
+            )
+            .into());
         }
         let mut result: Option<Expr> = None;
         for (larg, rarg) in largs.into_iter().zip(rargs) {
@@ -449,13 +450,14 @@ impl ParseState<'_> {
     ) -> Result<(Vec<Expr>, Option<CompareType>)> {
         let nopers = largs.len();
         if nopers != rargs.len() {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 "unequal number of entries in row expressions",
-            ));
+            )
+            .into());
         }
         if nopers == 0 {
-            return Err(Error::unsupported("cannot compare rows of zero length"));
+            return Err(Report::unsupported("cannot compare rows of zero length").into());
         }
         let mut opexprs = Vec::with_capacity(nopers);
         for (larg, rarg) in largs.into_iter().zip(rargs) {
@@ -464,19 +466,21 @@ impl ParseState<'_> {
                 unreachable!("make_op makes an operator node");
             };
             if result.0 != BOOLOID {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_DATATYPE_MISMATCH,
                     format!(
                         "row comparison operator must yield type boolean, not type {}",
                         self.format_type_be(result.0)?
                     ),
-                ));
+                )
+                .into());
             }
             if expression_returns_set(&cmp) {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_DATATYPE_MISMATCH,
                     "row comparison operator must not return a set",
-                ));
+                )
+                .into());
             }
             opexprs.push(cmp);
         }
@@ -499,13 +503,12 @@ impl ParseState<'_> {
             });
         }
         let Some(cmptype) = cmptypes.unwrap_or_default().into_iter().min() else {
-            return Err(Error::unsupported(format!(
+            return Err(Report::unsupported(format!(
                 "could not determine interpretation of row comparison operator {}",
                 opname.name
             ))
-            .with_hint(
-                "Row comparison operators must be associated with btree operator families.",
-            ));
+            .hint("Row comparison operators must be associated with btree operator families.")
+            .into());
         };
         Ok((opexprs, Some(cmptype)))
     }
@@ -547,10 +550,11 @@ impl ParseState<'_> {
         let (operator, function, left, right, result, _) =
             op_parts(self.make_op(&opname, Some(lexpr), rexpr)?);
         if result != BOOLOID {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 "NULLIF requires = operator to yield boolean",
-            ));
+            )
+            .into());
         }
         let result = dialect_type(self.expr_type(&left)?, self.expr_typmod(&left)?);
         Ok(typed(Typed::NullIf {
@@ -862,13 +866,12 @@ impl ParseState<'_> {
             coerce_hard = true;
         } else {
             if newelems.is_empty() {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_INDETERMINATE_DATATYPE,
                     "cannot determine type of empty array",
                 )
-                .with_hint(
-                    "Explicitly cast to the desired type, for example ARRAY[]::integer[].",
-                ));
+                .hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].")
+                .into());
             }
             let mut types = Vec::with_capacity(newelems.len());
             for newe in &newelems {
@@ -879,13 +882,14 @@ impl ParseState<'_> {
                 array_type = coerce_type;
                 element_type = self.get_element_type(array_type);
                 if !oid_is_valid(element_type) {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_UNDEFINED_OBJECT,
                         format!(
                             "could not find element type for data type {}",
                             self.format_type_be(array_type)?
                         ),
-                    ));
+                    )
+                    .into());
                 }
             } else {
                 element_type = coerce_type;
@@ -911,14 +915,15 @@ impl ParseState<'_> {
                 )? {
                     Some(newe) => newe,
                     None => {
-                        return Err(Error::new(
+                        return Err(Report::new(
                             errcodes::ERRCODE_CANNOT_COERCE,
                             format!(
                                 "cannot cast type {} to {}",
                                 self.format_type_be(etype)?,
                                 self.format_type_be(coerce_type)?
                             ),
-                        ))
+                        )
+                        .into())
                     }
                 }
             } else {
@@ -956,13 +961,14 @@ impl ParseState<'_> {
         let (minmaxtype, args) = self.coerce_to_common(funcname, args)?;
         let cmp_proc = self.lookup_type_cache(minmaxtype)?.cmp_proc;
         if !oid_is_valid(cmp_proc) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify a comparison function for type {}",
                     self.format_type_be(minmaxtype)?
                 ),
-            ));
+            )
+            .into());
         }
         self.require_implementation(cmp_proc)?;
         Ok(typed(Typed::MinMax {
@@ -1009,14 +1015,15 @@ impl ParseState<'_> {
             CoercionForm::ExplicitCast,
         )? {
             Some(result) => Ok(result),
-            None => Err(Error::new(
+            None => Err(Report::new(
                 errcodes::ERRCODE_CANNOT_COERCE,
                 format!(
                     "cannot cast type {} to {}",
                     self.format_type_be(input_type)?,
                     self.format_type_be(target_type)?
                 ),
-            )),
+            )
+            .into()),
         }
     }
 
@@ -1025,13 +1032,14 @@ impl ParseState<'_> {
         let argtype = self.expr_type(&arg)?;
         // An untyped constant becomes a string, so it accepts COLLATE too.
         if !self.type_is_collatable(argtype) && argtype != UNKNOWNOID {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "collations are not supported by type {}",
                     self.format_type_be(argtype)?
                 ),
-            ));
+            )
+            .into());
         }
         // FIXME(pg-search-path): hand-codes a collation name with no schema. In `x COLLATE s.c`,
         // the AST keeps only `c`. A schema in the AST's COLLATE node replaces this search.
@@ -1073,16 +1081,18 @@ impl ParseState<'_> {
             })
             .collect();
         if left_list.len() < right_list.len() {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 "subquery has too many columns",
-            ));
+            )
+            .into());
         }
         if left_list.len() > right_list.len() {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 "subquery has too few columns",
-            ));
+            )
+            .into());
         }
         let (mut comparisons, _) =
             self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
@@ -1117,13 +1127,14 @@ fn transform_sql_value_function(
             // anytime_typmod_check and anytimestamp_typmod_check.
             let name = if is_time { "TIME" } else { "TIMESTAMP" };
             if typmod < 0 {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                     format!(
                         "{name}({typmod}){} precision must not be negative",
                         if istz { " WITH TIME ZONE" } else { "" }
                     ),
-                ));
+                )
+                .into());
             }
             // PostgreSQL warns here, as for `CURRENT_TIME(7)`. The typer cannot emit a warning.
             typmod.min(MAX_TIME_PRECISION)
@@ -1215,10 +1226,10 @@ fn contain_vars_of_level(expr: &Expr) -> bool {
     found
 }
 
-fn row_compare_unsupported() -> Error {
+fn row_compare_unsupported() -> LimboError {
     // FIXME(pg-row-compare): `(a, b) < (1, 2)` compares field by field (make_row_comparison_op).
     // Core has no node for this comparison. A typed RowCompareExpr node replaces this refusal.
-    Error::unsupported("row comparisons with <, <=, > and >= are not supported")
+    Report::unsupported("row comparisons with <, <=, > and >= are not supported").into()
 }
 
 /// Returns the value of a non-NULL boolean constant.

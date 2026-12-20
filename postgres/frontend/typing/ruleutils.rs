@@ -6,14 +6,15 @@
 
 use turso_pg_catalog::PG_CATALOG_NAMESPACE;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{quote_qualified_identifier, ANYOID};
 use crate::functions::quote::quote_identifier;
 use crate::typing::catalog::Oid;
-use crate::typing::error::{Error, Result};
 use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{lookup_collation, QualifiedName};
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
+use turso_core::Result;
 
 impl TyperState {
     /// Port of `generate_function_name` for a call without named arguments.
@@ -80,7 +81,7 @@ impl TyperState {
     /// Port of `generate_collation_name`.
     fn generate_collation_name(&self, collid: Oid) -> Result<String> {
         let collform = self.catalog.collation_by_oid(collid).ok_or_else(|| {
-            Error::internal(format!("cache lookup failed for collation {collid}"))
+            Report::internal(format!("cache lookup failed for collation {collid}"))
         })?;
         let nspname =
             if self.collation_is_visible(collid, &collform.collname, collform.collnamespace) {
@@ -113,7 +114,7 @@ impl TyperState {
             .namespace_name(namespace)
             .map(|name| name.into_owned())
             .ok_or_else(|| {
-                Error::internal(format!("cache lookup failed for namespace {namespace}"))
+                Report::internal(format!("cache lookup failed for namespace {namespace}")).into()
             })
     }
 

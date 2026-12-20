@@ -6,10 +6,10 @@
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
 use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{BITOID, INT8OID, NUMERICOID, TYPTYPE_PSEUDO, UNKNOWNOID};
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, TypeRow};
-use crate::typing::error::{Error, Result};
 use crate::typing::namespace::{
     get_collation_oid, lookup_explicit_namespace, type_of_namespace, typename_get_typid,
     QualifiedName,
@@ -17,6 +17,7 @@ use crate::typing::namespace::{
 use crate::typing::nodes::{dialect_type, make_bool_const, make_const_node, make_int4_const};
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
+use turso_core::Result;
 
 /// The oid of `numeric_in`, which reads a constant that does not fit in 64 bits.
 const F_NUMERIC_IN: Oid = 1701;
@@ -42,13 +43,14 @@ impl TyperState {
             None => typcollation,
         };
         if oid_is_valid(result) && !oid_is_valid(typcollation) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "collations are not supported by type {}",
                     self.format_type_be(type_oid)?
                 ),
-            ));
+            )
+            .into());
         }
         Ok(ValueType {
             ty: dialect_type(type_oid, typmod),
@@ -79,10 +81,10 @@ impl TyperState {
         if row.typnamespace != PG_CATALOG_NAMESPACE {
             // FIXME(pg-search-path): a stored definition is read with only pg_catalog on the
             // search path. Writing the schema in `ast::Type::namespace` replaces this refusal.
-            return Err(Error::unsupported(format!(
+            return Err(Report::unsupported(format!(
                 "CREATE TABLE AS of a column of type {}, which is not in pg_catalog, is not supported",
                 self.format_type_be(typid)?
-            )));
+            )).into());
         }
         let size = match typmod {
             ..0 => None,
@@ -92,17 +94,18 @@ impl TyperState {
             collation if collation == self.get_typcollation(typid) => None,
             collation => {
                 let Some(row) = self.catalog.collation_by_oid(collation) else {
-                    return Err(Error::internal(format!(
+                    return Err(Report::internal(format!(
                         "cache lookup failed for collation {collation}"
-                    )));
+                    ))
+                    .into());
                 };
                 if row.collnamespace != PG_CATALOG_NAMESPACE {
                     // FIXME(pg-search-path): a stored definition is read with only pg_catalog
                     // on the search path. A schema in the stored collation name replaces this.
-                    return Err(Error::unsupported(format!(
+                    return Err(Report::unsupported(format!(
                         "CREATE TABLE AS of a column with the collation {}, which is not in pg_catalog, is not supported",
                         row.collname
-                    )));
+                    )).into());
                 }
                 Some(ast::Name::exact(row.collname.into_owned()))
             }
@@ -121,13 +124,14 @@ impl TyperState {
     /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
     fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
         if self.get_typtype(typid) == TYPTYPE_PSEUDO {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
                 format!(
                     "column \"{column}\" has pseudo-type {}",
                     self.format_type_be(typid)?
                 ),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
@@ -138,11 +142,12 @@ impl TyperState {
         let refuse = || {
             // FIXME(pg-catalog): an interval's fields are written with keywords that `ast::Type`
             // cannot hold. `(2)` looks like a precision, but typmodin reads it as the fields.
-            Error::unsupported(format!(
+            Report::unsupported(format!(
                 "CREATE TABLE AS of a column of type {} is not supported",
                 self.format_type_with_typemod(row.oid, typmod)
                     .unwrap_or_else(|error| panic!("the type {} has a row: {error:?}", row.oid))
             ))
+            .into()
         };
         if row.typmodout == INVALID_OID {
             return Err(refuse());
@@ -205,18 +210,20 @@ impl TyperState {
     /// Its errors do not quote the name, unlike `typenameType`.
     pub(super) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
         match self.lookup_type_name(type_name)? {
-            Some((tup, _)) if !tup.typisdefined => Err(Error::new(
+            Some((tup, _)) if !tup.typisdefined => Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 format!(
                     "SQL function cannot accept shell type {}",
                     type_name_to_string(type_name)
                 ),
-            )),
+            )
+            .into()),
             Some((tup, _)) => Ok(tup.oid),
-            None => Err(Error::new(
+            None => Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type {} does not exist", type_name_to_string(type_name)),
-            )),
+            )
+            .into()),
         }
     }
 
@@ -229,19 +236,21 @@ impl TyperState {
     /// Port of `typenameType`. Fails for an unknown name and for a shell type.
     fn typename_type(&self, type_name: &ast::Type) -> Result<(TypeRow, i32)> {
         let Some((tup, typmod)) = self.lookup_type_name(type_name)? else {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type \"{}\" does not exist", type_name_to_string(type_name)),
-            ));
+            )
+            .into());
         };
         if !tup.typisdefined {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!(
                     "type \"{}\" is only a shell",
                     type_name_to_string(type_name)
                 ),
-            ));
+            )
+            .into());
         }
         Ok((tup, typmod))
     }
@@ -289,17 +298,19 @@ impl TyperState {
         };
         let error = match self.lookup_type_oid(typoid, type_name)? {
             Some((tup, typmod)) if tup.typisdefined => return Ok(Ok((tup.oid, typmod))),
-            Some(_) => Error::new(
+            Some(_) => Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!(
                     "type \"{}\" is only a shell",
                     type_name_to_string(type_name)
                 ),
-            ),
-            None => Error::new(
+            )
+            .into(),
+            None => Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type \"{}\" does not exist", type_name_to_string(type_name)),
-            ),
+            )
+            .into(),
         };
         if soft {
             Ok(Err(error))
@@ -333,22 +344,24 @@ impl TyperState {
             Some(TypeSize::TypeSize(first, second)) => vec![first, second],
         };
         if !typ.typisdefined {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 format!(
                     "type modifier cannot be specified for shell type \"{}\"",
                     type_name_to_string(type_name)
                 ),
-            ));
+            )
+            .into());
         }
         if !oid_is_valid(typ.typmodin) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 format!(
                     "type modifier is not allowed for type \"{}\"",
                     type_name_to_string(type_name)
                 ),
-            ));
+            )
+            .into());
         }
         let mut texts: Vec<String> = Vec::with_capacity(modifiers.len());
         for modifier in modifiers {
@@ -357,10 +370,11 @@ impl TyperState {
                 Expr::Literal(Literal::String(text)) => unquote_string(text),
                 Expr::Id(name) | Expr::Name(name) => name.as_str().to_string(),
                 _ => {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_SYNTAX_ERROR,
                         "type modifiers must be simple constants or identifiers",
-                    ))
+                    )
+                    .into())
                 }
             };
             texts.push(text);
@@ -397,9 +411,10 @@ impl TyperState {
             | Literal::CurrentDate
             | Literal::CurrentTime
             | Literal::CurrentTimestamp => {
-                return Err(Error::unsupported(format!(
+                return Err(Report::unsupported(format!(
                     "the constant {literal:?} is not supported"
-                )))
+                ))
+                .into())
             }
         })
     }

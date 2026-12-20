@@ -2,6 +2,7 @@
 
 //! Port of the lookup helpers of lsyscache.c, and of `format_type`.
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     get_type_io_param, is_true_array_type, quote_qualified_identifier, true_array_element,
 };
@@ -13,31 +14,31 @@ use crate::functions::lsyscache::{
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
-use crate::typing::error::{Error, Result};
 use crate::typing::namespace::type_is_visible;
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
+use turso_core::Result;
 
 impl TyperState {
     /// Returns the pg_type row of `typid`, or fails with "cache lookup failed for type".
     pub(super) fn type_row(&self, typid: Oid) -> Result<TypeRow> {
         self.catalog
             .type_by_oid(typid)
-            .ok_or_else(|| Error::internal(format!("cache lookup failed for type {typid}")))
+            .ok_or_else(|| Report::internal(format!("cache lookup failed for type {typid}")).into())
     }
 
     /// Returns the pg_proc row of `funcid`, or fails with "cache lookup failed for function".
     pub(super) fn proc_row(&self, funcid: Oid) -> Result<ProcRow> {
-        self.catalog
-            .proc_by_oid(funcid)
-            .ok_or_else(|| Error::internal(format!("cache lookup failed for function {funcid}")))
+        self.catalog.proc_by_oid(funcid).ok_or_else(|| {
+            Report::internal(format!("cache lookup failed for function {funcid}")).into()
+        })
     }
 
     /// Returns the pg_operator row of `opno`, or fails with "cache lookup failed for operator".
     pub(super) fn operator_row(&self, opno: Oid) -> Result<OperatorRow> {
-        self.catalog
-            .operator_by_oid(opno)
-            .ok_or_else(|| Error::internal(format!("cache lookup failed for operator {opno}")))
+        self.catalog.operator_by_oid(opno).ok_or_else(|| {
+            Report::internal(format!("cache lookup failed for operator {opno}")).into()
+        })
     }
 
     /// `get_commutator`: the commutator of the operator `opno`, else 0.
@@ -327,7 +328,7 @@ impl TyperState {
                         self.catalog
                             .namespace_name(typeform.typnamespace)
                             .ok_or_else(|| {
-                                Error::internal(format!(
+                                Report::internal(format!(
                                     "cache lookup failed for namespace {}",
                                     typeform.typnamespace
                                 ))

@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use super::common::T;
 use crate::typing::{
-    Builtins, Catalog, Environment, ForeignKeyOperators, Oid, Result, SearchPath, TypeRow,
-    TyperState,
+    Builtins, Catalog, Environment, ForeignKeyOperators, Oid, SearchPath, TypeRow, TyperState,
 };
+use turso_core::Result;
 
 const INT4: Oid = 23;
 const INT8: Oid = 20;

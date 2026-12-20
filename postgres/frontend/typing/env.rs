@@ -3,7 +3,7 @@
 use turso_ast::Datum;
 
 use crate::typing::catalog::Oid;
-use crate::typing::error::Result;
+use turso_core::Result;
 
 /// The functions that the typer runs while it types a statement.
 /// Example: `'12'::int4` runs `int4in` on the text `12`.

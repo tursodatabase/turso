@@ -10,6 +10,7 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{ANYOID, RECORDOID, TEXTOID, UNKNOWNOID};
 use crate::functions::regproc::FUNC_MAX_ARGS;
 use crate::functions::ruleutils::{PROKIND_AGGREGATE, PROKIND_PROCEDURE};
@@ -17,11 +18,11 @@ use crate::functions::session::split_constant_list;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::{CoercionContext, CoercionPath};
-use crate::typing::error::{Error, Result};
 use crate::typing::namespace::{funcname_get_candidates, Candidate, QualifiedName};
 use crate::typing::nodes::{dialect_type, is_const, is_param, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{ParseState, TyperState};
+use turso_core::{LimboError, Result};
 
 /// Port of `FuncDetailCode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,7 +409,7 @@ impl TyperState {
     /// Port of `resolve_aggregate_transtype`.
     fn resolve_aggregate_transtype(&self, aggfuncid: Oid, input_types: &[Oid]) -> Result<Oid> {
         let aggform = self.catalog.aggregate(aggfuncid).ok_or_else(|| {
-            Error::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
+            Report::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
         })?;
         let mut aggtranstype = aggform.aggtranstype;
         if is_polymorphic_type(aggtranstype) {
@@ -448,11 +449,12 @@ fn keep_best(
     Ok(best)
 }
 
-fn too_many_arguments() -> Error {
-    Error::new(
+fn too_many_arguments() -> LimboError {
+    Report::new(
         errcodes::ERRCODE_TOO_MANY_ARGUMENTS,
         format!("cannot pass more than {FUNC_MAX_ARGS} arguments to a function"),
     )
+    .into()
 }
 
 /// The parts of a call that `ParseFuncOrColumn` reads.
@@ -640,10 +642,10 @@ impl ParseState<'_> {
                     .iter()
                     .any(|sorted| !fargs.iter().any(|arg| *arg == *sorted.expr))
                 {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
                         "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
-                    ));
+                    ).into());
                 }
                 for arg in &mut fargs {
                     self.add_distinct_aggregate_argument(arg)?;
@@ -733,12 +735,17 @@ impl ParseState<'_> {
         )?;
         let fdresult = detail.code;
         let signature = self.func_signature_string(funcname_text, &actual_arg_types)?;
-        let wrong_object =
-            |message: String| Error::new(errcodes::ERRCODE_WRONG_OBJECT_TYPE, message);
+        let wrong_object = |message: String| -> LimboError {
+            Report::new(errcodes::ERRCODE_WRONG_OBJECT_TYPE, message).into()
+        };
 
         if fdresult == FuncDetailCode::Procedure {
-            return Err(wrong_object(format!("{signature} is a procedure"))
-                .with_hint("To call a procedure, use CALL."));
+            return Err(Report::new(
+                errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+                format!("{signature} is a procedure"),
+            )
+            .hint("To call a procedure, use CALL.")
+            .into());
         }
 
         if matches!(fdresult, FuncDetailCode::Normal | FuncDetailCode::Coercion) {
@@ -780,7 +787,7 @@ impl ParseState<'_> {
             FuncDetailCode::Procedure => unreachable!("a procedure failed above"),
             FuncDetailCode::Aggregate => {
                 let class_form = self.catalog.aggregate(detail.funcid).ok_or_else(|| {
-                    Error::internal(format!(
+                    Report::internal(format!(
                         "cache lookup failed for aggregate {}",
                         detail.funcid
                     ))
@@ -794,9 +801,10 @@ impl ParseState<'_> {
                         )));
                     }
                     if over {
-                        return Err(Error::unsupported(format!(
+                        return Err(Report::unsupported(format!(
                             "OVER is not supported for ordered-set aggregate {funcname}"
-                        )));
+                        ))
+                        .into());
                     }
                     assert!(
                         !agg_distinct,
@@ -805,11 +813,12 @@ impl ParseState<'_> {
                     let num_aggregated_args = agg_order_len;
                     let num_direct_args = nargs - num_aggregated_args;
                     let not_exist = |hint: String| {
-                        Error::new(
+                        Report::new(
                             errcodes::ERRCODE_UNDEFINED_FUNCTION,
                             format!("function {signature} does not exist"),
                         )
-                        .with_hint(hint)
+                        .hint(hint)
+                        .into()
                     };
                     let plural = if cat_direct_args == 1 {
                         "argument"
@@ -891,22 +900,24 @@ impl ParseState<'_> {
                 });
             }
             FuncDetailCode::Multiple => {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_AMBIGUOUS_FUNCTION,
                     format!("function {signature} is not unique"),
                 )
-                .with_hint(
+                .hint(
                     "Could not choose a best candidate function. \
                      You might need to add explicit type casts.",
-                ));
+                )
+                .into());
             }
             FuncDetailCode::NotFound => {
                 if could_be_projection {
                     // FIXME(pg-composite): selecting a column needs pg_attribute and a
                     // FieldSelect node. The typer has neither.
-                    return Err(Error::unsupported(format!(
+                    return Err(Report::unsupported(format!(
                         "the selection of a column with the call {signature} is not supported"
-                    )));
+                    ))
+                    .into());
                 }
                 let hint = if agg_order_len > 1 && !agg_within_group {
                     "No aggregate function matches the given name and argument types. \
@@ -916,11 +927,12 @@ impl ParseState<'_> {
                     "No function matches the given name and argument types. \
                      You might need to add explicit type casts."
                 };
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_UNDEFINED_FUNCTION,
                     format!("function {signature} does not exist"),
                 )
-                .with_hint(hint));
+                .hint(hint)
+                .into());
             }
         }
 
@@ -977,9 +989,9 @@ impl ParseState<'_> {
                 // its default, and its planner adds the default (expand_function_arguments).
                 // A port of both replaces this.
                 // No pg_catalog function has such a default, and no aggregate has defaults.
-                return Err(Error::unsupported(format!(
+                return Err(Report::unsupported(format!(
                     "the call {signature}, which uses the default of a polymorphic argument, is not supported"
-                )));
+                )).into());
             }
             fargs.extend(defaults);
         }
@@ -998,10 +1010,11 @@ impl ParseState<'_> {
                 )));
             }
             if detail.retset {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                     "aggregates cannot return sets",
-                ));
+                )
+                .into());
             }
             CallKind::Aggregate
         } else {
@@ -1009,9 +1022,10 @@ impl ParseState<'_> {
             assert!(!agg_within_group, "a window function has no WITHIN GROUP");
             let winagg = fdresult == FuncDetailCode::Aggregate;
             if agg_distinct {
-                return Err(Error::unsupported(
+                return Err(Report::unsupported(
                     "DISTINCT is not implemented for window functions",
-                ));
+                )
+                .into());
             }
             if winagg && fargs.is_empty() && !agg_star {
                 return Err(wrong_object(format!(
@@ -1019,20 +1033,23 @@ impl ParseState<'_> {
                 )));
             }
             if agg_order_len != 0 {
-                return Err(Error::unsupported(
+                return Err(Report::unsupported(
                     "aggregate ORDER BY is not implemented for window functions",
-                ));
+                )
+                .into());
             }
             if !winagg && agg_filter {
-                return Err(Error::unsupported(
+                return Err(Report::unsupported(
                     "FILTER is not implemented for non-aggregate window functions",
-                ));
+                )
+                .into());
             }
             if detail.retset {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                     "window functions cannot return sets",
-                ));
+                )
+                .into());
             }
             CallKind::Window
         };
@@ -1125,14 +1142,15 @@ impl ParseState<'_> {
         }
         let operators = self.get_sort_group_operators(restype, false, true, false)?;
         if !oid_is_valid(operators.lt_opr) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify an ordering operator for type {}",
                     self.format_type_be(restype)?
                 ),
             )
-            .with_detail("Aggregates with DISTINCT must be able to sort their inputs."));
+            .detail("Aggregates with DISTINCT must be able to sort their inputs.")
+            .into());
         }
         Ok(())
     }
@@ -1143,11 +1161,12 @@ impl ParseState<'_> {
     // replaces this. All pg_catalog defaults are constants.
     fn function_defaults(&mut self, funcid: Oid, ndargs: usize) -> Result<Vec<Expr>> {
         let pform = self.proc_row(funcid)?;
-        let unsupported = |typer: &TyperState| -> Result<Error> {
-            Ok(Error::unsupported(format!(
+        let unsupported = |typer: &TyperState| -> Result<LimboError> {
+            Ok(Report::unsupported(format!(
                 "the default arguments of function {} are not supported",
                 typer.func_signature_string(&pform.proname, &pform.proargtypes)?
-            )))
+            ))
+            .into())
         };
         let text = pform
             .proargdefaults
@@ -1157,7 +1176,7 @@ impl ParseState<'_> {
             return Err(unsupported(self)?);
         };
         if literals.len() != pform.pronargdefaults || ndargs > literals.len() {
-            return Err(Error::internal("not enough default arguments"));
+            return Err(Report::internal("not enough default arguments").into());
         }
         let first_default_arg = pform.proargtypes.len() - literals.len();
         let ndelete = literals.len() - ndargs;

@@ -7,15 +7,16 @@ use turso_ast::{CoercionForm, CollationId, Expr, SubscriptIndex, TypeId, Typed};
 use turso_pg_catalog::errcodes;
 
 use crate::functions::arrayutils::MAXDIM;
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     F_ARRAY_SUBSCRIPT_HANDLER, INT2VECTOROID, INT4OID, OIDVECTOROID,
 };
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
-use crate::typing::error::{Error, Result};
 use crate::typing::nodes::{dialect_type, make_int4_const, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
+use turso_core::{LimboError, Result};
 
 impl ParseState<'_> {
     /// Port of `transformContainerSubscripts` when the container is not an assignment target.
@@ -42,15 +43,16 @@ impl ParseState<'_> {
             // FIXME(pg-subscript): jsonb_subscript_transform makes each subscript int4 or text,
             // and the fetch calls jsonb_get_element. A port of both replaces this refusal.
             F_JSONB_SUBSCRIPT_HANDLER => {
-                return Err(Error::unsupported("subscripts of jsonb are not supported"))
+                return Err(Report::unsupported("subscripts of jsonb are not supported").into())
             }
             // FIXME(pg-subscript): PostgreSQL calls the type's typsubscript handler to type the
             // subscripts. Core cannot call a C handler. A port of the handler replaces this.
             _ => {
-                return Err(Error::unsupported(format!(
+                return Err(Report::unsupported(format!(
                     "subscripts of type {} are not supported",
                     self.format_type_be(container_type)?
-                )))
+                ))
+                .into())
             }
         };
         // array_subscript_handler returns no type for a type with no typelem.
@@ -121,13 +123,14 @@ impl ParseState<'_> {
             upper_indexpr.push(upper);
         }
         if upper_indexpr.len() > MAXDIM {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 format!(
                     "number of array dimensions ({}) exceeds the maximum allowed ({MAXDIM})",
                     upper_indexpr.len()
                 ),
-            ));
+            )
+            .into());
         }
         let result_type = if is_slice {
             container_type
@@ -150,10 +153,11 @@ impl ParseState<'_> {
             CoercionForm::ImplicitCast,
         )?
         .ok_or_else(|| {
-            Error::new(
+            Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 "array subscript must have type integer",
             )
+            .into()
         })
     }
 }
@@ -161,9 +165,10 @@ impl ParseState<'_> {
 /// One bound per subscript. None for a bound that a slice leaves out.
 type Bounds = Vec<Option<Expr>>;
 
-fn cannot_subscript(type_name: &str) -> Error {
-    Error::new(
+fn cannot_subscript(type_name: &str) -> LimboError {
+    Report::new(
         errcodes::ERRCODE_DATATYPE_MISMATCH,
         format!("cannot subscript type {type_name} because it does not support subscripting"),
     )
+    .into()
 }

@@ -12,13 +12,14 @@ use std::sync::Arc;
 use turso_ast::{CollationId, ColumnTypes, Expr, Parameter, ParameterKind, Typed};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::UNKNOWNOID;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Catalog, Oid};
 use crate::typing::env::Environment;
-use crate::typing::error::{Error, Result};
 use crate::typing::namespace::SearchPath;
 use crate::typing::nodes::{self, dialect_type, typed};
+use turso_core::{LimboError, Result};
 
 /// Types expressions by PostgreSQL's parse analysis rules.
 #[derive(Clone)]
@@ -134,17 +135,18 @@ impl ParseState<'_> {
         if let ParameterKind::CallerColumn { .. } = parameter.kind {
             // FIXME(pg-triggers): NEW and OLD columns of a trigger have no type here. A typing
             // context that has the caller column's type replaces this.
-            return Err(Error::unsupported(
-                "a column of the row of a trigger is not supported",
-            ));
+            return Err(
+                Report::unsupported("a column of the row of a trigger is not supported").into(),
+            );
         }
         let paramno = parameter.index.get() as usize;
         // MaxAllocSize / sizeof(Oid).
         if paramno > 0x3fff_ffff / 4 {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_PARAMETER,
                 format!("there is no parameter ${paramno}"),
-            ));
+            )
+            .into());
         }
         // The Parse message and PREPARE give only a type oid, so there is no typmod.
         // A declared unknown is no declaration, as in PostgreSQL: the first use decides.
@@ -188,24 +190,26 @@ impl ParseState<'_> {
         };
         let paramno = parameter.index.get() as usize;
         if paramno > self.params.types.len() {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_PARAMETER,
                 format!("there is no parameter ${paramno}"),
-            ));
+            )
+            .into());
         }
         let known = self.params.types[paramno - 1];
         if known == UNKNOWNOID {
             self.params.types[paramno - 1] = target_type_id;
         } else if known != target_type_id {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_AMBIGUOUS_PARAMETER,
                 format!("inconsistent types deduced for parameter ${paramno}"),
             )
-            .with_detail(format!(
+            .detail(format!(
                 "{} versus {}",
                 self.format_type_be(known)?,
                 self.format_type_be(target_type_id)?
-            )));
+            ))
+            .into());
         }
         // The typmod stays -1, so a length conversion still runs.
         Ok(typed(Typed::Param {
@@ -228,21 +232,23 @@ impl TyperState {
             return Ok(());
         }
         let procform = self.proc_row(funcid)?;
-        Err(Error::unsupported(format!(
+        Err(Report::unsupported(format!(
             "function {} is not supported",
             self.func_signature_string(&procform.proname, &procform.proargtypes)?
-        )))
+        ))
+        .into())
     }
 
     /// The error of an element type that has no array type, for a polymorphic or ARRAY result.
-    pub(super) fn no_array_type(&self, element: Oid) -> Result<Error> {
-        Ok(Error::new(
+    pub(super) fn no_array_type(&self, element: Oid) -> Result<LimboError> {
+        Ok(Report::new(
             errcodes::ERRCODE_UNDEFINED_OBJECT,
             format!(
                 "could not find array type for data type {}",
                 self.format_type_be(element)?
             ),
-        ))
+        )
+        .into())
     }
 
     /// Port of `func_signature_string` without argument names: `name(type, type)`.

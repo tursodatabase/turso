@@ -8,14 +8,15 @@
 use turso_ast::{CoercionForm, CollationId, Expr, Operator, SubqueryType, Typed, UnaryOperator};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
-use crate::typing::error::{Error, Result};
 use crate::typing::namespace::get_collation_name;
 use crate::typing::nodes::{self, apply_relabel_type, as_typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{ParseState, TyperState};
+use turso_core::{LimboError, Result};
 
 /// Port of `CollateStrength`. Ordered as in PostgreSQL: a stronger state wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,14 +88,15 @@ impl CollationState {
                 }
                 CollateStrength::Explicit => {
                     if collation != self.collation {
-                        return Err(Error::new(
+                        return Err(Report::new(
                             errcodes::ERRCODE_COLLATION_MISMATCH,
                             format!(
                                 "collation mismatch between explicit collations \"{}\" and \"{}\"",
                                 get_collation_name(&*typer.catalog, self.collation),
                                 get_collation_name(&*typer.catalog, collation)
                             ),
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -102,8 +104,8 @@ impl CollationState {
         Ok(())
     }
 
-    fn implicit_mismatch(&self, typer: &TyperState) -> Error {
-        Error::new(
+    fn implicit_mismatch(&self, typer: &TyperState) -> LimboError {
+        Report::new(
             errcodes::ERRCODE_COLLATION_MISMATCH,
             format!(
                 "collation mismatch between implicit collations \"{}\" and \"{}\"",
@@ -111,9 +113,9 @@ impl CollationState {
                 get_collation_name(&*typer.catalog, self.collation2)
             ),
         )
-        .with_hint(
+        .hint(
             "You can choose the collation by applying the COLLATE clause to one or both expressions.",
-        )
+        ).into()
     }
 
     /// Returns the collation, as the end of `select_common_collation` does. On a conflict it
@@ -277,7 +279,7 @@ impl ParseState<'_> {
                         self.catalog
                             .aggregate(function.0)
                             .ok_or_else(|| {
-                                Error::internal(format!(
+                                Report::internal(format!(
                                     "cache lookup failed for aggregate {}",
                                     function.0
                                 ))

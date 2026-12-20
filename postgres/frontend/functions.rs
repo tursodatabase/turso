@@ -3177,7 +3177,7 @@ fn validate_json_braces(s: &str) -> bool {
 
 mod call;
 mod datum;
-mod error;
+pub(crate) mod error;
 mod numutils;
 pub(crate) mod session;
 

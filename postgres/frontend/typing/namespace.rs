@@ -5,11 +5,12 @@
 
 use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
+use crate::functions::error::Report;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Catalog, Oid};
 use crate::typing::env::Environment;
-use crate::typing::error::{Error, Result};
 use crate::typing::oids::{oid_is_valid, DATABASE_ENCODING, DATABASE_ENCODING_NAME};
+use turso_core::Result;
 
 /// The schemas to search for an unqualified name, in order (`activeSearchPath`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,16 +84,17 @@ pub(super) fn lookup_explicit_namespace(
     name: &str,
 ) -> Result<Oid> {
     let namespace_id = catalog.namespace_by_name(name).ok_or_else(|| {
-        Error::new(
+        Report::new(
             errcodes::ERRCODE_INVALID_SCHEMA_NAME,
             format!("schema \"{name}\" does not exist"),
         )
     })?;
     if !env.has_namespace_usage(namespace_id) {
-        return Err(Error::new(
+        return Err(Report::new(
             errcodes::ERRCODE_INSUFFICIENT_PRIVILEGE,
             format!("permission denied for schema {name}"),
-        ));
+        )
+        .into());
     }
     Ok(namespace_id)
 }
@@ -416,9 +418,10 @@ pub(super) fn type_of_namespace(
     if catalog.relation_lacks_row_type(typname, namespace)
         || array_of.is_some_and(|relname| catalog.relation_lacks_row_type(relname, namespace))
     {
-        return Err(Error::unsupported(format!(
+        return Err(Report::unsupported(format!(
             "the row type of the relation \"{typname}\" is not supported"
-        )));
+        ))
+        .into());
     }
     Ok(None)
 }
@@ -431,7 +434,7 @@ pub(super) fn type_is_visible(
 ) -> Result<bool> {
     let typform = catalog
         .type_by_oid(typid)
-        .ok_or_else(|| Error::internal(format!("cache lookup failed for type {typid}")))?;
+        .ok_or_else(|| Report::internal(format!("cache lookup failed for type {typid}")))?;
     for namespace_id in path.schemas() {
         if *namespace_id == typform.typnamespace {
             return Ok(true);
@@ -470,10 +473,11 @@ pub(super) fn get_collation_oid(
             }
         }
     }
-    Err(Error::new(
+    Err(Report::new(
         errcodes::ERRCODE_UNDEFINED_OBJECT,
         format!("collation \"{name}\" for encoding \"{DATABASE_ENCODING_NAME}\" does not exist"),
-    ))
+    )
+    .into())
 }
 
 /// Port of `lookup_collation`. ICU collations work, because every Turso database is UTF8.

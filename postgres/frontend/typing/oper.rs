@@ -6,10 +6,10 @@
 use turso_ast::{CollationId, Expr, FunctionId, OperatorId, OperatorName, TypeId, Typed};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{BOOLOID, UNKNOWNOID};
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow};
-use crate::typing::error::{Error, Result};
 use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{
     lookup_explicit_namespace, opername_get_candidates, opername_get_oprid, Candidate,
@@ -18,6 +18,7 @@ use crate::typing::namespace::{
 use crate::typing::nodes::typed;
 use crate::typing::oids::*;
 use crate::typing::typer::{ParseState, TyperState};
+use turso_core::{LimboError, Result};
 
 impl TyperState {
     /// Port of `binary_oper_exact`. An untyped operand takes the other operand's type.
@@ -170,17 +171,18 @@ impl TyperState {
         arg1: Oid,
         arg2: Oid,
         fdresult: FuncDetailCode,
-    ) -> Result<Error> {
+    ) -> Result<LimboError> {
         let signature = self.op_signature_string(op, arg1, arg2)?;
         Ok(if fdresult == FuncDetailCode::Multiple {
-            Error::new(
+            Report::new(
                 errcodes::ERRCODE_AMBIGUOUS_FUNCTION,
                 format!("operator is not unique: {signature}"),
             )
-            .with_hint(
+            .hint(
                 "Could not choose a best candidate operator. \
                  You might need to add explicit type casts.",
             )
+            .into()
         } else {
             let hint = if !oid_is_valid(arg1) || !oid_is_valid(arg2) {
                 "No operator matches the given name and argument type. \
@@ -189,11 +191,12 @@ impl TyperState {
                 "No operator matches the given name and argument types. \
                  You might need to add explicit type casts."
             };
-            Error::new(
+            Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!("operator does not exist: {signature}"),
             )
-            .with_hint(hint)
+            .hint(hint)
+            .into()
         })
     }
 
@@ -202,14 +205,15 @@ impl TyperState {
         &self,
         opname: QualifiedName<'_>,
         opform: &OperatorRow,
-    ) -> Result<Error> {
-        Ok(Error::new(
+    ) -> Result<LimboError> {
+        Ok(Report::new(
             errcodes::ERRCODE_UNDEFINED_FUNCTION,
             format!(
                 "operator is only a shell: {}",
                 self.op_signature_string(opname, opform.oprleft, opform.oprright)?
             ),
-        ))
+        )
+        .into())
     }
 }
 
@@ -253,9 +257,9 @@ impl ParseState<'_> {
             // FIXME(pg-srf): PostgreSQL sets opretset on the OpExpr. The typed operator node
             // cannot return a set. A typed node for a set-returning call replaces this.
             // No pg_catalog operator returns a set.
-            return Err(Error::unsupported(
-                "an operator that returns a set is not supported",
-            ));
+            return Err(
+                Report::unsupported("an operator that returns a set is not supported").into(),
+            );
         }
         self.require_implementation(tup.oprcode)?;
         Ok(typed(Typed::Op {
@@ -285,10 +289,11 @@ impl ParseState<'_> {
         } else {
             let rtype_id = self.get_base_element_type(atype_id);
             if !oid_is_valid(rtype_id) {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_WRONG_OBJECT_TYPE,
                     "op ANY/ALL (array) requires array on right side",
-                ));
+                )
+                .into());
             }
             rtype_id
         };
@@ -307,16 +312,18 @@ impl ParseState<'_> {
             tup.oprresult,
         )?;
         if rettype != BOOLOID {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_WRONG_OBJECT_TYPE,
                 "op ANY/ALL (array) requires operator to yield boolean",
-            ));
+            )
+            .into());
         }
         if self.get_func_retset(tup.oprcode)? {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_WRONG_OBJECT_TYPE,
                 "op ANY/ALL (array) requires operator not to return a set",
-            ));
+            )
+            .into());
         }
         let res_atype_id = if is_polymorphic_type(declared_arg_types[1]) {
             atype_id

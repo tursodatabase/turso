@@ -3,14 +3,15 @@
 
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLERANGEOID, ANYMULTIRANGEOID, ANYRANGEOID, RECORDOID,
     TYPTYPE_PSEUDO,
 };
 use crate::typing::catalog::Oid;
-use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
+use turso_core::Result;
 
 impl TyperState {
     /// The checks of `ProcedureCreate` on a new function's types. They run before the
@@ -21,20 +22,20 @@ impl TyperState {
         argument_types: &[Oid],
     ) -> Result<()> {
         if let Some(detail) = self.check_valid_polymorphic_signature(return_type, argument_types)? {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 "cannot determine result data type",
             )
-            .with_detail(detail));
+            .detail(detail)
+            .into());
         }
         if return_type == INTERNALOID && !argument_types.contains(&INTERNALOID) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 "unsafe use of pseudo-type \"internal\"",
             )
-            .with_detail(
-                "A result of type internal requires at least one input of type internal.",
-            ));
+            .detail("A result of type internal requires at least one input of type internal.")
+            .into());
         }
         Ok(())
     }
@@ -51,25 +52,27 @@ impl TyperState {
             && return_type != VOIDOID
             && !is_polymorphic_type(return_type)
         {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 format!(
                     "SQL functions cannot return type {}",
                     self.format_type_be(return_type)?
                 ),
-            ));
+            )
+            .into());
         }
         let mut has_polymorphic_argument = false;
         for &argument_type in argument_types {
             if self.get_typtype(argument_type) == TYPTYPE_PSEUDO {
                 if !is_polymorphic_type(argument_type) {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                         format!(
                             "SQL functions cannot have arguments of type {}",
                             self.format_type_be(argument_type)?
                         ),
-                    ));
+                    )
+                    .into());
                 }
                 has_polymorphic_argument = true;
             }

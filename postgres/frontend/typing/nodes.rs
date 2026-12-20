@@ -8,11 +8,12 @@ use turso_ast::{
     SubqueryType, TypeId, TypeMod, Typed, UnaryOperator,
 };
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{BOOLOID, INT4OID, NAMEOID};
 use crate::functions::pg_locale::C_COLLATION_OID;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
-use crate::typing::error::{Error, Result};
+use turso_core::{LimboError, Result};
 
 /// Wraps a typed node as an expression.
 pub(super) fn typed(node: Typed) -> Expr {
@@ -75,19 +76,19 @@ pub(super) fn is_param(expr: &Expr) -> bool {
 }
 
 /// The `exprType` error for a node that has no type.
-pub(super) fn unrecognized(expr: &Expr) -> Error {
+pub(super) fn unrecognized(expr: &Expr) -> LimboError {
     // FIXME(pg-typed-call): window and set-returning calls have no typed node. They stay
     // core's untyped call nodes. A typed node for these calls would replace this 0A000 error.
     if matches!(
         expr,
         Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
     ) {
-        return Error::unsupported(
+        return Report::unsupported(
             "a window function call or a set-returning function call is not supported in this place",
-        );
+        ).into();
     }
     let name: &'static str = expr.into();
-    Error::unsupported(format!("the expression {name} is not supported"))
+    Report::unsupported(format!("the expression {name} is not supported")).into()
 }
 
 /// Port of `expression_returns_set`.

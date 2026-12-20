@@ -2073,12 +2073,14 @@ fn refusals() {
         let error = t
             .typer_only(expr)
             .expect_err("the typer refuses the expression");
+        let error = dialect_error(&error);
         assert_eq!(
             error.code,
             errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "{error}"
+            "{}",
+            error.message
         );
-        error.message
+        error.message.clone()
     };
     assert_eq!(
         refused(op(
@@ -2095,6 +2097,7 @@ fn refusals() {
     let error = t
         .typer_only_sublink(row(vec![col("i4"), col("t")]), &["i8", "vc"])
         .expect_err("the typer refuses a row on the left of IN (subquery)");
+    let error = dialect_error(&error);
     assert_eq!(
         (error.code, error.message.as_str()),
         (
@@ -2592,7 +2595,7 @@ fn catalog_lookups() {
     );
     // PostgreSQL casts to the polymorphic type anyarray here, which the typer cannot do.
     assert_eq!(
-        typer.foreign_key_cast_type(2277).unwrap_err().code,
+        dialect_error(&typer.foreign_key_cast_type(2277).unwrap_err()).code,
         errcodes::ERRCODE_FEATURE_NOT_SUPPORTED
     );
     // The server's default search_path, "$user", public, gives pg_catalog and public.

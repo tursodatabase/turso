@@ -9,15 +9,16 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     CSTRINGOID, INT8OID, RECORDARRAYOID, RECORDOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
     TYPTYPE_PSEUDO,
 };
 use crate::typing::catalog::{Oid, ProcRow};
-use crate::typing::error::{Error, Result};
 use crate::typing::nodes::{as_typed, dialect_type};
 use crate::typing::oids::*;
 use crate::typing::typer::StatementTyperState;
+use turso_core::Result;
 
 /// The argument modes (OUT, INOUT, TABLE) whose arguments are result columns.
 const OUTPUT_ARGUMENT_MODES: [char; 3] = ['o', 'b', 't'];
@@ -74,20 +75,21 @@ impl StatementTyperState {
                     } else {
                         "a column definition list is redundant for a function returning a named composite type"
                     };
-                    return Err(Error::new(errcodes::ERRCODE_SYNTAX_ERROR, message));
+                    return Err(Report::new(errcodes::ERRCODE_SYNTAX_ERROR, message).into());
                 }
                 TypeFuncClass::Scalar | TypeFuncClass::Other => {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_SYNTAX_ERROR,
                         "a column definition list is only allowed for functions returning \"record\"",
-                    ));
+                    ).into());
                 }
             }
         } else if matches!(functypclass, TypeFuncClass::Record) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 "a column definition list is required for functions returning \"record\"",
-            ));
+            )
+            .into());
         }
 
         let mut tupdesc: Vec<(String, ValueType)> = match functypclass {
@@ -112,13 +114,14 @@ impl StatementTyperState {
             }
             TypeFuncClass::Record => self.column_definition_types(coldeflist)?,
             TypeFuncClass::Other => {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_DATATYPE_MISMATCH,
                     format!(
                         "function \"{funcname}\" in FROM has unsupported return type {}",
                         self.typer.format_type_be(result.ty.id.0)?
                     ),
-                ));
+                )
+                .into());
             }
         };
         if ordinality {
@@ -134,14 +137,15 @@ impl StatementTyperState {
         // The aliases rename the first columns.
         let eref = alias.unwrap_or(funcname).to_string();
         if aliases.len() > tupdesc.len() {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
                 format!(
                     "table \"{eref}\" has {} columns available but {} columns specified",
                     tupdesc.len(),
                     aliases.len()
                 ),
-            ));
+            )
+            .into());
         }
         for ((name, _), alias) in tupdesc.iter_mut().zip(aliases) {
             *name = alias.as_str().to_string();
@@ -151,9 +155,10 @@ impl StatementTyperState {
         // position replaces this refusal.
         for (i, (name, _)) in tupdesc.iter().enumerate() {
             if tupdesc[..i].iter().any(|(earlier, _)| earlier == name) {
-                return Err(Error::unsupported(
+                return Err(Report::unsupported(
                     "two columns with the same name in a function in FROM is not supported",
-                ));
+                )
+                .into());
             }
         }
         Ok((eref, tupdesc))
@@ -168,14 +173,15 @@ impl StatementTyperState {
             TYPTYPE_COMPOSITE => {
                 // FIXME(pg-composite): needs pg_attribute. No catalog function returns a named
                 // composite type.
-                return Err(Error::unsupported(
+                return Err(Report::unsupported(
                     "a function in FROM that returns a composite type is not supported",
-                ));
+                )
+                .into());
             }
             TYPTYPE_DOMAIN if self.typer.type_is_rowtype(rettype)? => {
-                return Err(Error::unsupported(
+                return Err(Report::unsupported(
                     "a function in FROM that returns a domain over a composite type is not supported",
-                ));
+                ).into());
             }
             TYPTYPE_PSEUDO if rettype == RECORDOID => TypeFuncClass::Record,
             TYPTYPE_PSEUDO if rettype == VOIDOID || rettype == CSTRINGOID => TypeFuncClass::Scalar,
@@ -215,9 +221,10 @@ impl StatementTyperState {
         if out.iter().any(|(_, ty)| is_polymorphic_type(*ty)) {
             // FIXME(pg-catalog): a polymorphic OUT parameter needs resolve_polymorphic_tupdesc.
             // No pg_catalog function that Turso runs in FROM has one.
-            return Err(Error::unsupported(
+            return Err(Report::unsupported(
                 "a function in FROM with a polymorphic OUT parameter is not supported",
-            ));
+            )
+            .into());
         }
         Ok(Some(out))
     }
@@ -260,10 +267,11 @@ impl StatementTyperState {
         // Check the names first, then the types, as PostgreSQL does.
         for (i, (name, _)) in columns.iter().enumerate() {
             if columns[..i].iter().any(|(earlier, _)| earlier == name) {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_DUPLICATE_COLUMN,
                     format!("column name \"{name}\" specified more than once"),
-                ));
+                )
+                .into());
             }
         }
         for (name, value_type) in &columns {
@@ -272,13 +280,14 @@ impl StatementTyperState {
                 && type_oid != RECORDOID
                 && type_oid != RECORDARRAYOID
             {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
                     format!(
                         "column \"{name}\" has pseudo-type {}",
                         self.typer.format_type_be(type_oid)?
                     ),
-                ));
+                )
+                .into());
             }
         }
         Ok(columns)

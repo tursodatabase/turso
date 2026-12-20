@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::functions::{oid_function_call, FixedSession, Site};
 use crate::typing::{
-    Builtins, Catalog, Environment, Error, ForeignKeyOperators, SearchPath, StatementTyperState,
+    Builtins, Catalog, Environment, ForeignKeyOperators, SearchPath, StatementTyperState,
     TyperState,
 };
 use turso_ast::typed::{
@@ -24,7 +24,7 @@ use turso_ast::{
     SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
 };
 use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
-use turso_core::{LimboError, Numeric, Value, ValueBlob};
+use turso_core::{DialectError, LimboError, Numeric, Value, ValueBlob};
 use turso_pg_catalog::PgProc;
 
 /// The columns of test table `t`: name, type, typmod, collation.
@@ -78,7 +78,7 @@ impl Environment for Env {
         text: &str,
         ioparam: u32,
         typmod: i32,
-    ) -> Result<Datum, Error> {
+    ) -> Result<Datum, LimboError> {
         let row = PgProc::by_oid(input_function)
             .unwrap_or_else(|| panic!("pg_type names the input function {input_function}"));
         let text = Value::build_text(text.to_string());
@@ -94,7 +94,7 @@ impl Environment for Env {
         Ok(datum_of_value(call_port(input_function, &args)?))
     }
 
-    fn typmod_in(&self, typmodin: u32, modifiers: &[&str]) -> Result<i32, Error> {
+    fn typmod_in(&self, typmodin: u32, modifiers: &[&str]) -> Result<i32, LimboError> {
         let array = call_port(
             F_ARRAY_IN,
             &[
@@ -469,7 +469,7 @@ pub(super) fn call_star(name: &str, filter: Option<Expr>) -> Expr {
 // The walk of name binding.
 
 /// Types `expr` bottom-up, as the binder does.
-fn bind(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(), Error> {
+fn bind(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(), LimboError> {
     match expr {
         Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } => {
             return bind_call(typer, expr, cx)
@@ -528,7 +528,7 @@ fn bind_cast_operand(
     typer: &mut StatementTyperState,
     operand: &mut Expr,
     cx: &Cx,
-) -> Result<(), Error> {
+) -> Result<(), LimboError> {
     if let Expr::Array { elements } = operand {
         for element in elements {
             bind_cast_operand(typer, element, cx)?;
@@ -539,7 +539,7 @@ fn bind_cast_operand(
 }
 
 /// A call: its parts, then the function choice, then the aggregate node.
-fn bind_call(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(), Error> {
+fn bind_call(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(), LimboError> {
     let filter_over = match expr {
         Expr::FunctionCall {
             args,
@@ -944,7 +944,16 @@ fn render_typed(node: &Typed) -> String {
     }
 }
 
-fn render_error(error: &Error) -> String {
+/// The SQLSTATE, message, detail and hint of a typer error.
+pub(super) fn dialect_error(error: &LimboError) -> &DialectError {
+    match error {
+        LimboError::Dialect(error) => error,
+        other => panic!("the typer failed with no SQLSTATE: {other}"),
+    }
+}
+
+fn render_error(error: &LimboError) -> String {
+    let error = dialect_error(error);
     let mut text = format!("ERROR {}: {}", error.code, error.message);
     if let Some(detail) = &error.detail {
         text.push_str(&format!(" | DETAIL: {detail}"));
@@ -1012,7 +1021,7 @@ impl T {
         }
     }
 
-    fn compare(&self, kind: &str, sql: &str, sql2: &str, actual: Result<String, Error>) {
+    fn compare(&self, kind: &str, sql: &str, sql2: &str, actual: Result<String, LimboError>) {
         let actual = actual.unwrap_or_else(|error| render_error(&error));
         let key = (kind.to_string(), sql.to_string(), sql2.to_string());
         let message = match self.expected.get(&key) {
@@ -1208,7 +1217,7 @@ impl T {
         typer: &mut StatementTyperState,
         column: &str,
         expr: &mut Expr,
-    ) -> Result<(), Error> {
+    ) -> Result<(), LimboError> {
         let target = AssignTarget {
             column,
             ty: column_type(column_index(column)),
@@ -1232,7 +1241,7 @@ impl T {
         self.compare("prepared", types, sql, result);
     }
 
-    fn prepare_result(&self, mut expr: Expr) -> Result<String, Error> {
+    fn prepare_result(&self, mut expr: Expr) -> Result<String, LimboError> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr, &CX)?;
         typer.finish_expr(&mut expr, ExprClauseKind::Result, &CX)?;
@@ -1284,7 +1293,7 @@ impl T {
         &self,
         mut expr: Expr,
         need: turso_ast::typed::KeyRequirement,
-    ) -> Result<String, Error> {
+    ) -> Result<String, LimboError> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr, &CX)?;
         typer.finish_expr(&mut expr, ExprClauseKind::SortOrGroup, &CX)?;
@@ -1350,7 +1359,7 @@ impl T {
         &self,
         child: &str,
         parent: &str,
-        actual: &Result<ForeignKeyOperators, Error>,
+        actual: &Result<ForeignKeyOperators, LimboError>,
     ) {
         let actual = match actual {
             Ok(operators) => Ok(format!(
@@ -1489,7 +1498,7 @@ impl T {
     }
 
     /// The tree of the body `body` after [StatementTyperState::coerce_sql_body_to_result].
-    pub(super) fn sql_body(&self, result_type: &str, mut body: Expr) -> Result<String, Error> {
+    pub(super) fn sql_body(&self, result_type: &str, mut body: Expr) -> Result<String, LimboError> {
         let mut typer = self.typer.statement();
         let result = self.typer.type_of_declaration(&ty(result_type), None)?;
         bind(&mut typer, &mut body, &CX)?;
@@ -1500,7 +1509,11 @@ impl T {
 
     /// The tree of the body `body` of a strict SQL function after
     /// [StatementTyperState::make_sql_body_strict]. `parameters` are the parameter types.
-    pub(super) fn strict_body(&self, parameters: &[&str], mut body: Expr) -> Result<String, Error> {
+    pub(super) fn strict_body(
+        &self,
+        parameters: &[&str],
+        mut body: Expr,
+    ) -> Result<String, LimboError> {
         let mut typer = self.typer.statement();
         let mut types = Vec::new();
         for name in parameters {
@@ -1528,13 +1541,13 @@ impl T {
     }
 
     /// The oid of the type `name`, which has no modifier.
-    fn type_oid(&self, name: &str) -> Result<u32, Error> {
+    fn type_oid(&self, name: &str) -> Result<u32, LimboError> {
         Ok(self.typer.type_of_declaration(&ty(name), None)?.ty.id.0)
     }
 
     /// `WITH RECURSIVE r(c) AS (SELECT c FROM x UNION SELECT c FROM r)` for a column of the
     /// user type `type_name`: "ok", or the error.
-    pub(super) fn recunion(&self, type_name: &str, actual: Result<String, Error>) {
+    pub(super) fn recunion(&self, type_name: &str, actual: Result<String, LimboError>) {
         self.compare("recunion", type_name, "", actual);
     }
 
@@ -1543,7 +1556,7 @@ impl T {
     }
 
     /// The typer's result for `expr`, for a case that the typer refuses and PostgreSQL accepts.
-    pub(super) fn typer_only(&self, mut expr: Expr) -> Result<String, Error> {
+    pub(super) fn typer_only(&self, mut expr: Expr) -> Result<String, LimboError> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr, &CX)?;
         typer.finish_expr(&mut expr, ExprClauseKind::Result, &CX)?;
@@ -1551,7 +1564,11 @@ impl T {
     }
 
     /// [T::typer_only] for `left IN (SELECT columns FROM t)` in WHERE.
-    pub(super) fn typer_only_sublink(&self, left: Expr, columns: &[&str]) -> Result<String, Error> {
+    pub(super) fn typer_only_sublink(
+        &self,
+        left: Expr,
+        columns: &[&str],
+    ) -> Result<String, LimboError> {
         let cx = Cx {
             subquery: columns
                 .iter()
@@ -1597,18 +1614,8 @@ fn render_parameters(parameters: &[DialectType]) -> String {
 }
 
 /// Calls the production port of `function` in a new session, as a direct call.
-fn call_port(function: u32, args: &[Value]) -> Result<Value, Error> {
-    oid_function_call(function, &Site::default(), &FixedSession::default(), args).map_err(|error| {
-        match error {
-            LimboError::Dialect(error) => {
-                let mut converted = Error::new(error.code, error.message);
-                converted.detail = error.detail;
-                converted.hint = error.hint;
-                converted
-            }
-            other => panic!("the port of function {function} failed with no SQLSTATE: {other}"),
-        }
-    })
+fn call_port(function: u32, args: &[Value]) -> Result<Value, LimboError> {
+    oid_function_call(function, &Site::default(), &FixedSession::default(), args)
 }
 
 /// The typed node's form of a port's value, as core's typer environment writes it.
@@ -1641,7 +1648,10 @@ fn output_text(value: &Datum, ty: u32) -> String {
     match call_port(typoutput, &[value]) {
         Ok(Value::Text(text)) => text.as_str().to_string(),
         Ok(other) => panic!("the output function of type {ty} returned {other:?}"),
-        Err(error) => format!("<{} {}>", error.code, error.message),
+        Err(error) => {
+            let error = dialect_error(&error);
+            format!("<{} {}>", error.code, error.message)
+        }
     }
 }
 

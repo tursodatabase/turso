@@ -12,6 +12,7 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     BOOLOID, INT8OID, TEXTOID, TYPTYPE_BASE, TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE,
     TYPTYPE_RANGE, UNKNOWNOID,
@@ -21,11 +22,11 @@ use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
 use crate::typing::collate::CollationState;
-use crate::typing::error::{Error, Result};
 use crate::typing::namespace::get_collation_name;
 use crate::typing::nodes::{self, dialect_type, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{StatementTyperState, TyperState};
+use turso_core::Result;
 
 impl TyperState {
     /// Returns the type id of boolean, the type that WHERE, HAVING and CHECK require.
@@ -144,7 +145,7 @@ impl StatementTyperState {
                 AssignKind::Insert | AssignKind::Update => "expression",
                 AssignKind::Default | AssignKind::Generated => "default expression",
             };
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "column \"{}\" is of type {} but {what} is of type {}",
@@ -153,7 +154,8 @@ impl StatementTyperState {
                     parse.format_type_be(type_id)?
                 ),
             )
-            .with_hint("You will need to rewrite or cast the expression."));
+            .hint("You will need to rewrite or cast the expression.")
+            .into());
         };
         *expr = coerced;
         Ok(())
@@ -187,10 +189,10 @@ impl StatementTyperState {
             // FIXME(pg-fmgr-sql): PostgreSQL runs such a function in an SQL function executor and
             // discards the value. Core has no such executor.
             if restype != VOIDOID {
-                return Err(Error::unsupported(format!(
+                return Err(Report::unsupported(format!(
                     "a call of a function that returns void, whose body is of type {}, is not supported",
                     parse.format_type_be(restype)?
-                )));
+                )).into());
             }
             return Ok(());
         }
@@ -200,10 +202,11 @@ impl StatementTyperState {
         ) {
             // FIXME(pg-composite): a row result needs each column converted, and PostgreSQL
             // does not inline it.
-            return Err(Error::unsupported(format!(
+            return Err(Report::unsupported(format!(
                 "a call of an SQL function that returns type {} is not supported",
                 parse.format_type_be(rettype)?
-            )));
+            ))
+            .into());
         }
         let node = std::mem::take(body);
         let Some(coerced) = parse.coerce_to_target_type(
@@ -215,17 +218,18 @@ impl StatementTyperState {
             CoercionForm::ImplicitCast,
         )?
         else {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 format!(
                     "return type mismatch in function declared to return {}",
                     parse.format_type_be(rettype)?
                 ),
             )
-            .with_detail(format!(
+            .detail(format!(
                 "Actual return type is {}.",
                 parse.format_type_be(restype)?
-            )));
+            ))
+            .into());
         };
         *body = coerced;
         Ok(())
@@ -256,9 +260,9 @@ impl StatementTyperState {
             if parse.type_is_rowtype(ty.id.0)? {
                 // FIXME(pg-composite): a row of all NULLs is not a NULL argument, but
                 // `IS NOT NULL` tests each field. A test of the row value itself replaces this.
-                return Err(Error::unsupported(
+                return Err(Report::unsupported(
                     "a call of a strict SQL function with a parameter of a row type, whose body is not strict, is not supported",
-                ));
+                ).into());
             }
             let index = u32::try_from(position + 1)
                 .ok()
@@ -490,9 +494,10 @@ impl StatementTyperState {
         if left != right {
             // FIXME(pg-typer-hooks): the join kind decides the merged column's collation.
             // The hook does not get the join kind, so refuse when the collations differ.
-            return Err(Error::unsupported(
+            return Err(Report::unsupported(
                 "JOIN USING of columns with different collations is not supported",
-            ));
+            )
+            .into());
         }
         Ok(value_type(outcoltype, outcoltypmod, left))
     }
@@ -614,7 +619,7 @@ impl StatementTyperState {
     ) -> Result<()> {
         let varattno = index + 1;
         if declared.ty != overall.ty {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "recursive query \"{name}\" column {varattno} has type {} in non-recursive term but type {} overall",
@@ -624,10 +629,10 @@ impl StatementTyperState {
                         .format_type_with_typemod(overall.ty.id.0, overall.ty.modifier.0)?
                 ),
             )
-            .with_hint("Cast the output of the non-recursive term to the correct type."));
+            .hint("Cast the output of the non-recursive term to the correct type.").into());
         }
         if declared.collation != overall.collation {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_COLLATION_MISMATCH,
                 format!(
                     "recursive query \"{name}\" column {varattno} has collation \"{}\" in non-recursive term but collation \"{}\" overall",
@@ -635,7 +640,7 @@ impl StatementTyperState {
                     get_collation_name(&*self.typer.catalog, overall.collation.0)
                 ),
             )
-            .with_hint("Use the COLLATE clause to set the collation of the non-recursive term."));
+            .hint("Use the COLLATE clause to set the collation of the non-recursive term.").into());
         }
         Ok(())
     }
@@ -647,10 +652,11 @@ impl StatementTyperState {
         let mut types = Vec::with_capacity(self.params.types.len());
         for (index, ptype) in self.params.types.iter().enumerate() {
             if *ptype == INVALID_OID || *ptype == UNKNOWNOID {
-                return Err(Error::new(
+                return Err(Report::new(
                     errcodes::ERRCODE_INDETERMINATE_DATATYPE,
                     format!("could not determine data type of parameter ${}", index + 1),
-                ));
+                )
+                .into());
             }
             types.push(dialect_type(*ptype, -1));
         }
@@ -746,9 +752,7 @@ fn refuse_row_value(expr: &Expr) -> Result<()> {
     };
     match node.as_ref() {
         Typed::Row { .. } => {
-            return Err(Error::unsupported(
-                "a row value as a value is not supported",
-            ));
+            return Err(Report::unsupported("a row value as a value is not supported").into());
         }
         Typed::RowNullTest { .. } => return Ok(()),
         _ => {}

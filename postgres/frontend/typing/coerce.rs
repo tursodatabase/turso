@@ -5,6 +5,7 @@
 use turso_ast::{CoercionForm, CollationId, Datum, Expr, TypeId, Typed};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     ANYARRAYOID, ANYCOMPATIBLEARRAYOID, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID,
     ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID, ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID,
@@ -13,13 +14,13 @@ use crate::functions::lsyscache::{
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
-use crate::typing::error::{Error, Result};
 use crate::typing::nodes::{
     apply_relabel_type, as_typed, dialect_type, expression_returns_set, is_const, make_bool_const,
     make_int4_const, typed,
 };
 use crate::typing::oids::*;
 use crate::typing::typer::{ParseState, TyperState};
+use turso_core::{LimboError, Result};
 
 /// Port of `CoercionContext`: where a cast is inserted. A later context allows every cast that
 /// an earlier one allows. Example: int8 to int4 is an assignment cast, so `INSERT` of `8::int8`
@@ -259,10 +260,11 @@ impl ParseState<'_> {
         if input_type_id == RECORDOID && self.is_complex(target_type_id)? {
             // FIXME(pg-composite): converting a ROW() to a composite type needs the fields'
             // types from pg_attribute. The typer has no pg_attribute lookup.
-            return Err(Error::unsupported(format!(
+            return Err(Report::unsupported(format!(
                 "cast of a row to composite type {} is not supported",
                 self.format_type_be(target_type_id)?
-            )));
+            ))
+            .into());
         }
         if target_type_id == RECORDOID && self.is_complex(input_type_id)? {
             return Ok(node);
@@ -533,21 +535,23 @@ impl ParseState<'_> {
             node = match coerced {
                 Some(coerced) => coerced,
                 None => {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_DATATYPE_MISMATCH,
                         format!(
                             "argument of {construct_name} must be type boolean, not type {}",
                             self.format_type_be(input_type_id)?
                         ),
-                    ))
+                    )
+                    .into())
                 }
             };
         }
         if expression_returns_set(&node) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!("argument of {construct_name} must not return a set"),
-            ));
+            )
+            .into());
         }
         Ok(node)
     }
@@ -574,22 +578,24 @@ impl ParseState<'_> {
             node = match coerced {
                 Some(coerced) => coerced,
                 None => {
-                    return Err(Error::new(
+                    return Err(Report::new(
                         errcodes::ERRCODE_DATATYPE_MISMATCH,
                         format!(
                             "argument of {construct_name} must be type {}, not type {}",
                             self.format_type_be(target_type_id)?,
                             self.format_type_be(input_type_id)?
                         ),
-                    ))
+                    )
+                    .into())
                 }
             };
         }
         if expression_returns_set(&node) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!("argument of {construct_name} must not return a set"),
-            ));
+            )
+            .into());
         }
         Ok(node)
     }
@@ -629,14 +635,15 @@ impl ParseState<'_> {
                 CoercionForm::ImplicitCast,
             )
         } else {
-            Err(Error::new(
+            Err(Report::new(
                 errcodes::ERRCODE_CANNOT_COERCE,
                 format!(
                     "{context} could not convert type {} to {}",
                     self.format_type_be(input_type_id)?,
                     self.format_type_be(target_type_id)?
                 ),
-            ))
+            )
+            .into())
         }
     }
 
@@ -766,7 +773,7 @@ impl TyperState {
                         self.format_type_be(ntype)?
                     ),
                 };
-                return Err(Error::new(errcodes::ERRCODE_DATATYPE_MISMATCH, message));
+                return Err(Report::new(errcodes::ERRCODE_DATATYPE_MISMATCH, message).into());
             } else if !pispreferred
                 && self.can_coerce_type(&[ptype], &[ntype], CoercionContext::Implicit)?
                 && !self.can_coerce_type(&[ntype], &[ptype], CoercionContext::Implicit)?
@@ -1016,28 +1023,31 @@ impl TyperState {
         declared_arg_types: &mut [Oid],
         rettype: Oid,
     ) -> Result<Oid> {
-        let mismatch = |message: String| Error::new(errcodes::ERRCODE_DATATYPE_MISMATCH, message);
-        let not_all_alike = |name: &str, first: Oid, second: Oid| -> Result<Error> {
+        let report = |message: String| Report::new(errcodes::ERRCODE_DATATYPE_MISMATCH, message);
+        let mismatch = |message: String| -> LimboError { report(message).into() };
+        let not_all_alike = |name: &str, first: Oid, second: Oid| -> Result<LimboError> {
             Ok(
-                mismatch(format!("arguments declared \"{name}\" are not all alike")).with_detail(
-                    format!(
+                report(format!("arguments declared \"{name}\" are not all alike"))
+                    .detail(format!(
                         "{} versus {}",
                         self.format_type_be(first)?,
                         self.format_type_be(second)?
-                    ),
-                ),
+                    ))
+                    .into(),
             )
         };
-        let not_consistent = |one: &str, other: &str, first: Oid, second: Oid| -> Result<Error> {
-            Ok(mismatch(format!(
-                "argument declared {one} is not consistent with argument declared {other}"
-            ))
-            .with_detail(format!(
-                "{} versus {}",
-                self.format_type_be(first)?,
-                self.format_type_be(second)?
-            )))
-        };
+        let not_consistent =
+            |one: &str, other: &str, first: Oid, second: Oid| -> Result<LimboError> {
+                Ok(report(format!(
+                    "argument declared {one} is not consistent with argument declared {other}"
+                ))
+                .detail(format!(
+                    "{} versus {}",
+                    self.format_type_be(first)?,
+                    self.format_type_be(second)?
+                ))
+                .into())
+            };
         let undetermined = |name: &str| {
             mismatch(format!(
                 "could not determine polymorphic type {name} because input has type unknown"

@@ -6,13 +6,14 @@
 
 use turso_pg_catalog::errcodes;
 
+use crate::functions::error::Report;
 use crate::functions::lsyscache::{BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, TYPTYPE_PSEUDO};
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
-use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
+use turso_core::Result;
 
 /// The equality operators of one foreign key column (pg_constraint's conpfeqop,
 /// conppeqop and conffeqop).
@@ -86,15 +87,15 @@ impl TyperState {
         }
 
         if !(oid_is_valid(pfeqop) && oid_is_valid(ffeqop)) {
-            return Err(Error::new(
+            return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!("foreign key constraint \"{conname}\" cannot be implemented"),
             )
-            .with_detail(format!(
+            .detail(format!(
                 "Key columns \"{fk_attr}\" of the referencing table and \"{pk_attr}\" of the referenced table are of incompatible types: {} and {}.",
                 self.format_type_be(fktype)?,
                 self.format_type_be(pktype)?,
-            )));
+            )).into());
         }
 
         // PostgreSQL 18 then refuses mixed collations when one is nondeterministic (42P21).
@@ -121,16 +122,18 @@ impl TyperState {
             // FIXME(pg-catalog): PostgreSQL casts to the opclass input type, which can be
             // polymorphic. The typer cannot cast to a polymorphic type. Comparing with conpfeqop
             // and no cast replaces this refusal.
-            return Err(Error::unsupported(format!(
+            return Err(Report::unsupported(format!(
                 "a foreign key whose child values PostgreSQL casts to the type {} is not supported",
                 self.format_type_be(typid)?
-            )));
+            ))
+            .into());
         }
         let Some(schema) = self.catalog.namespace_name(row.typnamespace) else {
-            return Err(Error::internal(format!(
+            return Err(Report::internal(format!(
                 "cache lookup failed for namespace {}",
                 row.typnamespace
-            )));
+            ))
+            .into());
         };
         Ok(turso_ast::Type {
             namespace: Some(schema.into_owned()),
