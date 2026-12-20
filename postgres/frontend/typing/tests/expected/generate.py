@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Writes pg18.tsv: what PostgreSQL 18 makes of each case of ../typer.rs.
+"""Writes pg18.tsv: what PostgreSQL makes of each case of ../typer.rs and ../foreign_keys.rs.
 
 Usage:
-    postgres/conformance/with-postgres.sh \
+    postgres/conformance/with-postgres.sh \\
         sh -c 'python3 postgres/frontend/typing/tests/expected/generate.py "$PG_DSN"'
 
-The script reads the cases from the calls `t.<kind>("SQL", ...)` in
-../typer.rs, runs each one on the server with psql, and writes one line for
-each case: the kind, the SQL text and the result. The result is the tree that
-parse analysis made, in the form that the test prints its typed tree in, or
-the error of PostgreSQL.
+The port in postgres/frontend/typing is translated from the sources of PostgreSQL 18.4.
+with-postgres.sh runs the server version of postgres/version, and the first line of pg18.tsv
+names the server that wrote the file. The script refuses a server that is not PostgreSQL 18.
 
-The server must be PostgreSQL 18. The script refuses another version.
+The script reads the calls `t.<kind>("SQL", ...)` of each test, which starts with
+`T::new("<test>")`, runs each case on the server with psql, and writes one line for each
+case: the test, the kind, the SQL texts and the result. The result is the tree that parse
+analysis made, in the form that the Rust test prints, or PostgreSQL's error. A call that the
+script cannot read is an error.
 """
 
 import os
@@ -20,6 +22,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCES = ["typer.rs", "foreign_keys.rs"]
 
 TABLE = """
 create table t (
@@ -29,6 +32,31 @@ create table t (
     tc text collate "C", tp text collate "POSIX", nm name, o oid, j jsonb,
     by bytea, tm time, u uuid, vcu varchar)
 """
+
+# The kinds that take a second SQL text, and the methods of T that run no case.
+TWO_TEXTS = {"default", "prepared", "insert", "insertparam", "recursive", "funcdefaults", "fkey"}
+ONE_TEXT = {
+    "expr", "cond", "limit", "query", "prepare", "sublink", "orderby", "groupby", "coltype",
+    "catalog", "keymember", "hashfuncs",
+}
+NOT_CASES = {"done", "typer", "typer_only", "typer_only_sublink"}
+
+# The user types of ../foreign_keys.rs.
+USER_TYPES = [
+    "create type color as enum ('red', 'blue')",
+    "create domain color_d as color",
+    "create domain int4_d as int4",
+]
+
+# The node text of a constant into the text of the type's output function. The text of a
+# pg_node_tree cannot be cast back, so a cast without a function is made in the transaction.
+CONST_TEXT = [
+    "create cast (text as pg_node_tree) without function",
+    "create function pg_temp.const_text(node text) returns text language plpgsql as $$"
+    " declare r text; begin"
+    " execute format('select format(%L, %s)', '%s', pg_get_expr(node::pg_node_tree, 0)) into r;"
+    " return r; end $$",
+]
 
 
 def psql(dsn, *statements):
@@ -63,28 +91,33 @@ def error_of(stderr):
 
 
 class Reader:
-    """Reads the text that nodeToString writes."""
+    """Reads the text that nodeToString writes. Each node keeps its own text in the field "@"."""
+
+    TOKEN = re.compile(r"\{|\}|\(|\)|\[|\]|\"(?:[^\"\\]|\\.)*\"|(?:\\.|[^\s{}()\[\]\\])+")
 
     def __init__(self, text):
-        self.tokens = re.findall(r"\{|\}|\(|\)|\[|\]|\"(?:[^\"\\]|\\.)*\"|(?:\\.|[^\s{}()\[\]\\])+", text)
+        self.text = text
+        self.tokens = [(found.group(0), found.start(), found.end()) for found in self.TOKEN.finditer(text)]
         self.at = 0
 
     def peek(self):
-        return self.tokens[self.at]
+        return self.tokens[self.at][0]
 
     def take(self):
-        token = self.tokens[self.at]
+        token = self.tokens[self.at][0]
         self.at += 1
         return token
 
     def value(self):
+        start = self.tokens[self.at][1]
         token = self.take()
         if token == "{":
             node = {"": self.take()}
             while self.peek() != "}":
                 field = self.take()
-                assert field.startswith(":"), (field, self.tokens[self.at - 8 : self.at + 3])
+                assert field.startswith(":"), field
                 node[field[1:]] = self.field_value()
+            node["@"] = self.text[start : self.tokens[self.at][2]]
             self.take()
             return node
         if token == "(":
@@ -111,8 +144,6 @@ class Reader:
         return first
 
 
-INT_TYPES = {"16": 1, "21": 2, "23": 4, "20": 8}
-TEXT_TYPES = {"25", "705"}
 SQL_VALUE = [
     "CurrentDate", "CurrentTime", "CurrentTime", "CurrentTimestamp", "CurrentTimestamp",
     "LocalTime", "LocalTime", "LocalTimestamp", "LocalTimestamp", "CurrentRole",
@@ -121,143 +152,165 @@ SQL_VALUE = [
 BOOL_TEST = ["IsTrue", "IsNotTrue", "IsFalse", "IsNotFalse", "IsUnknown", "IsNotUnknown"]
 
 
-def const_value(node):
-    if node["constisnull"] == "true":
-        return "null"
-    kind, items = node["constvalue"]
-    data = bytes(int(item) & 0xFF for item in items)
-    consttype = node["consttype"]
-    if consttype in INT_TYPES:
-        return str(int.from_bytes(data[: INT_TYPES[consttype]], "little", signed=True))
-    if consttype == "25":
-        # A value with a four-byte length word.
-        return '"' + data[4:].decode() + '"'
-    if consttype == "705":
-        # A C string.
-        return '"' + data.rstrip(b"\0").decode() + '"'
-    return "_"
+def quoted(text):
+    """A constant's text in double quotes, as the Rust test writes it."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def flatten(boolop, args):
-    """The arguments of nested ANDs or ORs as one list."""
-    flat = []
-    for arg in args:
-        if arg[""] == "BOOLEXPR" and arg["boolop"] == boolop and boolop != "not":
-            flat.extend(flatten(boolop, arg["args"]))
-        else:
-            flat.append(arg)
-    return flat
+class Renderer:
+    """Writes a tree in the form that the Rust test prints. Constants wait for their text,
+    which `finish` asks the server for."""
 
+    def __init__(self):
+        self.constants = []
 
-def render_list(nodes):
-    return "".join(" " + render(node) for node in nodes)
+    def finish(self, dsn, text):
+        if not self.constants:
+            return text
+        selects = [f"select pg_temp.const_text('{node.replace(chr(39), chr(39) * 2)}')" for node in self.constants]
+        out, err = psql(dsn, "begin", *CONST_TEXT, *selects, "rollback")
+        if err.strip():
+            raise SystemExit("the text of a constant failed:\n" + err)
+        values = out.split("\n")
+        for index in range(len(self.constants)):
+            text = text.replace(f"\0{index}\0", quoted(values[index]))
+        return text
 
+    def render_list(self, nodes):
+        return "".join(" " + self.render(node) for node in nodes)
 
-def render(node):  # noqa: C901
-    tag = node[""]
-    if tag == "VAR":
-        return f"(var {node['varattno']})"
-    if tag == "CONST":
-        return f"(const {node['consttype']} {node['consttypmod']} {node['constcollid']} {const_value(node)})"
-    if tag == "PARAM" and node["paramkind"] == "2":
-        # The value of a column of the subquery of a SubLink.
-        return f"(casetest {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
-    if tag == "SUBLINK":
-        return f"(sublink {render(node['testexpr'])})"
-    if tag == "PARAM":
-        return f"(param {node['paramid']} {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
-    if tag == "FUNCEXPR":
-        return (
-            f"(func {node['funcid']} {node['funcresulttype']} {node['funccollid']} "
-            f"{node['inputcollid']}{render_list(node['args'] or [])})"
-        )
-    if tag == "OPEXPR":
-        return (
-            f"(op {node['opno']} {node['opfuncid']} {node['opresulttype']} {node['opcollid']} "
-            f"{node['inputcollid']}{render_list(node['args'])})"
-        )
-    if tag == "DISTINCTEXPR":
-        return f"(distinct {node['opno']} {node['opfuncid']} {node['inputcollid']}{render_list(node['args'])})"
-    if tag == "NULLIFEXPR":
-        return (
-            f"(nullif {node['opno']} {node['opfuncid']} {node['opresulttype']} {node['opcollid']} "
-            f"{node['inputcollid']}{render_list(node['args'])})"
-        )
-    if tag == "SCALARARRAYOPEXPR":
-        quantifier = "any" if node["useOr"] == "true" else "all"
-        return (
-            f"(saop {node['opno']} {node['opfuncid']} {quantifier} {node['inputcollid']}"
-            f"{render_list(node['args'])})"
-        )
-    if tag == "BOOLEXPR":
-        boolop = node["boolop"]
-        return f"({boolop}{render_list(flatten(boolop, node['args']))})"
-    if tag == "RELABELTYPE":
-        return (
-            f"(relabel {node['resulttype']} {node['resulttypmod']} {node['resultcollid']} "
-            f"{render(node['arg'])})"
-        )
-    if tag == "COERCEVIAIO":
-        return f"(viaio {node['resulttype']} {node['resultcollid']} {render(node['arg'])})"
-    if tag == "ARRAYCOERCEEXPR":
-        return (
-            f"(arraycoerce {node['resulttype']} {node['resulttypmod']} {node['resultcollid']} "
-            f"{render(node['arg'])} {render(node['elemexpr'])})"
-        )
-    if tag == "COLLATEEXPR":
-        return f"(collate {node['collOid']} {render(node['arg'])})"
-    if tag == "CASEEXPR":
-        arg = render(node["arg"]) if node["arg"] else "-"
-        whens = "".join(
-            f" (when {render(when['expr'])} {render(when['result'])})" for when in node["args"]
-        )
-        return (
-            f"(case {node['casetype']} {node['casecollid']} {arg}{whens} "
-            f"{render(node['defresult'])})"
-        )
-    if tag == "CASETESTEXPR":
-        return f"(casetest {node['typeId']} {node['typeMod']} {node['collation']})"
-    if tag == "ARRAYEXPR":
-        return (
-            f"(array {node['array_typeid']} {node['element_typeid']} {node['multidims']} "
-            f"{node['array_collid']}{render_list(node['elements'] or [])})"
-        )
-    if tag == "ROWEXPR":
-        return f"(row {node['row_typeid']}{render_list(node['args'] or [])})"
-    if tag == "COALESCEEXPR":
-        return f"(coalesce {node['coalescetype']} {node['coalescecollid']}{render_list(node['args'])})"
-    if tag == "MINMAXEXPR":
-        name = "greatest" if node["op"] == "0" else "least"
-        return (
-            f"({name} {node['minmaxtype']} {node['minmaxcollid']} {node['inputcollid']}"
-            f"{render_list(node['args'])})"
-        )
-    if tag == "SQLVALUEFUNCTION":
-        return f"(sqlvalue {SQL_VALUE[int(node['op'])]} {node['type']} {node['typmod']})"
-    if tag == "BOOLEANTEST":
-        return f"(booltest {BOOL_TEST[int(node['booltesttype'])]} {render(node['arg'])})"
-    if tag == "NULLTEST":
-        name = "isnull" if node["nulltesttype"] == "0" else "notnull"
-        row = " row" if node["argisrow"] == "true" else ""
-        return f"({name}{row} {render(node['arg'])})"
-    if tag == "AGGREF":
-        entries = node["args"] or []
-        by_ref = {entry["ressortgroupref"]: entry["expr"] for entry in entries}
-        args = [entry["expr"] for entry in entries if entry["resjunk"] == "false"]
-        order = [by_ref[clause["tleSortGroupRef"]] for clause in node["aggorder"] or []]
-        star = "star" if node["aggstar"] == "true" else "-"
-        distinct = "distinct" if node["aggdistinct"] else "-"
-        filter_ = render(node["aggfilter"]) if node["aggfilter"] else "-"
-        return (
-            f"(agg {node['aggfnoid']} {node['aggtype']} {node['aggcollid']} {node['inputcollid']} "
-            f"{star} {distinct} (direct{render_list(node['aggdirectargs'] or [])}) "
-            f"(args{render_list(args)}) (order{render_list(order)}) {filter_})"
-        )
-    raise SystemExit(f"no rendering for node {tag}")
+    def flatten(self, boolop, args):
+        """The arguments of nested ANDs or ORs as one list."""
+        flat = []
+        for arg in args:
+            if arg[""] == "BOOLEXPR" and arg["boolop"] == boolop and boolop != "not":
+                flat.extend(self.flatten(boolop, arg["args"]))
+            else:
+                flat.append(arg)
+        return flat
+
+    def render(self, node):  # noqa: C901
+        tag = node[""]
+        if tag == "VAR":
+            return f"(var {node['varattno']})"
+        if tag == "CONST":
+            if node["constisnull"] == "true":
+                value = "null"
+            else:
+                value = f"\0{len(self.constants)}\0"
+                self.constants.append(node["@"])
+            return f"(const {node['consttype']} {node['consttypmod']} {node['constcollid']} {value})"
+        if tag == "PARAM" and node["paramkind"] == "2":
+            # The value of the subquery's column. The port has no Param node: core reads the
+            # column. paramid is the column's number, and a case has one column.
+            assert node["paramid"] == "1", node["@"]
+            return f"(casetest {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
+        if tag == "SUBLINK":
+            # The port types only `x IN (subquery)`, an ANY sublink of `=`. The NOT of
+            # NOT IN and the sublink itself are syntax, which core keeps.
+            assert node["subLinkType"] == "2", node["@"]
+            test = node["testexpr"]
+            assert test[""] == "OPEXPR", node["@"]
+            return (
+                f"(in_sublink {test['opno']} {test['inputcollid']}{self.render_list(test['args'])})"
+            )
+        if tag == "PARAM":
+            return f"(param {node['paramid']} {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
+        if tag == "FUNCEXPR":
+            return (
+                f"(func {node['funcid']} {node['funcresulttype']} {node['funccollid']} "
+                f"{node['inputcollid']} {node['funcformat']}{self.render_list(node['args'] or [])})"
+            )
+        if tag == "OPEXPR":
+            return (
+                f"(op {node['opno']} {node['opfuncid']} {node['opresulttype']} {node['opcollid']} "
+                f"{node['inputcollid']}{self.render_list(node['args'])})"
+            )
+        if tag == "DISTINCTEXPR":
+            return (
+                f"(distinct {node['opno']} {node['opfuncid']} {node['inputcollid']}"
+                f"{self.render_list(node['args'])})"
+            )
+        if tag == "NULLIFEXPR":
+            return (
+                f"(nullif {node['opno']} {node['opfuncid']} {node['opresulttype']} {node['opcollid']} "
+                f"{node['inputcollid']}{self.render_list(node['args'])})"
+            )
+        if tag == "SCALARARRAYOPEXPR":
+            quantifier = "any" if node["useOr"] == "true" else "all"
+            return (
+                f"(saop {node['opno']} {node['opfuncid']} {quantifier} {node['inputcollid']}"
+                f"{self.render_list(node['args'])})"
+            )
+        if tag == "BOOLEXPR":
+            boolop = node["boolop"]
+            return f"({boolop}{self.render_list(self.flatten(boolop, node['args']))})"
+        if tag == "RELABELTYPE":
+            return (
+                f"(relabel {node['resulttype']} {node['resulttypmod']} {node['resultcollid']} "
+                f"{node['relabelformat']} {self.render(node['arg'])})"
+            )
+        if tag == "COERCEVIAIO":
+            return (
+                f"(viaio {node['resulttype']} {node['resultcollid']} {node['coerceformat']} "
+                f"{self.render(node['arg'])})"
+            )
+        if tag == "ARRAYCOERCEEXPR":
+            return (
+                f"(arraycoerce {node['resulttype']} {node['resulttypmod']} {node['resultcollid']} "
+                f"{node['coerceformat']} {self.render(node['arg'])} {self.render(node['elemexpr'])})"
+            )
+        if tag == "COLLATEEXPR":
+            return f"(collate {node['collOid']} {self.render(node['arg'])})"
+        if tag == "CASEEXPR":
+            arg = self.render(node["arg"]) if node["arg"] else "-"
+            whens = "".join(
+                f" (when {self.render(when['expr'])} {self.render(when['result'])})" for when in node["args"]
+            )
+            return f"(case {node['casetype']} {node['casecollid']} {arg}{whens} {self.render(node['defresult'])})"
+        if tag == "CASETESTEXPR":
+            return f"(casetest {node['typeId']} {node['typeMod']} {node['collation']})"
+        if tag == "ARRAYEXPR":
+            return (
+                f"(array {node['array_typeid']} {node['element_typeid']} {node['multidims']} "
+                f"{node['array_collid']}{self.render_list(node['elements'] or [])})"
+            )
+        if tag == "ROWEXPR":
+            return f"(row {node['row_typeid']} {node['row_format']}{self.render_list(node['args'] or [])})"
+        if tag == "COALESCEEXPR":
+            return f"(coalesce {node['coalescetype']} {node['coalescecollid']}{self.render_list(node['args'])})"
+        if tag == "MINMAXEXPR":
+            name = "greatest" if node["op"] == "0" else "least"
+            return (
+                f"({name} {node['minmaxtype']} {node['minmaxcollid']} {node['inputcollid']}"
+                f"{self.render_list(node['args'])})"
+            )
+        if tag == "SQLVALUEFUNCTION":
+            return f"(sqlvalue {SQL_VALUE[int(node['op'])]} {node['type']} {node['typmod']})"
+        if tag == "BOOLEANTEST":
+            return f"(booltest {BOOL_TEST[int(node['booltesttype'])]} {self.render(node['arg'])})"
+        if tag == "NULLTEST":
+            name = "isnull" if node["nulltesttype"] == "0" else "notnull"
+            row = " row" if node["argisrow"] == "true" else ""
+            return f"({name}{row} {self.render(node['arg'])})"
+        if tag == "AGGREF":
+            # aggstar, aggdistinct and the sort direction are not printed: the Rust test's
+            # Aggregate node copies them from the syntax.
+            entries = node["args"] or []
+            by_ref = {entry["ressortgroupref"]: entry["expr"] for entry in entries}
+            args = [entry["expr"] for entry in entries if entry["resjunk"] == "false"]
+            order = [by_ref[clause["tleSortGroupRef"]] for clause in node["aggorder"] or []]
+            filter_ = self.render(node["aggfilter"]) if node["aggfilter"] else "-"
+            return (
+                f"(agg {node['aggfnoid']} {node['aggtype']} {node['aggcollid']} {node['inputcollid']} "
+                f"(direct{self.render_list(node['aggdirectargs'] or [])}) "
+                f"(args{self.render_list(args)}) (order{self.render_list(order)}) {filter_})"
+            )
+        raise SystemExit(f"no rendering for node {tag}")
 
 
 def query_tree(dsn, create):
-    """The Query that the view `v` of `create` stores, and its columns."""
+    """The Query that the view `v` of `create` stores, and its first column's type."""
     out, err = psql(
         dsn,
         "begin",
@@ -274,13 +327,46 @@ def query_tree(dsn, create):
     return tree, " ".join(lines[1].split("|"))
 
 
+def prepared_types(dsn, prepare, is_query):
+    """The parameter types of a prepared statement and, for a query, its result column."""
+    out, err = psql(dsn, prepare, "select parameter_types::oid[] from pg_prepared_statements where name = 'p'")
+    if err.strip():
+        return error_of(err)
+    params = out.strip()
+    text = f"params={params}"
+    if is_query:
+        # The table that the query's result fills has the result column's type, typmod and
+        # collation. The parameters are NULLs of their types.
+        nulls = ", ".join("null" for _ in params.strip("{}").split(",") if _)
+        out, err = psql(
+            dsn,
+            "begin",
+            prepare,
+            f"create temp table x as execute p({nulls})",
+            "select atttypid, atttypmod, attcollation from pg_attribute"
+            " where attrelid = 'x'::regclass and attnum = 1",
+            "rollback",
+        )
+        if err.strip():
+            raise SystemExit("the result of a prepared query failed:\n" + err)
+        text += " result=" + " ".join(out.strip().split("|"))
+    return text
+
+
 def run_case(dsn, kind, sql, sql2):  # noqa: C901
+    renderer = Renderer()
+    text = run_case_with(dsn, renderer, kind, sql, sql2)
+    return renderer.finish(dsn, text)
+
+
+def run_case_with(dsn, renderer, kind, sql, sql2):  # noqa: C901
+    render = renderer.render
     if kind == "expr":
         tree, column = query_tree(dsn, f"create view v as select {sql} as x from t")
         if tree is None:
             return column
         return render(tree["targetList"][0]["expr"]) + " :: " + column
-    if kind == "cond":
+    if kind in ("cond", "sublink"):
         tree, column = query_tree(dsn, f"create view v as select 1 as x from t where {sql}")
         if tree is None:
             return column
@@ -292,9 +378,10 @@ def run_case(dsn, kind, sql, sql2):  # noqa: C901
         return render(tree["limitCount"])
     if kind == "query":
         tree, column = query_tree(dsn, f"create view v as {sql}")
-        if tree is None:
+        if tree is None or not sql.startswith("VALUES"):
             return column
-        return column
+        [values] = [entry for entry in tree["rtable"] if entry["rtekind"] == "5"]
+        return f"(values{renderer.render_list(row[0] for row in values['values_lists'])}) :: {column}"
     if kind == "recursive":
         tree, column = query_tree(
             dsn,
@@ -316,33 +403,35 @@ def run_case(dsn, kind, sql, sql2):  # noqa: C901
             # PostgreSQL stores no default for a bare NULL.
             return "(no stored default)"
         return render(Reader(out.strip().split("|", 1)[1]).value())
-    if kind == "prepare":
+    if kind == "insert":
+        # The body of a BEGIN ATOMIC function is the analyzed INSERT.
         out, err = psql(
             dsn,
-            f"prepare p as select {sql} from t",
-            "select parameter_types::oid[], result_types::oid[] from pg_prepared_statements"
-            " where name = 'p'",
+            f"select attnum from pg_attribute where attrelid = 't'::regclass and attname = '{sql}'",
+            "begin",
+            f"create function f() returns void begin atomic insert into t ({sql}) values ({sql2}); end",
+            "select prosqlbody from pg_proc where oid = 'f()'::regprocedure",
+            "rollback",
         )
         if err.strip():
             return error_of(err)
-        params, results = out.strip().split("|")
-        return f"params={params} results={results}"
-    if kind == "sublink":
-        tree, column = query_tree(dsn, f"create view v as select 1 as x from t where {sql}")
-        if tree is None:
-            return column
-        return render(tree["jointree"]["quals"])
+        attnum, body = out.strip().split("\n", 1)
+        [[query]] = Reader(body).value()
+        [entry] = [entry for entry in query["targetList"] if entry["resno"] == attnum]
+        return render(entry["expr"])
+    if kind == "insertparam":
+        return prepared_types(dsn, f"prepare p as insert into t ({sql}) values ({sql2})", False)
+    if kind == "prepare":
+        return prepared_types(dsn, f"prepare p as select {sql} from t", True)
+    if kind == "prepared":
+        return prepared_types(dsn, f"prepare p ({sql}) as select {sql2} from t", True)
     if kind in ("orderby", "groupby"):
         clause = "order by" if kind == "orderby" else "group by"
         tree, column = query_tree(dsn, f"create view v as select 1 as x from t {clause} {sql}")
         if tree is None:
             return column
         key = tree["sortClause" if kind == "orderby" else "groupClause"][0]
-        entry = [
-            entry
-            for entry in tree["targetList"]
-            if entry["ressortgroupref"] == key["tleSortGroupRef"]
-        ][0]
+        entry = [entry for entry in tree["targetList"] if entry["ressortgroupref"] == key["tleSortGroupRef"]][0]
         expr = entry["expr"]
         if expr[""] == "VAR":
             # A grouped expression is a Var of the GROUP entry of the range
@@ -368,72 +457,144 @@ def run_case(dsn, kind, sql, sql2):  # noqa: C901
         if err.strip():
             return error_of(err)
         return out.strip()
-    if kind == "funcdefaults":
-        out, err = psql(dsn, f"select proargdefaults from pg_proc where oid = '{sql}'::regprocedure")
-        if err.strip():
-            return error_of(err)
-        return render_list(Reader(out.strip()).value()).strip()
-    if kind == "prepared":
+    if kind == "keymember":
+        # The operator's member of the default btree family of `key`, with the key on its
+        # left. A key on the right needs the commutator.
+        operator, key, side = sql.split()
+        member = operator if side == "left" else f"(select oprcom from pg_operator where oid = {operator})"
         out, err = psql(
             dsn,
-            f"prepare p ({sql}) as select {sql2} from t",
-            "select parameter_types::oid[], result_types::oid[] from pg_prepared_statements"
-            " where name = 'p'",
+            "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid"
+            " from pg_amop where amopfamily = (select opcfamily from pg_opclass"
+            f" where opcmethod = 403 and opcdefault and opcintype = {key})"
+            f" and amoppurpose = 's' and amopopr = {member}), '')",
         )
         if err.strip():
             return error_of(err)
-        params, results = out.strip().split("|")
-        return f"params={params} results={results}"
-    if kind == "insert":
-        out, err = psql(dsn, f"prepare p as insert into t ({sql}) values ({sql2})")
+        return out.strip()
+    if kind == "hashfuncs":
+        # The hash support functions of the left and the right type in the hash family that
+        # has the operator, which get_op_hash_functions reads.
+        out, err = psql(
+            dsn,
+            "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o"
+            " join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1"
+            " join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype"
+            " and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1"
+            " join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype"
+            " and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1"
+            f" where o.oid = {sql} and o.oprcanhash order by a.amopfamily limit 1), '')",
+        )
         if err.strip():
             return error_of(err)
-        return "ok"
+        return out.strip()
+    if kind == "funcdefaults":
+        out, err = psql(dsn, f"select pronargs, proargdefaults from pg_proc where oid = '{sql}'::regprocedure")
+        if err.strip():
+            return error_of(err)
+        pronargs, defaults = out.strip().split("|", 1)
+        defaults = Reader(defaults).value()
+        missing = int(pronargs) - int(sql2)
+        assert 0 <= missing <= len(defaults), (sql, sql2)
+        return renderer.render_list(defaults[len(defaults) - missing :]).strip()
+    if kind == "fkey":
+        out, err = psql(
+            dsn,
+            "begin",
+            *USER_TYPES,
+            f"create table p (a {sql2} primary key)",
+            f"create table c (x {sql} references p)",
+            "select conpfeqop[1], conppeqop[1], conffeqop[1] from pg_constraint where conname = 'c_x_fkey'",
+            "select opcfamily, opcintype from pg_index join pg_opclass on pg_opclass.oid = indclass[0]"
+            " where indrelid = 'p'::regclass",
+            "rollback",
+        )
+        if err.strip():
+            return error_of(err)
+        return " ".join(" ".join(line.split("|")) for line in out.strip().splitlines())
     raise SystemExit(f"unknown kind {kind}")
 
 
 def unescape(text):
-    return re.sub(r"\\(.)", r"\1", text)
+    """The value of the text of a Rust string literal."""
+    simple = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+
+    def one(found):
+        escape = found.group(1)
+        if escape.startswith("u{"):
+            return chr(int(escape[2:-1], 16))
+        if escape in simple:
+            return simple[escape]
+        raise SystemExit(f"unknown escape \\{escape} in {text}")
+
+    return re.sub(r"\\(u\{[0-9a-fA-F]+\}|.)", one, text)
+
+
+STRING = r'"((?:[^"\\]|\\.)*)"'
+
+
+def cases(path):
+    """The cases of a test file: (test, kind, sql, sql2)."""
+    lines = open(path).read().splitlines()
+    # A commented-out call is not a case.
+    source = "\n".join("" if line.lstrip().startswith("//") else line for line in lines)
+    tests = [(found.start(), found.group(1)) for found in re.finditer(r'\bT::new\("(\w+)"\)', source)]
+    found_cases = []
+    for call in re.finditer(r"\bt\.(\w+)\(", source):
+        kind = call.group(1)
+        line = source.count("\n", 0, call.start()) + 1
+        where = f"{os.path.basename(path)}:{line}"
+        if kind in NOT_CASES:
+            continue
+        if kind not in ONE_TEXT | TWO_TEXTS:
+            raise SystemExit(f"{where}: t.{kind} is no kind of case that this script knows")
+        pattern = r"\s*" + STRING + (r"\s*,\s*" + STRING if kind in TWO_TEXTS else "")
+        texts = re.compile(pattern).match(source, call.end())
+        if texts is None:
+            raise SystemExit(f"{where}: t.{kind} does not start with its SQL as string literals")
+        owners = [name for start, name in tests if start < call.start()]
+        if not owners:
+            raise SystemExit(f"{where}: t.{kind} comes before T::new")
+        sql = unescape(texts.group(1))
+        sql2 = unescape(texts.group(2)) if kind in TWO_TEXTS else ""
+        found_cases.append((owners[-1], kind, sql, sql2))
+    return found_cases
 
 
 def main():
     dsn = sys.argv[1]
-    version, err = psql(dsn, "show server_version_num")
-    if err.strip() or not version.strip().startswith("18"):
+    version, err = psql(dsn, "show server_version")
+    if err.strip() or not version.strip().startswith("18."):
         raise SystemExit(f"the reference server must be PostgreSQL 18, not {version.strip()} {err}")
     psql(dsn, "drop table if exists t cascade")
     out, err = psql(dsn, TABLE)
     if err.strip():
         raise SystemExit(err)
-    source = open(os.path.join(HERE, "..", "typer.rs")).read()
-    string = r'"((?:[^"\\]|\\.)*)"'
-    pattern = re.compile(
-        r"\bt\.(expr|cond|limit|query|recursive|default|prepared|prepare|insert|sublink|orderby|groupby"
-        r"|coltype|catalog|funcdefaults)\(\s*" + string + r"(?:,\s*" + string + r")?"
-    )
-    lines = []
-    seen = set()
+    lines = ["\tversion\t\t\t" + version.strip()]
     columns, err = psql(
         dsn,
         "select string_agg(format('%s %s %s %s', attname, atttypid, atttypmod, attcollation), ',' order by attnum)"
         " from pg_attribute where attrelid = 't'::regclass and attnum > 0",
     )
-    lines.append("columns\t\t\t" + columns.strip())
-    for found in pattern.finditer(source):
-        kind = found.group(1)
-        sql = unescape(found.group(2))
-        takes_second = found.group(3) is not None and kind in ("default", "prepared", "insert", "recursive")
-        sql2 = unescape(found.group(3)) if takes_second else ""
-        key = (kind, sql, sql2)
-        if key in seen:
-            continue
-        seen.add(key)
-        result = run_case(dsn, kind, sql, sql2)
-        assert "\t" not in sql + sql2 + result and "\n" not in sql + sql2 + result, key
-        lines.append(f"{kind}\t{sql}\t{sql2}\t{result}")
+    lines.append("\tcolumns\t\t\t" + columns.strip())
+    results = {}
+    seen = set()
+    for source in SOURCES:
+        for test, kind, sql, sql2 in cases(os.path.join(HERE, "..", source)):
+            if (test, kind, sql, sql2) in seen:
+                continue
+            seen.add((test, kind, sql, sql2))
+            key = (kind, sql, sql2)
+            if key not in results:
+                results[key] = run_case(dsn, kind, sql, sql2)
+            result = results[key]
+            fields = [test, kind, sql, sql2, result]
+            assert all("\t" not in field and "\n" not in field for field in fields), fields
+            lines.append("\t".join(fields))
+    psql(dsn, "drop table t")
     with open(os.path.join(HERE, "pg18.tsv"), "w") as expected:
         expected.write("\n".join(lines) + "\n")
-    print(f"{len(lines) - 1} cases")
+    print(f"{len(lines) - 2} cases")
 
 
 main()

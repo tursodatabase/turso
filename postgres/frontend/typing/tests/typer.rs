@@ -1,6 +1,8 @@
-//! Compares the typed tree of each case with PostgreSQL 18's tree for the same SQL
+//! Compares the typed tree of each case with PostgreSQL's tree for the same SQL
 //! (`expected/pg18.tsv`, written by `expected/generate.py`). A case's first argument is the
-//! SQL that PostgreSQL gets, and the AST after it is that SQL as Turso's parser writes it.
+//! SQL that PostgreSQL gets, and the AST after it is that SQL as Turso's PostgreSQL parser
+//! writes it from pull request #13887 on. In this pull request the parser writes no
+//! `Unresolved` node yet.
 
 use super::common;
 
@@ -10,7 +12,7 @@ use turso_pg_catalog::errcodes;
 
 #[test]
 fn arithmetic_operators() {
-    let t = T::new();
+    let t = T::new("arithmetic_operators");
     t.expr("i4 + 1", op("+", col("i4"), num("1")));
     t.expr("i4 + i8", op("+", col("i4"), col("i8")));
     t.expr("i2 + i4", op("+", col("i2"), col("i4")));
@@ -56,7 +58,7 @@ fn arithmetic_operators() {
 
 #[test]
 fn comparison_operators() {
-    let t = T::new();
+    let t = T::new("comparison_operators");
     t.expr("i4 = i8", op("=", col("i4"), col("i8")));
     t.expr("i2 = i8", op("=", col("i2"), col("i8")));
     t.expr("i4 = 5", op("=", col("i4"), num("5")));
@@ -101,7 +103,7 @@ fn comparison_operators() {
 
 #[test]
 fn string_operators() {
-    let t = T::new();
+    let t = T::new("string_operators");
     t.expr("t || 'a'", op("||", col("t"), s("a")));
     t.expr("'a' || t", op("||", s("a"), col("t")));
     t.expr("'a' || 'b'", op("||", s("a"), s("b")));
@@ -129,7 +131,7 @@ fn string_operators() {
 
 #[test]
 fn array_operators() {
-    let t = T::new();
+    let t = T::new("array_operators");
     t.expr("ia || 1", op("||", col("ia"), num("1")));
     t.expr("1 || ia", op("||", num("1"), col("ia")));
     t.expr("ia || ia", op("||", col("ia"), col("ia")));
@@ -162,7 +164,7 @@ fn array_operators() {
 
 #[test]
 fn date_and_time_operators() {
-    let t = T::new();
+    let t = T::new("date_and_time_operators");
     t.expr("d + 1", op("+", col("d"), num("1")));
     t.expr("d - d", op("-", col("d"), col("d")));
     t.expr("d + iv", op("+", col("d"), col("iv")));
@@ -195,7 +197,7 @@ fn date_and_time_operators() {
 
 #[test]
 fn distinct_and_nullif() {
-    let t = T::new();
+    let t = T::new("distinct_and_nullif");
     t.expr("i4 IS DISTINCT FROM i8", distinct(col("i4"), col("i8")));
     t.expr("t IS NOT DISTINCT FROM 'x'", not_distinct(col("t"), s("x")));
     t.expr("i4 IS DISTINCT FROM NULL", distinct(col("i4"), null()));
@@ -217,7 +219,7 @@ fn distinct_and_nullif() {
 
 #[test]
 fn boolean_expressions() {
-    let t = T::new();
+    let t = T::new("boolean_expressions");
     t.expr("b AND i4 > 0", and(col("b"), op(">", col("i4"), num("0"))));
     t.expr("b OR b OR b", or(or(col("b"), col("b")), col("b")));
     t.expr("NOT b", not(col("b")));
@@ -265,7 +267,7 @@ fn boolean_expressions() {
 
 #[test]
 fn in_lists() {
-    let t = T::new();
+    let t = T::new("in_lists");
     t.expr(
         "i4 IN (1, 2, 3)",
         in_list(col("i4"), vec![num("1"), num("2"), num("3")]),
@@ -329,7 +331,7 @@ fn in_lists() {
 
 #[test]
 fn between_comparisons() {
-    let t = T::new();
+    let t = T::new("between_comparisons");
     t.expr(
         "i4 BETWEEN 1 AND 10",
         between(col("i4"), num("1"), num("10")),
@@ -364,7 +366,7 @@ fn between_comparisons() {
 
 #[test]
 fn case_expressions() {
-    let t = T::new();
+    let t = T::new("case_expressions");
     t.expr(
         "CASE WHEN b THEN 1 ELSE 2.5 END",
         case(None, vec![(col("b"), num("1"))], Some(num("2.5"))),
@@ -470,7 +472,7 @@ fn case_expressions() {
 
 #[test]
 fn coalesce_and_min_max() {
-    let t = T::new();
+    let t = T::new("coalesce_and_min_max");
     t.expr("coalesce(i4, 0)", coalesce(vec![col("i4"), num("0")]));
     t.expr("coalesce(i4, 1.5)", coalesce(vec![col("i4"), num("1.5")]));
     t.expr(
@@ -511,7 +513,7 @@ fn coalesce_and_min_max() {
 
 #[test]
 fn arrays_and_rows() {
-    let t = T::new();
+    let t = T::new("arrays_and_rows");
     t.expr("ARRAY[1, 2]", array(vec![num("1"), num("2")]));
     t.expr("ARRAY[1, 2.5]", array(vec![num("1"), num("2.5")]));
     t.expr("ARRAY[i4, i8]", array(vec![col("i4"), col("i8")]));
@@ -621,7 +623,7 @@ fn arrays_and_rows() {
 
 #[test]
 fn type_casts() {
-    let t = T::new();
+    let t = T::new("type_casts");
     t.expr("i4::int8", cast(col("i4"), ty("int8")));
     t.expr("i4::int4", cast(col("i4"), ty("int4")));
     t.expr("i8::int2", cast(col("i8"), ty("int2")));
@@ -731,7 +733,7 @@ fn type_casts() {
 
 #[test]
 fn function_calls() {
-    let t = T::new();
+    let t = T::new("function_calls");
     t.expr("abs(i4)", call("abs", vec![col("i4")]));
     t.expr("abs(i2)", call("abs", vec![col("i2")]));
     t.expr("abs(n)", call("abs", vec![col("n")]));
@@ -822,19 +824,17 @@ fn function_calls() {
         "pg_catalog.int4(t)",
         call("pg_catalog.int4", vec![col("t")]),
     );
-    // The typer adds the defaults to the call node, so compare them with the defaults that
-    // PostgreSQL's catalog stores.
+    // PostgreSQL's planner adds the defaults to the call, so its view has none. The typer adds
+    // them to the call node. Compare them with the defaults that pg_proc stores.
     t.funcdefaults(
         "make_interval(int4,int4,int4,int4,int4,int4,float8)",
-        0,
+        "0",
         call("make_interval", vec![]),
     );
-    t.catalog(
-        "select array_length(proargtypes::oid[], 1) - 2 from pg_proc where oid = 'make_interval(int4,int4,int4,int4,int4,int4,float8)'::regprocedure",
-        match t.typer_only(call("make_interval", vec![num("1"), num("2")])) {
-            Ok(text) => (text.matches("(const").count() - 2).to_string(),
-            Err(error) => error.to_string(),
-        },
+    t.funcdefaults(
+        "make_interval(int4,int4,int4,int4,int4,int4,float8)",
+        "2",
+        call("make_interval", vec![num("1"), num("2")]),
     );
     t.expr("row_number()", call("row_number", vec![]));
     t.expr("abs(*)", call_star("abs", None));
@@ -876,7 +876,7 @@ fn function_calls() {
 
 #[test]
 fn variadic_and_polymorphic_calls() {
-    let t = T::new();
+    let t = T::new("variadic_and_polymorphic_calls");
     t.expr(
         "concat(t, i4, d)",
         call("concat", vec![col("t"), col("i4"), col("d")]),
@@ -995,7 +995,7 @@ fn variadic_and_polymorphic_calls() {
 
 #[test]
 fn aggregate_calls() {
-    let t = T::new();
+    let t = T::new("aggregate_calls");
     t.expr("sum(i4)", call("sum", vec![col("i4")]));
     t.expr("sum(i2)", call("sum", vec![col("i2")]));
     t.expr("sum(i8)", call("sum", vec![col("i8")]));
@@ -1311,7 +1311,7 @@ fn aggregate_calls() {
 
 #[test]
 fn collation_assignment() {
-    let t = T::new();
+    let t = T::new("collation_assignment");
     t.expr("t COLLATE \"C\"", collate(col("t"), "C"));
     t.expr("'a' COLLATE \"C\"", collate(s("a"), "C"));
     t.expr(
@@ -1451,7 +1451,7 @@ fn collation_assignment() {
 
 #[test]
 fn sql_value_functions() {
-    let t = T::new();
+    let t = T::new("sql_value_functions");
     t.expr(
         "current_date",
         sql_value(SqlValueFunction::CurrentDate, None),
@@ -1514,7 +1514,7 @@ fn sql_value_functions() {
 
 #[test]
 fn row_counts() {
-    let t = T::new();
+    let t = T::new("row_counts");
     t.limit("1", num("1"));
     t.limit("'5'", s("5"));
     t.limit("1.5", num("1.5"));
@@ -1529,7 +1529,7 @@ fn row_counts() {
 
 #[test]
 fn parameter_types() {
-    let t = T::new();
+    let t = T::new("parameter_types");
     t.prepare("$1 + 1", op("+", param(1), num("1")));
     t.prepare("i4 + $1", op("+", col("i4"), param(1)));
     t.prepare("i8 + $1", op("+", col("i8"), param(1)));
@@ -1670,172 +1670,172 @@ fn parameter_types() {
 
 #[test]
 fn set_operations_and_values() {
-    let t = T::new();
+    let t = T::new("set_operations_and_values");
     t.query(
         "SELECT 1 UNION SELECT 2.5",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![num("1"), num("2.5")],
     );
     t.query(
         "SELECT 1 UNION SELECT NULL",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![num("1"), null()],
     );
     t.query(
         "SELECT NULL UNION SELECT NULL",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![null(), null()],
     );
     t.query(
         "SELECT NULL UNION SELECT 1",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![null(), num("1")],
     );
     t.query(
         "SELECT 'a' UNION SELECT 'b'",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![s("a"), s("b")],
     );
     t.query(
         "SELECT 'a' UNION SELECT 1",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![s("a"), num("1")],
     );
     t.query(
         "SELECT '1' UNION SELECT 1",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![s("1"), num("1")],
     );
     t.query(
         "SELECT i4 FROM t UNION SELECT t FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("i4"), col("t")],
     );
     t.query(
         "SELECT n2 FROM t UNION SELECT n2 FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("n2"), col("n2")],
     );
     t.query(
         "SELECT n2 FROM t UNION SELECT n FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("n2"), col("n")],
     );
     t.query(
         "SELECT vc FROM t UNION SELECT bc FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("vc"), col("bc")],
     );
     t.query(
         "SELECT vc FROM t UNION SELECT vc FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("vc"), col("vc")],
     );
     t.query(
         "SELECT vc FROM t UNION SELECT 'x'",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("vc"), s("x")],
     );
     t.query(
         "SELECT 1 UNION SELECT 2 UNION SELECT 3.5",
-        UnifyKind::Union,
+        &[UnifyKind::Union, UnifyKind::Union],
         vec![num("1"), num("2"), num("3.5")],
     );
     t.query(
         "SELECT i2 FROM t UNION SELECT i4 FROM t UNION SELECT i8 FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union, UnifyKind::Union],
         vec![col("i2"), col("i4"), col("i8")],
     );
     t.query(
         "SELECT i4 FROM t INTERSECT SELECT i8 FROM t",
-        UnifyKind::Intersect,
+        &[UnifyKind::Intersect],
         vec![col("i4"), col("i8")],
     );
     t.query(
         "SELECT i4 FROM t INTERSECT SELECT b FROM t",
-        UnifyKind::Intersect,
+        &[UnifyKind::Intersect],
         vec![col("i4"), col("b")],
     );
     t.query(
         "SELECT tc FROM t EXCEPT SELECT tp FROM t",
-        UnifyKind::Except,
+        &[UnifyKind::Except],
         vec![col("tc"), col("tp")],
     );
     // Only UNION ALL accepts two implicit collations, and then its column has none.
     // A later operation takes the collation of its other input.
     t.query(
         "SELECT tc FROM t UNION SELECT tp FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("tc"), col("tp")],
     );
     t.query(
         "SELECT tc FROM t UNION ALL SELECT tp FROM t UNION SELECT t FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::UnionAll, UnifyKind::Union],
         vec![col("tc"), col("tp"), col("t")],
     );
     t.query(
         "SELECT tc FROM t UNION ALL SELECT tp FROM t UNION ALL SELECT tc FROM t",
-        UnifyKind::UnionAll,
+        &[UnifyKind::UnionAll, UnifyKind::UnionAll],
         vec![col("tc"), col("tp"), col("tc")],
     );
     t.query(
         "SELECT d FROM t EXCEPT SELECT ts FROM t",
-        UnifyKind::Except,
+        &[UnifyKind::Except],
         vec![col("d"), col("ts")],
     );
     t.query(
         "SELECT t FROM t UNION SELECT tc FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("t"), col("tc")],
     );
     t.query(
         "SELECT tc FROM t UNION SELECT t COLLATE \"POSIX\" FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("tc"), collate(col("t"), "POSIX")],
     );
     t.query(
         "SELECT f4 FROM t UNION SELECT n FROM t",
-        UnifyKind::Union,
+        &[UnifyKind::Union],
         vec![col("f4"), col("n")],
     );
     t.query(
         "VALUES (1), (2.5)",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![num("1"), num("2.5")],
     );
     t.query(
         "VALUES ('a'), ('b')",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![s("a"), s("b")],
     );
     t.query(
         "VALUES (1), ('2')",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![num("1"), s("2")],
     );
     t.query(
         "VALUES (NULL), (NULL)",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![null(), null()],
     );
     t.query(
         "VALUES (1), ('x')",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![num("1"), s("x")],
     );
     t.query(
         "VALUES (1), (true)",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![num("1"), tru()],
     );
     t.query(
         "VALUES (1::int8), (2), (NULL)",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![cast(num("1"), ty("int8")), num("2"), null()],
     );
     t.query(
         "VALUES ('a'::varchar(5)), ('b'::varchar(5))",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![
             cast(s("a"), ty1("varchar", 5)),
             cast(s("b"), ty1("varchar", 5)),
@@ -1843,7 +1843,7 @@ fn set_operations_and_values() {
     );
     t.query(
         "VALUES ('a'::varchar(5)), ('b'::varchar(6))",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![
             cast(s("a"), ty1("varchar", 5)),
             cast(s("b"), ty1("varchar", 6)),
@@ -1851,60 +1851,60 @@ fn set_operations_and_values() {
     );
     t.query(
         "VALUES ('a' COLLATE \"C\"), ('b' COLLATE \"POSIX\")",
-        UnifyKind::Values,
+        &[UnifyKind::Values],
         vec![collate(s("a"), "C"), collate(s("b"), "POSIX")],
     );
-    t.query("VALUES (1)", UnifyKind::Values, vec![num("1")]);
-    t.query("VALUES ('a')", UnifyKind::Values, vec![s("a")]);
+    t.query("VALUES (1)", &[UnifyKind::Values], vec![num("1")]);
+    t.query("VALUES ('a')", &[UnifyKind::Values], vec![s("a")]);
     t.done();
 }
 
 #[test]
 fn join_using_columns() {
-    let t = T::new();
+    let t = T::new("join_using_columns");
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i8 AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("i4"), col("i8")],
     );
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i4 AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("i4"), col("i4")],
     );
     t.query(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("vc"), col("t")],
     );
     t.query(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vcu AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("vc"), col("vcu")],
     );
     t.query(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vc AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("vc"), col("vc")],
     );
     t.query(
         "SELECT x FROM (SELECT n2 AS x FROM t) a JOIN (SELECT n AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("n2"), col("n")],
     );
     t.query(
         "SELECT x FROM (SELECT d AS x FROM t) a JOIN (SELECT tz AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("d"), col("tz")],
     );
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("i4"), col("t")],
     );
     t.query(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT b AS x FROM t) b USING (x)",
-        UnifyKind::JoinUsing,
+        &[UnifyKind::JoinUsing],
         vec![col("i4"), col("b")],
     );
     t.done();
@@ -1912,7 +1912,7 @@ fn join_using_columns() {
 
 #[test]
 fn recursive_queries() {
-    let t = T::new();
+    let t = T::new("recursive_queries");
     t.recursive("1", "x + 1", num("1"), "i4", op("+", col("i4"), num("1")));
     t.recursive(
         "1",
@@ -1972,7 +1972,7 @@ fn recursive_queries() {
 
 #[test]
 fn bit_string_constants() {
-    let t = T::new();
+    let t = T::new("bit_string_constants");
     t.expr("B'101'", bits("b101"));
     t.expr("X'1F'", bits("x1F"));
     t.expr("B'101' || B'11'", op("||", bits("b101"), bits("b11")));
@@ -1987,7 +1987,7 @@ fn bit_string_constants() {
 
 #[test]
 fn assignment_conversions() {
-    let t = T::new();
+    let t = T::new("assignment_conversions");
     t.default("varchar(5)", "'abc'", ty1("varchar", 5), s("abc"));
     t.default("varchar(5)", "1", ty1("varchar", 5), num("1"));
     t.default("bpchar(5)", "'ab'", ty1("bpchar", 5), s("ab"));
@@ -2034,7 +2034,7 @@ fn assignment_conversions() {
     t.insert("d", "1", num("1"));
     t.insert("ia", "ARRAY['1']", array(vec![s("1")]));
     t.insert("ia", "'{1}'", s("{1}"));
-    t.insert("i4", "$1", param(1));
+    t.insertparam("i4", "$1", param(1));
     t.insert("n2", "1::int8", cast(num("1"), ty("int8")));
     t.insert("i2", "1::int8", cast(num("1"), ty("int8")));
     t.insert("t", "1::int4", cast(num("1"), ty("int4")));
@@ -2052,7 +2052,7 @@ fn assignment_conversions() {
 /// Statements that PostgreSQL accepts and the typer refuses with 0A000.
 #[test]
 fn refusals() {
-    let t = T::new();
+    let t = T::new("refusals");
     let refused = |expr| {
         let error = t
             .typer_only(expr)
@@ -2076,69 +2076,43 @@ fn refusals() {
         refused(call("md5", vec![col("t")])),
         "function md5(text) is not supported"
     );
+    let error = t
+        .typer_only_sublink(row(vec![col("i4"), col("t")]), &["i8", "vc"])
+        .expect_err("the typer refuses a row on the left of IN (subquery)");
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "IN of a row with a subquery is not supported"
+        )
+    );
     t.done();
 }
 
 #[test]
 fn subquery_comparisons() {
-    let t = T::new();
-    t.sublink("i4 IN (SELECT i4 FROM t)", "=", col("i4"), &["i4"], false);
-    t.sublink("i4 IN (SELECT i8 FROM t)", "=", col("i4"), &["i8"], false);
-    t.sublink(
-        "i4 NOT IN (SELECT i8 FROM t)",
-        "=",
-        col("i4"),
-        &["i8"],
-        true,
-    );
-    t.sublink("i4 IN (SELECT n FROM t)", "=", col("i4"), &["n"], false);
-    t.sublink("'1' IN (SELECT i4 FROM t)", "=", s("1"), &["i4"], false);
-    t.sublink("t IN (SELECT vc FROM t)", "=", col("t"), &["vc"], false);
-    t.sublink("bc IN (SELECT t FROM t)", "=", col("bc"), &["t"], false);
-    t.sublink("tc IN (SELECT tp FROM t)", "=", col("tc"), &["tp"], false);
-    t.sublink("t IN (SELECT tc FROM t)", "=", col("t"), &["tc"], false);
-    t.sublink("i4 IN (SELECT t FROM t)", "=", col("i4"), &["t"], false);
-    t.sublink(
-        "i4 < ANY (SELECT i8 FROM t)",
-        "<",
-        col("i4"),
-        &["i8"],
-        false,
-    );
-    t.sublink(
-        "i4 <> ALL (SELECT i8 FROM t)",
-        "<>",
-        col("i4"),
-        &["i8"],
-        false,
-    );
-    t.sublink(
-        "(i4, t) IN (SELECT i8, vc FROM t)",
-        "=",
-        row(vec![col("i4"), col("t")]),
-        &["i8", "vc"],
-        false,
-    );
+    let t = T::new("subquery_comparisons");
+    t.sublink("i4 IN (SELECT i4 FROM t)", col("i4"), &["i4"]);
+    t.sublink("i4 IN (SELECT i8 FROM t)", col("i4"), &["i8"]);
+    t.sublink("i4 IN (SELECT n FROM t)", col("i4"), &["n"]);
+    t.sublink("'1' IN (SELECT i4 FROM t)", s("1"), &["i4"]);
+    t.sublink("t IN (SELECT vc FROM t)", col("t"), &["vc"]);
+    t.sublink("bc IN (SELECT t FROM t)", col("bc"), &["t"]);
+    t.sublink("tc IN (SELECT tp FROM t)", col("tc"), &["tp"]);
+    t.sublink("t IN (SELECT tc FROM t)", col("t"), &["tc"]);
+    t.sublink("i4 IN (SELECT t FROM t)", col("i4"), &["t"]);
     t.sublink(
         "(i4, t) IN (SELECT i8 FROM t)",
-        "=",
         row(vec![col("i4"), col("t")]),
         &["i8"],
-        false,
     );
-    t.sublink(
-        "i4 IN (SELECT i8, t FROM t)",
-        "=",
-        col("i4"),
-        &["i8", "t"],
-        false,
-    );
+    t.sublink("i4 IN (SELECT i8, t FROM t)", col("i4"), &["i8", "t"]);
     t.done();
 }
 
 #[test]
 fn sort_and_group_keys() {
-    let t = T::new();
+    let t = T::new("sort_and_group_keys");
     t.orderby("i2", col("i2"));
     t.orderby("i4", col("i4"));
     t.orderby("i8", col("i8"));
@@ -2192,7 +2166,7 @@ fn sort_and_group_keys() {
 
 #[test]
 fn column_types() {
-    let t = T::new();
+    let t = T::new("column_types");
     t.coltype("int4", ty("int4"), None);
     t.coltype("numeric(10,2)", ty2("numeric", 10, 2), None);
     t.coltype("numeric(10)", ty1("numeric", 10), None);
@@ -2229,7 +2203,7 @@ fn column_types() {
 fn catalog_hooks() {
     use turso_ast::typed::{FunctionVolatility, Strategy};
     use turso_ast::{FunctionId, OperatorId, TypeId};
-    let t = T::new();
+    let t = T::new("catalog_hooks");
     let typer = t.typer();
     t.catalog("select 'bool'::regtype::oid", typer.boolean().0.to_string());
     let function = |oid: u32| {
@@ -2291,42 +2265,15 @@ fn catalog_hooks() {
         "select '-(int4,int4)'::regoperator::oid, '=(xid,xid)'::regoperator::oid, '>(text,text)'::regoperator::oid",
         "555|352|666".to_string(),
     );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 23) and amoppurpose = 's' and amopopr = 37), '')",
-        key_member(37, 23, false),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 20) and amoppurpose = 's' and amopopr = (select oprcom from pg_operator where oid = 37)), '')",
-        key_member(37, 20, true),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 23) and amoppurpose = 's' and amopopr = (select oprcom from pg_operator where oid = 37)), '')",
-        key_member(37, 23, true),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 23) and amoppurpose = 's' and amopopr = (select oprcom from pg_operator where oid = 96)), '')",
-        key_member(96, 23, true),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 25) and amoppurpose = 's' and amopopr = 96), '')",
-        key_member(96, 25, false),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 25) and amoppurpose = 's' and amopopr = (select oprcom from pg_operator where oid = 666)), '')",
-        key_member(666, 25, true),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 23) and amoppurpose = 's' and amopopr = (select oprcom from pg_operator where oid = 551)), '')",
-        key_member(551, 23, true),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 23) and amoppurpose = 's' and amopopr = (select oprcom from pg_operator where oid = 555)), '')",
-        key_member(555, 23, true),
-    );
-    t.catalog(
-        "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 28) and amoppurpose = 's' and amopopr = 352), '')",
-        key_member(352, 28, false),
-    );
+    t.keymember("37 23 left", key_member(37, 23, false));
+    t.keymember("37 20 right", key_member(37, 20, true));
+    t.keymember("37 23 right", key_member(37, 23, true));
+    t.keymember("96 23 right", key_member(96, 23, true));
+    t.keymember("96 25 left", key_member(96, 25, false));
+    t.keymember("666 25 right", key_member(666, 25, true));
+    t.keymember("551 23 right", key_member(551, 23, true));
+    t.keymember("555 23 right", key_member(555, 23, true));
+    t.keymember("352 28 left", key_member(352, 28, false));
     // The hash functions for a hash join. Cases: `=` of int4, int4 with int8, text, numeric,
     // bpchar and float8. Not hashable: `=` of bit and of date with timestamp, and int4 < int8.
     let hash_functions = |operator: u32, left: u32| {
@@ -2341,44 +2288,18 @@ fn catalog_hooks() {
         "select '=(bit,bit)'::regoperator::oid, '=(date,timestamp)'::regoperator::oid, '=(numeric,numeric)'::regoperator::oid, '=(bpchar,bpchar)'::regoperator::oid, '=(text,text)'::regoperator::oid, '=(int4,int8)'::regoperator::oid, '=(float8,float8)'::regoperator::oid",
         "1784|2347|1752|1054|98|15|670".to_string(),
     );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 96 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(96, 23),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 15 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(15, 23),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 98 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(98, 25),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 1752 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(1752, 1700),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 1054 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(1054, 1042),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 670 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(670, 701),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 1784 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(1784, 1560),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 37 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(37, 23),
-    );
-    t.catalog(
-        "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 2347 and o.oprcanhash order by a.amopfamily limit 1), '')",
-        hash_functions(2347, 1082),
-    );
-    // Array `=` hashes only when the element type does. PostgreSQL 18.7 picks a Hash Join for
-    // `int4[] = int4[]` and not for `bit(3)[] = bit(3)[]`.
+    t.hashfuncs("96", hash_functions(96, 23));
+    t.hashfuncs("15", hash_functions(15, 23));
+    t.hashfuncs("98", hash_functions(98, 25));
+    t.hashfuncs("1752", hash_functions(1752, 1700));
+    t.hashfuncs("1054", hash_functions(1054, 1042));
+    t.hashfuncs("670", hash_functions(670, 701));
+    t.hashfuncs("1784", hash_functions(1784, 1560));
+    t.hashfuncs("37", hash_functions(37, 23));
+    t.hashfuncs("2347", hash_functions(2347, 1082));
+    // Array `=` hashes only when the element type does. The catalog rule of `hashfuncs` cannot
+    // show it, but PostgreSQL picks a Hash Join for `int4[] = int4[]` and not for
+    // `bit(3)[] = bit(3)[]`.
     assert_eq!(hash_functions(1070, 1007), "626 626");
     assert_eq!(hash_functions(1070, 1561), "");
     t.done();

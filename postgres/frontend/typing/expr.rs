@@ -24,15 +24,6 @@ use crate::typing::nodes::{
 use crate::typing::oids::*;
 use crate::typing::typer::Parse;
 
-/// The comparisons of `lhs op ANY/ALL/IN (subquery)` with the subquery's columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SubLinkTest {
-    /// One comparison per column. The right side reads the column as a [Typed::CaseTest].
-    pub(super) columns: Vec<Expr>,
-    /// True: one true comparison is enough (OR, for `<>`). False: all must be true (AND).
-    pub(super) any_column: bool,
-}
-
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CompareType {
@@ -329,7 +320,7 @@ impl Parse<'_> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
         // Report a wrong column count first, as PostgreSQL does.
-        let test = self.sublink_test(&OperatorName::unqualified("="), lhs, &columns)?;
+        let comparisons = self.in_subquery_comparisons(lhs, &columns)?;
         if is_row {
             // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` compares each field with one
             // column. Core keeps the left side as one value and cannot read a row field by
@@ -338,7 +329,7 @@ impl Parse<'_> {
                 "IN of a row with a subquery is not supported",
             ));
         }
-        let [comparison] = <[Expr; 1]>::try_from(test.columns)
+        let [comparison] = <[Expr; 1]>::try_from(comparisons)
             .expect("one comparison for a left side that is not a row");
         let Expr::Typed(node) = comparison else {
             unreachable!("make_op makes an operator node");
@@ -1072,14 +1063,13 @@ impl Parse<'_> {
         }))
     }
 
-    /// The ANY, ALL and IN part of `transformSubLink`: compares `lefthand` with the
+    /// The IN part of `transformSubLink`: the `=` comparison of `lefthand` with each of the
     /// subquery's columns. A row compares each field with one column.
-    pub(super) fn sublink_test(
+    fn in_subquery_comparisons(
         &mut self,
-        opname: &OperatorName,
         lefthand: Expr,
         columns: &[ValueType],
-    ) -> Result<SubLinkTest> {
+    ) -> Result<Vec<Expr>> {
         let left_list = if is_row_expr(&lefthand) {
             row_args(lefthand)
         } else {
@@ -1107,21 +1097,12 @@ impl Parse<'_> {
                 "subquery has too few columns",
             ));
         }
-        let (mut columns, cmptype) = self.row_comparison_columns(opname, left_list, right_list)?;
-        let any_column = match cmptype {
-            None | Some(CompareType::Eq) => false,
-            Some(CompareType::Ne) => true,
-            Some(CompareType::Lt | CompareType::Le | CompareType::Ge | CompareType::Gt) => {
-                return Err(row_compare_unsupported());
-            }
-        };
-        for column in &mut columns {
-            self.assign_expr_collations(column)?;
+        let (mut comparisons, _) =
+            self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
+        for comparison in &mut comparisons {
+            self.assign_expr_collations(comparison)?;
         }
-        Ok(SubLinkTest {
-            columns,
-            any_column,
-        })
+        Ok(comparisons)
     }
 }
 

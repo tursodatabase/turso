@@ -1,26 +1,30 @@
 //! Harness for the typer tests.
 //!
 //! A test builds the bound AST of some SQL by hand and calls the typer hooks in the binder's
-//! order. The harness prints the typed tree and compares it with PostgreSQL 18's tree for the
-//! same SQL in `expected/pg18.tsv`, which `expected/generate.py` writes from a live server.
-
-#![allow(dead_code)]
+//! order. The harness prints what the hooks return and compares it with PostgreSQL's answer for
+//! the same SQL in `expected/pg18.tsv`, which `expected/generate.py` writes from a live server.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use crate::typing::{Builtins, Environment, Error, SearchPath, StatementTyper, Typer};
+use crate::functions::{oid_function_call, FixedSession, Site};
+use crate::typing::{
+    Builtins, Catalog, Environment, Error, ForeignKeyOperators, SearchPath, StatementTyper, Typer,
+};
 use turso_ast::typed::{
     AssignKind, AssignTarget, BooleanTest, CallKind, ExprClauseKind, ResultListUse,
     SqlValueFunction, UnifyKind,
 };
 use turso_ast::{
-    self as ast, CollationId, ColumnTypes, Datum, DialectType, Distinctness, Expr, FunctionTail,
-    Literal, Name, Operator, OperatorName, Parameter, SortOrder, SortedColumn, TableInternalId,
-    TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
+    self as ast, CoercionForm, CollationId, ColumnTypes, Datum, DialectType, Distinctness, Expr,
+    FunctionTail, Literal, Name, Operator, OperatorName, Parameter, SortOrder, SortedColumn,
+    SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
 };
+use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
+use turso_core::{LimboError, Numeric, Value, ValueBlob};
+use turso_pg_catalog::PgProc;
 
 /// The columns of test table `t`: name, type, typmod, collation.
 /// `expected/generate.py` creates the same table, and [T::new] checks that they match.
@@ -56,8 +60,14 @@ const COLUMNS: &[(&str, u32, i32, u32)] = &[
 /// The function that [Env] says has no implementation: `pg_catalog.md5(text)`.
 const NOT_IMPLEMENTED: u32 = 2311;
 
-/// The test implementation of the functions that parse analysis calls. It parses integer and
-/// boolean constants as PostgreSQL does, and keeps other constants as text.
+/// The `cstring` type, the element type of a typmodin function's argument.
+const CSTRINGOID: u32 = 2275;
+
+/// `array_in`.
+const F_ARRAY_IN: u32 = 750;
+
+/// The functions that parse analysis calls. Input, typmodin and typmodout functions are the
+/// production ports in `crate::functions`, so a constant's value and its errors are theirs.
 struct Env;
 
 impl Environment for Env {
@@ -65,77 +75,45 @@ impl Environment for Env {
         &self,
         input_function: u32,
         text: &str,
-        _ioparam: u32,
-        _typmod: i32,
+        ioparam: u32,
+        typmod: i32,
     ) -> Result<Datum, Error> {
-        let invalid = |name: &str| {
-            Error::new(
-                "22P02",
-                format!("invalid input syntax for type {name}: \"{text}\""),
-            )
+        let row = PgProc::by_oid(input_function)
+            .unwrap_or_else(|| panic!("pg_type names the input function {input_function}"));
+        let text = Value::build_text(text.to_string());
+        let ioparam = Value::from_i64(i64::from(ioparam));
+        let typmod = Value::from_i64(i64::from(typmod));
+        // An input function reads only its first arguments: text, element type, typmod.
+        let args = match row.pronargs {
+            1 => vec![text],
+            2 => vec![text, ioparam],
+            3 => vec![text, ioparam, typmod],
+            other => panic!("the input function {} takes {other} arguments", row.proname),
         };
-        let trimmed = text.trim();
-        match input_function {
-            // int2in, int4in and int8in.
-            38 => trimmed
-                .parse::<i16>()
-                .map(|value| Datum::Integer(value.into()))
-                .map_err(|_| invalid("smallint")),
-            42 => trimmed
-                .parse::<i32>()
-                .map(|value| Datum::Integer(value.into()))
-                .map_err(|_| invalid("integer")),
-            460 => trimmed
-                .parse::<i64>()
-                .map(Datum::Integer)
-                .map_err(|_| invalid("bigint")),
-            // boolin.
-            1242 => match trimmed.to_ascii_lowercase().as_str() {
-                "t" | "true" | "y" | "yes" | "on" | "1" => Ok(Datum::Integer(1)),
-                "f" | "false" | "n" | "no" | "off" | "0" => Ok(Datum::Integer(0)),
-                _ => Err(invalid("boolean")),
-            },
-            _ => Ok(Datum::Text(text.to_string())),
-        }
+        Ok(datum_of_value(call_port(input_function, &args)?))
     }
 
     fn typmod_in(&self, typmodin: u32, modifiers: &[&str]) -> Result<i32, Error> {
-        let numbers: Vec<i32> = modifiers
-            .iter()
-            .map(|modifier| modifier.parse().expect("the tests write integer modifiers"))
-            .collect();
-        match typmodin {
-            // numerictypmodin.
-            2917 => {
-                let precision = numbers[0];
-                if !(1..=1000).contains(&precision) {
-                    return Err(Error::new(
-                        "22023",
-                        format!("NUMERIC precision {precision} must be between 1 and 1000"),
-                    ));
-                }
-                let scale = numbers.get(1).copied().unwrap_or(0);
-                Ok(((precision << 16) | (scale & 0x7ff)) + 4)
+        let array = call_port(
+            F_ARRAY_IN,
+            &[
+                Value::build_text(format!("{{{}}}", modifiers.join(","))),
+                Value::from_i64(i64::from(CSTRINGOID)),
+                Value::from_i64(-1),
+            ],
+        )?;
+        match call_port(typmodin, &[array])? {
+            Value::Numeric(Numeric::Integer(typmod)) => {
+                Ok(i32::try_from(typmod).expect("a typmod is an int4"))
             }
-            // bpchartypmodin and varchartypmodin.
-            2913 | 2915 => Ok(numbers[0] + 4),
-            // timestamp, timestamptz, time and timetz typmodin.
-            2905 | 2907 | 2909 | 2911 => Ok(numbers[0]),
-            other => panic!("the tests have no typmod-in function {other}"),
+            other => panic!("the typmodin function {typmodin} returned {other:?}"),
         }
     }
 
     fn typmod_out(&self, typmodout: u32, typmod: i32) -> String {
-        match typmodout {
-            // numerictypmodout.
-            2918 => {
-                let packed = typmod - 4;
-                format!("({},{})", (packed >> 16) & 0xffff, packed & 0x7ff)
-            }
-            // bpchartypmodout and varchartypmodout.
-            2914 | 2916 => format!("({})", typmod - 4),
-            2906 | 2908 | 2910 | 2912 => format!("({typmod})"),
-            other => panic!("the tests have no typmod-out function {other}"),
+        match call_port(typmodout, &[Value::from_i64(i64::from(typmod))]) {
+            Ok(Value::Text(text)) => text.as_str().to_string(),
+            other => panic!("the typmodout function {typmodout} returned {other:?}"),
         }
     }
 
@@ -149,27 +127,26 @@ impl Environment for Env {
     }
 }
 
-/// The typing context of the tests: the columns of table `t`.
-struct Cx;
+/// The typing context of the tests: the columns of table `t`, and the columns of the one
+/// subquery that an `IN (subquery)` case reads.
+struct Cx {
+    subquery: Vec<ValueType>,
+}
 
 impl ColumnTypes for Cx {
     fn column_type(&self, _table: TableInternalId, column: usize) -> ValueType {
-        let (_, ty, modifier, collation) = COLUMNS[column];
-        ValueType {
-            ty: DialectType {
-                id: TypeId(ty),
-                modifier: TypeMod(modifier),
-            },
-            collation: CollationId(collation),
-        }
+        column_type(column)
     }
 
     fn subquery_columns(&self, _subquery_id: TableInternalId) -> Vec<ValueType> {
-        panic!("the tests have no subquery")
+        assert!(!self.subquery.is_empty(), "the case has no subquery");
+        self.subquery.clone()
     }
 }
 
-static CX: Cx = Cx;
+static CX: Cx = Cx {
+    subquery: Vec::new(),
+};
 
 // Test AST builders, in the form that Turso's PostgreSQL parser writes.
 
@@ -191,20 +168,12 @@ pub(super) fn tru() -> Expr {
     Expr::Literal(Literal::True)
 }
 
-fn fals() -> Expr {
-    Expr::Literal(Literal::False)
-}
-
 /// A column of the table `t`, bound.
 pub(super) fn col(name: &str) -> Expr {
-    let column = COLUMNS
-        .iter()
-        .position(|column| column.0 == name)
-        .unwrap_or_else(|| panic!("the table t has no column {name}"));
     Expr::Column {
         database: None,
         table: TableInternalId::default(),
-        column,
+        column: column_index(name),
         is_rowid_alias: false,
     }
 }
@@ -499,24 +468,26 @@ pub(super) fn call_star(name: &str, filter: Option<Expr>) -> Expr {
 // The walk of name binding.
 
 /// Types `expr` bottom-up, as the binder does.
-fn bind(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
+fn bind(typer: &mut StatementTyper, expr: &mut Expr, cx: &Cx) -> Result<(), Error> {
     match expr {
-        Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } => return bind_call(typer, expr),
-        Expr::Cast { expr: operand, .. } => bind_cast_operand(typer, operand)?,
-        Expr::Unresolved(node) => node.for_each_child_mut(&mut |child| bind(typer, child))?,
+        Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } => {
+            return bind_call(typer, expr, cx)
+        }
+        Expr::Cast { expr: operand, .. } => bind_cast_operand(typer, operand, cx)?,
+        Expr::Unresolved(node) => node.for_each_child_mut(&mut |child| bind(typer, child, cx))?,
         Expr::Binary(left, _, right) => {
-            bind(typer, left)?;
-            bind(typer, right)?;
+            bind(typer, left, cx)?;
+            bind(typer, right, cx)?;
         }
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) | Expr::Collate(arg, _) => {
-            bind(typer, arg)?
+            bind(typer, arg, cx)?
         }
         Expr::Between {
             lhs, start, end, ..
         } => {
-            bind(typer, lhs)?;
-            bind(typer, start)?;
-            bind(typer, end)?;
+            bind(typer, lhs, cx)?;
+            bind(typer, start, cx)?;
+            bind(typer, end, cx)?;
         }
         Expr::Case {
             base,
@@ -524,46 +495,47 @@ fn bind(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
             else_expr,
         } => {
             if let Some(base) = base {
-                bind(typer, base)?;
+                bind(typer, base, cx)?;
             }
             for (when, then) in when_then_pairs {
-                bind(typer, when)?;
-                bind(typer, then)?;
+                bind(typer, when, cx)?;
+                bind(typer, then, cx)?;
             }
             if let Some(else_expr) = else_expr {
-                bind(typer, else_expr)?;
+                bind(typer, else_expr, cx)?;
             }
         }
         Expr::InList { lhs, rhs, .. } => {
-            bind(typer, lhs)?;
+            bind(typer, lhs, cx)?;
             for item in rhs {
-                bind(typer, item)?;
+                bind(typer, item, cx)?;
             }
         }
         Expr::Array { elements } | Expr::Parenthesized(elements) => {
             for element in elements {
-                bind(typer, element)?;
+                bind(typer, element, cx)?;
             }
         }
+        Expr::SubqueryResult { lhs: Some(lhs), .. } => bind(typer, lhs, cx)?,
         _ => {}
     }
-    typer.type_node(expr, &CX)
+    typer.type_node(expr, cx)
 }
 
 /// A cast operand. A cast `ARRAY[]` reaches the typer with typed elements and an untyped array.
-fn bind_cast_operand(typer: &mut StatementTyper, operand: &mut Expr) -> Result<(), Error> {
+fn bind_cast_operand(typer: &mut StatementTyper, operand: &mut Expr, cx: &Cx) -> Result<(), Error> {
     if let Expr::Array { elements } = operand {
         for element in elements {
-            bind_cast_operand(typer, element)?;
+            bind_cast_operand(typer, element, cx)?;
         }
         return Ok(());
     }
-    bind(typer, operand)
+    bind(typer, operand, cx)
 }
 
-/// A call: its parts, then the function choice, then the aggregate node that the binder writes.
-fn bind_call(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
-    match expr {
+/// A call: its parts, then the function choice, then the aggregate node.
+fn bind_call(typer: &mut StatementTyper, expr: &mut Expr, cx: &Cx) -> Result<(), Error> {
+    let filter_over = match expr {
         Expr::FunctionCall {
             args,
             order_by,
@@ -572,75 +544,71 @@ fn bind_call(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
             ..
         } => {
             for arg in args.iter_mut() {
-                bind(typer, arg)?;
+                bind(typer, arg, cx)?;
             }
             for term in order_by.iter_mut().chain(within_group.iter_mut()) {
-                bind(typer, &mut term.expr)?;
+                bind(typer, &mut term.expr, cx)?;
             }
-            if let Some(filter) = &mut filter_over.filter_clause {
-                bind(typer, filter)?;
-                typer.finish(filter, ExprClauseKind::Condition { clause: "FILTER" }, &CX)?;
-            }
+            filter_over
         }
+        Expr::FunctionCallStar { filter_over, .. } => filter_over,
+        other => unreachable!("bind calls bind_call for a call, not {other:?}"),
+    };
+    if let Some(filter) = &mut filter_over.filter_clause {
+        bind(typer, filter, cx)?;
+        typer.finish(filter, ExprClauseKind::Condition { clause: "FILTER" }, cx)?;
+    }
+    let chosen = typer.call(expr, cx)?;
+    if chosen.kind != CallKind::Aggregate {
+        return Ok(());
+    }
+    // Core writes the Aggregate node (bind_typed_aggregate at pull request #13887), and the
+    // port's collation pass then reads it. The harness writes it the same way. Its star and
+    // distinct flags are the call's syntax, so `render` does not print them.
+    let (star, distinctness, args, order_by, within_group, filter_over) = match std::mem::take(expr)
+    {
+        Expr::FunctionCall {
+            distinctness,
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } => (
+            false,
+            distinctness,
+            args,
+            order_by,
+            within_group,
+            filter_over,
+        ),
         Expr::FunctionCallStar { filter_over, .. } => {
-            if let Some(filter) = &mut filter_over.filter_clause {
-                bind(typer, filter)?;
-                typer.finish(filter, ExprClauseKind::Condition { clause: "FILTER" }, &CX)?;
-            }
+            (true, None, vec![], vec![], vec![], filter_over)
         }
-        _ => unreachable!(),
-    }
-    let chosen = typer.call(expr, &CX)?;
-    match chosen.kind {
-        CallKind::Scalar => Ok(()),
-        CallKind::Aggregate => {
-            let (star, distinctness, args, order_by, within_group, filter_over) =
-                match std::mem::take(expr) {
-                    Expr::FunctionCall {
-                        distinctness,
-                        args,
-                        order_by,
-                        within_group,
-                        filter_over,
-                        ..
-                    } => (
-                        false,
-                        distinctness,
-                        args,
-                        order_by,
-                        within_group,
-                        filter_over,
-                    ),
-                    Expr::FunctionCallStar { filter_over, .. } => {
-                        (true, None, vec![], vec![], vec![], filter_over)
-                    }
-                    other => panic!("the typer keeps the call node of an aggregate, not {other:?}"),
-                };
-            let is_within_group = !within_group.is_empty();
-            let turso_ast::typed::CallTarget::Function(function) = chosen.target else {
-                panic!("the typer resolves an aggregate call to a function");
-            };
-            *expr = Expr::Typed(Box::new(Typed::Aggregate {
-                function,
-                star,
-                distinct: distinctness.is_some(),
-                args: args.into_iter().map(|arg| *arg).collect(),
-                order_by: if is_within_group {
-                    within_group
-                } else {
-                    order_by
-                },
-                within_group: is_within_group,
-                filter: filter_over.filter_clause.map(|filter| *filter),
-                levels_up: 0,
-                result: chosen.result.ty,
-                collation: chosen.result.collation,
-                input_collation: chosen.input_collation,
-            }));
-            Ok(())
-        }
-        CallKind::Window | CallKind::SetReturning => Ok(()),
-    }
+        other => panic!("the typer keeps the call node of an aggregate, not {other:?}"),
+    };
+    let is_within_group = !within_group.is_empty();
+    let turso_ast::typed::CallTarget::Function(function) = chosen.target else {
+        panic!("the typer resolves an aggregate call to a function");
+    };
+    *expr = Expr::Typed(Box::new(Typed::Aggregate {
+        function,
+        star,
+        distinct: matches!(distinctness, Some(Distinctness::Distinct)),
+        args: args.into_iter().map(|arg| *arg).collect(),
+        order_by: if is_within_group {
+            within_group
+        } else {
+            order_by
+        },
+        within_group: is_within_group,
+        filter: filter_over.filter_clause.map(|filter| *filter),
+        levels_up: 0,
+        result: chosen.result.ty,
+        collation: chosen.result.collation,
+        input_collation: chosen.input_collation,
+    }));
+    Ok(())
 }
 
 // The typed tree as text.
@@ -662,13 +630,18 @@ fn flatten<'a>(expr: &'a Expr, operator: Operator, out: &mut Vec<&'a Expr>) {
     }
 }
 
-fn const_value(value: &Datum, ty: u32) -> String {
-    match (value, ty) {
-        (Datum::Null, _) => "null".to_string(),
-        (Datum::Integer(value), 16 | 21 | 23 | 20) => value.to_string(),
-        (Datum::Text(value), 25 | 705) => format!("\"{value}\""),
-        (_, 16 | 21 | 23 | 20 | 25 | 705) => format!("<{value:?}>"),
-        _ => "_".to_string(),
+/// A constant's text in double quotes, as `expected/generate.py` writes it.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// PostgreSQL's number for a CoercionForm.
+fn coercion_form(format: CoercionForm) -> u8 {
+    match format {
+        CoercionForm::ExplicitCall => 0,
+        CoercionForm::ExplicitCast => 1,
+        CoercionForm::ImplicitCast => 2,
+        CoercionForm::SqlSyntax => 3,
     }
 }
 
@@ -690,6 +663,22 @@ fn render(expr: &Expr) -> String {
         Expr::Unary(UnaryOperator::Not, arg) => format!("(not {})", render(arg)),
         Expr::IsNull(arg) => format!("(isnull {})", render(arg)),
         Expr::NotNull(arg) => format!("(notnull {})", render(arg)),
+        Expr::SubqueryResult {
+            lhs: Some(lhs),
+            query_type: SubqueryType::In { tests, .. },
+            ..
+        } => {
+            let [test] = tests.as_slice() else {
+                panic!("the typer refuses a row on the left of IN (subquery)");
+            };
+            format!(
+                "(in_sublink {} {} {} {})",
+                test.operator.0,
+                test.input_collation.0,
+                render(lhs),
+                render(&test.value)
+            )
+        }
         Expr::Typed(node) => render_typed(node),
         other => {
             let name: &'static str = other.into();
@@ -700,9 +689,6 @@ fn render(expr: &Expr) -> String {
 
 fn render_typed(node: &Typed) -> String {
     match node {
-        Typed::InlinableCall { call, body } => {
-            format!("(inlinable {} {})", render(call), render(body))
-        }
         Typed::Const {
             value,
             ty,
@@ -712,7 +698,10 @@ fn render_typed(node: &Typed) -> String {
             ty.id.0,
             ty.modifier.0,
             collation.0,
-            const_value(value, ty.id.0)
+            match value {
+                Datum::Null => "null".to_string(),
+                value => quoted(&output_text(value, ty.id.0)),
+            }
         ),
         Typed::Param {
             parameter,
@@ -722,27 +711,20 @@ fn render_typed(node: &Typed) -> String {
             "(param {} {} {} {})",
             parameter.index, ty.id.0, ty.modifier.0, collation.0
         ),
-        Typed::ExecParam {
-            register,
-            ty,
-            collation,
-        } => format!(
-            "(execparam {} {} {} {})",
-            register, ty.id.0, ty.modifier.0, collation.0
-        ),
         Typed::Func {
             function,
             args,
             result,
             collation,
             input_collation,
-            format: _,
+            format,
         } => format!(
-            "(func {} {} {} {}{})",
+            "(func {} {} {} {} {}{})",
             function.0,
             result.id.0,
             collation.0,
             input_collation.0,
+            coercion_form(*format),
             render_list(args)
         ),
         Typed::Op {
@@ -813,34 +795,40 @@ fn render_typed(node: &Typed) -> String {
             arg,
             ty,
             collation,
-            format: _,
+            format,
         } => format!(
-            "(relabel {} {} {} {})",
+            "(relabel {} {} {} {} {})",
             ty.id.0,
             ty.modifier.0,
             collation.0,
+            coercion_form(*format),
             render(arg)
         ),
         Typed::CoerceViaIo {
             arg,
-            source: _source,
+            source: _,
             ty,
             collation,
-            format: _,
-        } => {
-            format!("(viaio {} {} {})", ty.0, collation.0, render(arg))
-        }
+            format,
+        } => format!(
+            "(viaio {} {} {} {})",
+            ty.0,
+            collation.0,
+            coercion_form(*format),
+            render(arg)
+        ),
         Typed::ArrayCoerce {
             arg,
             element,
             ty,
             collation,
-            format: _,
+            format,
         } => format!(
-            "(arraycoerce {} {} {} {} {})",
+            "(arraycoerce {} {} {} {} {} {})",
             ty.id.0,
             ty.modifier.0,
             collation.0,
+            coercion_form(*format),
             render(arg),
             render(element)
         ),
@@ -865,18 +853,6 @@ fn render_typed(node: &Typed) -> String {
         Typed::CaseTest { ty, collation } => {
             format!("(casetest {} {} {})", ty.id.0, ty.modifier.0, collation.0)
         }
-        Typed::CoerceToDomain {
-            arg,
-            ty,
-            collation,
-            format: _,
-        } => {
-            format!("(coercetodomain {} {} {})", ty.0, collation.0, render(arg))
-        }
-        Typed::CoerceToDomainValue { ty, collation } => format!(
-            "(coercetodomainvalue {} {} {})",
-            ty.id.0, ty.modifier.0, collation.0
-        ),
         Typed::Array {
             ty,
             element,
@@ -891,11 +867,12 @@ fn render_typed(node: &Typed) -> String {
             collation.0,
             render_list(elements)
         ),
-        Typed::Row {
-            args,
-            ty,
-            format: _,
-        } => format!("(row {}{})", ty.0, render_list(args)),
+        Typed::Row { args, ty, format } => format!(
+            "(row {} {}{})",
+            ty.0,
+            coercion_form(*format),
+            render_list(args)
+        ),
         Typed::Coalesce {
             ty,
             collation,
@@ -925,48 +902,8 @@ fn render_typed(node: &Typed) -> String {
         Typed::SqlValueFunction { function, ty } => {
             format!("(sqlvalue {function:?} {} {})", ty.id.0, ty.modifier.0)
         }
-        Typed::SubscriptingRef {
-            container,
-            container_type,
-            element,
-            result,
-            collation,
-            upper,
-            lower,
-        } => {
-            let bounds = |bounds: &[Option<Expr>]| {
-                bounds
-                    .iter()
-                    .map(|bound| bound.as_ref().map_or("-".to_string(), render))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            format!(
-                "(subscript {} {} {} {} {} {} (upper {}) (lower {}))",
-                container_type.0,
-                element.0,
-                result.id.0,
-                result.modifier.0,
-                collation.0,
-                render(container),
-                bounds(upper),
-                bounds(lower)
-            )
-        }
-        Typed::ArraySubLink {
-            subquery,
-            ty,
-            collation,
-        } => format!(
-            "(array_sublink {} {} {})",
-            ty.0,
-            collation.0,
-            render(subquery)
-        ),
         Typed::Aggregate {
             function,
-            star,
-            distinct,
             args,
             order_by,
             within_group,
@@ -976,6 +913,8 @@ fn render_typed(node: &Typed) -> String {
             input_collation,
             ..
         } => {
+            // The port computes no sort operator for an aggregate's ORDER BY (core picks it),
+            // so the line has the sort keys and not their direction.
             let order: Vec<Expr> = order_by.iter().map(|term| (*term.expr).clone()).collect();
             // PostgreSQL keeps WITHIN GROUP's direct arguments apart. Its aggregated arguments
             // are the sort keys.
@@ -985,19 +924,18 @@ fn render_typed(node: &Typed) -> String {
                 (&[], args)
             };
             format!(
-                "(agg {} {} {} {} {} {} (direct{}) (args{}) (order{}) {})",
+                "(agg {} {} {} {} (direct{}) (args{}) (order{}) {})",
                 function.0,
                 result.id.0,
                 collation.0,
                 input_collation.0,
-                if *star { "star" } else { "-" },
-                if *distinct { "distinct" } else { "-" },
                 render_list(direct),
                 render_list(aggregated),
                 render_list(&order),
                 filter.as_ref().map_or("-".to_string(), render)
             )
         }
+        other => unreachable!("no test case makes the typed node {other:?}"),
     }
 }
 
@@ -1016,36 +954,55 @@ fn render_value_type(ty: ValueType) -> String {
     format!("{} {} {}", ty.ty.id.0, ty.ty.modifier.0, ty.collation.0)
 }
 
-/// The cases of one test, and what PostgreSQL 18 made of each of them.
+/// The key of a case in `expected/pg18.tsv`: kind, SQL, second SQL.
+type Key = (String, String, String);
+
+/// The cases of one test, and what PostgreSQL made of each of them.
 pub(super) struct T {
     typer: Typer,
-    expected: HashMap<(String, String, String), String>,
+    /// The test's name in `expected/pg18.tsv`.
+    group: &'static str,
+    expected: HashMap<Key, String>,
+    compared: RefCell<HashSet<Key>>,
     failures: RefCell<Vec<String>>,
 }
 
 impl T {
-    pub(super) fn new() -> Self {
+    /// The cases of the test `group`: the lines of `expected/pg18.tsv` whose first field is
+    /// `group`.
+    pub(super) fn new(group: &'static str) -> Self {
         let mut expected = HashMap::new();
+        let mut columns = None;
         for line in include_str!("../expected/pg18.tsv").lines() {
-            let mut fields = line.splitn(4, '\t');
-            let kind = fields.next().unwrap().to_string();
-            let sql = fields.next().unwrap().to_string();
-            let sql2 = fields.next().unwrap().to_string();
-            let result = fields.next().unwrap().to_string();
-            expected.insert((kind, sql, sql2), result);
+            let fields: Vec<&str> = line.splitn(5, '\t').collect();
+            let [line_group, kind, sql, sql2, result] = fields[..] else {
+                panic!("a line of pg18.tsv has five fields: {line}");
+            };
+            if line_group.is_empty() && kind == "columns" {
+                columns = Some(result.to_string());
+            }
+            if line_group == group {
+                let key = (kind.to_string(), sql.to_string(), sql2.to_string());
+                assert!(
+                    expected.insert(key, result.to_string()).is_none(),
+                    "pg18.tsv has a case twice: {line}"
+                );
+            }
         }
-        let columns: Vec<String> = COLUMNS
+        let wanted: Vec<String> = COLUMNS
             .iter()
             .map(|(name, ty, modifier, collation)| format!("{name} {ty} {modifier} {collation}"))
             .collect();
         assert_eq!(
-            expected[&("columns".to_string(), String::new(), String::new())],
-            columns.join(","),
+            columns.as_deref(),
+            Some(wanted.join(",").as_str()),
             "the columns of the table t of PostgreSQL"
         );
         Self {
             typer: Typer::new(Arc::new(Builtins), Arc::new(Env), SearchPath::new(&[])),
+            group,
             expected,
+            compared: RefCell::default(),
             failures: RefCell::default(),
         }
     }
@@ -1058,8 +1015,12 @@ impl T {
             Some(expected) if *expected != actual => {
                 format!("{kind} {sql} {sql2}\n  PostgreSQL: {expected}\n  typer:      {actual}")
             }
-            Some(_) => return,
+            Some(_) => {
+                self.compared.borrow_mut().insert(key);
+                return;
+            }
         };
+        self.compared.borrow_mut().insert(key);
         self.failures.borrow_mut().push(message);
     }
 
@@ -1067,7 +1028,7 @@ impl T {
     pub(super) fn expr(&self, sql: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            bind(&mut typer, &mut expr)?;
+            bind(&mut typer, &mut expr, &CX)?;
             typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
             typer.finish_result_list(&mut [&mut expr], ResultListUse::Query, &CX)?;
             let ty = typer.value_type(&expr, &CX)?;
@@ -1080,7 +1041,7 @@ impl T {
     pub(super) fn cond(&self, sql: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            bind(&mut typer, &mut expr)?;
+            bind(&mut typer, &mut expr, &CX)?;
             typer.finish(
                 &mut expr,
                 ExprClauseKind::Condition { clause: "WHERE" },
@@ -1095,7 +1056,7 @@ impl T {
     pub(super) fn limit(&self, sql: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            bind(&mut typer, &mut expr)?;
+            bind(&mut typer, &mut expr, &CX)?;
             typer.finish(
                 &mut expr,
                 ExprClauseKind::LimitOffset { clause: "LIMIT" },
@@ -1106,23 +1067,60 @@ impl T {
         self.compare("limit", sql, "", result);
     }
 
-    /// The query `sql`, whose first column takes the common type of `inputs`.
-    pub(super) fn query(&self, sql: &str, place: UnifyKind, mut inputs: Vec<Expr>) {
+    /// The query `sql`, whose first column has the values `inputs`.
+    /// - `steps`: one kind for VALUES or JOIN USING. For a set operation, the kind of each
+    ///   operation from the left, so `a UNION ALL b UNION c` is `[UnionAll, Union]`.
+    ///
+    /// A set operation and JOIN USING print only the column's type. PostgreSQL's planner, not
+    /// its parse analysis, converts the arms of a set operation, and its merged USING column
+    /// reads the subquery's output column, which the test has no node for.
+    pub(super) fn query(&self, sql: &str, steps: &[UnifyKind], mut inputs: Vec<Expr>) {
         let mut typer = self.typer.statement();
         let result = (|| {
             for input in &mut inputs {
-                bind(&mut typer, input)?;
+                bind(&mut typer, input, &CX)?;
             }
-            if place == UnifyKind::JoinUsing {
-                // PostgreSQL types the equality of the two columns before it merges them, so the
-                // equality's error comes first.
-                let mut equality = op("=", inputs[0].clone(), inputs[1].clone());
-                typer.type_node(&mut equality, &CX)?;
+            match steps {
+                [UnifyKind::Values] => {
+                    // Core's unify_values_columns: unify, then finish each value.
+                    let mut refs: Vec<&mut Expr> = inputs.iter_mut().collect();
+                    let contexts: Vec<&dyn ColumnTypes> = refs.iter().map(|_| &CX as _).collect();
+                    let ty = typer.unify(&mut refs, &contexts, UnifyKind::Values)?;
+                    for input in &mut inputs {
+                        typer.finish(input, ExprClauseKind::ValuesRow, &CX)?;
+                    }
+                    Ok(format!(
+                        "(values{}) :: {}",
+                        render_list(&inputs),
+                        render_value_type(ty)
+                    ))
+                }
+                [UnifyKind::JoinUsing] => {
+                    // PostgreSQL types the equality of the two columns before it merges them, so
+                    // the equality's error comes first. Core at #13887 merges them first.
+                    let mut equality = op("=", inputs[0].clone(), inputs[1].clone());
+                    typer.type_node(&mut equality, &CX)?;
+                    let (left, right) = inputs.split_at_mut(1);
+                    let ty = typer.unify(
+                        &mut [&mut left[0], &mut right[0]],
+                        &[&CX, &CX],
+                        UnifyKind::JoinUsing,
+                    )?;
+                    Ok(render_value_type(ty))
+                }
+                steps => {
+                    assert_eq!(steps.len() + 1, inputs.len(), "one kind per set operation");
+                    // Core's unify_compound_columns: each operation unifies all arms to its left.
+                    let mut ty = None;
+                    for (index, step) in steps.iter().enumerate() {
+                        let mut refs: Vec<&mut Expr> = inputs[..index + 2].iter_mut().collect();
+                        let contexts: Vec<&dyn ColumnTypes> =
+                            refs.iter().map(|_| &CX as _).collect();
+                        ty = Some(typer.unify(&mut refs, &contexts, *step)?);
+                    }
+                    Ok(render_value_type(ty.expect("a set operation has two arms")))
+                }
             }
-            let mut inputs: Vec<&mut Expr> = inputs.iter_mut().collect();
-            let contexts: Vec<&dyn ColumnTypes> = inputs.iter().map(|_| &CX as _).collect();
-            let ty = typer.unify(&mut inputs, &contexts, place)?;
-            Ok(render_value_type(ty))
         })();
         self.compare("query", sql, "", result);
     }
@@ -1139,23 +1137,22 @@ impl T {
     ) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            bind(&mut typer, &mut first)?;
+            bind(&mut typer, &mut first, &CX)?;
             typer.finish(&mut first, ExprClauseKind::Result, &CX)?;
             typer.finish_result_list(&mut [&mut first], ResultListUse::SetOperationArm, &CX)?;
             let declared = typer.recursive_column_type(typer.value_type(&first, &CX)?);
-            let column = COLUMNS.iter().position(|c| c.0 == stand_in).unwrap();
             assert_eq!(
                 declared,
-                CX.column_type(TableInternalId::default(), column),
+                column_type(column_index(stand_in)),
                 "the column {stand_in} cannot stand in for x of {first_sql}"
             );
-            bind(&mut typer, &mut second)?;
+            bind(&mut typer, &mut second, &CX)?;
             typer.finish(&mut second, ExprClauseKind::Result, &CX)?;
             typer.finish_result_list(&mut [&mut second], ResultListUse::SetOperationArm, &CX)?;
             let overall = typer.unify(
                 &mut [&mut first, &mut second],
                 &[&CX, &CX],
-                UnifyKind::Union,
+                UnifyKind::UnionAll,
             )?;
             typer.check_recursive_column("r", 0, declared, overall)?;
             Ok(render_value_type(overall))
@@ -1172,7 +1169,7 @@ impl T {
                 ty: self.typer.column_type(&column_type, None)?,
                 kind: AssignKind::Default,
             };
-            bind(&mut typer, &mut expr)?;
+            bind(&mut typer, &mut expr, &CX)?;
             typer.assign(&mut expr, &target, &CX)?;
             typer.finish(&mut expr, ExprClauseKind::Stored, &CX)?;
             Ok(render(&expr))
@@ -1180,27 +1177,45 @@ impl T {
         self.compare("default", column, sql, result);
     }
 
-    /// `INSERT INTO t (column) VALUES (sql)`: whether parse analysis accepts it.
+    /// `INSERT INTO t (column) VALUES (sql)`: the tree that the column gets.
     pub(super) fn insert(&self, column: &str, sql: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            let target = AssignTarget {
-                column,
-                ty: CX.column_type(
-                    TableInternalId::default(),
-                    COLUMNS.iter().position(|c| c.0 == column).unwrap(),
-                ),
-                kind: AssignKind::Insert,
-            };
-            bind(&mut typer, &mut expr)?;
-            typer.assign(&mut expr, &target, &CX)?;
-            typer.finish(&mut expr, ExprClauseKind::Stored, &CX)?;
-            Ok("ok".to_string())
+            self.assign_to(&mut typer, column, &mut expr)?;
+            Ok(render(&expr))
         })();
         self.compare("insert", column, sql, result);
     }
 
-    /// `PREPARE p AS SELECT sql FROM t`: the parameter and result types.
+    /// `PREPARE p AS INSERT INTO t (column) VALUES (sql)`: the parameter types.
+    pub(super) fn insertparam(&self, column: &str, sql: &str, mut expr: Expr) {
+        let mut typer = self.typer.statement();
+        let result = (|| {
+            self.assign_to(&mut typer, column, &mut expr)?;
+            let parameters = typer.finish_statement()?;
+            Ok(format!("params={}", render_parameters(&parameters)))
+        })();
+        self.compare("insertparam", column, sql, result);
+    }
+
+    fn assign_to(
+        &self,
+        typer: &mut StatementTyper,
+        column: &str,
+        expr: &mut Expr,
+    ) -> Result<(), Error> {
+        let target = AssignTarget {
+            column,
+            ty: column_type(column_index(column)),
+            kind: AssignKind::Insert,
+        };
+        bind(typer, expr, &CX)?;
+        typer.assign(expr, &target, &CX)?;
+        typer.finish(expr, ExprClauseKind::Stored, &CX)
+    }
+
+    /// `PREPARE p AS SELECT sql FROM t`: the parameter types and the result column's type.
+    /// PostgreSQL keeps no tree of a prepared statement that a query can read.
     pub(super) fn prepare(&self, sql: &str, expr: Expr) {
         let result = self.prepare_result(expr);
         self.compare("prepare", sql, "", result);
@@ -1214,57 +1229,36 @@ impl T {
 
     fn prepare_result(&self, mut expr: Expr) -> Result<String, Error> {
         let mut typer = self.typer.statement();
-        bind(&mut typer, &mut expr)?;
+        bind(&mut typer, &mut expr, &CX)?;
         typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
         typer.finish_result_list(&mut [&mut expr], ResultListUse::Query, &CX)?;
         let parameters = typer.finish_statement()?;
-        let parameters: Vec<String> = parameters.iter().map(|ty| ty.id.0.to_string()).collect();
         let result = typer.value_type(&expr, &CX)?;
         Ok(format!(
-            "params={{{}}} results={{{}}}",
-            parameters.join(","),
-            result.ty.id.0
+            "params={} result={}",
+            render_parameters(&parameters),
+            render_value_type(result)
         ))
     }
 
-    /// `SELECT 1 FROM t WHERE left operator (SELECT columns FROM t)`: each column's comparison.
-    pub(super) fn sublink(
-        &self,
-        sql: &str,
-        operator: &str,
-        mut left: Expr,
-        columns: &[&str],
-        negate: bool,
-    ) {
-        let mut typer = self.typer.statement();
-        let result = (|| {
-            bind(&mut typer, &mut left)?;
-            let columns: Vec<ValueType> = columns
+    /// `SELECT 1 FROM t WHERE sql`, where `sql` is `left IN (SELECT columns FROM t)`.
+    pub(super) fn sublink(&self, sql: &str, left: Expr, columns: &[&str]) {
+        let cx = Cx {
+            subquery: columns
                 .iter()
-                .map(|name| {
-                    let column = COLUMNS.iter().position(|c| c.0 == *name).unwrap();
-                    CX.column_type(TableInternalId::default(), column)
-                })
-                .collect();
-            let test = typer.parse(&CX).sublink_test(
-                &OperatorName::unqualified(operator),
-                left,
-                &columns,
+                .map(|name| column_type(column_index(name)))
+                .collect(),
+        };
+        let mut typer = self.typer.statement();
+        let mut expr = in_subquery(left);
+        let result = (|| {
+            bind(&mut typer, &mut expr, &cx)?;
+            typer.finish(
+                &mut expr,
+                ExprClauseKind::Condition { clause: "WHERE" },
+                &cx,
             )?;
-            let mut text = if test.columns.len() == 1 {
-                render(&test.columns[0])
-            } else {
-                format!(
-                    "({}{})",
-                    if test.any_column { "or" } else { "and" },
-                    render_list(&test.columns)
-                )
-            };
-            text = format!("(sublink {text})");
-            if negate {
-                text = format!("(not {text})");
-            }
-            Ok(text)
+            Ok(render(&expr))
         })();
         self.compare("sublink", sql, "", result);
     }
@@ -1287,7 +1281,7 @@ impl T {
         need: turso_ast::typed::KeyRequirement,
     ) -> Result<String, Error> {
         let mut typer = self.typer.statement();
-        bind(&mut typer, &mut expr)?;
+        bind(&mut typer, &mut expr, &CX)?;
         typer.finish(&mut expr, ExprClauseKind::SortOrGroup, &CX)?;
         let order = self.typer.key_order(typer.value_type(&expr, &CX)?, need)?;
         Ok(format!(
@@ -1314,11 +1308,23 @@ impl T {
         self.compare("catalog", sql, "", Ok(actual));
     }
 
-    /// The defaults of `signature` that the typer appends to `given` written arguments.
-    pub(super) fn funcdefaults(&self, signature: &str, given: usize, mut expr: Expr) {
+    /// The btree member of an operator for an index search: `strategy key probe`, or empty.
+    /// `key` is `operator key-type left|right`: the side of the operator that the index key is on.
+    pub(super) fn keymember(&self, key: &str, actual: String) {
+        self.compare("keymember", key, "", Ok(actual));
+    }
+
+    /// The hash functions of the `=` operator `operator` for a hash join: `left right`, or empty.
+    pub(super) fn hashfuncs(&self, operator: &str, actual: String) {
+        self.compare("hashfuncs", operator, "", Ok(actual));
+    }
+
+    /// The defaults that the typer appends to a call of `signature` that has `given` arguments,
+    /// compared with the last defaults that pg_proc stores.
+    pub(super) fn funcdefaults(&self, signature: &str, given: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            bind(&mut typer, &mut expr)?;
+            bind(&mut typer, &mut expr, &CX)?;
             typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
             let Expr::Typed(node) = &expr else {
                 panic!("a call of a function is a typed node");
@@ -1326,9 +1332,33 @@ impl T {
             let Typed::Func { args, .. } = &**node else {
                 panic!("a call of a function is a function node");
             };
+            let given: usize = given.parse().expect("the number of written arguments");
             Ok(render_list(&args[given..]).trim().to_string())
         })();
-        self.compare("funcdefaults", signature, "", result);
+        self.compare("funcdefaults", signature, given, result);
+    }
+
+    /// `CREATE TABLE p (a parent PRIMARY KEY)` and `CREATE TABLE c (x child REFERENCES p)`:
+    /// pg_constraint's conpfeqop, conppeqop and conffeqop, and the operator family and input
+    /// type of the primary key's operator class.
+    pub(super) fn fkey(
+        &self,
+        child: &str,
+        parent: &str,
+        actual: &Result<ForeignKeyOperators, Error>,
+    ) {
+        let actual = match actual {
+            Ok(operators) => Ok(format!(
+                "{} {} {} {} {}",
+                operators.pfeqop,
+                operators.ppeqop,
+                operators.ffeqop,
+                operators.opfamily,
+                operators.opcintype
+            )),
+            Err(error) => Err(error.clone()),
+        };
+        self.compare("fkey", child, parent, actual);
     }
 
     pub(super) fn typer(&self) -> &Typer {
@@ -1338,19 +1368,135 @@ impl T {
     /// The typer's result for `expr`, for a case that the typer refuses and PostgreSQL accepts.
     pub(super) fn typer_only(&self, mut expr: Expr) -> Result<String, Error> {
         let mut typer = self.typer.statement();
-        bind(&mut typer, &mut expr)?;
+        bind(&mut typer, &mut expr, &CX)?;
         typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
         Ok(render(&expr))
     }
 
-    /// Fails the test when a case differs from PostgreSQL.
+    /// [T::typer_only] for `left IN (SELECT columns FROM t)` in WHERE.
+    pub(super) fn typer_only_sublink(&self, left: Expr, columns: &[&str]) -> Result<String, Error> {
+        let cx = Cx {
+            subquery: columns
+                .iter()
+                .map(|name| column_type(column_index(name)))
+                .collect(),
+        };
+        let mut typer = self.typer.statement();
+        let mut expr = in_subquery(left);
+        bind(&mut typer, &mut expr, &cx)?;
+        Ok(render(&expr))
+    }
+
+    /// Fails the test when a case differs from PostgreSQL, or when `expected/pg18.tsv` has a
+    /// case of this test that the test did not run.
     pub(super) fn done(self) {
-        let failures = self.failures.into_inner();
+        let mut failures = self.failures.into_inner();
+        let compared = self.compared.into_inner();
+        let mut stale: Vec<String> = self
+            .expected
+            .keys()
+            .filter(|key| !compared.contains(*key))
+            .map(|(kind, sql, sql2)| {
+                format!(
+                    "{kind} {sql} {sql2}\n  pg18.tsv has this case of {}, but the test has not: run expected/generate.py",
+                    self.group
+                )
+            })
+            .collect();
+        stale.sort();
+        failures.extend(stale);
         assert!(
             failures.is_empty(),
-            "{} cases differ from PostgreSQL 18:\n\n{}",
+            "{} cases differ from PostgreSQL:\n\n{}",
             failures.len(),
             failures.join("\n\n")
         );
+    }
+}
+
+fn render_parameters(parameters: &[DialectType]) -> String {
+    let ids: Vec<String> = parameters.iter().map(|ty| ty.id.0.to_string()).collect();
+    format!("{{{}}}", ids.join(","))
+}
+
+/// Calls the production port of `function` in a new session, as a direct call.
+fn call_port(function: u32, args: &[Value]) -> Result<Value, Error> {
+    oid_function_call(function, &Site::default(), &FixedSession::default(), args).map_err(|error| {
+        match error {
+            LimboError::Dialect(error) => {
+                let mut converted = Error::new(error.code, error.message);
+                converted.detail = error.detail;
+                converted.hint = error.hint;
+                converted
+            }
+            other => panic!("the port of function {function} failed with no SQLSTATE: {other}"),
+        }
+    })
+}
+
+/// The typed node's form of a port's value, as core's typer environment writes it.
+fn datum_of_value(value: Value) -> Datum {
+    match value {
+        Value::Null => Datum::Null,
+        Value::Numeric(Numeric::Integer(integer)) => Datum::Integer(integer),
+        Value::Numeric(Numeric::Float(float)) => Datum::Float(f64::from(float).to_bits()),
+        Value::Text(text) => Datum::Text(text.as_str().to_string()),
+        Value::Blob(blob) => Datum::Blob(blob.to_vec()),
+    }
+}
+
+/// The text that the production port of the type's output function writes for `value`.
+/// PostgreSQL's side prints the text that its own output function writes.
+fn output_text(value: &Datum, ty: u32) -> String {
+    let value = match value {
+        Datum::Null => unreachable!("the caller prints NULL itself"),
+        Datum::Integer(integer) => Value::from_i64(*integer),
+        Datum::Float(bits) => Value::from_f64(f64::from_bits(*bits)),
+        Datum::Text(text) => Value::build_text(text.clone()),
+        Datum::Blob(bytes) => {
+            Value::from_blob(ValueBlob::try_from_iter(bytes.iter().copied()).expect(ALLOC_ERR_MSG))
+        }
+    };
+    let typoutput = Builtins
+        .type_by_oid(ty)
+        .unwrap_or_else(|| panic!("the constant's type {ty} is built in"))
+        .typoutput;
+    match call_port(typoutput, &[value]) {
+        Ok(Value::Text(text)) => text.as_str().to_string(),
+        Ok(other) => panic!("the output function of type {ty} returned {other:?}"),
+        Err(error) => format!("<{} {}>", error.code, error.message),
+    }
+}
+
+fn column_type(column: usize) -> ValueType {
+    let (_, ty, modifier, collation) = COLUMNS[column];
+    ValueType {
+        ty: DialectType {
+            id: TypeId(ty),
+            modifier: TypeMod(modifier),
+        },
+        collation: CollationId(collation),
+    }
+}
+
+fn column_index(name: &str) -> usize {
+    COLUMNS
+        .iter()
+        .position(|column| column.0 == name)
+        .unwrap_or_else(|| panic!("the table t has no column {name}"))
+}
+
+/// `left IN (SELECT ..)` as the binder hands it to the typer: the subquery's columns come from
+/// [Cx::subquery_columns].
+fn in_subquery(left: Expr) -> Expr {
+    Expr::SubqueryResult {
+        subquery_id: TableInternalId::default(),
+        lhs: Some(Box::new(left)),
+        not_in: false,
+        query_type: SubqueryType::In {
+            cursor_id: 0,
+            affinity_str: Arc::new(String::new()),
+            tests: Vec::new(),
+        },
     }
 }
