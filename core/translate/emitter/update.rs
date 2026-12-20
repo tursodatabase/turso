@@ -2024,7 +2024,7 @@ fn emit_update_insns<'a>(
                 .any(|s| !s.has_been_evaluated() && s.is_post_write_returning());
             if has_post_write_returning_subqueries {
                 let cache_state = seed_returning_row_image_in_cache(
-                    table_references,
+                    &target_table,
                     start,
                     effective_rowid_reg,
                     &mut t_ctx.resolver,
@@ -2060,6 +2060,7 @@ fn emit_update_insns<'a>(
                     emit_returning_results(
                         program,
                         table_references,
+                        &target_table,
                         returning_columns,
                         start,
                         effective_rowid_reg,

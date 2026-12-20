@@ -172,3 +172,79 @@ test delete-fk-violation-no-persist {
 }
 expect error {
 }
+
+# ============================================================================
+# RETURNING reports the row that the UPDATE wrote. A self-referencing FK
+# action of the same statement can rewrite that row afterwards, but RETURNING
+# does not show that change (lang_returning.html). A subquery in RETURNING
+# runs after the action, so it sees the changed table.
+# ============================================================================
+
+@cross-check-integrity
+test update-returning-ignores-self-fk-cascade {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE, c TEXT REFERENCES t(b) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, 'x', 'x');
+    UPDATE t SET b = 'y' RETURNING a, b, c;
+    SELECT * FROM t;
+}
+expect {
+    1|y|x
+    1|y|y
+}
+
+@cross-check-integrity
+test update-returning-ignores-self-fk-set-null {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE u(a PRIMARY KEY, b REFERENCES u ON UPDATE SET NULL);
+    INSERT INTO u VALUES (1, 1);
+    UPDATE u SET a = 2 WHERE rowid = 1 RETURNING a, b;
+    SELECT * FROM u;
+}
+expect {
+    2|1
+    2|
+}
+
+@cross-check-integrity
+test update-returning-ignores-self-fk-set-default {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE v(a PRIMARY KEY, b DEFAULT 5 REFERENCES v ON UPDATE SET DEFAULT);
+    INSERT INTO v VALUES (5, 5), (1, 1);
+    UPDATE v SET a = 2 WHERE a = 1 RETURNING a, b;
+    SELECT * FROM v ORDER BY a;
+}
+expect {
+    2|1
+    2|5
+    5|5
+}
+
+@cross-check-integrity
+test update-returning-subquery-sees-self-fk-cascade {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE w(a PRIMARY KEY, b REFERENCES w ON UPDATE CASCADE);
+    INSERT INTO w VALUES (1, 1);
+    UPDATE w SET a = 2 RETURNING a, b, (SELECT b FROM w);
+    SELECT * FROM w;
+}
+expect {
+    2|1|2
+    2|2
+}
+
+# A reference to the target in a RETURNING subquery reads the row that the
+# UPDATE wrote, but the rows that the subquery scans have the change of the
+# cascade.
+@cross-check-integrity
+test update-returning-correlated-subquery-reads-written-row {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE w(a PRIMARY KEY, b REFERENCES w ON UPDATE CASCADE);
+    INSERT INTO w VALUES (1, 1);
+    UPDATE w SET a = 2 RETURNING (SELECT w.b), (SELECT count(*) FROM w AS x WHERE x.b = w.b);
+    SELECT * FROM w;
+}
+expect {
+    1|0
+    2|2
+}
