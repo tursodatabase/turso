@@ -147,10 +147,13 @@ impl ParseState<'_> {
             ));
         }
         // The Parse message and PREPARE give only a type oid, so there is no typmod.
+        // A declared unknown is no declaration, as in PostgreSQL: the first use decides.
+        // Example: `PREPARE p(unknown) AS SELECT $1 + 1, $1` gives $1 the type integer.
         let declared = match &parameter.kind {
             ParameterKind::Declared(ty) => Some(self.typename_type_id_and_mod(ty)?.0),
             _ => None,
-        };
+        }
+        .filter(|declared| *declared != UNKNOWNOID);
         let types = &mut self.params.types;
         if paramno > types.len() {
             types.resize(paramno, INVALID_OID);

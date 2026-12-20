@@ -1659,6 +1659,17 @@ fn parameter_types() {
         op("=", declared(1, ty("int4")), declared(2, ty("text"))),
     );
     t.prepared("numeric(10,2)", "$1", declared(1, ty2("numeric", 10, 2)));
+    // A declared unknown is no declaration: the first use decides the type.
+    t.prepared(
+        "unknown",
+        "($1 + 1) + $1",
+        op(
+            "+",
+            op("+", declared(1, ty("unknown")), num("1")),
+            declared(1, ty("unknown")),
+        ),
+    );
+    t.prepared("unknown", "$1", declared(1, ty("unknown")));
     t.prepared(
         "unknown",
         "$1 + i4",

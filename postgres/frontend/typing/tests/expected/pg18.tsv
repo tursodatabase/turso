@@ -674,6 +674,8 @@ parameter_types	prepared	int8	$1 || t	params={20} result=25 -1 100
 parameter_types	prepared	text	$1 + i4	ERROR 42883: operator does not exist: text + integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
 parameter_types	prepared	int4, text	$1 = $2	ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
 parameter_types	prepared	numeric(10,2)	$1	params={1700} result=1700 -1 0
+parameter_types	prepared	unknown	($1 + 1) + $1	params={23} result=23 -1 0
+parameter_types	prepared	unknown	$1	params={25} result=25 -1 100
 parameter_types	prepared	unknown	$1 + i4	params={23} result=23 -1 0
 parameter_types	prepared	nosuchtype	$1	ERROR 42704: type "nosuchtype" does not exist
 set_operations_and_values	query	SELECT 1 UNION SELECT 2.5		1700 -1 0
