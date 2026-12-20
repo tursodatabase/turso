@@ -1366,6 +1366,172 @@ impl T {
         self.compare("fkey", child, parent, actual);
     }
 
+    /// `SELECT * FROM sql`, where `sql` is the call `call`: the table name and the columns.
+    /// The harness writes the Func node of a set-returning call, as core does at #13887.
+    pub(super) fn fromfunc(
+        &self,
+        sql: &str,
+        mut call: Expr,
+        alias: Option<&str>,
+        columns: Option<ast::TableCallColumns>,
+    ) {
+        let mut typer = self.typer.statement();
+        let result = (|| {
+            let Expr::FunctionCall { name, args, .. } = &mut call else {
+                panic!("fromfunc takes a call");
+            };
+            let name = name.as_str().to_string();
+            for arg in args.iter_mut() {
+                bind(&mut typer, arg, &CX)?;
+            }
+            let chosen = typer.resolve_call(&mut call, &CX)?;
+            if chosen.kind == CallKind::SetReturning {
+                let Expr::FunctionCall { args, .. } = std::mem::take(&mut call) else {
+                    panic!("the typer keeps the call node of a set-returning call");
+                };
+                let turso_ast::typed::CallTarget::Function(function) = chosen.target else {
+                    panic!("a set-returning call calls a function");
+                };
+                call = Expr::Typed(Box::new(Typed::Func {
+                    function,
+                    args: args.into_iter().map(|arg| *arg).collect(),
+                    result: chosen.result.ty,
+                    collation: CollationId::NONE,
+                    input_collation: CollationId::NONE,
+                    format: CoercionForm::ExplicitCall,
+                }));
+            }
+            typer.finish_expr(&mut call, ExprClauseKind::FromFunction, &CX)?;
+            let (table, columns) =
+                typer.function_columns(&call, &name, alias, columns.as_ref(), &CX)?;
+            let columns: Vec<String> = columns
+                .into_iter()
+                .map(|(name, ty)| format!("{name} {}", render_value_type(ty)))
+                .collect();
+            Ok(format!("{table}: {}", columns.join(",")))
+        })();
+        self.compare("fromfunc", sql, "", result);
+    }
+
+    /// `CREATE TABLE d AS SELECT sql AS c FROM t`: the type, typmod and collation that the
+    /// declaration of `c` that the typer writes reads back as.
+    pub(super) fn ctas(&self, sql: &str, mut expr: Expr) {
+        let mut typer = self.typer.statement();
+        let result = (|| {
+            bind(&mut typer, &mut expr, &CX)?;
+            typer.finish_expr(&mut expr, ExprClauseKind::Result, &CX)?;
+            typer.finish_result_list(&mut [&mut expr], ResultListUse::Query, &CX)?;
+            let ty = typer.value_type(&expr, &CX)?;
+            let (declared, collation) = self.typer.declaration_of_type("c", ty)?;
+            self.typer
+                .type_of_declaration(&declared, collation.as_ref())
+                .map(render_value_type)
+        })();
+        self.compare("ctas", sql, "", result);
+    }
+
+    /// The `=` operator that the typer finds for the type names `types` (`left right`), or
+    /// empty.
+    pub(super) fn eqop(&self, types: &str) {
+        let result = (|| {
+            let [left, right] = types.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("eqop takes two type names");
+            };
+            let operator = self
+                .typer
+                .equality_operator(self.type_oid(left)?, self.type_oid(right)?)?;
+            Ok(operator.map_or(String::new(), |operator| operator.to_string()))
+        })();
+        self.compare("eqop", types, "", result);
+    }
+
+    /// `CREATE INDEX ON x (c)` for a column `c` of type `type_name`: the operator class.
+    pub(super) fn opclass(&self, type_name: &str) {
+        let result = (|| {
+            let opclass = self.typer.index_key_opclass(self.type_oid(type_name)?)?;
+            Ok(opclass.to_string())
+        })();
+        self.compare("opclass", type_name, "", result);
+    }
+
+    /// `CREATE FUNCTION f(x sql)`: the type of the parameter `x`, declared as `type_name`.
+    pub(super) fn funcparam(&self, sql: &str, type_name: ast::Type) {
+        let result = self
+            .typer
+            .sql_function_parameter_type(&type_name)
+            .map(|oid| oid.to_string());
+        self.compare("funcparam", sql, "", result);
+    }
+
+    /// `CREATE FUNCTION f(arguments) RETURNS result LANGUAGE sql`: the checks of the types.
+    /// `arguments` is a list of type names separated by ", ".
+    pub(super) fn funcsig(&self, arguments: &str, result_type: &str) {
+        let result = (|| {
+            let mut argument_types = Vec::new();
+            for name in arguments.split(", ").filter(|name| !name.is_empty()) {
+                argument_types.push(self.type_oid(name)?);
+            }
+            let return_type = self.type_oid(result_type)?;
+            self.typer
+                .check_procedure_signature(return_type, &argument_types)?;
+            self.typer
+                .check_sql_function_types(return_type, &argument_types)?;
+            Ok("ok".to_string())
+        })();
+        self.compare("funcsig", arguments, result_type, result);
+    }
+
+    /// A function that returns `result_type` and whose body is `SELECT sql`: "ok", or the
+    /// error. PostgreSQL stores no tree of the converted body, so only the error is compared.
+    pub(super) fn sqlbody(&self, result_type: &str, sql: &str, body: Expr) {
+        let result = self.sql_body(result_type, body).map(|_| "ok".to_string());
+        self.compare("sqlbody", result_type, sql, result);
+    }
+
+    /// The tree of the body `body` after [StatementTyperState::coerce_sql_body_to_result].
+    pub(super) fn sql_body(&self, result_type: &str, mut body: Expr) -> Result<String, Error> {
+        let mut typer = self.typer.statement();
+        let result = self.typer.type_of_declaration(&ty(result_type), None)?;
+        bind(&mut typer, &mut body, &CX)?;
+        typer.finish_expr(&mut body, ExprClauseKind::Result, &CX)?;
+        typer.coerce_sql_body_to_result(&mut body, result, &CX)?;
+        Ok(render(&body))
+    }
+
+    /// The tree of the body `body` of a strict SQL function after
+    /// [StatementTyperState::make_sql_body_strict]. `parameters` are the parameter types.
+    pub(super) fn strict_body(&self, parameters: &[&str], mut body: Expr) -> Result<String, Error> {
+        let mut typer = self.typer.statement();
+        let mut types = Vec::new();
+        for name in parameters {
+            types.push(self.typer.type_of_declaration(&ty(name), None)?.ty);
+        }
+        bind(&mut typer, &mut body, &CX)?;
+        typer.finish_expr(&mut body, ExprClauseKind::Result, &CX)?;
+        typer.make_sql_body_strict(&mut body, &types, &CX)?;
+        Ok(render(&body))
+    }
+
+    /// The type name `sql`, read as to_regtype does (`soft`) or as regtype input does:
+    /// `oid typmod`, or empty for a soft miss.
+    pub(super) fn regtype(&self, sql: &str, mode: &str, type_name: ast::Type) {
+        let soft = match mode {
+            "soft" => true,
+            "hard" => false,
+            other => panic!("regtype takes soft or hard, not {other}"),
+        };
+        let result = self
+            .typer
+            .parse_type_string_lookup(&type_name, soft)
+            .map(|found| found.map_or(String::new(), |(oid, typmod)| format!("{oid} {typmod}")));
+        self.compare("regtype", sql, mode, result);
+    }
+
+    /// The oid of the type `name`, which has no modifier.
+    fn type_oid(&self, name: &str) -> Result<u32, Error> {
+        Ok(self.typer.type_of_declaration(&ty(name), None)?.ty.id.0)
+    }
+
     pub(super) fn typer(&self) -> &TyperState {
         &self.typer
     }

@@ -37,7 +37,7 @@ impl TyperState {
         Self { catalog, env, path }
     }
 
-    fn searching(&self, path: SearchPath) -> Self {
+    pub(super) fn searching(&self, path: SearchPath) -> Self {
         Self {
             path,
             ..self.clone()

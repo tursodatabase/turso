@@ -34,12 +34,15 @@ create table t (
 """
 
 # The kinds that take a second SQL text, and the methods of T that run no case.
-TWO_TEXTS = {"default", "prepared", "insert", "insertparam", "recursive", "funcdefaults", "fkey"}
+TWO_TEXTS = {
+    "default", "prepared", "insert", "insertparam", "recursive", "funcdefaults", "fkey",
+    "funcsig", "regtype", "sqlbody",
+}
 ONE_TEXT = {
     "expr", "cond", "limit", "query", "prepare", "sublink", "orderby", "groupby", "coltype",
-    "catalog", "keymember", "hashfuncs",
+    "catalog", "keymember", "hashfuncs", "fromfunc", "ctas", "eqop", "opclass", "funcparam",
 }
-NOT_CASES = {"done", "typer", "typer_only", "typer_only_sublink"}
+NOT_CASES = {"done", "typer", "typer_only", "typer_only_sublink", "sql_body", "strict_body"}
 
 # The user types of ../foreign_keys.rs.
 USER_TYPES = [
@@ -512,6 +515,97 @@ def run_case_with(dsn, renderer, kind, sql, sql2):  # noqa: C901
         if err.strip():
             return error_of(err)
         return " ".join(" ".join(line.split("|")) for line in out.strip().splitlines())
+    if kind == "fromfunc":
+        # The FROM item's table name and its columns, as the view `v` stores them.
+        out, err = psql(
+            dsn,
+            "begin",
+            f"create view v as select * from {sql}",
+            "select ev_action from pg_rewrite where ev_class = 'v'::regclass",
+            "select string_agg(format('%s %s %s %s', attname, atttypid, atttypmod, attcollation), ','"
+            " order by attnum) from pg_attribute where attrelid = 'v'::regclass and attnum > 0",
+            "rollback",
+        )
+        if err.strip():
+            return error_of(err)
+        lines = out.strip().splitlines()
+        tree = Reader(lines[0]).value()[0]
+        return tree["rtable"][0]["eref"]["aliasname"] + ": " + lines[1]
+    if kind == "ctas":
+        out, err = psql(
+            dsn,
+            "begin",
+            f"create table d as select {sql} as c from t",
+            "select atttypid, atttypmod, attcollation from pg_attribute"
+            " where attrelid = 'd'::regclass and attnum = 1",
+            "rollback",
+        )
+        if err.strip():
+            return error_of(err)
+        return " ".join(out.strip().split("|"))
+    if kind == "eqop":
+        # The `=` operator that parse analysis picks for two values of the types, or empty
+        # when there is none or more than one.
+        left, right = sql.split()
+        tree, column = query_tree(dsn, f"create view v as select null::{left} = null::{right} as x")
+        if tree is None:
+            return "" if column.startswith(("ERROR 42883", "ERROR 42725")) else column
+        return tree["targetList"][0]["expr"]["opno"]
+    if kind == "opclass":
+        # The operator class of an index key of the type that names no operator class.
+        out, err = psql(
+            dsn,
+            "begin",
+            f"create table x (c {sql})",
+            "create index on x (c)",
+            "select indclass[0] from pg_index where indrelid = 'x'::regclass",
+            "rollback",
+        )
+        if err.strip():
+            return error_of(err)
+        return out.strip()
+    if kind == "funcparam":
+        out, err = psql(
+            dsn,
+            "begin",
+            f"create function f(x {sql}) returns int language sql as 'select 1'",
+            "select proargtypes[0] from pg_proc where oid = 'f'::regproc",
+            "rollback",
+        )
+        if err.strip():
+            return error_of(err)
+        return out.strip()
+    if kind == "funcsig":
+        # CREATE FUNCTION with the argument types `sql` and the return type `sql2`. The checks
+        # of the types run also when check_function_bodies is off, and those of the body do not.
+        _, err = psql(
+            dsn,
+            "begin",
+            "set local check_function_bodies = off",
+            f"create function f({sql}) returns {sql2} language sql as $$select null$$",
+            "rollback",
+        )
+        return error_of(err) if err.strip() else "ok"
+    if kind == "sqlbody":
+        # A function that returns `sql` and whose body is `SELECT sql2`.
+        _, err = psql(
+            dsn,
+            "begin",
+            f"create function f() returns {sql} language sql as $$select {sql2}$$",
+            "rollback",
+        )
+        return error_of(err) if err.strip() else "ok"
+    if kind == "regtype":
+        # A type name as text: `soft` reads it as to_regtype does, `hard` as regtype input.
+        literal = sql.replace("'", "''")
+        if sql2 == "soft":
+            query = f"select coalesce(to_regtype('{literal}')::oid || ' ' || to_regtypemod('{literal}'), '')"
+        else:
+            query = f"select '{literal}'::regtype::oid || ' ' || to_regtypemod('{literal}')"
+        out, err = psql(dsn, query)
+        if err.strip():
+            return error_of(err)
+        return out.strip()
     raise SystemExit(f"unknown kind {kind}")
 
 

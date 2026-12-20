@@ -166,7 +166,7 @@ impl StatementTyperState {
 
     /// Converts the typed body of an inlined SQL function to `result`, the call's type.
     /// The body is one SELECT of one expression (`check_sql_fn_retval`).
-    fn coerce_sql_body_to_result(
+    pub(super) fn coerce_sql_body_to_result(
         &mut self,
         body: &mut Expr,
         result: ValueType,
@@ -241,7 +241,7 @@ impl StatementTyperState {
     // Workaround for the missing SQL function executor. A subquery in the body still runs
     // for a NULL argument. No pg_catalog body has one that fails then.
     // FIXME(pg-fmgr-sql): the SQL function executor replaces this.
-    fn make_sql_body_strict(
+    pub(super) fn make_sql_body_strict(
         &mut self,
         body: &mut Expr,
         parameters: &[DialectType],

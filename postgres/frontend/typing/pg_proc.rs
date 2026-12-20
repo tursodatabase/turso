@@ -15,7 +15,11 @@ use crate::typing::typer::TyperState;
 impl TyperState {
     /// The checks of `ProcedureCreate` on a new function's types. They run before the
     /// lookup of a function with the same name.
-    fn check_procedure_signature(&self, return_type: Oid, argument_types: &[Oid]) -> Result<()> {
+    pub(super) fn check_procedure_signature(
+        &self,
+        return_type: Oid,
+        argument_types: &[Oid],
+    ) -> Result<()> {
         if let Some(detail) = self.check_valid_polymorphic_signature(return_type, argument_types)? {
             return Err(Error::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -37,7 +41,11 @@ impl TyperState {
 
     /// The checks of `fmgr_sql_validator` on a new SQL function's types.
     /// Returns true for a polymorphic parameter: then the body is not analyzed.
-    fn check_sql_function_types(&self, return_type: Oid, argument_types: &[Oid]) -> Result<bool> {
+    pub(super) fn check_sql_function_types(
+        &self,
+        return_type: Oid,
+        argument_types: &[Oid],
+    ) -> Result<bool> {
         if self.get_typtype(return_type) == TYPTYPE_PSEUDO
             && return_type != RECORDOID
             && return_type != VOIDOID

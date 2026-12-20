@@ -198,7 +198,7 @@ impl TyperState {
     }
 
     /// The btree comparison function of `family` for `left` and `right`, if any.
-    fn family_compare(
+    pub(super) fn family_compare(
         &self,
         family: OperatorFamily,
         left: TypeId,
@@ -367,7 +367,7 @@ impl TyperState {
 
     /// Port of `ResolveOpClass` for an index key with no operator class. Fails with 42704.
     /// Example: `CREATE INDEX ON t (p)` fails for a point column: point has no btree class.
-    fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
+    pub(super) fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
         let opclass = self.get_default_opclass(type_id, BTREE_AM_OID)?;
         if !oid_is_valid(opclass) {
             return Err(Error::new(

@@ -2307,3 +2307,319 @@ fn catalog_hooks() {
     assert_eq!(hash_keys(1070, 1561), "");
     t.done();
 }
+
+/// The column list `AS name(aliases)` of a function in FROM.
+fn aliases(names: &[&str], ordinality: bool) -> turso_ast::TableCallColumns {
+    turso_ast::TableCallColumns {
+        ordinality,
+        aliases: names
+            .iter()
+            .map(|name| turso_ast::Name::exact(name.to_string()))
+            .collect(),
+        definitions: vec![],
+    }
+}
+
+/// The column definition list `AS name(column type [COLLATE collation], ..)`.
+fn definitions(columns: &[(&str, &str, Option<&str>)]) -> turso_ast::TableCallColumns {
+    let definitions = columns
+        .iter()
+        .map(|(name, type_name, collation)| turso_ast::ColumnDefinition {
+            col_name: turso_ast::Name::exact(name.to_string()),
+            col_type: Some(ty(type_name)),
+            constraints: collation
+                .iter()
+                .map(|collation| turso_ast::NamedColumnConstraint {
+                    name: None,
+                    constraint: turso_ast::ColumnConstraint::Collate {
+                        collation_name: turso_ast::Name::exact(collation.to_string()),
+                    },
+                })
+                .collect(),
+        })
+        .collect();
+    turso_ast::TableCallColumns {
+        ordinality: false,
+        aliases: vec![],
+        definitions,
+    }
+}
+
+#[test]
+fn functions_in_from() {
+    let t = T::new("functions_in_from");
+    let series = || call("generate_series", vec![num("1"), num("3")]);
+    let to_record = || call("json_to_record", vec![s("{}")]);
+    t.fromfunc("generate_series(1, 3)", series(), None, None);
+    t.fromfunc("generate_series(1, 3) AS g", series(), Some("g"), None);
+    t.fromfunc(
+        "generate_series(1, 3) AS g(x)",
+        series(),
+        Some("g"),
+        Some(aliases(&["x"], false)),
+    );
+    t.fromfunc(
+        "generate_series(1, 3) WITH ORDINALITY AS g(x, n)",
+        series(),
+        Some("g"),
+        Some(aliases(&["x", "n"], true)),
+    );
+    t.fromfunc(
+        "generate_series(1, 3) AS g(x, y)",
+        series(),
+        Some("g"),
+        Some(aliases(&["x", "y"], false)),
+    );
+    t.fromfunc("abs(1)", call("abs", vec![num("1")]), None, None);
+    t.fromfunc(
+        "pg_get_keywords()",
+        call("pg_get_keywords", vec![]),
+        None,
+        None,
+    );
+    t.fromfunc(
+        "pg_get_keywords() AS k(a, b)",
+        call("pg_get_keywords", vec![]),
+        Some("k"),
+        Some(aliases(&["a", "b"], false)),
+    );
+    t.fromfunc(
+        "json_to_record('{}') AS r(a int4, b text COLLATE \"C\")",
+        to_record(),
+        Some("r"),
+        Some(definitions(&[
+            ("a", "int4", None),
+            ("b", "text", Some("C")),
+        ])),
+    );
+    t.fromfunc("json_to_record('{}')", to_record(), None, None);
+    t.fromfunc(
+        "generate_series(1, 3) AS g(x int4)",
+        series(),
+        Some("g"),
+        Some(definitions(&[("x", "int4", None)])),
+    );
+    t.fromfunc(
+        "pg_get_keywords() AS k(a int4)",
+        call("pg_get_keywords", vec![]),
+        Some("k"),
+        Some(definitions(&[("a", "int4", None)])),
+    );
+    t.fromfunc(
+        "json_to_record('{}') AS r(a int4, a text)",
+        to_record(),
+        Some("r"),
+        Some(definitions(&[("a", "int4", None), ("a", "text", None)])),
+    );
+    t.fromfunc(
+        "json_to_record('{}') AS r(a cstring)",
+        to_record(),
+        Some("r"),
+        Some(definitions(&[("a", "cstring", None)])),
+    );
+    t.done();
+}
+
+#[test]
+fn create_table_as() {
+    let t = T::new("create_table_as");
+    t.ctas("i4", col("i4"));
+    t.ctas("n2", col("n2"));
+    t.ctas("vc", col("vc"));
+    t.ctas("bc", col("bc"));
+    t.ctas("tc", col("tc"));
+    t.ctas("nm", col("nm"));
+    t.ctas("ia", col("ia"));
+    t.ctas("ta", col("ta"));
+    t.ctas("'a'", s("a"));
+    t.ctas("1.5::numeric(5,2)", cast(num("1.5"), ty2("numeric", 5, 2)));
+    t.ctas("t COLLATE \"POSIX\"", collate(col("t"), "POSIX"));
+    t.ctas("'a'::cstring", cast(s("a"), ty("cstring")));
+    t.done();
+}
+
+#[test]
+fn sql_functions() {
+    let t = T::new("sql_functions");
+    t.funcsig("int4", "int4");
+    t.funcsig("", "anyelement");
+    t.funcsig("anyelement", "anyelement");
+    t.funcsig("int4", "anyrange");
+    t.funcsig("int4", "anycompatible");
+    t.funcsig("int4", "internal");
+    t.funcsig("int4", "cstring");
+    t.funcsig("cstring", "int4");
+    t.funcsig("int4", "void");
+    // PostgreSQL then skips the analysis of the body. No catalog row shows it.
+    let typer = t.typer();
+    assert_eq!(typer.check_sql_function_types(2283, &[2283]).unwrap(), true);
+    assert_eq!(typer.check_sql_function_types(23, &[23]).unwrap(), false);
+    t.funcparam("int4", ty("int4"));
+    t.funcparam("int4[]", array_of(ty("int4")));
+    t.funcparam("varchar(5)", ty1("varchar", 5));
+    t.funcparam("pg_catalog.text", qualified("pg_catalog", "text"));
+    t.funcparam("nosuch", ty("nosuch"));
+    t.funcparam("nosuch.int4", qualified("nosuch", "int4"));
+    t.sqlbody("int4", "1", num("1"));
+    t.sqlbody("numeric", "1", num("1"));
+    t.sqlbody("int4", "1.5", num("1.5"));
+    t.sqlbody("text", "'a'", s("a"));
+    t.sqlbody("int4", "'a'", s("a"));
+    t.sqlbody(
+        "int4",
+        "current_date",
+        sql_value(SqlValueFunction::CurrentDate, None),
+    );
+    // PostgreSQL converts the body when it inlines a call. It stores and prints no tree of it.
+    assert_eq!(
+        t.sql_body("numeric", num("1")).unwrap(),
+        "(func 1740 1700 0 0 2 (const 23 -1 0 \"1\"))"
+    );
+    // PostgreSQL inlines a strict SQL function only when its body is strict. It stores and
+    // prints no tree of it.
+    assert_eq!(
+        t.strict_body(&["int4"], op("+", declared(1, ty("int4")), num("1")))
+            .unwrap(),
+        "(op 551 177 23 0 0 (param 1 23 -1 0) (const 23 -1 0 \"1\"))"
+    );
+    assert_eq!(
+        t.strict_body(
+            &["int4"],
+            coalesce(vec![declared(1, ty("int4")), num("0")])
+        )
+        .unwrap(),
+        "(case 23 0 - (when (notnull (param 1 23 -1 0)) (coalesce 23 0 (param 1 23 -1 0) (const 23 -1 0 \"0\"))) -)"
+    );
+    t.done();
+}
+
+/// The oids separated by spaces, as PostgreSQL prints an oidvector.
+fn oids(oids: &[u32]) -> String {
+    oids.iter()
+        .map(|oid| oid.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A type name with a schema.
+fn qualified(schema: &str, name: &str) -> turso_ast::Type {
+    turso_ast::Type {
+        namespace: Some(schema.to_string()),
+        ..ty(name)
+    }
+}
+
+#[test]
+fn type_names() {
+    let t = T::new("type_names");
+    t.regtype("int4", "soft", ty("int4"));
+    t.regtype("int4", "hard", ty("int4"));
+    t.regtype("numeric(10,2)", "hard", ty2("numeric", 10, 2));
+    t.regtype("int4[]", "soft", array_of(ty("int4")));
+    t.regtype("pg_catalog.int4", "hard", qualified("pg_catalog", "int4"));
+    t.regtype("nosuch", "soft", ty("nosuch"));
+    t.regtype("nosuch", "hard", ty("nosuch"));
+    t.regtype("nosuch.int4", "soft", qualified("nosuch", "int4"));
+    t.regtype("nosuch.int4", "hard", qualified("nosuch", "int4"));
+    t.regtype("numeric(0)", "soft", ty1("numeric", 0));
+    let typer = t.typer();
+    let schema = |name: &str| typer.schema_of_type_name(name).unwrap().unwrap_or_default();
+    t.catalog(
+        "select coalesce((select typnamespace::regnamespace::text from pg_type where oid = to_regtype('int4')), '') || '|' || coalesce((select typnamespace::regnamespace::text from pg_type where oid = to_regtype('nosuch')), '')",
+        format!("{}|{}", schema("int4"), schema("nosuch")),
+    );
+    t.done();
+}
+
+#[test]
+fn catalog_lookups() {
+    use crate::typing::SearchPath;
+    use turso_ast::typed::OperatorFamily;
+    use turso_ast::TypeId;
+    let t = T::new("catalog_lookups");
+    let typer = t.typer();
+    t.catalog(
+        "select string_agg(typcollation::text, ' ' order by oid) from pg_type where oid in (19, 23, 25)",
+        oids(&[19, 23, 25].map(|oid| typer.type_collation(oid))),
+    );
+    t.catalog(
+        "select string_agg((case when typsubscript = 'array_subscript_handler'::regproc then typelem else 0 end)::text, ' ' order by oid) from pg_type where oid in (19, 22, 23, 1007)",
+        oids(&[19, 22, 23, 1007].map(|oid| typer.base_element_type(oid))),
+    );
+    let compare = |left: u32, right: u32| {
+        typer
+            .family_compare(OperatorFamily(1976), TypeId(left), TypeId(right))
+            .map_or(String::new(), |function| function.0.to_string())
+    };
+    t.catalog(
+        "select coalesce((select amproc::oid::text from pg_amproc where amprocfamily = 1976 and amproclefttype = 23 and amprocrighttype = 20 and amprocnum = 1), '') || '|' || coalesce((select amproc::oid::text from pg_amproc where amprocfamily = 1976 and amproclefttype = 23 and amprocrighttype = 25 and amprocnum = 1), '')",
+        format!("{}|{}", compare(23, 20), compare(23, 25)),
+    );
+    t.eqop("int4 int4");
+    t.eqop("int4 int8");
+    t.eqop("date timestamp");
+    t.eqop("varchar text");
+    t.eqop("bpchar text");
+    t.eqop("int4 text");
+    t.eqop("point point");
+    t.opclass("int4");
+    t.opclass("varchar");
+    t.opclass("_int4");
+    t.opclass("point");
+    let cast_type = |oid: u32| {
+        let ty = typer.foreign_key_cast_type(oid).unwrap();
+        format!("{}.{}", ty.namespace.unwrap(), ty.name)
+    };
+    t.catalog(
+        "select string_agg(nspname || '.' || typname, ' ' order by pg_type.oid) from pg_type join pg_namespace on pg_namespace.oid = typnamespace where pg_type.oid in (23, 1043)",
+        format!("{} {}", cast_type(23), cast_type(1043)),
+    );
+    // PostgreSQL casts to the polymorphic type anyarray here, which the typer cannot do.
+    assert_eq!(
+        typer.foreign_key_cast_type(2277).unwrap_err().code,
+        errcodes::ERRCODE_FEATURE_NOT_SUPPORTED
+    );
+    // The server's default search_path, "$user", public, gives pg_catalog and public.
+    let path = typer.searching(SearchPath::new(&[2200]));
+    t.catalog(
+        "select string_agg(n::regnamespace::oid::text, ' ' order by i) from unnest(current_schemas(true)) with ordinality as s(n, i)",
+        oids(path.search_path().schemas()),
+    );
+    let mut candidates: Vec<String> = typer
+        .call_candidates("pg_catalog", "abs", 1)
+        .unwrap()
+        .into_iter()
+        .map(|(args, variadic)| format!("{} {variadic}", oids(&args)))
+        .collect();
+    candidates.sort();
+    t.catalog(
+        "select string_agg(proargtypes::text || ' false', ';' order by proargtypes::text collate \"C\") from pg_proc where proname = 'abs' and pronamespace = 11",
+        candidates.join(";"),
+    );
+    // PostgreSQL has no SQL function that lists the candidates after a VARIADIC expansion.
+    assert_eq!(
+        typer.call_candidates("pg_catalog", "concat", 2).unwrap(),
+        vec![(vec![2276, 2276], true)]
+    );
+    let mut found = typer
+        .funcname_get_candidates(Some("pg_catalog"), "abs", Some(1), false)
+        .unwrap();
+    found.sort();
+    t.catalog(
+        "select string_agg(oid || ' ' || proargtypes::text, ';' order by oid) from pg_proc where proname = 'abs' and pronamespace = 11 and pronargs = 1",
+        found
+            .iter()
+            .map(|(oid, args)| format!("{oid} {}", oids(args)))
+            .collect::<Vec<_>>()
+            .join(";"),
+    );
+    // to_regprocedure returns NULL for a missing schema, as the lookup with missing_ok does.
+    let missing = typer
+        .funcname_get_candidates(Some("nosuch"), "abs", None, true)
+        .unwrap();
+    t.catalog(
+        "select to_regprocedure('nosuch.abs(int4)') is null",
+        if missing.is_empty() { "t" } else { "f" }.to_string(),
+    );
+    t.done();
+}

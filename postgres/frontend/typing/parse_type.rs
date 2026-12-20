@@ -60,7 +60,7 @@ impl TyperState {
     /// [TyperState::type_of_declaration] reads it back with only pg_catalog on the search path.
     /// Fails for a pseudo-type.
     /// Example: `CREATE TABLE t AS SELECT 1.5::numeric(5,2) AS x` declares `x numeric(5,2)`.
-    fn declaration_of_type(
+    pub(super) fn declaration_of_type(
         &self,
         column: &str,
         ty: ValueType,
@@ -187,7 +187,7 @@ impl TyperState {
 
     /// The schema of the type that the unqualified `name` finds, or None. A stored
     /// definition names this schema, so it reads the same type with no search path.
-    fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
+    pub(super) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
         let typoid = typename_get_typid(&*self.catalog, &self.path, name)?;
         if !oid_is_valid(typoid) {
             return Ok(None);
@@ -202,7 +202,7 @@ impl TyperState {
 
     /// The type of an SQL function parameter that CREATE FUNCTION declares as `type_name`.
     /// Its errors do not quote the name, unlike `typenameType`.
-    fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
+    pub(super) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
         match self.lookup_type_name(type_name)? {
             Some((tup, _)) if !tup.typisdefined => Err(Error::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -260,7 +260,7 @@ impl TyperState {
 
     /// The lookup part of `parseTypeString`. With `soft`, a missing type or schema is the
     /// inner `Err`. The outer `Err` is an error that PostgreSQL always raises.
-    fn parse_type_string_lookup(
+    pub(super) fn parse_type_string_lookup(
         &self,
         type_name: &ast::Type,
         soft: bool,

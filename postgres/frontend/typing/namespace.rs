@@ -234,7 +234,7 @@ pub(super) fn funcname_get_candidates(
 impl crate::typing::typer::TyperState {
     /// `FuncnameGetCandidates` for a qualified or unqualified name. `nargs` None matches any
     /// count. With `missing_ok`, a missing schema returns no candidates.
-    fn funcname_get_candidates(
+    pub(super) fn funcname_get_candidates(
         &self,
         schema: Option<&str>,
         name: &str,
@@ -269,7 +269,7 @@ impl crate::typing::typer::TyperState {
 
     /// The candidates of a call with `nargs` arguments, in the form that func_get_detail uses.
     /// Each is the argument types for the call, and whether it expands VARIADIC.
-    fn call_candidates(
+    pub(super) fn call_candidates(
         &self,
         schema: &str,
         name: &str,
@@ -295,7 +295,7 @@ impl crate::typing::typer::TyperState {
             .collect())
     }
 
-    fn search_path(&self) -> &SearchPath {
+    pub(super) fn search_path(&self) -> &SearchPath {
         &self.path
     }
 }

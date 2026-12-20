@@ -123,12 +123,12 @@ impl TyperState {
     }
 
     /// `get_typcollation`, for the printer of a constant.
-    fn type_collation(&self, typid: Oid) -> Oid {
+    pub(super) fn type_collation(&self, typid: Oid) -> Oid {
         self.get_typcollation(typid)
     }
 
     /// `get_base_element_type`, for the printer of `x op ANY (array)`.
-    fn base_element_type(&self, typid: Oid) -> Oid {
+    pub(super) fn base_element_type(&self, typid: Oid) -> Oid {
         self.get_base_element_type(typid)
     }
 

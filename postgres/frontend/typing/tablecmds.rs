@@ -115,7 +115,7 @@ impl TyperState {
 
 impl TyperState {
     /// The type name for a cast in a foreign key check's query, with its schema.
-    fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
+    pub(super) fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
         let row = self.type_row(typid)?;
         if row.typtype == TYPTYPE_PSEUDO {
             // FIXME(pg-catalog): PostgreSQL casts to the opclass input type, which can be
