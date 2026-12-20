@@ -85,3 +85,152 @@ test without-rowid-pk-collate-nocase-key-order-integrity {
 expect {
     2000|A104|z987
 }
+
+# An entry of PRIMARY KEY(...) that names a column again with the same
+# collation adds nothing to the key: SQLite leaves it out. The table works,
+# and a key that is equal under that collation is a duplicate.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-same-collation {
+    CREATE TABLE t(a, b, PRIMARY KEY(a, b, A)) WITHOUT ROWID;
+    INSERT INTO t VALUES('y', 2), ('x', 1);
+    INSERT OR IGNORE INTO t VALUES('x', 1);
+    INSERT INTO t VALUES('w', 3), ('z', 0);
+    SELECT * FROM t;
+    SELECT b FROM t WHERE a = 'z';
+}
+expect {
+    w|3
+    x|1
+    y|2
+    z|0
+    0
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-same-explicit-collation {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE nocase, b, a COLLATE NOCASE)) WITHOUT ROWID;
+    INSERT INTO t VALUES('b', 1), ('A', 1);
+    INSERT OR IGNORE INTO t VALUES('a', 1);
+    SELECT * FROM t;
+}
+expect {
+    A|1
+    b|1
+}
+
+# The second entry takes the collation of the column, which is the
+# collation that the first entry names.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-same-collation-from-column {
+    CREATE TABLE t(a COLLATE nocase, b, PRIMARY KEY(a COLLATE nocase, b, a)) WITHOUT ROWID;
+    INSERT INTO t VALUES('b', 1), ('A', 1);
+    INSERT OR IGNORE INTO t VALUES('a', 1);
+    SELECT * FROM t;
+}
+expect {
+    A|1
+    b|1
+}
+
+# The record has a field for c after the key fields. A key entry for each
+# PRIMARY KEY(...) entry would compare c in place of the repeated a, so
+# rows that differ only in c would not be duplicates.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-duplicate-differs-in-other-column {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a, b, a)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1, 'x');
+    INSERT INTO t VALUES('A', 1, 'y');
+}
+expect error {
+    UNIQUE constraint failed: t.a, t.b
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-first-duplicate-differs-in-other-column {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a COLLATE nocase, a COLLATE nocase, b)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1, 'x');
+    INSERT OR IGNORE INTO t VALUES('a', 1, 'y');
+    INSERT INTO t VALUES('a', 0, 'z');
+    SELECT * FROM t;
+}
+expect {
+    a|0|z
+    A|1|x
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-index-info {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a, b, a)) WITHOUT ROWID;
+    PRAGMA index_info(sqlite_autoindex_t_1);
+}
+expect {
+    0|0|a
+    1|1|b
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-index-list-origin {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a, b, a)) WITHOUT ROWID;
+    CREATE TABLE u(a, b, PRIMARY KEY(a COLLATE nocase, b, a COLLATE nocase)) WITHOUT ROWID;
+    CREATE TABLE v(a, b, PRIMARY KEY(a, a)) WITHOUT ROWID;
+    PRAGMA index_list(t);
+    PRAGMA index_list(u);
+    PRAGMA index_list(v);
+}
+expect {
+    0|sqlite_autoindex_t_1|1|pk|0
+    0|sqlite_autoindex_u_1|1|pk|0
+    0|sqlite_autoindex_v_1|1|pk|0
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-pk-repeats-column-integrity {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a, b, a)) WITHOUT ROWID;
+    WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 2000)
+        INSERT OR IGNORE INTO t SELECT v % 50, v % 7, 2000 - v FROM n;
+    SELECT count(*), sum(c) FROM t;
+}
+expect {
+    350|638575
+}
+
+# An entry without COLLATE on a column without COLLATE is BINARY, so a
+# repeated entry with COLLATE binary has the same collation and is left out.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-pk-repeats-column-explicit-binary-last {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a, b, a COLLATE binary)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1, 'x');
+    INSERT OR IGNORE INTO t VALUES('A', 1, 'y');
+    INSERT INTO t VALUES('a', 1, 'z');
+    SELECT * FROM t;
+}
+expect {
+    A|1|x
+    a|1|z
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-pk-repeats-column-explicit-binary-first {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a COLLATE BINARY, b, a)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1, 'x');
+    INSERT OR IGNORE INTO t VALUES('A', 1, 'y');
+    INSERT INTO t VALUES('a', 1, 'z');
+    SELECT * FROM t;
+}
+expect {
+    A|1|x
+    a|1|z
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-repeats-column-explicit-binary-duplicate {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a, b, a COLLATE binary)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1, 'x');
+    INSERT INTO t VALUES('A', 1, 'y');
+}
+expect error {
+    UNIQUE constraint failed: t.a, t.b
+}
