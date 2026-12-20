@@ -146,6 +146,16 @@ pub trait DialectChecks {
     /// SQLite indexes values of any type.
     fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
 
+    /// Checks an UPDATE ... FROM whose RETURNING names a FROM table. Example:
+    /// `UPDATE t SET a = 2 FROM u WHERE t.a = u.a RETURNING u.a` works in PostgreSQL.
+    /// SQLite fails with "no such column: u.a". Core keeps only the target row, so the
+    /// PostgreSQL frontend fails with 0A000.
+    /// - `binds_with_from`: binds RETURNING with the FROM tables too.
+    fn check_returning_names_from_table(
+        &self,
+        binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
+
     /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
     /// the objects that depend on the table (see
     /// [super::Dialect::relation_dependents]) and that the statement does

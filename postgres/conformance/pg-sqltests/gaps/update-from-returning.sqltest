@@ -1,0 +1,50 @@
+# The RETURNING list of UPDATE ... FROM can read the tables of FROM in
+# PostgreSQL. tursopg keeps only the row of the target table for RETURNING,
+# so it refuses such a list with 0A000 (FIXME(pg-update-from-returning)).
+# The expected answers are PostgreSQL 18's.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int, b int);
+    CREATE TABLE u (a int, c int);
+    INSERT INTO t VALUES (1, 0);
+    INSERT INTO u VALUES (1, 10);
+}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-qualified-column-of-from {
+    UPDATE t SET b = u.c FROM u WHERE t.a = u.a RETURNING t.a, u.c;
+}
+expect {
+    1|10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RETURNING a column of a table of FROM in UPDATE is not supported
+}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-column-of-from {
+    UPDATE t SET b = u.c FROM u WHERE t.a = u.a RETURNING c;
+}
+expect {
+    10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+test update-from-returning-a-missing-column-of-from-errors {
+    UPDATE t SET b = u.c FROM u WHERE t.a = u.a RETURNING u.zz;
+}
+@sqlstate 42703
+expect error {
+    column u.zz does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: u.zz
+}

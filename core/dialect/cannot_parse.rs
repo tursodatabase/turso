@@ -663,6 +663,13 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_returning_names_from_table(
+        &self,
+        _binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_truncate(
         &self,
         _schema: &Schema,

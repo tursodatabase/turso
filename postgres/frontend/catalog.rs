@@ -1236,6 +1236,21 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    fn check_returning_names_from_table(
+        &self,
+        binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // A list with an error that the FROM tables do not fix: return that error.
+        binds_with_from()?;
+        // FIXME(pg-update-from-returning): core keeps only the target row for RETURNING,
+        // not the joined FROM rows.
+        Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "RETURNING a column of a table of FROM in UPDATE is not supported",
+            None,
+        ))
+    }
+
     fn check_truncate(
         &self,
         schema: &Schema,
