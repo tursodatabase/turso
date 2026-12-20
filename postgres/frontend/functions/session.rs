@@ -337,7 +337,7 @@ impl ProcDescription {
 
 /// The constants of `text`, literal constants with `, ` between two of
 /// them. A constant in quotes can hold `, `.
-fn split_constant_list(text: &str) -> Vec<String> {
+pub(crate) fn split_constant_list(text: &str) -> Vec<String> {
     let mut constants = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;

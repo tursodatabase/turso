@@ -10,6 +10,7 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::session::split_constant_list;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::{CoercionContext, CoercionPath};
 use crate::typing::error::{Error, Result};
@@ -1172,50 +1173,34 @@ impl Parse<'_> {
 /// Parses a `, `-separated list of NULL, true, false, numbers and quoted strings.
 /// Returns None for any other text.
 fn constant_list(text: &str) -> Option<Vec<ast::Literal>> {
-    let mut literals = Vec::new();
-    let mut rest = text.trim();
-    loop {
-        let end;
-        let literal;
-        if rest.starts_with('\'') {
-            let bytes = rest.as_bytes();
-            let mut index = 1;
-            loop {
-                match bytes.get(index) {
-                    None => return None,
-                    Some(b'\'') if bytes.get(index + 1) == Some(&b'\'') => index += 2,
-                    Some(b'\'') => break,
-                    Some(_) => index += 1,
-                }
-            }
-            end = index + 1;
-            literal = ast::Literal::String(rest[..end].to_string());
-        } else {
-            end = rest.find(',').unwrap_or(rest.len());
-            let word = rest[..end].trim_end();
-            literal = match word {
-                "NULL" => ast::Literal::Null,
-                "true" => ast::Literal::True,
-                "false" => ast::Literal::False,
-                _ => {
-                    let number = word
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || byte == b'.')
-                        && word.bytes().filter(|byte| *byte == b'.').count() <= 1
-                        && word.bytes().any(|byte| byte.is_ascii_digit());
-                    if !number {
-                        return None;
-                    }
-                    ast::Literal::Numeric(word.to_string())
-                }
-            };
+    split_constant_list(text)
+        .iter()
+        .map(|constant| constant_literal(constant))
+        .collect()
+}
+
+/// Returns the literal of one constant of [constant_list], or None.
+fn constant_literal(constant: &str) -> Option<ast::Literal> {
+    if let Some(quoted) = constant.strip_prefix('\'') {
+        // A quote inside a string is doubled: `'a''b'` is one string, `'a' 'b'` is not.
+        let body = quoted.strip_suffix('\'')?;
+        if body.replace("''", "").contains('\'') {
+            return None;
         }
-        literals.push(literal);
-        rest = rest[end..].trim_start();
-        if rest.is_empty() {
-            return Some(literals);
+        return Some(ast::Literal::String(constant.to_string()));
+    }
+    match constant {
+        "NULL" => Some(ast::Literal::Null),
+        "true" => Some(ast::Literal::True),
+        "false" => Some(ast::Literal::False),
+        _ => {
+            let number = constant
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                && constant.bytes().filter(|byte| *byte == b'.').count() <= 1
+                && constant.bytes().any(|byte| byte.is_ascii_digit());
+            number.then(|| ast::Literal::Numeric(constant.to_string()))
         }
-        rest = rest.strip_prefix(',')?.trim_start();
     }
 }
 
@@ -1247,6 +1232,8 @@ mod tests {
             constant_list("'a''b, c'"),
             Some(vec![Str("'a''b, c'".into())])
         );
+        assert_eq!(constant_list("'a'''"), Some(vec![Str("'a'''".into())]));
+        assert_eq!(constant_list("'a' 'b'"), None);
         assert_eq!(constant_list("now()"), None);
         assert_eq!(constant_list("1 + 1"), None);
     }

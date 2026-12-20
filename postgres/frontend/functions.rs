@@ -3179,7 +3179,7 @@ mod call;
 mod datum;
 mod error;
 mod numutils;
-mod session;
+pub(crate) mod session;
 
 // src/backend/utils/adt, src/backend/access/nbtree/nbtcompare.c,
 // src/backend/access/hash/hashfunc.c and src/common/hashfn.c.
