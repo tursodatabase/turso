@@ -376,7 +376,7 @@ SELECT * FROM products
 WHERE price > (SELECT AVG(price) FROM products);
 ```
 
-A correlated subquery reads values from the current row of the outer query. In `r.a = (SELECT l.x)`, an index lookup on `r.a` uses the value of `l.x` for that row.
+A correlated subquery reads values from the current row of the outer query. In `r.a = (SELECT l.x)`, an index lookup on `r.a` uses the value of `l.x` for that row. If a hash join supplies `l.x`, the lookup uses the value from each matching row.
 
 The build and probe of a hash join use the same result for an uncorrelated scalar subquery.
 

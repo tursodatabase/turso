@@ -826,13 +826,10 @@ fn prune_join_order_for_materialized_inputs(
                 .enumerate()
                 .filter(|(_, term)| expr_references_subquery_id(&term.expr, subquery.internal_id))
                 .peekable();
-            // A seek or a hash key can also consume a term. Only filters
-            // applied by this build have already run before the probe.
-            if uses.peek().is_some() && uses.clone().all(|(pos, _)| applied_filters.get(pos)) {
+            // A later seek can consume a term and still need its subquery
+            // for each hash match. Skip only filters that this build ran.
+            if uses.peek().is_some() && uses.all(|(pos, _)| applied_filters.get(pos)) {
                 subquery.consume_plan(EvalAt::BeforeLoop);
-                continue;
-            }
-            if uses.all(|(_, term)| term.consumed) {
                 continue;
             }
         }

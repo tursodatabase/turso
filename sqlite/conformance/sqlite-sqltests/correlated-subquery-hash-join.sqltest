@@ -638,3 +638,24 @@ test uncorrelated-seek-keeps-hash-join {
 expect pattern {
     (?s)MATERIALIZE hash build input for r.*HASH JOIN q
 }
+
+setup late-seek {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (1), (2);
+    CREATE TABLE r(a INTEGER, b INTEGER, c INTEGER, d INTEGER);
+    CREATE INDEX r_abc ON r(a, b, c);
+    INSERT INTO r VALUES (1, 1, 1, 1), (1, 2, 2, 1);
+    CREATE TABLE q(f INTEGER);
+    INSERT INTO q VALUES (1);
+    CREATE TABLE t(f INTEGER, g INTEGER);
+    INSERT INTO t VALUES (1, 1), (1, 2);
+}
+
+# The seek on t consumes the term, but it needs l.x from each hash match.
+@setup late-seek
+@var key { t.g = (SELECT l.x) /*eq*/ | t.g >= (SELECT l.x) /*range*/ | t.rowid = (SELECT l.x) /*rowid*/ | t.rowid IN ((SELECT l.x), 42) /*list*/ }
+matrix correlated-seek-after-hash-probe {
+    SELECT count(*), sum(l.x * t.g) FROM l CROSS JOIN r CROSS JOIN q ON q.f = r.d
+    CROSS JOIN t ON t.f = q.f AND $key
+    WHERE r.a = 1 AND r.b = l.x + (SELECT 0) AND r.c IN (1, 2);
+}
