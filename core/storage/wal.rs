@@ -796,6 +796,8 @@ pub trait Wal: Debug + Send + Sync {
     fn is_dirty(&self) -> bool;
     fn get_max_frame_in_wal(&self) -> u64;
     fn get_checkpoint_seq(&self) -> u32;
+    /// The page size in the WAL header.
+    fn page_size(&self) -> u32;
     /// The epoch that pages read from this WAL are tagged with, see `Page::set_wal_tag`.
     fn checkpoint_epoch(&self) -> u32;
     fn get_max_frame(&self) -> u64;
@@ -4522,6 +4524,10 @@ impl Wal for WalFile {
         self.load_coordination_snapshot().checkpoint_seq
     }
 
+    fn page_size(&self) -> u32 {
+        self.coordination.wal_header().page_size
+    }
+
     fn checkpoint_epoch(&self) -> u32 {
         self.coordination.checkpoint_epoch()
     }
@@ -5463,10 +5469,6 @@ impl WalFile {
         let shared = self.coordination.shared_wal_state();
         let guard = shared.read();
         func(&guard)
-    }
-
-    fn page_size(&self) -> u32 {
-        self.coordination.wal_header().page_size
     }
 
     fn frame_offset(&self, frame_id: u64) -> u64 {
