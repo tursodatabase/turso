@@ -40,7 +40,7 @@ TWO_TEXTS = {
 }
 ONE_TEXT = {
     "expr", "cond", "limit", "query", "prepare", "sublink", "orderby", "groupby", "coltype",
-    "catalog", "keymember", "hashfuncs", "fromfunc", "ctas", "eqop", "opclass", "funcparam",
+    "catalog", "keymember", "hashfuncs", "fromfunc", "recunion", "ctas", "eqop", "opclass", "funcparam",
 }
 NOT_CASES = {"done", "typer", "typer_only", "typer_only_sublink", "sql_body", "strict_body"}
 
@@ -49,6 +49,8 @@ USER_TYPES = [
     "create type color as enum ('red', 'blue')",
     "create domain color_d as color",
     "create domain int4_d as int4",
+    "create domain int4range_d as int4range",
+    "create domain int4multirange_d as int4multirange",
 ]
 
 # The node text of a constant into the text of the type's output function. The text of a
@@ -606,6 +608,16 @@ def run_case_with(dsn, renderer, kind, sql, sql2):  # noqa: C901
         if err.strip():
             return error_of(err)
         return out.strip()
+    if kind == "recunion":
+        _, err = psql(
+            dsn,
+            "begin",
+            *USER_TYPES,
+            f"create table x (c {sql})",
+            "with recursive r(c) as (select c from x union select c from r) select count(*) from r",
+            "rollback",
+        )
+        return error_of(err) if err.strip() else "ok"
     raise SystemExit(f"unknown kind {kind}")
 
 

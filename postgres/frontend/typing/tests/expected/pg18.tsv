@@ -985,3 +985,8 @@ foreign_key_operators	fkey	int8[]	int4[]	ERROR 42804: foreign key constraint "c_
 foreign_key_operators	fkey	color	color	3516 3516 3516 3522 3500
 foreign_key_operators	fkey	color_d	color	ERROR 42804: foreign key constraint "c_x_fkey" cannot be implemented | DETAIL: Key columns "x" of the referencing table and "a" of the referenced table are of incompatible types: color_d and color.
 foreign_key_operators	fkey	int4_d	int8	416 410 96 1976 20
+recursive_union_hashing	recunion	int4_d		ok
+recursive_union_hashing	recunion	int4range		ok
+recursive_union_hashing	recunion	int4range_d		ERROR 0A000: could not implement recursive UNION | DETAIL: All column datatypes must be hashable.
+recursive_union_hashing	recunion	int4multirange		ok
+recursive_union_hashing	recunion	int4multirange_d		ERROR 0A000: could not implement recursive UNION | DETAIL: All column datatypes must be hashable.

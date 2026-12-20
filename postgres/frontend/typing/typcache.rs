@@ -325,13 +325,16 @@ impl TyperState {
             // FIXME(pg-composite): hashing a row type needs its fields from pg_attribute.
             hash_proc = INVALID_OID;
         } else if hash_proc == F_HASH_RANGE {
-            let subtype = self.get_range_subtype(self.get_base_type(type_id)?);
+            // A domain has no pg_range row, so a domain over a range does not hash, as in
+            // cache_range_element_properties: `WITH RECURSIVE` over one fails with 0A000.
+            let subtype = self.get_range_subtype(type_id);
             if !oid_is_valid(subtype) || !oid_is_valid(self.lookup_type_cache(subtype)?.hash_proc) {
                 hash_proc = INVALID_OID;
             }
         }
         if hash_proc == F_HASH_MULTIRANGE {
-            let range = self.get_multirange_range(self.get_base_type(type_id)?);
+            // As for a range: a domain over a multirange does not hash.
+            let range = self.get_multirange_range(type_id);
             let subtype = self.get_range_subtype(range);
             if !oid_is_valid(subtype) || !oid_is_valid(self.lookup_type_cache(subtype)?.hash_proc) {
                 hash_proc = INVALID_OID;

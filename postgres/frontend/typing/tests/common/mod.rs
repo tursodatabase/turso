@@ -1532,6 +1532,12 @@ impl T {
         Ok(self.typer.type_of_declaration(&ty(name), None)?.ty.id.0)
     }
 
+    /// `WITH RECURSIVE r(c) AS (SELECT c FROM x UNION SELECT c FROM r)` for a column of the
+    /// user type `type_name`: "ok", or the error.
+    pub(super) fn recunion(&self, type_name: &str, actual: Result<String, Error>) {
+        self.compare("recunion", type_name, "", actual);
+    }
+
     pub(super) fn typer(&self) -> &TyperState {
         &self.typer
     }

@@ -1,5 +1,5 @@
-//! Tests of [TyperState::foreign_key_comparison]. For each case `expected/generate.py` runs
-//! `CREATE TABLE p (a <parent type> PRIMARY KEY)` and
+//! Tests that need user types. For each `fkey` case of [TyperState::foreign_key_comparison],
+//! `expected/generate.py` runs `CREATE TABLE p (a <parent type> PRIMARY KEY)` and
 //! `CREATE TABLE c (x <child type> REFERENCES p)`, and writes pg_constraint's operators and
 //! the key's operator class, or the error.
 
@@ -30,8 +30,14 @@ const COLOR: Oid = 90_001;
 const COLOR_D: Oid = 90_002;
 /// `CREATE DOMAIN int4_d AS int4`.
 const INT4_D: Oid = 90_003;
+/// `CREATE DOMAIN int4range_d AS int4range`.
+const INT4RANGE_D: Oid = 90_004;
+/// `CREATE DOMAIN int4multirange_d AS int4multirange`.
+const INT4MULTIRANGE_D: Oid = 90_005;
+const INT4RANGE: Oid = 3904;
+const INT4MULTIRANGE: Oid = 4451;
 
-/// The built-in rows, and the types `color`, `color_d` and `int4_d`.
+/// The built-in rows, and the user types above.
 struct UserTypes;
 
 #[turso_macros::delegate(to = Builtins)]
@@ -73,8 +79,34 @@ impl Catalog for UserTypes {
             COLOR => Some(user_type(COLOR, "color", 'e', 0)),
             COLOR_D => Some(user_type(COLOR_D, "color_d", 'd', COLOR)),
             INT4_D => Some(user_type(INT4_D, "int4_d", 'd', INT4)),
+            INT4RANGE_D => Some(domain_over(INT4RANGE_D, "int4range_d", INT4RANGE)),
+            INT4MULTIRANGE_D => Some(domain_over(
+                INT4MULTIRANGE_D,
+                "int4multirange_d",
+                INT4MULTIRANGE,
+            )),
             _ => Builtins.type_by_oid(oid),
         }
+    }
+}
+
+/// The pg_type row of a domain over the built-in type `base`.
+fn domain_over(oid: Oid, name: &'static str, base: Oid) -> TypeRow {
+    let base_row = Builtins
+        .type_by_oid(base)
+        .expect("the base type is built in");
+    TypeRow {
+        oid,
+        typname: Cow::Borrowed(name),
+        typnamespace: PUBLIC,
+        typtype: 'd',
+        typarray: 0,
+        // domain_in and domain_recv.
+        typinput: 2597,
+        typreceive: 2598,
+        typbasetype: base,
+        typtypmod: -1,
+        ..base_row
     }
 }
 
@@ -162,5 +194,27 @@ fn foreign_key_operators() {
     let int4_d_int8 = operators(INT4_D, INT8);
     t.fkey("int4_d", "int8", &int4_d_int8);
     assert_eq!(port_only(&int4_d_int8), Some((None, INT8, INT4)));
+    t.done();
+}
+
+/// `WITH RECURSIVE r(c) AS (SELECT c FROM x UNION SELECT c FROM r)` for a column `c` of each
+/// type. PostgreSQL hashes the rows, and a domain over a range type has no hash function.
+#[test]
+fn recursive_union_hashing() {
+    let t = T::new("recursive_union_hashing");
+    let hashes = |ty: Oid| {
+        let value = turso_ast::ValueType {
+            ty: turso_ast::DialectType::plain(turso_ast::TypeId(ty)),
+            collation: turso_ast::CollationId::NONE,
+        };
+        typer()
+            .key_order(value, turso_ast::typed::KeyRequirement::RecursiveUnion)
+            .map(|_| "ok".to_string())
+    };
+    t.recunion("int4_d", hashes(INT4_D));
+    t.recunion("int4range", hashes(INT4RANGE));
+    t.recunion("int4range_d", hashes(INT4RANGE_D));
+    t.recunion("int4multirange", hashes(INT4MULTIRANGE));
+    t.recunion("int4multirange_d", hashes(INT4MULTIRANGE_D));
     t.done();
 }
