@@ -1257,7 +1257,7 @@ fn anytimestamp_typmodin(istz: bool, call: &Call<'_>) -> Result<i32> {
 // (with " WITH TIME ZONE" after "TIMESTAMP(n)" for `timestamptz`). A port
 // can return only a value or an error. A way to raise a warning from a
 // port replaces this.
-fn anytimestamp_typmod_check(istz: bool, typmod: i32) -> Result<i32> {
+pub(crate) fn anytimestamp_typmod_check(istz: bool, typmod: i32) -> Result<i32> {
     if typmod < 0 {
         return Err(ereport(
             ERRCODE_INVALID_PARAMETER_VALUE,

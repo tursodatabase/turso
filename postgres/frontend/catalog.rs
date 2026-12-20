@@ -106,7 +106,7 @@ impl Dialect for PostgresDialect {
         expr: &turso_core::ast::Expr,
         typer: &turso_core::dialect::ExprTyper,
     ) -> turso_core::dialect::ExprType {
-        crate::typing::type_of(expr, typer)
+        crate::sqlite_typing::type_of(expr, typer)
     }
 
     fn name(&self) -> &'static str {
