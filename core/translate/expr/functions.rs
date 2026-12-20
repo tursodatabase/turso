@@ -79,7 +79,7 @@ pub(super) fn translate_like_base(
             }
             let func = resolver.resolve_function("regexp", 2)?;
             let Some(func) = func else {
-                crate::bail_parse_error!("no such function: regexp");
+                crate::bail_error!(UndefinedFunction, "no such function: regexp");
             };
             let arg_count = 2;
             let start_reg = program.alloc_registers(arg_count);
@@ -203,10 +203,11 @@ pub(super) fn translate_sequence_function(
     let is_nextval = matches!(&func_ctx.func, Func::Scalar(ScalarFunc::NextVal));
 
     let seq_name_raw = extract_string_literal(&args[0])?;
-    // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
     let (namespace, normalized_name) =
         crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver).ok_or_else(
-            || LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist")),
+            || LimboError::UndefinedSequence {
+                name: seq_name_raw.to_string(),
+            },
         )?;
     roles::check_sequence_change(resolver, namespace, &normalized_name, is_nextval)?;
     let runtime_args = qualify_sequence_argument(args, resolver);
@@ -246,9 +247,9 @@ impl SequenceTarget {
         name: String,
         written: &str,
     ) -> Result<Self> {
-        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
-        let does_not_exist =
-            || LimboError::ParseError(format!("sequence \"{written}\" does not exist"));
+        let does_not_exist = || LimboError::UndefinedSequence {
+            name: written.to_string(),
+        };
         let backing_table_name = crate::translate::sequence::sequence_backing_table_name(
             &resolver.mangle_name(namespace, &name),
         );

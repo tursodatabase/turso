@@ -3075,7 +3075,7 @@ impl Schema {
 
             Ok(())
         } else {
-            Err(crate::LimboError::ParseError(format!(
+            Err(crate::LimboError::UndefinedTable(format!(
                 "no such view: {name}"
             )))
         }
@@ -3873,7 +3873,7 @@ impl Schema {
                     if unique_set.columns.len() == 1 {
                         let col_name = &unique_set.columns.first().unwrap().name;
                         let Some((_, column)) = table.get_column(col_name) else {
-                            return Err(LimboError::ParseError(format!(
+                            return Err(LimboError::UndefinedColumn(format!(
                                 "Column {col_name} not found in table {}",
                                 table.name.key()
                             )));
@@ -3913,7 +3913,7 @@ impl Schema {
                         Vec::try_with_capacity_ext(unique_set.columns.len())?;
                     for unique_column in unique_set.columns.iter() {
                         let Some((pos_in_table, _)) = table.get_column(&unique_column.name) else {
-                            return Err(crate::LimboError::ParseError(format!(
+                            return Err(crate::LimboError::UndefinedColumn(format!(
                                 "Column {} not found in table {}",
                                 unique_column.name,
                                 table.name.key()
@@ -4110,7 +4110,7 @@ impl Schema {
                     index.name =
                         Ident::internal(format!("sqlite_autoindex_{}_1", state_table.name.key()));
                     if let Err(e) = self.add_index(NamespaceId::ROOT, std::sync::Arc::new(index)) {
-                        if !e.to_string().contains("already exists") {
+                        if !matches!(e, LimboError::DuplicateTable(_)) {
                             return Err(e);
                         }
                     }
@@ -5620,18 +5620,23 @@ impl Schema {
             // Match SQLite's message shapes: indexes and tables/views live in
             // different namespaces, so a cross-namespace clash names the other
             // side ("there is already a ...") instead of "already exists".
-            let msg = match (creating, existing) {
+            return Err(match (creating, existing) {
                 (SchemaObjectType::Index, SchemaObjectType::Index) => {
-                    format!("index {name} already exists")
+                    LimboError::DuplicateTable(format!("index {name} already exists"))
                 }
-                (SchemaObjectType::Index, _) => format!("there is already a table named {name}"),
+                (SchemaObjectType::Index, _) => {
+                    LimboError::ParseError(format!("there is already a table named {name}"))
+                }
                 (_, SchemaObjectType::Index) => {
-                    format!("there is already an index named {name}")
+                    LimboError::ParseError(format!("there is already an index named {name}"))
                 }
-                (_, SchemaObjectType::Table) => format!("table {name} already exists"),
-                (_, SchemaObjectType::View) => format!("view {name} already exists"),
-            };
-            return Err(crate::LimboError::ParseError(msg));
+                (_, SchemaObjectType::Table) => {
+                    LimboError::DuplicateTable(format!("table {name} already exists"))
+                }
+                (_, SchemaObjectType::View) => {
+                    LimboError::DuplicateTable(format!("view {name} already exists"))
+                }
+            });
         }
         Ok(())
     }
@@ -10305,7 +10310,7 @@ impl Index {
         let mut primary_keys = Vec::try_with_capacity_ext(column_count)?;
         for (i, (col_name, order)) in table.primary_key_columns.iter().enumerate() {
             let Some((pos_in_table, _)) = table.get_column(col_name) else {
-                return Err(crate::LimboError::ParseError(format!(
+                return Err(crate::LimboError::UndefinedColumn(format!(
                     "Column {} not found in table {}",
                     col_name,
                     table.name.key()
@@ -10372,7 +10377,7 @@ impl Index {
                 .enumerate()
                 .find(|(pos_in_table, _)| pos == pos_in_table)
             else {
-                return Err(crate::LimboError::ParseError(format!(
+                return Err(crate::LimboError::UndefinedColumn(format!(
                     "Unique constraint column not found in table {}",
                     table.name.key()
                 )));

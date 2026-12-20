@@ -4500,7 +4500,7 @@ impl Program {
                 }
                 // Transaction errors, e.g. trying to start a nested
                 // transaction, do not cause a rollback.
-                Some(LimboError::TxError(_)) => {}
+                Some(LimboError::TxError(_) | LimboError::UndefinedSavepoint { .. }) => {}
                 // Table locked errors, e.g. trying to checkpoint in an
                 // interactive transaction, do not cause a rollback.
                 Some(LimboError::TableLocked) => {}

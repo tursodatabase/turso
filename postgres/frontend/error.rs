@@ -229,6 +229,10 @@ impl From<&LimboError> for ErrorReport {
                 invalid.label
             );
         }
+        // A qualifier that core calls a database is a schema in PostgreSQL.
+        if let LimboError::UndefinedDatabase { name } = error {
+            report.message = format!("schema \"{name}\" does not exist");
+        }
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
@@ -441,7 +445,20 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
+        LimboError::UndefinedTable(_) | LimboError::UndefinedSequence { .. } => {
+            ERRCODE_UNDEFINED_TABLE
+        }
         LimboError::UndefinedColumn(_) => ERRCODE_UNDEFINED_COLUMN,
+        LimboError::UndefinedFunction(_) => ERRCODE_UNDEFINED_FUNCTION,
+        LimboError::UndefinedParameter(_) => ERRCODE_UNDEFINED_PARAMETER,
+        LimboError::DuplicateTable(_) => ERRCODE_DUPLICATE_TABLE,
+        LimboError::DuplicateColumn(_) => ERRCODE_DUPLICATE_COLUMN,
+        LimboError::DuplicateSchema(_) => ERRCODE_DUPLICATE_SCHEMA,
+        LimboError::DuplicateObject(_) => ERRCODE_DUPLICATE_OBJECT,
+        LimboError::UndefinedDatabase { .. } | LimboError::NoSchemaToCreateIn => {
+            ERRCODE_INVALID_SCHEMA_NAME
+        }
+        LimboError::UndefinedCast(_) => ERRCODE_CANNOT_COERCE,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
@@ -463,8 +480,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => ERRCODE_INVALID_DATETIME_FORMAT,
         LimboError::DatetimeFieldOverflow(_) => ERRCODE_DATETIME_FIELD_OVERFLOW,
-        LimboError::InvalidArgument(msg) => invalid_argument_sqlstate(msg),
-        LimboError::ConversionError(_) | LimboError::InvalidFormatter(_) => ERRCODE_DATA_EXCEPTION,
+        LimboError::InvalidArgument(_)
+        | LimboError::ConversionError(_)
+        | LimboError::InvalidFormatter(_) => ERRCODE_DATA_EXCEPTION,
         LimboError::ParseIntError(_) | LimboError::ParseFloatError(_) => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
         }
@@ -473,11 +491,11 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::InvalidBlobSize(_)
         | LimboError::DatatypeMismatch => ERRCODE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted(_) => ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
-        LimboError::TxError(msg) => tx_error_sqlstate(msg),
+        LimboError::UndefinedSavepoint { .. } => ERRCODE_S_E_INVALID_SPECIFICATION,
         LimboError::NoActiveTransaction { .. } => ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
         LimboError::TransactionAlreadyActive => ERRCODE_ACTIVE_SQL_TRANSACTION,
         LimboError::ReadOnly => ERRCODE_READ_ONLY_SQL_TRANSACTION,
-        LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
+        LimboError::TxError(_) | LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
             ERRCODE_INVALID_TRANSACTION_STATE
         }
         LimboError::WriteWriteConflict
@@ -497,7 +515,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::NotSupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
         LimboError::PermissionDenied(_) => ERRCODE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-        LimboError::UndefinedObject { .. } => ERRCODE_UNDEFINED_OBJECT,
+        LimboError::UndefinedObject { .. } | LimboError::UndefinedIndex { .. } => {
+            ERRCODE_UNDEFINED_OBJECT
+        }
         LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
             ERRCODE_WRONG_OBJECT_TYPE
         }
@@ -505,23 +525,12 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
     }
 }
 
-/// The SQLSTATE of a parse error that the engine raised. The rules that look
-/// at the start of the message cannot match a name in the message, for
-/// example a column named "no such object". The checks for dependent objects
-/// come first, because their messages end with the error that the dependent
-/// object gives, for example "no such column". A duplicate object is checked
-/// before the "no such ..." rules, because its name sits inside the message, for
-/// example a table named "no such table". A role is not a relation, so a
-/// duplicate role has its own SQLSTATE.
+/// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
-        ERRCODE_DUPLICATE_OBJECT
-    } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
+    if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
         ERRCODE_INVALID_PARAMETER_VALUE
     } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("no such type: ") {
-        ERRCODE_UNDEFINED_OBJECT
     } else if msg.starts_with("cannot rename value ")
         || msg.starts_with("cannot index an expression of enum type ")
         || msg.contains(" cannot be a key: the elements of an array of an enum type")
@@ -544,28 +553,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("type ") && msg.ends_with(" already exists") {
-        ERRCODE_DUPLICATE_OBJECT
-    } else if is_duplicate_object_error(msg) {
-        ERRCODE_DUPLICATE_TABLE
-    } else if msg.starts_with("role \"") && msg.ends_with("\" already exists") {
-        ERRCODE_DUPLICATE_OBJECT
-    } else if msg.contains("no such table")
-        || msg.starts_with("no such view")
-        || msg.contains("table not found")
-        || msg.starts_with("no such object")
-        || (msg.starts_with("table ") && msg.contains(" is not in FROM clause"))
-    {
-        ERRCODE_UNDEFINED_TABLE
-    } else if msg.contains("no such column")
-        || msg.contains("column not found")
-        || msg.starts_with("cannot join using column ")
-    {
-        ERRCODE_UNDEFINED_COLUMN
-    } else if msg.contains("no such function") || msg.contains("no such window") {
-        ERRCODE_UNDEFINED_FUNCTION
-    } else if msg.starts_with("cannot cast type ") {
-        ERRCODE_CANNOT_COERCE
     } else if msg == turso_core::GENERATION_EXPRESSION_NOT_IMMUTABLE
         || msg == turso_core::INDEX_EXPRESSION_NOT_IMMUTABLE
         || msg == turso_core::INDEX_PREDICATE_NOT_IMMUTABLE
@@ -578,8 +565,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         // which ones. PostgreSQL itself reports 42883 for some of these, so this
         // code differs from 42883 only where PostgreSQL also refuses.
         ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.contains("already exists") {
-        ERRCODE_DUPLICATE_TABLE
     } else if msg.starts_with("ambiguous column name") || msg.ends_with("\" is ambiguous") {
         ERRCODE_AMBIGUOUS_COLUMN
     } else if msg.starts_with("misuse of aggregate")
@@ -598,31 +583,18 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_INVALID_COLUMN_REFERENCE
     } else if msg == "malformed JSON" {
         ERRCODE_INVALID_TEXT_REPRESENTATION
-    } else if (msg.starts_with("sequence \"") || msg.starts_with("relation \""))
-        && msg.ends_with("\" does not exist")
-    {
-        ERRCODE_UNDEFINED_TABLE
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot change ownership of identity sequence") {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.starts_with("column \"") && msg.ends_with("\" does not exist") {
-        ERRCODE_UNDEFINED_COLUMN
-    } else if msg.starts_with("function ") && msg.ends_with(" does not exist") {
-        ERRCODE_UNDEFINED_FUNCTION
-    } else if msg.starts_with("there is no parameter $") {
-        ERRCODE_UNDEFINED_PARAMETER
-    } else if msg == "subqueries in policies are not supported"
+    } else if msg.starts_with("cannot change ownership of identity sequence")
+        || msg == "subqueries in policies are not supported"
         || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
         || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
     {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
-    } else if msg == "no schema has been selected to create in" {
-        ERRCODE_INVALID_SCHEMA_NAME
     } else if msg.contains("query_only mode") {
         ERRCODE_READ_ONLY_SQL_TRANSACTION
     } else {
@@ -638,27 +610,6 @@ fn is_refused_trigger_assignment(msg: &str) -> bool {
         || msg.starts_with("a trigger cannot set the ")
 }
 
-/// Whether a parse error reports that an object already exists, for example
-/// `table t already exists`. The kind at the start and the suffix are checked,
-/// so the name in between can contain the "no such ..." phrases. The message
-/// for a missing INSERT column (`table t has no column named c`) has the same
-/// start and can end with ` already exists` when the column name does, so it
-/// is excluded.
-fn is_duplicate_object_error(msg: &str) -> bool {
-    const KINDS: [&str; 7] = [
-        "table ",
-        "view ",
-        "View ",
-        "index ",
-        "trigger ",
-        "schema ",
-        "sequence ",
-    ];
-    msg.ends_with(" already exists")
-        && KINDS.iter().any(|kind| msg.starts_with(kind))
-        && !msg.contains(" has no column named ")
-}
-
 fn is_identity_write_error(msg: &str) -> bool {
     msg.starts_with("cannot insert a non-DEFAULT value into column \"")
         || (msg.starts_with("column \"") && msg.ends_with("\" can only be updated to DEFAULT"))
@@ -668,14 +619,6 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
     msg == "INCREMENT must not be zero"
         || (msg.starts_with("MINVALUE (") && msg.contains(") must be less than MAXVALUE ("))
         || (msg.starts_with("START value (") && msg.contains(") cannot be "))
-}
-
-fn invalid_argument_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("no such database") {
-        ERRCODE_INVALID_SCHEMA_NAME
-    } else {
-        ERRCODE_DATA_EXCEPTION
-    }
 }
 
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
@@ -698,14 +641,6 @@ fn raise_sqlstate(msg: &str) -> &'static str {
         ERRCODE_INVALID_PARAMETER_VALUE
     } else {
         ERRCODE_RAISE_EXCEPTION
-    }
-}
-
-fn tx_error_sqlstate(msg: &str) -> &'static str {
-    if msg.contains("no such savepoint") {
-        ERRCODE_S_E_INVALID_SPECIFICATION
-    } else {
-        ERRCODE_INVALID_TRANSACTION_STATE
     }
 }
 
@@ -867,26 +802,6 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            ("no such table: t", ERRCODE_UNDEFINED_TABLE),
-            ("no such view: v", ERRCODE_UNDEFINED_TABLE),
-            (
-                "table t is not in FROM clause — cross-database column references require the table to be explicitly joined",
-                ERRCODE_UNDEFINED_TABLE,
-            ),
-            ("no such column: c", ERRCODE_UNDEFINED_COLUMN),
-            (
-                "cannot join using column c - column not present in both tables",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
-            ("no such function: f", ERRCODE_UNDEFINED_FUNCTION),
-            ("table t already exists", ERRCODE_DUPLICATE_TABLE),
-            ("type t already exists", ERRCODE_DUPLICATE_OBJECT),
-            ("relation \"t\" already exists", ERRCODE_DUPLICATE_TABLE),
-            ("role \"r\" already exists", ERRCODE_DUPLICATE_OBJECT),
-            (
-                "role \"no such table\" already exists",
-                ERRCODE_DUPLICATE_OBJECT,
-            ),
             (
                 "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
                 ERRCODE_INVALID_COLUMN_REFERENCE,
@@ -928,13 +843,6 @@ mod tests {
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
             (
-                "column \"c\" of relation \"t\" does not exist",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
-            ("column \"c\" does not exist", ERRCODE_UNDEFINED_COLUMN),
-            ("function f does not exist", ERRCODE_UNDEFINED_FUNCTION),
-            ("there is no parameter $1", ERRCODE_UNDEFINED_PARAMETER),
-            (
                 "window functions are not allowed in policy expressions",
                 ERRCODE_WINDOWING_ERROR,
             ),
@@ -950,27 +858,6 @@ mod tests {
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             ),
-            (
-                "table no such table already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            (
-                "table \"table not found\" already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            (
-                "index no such column already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            (
-                "view no such function already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            ("no such table: already exists", ERRCODE_UNDEFINED_TABLE),
-            (
-                "table plain has no column named no such column already exists",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
             ("malformed JSON", ERRCODE_INVALID_TEXT_REPRESENTATION),
             (
                 "error in table t after drop column: no such column: a",
@@ -983,11 +870,6 @@ mod tests {
             (
                 "cannot UPDATE generated column \"b\"",
                 ERRCODE_GENERATED_ALWAYS,
-            ),
-            ("sequence \"s.q\" does not exist", ERRCODE_UNDEFINED_TABLE),
-            (
-                "no schema has been selected to create in",
-                ERRCODE_INVALID_SCHEMA_NAME,
             ),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",
@@ -1004,21 +886,6 @@ mod tests {
                 ErrorReport::from(&e).sqlstate,
                 code,
                 "wrong SQLSTATE for parse error {msg:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn transaction_errors_classify_by_message() {
-        for (msg, code) in [
-            ("no such savepoint: sp", ERRCODE_S_E_INVALID_SPECIFICATION),
-            ("transaction is busy", ERRCODE_INVALID_TRANSACTION_STATE),
-        ] {
-            let e = LimboError::TxError(msg.to_string());
-            assert_eq!(
-                ErrorReport::from(&e).sqlstate,
-                code,
-                "wrong SQLSTATE for tx error {msg:?}"
             );
         }
     }

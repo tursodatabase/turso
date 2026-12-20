@@ -171,7 +171,11 @@ pub(super) fn translate_create_index(
         if if_not_exists {
             return Ok(());
         }
-        crate::bail_parse_error!("index {} already exists", original_idx_name.name.as_str());
+        crate::bail_error!(
+            DuplicateTable,
+            "index {} already exists",
+            original_idx_name.name.as_str()
+        );
     }
     // Materialized views store their rows in a real table btree (so plain
     // reads can use get_table() below like any other table), but writes to
@@ -194,7 +198,12 @@ pub(super) fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
-        crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
+        crate::bail_error!(
+            UndefinedTable,
+            "no such table: {}.{}",
+            db_name,
+            original_tbl_name.as_str()
+        );
     };
     let Some(tbl) = table.btree() else {
         crate::bail_parse_error!("virtual tables may not be indexed");
@@ -1504,10 +1513,9 @@ pub(super) fn translate_drop_index(
         if if_exists {
             return Ok(());
         }
-        return Err(crate::error::LimboError::InvalidArgument(format!(
-            "No such index: {}",
-            &idx_name
-        )));
+        return Err(crate::error::LimboError::UndefinedIndex {
+            name: idx_name.to_string(),
+        });
     };
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;
@@ -1523,10 +1531,9 @@ pub(super) fn translate_drop_index(
         if if_exists {
             return Ok(());
         } else {
-            return Err(crate::error::LimboError::InvalidArgument(format!(
-                "No such index: {}",
-                &idx_name
-            )));
+            return Err(crate::error::LimboError::UndefinedIndex {
+                name: idx_name.to_string(),
+            });
         }
     }
     // Return an error if the index is an auto-generated constraint-backing index.
@@ -1639,9 +1646,7 @@ pub(super) fn translate_optimize(
         });
 
         if !found {
-            return Err(LimboError::InvalidArgument(format!(
-                "No such index: {idx_name}"
-            )));
+            return Err(LimboError::UndefinedIndex { name: idx_name });
         }
     } else {
         // Optimize all index method indexes across all visible databases.

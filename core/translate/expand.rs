@@ -2656,7 +2656,8 @@ fn unknown_table_error(
         );
     }
 
-    crate::bail_parse_error!(
+    crate::bail_error!(
+        UndefinedTable,
         "no such table: {}",
         crate::util::table_name_for_error(qualified_name)
     );
@@ -2841,7 +2842,8 @@ fn plan_join_constraint(
                             )
                         })
                     else {
-                        crate::bail_parse_error!(
+                        crate::bail_error!(
+                            UndefinedColumn,
                             "cannot join using column {} - column not present in both tables",
                             distinct_name.as_str()
                         );
@@ -2854,7 +2856,8 @@ fn plan_join_constraint(
                         has_right_or_full_join,
                     )?
                     else {
-                        crate::bail_parse_error!(
+                        crate::bail_error!(
+                            UndefinedColumn,
                             "cannot join using column {} - column not present in both tables",
                             distinct_name.as_str()
                         );
@@ -3177,7 +3180,7 @@ fn expand_table_star(
     long_names: bool,
 ) -> crate::Result<()> {
     if !append_table_star(rules, table_references, out_columns, table_name, long_names)? {
-        crate::bail_parse_error!("no such table: {}", table_name);
+        crate::bail_error!(UndefinedTable, "no such table: {}", table_name);
     }
     Ok(())
 }
@@ -3345,7 +3348,7 @@ fn parenthesized_star_source_match(
 
 fn rebind_parenthesized_star_column(table: &JoinedTable, column_name: &str) -> Result<usize> {
     let Some(column_index) = find_unqualified_column(&table.table, column_name)? else {
-        crate::bail_parse_error!("no such column: {}", column_name);
+        crate::bail_error!(UndefinedColumn, "no such column: {}", column_name);
     };
     Ok(column_index)
 }

@@ -8,7 +8,7 @@ use crate::translate::ProgramBuilder;
 use crate::translate::ProgramBuilderOpts;
 use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::insn::{Cookie, Insn};
-use crate::{bail_parse_error, Connection, Result};
+use crate::{bail_error, bail_parse_error, Connection, Result};
 
 /// Reconstruct SQL string from CREATE TRIGGER AST
 #[expect(clippy::too_many_arguments)]
@@ -192,7 +192,8 @@ pub(super) fn translate_create_trigger(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            DuplicateObject,
             "trigger {} already exists",
             crate::util::identifier_token_for_error(&trigger_name.name)
         );
@@ -232,7 +233,8 @@ pub(super) fn translate_create_trigger(
         // database ("no such table: main.t1"); temp triggers report the name
         // as the user wrote it.
         if temporary {
-            bail_parse_error!(
+            bail_error!(
+                UndefinedTable,
                 "no such table: {}",
                 crate::util::table_name_for_error(&tbl_name)
             );
@@ -240,7 +242,12 @@ pub(super) fn translate_create_trigger(
         let db_name = resolver
             .namespace_name(target_table_database_id)
             .unwrap_or_else(|| "main".to_string());
-        bail_parse_error!("no such table: {}.{}", db_name, tbl_name.name.as_str());
+        bail_error!(
+            UndefinedTable,
+            "no such table: {}.{}",
+            db_name,
+            tbl_name.name.as_str()
+        );
     };
     if table.virtual_table().is_some() {
         bail_parse_error!("cannot create triggers on virtual tables");
