@@ -120,12 +120,12 @@ fn resolve_parent_dir(path: &str) -> PathBuf {
         })
 }
 
-pub(crate) fn parent_dir_for_open(path: &str, flags: OpenFlags) -> Option<PathBuf> {
+pub(super) fn parent_dir_for_open(path: &str, flags: OpenFlags) -> Option<PathBuf> {
     (flags.contains(OpenFlags::Create) && !flags.contains(OpenFlags::ReadOnly))
         .then(|| resolve_parent_dir(path))
 }
 
-pub(crate) fn open_parent_dir(dir: &Path) -> Option<OwnedFd> {
+pub(super) fn open_parent_dir(dir: &Path) -> Option<OwnedFd> {
     match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
