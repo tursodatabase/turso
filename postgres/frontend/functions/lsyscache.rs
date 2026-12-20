@@ -1679,6 +1679,41 @@ mod tests {
     }
 
     // `select format_type(oid, null) from pg_type` on PostgreSQL 18.
+    /// A catalog with one composite type that a user created.
+    struct UserComposite(TypeRow);
+
+    impl TypeLookup for UserComposite {
+        fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
+            Ok((typid == self.0.oid).then(|| self.0.clone()))
+        }
+
+        fn type_is_visible(&self, _typid: Oid) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn get_namespace_name(&self, _nspid: Oid) -> Result<Option<String>> {
+            Ok(Some("public".to_string()))
+        }
+    }
+
+    #[test]
+    fn a_composite_type_of_a_user_has_no_type_cache_entry() {
+        // As after `CREATE TYPE pair AS (a int, b int)`.
+        let mut row = Builtins.type_by_oid(oid_of("pg_type")).unwrap();
+        assert_eq!(row.typtype, TYPTYPE_COMPOSITE);
+        row.oid = FIRST_NORMAL_OBJECT_ID;
+        row.typname = "pair".into();
+        row.typarray = INVALID_OID;
+        let catalog = UserComposite(row);
+        assert_eq!(
+            code(lookup_type_cache(&catalog, FIRST_NORMAL_OBJECT_ID)),
+            (
+                "0A000",
+                "comparison of values of composite type pair is not supported".to_string()
+            )
+        );
+    }
+
     #[test]
     fn format_type() {
         let name =
