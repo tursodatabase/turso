@@ -1723,6 +1723,21 @@ pub(super) fn translate_alter_table(
                     namespace,
                     resolver,
                 )?;
+                // The rows of a WITHOUT ROWID table are sorted by the primary key,
+                // with the collation of each column (see
+                // BTreeCursor::without_rowid_index_info), and ALTER COLUMN does not
+                // sort them again. Thus a primary key column must keep its values
+                // and its collation.
+                let old_column = &original_btree.columns()[column_index];
+                if !altered_table.has_rowid
+                    && old_column.primary_key()
+                    && (rewrites_physical_layout || old_column.collation() != column.collation())
+                {
+                    return Err(LimboError::ParseError(format!(
+                        "cannot ALTER COLUMN \"{}\": rebuilding the PRIMARY KEY of a WITHOUT ROWID table is not supported",
+                        old_column.name
+                    )));
+                }
             }
 
             let indexes_to_rewrite = if let Some(altered_table) = &altered_table {

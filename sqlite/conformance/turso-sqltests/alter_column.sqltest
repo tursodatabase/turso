@@ -1065,6 +1065,28 @@ expect {
     ok
 }
 
+# The rows of a WITHOUT ROWID table are sorted by the primary key. A new type
+# would change the stored keys, and a new collation would change their order.
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+test fail-alter-column-type-of-without-rowid-primary-key {
+    CREATE TABLE t (k text, c, PRIMARY KEY (k)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('10', 1), ('9', 2);
+    ALTER TABLE t ALTER COLUMN k TO k integer;
+}
+expect error {
+    cannot ALTER COLUMN "k": rebuilding the PRIMARY KEY of a WITHOUT ROWID table is not supported
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+test fail-alter-column-collation-of-without-rowid-primary-key {
+    CREATE TABLE t (k text, c, PRIMARY KEY (k)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('a', 1), ('B', 2);
+    ALTER TABLE t ALTER COLUMN k TO k text COLLATE NOCASE;
+}
+expect error {
+    cannot ALTER COLUMN "k": rebuilding the PRIMARY KEY of a WITHOUT ROWID table is not supported
+}
+
 # A table-level constraint stays in the stored CREATE TABLE, so its column can be redefined.
 @cross-check-integrity
 test alter-column-keeps-table-level-unique {
