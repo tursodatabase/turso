@@ -1680,11 +1680,14 @@ pub struct SharedPagerState {
     /// Encrypted sample for checking keys before the first write and on cached opens.
     encryption_verifier: Option<Box<[u8]>>,
     page_size: AtomicU32,
+    /// Other processes share the database file through the multiprocess WAL. One of them can
+    /// create the database after this process opened the empty file.
+    multiprocess_wal: bool,
 }
 
 impl SharedPagerState {
     pub fn new(init_page_1: Option<PageRef>) -> Self {
-        Self::with_encryption(init_page_1, CipherMode::None, None)
+        Self::with_encryption(init_page_1, CipherMode::None, None, false)
             .expect("plaintext pager initialization is infallible")
     }
 
@@ -1692,6 +1695,7 @@ impl SharedPagerState {
         init_page_1: Option<PageRef>,
         cipher: CipherMode,
         key: Option<&EncryptionKey>,
+        multiprocess_wal: bool,
     ) -> Result<Self> {
         let page_size = init_page_1.as_ref().map_or(0, |page| {
             let contents = page.get_contents();
@@ -1721,6 +1725,7 @@ impl SharedPagerState {
             encryption_cipher: cipher,
             encryption_verifier,
             page_size: AtomicU32::new(page_size),
+            multiprocess_wal,
         })
     }
 
@@ -2213,6 +2218,25 @@ impl Pager {
                 }
             }
         }
+    }
+
+    /// With a multiprocess WAL, fail when the database in storage has a valid page size that
+    /// differs from the page size of this pager.
+    ///
+    /// With a multiprocess WAL, a process that opened an empty database file keeps the page
+    /// size it chose for it. Another process can create the database with a different page
+    /// size. With the old page size, reads return wrong bytes and writes go to wrong offsets.
+    pub(super) fn check_storage_page_size(&self, storage_page_size: u32) -> Result<()> {
+        let page_size = self.get_page_size_unchecked().get();
+        if !self.shared.multiprocess_wal
+            || storage_page_size == page_size
+            || PageSize::new(storage_page_size).is_none()
+        {
+            return Ok(());
+        }
+        Err(LimboError::NotSupported(format!(
+            "the database page size is {storage_page_size}, but this connection uses page size {page_size}; open the database again"
+        )))
     }
 
     /// Set whether cache spilling is enabled.

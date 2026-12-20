@@ -5651,6 +5651,10 @@ impl WalFile {
                         self.coordination
                             .try_iter_latest_frames(oc_min_frame, oc_max_frame)?
                     };
+                    if !to_checkpoint.is_empty() {
+                        // The backfill writes each frame at an offset that the pager page size gives.
+                        pager.check_storage_page_size(self.page_size())?;
+                    }
                     // sort by frame_id for read locality
                     to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
                     // Every frame we are about to backfill must be durable in

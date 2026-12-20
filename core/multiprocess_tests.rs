@@ -1267,6 +1267,55 @@ fn reopen_after_wal_lost_frames(file_name: &str, mark_overflowed: bool, keep_fir
     assert_eq!(read_header(&conn_b), expected_header);
 }
 
+#[test]
+fn idle_open_of_empty_file_refuses_database_with_other_page_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("empty-file-other-page-size.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let io: Arc<dyn IO> = multiprocess_test_io();
+
+    let idle_db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
+    let idle_conn = idle_db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(read_header(&idle_conn), (0, 0));
+    remove_file_from_database_registry(db_path_str);
+
+    let writer_db = open_multiprocess_db(io, db_path_str).unwrap();
+    let writer_conn = writer_db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    writer_conn.reset_page_size(MAIN_DB_ID, 8192).unwrap();
+    commit_new_pages(&writer_conn, 2);
+    commit_user_version(&writer_conn, 7);
+    let wal_len = std::fs::metadata(format!("{db_path_str}-wal"))
+        .unwrap()
+        .len();
+
+    let idle_pager = idle_conn.pager.load();
+    let checkpoint = idle_pager.io.block(|| {
+        idle_pager.checkpoint(
+            CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            },
+            SyncMode::Full,
+            true,
+        )
+    });
+    assert!(
+        matches!(checkpoint, Err(LimboError::NotSupported(_))),
+        "a checkpoint with page size 4096 must fail, got {checkpoint:?}"
+    );
+
+    assert_eq!(
+        std::fs::metadata(format!("{db_path_str}-wal"))
+            .unwrap()
+            .len(),
+        wal_len
+    );
+    assert_eq!(read_header(&writer_conn), (3, 7));
+}
+
 const MULTIPROCESS_DEAD_WRITER_CHILD_TEST: &str =
     "multiprocess_tests::multiprocess_dead_writer_child_process";
 
