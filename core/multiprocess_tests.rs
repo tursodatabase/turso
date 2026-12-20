@@ -1268,23 +1268,154 @@ fn reopen_after_wal_lost_frames(file_name: &str, mark_overflowed: bool, keep_fir
 }
 
 #[test]
-fn idle_open_of_empty_file_refuses_database_with_other_page_size() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("empty-file-other-page-size.db");
-    let db_path_str = db_path.to_str().unwrap();
-    let io: Arc<dyn IO> = multiprocess_test_io();
+fn idle_open_of_empty_file_reads_database_that_other_process_created() {
+    idle_open_of_empty_file_reads_other_process_commit("empty-file-idle-read.db", false);
+}
 
-    let idle_db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
+#[test]
+fn idle_open_of_empty_file_reads_database_that_other_process_created_and_checkpointed() {
+    idle_open_of_empty_file_reads_other_process_commit(
+        "empty-file-idle-read-after-truncate.db",
+        true,
+    );
+}
+
+/// Opens an empty database file in two `Database` instances, as two processes do. The second
+/// one creates the database. When `truncate_wal` is set, it also copies its commit into the main
+/// file and truncates the WAL. The first instance must then read the new database.
+fn idle_open_of_empty_file_reads_other_process_commit(file_name: &str, truncate_wal: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(file_name);
+    let db_path_str = db_path.to_str().unwrap();
+    let (_idle_db, idle_conn, _writer_db, writer_conn) = open_empty_file_twice(db_path_str);
+    commit_new_pages(&writer_conn, 2);
+    commit_user_version(&writer_conn, 7);
+    if truncate_wal {
+        run_checkpoint(
+            &writer_conn,
+            CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            },
+        );
+        assert_eq!(wal_max_frame(&writer_conn), 0);
+    }
+
+    assert_eq!(read_header(&idle_conn), (3, 7));
+}
+
+#[test]
+fn idle_open_of_empty_file_writes_to_database_that_other_process_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("empty-file-idle-write.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let (_idle_db, idle_conn, _writer_db, writer_conn) = open_empty_file_twice(db_path_str);
+    commit_new_pages(&writer_conn, 2);
+    commit_user_version(&writer_conn, 7);
+
+    // The write must grow the database of the writer, not create a new one over it.
+    commit_new_pages(&idle_conn, 1);
+    assert_eq!(read_header(&writer_conn), (4, 7));
+}
+
+#[test]
+fn page_size_pragma_on_idle_open_of_empty_file_keeps_other_process_page_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("empty-file-idle-page-size-pragma.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let (_idle_db, idle_conn, _writer_db, writer_conn) = open_empty_file_twice(db_path_str);
+    commit_new_pages(&writer_conn, 2);
+    commit_user_version(&writer_conn, 7);
+
+    // The idle instance starts no transaction after the commit of the writer. The database
+    // exists, so the pragma must not change its page size.
+    idle_conn.reset_page_size(MAIN_DB_ID, 8192).unwrap();
+    assert_eq!(read_header(&idle_conn), (3, 7));
+    assert_eq!(idle_conn.get_page_size().get(), 4096);
+    commit_new_pages(&idle_conn, 1);
+    assert_eq!(read_header(&writer_conn), (4, 7));
+}
+
+#[test]
+fn read_tx_on_empty_file_does_not_see_database_that_other_process_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("empty-file-held-read-tx.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let (idle_db, held_conn, _writer_db, writer_conn) = open_empty_file_twice(db_path_str);
+    let new_conn = idle_db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let held_pager = held_conn.pager.load();
+    held_pager.begin_read_tx().unwrap();
+    commit_new_pages(&writer_conn, 2);
+    commit_user_version(&writer_conn, 7);
+
+    // A new read transaction of the same process drops the in-memory page 1.
+    assert_eq!(read_header(&new_conn), (3, 7));
+    // The older read transaction now reads page 1 from the database file, where the writer
+    // synced an empty database before its commit.
+    let held_header = held_pager
+        .io
+        .block(|| {
+            held_pager.with_header(|header| (header.database_size.get(), header.user_version.get()))
+        })
+        .unwrap();
+    held_pager.end_read_tx();
+    assert_eq!(held_header, (1, 0));
+}
+
+#[test]
+fn truncate_checkpoint_of_idle_open_of_empty_file_keeps_other_process_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("empty-file-idle-close.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let (_idle_db, idle_conn, _writer_db, writer_conn) = open_empty_file_twice(db_path_str);
+    commit_new_pages(&writer_conn, 2);
+    commit_user_version(&writer_conn, 7);
+
+    // The last process to close the database runs this checkpoint. The idle instance starts
+    // no transaction after the commit of the writer.
+    run_checkpoint(
+        &idle_conn,
+        CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        },
+    );
+
+    assert_eq!(std::fs::metadata(&db_path).unwrap().len(), 3 * 4096);
+    assert_eq!(read_header(&writer_conn), (3, 7));
+}
+
+/// Opens an empty database file in two `Database` instances, as two processes do, and connects
+/// to each. The first instance reads the empty database before the second one opens.
+fn open_empty_file_twice(
+    db_path: &str,
+) -> (
+    Arc<Database>,
+    Arc<Connection>,
+    Arc<Database>,
+    Arc<Connection>,
+) {
+    let io: Arc<dyn IO> = multiprocess_test_io();
+    let idle_db = open_multiprocess_db(io.clone(), db_path).unwrap();
     let idle_conn = idle_db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(read_header(&idle_conn), (0, 0));
-    remove_file_from_database_registry(db_path_str);
+    remove_file_from_database_registry(db_path);
 
-    let writer_db = open_multiprocess_db(io, db_path_str).unwrap();
+    let writer_db = open_multiprocess_db(io, db_path).unwrap();
     let writer_conn = writer_db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
+    (idle_db, idle_conn, writer_db, writer_conn)
+}
+
+#[test]
+fn idle_open_of_empty_file_refuses_database_with_other_page_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("empty-file-other-page-size.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let (_idle_db, idle_conn, _writer_db, writer_conn) = open_empty_file_twice(db_path_str);
     writer_conn.reset_page_size(MAIN_DB_ID, 8192).unwrap();
     commit_new_pages(&writer_conn, 2);
     commit_user_version(&writer_conn, 7);
@@ -1293,6 +1424,16 @@ fn idle_open_of_empty_file_refuses_database_with_other_page_size() {
         .len();
 
     let idle_pager = idle_conn.pager.load();
+    idle_pager.begin_read_tx().unwrap();
+    let read = idle_pager
+        .io
+        .block(|| idle_pager.with_header(|header| header.user_version.get()));
+    idle_pager.end_read_tx();
+    assert!(
+        matches!(read, Err(LimboError::NotSupported(_))),
+        "a read with page size 4096 must fail, got {read:?}"
+    );
+
     let checkpoint = idle_pager.io.block(|| {
         idle_pager.checkpoint(
             CheckpointMode::Truncate {
@@ -1416,5 +1557,33 @@ fn new_writer_after_killed_writer_with_uncommitted_frames_commits() {
         read_header(&conn),
         (header_before.0 + 1, header_before.1),
         "database size and user version after the next writer"
+    );
+}
+
+#[test]
+fn idle_open_of_empty_file_refuses_checkpointed_database_with_other_page_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir
+        .path()
+        .join("empty-file-other-page-size-checkpointed.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let (_idle_db, idle_conn, _writer_db, writer_conn) = open_empty_file_twice(db_path_str);
+    writer_conn.reset_page_size(MAIN_DB_ID, 8192).unwrap();
+    commit_new_pages(&writer_conn, 2);
+    commit_user_version(&writer_conn, 7);
+    writer_conn
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    let idle_pager = idle_conn.pager.load();
+    idle_pager.begin_read_tx().unwrap();
+    let read = idle_pager
+        .io
+        .block(|| idle_pager.with_header(|header| header.user_version.get()));
+    idle_pager.end_read_tx();
+    assert!(
+        matches!(read, Err(LimboError::NotSupported(_))),
+        "a read with page size 4096 must fail, got {read:?}"
     );
 }
