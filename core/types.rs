@@ -1165,7 +1165,7 @@ impl FromValue for String {
     fn from_sql(val: Value) -> Result<Self> {
         match val {
             Value::Null => Err(LimboError::NullValue),
-            Value::Text(s) => Ok(s.to_string()),
+            Value::Text(s) => Ok(s.value.into_owned()),
             _ => Err(LimboError::InvalidColumnType),
         }
     }
