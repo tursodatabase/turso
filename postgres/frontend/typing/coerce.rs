@@ -37,17 +37,6 @@ pub(crate) enum CoercionContext {
     Explicit,
 }
 
-/// What `select_common_type` does when inputs have different type categories.
-#[derive(Clone, Copy)]
-enum CategoryMismatch<'a> {
-    /// Returns no type.
-    NoType,
-    /// Fails with the name of the construct.
-    Construct(&'a str),
-    /// Fails with the message for the arguments of a function.
-    Arguments,
-}
-
 /// Port of `CoercionPathType`: how a value is converted from one type to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CoercionPath {
@@ -545,39 +534,7 @@ impl ParseState<'_> {
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
     /// fails with "argument of WHERE must be type boolean".
     pub(super) fn coerce_to_boolean(&mut self, node: Expr, construct_name: &str) -> Result<Expr> {
-        let input_type_id = self.expr_type(&node)?;
-        let mut node = node;
-        if input_type_id != BOOLOID {
-            let coerced = self.coerce_to_target_type(
-                node,
-                input_type_id,
-                BOOLOID,
-                -1,
-                CoercionContext::Assignment,
-                CoercionForm::ImplicitCast,
-            )?;
-            node = match coerced {
-                Some(coerced) => coerced,
-                None => {
-                    return Err(Report::new(
-                        errcodes::ERRCODE_DATATYPE_MISMATCH,
-                        format!(
-                            "argument of {construct_name} must be type boolean, not type {}",
-                            format_type_be(self, input_type_id)?
-                        ),
-                    )
-                    .into())
-                }
-            };
-        }
-        if expression_returns_set(&node) {
-            return Err(Report::new(
-                errcodes::ERRCODE_DATATYPE_MISMATCH,
-                format!("argument of {construct_name} must not return a set"),
-            )
-            .into());
-        }
-        Ok(node)
+        self.coerce_to_specific_type_typmod(node, BOOLOID, -1, construct_name)
     }
 
     /// Port of `coerce_to_specific_type_typmod`.
@@ -725,29 +682,15 @@ impl TyperState {
         Ok(true)
     }
 
+    /// Port of `select_common_type_from_oids`. Its error names the arguments of a function.
+    fn select_common_type_from_oids(&self, typeids: &[Oid], noerror: bool) -> Result<Oid> {
+        self.select_common_type(typeids, (!noerror).then_some("argument"))
+    }
+
     /// Port of `select_common_type`: returns the type of a UNION, CASE or similar construct.
     /// With `context` None, inputs of different categories return 0 and no error.
     /// Example: `CASE WHEN true THEN 1 ELSE 2.5 END` is numeric.
     pub(super) fn select_common_type(&self, types: &[Oid], context: Option<&str>) -> Result<Oid> {
-        let mismatch = match context {
-            Some(context) => CategoryMismatch::Construct(context),
-            None => CategoryMismatch::NoType,
-        };
-        self.select_common_type_of(types, mismatch)
-    }
-
-    /// Port of `select_common_type_from_oids`.
-    fn select_common_type_from_oids(&self, typeids: &[Oid], noerror: bool) -> Result<Oid> {
-        let mismatch = if noerror {
-            CategoryMismatch::NoType
-        } else {
-            CategoryMismatch::Arguments
-        };
-        self.select_common_type_of(typeids, mismatch)
-    }
-
-    /// The shared rule of the two `select_common_type` ports. Only the error differs.
-    fn select_common_type_of(&self, types: &[Oid], mismatch: CategoryMismatch<'_>) -> Result<Oid> {
         assert!(!types.is_empty(), "a common type needs one input or more");
         let mut ptype = types[0];
         // Inputs of one known type keep it, even a domain.
@@ -767,20 +710,18 @@ impl TyperState {
                 pcategory = ncategory;
                 pispreferred = nispreferred;
             } else if ncategory != pcategory {
-                let message = match mismatch {
-                    CategoryMismatch::NoType => return Ok(INVALID_OID),
-                    CategoryMismatch::Construct(context) => format!(
+                let Some(context) = context else {
+                    return Ok(INVALID_OID);
+                };
+                return Err(Report::new(
+                    errcodes::ERRCODE_DATATYPE_MISMATCH,
+                    format!(
                         "{context} types {} and {} cannot be matched",
                         format_type_be(self, ptype)?,
                         format_type_be(self, ntype)?
                     ),
-                    CategoryMismatch::Arguments => format!(
-                        "argument types {} and {} cannot be matched",
-                        format_type_be(self, ptype)?,
-                        format_type_be(self, ntype)?
-                    ),
-                };
-                return Err(Report::new(errcodes::ERRCODE_DATATYPE_MISMATCH, message).into());
+                )
+                .into());
             } else if !pispreferred
                 && self.can_coerce_type(&[ptype], &[ntype], CoercionContext::Implicit)?
                 && !self.can_coerce_type(&[ntype], &[ptype], CoercionContext::Implicit)?
