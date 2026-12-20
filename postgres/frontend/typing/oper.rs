@@ -322,13 +322,7 @@ impl ParseState<'_> {
         } else {
             let res_atype_id = self.get_array_type(declared_arg_types[1]);
             if !oid_is_valid(res_atype_id) {
-                return Err(Error::new(
-                    errcodes::ERRCODE_UNDEFINED_OBJECT,
-                    format!(
-                        "could not find array type for data type {}",
-                        self.format_type_be(declared_arg_types[1])?
-                    ),
-                ));
+                return Err(self.no_array_type(declared_arg_types[1])?);
             }
             res_atype_id
         };

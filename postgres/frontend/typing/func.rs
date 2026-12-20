@@ -956,13 +956,7 @@ impl ParseState<'_> {
             let element_typeid = self.expr_type(&vargs[0])?;
             let array_typeid = self.get_array_type(element_typeid);
             if !oid_is_valid(array_typeid) {
-                return Err(Error::new(
-                    errcodes::ERRCODE_UNDEFINED_OBJECT,
-                    format!(
-                        "could not find array type for data type {}",
-                        self.format_type_be(element_typeid)?
-                    ),
-                ));
+                return Err(self.no_array_type(element_typeid)?);
             }
             fargs.push(typed(Typed::Array {
                 ty: TypeId(array_typeid),

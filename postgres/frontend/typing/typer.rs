@@ -234,6 +234,17 @@ impl TyperState {
         )))
     }
 
+    /// The error of an element type that has no array type, for a polymorphic or ARRAY result.
+    pub(super) fn no_array_type(&self, element: Oid) -> Result<Error> {
+        Ok(Error::new(
+            errcodes::ERRCODE_UNDEFINED_OBJECT,
+            format!(
+                "could not find array type for data type {}",
+                self.format_type_be(element)?
+            ),
+        ))
+    }
+
     /// Port of `func_signature_string` without argument names: `name(type, type)`.
     pub(super) fn func_signature_string(&self, funcname: &str, argtypes: &[Oid]) -> Result<String> {
         let mut signature = format!("{funcname}(");

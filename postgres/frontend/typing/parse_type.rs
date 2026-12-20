@@ -14,7 +14,7 @@ use crate::typing::namespace::{
     get_collation_oid, lookup_explicit_namespace, type_of_namespace, typename_get_typid,
     QualifiedName,
 };
-use crate::typing::nodes::{dialect_type, make_bool_const, make_const, make_int4_const};
+use crate::typing::nodes::{dialect_type, make_bool_const, make_const_node, make_int4_const};
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
 
@@ -372,20 +372,20 @@ impl TyperState {
     /// Example: `'1'` in `int_col = '1'` becomes an int4 constant.
     pub(super) fn make_const(&self, literal: &Literal) -> Result<Expr> {
         Ok(match literal {
-            Literal::Null => make_const(UNKNOWNOID, -1, INVALID_OID, Datum::Null),
+            Literal::Null => make_const_node(UNKNOWNOID, -1, INVALID_OID, Datum::Null),
             Literal::Numeric(text) => match strtoint64(text) {
                 Some(val64) => match i32::try_from(val64) {
                     Ok(val32) => make_int4_const(val32),
-                    Err(_) => make_const(INT8OID, -1, INVALID_OID, Datum::Integer(val64)),
+                    Err(_) => make_const_node(INT8OID, -1, INVALID_OID, Datum::Integer(val64)),
                 },
                 None => {
                     let value = self.env.input(F_NUMERIC_IN, text, INVALID_OID, -1)?;
-                    make_const(NUMERICOID, -1, INVALID_OID, value)
+                    make_const_node(NUMERICOID, -1, INVALID_OID, value)
                 }
             },
             Literal::True => make_bool_const(true),
             Literal::False => make_bool_const(false),
-            Literal::String(text) => make_const(
+            Literal::String(text) => make_const_node(
                 UNKNOWNOID,
                 -1,
                 INVALID_OID,
@@ -406,7 +406,7 @@ impl TyperState {
     /// The `make_const` branch for a bit-string constant: `b0101` or `x1F`.
     pub(super) fn make_bit_string_const(&self, text: &str) -> Result<Expr> {
         let value = self.env.input(F_BIT_IN, text, INVALID_OID, -1)?;
-        Ok(make_const(BITOID, -1, INVALID_OID, value))
+        Ok(make_const_node(BITOID, -1, INVALID_OID, value))
     }
 }
 

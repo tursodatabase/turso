@@ -25,7 +25,7 @@ use crate::typing::error::{Error, Result};
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
     as_typed, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
-    make_bool_const, make_bool_expr, make_const, make_not, typed,
+    make_bool_const, make_bool_expr, make_const_node, make_not, typed,
 };
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
@@ -269,13 +269,7 @@ impl ParseState<'_> {
         let element_type = column.ty.id.0;
         let array_type = self.get_promoted_array_type(element_type);
         if !oid_is_valid(array_type) {
-            return Err(Error::new(
-                errcodes::ERRCODE_UNDEFINED_OBJECT,
-                format!(
-                    "could not find array type for data type {}",
-                    self.format_type_be(element_type)?
-                ),
-            ));
+            return Err(self.no_array_type(element_type)?);
         }
         Ok(typed(Typed::ArraySubLink {
             subquery,
@@ -337,20 +331,7 @@ impl ParseState<'_> {
         }
         let [comparison] = <[Expr; 1]>::try_from(comparisons)
             .expect("one comparison for a left side that is not a row");
-        let Expr::Typed(node) = comparison else {
-            unreachable!("make_op makes an operator node");
-        };
-        let Typed::Op {
-            operator,
-            mut args,
-            input_collation,
-            ..
-        } = *node
-        else {
-            unreachable!("make_op makes an operator node");
-        };
-        let value = args.pop().expect("an infix operator has two operands");
-        let left = args.pop().expect("an infix operator has two operands");
+        let (operator, _, left, value, _, input_collation) = op_parts(comparison);
         Ok((
             left,
             vec![InSubqueryColumnTest {
@@ -396,7 +377,7 @@ impl ParseState<'_> {
         ltree: Expr,
         rtree: Expr,
     ) -> Result<Expr> {
-        let (operator, function, left, right, result) =
+        let (operator, function, left, right, result, _) =
             op_parts(self.make_op(opname, Some(ltree), rtree)?);
         if result != BOOLOID {
             return Err(Error::new(
@@ -567,7 +548,7 @@ impl ParseState<'_> {
     /// Port of `transformAExprNullIf`.
     fn transform_a_expr_null_if(&mut self, lexpr: Expr, rexpr: Expr) -> Result<Expr> {
         let opname = OperatorName::unqualified("=");
-        let (operator, function, left, right, result) =
+        let (operator, function, left, right, result, _) =
             op_parts(self.make_op(&opname, Some(lexpr), rexpr)?);
         if result != BOOLOID {
             return Err(Error::new(
@@ -807,7 +788,7 @@ impl ParseState<'_> {
         }
 
         let defresult =
-            defresult.unwrap_or_else(|| make_const(UNKNOWNOID, -1, INVALID_OID, Datum::Null));
+            defresult.unwrap_or_else(|| make_const_node(UNKNOWNOID, -1, INVALID_OID, Datum::Null));
 
         // ELSE goes first, so its type wins a tie.
         // Example: `CASE WHEN c THEN 'a'::varchar ELSE 'b'::char END` is bpchar.
@@ -915,13 +896,7 @@ impl ParseState<'_> {
                 element_type = coerce_type;
                 array_type = self.get_array_type(element_type);
                 if !oid_is_valid(array_type) {
-                    return Err(Error::new(
-                        errcodes::ERRCODE_UNDEFINED_OBJECT,
-                        format!(
-                            "could not find array type for data type {}",
-                            self.format_type_be(element_type)?
-                        ),
-                    ));
+                    return Err(self.no_array_type(element_type)?);
                 }
             }
             coerce_hard = false;
@@ -1207,8 +1182,9 @@ fn row_args(expr: Expr) -> Vec<Expr> {
     args
 }
 
-/// Splits an infix operator's OpExpr from `make_op` into its parts.
-fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid) {
+/// Splits an infix operator's OpExpr from `make_op` into its operator, function, operands,
+/// result type and input collation.
+fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid, CollationId) {
     let Expr::Typed(node) = expr else {
         unreachable!("make_op makes an operator node");
     };
@@ -1217,6 +1193,7 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid) {
         function,
         mut args,
         result,
+        input_collation,
         ..
     } = *node
     else {
@@ -1224,7 +1201,7 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid) {
     };
     let right = args.pop().expect("an infix operator has two operands");
     let left = args.pop().expect("an infix operator has two operands");
-    (operator, function, left, right, result.0)
+    (operator, function, left, right, result.0, input_collation)
 }
 
 /// Port of `contain_vars_of_level(node, 0)`.

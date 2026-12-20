@@ -27,8 +27,8 @@ pub(super) fn dialect_type(typid: Oid, typmod: i32) -> DialectType {
     }
 }
 
-/// `makeConst` for a value that is not NULL.
-pub(super) fn make_const(typid: Oid, typmod: i32, collation: Oid, value: Datum) -> Expr {
+/// Port of `makeConst`. The value can be NULL.
+pub(super) fn make_const_node(typid: Oid, typmod: i32, collation: Oid, value: Datum) -> Expr {
     typed(Typed::Const {
         value,
         ty: dialect_type(typid, typmod),
@@ -38,12 +38,12 @@ pub(super) fn make_const(typid: Oid, typmod: i32, collation: Oid, value: Datum) 
 
 /// An int4 constant, as `makeConst(INT4OID, ...)` writes it.
 pub(super) fn make_int4_const(value: i32) -> Expr {
-    make_const(INT4OID, -1, INVALID_OID, Datum::Integer(i64::from(value)))
+    make_const_node(INT4OID, -1, INVALID_OID, Datum::Integer(i64::from(value)))
 }
 
 /// `makeBoolConst` for a value that is not NULL.
 pub(super) fn make_bool_const(value: bool) -> Expr {
-    make_const(BOOLOID, -1, INVALID_OID, Datum::Integer(i64::from(value)))
+    make_const_node(BOOLOID, -1, INVALID_OID, Datum::Integer(i64::from(value)))
 }
 
 /// `makeBoolExpr` for AND and OR.

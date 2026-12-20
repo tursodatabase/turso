@@ -1043,15 +1043,6 @@ impl TyperState {
                 "could not determine polymorphic type {name} because input has type unknown"
             ))
         };
-        let no_array_type = |element: Oid| -> Result<Error> {
-            Ok(Error::new(
-                errcodes::ERRCODE_UNDEFINED_OBJECT,
-                format!(
-                    "could not find array type for data type {}",
-                    self.format_type_be(element)?
-                ),
-            ))
-        };
 
         let mut have_poly_anycompatible = false;
         let mut have_poly_unknowns = false;
@@ -1363,7 +1354,7 @@ impl TyperState {
                 if have_anycompatible_array {
                     anycompatible_array_typeid = self.get_array_type(anycompatible_typeid);
                     if !oid_is_valid(anycompatible_array_typeid) {
-                        return Err(no_array_type(anycompatible_typeid)?);
+                        return Err(self.no_array_type(anycompatible_typeid)?);
                     }
                 }
                 if have_anycompatible_range {
@@ -1431,7 +1422,7 @@ impl TyperState {
                         if !oid_is_valid(array_typeid) {
                             array_typeid = self.get_array_type(elem_typeid);
                             if !oid_is_valid(array_typeid) {
-                                return Err(no_array_type(elem_typeid)?);
+                                return Err(self.no_array_type(elem_typeid)?);
                             }
                         }
                         *decl_type = array_typeid;
@@ -1459,7 +1450,7 @@ impl TyperState {
                 if !oid_is_valid(array_typeid) {
                     array_typeid = self.get_array_type(elem_typeid);
                     if !oid_is_valid(array_typeid) {
-                        return Err(no_array_type(elem_typeid)?);
+                        return Err(self.no_array_type(elem_typeid)?);
                     }
                 }
                 Ok(array_typeid)
