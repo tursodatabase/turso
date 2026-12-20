@@ -218,7 +218,7 @@ expect error {
 }
 
 # PostgreSQL checks the COLLATE against the column's type before it refuses the
-# term. tursopg reports the error with 42601, as for a plain SELECT.
+# term. tursopg refuses every COLLATE term without that check.
 @compat-gap "syntax:collate"
 @setup t
 test order-by-a-collate-of-a-column-whose-type-has-no-collation {
@@ -226,7 +226,7 @@ test order-by-a-collate-of-a-column-whose-type-has-no-collation {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
-    collations are not supported by type int4
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
 }
