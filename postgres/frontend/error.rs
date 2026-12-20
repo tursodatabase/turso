@@ -439,9 +439,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             }
         },
         LimboError::ForeignKeyConstraint(_) => ERRCODE_FOREIGN_KEY_VIOLATION,
-        LimboError::Constraint(msg) if msg.starts_with("invalid input for type boolean") => {
-            ERRCODE_INVALID_TEXT_REPRESENTATION
-        }
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
