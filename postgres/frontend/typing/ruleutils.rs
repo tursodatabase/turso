@@ -38,8 +38,6 @@ impl TyperState {
             None,
             argtypes,
             !use_variadic,
-            true,
-            false,
         )?;
         let found = matches!(
             detail.code,

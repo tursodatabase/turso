@@ -68,7 +68,6 @@ pub(super) struct Candidate {
     pathpos: usize,
     /// 0 for an ambiguous match.
     pub(super) oid: Oid,
-    nominalnargs: usize,
     /// How many variadic arguments the call expands, or 0.
     pub(super) nvargs: usize,
     pub(super) ndargs: usize,
@@ -192,7 +191,6 @@ pub(super) fn funcname_get_candidates(
         let new_result = Candidate {
             pathpos,
             oid: procform.oid,
-            nominalnargs: pronargs,
             nvargs,
             ndargs,
             args,
@@ -380,7 +378,6 @@ pub(super) fn opername_get_candidates(
         result.push(Candidate {
             pathpos,
             oid: operform.oid,
-            nominalnargs: 2,
             nvargs: 0,
             ndargs: 0,
             args: vec![operform.oprleft, operform.oprright],

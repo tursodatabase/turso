@@ -253,7 +253,8 @@ impl TyperState {
         Ok(None)
     }
 
-    /// Port of `func_get_detail` with no argument names.
+    /// Port of `func_get_detail` with no argument names, for a call that is not `CALL`. So
+    /// `expand_defaults` is true and `include_out_arguments` is false.
     /// - `first_arg`: the call's first argument, if any.
     pub(super) fn func_get_detail(
         &self,
@@ -261,8 +262,6 @@ impl TyperState {
         first_arg: Option<&Expr>,
         argtypes: &[Oid],
         expand_variadic: bool,
-        expand_defaults: bool,
-        include_out_arguments: bool,
     ) -> Result<FuncDetail> {
         let nargs = argtypes.len();
         let raw_candidates = funcname_get_candidates(
@@ -272,8 +271,8 @@ impl TyperState {
             funcname,
             Some(nargs),
             expand_variadic,
-            expand_defaults,
-            include_out_arguments,
+            true,
+            false,
         )?;
 
         let mut best_candidate = raw_candidates
@@ -730,14 +729,7 @@ impl ParseState<'_> {
         // FIXME(pg-variadic): the AST does not mark `VARIADIC` on the last argument, so no
         // call has it and the lookup always expands variadic parameters. A flag in the call
         // node replaces this.
-        let detail = self.func_get_detail(
-            funcname,
-            fargs.first(),
-            &actual_arg_types,
-            true,
-            true,
-            false,
-        )?;
+        let detail = self.func_get_detail(funcname, fargs.first(), &actual_arg_types, true)?;
         let fdresult = detail.code;
         let signature = self.func_signature_string(funcname_text, &actual_arg_types)?;
         let wrong_object = |message: String| -> LimboError {
