@@ -4,10 +4,11 @@
 //! The names that PostgreSQL's expression printer (ruleutils.c) writes for functions,
 //! operators and collations: bare when the search path finds the same row, else qualified.
 
+use crate::functions::lsyscache::quote_qualified_identifier;
+use crate::functions::quote::quote_identifier;
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
 use crate::typing::func::FuncDetailCode;
-use crate::typing::lsyscache::quote_identifier;
 use crate::typing::namespace::{lookup_collation, QualifiedName};
 use crate::typing::oids::*;
 use crate::typing::typer::Typer;
@@ -70,9 +71,11 @@ impl Typer {
             return Ok(operform.oprname.into_owned());
         }
         let nspname = self.namespace_name(operform.oprnamespace)?;
+        // FIXME(pg-guc): PostgreSQL quotes every name when `quote_all_identifiers` is on. The
+        // typer has no settings, so it quotes as if the setting is off.
         Ok(format!(
             "OPERATOR({}.{})",
-            quote_identifier(&nspname),
+            quote_identifier(&nspname, false),
             operform.oprname
         ))
     }
@@ -131,17 +134,5 @@ impl Typer {
     fn function_name(&self, funcid: Oid) -> Result<(String, Oid)> {
         let row = self.proc_row(funcid)?;
         Ok((row.proname.into_owned(), row.pronamespace))
-    }
-}
-
-/// Port of `quote_qualified_identifier`.
-fn quote_qualified_identifier(qualifier: Option<&str>, ident: &str) -> String {
-    match qualifier {
-        Some(qualifier) => format!(
-            "{}.{}",
-            quote_identifier(qualifier),
-            quote_identifier(ident)
-        ),
-        None => quote_identifier(ident),
     }
 }

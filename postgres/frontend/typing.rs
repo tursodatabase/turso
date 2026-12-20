@@ -841,11 +841,6 @@ mod funcapi;
     dead_code,
     reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
 )]
-mod keywords;
-#[allow(
-    dead_code,
-    reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
-)]
 mod lsyscache;
 #[allow(
     dead_code,

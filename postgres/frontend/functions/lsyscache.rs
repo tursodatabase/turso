@@ -1090,7 +1090,7 @@ fn get_namespace_name(session: &dyn Session, nspid: Oid) -> Result<String> {
 // `quote_all_identifiers` is on. This function has no session, and does as
 // if the setting was off, which is its value in a new database. Passing the
 // session's value here replaces this.
-pub(super) fn quote_qualified_identifier(qualifier: Option<&str>, ident: &str) -> String {
+pub(crate) fn quote_qualified_identifier(qualifier: Option<&str>, ident: &str) -> String {
     match qualifier {
         Some(qualifier) => format!(
             "{}.{}",

@@ -2,9 +2,9 @@
 
 //! Port of the lookup helpers of lsyscache.c, and of `format_type`.
 
+use crate::functions::lsyscache::quote_qualified_identifier;
 use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
 use crate::typing::error::{Error, Result};
-use crate::typing::keywords::QUOTED_KEYWORDS;
 use crate::typing::namespace::type_is_visible;
 use crate::typing::oids::*;
 use crate::typing::typer::Typer;
@@ -321,21 +321,21 @@ impl Typer {
         let mut buf = match buf {
             Some(buf) => buf,
             None => {
-                let typname = quote_identifier(&typeform.typname);
-                let name = if type_is_visible(&*self.catalog, &self.path, type_oid)? {
-                    typname
+                let nspname = if type_is_visible(&*self.catalog, &self.path, type_oid)? {
+                    None
                 } else {
-                    let nspname = self
-                        .catalog
-                        .namespace_name(typeform.typnamespace)
-                        .ok_or_else(|| {
-                            Error::internal(format!(
-                                "cache lookup failed for namespace {}",
-                                typeform.typnamespace
-                            ))
-                        })?;
-                    format!("{}.{typname}", quote_identifier(&nspname))
+                    Some(
+                        self.catalog
+                            .namespace_name(typeform.typnamespace)
+                            .ok_or_else(|| {
+                                Error::internal(format!(
+                                    "cache lookup failed for namespace {}",
+                                    typeform.typnamespace
+                                ))
+                            })?,
+                    )
                 };
+                let name = quote_qualified_identifier(nspname.as_deref(), &typeform.typname);
                 match with_typemod {
                     Some(typemod) => print(&name, typemod),
                     None => name,
@@ -363,16 +363,4 @@ impl Typer {
 /// subscripting. Example: true for int4[] and int2vector, false for point.
 pub(super) fn is_true_array_type(typeform: &TypeRow) -> bool {
     oid_is_valid(typeform.typelem) && typeform.typsubscript == F_ARRAY_SUBSCRIPT_HANDLER
-}
-
-/// Port of `quote_identifier` with `quote_all_identifiers` off.
-pub(super) fn quote_identifier(ident: &str) -> String {
-    let mut chars = ident.chars();
-    let first_ok = matches!(chars.next(), Some('a'..='z' | '_'));
-    let safe = first_ok && chars.all(|ch| matches!(ch, 'a'..='z' | '0'..='9' | '_'));
-    // A keyword needs quotes unless it is unreserved.
-    if safe && QUOTED_KEYWORDS.binary_search(&ident).is_err() {
-        return ident.to_string();
-    }
-    format!("\"{}\"", ident.replace('"', "\"\""))
 }
