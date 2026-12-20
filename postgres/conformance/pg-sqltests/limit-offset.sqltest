@@ -37,6 +37,25 @@ expect error {
     argument of LIMIT must not contain variables
 }
 
+# PostgreSQL checks OFFSET before LIMIT (transformSelectStmt).
+@setup rows
+test unknown-column-in-offset-is-reported-before-a-column-in-limit {
+    SELECT a FROM t LIMIT a OFFSET zz;
+}
+@sqlstate 42703
+expect error {
+    zz
+}
+
+@setup rows
+test column-in-offset-is-reported-before-an-unknown-column-in-limit {
+    SELECT a FROM t LIMIT zz OFFSET a;
+}
+@sqlstate 42P10
+expect error {
+    argument of OFFSET must not contain variables
+}
+
 @setup rows
 @compat-gap "syntax:limit"
 test offset-column-of-an-enclosing-query {

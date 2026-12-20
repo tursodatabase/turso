@@ -1399,6 +1399,7 @@ pub(super) fn parse_limit(
     let clauses = [(&mut limit.expr, "LIMIT")]
         .into_iter()
         .chain(limit.offset.as_mut().map(|offset| (offset, "OFFSET")));
+    let mut failed = Vec::new();
     for (expr, clause) in clauses {
         let scope = BindScope {
             completion: crate::translate::expr::FinishMode::Place(
@@ -1412,23 +1413,31 @@ pub(super) fn parse_limit(
         if let Err(error) =
             bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)
         {
-            resolver
-                .catalog
-                .dialect
-                .checks()
-                .check_row_count_column(clause, &mut || {
-                    row_count_column(
-                        &written,
-                        tables,
-                        &scope,
-                        query_scope,
-                        resolver,
-                        binder,
-                        connection,
-                    )
-                })?;
-            return Err(error);
+            failed.push((clause, scope, written, error));
         }
+    }
+    // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), so the check gets the
+    // OFFSET first. SQLite's check accepts every clause, and SQLite reports the error of
+    // the LIMIT.
+    for (clause, scope, written, _) in failed.iter().rev() {
+        resolver
+            .catalog
+            .dialect
+            .checks()
+            .check_row_count_column(clause, &mut || {
+                row_count_column(
+                    written,
+                    tables,
+                    scope,
+                    query_scope,
+                    resolver,
+                    binder,
+                    connection,
+                )
+            })?;
+    }
+    if let Some((_, _, _, error)) = failed.into_iter().next() {
+        return Err(error);
     }
     Ok((Some(limit.expr), limit.offset))
 }
