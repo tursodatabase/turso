@@ -20,8 +20,8 @@ use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
 
-/// A type's default operators and support functions, as `lookup_type_cache` returns them with
-/// every flag set. 0 means none.
+/// A type's default operators and support functions, as `lookup_type_cache` returns them for
+/// the flags that the typer reads. 0 means none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TypeCacheEntry {
     btree_opf: Oid,
@@ -208,7 +208,8 @@ impl TyperState {
         oid_is_valid(function).then_some(FunctionId(function))
     }
 
-    /// Port of `get_sort_group_operators` with every operator asked for and none required.
+    /// Port of `get_sort_group_operators`. It returns all operators, and fails when one that
+    /// a `need_*` flag asks for is missing.
     pub(super) fn get_sort_group_operators(
         &self,
         argtype: Oid,

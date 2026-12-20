@@ -39,12 +39,13 @@ impl ParseState<'_> {
             F_ARRAY_SUBSCRIPT_HANDLER | F_RAW_ARRAY_SUBSCRIPT_HANDLER => {
                 self.array_subscript_transform(indices, is_slice, container_type, element_type)?
             }
-            // FIXME(pg-subscript): jsonb subscripts need a transform to int4 or text and a fetch
-            // by jsonb_get_element. No test reads one yet.
+            // FIXME(pg-subscript): jsonb_subscript_transform makes each subscript int4 or text,
+            // and the fetch calls jsonb_get_element. A port of both replaces this refusal.
             F_JSONB_SUBSCRIPT_HANDLER => {
                 return Err(Error::unsupported("subscripts of jsonb are not supported"))
             }
-            // FIXME(pg-subscript): the typer cannot run a user-defined subscript handler.
+            // FIXME(pg-subscript): PostgreSQL calls the type's typsubscript handler to type the
+            // subscripts. Core cannot call a C handler. A port of the handler replaces this.
             _ => {
                 return Err(Error::unsupported(format!(
                     "subscripts of type {} are not supported",

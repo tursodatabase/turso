@@ -973,8 +973,10 @@ impl ParseState<'_> {
             if fdresult != FuncDetailCode::Normal
                 || actual_arg_types[nargs..] != declared_arg_types[nargs..]
             {
-                // FIXME(pg-catalog): no pg_catalog function has a default for a polymorphic
-                // argument, and no aggregate has defaults.
+                // FIXME(pg-catalog): PostgreSQL resolves a polymorphic argument with the type of
+                // its default, and its planner adds the default (expand_function_arguments).
+                // A port of both replaces this.
+                // No pg_catalog function has such a default, and no aggregate has defaults.
                 return Err(Error::unsupported(format!(
                     "the call {signature}, which uses the default of a polymorphic argument, is not supported"
                 )));
@@ -1136,8 +1138,9 @@ impl ParseState<'_> {
     }
 
     /// Returns the last `ndargs` defaults of `funcid`, each cast to its argument's declared type.
-    // FIXME(pg-catalog): the catalog stores defaults as SQL text and the typer has no
-    // parser, so this reads constants only. All pg_catalog defaults are constants.
+    // FIXME(pg-catalog): PostgreSQL reads proargdefaults as an expression tree. The catalog
+    // stores SQL text and the typer has no parser, so this reads constants only. A stored tree
+    // replaces this. All pg_catalog defaults are constants.
     fn function_defaults(&mut self, funcid: Oid, ndargs: usize) -> Result<Vec<Expr>> {
         let pform = self.proc_row(funcid)?;
         let unsupported = |typer: &TyperState| -> Result<Error> {

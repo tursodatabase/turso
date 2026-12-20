@@ -488,7 +488,7 @@ impl StatementTyperState {
         let left = self.parse_state(contexts[0]).expr_collation(inputs[0])?;
         let right = self.parse_state(contexts[1]).expr_collation(inputs[1])?;
         if left != right {
-            // FIXME(pg-typer-contract): the join kind decides the merged column's collation.
+            // FIXME(pg-typer-hooks): the join kind decides the merged column's collation.
             // The hook does not get the join kind, so refuse when the collations differ.
             return Err(Error::unsupported(
                 "JOIN USING of columns with different collations is not supported",
@@ -642,7 +642,7 @@ impl StatementTyperState {
 
     /// Returns each parameter's type. Fails when a parameter has no type.
     pub(super) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
-        // FIXME(pg-typer-contract): PostgreSQL refuses `$1 IS NULL AND $1 = 1` here with 42P08
+        // FIXME(pg-typer-hooks): PostgreSQL refuses `$1 IS NULL AND $1 = 1` here with 42P08
         // (check_variable_parameters). This hook gets no tree. A hook with the tree fixes it.
         let mut types = Vec::with_capacity(self.params.types.len());
         for (index, ptype) in self.params.types.iter().enumerate() {

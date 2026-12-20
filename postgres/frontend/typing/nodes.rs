@@ -91,8 +91,9 @@ pub(super) fn unrecognized(expr: &Expr) -> Error {
 }
 
 /// Port of `expression_returns_set`.
-// FIXME(pg-typed-call): no typed node returns a set. Set-returning calls stay core's untyped
-// call nodes, and `make_op` rejects set-returning operators. So this is always false.
+// FIXME(pg-typed-call): hand-codes the result for a tree with no set-returning node.
+// Set-returning calls stay core's untyped call nodes, and `make_op` rejects set-returning
+// operators. A typed node for a set-returning call replaces this constant false.
 pub(super) fn expression_returns_set(_expr: &Expr) -> bool {
     false
 }

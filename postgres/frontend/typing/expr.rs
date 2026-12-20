@@ -115,10 +115,10 @@ impl ParseState<'_> {
             }
             // `Is` is IS NOT DISTINCT FROM, and `IsNot` is IS DISTINCT FROM.
             Expr::Binary(left, Operator::Is, right) => {
-                self.transform_a_expr_distinct(*left, *right, true)
+                self.transform_a_expr_distinct(*left, *right, false)
             }
             Expr::Binary(left, Operator::IsNot, right) => {
-                self.transform_a_expr_distinct(*left, *right, false)
+                self.transform_a_expr_distinct(*left, *right, true)
             }
             Expr::Unary(UnaryOperator::Not, arg) => {
                 let arg = self.coerce_to_boolean(*arg, "NOT")?;
@@ -176,7 +176,7 @@ impl ParseState<'_> {
                 right,
             } => {
                 if matches!(right, Expr::SubqueryResult { .. } | Expr::Subquery(_)) {
-                    // FIXME(pg-typer-contract): `op ANY (subquery)` compares each column.
+                    // FIXME(pg-typer-hooks): `op ANY (subquery)` compares each column.
                     // Core's subquery node has no place for that. Such a node replaces this.
                     return Err(Error::unsupported(
                         "a comparison with ANY or ALL of a subquery is not supported",
@@ -342,20 +342,20 @@ impl ParseState<'_> {
         ))
     }
 
-    /// Port of `transformAExprDistinct`.
+    /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.
     fn transform_a_expr_distinct(
         &mut self,
         lexpr: Expr,
         rexpr: Expr,
-        not_distinct: bool,
+        distinct: bool,
     ) -> Result<Expr> {
         // Comparing with a NULL constant is a null test, as the standard says.
         // Example: `x IS DISTINCT FROM NULL` becomes `x IS NOT NULL`.
         if expr_is_null_constant(&rexpr) {
-            return Ok(make_nulltest_from_distinct(lexpr, not_distinct));
+            return Ok(make_nulltest_from_distinct(lexpr, distinct));
         }
         if expr_is_null_constant(&lexpr) {
-            return Ok(make_nulltest_from_distinct(rexpr, not_distinct));
+            return Ok(make_nulltest_from_distinct(rexpr, distinct));
         }
         let opname = OperatorName::unqualified("=");
         let result = if is_row_expr(&lexpr) && is_row_expr(&rexpr) {
@@ -363,11 +363,7 @@ impl ParseState<'_> {
         } else {
             self.make_distinct_op(&opname, lexpr, rexpr)?
         };
-        Ok(if not_distinct {
-            make_not(result)
-        } else {
-            result
-        })
+        Ok(if distinct { result } else { make_not(result) })
     }
 
     /// Port of `make_distinct_op`.
@@ -641,7 +637,6 @@ impl ParseState<'_> {
     }
 
     /// Port of `transformAExprBetween`.
-    /// Each operand is typed once per comparison that reads it, as in PostgreSQL.
     fn transform_a_expr_between(
         &mut self,
         aexpr: &Expr,
@@ -1038,8 +1033,8 @@ impl ParseState<'_> {
                 ),
             ));
         }
-        // FIXME(pg-search-path): the AST has no schema for a collation name, so
-        // search the search path.
+        // FIXME(pg-search-path): hand-codes a collation name with no schema. In `x COLLATE s.c`,
+        // the AST keeps only `c`. A schema in the AST's COLLATE node replaces this search.
         let coll_oid = get_collation_oid(
             &*self.catalog,
             &*self.env,
@@ -1066,7 +1061,8 @@ impl ParseState<'_> {
         } else {
             vec![lefthand]
         };
-        // Each column's value, as PostgreSQL's PARAM_SUBLINK.
+        // PostgreSQL reads each column as a PARAM_SUBLINK Param. Core reads it as this CaseTest,
+        // and a cast can wrap it. Example: in `1.5 IN (SELECT int4col ..)`, numeric(CaseTest).
         let right_list: Vec<Expr> = columns
             .iter()
             .map(|column| {
@@ -1160,11 +1156,11 @@ fn expr_is_null_constant(arg: &Expr) -> bool {
 }
 
 /// Port of `make_nulltest_from_distinct`. Tests the whole value, also for a row.
-fn make_nulltest_from_distinct(arg: Expr, not_distinct: bool) -> Expr {
-    if not_distinct {
-        Expr::IsNull(Box::new(arg))
-    } else {
+fn make_nulltest_from_distinct(arg: Expr, distinct: bool) -> Expr {
+    if distinct {
         Expr::NotNull(Box::new(arg))
+    } else {
+        Expr::IsNull(Box::new(arg))
     }
 }
 
@@ -1205,8 +1201,9 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid, CollationId
 }
 
 /// Port of `contain_vars_of_level(node, 0)`.
-// FIXME(pg-typer-contract): the typer cannot tell outer columns or subqueries apart,
-// so they count as columns. Only the form of an IN list changes.
+// FIXME(pg-typer-hooks): hand-codes the search for a Var of this query. The typer cannot tell
+// an outer column or an uncorrelated subquery from a column of this query, so each counts.
+// A column node that has its query level replaces this. Only the form of an IN list changes.
 fn contain_vars_of_level(expr: &Expr) -> bool {
     if matches!(expr, Expr::Column { .. } | Expr::SubqueryResult { .. }) {
         return true;
@@ -1219,7 +1216,8 @@ fn contain_vars_of_level(expr: &Expr) -> bool {
 }
 
 fn row_compare_unsupported() -> Error {
-    // FIXME(pg-row-compare): needs a typed RowCompareExpr node.
+    // FIXME(pg-row-compare): `(a, b) < (1, 2)` compares field by field (make_row_comparison_op).
+    // Core has no node for this comparison. A typed RowCompareExpr node replaces this refusal.
     Error::unsupported("row comparisons with <, <=, > and >= are not supported")
 }
 

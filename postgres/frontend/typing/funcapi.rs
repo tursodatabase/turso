@@ -146,8 +146,9 @@ impl StatementTyperState {
         for ((name, _), alias) in tupdesc.iter_mut().zip(aliases) {
             *name = alias.as_str().to_string();
         }
-        // FIXME(pg-range-function): PostgreSQL allows two columns with the same name and fails
-        // only on a reference. Core finds a table column by name.
+        // FIXME(pg-range-function): PostgreSQL allows `f() AS x(a, a)` and fails only when
+        // `a` is read. Core finds a column of a function in FROM by name. Lookup by
+        // position replaces this refusal.
         for (i, (name, _)) in tupdesc.iter().enumerate() {
             if tupdesc[..i].iter().any(|(earlier, _)| earlier == name) {
                 return Err(Error::unsupported(

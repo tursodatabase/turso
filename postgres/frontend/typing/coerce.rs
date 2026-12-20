@@ -61,7 +61,7 @@ pub(super) enum CoercionPath {
 
 impl ParseState<'_> {
     /// Port of `coerce_to_target_type`. Returns None when `ccontext` allows no conversion.
-    /// - `cformat`: how a printer shows the conversion.
+    /// - `cformat`: how ruleutils.c shows the conversion: as a call, a cast or nothing.
     pub(super) fn coerce_to_target_type(
         &mut self,
         expr: Expr,
@@ -1654,7 +1654,8 @@ impl TyperState {
     }
 }
 
-/// Port of `hide_coercion_node`: shows `node` as implicit, so a printer shows only the outer cast.
+/// Port of `hide_coercion_node`: marks `node` as implicit, so ruleutils.c shows only the
+/// outer cast.
 fn hide_coercion_node(node: &mut Expr) {
     let format = match node {
         Expr::Typed(typed_node) => match &mut **typed_node {

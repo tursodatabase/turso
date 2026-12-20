@@ -250,8 +250,9 @@ impl ParseState<'_> {
         )?;
         self.make_fn_arguments(&mut args, &actual_arg_types, &declared_arg_types)?;
         if self.get_func_retset(tup.oprcode)? {
-            // FIXME(pg-srf): the typed operator node cannot return a set. No pg_catalog
-            // operator returns one.
+            // FIXME(pg-srf): PostgreSQL sets opretset on the OpExpr. The typed operator node
+            // cannot return a set. A typed node for a set-returning call replaces this.
+            // No pg_catalog operator returns a set.
             return Err(Error::unsupported(
                 "an operator that returns a set is not supported",
             ));

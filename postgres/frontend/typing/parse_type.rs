@@ -97,7 +97,8 @@ impl TyperState {
                     )));
                 };
                 if row.collnamespace != PG_CATALOG_NAMESPACE {
-                    // FIXME(pg-search-path): as above.
+                    // FIXME(pg-search-path): a stored definition is read with only pg_catalog
+                    // on the search path. A schema in the stored collation name replaces this.
                     return Err(Error::unsupported(format!(
                         "CREATE TABLE AS of a column with the collation {}, which is not in pg_catalog, is not supported",
                         row.collname
