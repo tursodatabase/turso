@@ -13,7 +13,7 @@ use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::namespace::get_collation_name;
-use crate::typing::nodes::{self, apply_relabel_type, as_typed};
+use crate::typing::nodes::{self, apply_relabel_type, as_typed, sublink_column};
 use crate::typing::oids::*;
 use crate::typing::typer::{ParseState, TyperState};
 use turso_core::{LimboError, Result};
@@ -246,17 +246,8 @@ impl ParseState<'_> {
                 if let Some(lhs) = lhs {
                     self.assign_expr_collations(lhs)?;
                 }
-                // A subquery has its first column's collation, as implicit.
-                let first_column = match query_type {
-                    SubqueryType::RowValue { column, .. } => Some(*column),
-                    SubqueryType::Array { .. } => Some(0),
-                    SubqueryType::Exists { .. } | SubqueryType::In { .. } => None,
-                };
-                if let Some(column) = first_column {
-                    let columns = self.cx.subquery_columns(*subquery_id);
-                    let column = columns
-                        .get(column)
-                        .expect("core gives a subquery all the columns that a node reads");
+                // A subquery has the collation of the column it reads, as implicit.
+                if let Some(column) = sublink_column(self.cx, *subquery_id, query_type) {
                     loccontext.merge(
                         self,
                         column.collation.0,

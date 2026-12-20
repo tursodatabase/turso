@@ -111,13 +111,10 @@ pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
             subquery_id,
             query_type,
             ..
-        } => match query_type {
-            SubqueryType::RowValue { column, .. } => {
-                sublink_column(cx, *subquery_id, *column)?.ty.id.0
-            }
-            // The column that an ARRAY sublink collects. The ArraySubLink has the array type.
-            SubqueryType::Array { .. } => sublink_column(cx, *subquery_id, 0)?.ty.id.0,
-            SubqueryType::Exists { .. } | SubqueryType::In { .. } => BOOLOID,
+        } => match sublink_column(cx, *subquery_id, query_type) {
+            // For ARRAY, the column that it collects. The ArraySubLink has the array type.
+            Some(column) => column.ty.id.0,
+            None => BOOLOID,
         },
         Expr::Typed(node) => match &**node {
             Typed::Const { ty, .. }
@@ -158,14 +155,9 @@ pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.modifier.0,
         Expr::SubqueryResult {
             subquery_id,
-            query_type: SubqueryType::RowValue { column, .. },
+            query_type,
             ..
-        } => sublink_column(cx, *subquery_id, *column)?.ty.modifier.0,
-        Expr::SubqueryResult {
-            subquery_id,
-            query_type: SubqueryType::Array { .. },
-            ..
-        } => sublink_column(cx, *subquery_id, 0)?.ty.modifier.0,
+        } => sublink_column(cx, *subquery_id, query_type).map_or(-1, |column| column.ty.modifier.0),
         Expr::Typed(node) => match &**node {
             Typed::Const { ty, .. }
             | Typed::Param { ty, .. }
@@ -249,13 +241,8 @@ pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
             subquery_id,
             query_type,
             ..
-        } => match query_type {
-            SubqueryType::RowValue { column, .. } => {
-                sublink_column(cx, *subquery_id, *column)?.collation.0
-            }
-            SubqueryType::Array { .. } => sublink_column(cx, *subquery_id, 0)?.collation.0,
-            SubqueryType::Exists { .. } | SubqueryType::In { .. } => INVALID_OID,
-        },
+        } => sublink_column(cx, *subquery_id, query_type)
+            .map_or(INVALID_OID, |column| column.collation.0),
         Expr::Typed(node) => match &**node {
             Typed::Const { collation, .. }
             | Typed::Param { collation, .. }
@@ -295,16 +282,23 @@ pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     })
 }
 
-/// The subquery result column that an `Expr::SubqueryResult` reads.
-fn sublink_column(
+/// The subquery result column that an `Expr::SubqueryResult` reads. None for EXISTS and IN,
+/// which return a boolean.
+pub(super) fn sublink_column(
     cx: &dyn ColumnTypes,
     subquery_id: ast::TableInternalId,
-    column: usize,
-) -> Result<ast::ValueType> {
-    Ok(*cx
-        .subquery_columns(subquery_id)
-        .get(column)
-        .expect("core gives a subquery all the columns that a node reads"))
+    query_type: &SubqueryType,
+) -> Option<ast::ValueType> {
+    let column = match query_type {
+        SubqueryType::RowValue { column, .. } => *column,
+        SubqueryType::Array { .. } => 0,
+        SubqueryType::Exists { .. } | SubqueryType::In { .. } => return None,
+    };
+    Some(
+        *cx.subquery_columns(subquery_id)
+            .get(column)
+            .expect("core gives a subquery all the columns that a node reads"),
+    )
 }
 
 /// Port of `applyRelabelType` with `overwrite_ok`.
