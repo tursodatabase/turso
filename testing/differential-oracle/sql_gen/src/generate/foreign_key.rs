@@ -450,6 +450,9 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
     if policy.avoids(KnownGap::TursopgChecksRestrictFirst) {
         keep_restrict_apart_from_actions(generator.schema(), ctx, table, parent, options);
     }
+    if policy.avoids(KnownGap::TursopgChecksNoActionAtStatementEnd) {
+        keep_no_action_apart_from_cascades(generator.schema(), ctx, table, parent, options);
+    }
     let references = ForeignKeyClause {
         parent_schema: match policy.dialect {
             Dialect::Sqlite => None,
@@ -499,13 +502,6 @@ fn keep_restrict_apart_from_actions(
         .filter(|key| key.parent == parent_table)
         .map(|key| key.actions)
         .collect();
-    let new_cascade_reaches_restrict = || {
-        let with_new = with_cascade_to(&keys, &parent_table);
-        keys.iter().any(|key| {
-            key.actions[ON_DELETE] == Some(FkAction::Restrict)
-                && delete_reaches_both(schema, table, &with_new, &key.parent)
-        })
-    };
     for (event, action) in [&mut options.on_delete, &mut options.on_update]
         .into_iter()
         .enumerate()
@@ -520,7 +516,9 @@ fn keep_restrict_apart_from_actions(
                 .any(|old| old[event] == Some(FkAction::Restrict))
                 || (*action == Some(FkAction::Cascade)
                     && event == ON_DELETE
-                    && new_cascade_reaches_restrict())
+                    && new_cascade_reaches_checked_key(schema, table, &keys, &parent_table, |a| {
+                        a == Some(FkAction::Restrict)
+                    }))
         } else {
             false
         };
@@ -531,17 +529,68 @@ fn keep_restrict_apart_from_actions(
     }
 }
 
+/// Keep a new foreign key of `table` to `parent` out of
+/// [`KnownGap::TursopgChecksNoActionAtStatementEnd`]. PostgreSQL checks an
+/// ON DELETE NO ACTION or SET DEFAULT key when its RI trigger runs, which
+/// can be before a CASCADE deletes the child row. The new key gets ON
+/// DELETE SET NULL, which does not check, when it is such a key to a table
+/// whose DELETE can also delete rows of the new table through CASCADE keys,
+/// or when its ON DELETE CASCADE would make such a DELETE for a key of the
+/// new table that checks.
+fn keep_no_action_apart_from_cascades(
+    schema: &Schema,
+    ctx: &mut Context,
+    table: &NewTable,
+    parent: &ParentKey,
+    options: &mut FkOptions,
+) {
+    let keys = declared_keys(table);
+    let parent_table = parent.table_ref();
+    let conflicts = if checks_on_delete(options.on_delete) {
+        delete_reaches_both(schema, table, &keys, &parent_table)
+    } else if options.on_delete == Some(FkAction::Cascade) {
+        new_cascade_reaches_checked_key(schema, table, &keys, &parent_table, checks_on_delete)
+    } else {
+        false
+    };
+    if conflicts {
+        options.on_delete = Some(FkAction::SetNull);
+        ctx.record_avoided_gap(KnownGap::TursopgChecksNoActionAtStatementEnd);
+    }
+}
+
+/// Whether an ON DELETE action checks, when its RI trigger runs, that no
+/// child row references the deleted parent row: NO ACTION, also when the
+/// clause is left out, and SET DEFAULT after it writes the default.
+fn checks_on_delete(action: Option<FkAction>) -> bool {
+    match action {
+        None | Some(FkAction::NoAction | FkAction::SetDefault) => true,
+        Some(FkAction::Cascade | FkAction::SetNull | FkAction::Restrict) => false,
+    }
+}
+
 /// The index of the ON DELETE action in [`DeclaredKey::actions`].
 const ON_DELETE: usize = 0;
 
-/// `keys` with one more key, to `parent` with ON DELETE CASCADE.
-fn with_cascade_to(keys: &[DeclaredKey], parent: &TableRef) -> Vec<DeclaredKey> {
+/// Whether a new ON DELETE CASCADE key of `table` to `parent` makes one
+/// DELETE reach both rows of `table` and the parent rows of a key of
+/// `keys`, the keys that `table` declares so far, whose ON DELETE action
+/// `checks` accepts (see [`delete_reaches_both`]).
+fn new_cascade_reaches_checked_key(
+    schema: &Schema,
+    table: &NewTable,
+    keys: &[DeclaredKey],
+    parent: &TableRef,
+    checks: impl Fn(Option<FkAction>) -> bool,
+) -> bool {
     let mut with_new = keys.to_vec();
     with_new.push(DeclaredKey {
         parent: parent.clone(),
         actions: [Some(FkAction::Cascade), None],
     });
-    with_new
+    keys.iter().any(|key| {
+        checks(key.actions[ON_DELETE]) && delete_reaches_both(schema, table, &with_new, &key.parent)
+    })
 }
 
 /// Whether one DELETE can delete rows of `parent` and, through ON DELETE

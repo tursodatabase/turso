@@ -408,11 +408,11 @@ fn no_restrict_key_shares_its_parent_with_an_action_while_the_gap_is_avoided() {
     assert!(paired_restricts(AvoidedGaps::none()).0 > 0);
 }
 
-#[test]
-fn no_restrict_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoided() {
-    // A DELETE of `p` cascades to `b`, so it can also delete the rows of a
-    // table with an ON DELETE CASCADE key to `b`.
-    let schema = SchemaBuilder::new()
+/// A table `p`, and a table `b` with an ON DELETE CASCADE key to `p`. So a
+/// DELETE of `p` can also delete the rows of a table with an ON DELETE
+/// CASCADE key to `b`.
+fn cascade_chain_start() -> Schema {
+    SchemaBuilder::new()
         .table(Table::new(
             "p",
             vec![ColumnDef::new("id", DataType::Integer).primary_key()],
@@ -435,34 +435,108 @@ fn no_restrict_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoid
                 deferred: false,
             }),
         )
+        .build()
+}
+
+/// The number of new tables, one for each seed after
+/// [`cascade_chain_start`], with a key to `p` whose ON DELETE action is
+/// `checked`, and an ON DELETE CASCADE key to `b`; and the number of
+/// changes that avoiding `gap` made.
+fn checked_cascade_chains(
+    avoided: AvoidedGaps,
+    gap: KnownGap,
+    checked: fn(Option<FkAction>) -> bool,
+) -> (usize, usize) {
+    let mut policy = postgres_foreign_keys(avoided);
+    policy.foreign_key_config.self_reference_probability = 0.0;
+    policy.foreign_key_config.max_per_table = 3;
+    policy.foreign_key_config.restrict_cascade_pair_probability = 0.8;
+    let (statements, count) =
+        generate_all(&cascade_chain_start(), policy, gap, generate_create_table);
+    let chained = created_tables(&statements)
+        .filter(|create| {
+            let keys = foreign_keys(create);
+            keys.iter()
+                .any(|key| key.parent_table == "p" && checked(key.on_delete))
+                && keys
+                    .iter()
+                    .any(|key| key.parent_table == "b" && key.on_delete == Some(FkAction::Cascade))
+        })
+        .count();
+    (chained, count)
+}
+
+#[test]
+fn no_restrict_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoided() {
+    let gap = KnownGap::TursopgChecksRestrictFirst;
+    let restrict = |action| action == Some(FkAction::Restrict);
+    let (chained, count) = checked_cascade_chains(AvoidedGaps::all(), gap, restrict);
+    assert_eq!(chained, 0);
+    assert!(count > 0);
+    assert!(checked_cascade_chains(AvoidedGaps::none(), gap, restrict).0 > 0);
+}
+
+/// Whether an ON DELETE action makes PostgreSQL check the key when its RI
+/// trigger runs: NO ACTION, written or left out, and SET DEFAULT.
+fn checks_on_delete(action: Option<FkAction>) -> bool {
+    matches!(
+        action,
+        None | Some(FkAction::NoAction | FkAction::SetDefault)
+    )
+}
+
+#[test]
+fn no_no_action_key_shares_its_parent_with_a_cascade_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "p",
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new("code", DataType::Text).unique(),
+            ],
+        ))
         .build();
-    let chained_restricts = |avoided| {
+    let paired_checks = |avoided| {
         let mut policy = postgres_foreign_keys(avoided);
-        policy.foreign_key_config.self_reference_probability = 0.0;
+        policy.foreign_key_config.column_constraint_probability = 0.5;
         policy.foreign_key_config.max_per_table = 3;
         policy.foreign_key_config.restrict_cascade_pair_probability = 0.8;
         let (statements, count) = generate_all(
             &schema,
             policy,
-            KnownGap::TursopgChecksRestrictFirst,
+            KnownGap::TursopgChecksNoActionAtStatementEnd,
             generate_create_table,
         );
-        let chained = created_tables(&statements)
+        // Keys before and after the checked key count alike, and a key to
+        // the table itself pairs with any CASCADE key of the table.
+        let paired = created_tables(&statements)
             .filter(|create| {
                 let keys = foreign_keys(create);
-                let has_key = |parent: &str, action: FkAction| {
-                    keys.iter()
-                        .any(|key| key.parent_table == parent && key.on_delete == Some(action))
-                };
-                has_key("p", FkAction::Restrict) && has_key("b", FkAction::Cascade)
+                keys.iter().any(|key| {
+                    checks_on_delete(key.on_delete)
+                        && keys.iter().any(|other| {
+                            other.on_delete == Some(FkAction::Cascade)
+                                && (other.parent_table == key.parent_table
+                                    || key.parent_table == create.table)
+                        })
+                })
             })
             .count();
-        (chained, count)
+        (paired, count)
     };
-    let (chained, count) = chained_restricts(AvoidedGaps::all());
+    let (paired, count) = paired_checks(AvoidedGaps::all());
+    assert_eq!(paired, 0);
+    assert!(count > 0);
+    assert!(paired_checks(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_no_action_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoided() {
+    let gap = KnownGap::TursopgChecksNoActionAtStatementEnd;
+    let (chained, count) = checked_cascade_chains(AvoidedGaps::all(), gap, checks_on_delete);
     assert_eq!(chained, 0);
     assert!(count > 0);
-    assert!(chained_restricts(AvoidedGaps::none()).0 > 0);
+    assert!(checked_cascade_chains(AvoidedGaps::none(), gap, checks_on_delete).0 > 0);
 }
 
 /// The INSERTs into `table` with `clause` (`OR REPLACE`, ...) that the

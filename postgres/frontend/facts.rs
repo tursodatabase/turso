@@ -53,8 +53,15 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // PostgreSQL passes when the action of an older key changes the same
         // child row first: PostgreSQL 18.6 updates the child row of
         // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
-        // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
-        // trigger events for each statement would replace this.
+        // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. The same
+        // queue decides `ON DELETE NO ACTION`, and `ON DELETE SET DEFAULT`,
+        // which checks again after it writes the default: PostgreSQL 18.7
+        // checks such a key at its turn, before the actions of newer keys and
+        // before the rows that older keys cascade to, so it fails when only a
+        // later CASCADE deletes the child row. Turso counts the violations and
+        // checks the count at the end of the statement, so it passes; the
+        // differential fuzzer avoids this as `TursopgChecksNoActionAtStatementEnd`.
+        // A queue of trigger events for each statement would replace this.
         checks_restrict_before_actions: true,
         table_removal_runs_actions: false,
         unchanged_child_key_check: UnchangedChildKeyCheck::RowsOfThisTransaction,

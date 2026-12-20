@@ -784,6 +784,29 @@ expect @tursopg error {
     insert or update on table "c" violates foreign key constraint "c_d_fkey"
 }
 
+# PostgreSQL checks an ON DELETE NO ACTION key when its RI trigger runs,
+# which here is before the trigger of the later CASCADE key deletes the
+# child row. tursopg counts the violations and checks the count at the end
+# of the statement, after the CASCADE. The differential fuzzer's KnownGap
+# TursopgChecksNoActionAtStatementEnd avoids this: it gives ON DELETE SET
+# NULL to such a NO ACTION key.
+@compat-gap "syntax:foreign-key"
+test fk-on-delete-no-action-before-a-cascade-key-of-the-same-row {
+    CREATE TABLE p (id bigint PRIMARY KEY);
+    CREATE TABLE c (id bigint PRIMARY KEY, a bigint REFERENCES p ON DELETE NO ACTION, b bigint REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (6, 1, 1);
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "p" violates foreign key constraint "c_a_fkey" on table "c"
+}
+expect @tursopg {
+    0
+}
+
 # When one row breaks a unique constraint and a foreign key, PostgreSQL
 # reports the unique constraint, because it inserts the index entries
 # before the foreign key triggers run.

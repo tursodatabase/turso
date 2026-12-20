@@ -102,7 +102,48 @@ pub enum KnownGap {
     /// references its own table, and no ON DELETE RESTRICT key goes to a
     /// table whose DELETE can also delete rows of the child through CASCADE
     /// keys.
+    /// An ON DELETE NO ACTION key that this gives can become ON DELETE SET
+    /// NULL when the policy also avoids
+    /// [`KnownGap::TursopgChecksNoActionAtStatementEnd`].
     TursopgChecksRestrictFirst,
+    /// No issue yet, found by this fuzzer (see `FIXME(pg-triggers)` at
+    /// `checks_restrict_before_actions` in `postgres/frontend/facts.rs`):
+    /// PostgreSQL checks an ON DELETE NO ACTION key of a deleted parent row
+    /// when the RI trigger of the key runs. It runs the triggers after it
+    /// deletes all rows of the statement, row by row in the order in which
+    /// the statement's plan visits the rows (the stored order for a
+    /// sequential scan), and the triggers of one row in the order in which
+    /// the keys were created. The triggers of the rows that a CASCADE
+    /// deletes run after those. ON DELETE SET DEFAULT checks the key in the
+    /// same way after it writes the default. tursopg counts the violations
+    /// and checks the count at the end of the statement. So when a CASCADE
+    /// deletes the child row after the check, PostgreSQL fails with 23503
+    /// and tursopg passes:
+    ///
+    /// - The NO ACTION key comes first: `CREATE TABLE p (id bigint PRIMARY
+    ///   KEY); CREATE TABLE c (id bigint PRIMARY KEY, a bigint REFERENCES p
+    ///   ON DELETE NO ACTION, b bigint REFERENCES p ON DELETE CASCADE);
+    ///   INSERT INTO p VALUES (1); INSERT INTO c VALUES (6, 1, 1); DELETE
+    ///   FROM p;`. With the keys in the other order, both engines pass.
+    /// - The CASCADE key comes first, and it deletes the child row for a
+    ///   later parent row: the same tables with `b` before `a`, and `INSERT
+    ///   INTO p VALUES (1), (2); INSERT INTO c VALUES (6, 2, 1); DELETE FROM
+    ///   p;`.
+    /// - The CASCADE key goes to another table that the DELETE cascades to:
+    ///   `CREATE TABLE p (id bigint PRIMARY KEY); CREATE TABLE b (id bigint
+    ///   PRIMARY KEY, pid bigint REFERENCES p ON DELETE CASCADE); CREATE
+    ///   TABLE a (id bigint PRIMARY KEY, bid bigint REFERENCES b ON DELETE
+    ///   CASCADE, pid bigint REFERENCES p ON DELETE NO ACTION); INSERT INTO
+    ///   p VALUES (1); INSERT INTO b VALUES (10, 1); INSERT INTO a VALUES
+    ///   (100, 10, 1); DELETE FROM p;`.
+    ///
+    /// With SET DEFAULT, the result can depend on the order in which the
+    /// plan visits the rows (seed 2035710884855204315), which Turso cannot
+    /// copy. Avoided by giving ON DELETE SET NULL to one key of each such
+    /// pair: no key whose ON DELETE is NO ACTION (written or left out) or
+    /// SET DEFAULT goes to a table whose DELETE can also delete rows of the
+    /// child through CASCADE keys.
+    TursopgChecksNoActionAtStatementEnd,
     /// No issue yet: tursopg does not have the functions `initcap`, `md5`,
     /// `left` and `right`, nor the aggregates `bool_and` and `bool_or`, so a
     /// call fails with 42883 (undefined_function) on tursopg only. Avoided
@@ -528,6 +569,7 @@ impl KnownGap {
             | KnownGap::TursopgPrintsDefaultsDifferently
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
+            | KnownGap::TursopgChecksNoActionAtStatementEnd
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
@@ -547,6 +589,7 @@ impl KnownGap {
             | KnownGap::TursopgPrintsDefaultsDifferently
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
+            | KnownGap::TursopgChecksNoActionAtStatementEnd
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
