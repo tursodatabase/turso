@@ -13,9 +13,9 @@ use crate::typing::error::{Error, Result};
 use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{lookup_collation, QualifiedName};
 use crate::typing::oids::*;
-use crate::typing::typer::Typer;
+use crate::typing::typer::TyperState;
 
-impl Typer {
+impl TyperState {
     /// Port of `generate_function_name` for a call without named arguments.
     /// - `has_variadic`: the call wrote VARIADIC.
     fn generate_function_name(

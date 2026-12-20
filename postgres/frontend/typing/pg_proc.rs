@@ -10,9 +10,9 @@ use crate::functions::lsyscache::{
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
-use crate::typing::typer::Typer;
+use crate::typing::typer::TyperState;
 
-impl Typer {
+impl TyperState {
     /// The checks of `ProcedureCreate` on a new function's types. They run before the
     /// lookup of a function with the same name.
     fn check_procedure_signature(&self, return_type: Oid, argument_types: &[Oid]) -> Result<()> {

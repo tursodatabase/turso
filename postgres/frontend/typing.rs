@@ -942,7 +942,7 @@ pub(crate) use tablecmds::ForeignKeyOperators;
     unused_imports,
     reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
 )]
-pub(crate) use typer::{StatementTyper, Typer};
+pub(crate) use typer::{StatementTyperState, TyperState};
 
 #[cfg(test)]
 mod tests;

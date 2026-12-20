@@ -25,17 +25,17 @@ use crate::typing::error::{Error, Result};
 use crate::typing::namespace::get_collation_name;
 use crate::typing::nodes::{self, dialect_type, typed};
 use crate::typing::oids::*;
-use crate::typing::typer::{StatementTyper, Typer};
+use crate::typing::typer::{StatementTyperState, TyperState};
 
-impl Typer {
+impl TyperState {
     /// Returns the type id of boolean, the type that WHERE, HAVING and CHECK require.
-    pub(super) fn boolean(&self) -> TypeId {
+    pub(super) fn boolean_type(&self) -> TypeId {
         TypeId(BOOLOID)
     }
 
     /// Reads the strictness, volatility, leakproof flag and return type of `function` from
     /// pg_proc. [FunctionProperties::sequence] is always None here.
-    pub(super) fn function(&self, function: FunctionId) -> Result<FunctionProperties> {
+    pub(super) fn function_info(&self, function: FunctionId) -> Result<FunctionProperties> {
         let procform = self.proc_row(function.0)?;
         let volatility = match procform.provolatile {
             'i' => FunctionVolatility::Immutable,
@@ -58,33 +58,33 @@ impl Typer {
     }
 }
 
-impl StatementTyper {
+impl StatementTyperState {
     /// Types one node whose children are typed.
     pub(super) fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
-        self.parse(context).transform_expr(node)
+        self.parse_state(context).transform_expr(node)
     }
 
     /// Picks the pg_proc row of a call whose arguments are typed.
     /// Example: `abs(x)` with an int8 `x` picks `abs(bigint)`, which runs `int8abs`.
-    pub(super) fn call(
+    pub(super) fn resolve_call(
         &mut self,
         call: &mut Expr,
         context: &dyn ColumnTypes,
     ) -> Result<CallResolution> {
-        self.parse(context).transform_func_call(call)
+        self.parse_state(context).transform_func_call(call)
     }
 
     /// Applies the rule of the clause that `expr` is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
     /// is an error. `LIMIT 2.5` is cast to int8 and returns 3 rows.
-    pub(super) fn finish(
+    pub(super) fn finish_expr(
         &mut self,
         expr: &mut Expr,
         place: ExprClauseKind,
         context: &dyn ColumnTypes,
     ) -> Result<()> {
         refuse_row_value(expr)?;
-        let mut parse = self.parse(context);
+        let mut parse = self.parse_state(context);
         match place {
             ExprClauseKind::Condition { clause } => {
                 let node = std::mem::take(expr);
@@ -122,7 +122,7 @@ impl StatementTyper {
     /// Converts `expr` to the type of the column `target`.
     /// Port of `transformAssignedExpr` and `cookDefault`.
     /// Example: `INSERT INTO t (i) VALUES (2.5)` stores 3 in an int4 column.
-    pub(super) fn assign(
+    pub(super) fn coerce_to_column(
         &mut self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
@@ -132,7 +132,7 @@ impl StatementTyper {
         if matches!(expr, Expr::Default) {
             return Ok(());
         }
-        let mut parse = self.parse(context);
+        let mut parse = self.parse_state(context);
         let type_id = parse.expr_type(expr)?;
         let (attrtype, attrtypmod) = (target.ty.ty.id.0, target.ty.ty.modifier.0);
         let node = std::mem::take(expr);
@@ -166,13 +166,13 @@ impl StatementTyper {
 
     /// Converts the typed body of an inlined SQL function to `result`, the call's type.
     /// The body is one SELECT of one expression (`check_sql_fn_retval`).
-    fn function_result(
+    fn coerce_sql_body_to_result(
         &mut self,
         body: &mut Expr,
         result: ValueType,
         context: &dyn ColumnTypes,
     ) -> Result<()> {
-        let mut parse = self.parse(context);
+        let mut parse = self.parse_state(context);
         let rettype = result.ty.id.0;
         let mut restype = parse.expr_type(body)?;
         if restype == UNKNOWNOID {
@@ -241,13 +241,13 @@ impl StatementTyper {
     // Workaround for the missing SQL function executor. A subquery in the body still runs
     // for a NULL argument. No pg_catalog body has one that fails then.
     // FIXME(pg-fmgr-sql): the SQL function executor replaces this.
-    fn strict_function_body(
+    fn make_sql_body_strict(
         &mut self,
         body: &mut Expr,
         parameters: &[DialectType],
         context: &dyn ColumnTypes,
     ) -> Result<()> {
-        let parse = self.parse(context);
+        let parse = self.parse_state(context);
         if parameters.is_empty() {
             return Ok(());
         }
@@ -328,7 +328,7 @@ impl StatementTyper {
         for (input, context) in inputs.iter_mut().zip(contexts) {
             let node = std::mem::take(&mut **input);
             **input = self
-                .parse(*context)
+                .parse_state(*context)
                 .coerce_to_common_type(node, coltype, "VALUES")?;
         }
         let coltypmod = self.common_typmod(inputs, contexts, coltype)?;
@@ -350,7 +350,7 @@ impl StatementTyper {
         all: bool,
     ) -> Result<ValueType> {
         if inputs.len() == 1 {
-            let parse = self.parse(contexts[0]);
+            let parse = self.parse_state(contexts[0]);
             parse.assign_expr_collations(inputs[0])?;
             return Ok(value_type(
                 parse.expr_type(inputs[0])?,
@@ -371,10 +371,10 @@ impl StatementTyper {
                 })
             });
             let lcoltype = match &placeholder {
-                Some(placeholder) => self.parse(contexts[0]).expr_type(placeholder)?,
-                None => self.parse(contexts[0]).expr_type(done[0])?,
+                Some(placeholder) => self.parse_state(contexts[0]).expr_type(placeholder)?,
+                None => self.parse_state(contexts[0]).expr_type(done[0])?,
             };
-            let rcoltype = self.parse(rcontext).expr_type(rcolnode)?;
+            let rcoltype = self.parse_state(rcontext).expr_type(rcolnode)?;
             let rescoltype = self
                 .typer
                 .select_common_type(&[lcoltype, rcoltype], Some(context_name))?;
@@ -403,7 +403,7 @@ impl StatementTyper {
                                 rescoltype,
                                 context_name,
                             )?;
-                            self.parse(*context).assign_expr_collations(input)?;
+                            self.parse_state(*context).assign_expr_collations(input)?;
                         }
                     }
                 }
@@ -415,10 +415,10 @@ impl StatementTyper {
                 None => &mut *done[0],
             };
             let mut state = CollationState::new();
-            let lparse = self.parse(contexts[0]);
+            let lparse = self.parse_state(contexts[0]);
             let (ltype, ltypmod) = (lparse.expr_type(lcolnode)?, lparse.expr_typmod(lcolnode)?);
             lparse.merge_expr_collation(lcolnode, &mut state)?;
-            let rparse = self.parse(rcontext);
+            let rparse = self.parse_state(rcontext);
             let (rtype, rtypmod) = (rparse.expr_type(rcolnode)?, rparse.expr_typmod(rcolnode)?);
             rparse.merge_expr_collation(rcolnode, &mut state)?;
             let rescoltypmod = if ltype == rescoltype && rtype == rescoltype && ltypmod == rtypmod {
@@ -442,7 +442,7 @@ impl StatementTyper {
         rescoltype: Oid,
         context_name: &str,
     ) -> Result<()> {
-        let mut parse = self.parse(context);
+        let mut parse = self.parse_state(context);
         let node = std::mem::take(input);
         *input = parse.coerce_to_common_type(node, rescoltype, context_name)?;
         Ok(())
@@ -460,7 +460,7 @@ impl StatementTyper {
         let outcoltype = self.typer.select_common_type(&types, Some("JOIN/USING"))?;
         let outcoltypmod = self.common_typmod(inputs, contexts, outcoltype)?;
         for ((input, context), vartype) in inputs.iter_mut().zip(contexts).zip(types) {
-            let mut parse = self.parse(*context);
+            let mut parse = self.parse_state(*context);
             let node = std::mem::take(&mut **input);
             **input = if vartype != outcoltype {
                 parse.coerce_type(
@@ -483,8 +483,8 @@ impl StatementTyper {
             };
             parse.assign_expr_collations(input)?;
         }
-        let left = self.parse(contexts[0]).expr_collation(inputs[0])?;
-        let right = self.parse(contexts[1]).expr_collation(inputs[1])?;
+        let left = self.parse_state(contexts[0]).expr_collation(inputs[0])?;
+        let right = self.parse_state(contexts[1]).expr_collation(inputs[1])?;
         if left != right {
             // FIXME(pg-typer-contract): the join kind decides the merged column's collation.
             // The hook does not get the join kind, so refuse when the collations differ.
@@ -502,7 +502,7 @@ impl StatementTyper {
     ) -> Result<Vec<Oid>> {
         let mut types = Vec::with_capacity(inputs.len());
         for (input, context) in inputs.iter().zip(contexts) {
-            types.push(self.parse(*context).expr_type(input)?);
+            types.push(self.parse_state(*context).expr_type(input)?);
         }
         Ok(types)
     }
@@ -516,7 +516,7 @@ impl StatementTyper {
     ) -> Result<i32> {
         let mut result = -1;
         for (index, (input, context)) in inputs.iter().zip(contexts).enumerate() {
-            let parse = self.parse(*context);
+            let parse = self.parse_state(*context);
             if parse.expr_type(input)? != common_type {
                 return Ok(-1);
             }
@@ -538,7 +538,7 @@ impl StatementTyper {
     ) -> Result<CollationState> {
         let mut state = CollationState::new();
         for (input, context) in inputs.iter_mut().zip(contexts) {
-            self.parse(*context)
+            self.parse_state(*context)
                 .merge_expr_collation(input, &mut state)?;
         }
         Ok(state)
@@ -558,7 +558,7 @@ impl StatementTyper {
             // The UNION or the INSERT target decides the column's type later.
             ResultListUse::SetOperationArm | ResultListUse::InsertSource => return Ok(()),
         }
-        let mut parse = self.parse(context);
+        let mut parse = self.parse_state(context);
         for column in columns {
             let restype = parse.expr_type(column)?;
             if restype == UNKNOWNOID {
@@ -656,7 +656,7 @@ impl StatementTyper {
     }
 }
 
-impl crate::typing::typer::Parse<'_> {
+impl crate::typing::typer::ParseState<'_> {
     /// Port of `contain_nonstrict_functions`. False means that `expr` is NULL when a
     /// parameter that it reads is NULL.
     fn contain_nonstrict_functions(&self, expr: &Expr) -> Result<bool> {

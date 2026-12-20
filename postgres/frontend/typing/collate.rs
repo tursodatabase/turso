@@ -15,7 +15,7 @@ use crate::typing::error::{Error, Result};
 use crate::typing::namespace::get_collation_name;
 use crate::typing::nodes::{self, apply_relabel_type, as_typed};
 use crate::typing::oids::*;
-use crate::typing::typer::{Parse, Typer};
+use crate::typing::typer::{ParseState, TyperState};
 
 /// Port of `CollateStrength`. Ordered as in PostgreSQL: a stronger state wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,7 +60,7 @@ impl CollationState {
     /// Port of `merge_collation_state`.
     fn merge(
         &mut self,
-        typer: &Typer,
+        typer: &TyperState,
         collation: Oid,
         strength: CollateStrength,
         collation2: Oid,
@@ -102,7 +102,7 @@ impl CollationState {
         Ok(())
     }
 
-    fn implicit_mismatch(&self, typer: &Typer) -> Error {
+    fn implicit_mismatch(&self, typer: &TyperState) -> Error {
         Error::new(
             errcodes::ERRCODE_COLLATION_MISMATCH,
             format!(
@@ -118,7 +118,7 @@ impl CollationState {
 
     /// Returns the collation, as the end of `select_common_collation` does. On a conflict it
     /// returns 0 with `none_ok`, and fails otherwise.
-    pub(super) fn common_collation(&self, typer: &Typer, none_ok: bool) -> Result<Oid> {
+    pub(super) fn common_collation(&self, typer: &TyperState, none_ok: bool) -> Result<Oid> {
         if self.strength == CollateStrength::Conflict {
             if none_ok {
                 return Ok(INVALID_OID);
@@ -133,7 +133,7 @@ impl CollationState {
     }
 }
 
-impl Parse<'_> {
+impl ParseState<'_> {
     /// Port of `assign_expr_collations`.
     pub(super) fn assign_expr_collations(&self, expr: &mut Expr) -> Result<()> {
         let mut context = CollationState::new();

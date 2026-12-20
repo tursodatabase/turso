@@ -16,9 +16,9 @@ use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
 use crate::typing::error::{Error, Result};
 use crate::typing::namespace::type_is_visible;
 use crate::typing::oids::*;
-use crate::typing::typer::Typer;
+use crate::typing::typer::TyperState;
 
-impl Typer {
+impl TyperState {
     /// Returns the pg_type row of `typid`, or fails with "cache lookup failed for type".
     pub(super) fn type_row(&self, typid: Oid) -> Result<TypeRow> {
         self.catalog

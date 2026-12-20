@@ -16,16 +16,16 @@ use crate::typing::namespace::{
 };
 use crate::typing::nodes::{dialect_type, make_bool_const, make_const, make_int4_const};
 use crate::typing::oids::*;
-use crate::typing::typer::Typer;
+use crate::typing::typer::TyperState;
 
 /// The oid of `numeric_in`, which reads a constant that does not fit in 64 bits.
 const F_NUMERIC_IN: Oid = 1701;
 const F_BIT_IN: Oid = 1564;
 
-impl Typer {
+impl TyperState {
     /// The type and collation of a column declared as `ty` with `collation`.
     /// Example: `n varchar(10) COLLATE "C"` has type varchar, typmod 14 and collation C.
-    pub(super) fn column_type(
+    pub(super) fn type_of_declaration(
         &self,
         ty: &ast::Type,
         collation: Option<&ast::Name>,
@@ -56,10 +56,15 @@ impl Typer {
         })
     }
 
-    /// How CREATE TABLE AS declares a column of type `ty`, so that [Typer::column_type]
-    /// reads it back with only pg_catalog on the search path. Fails for a pseudo-type.
+    /// How CREATE TABLE AS declares a column of type `ty`, so that
+    /// [TyperState::type_of_declaration] reads it back with only pg_catalog on the search path.
+    /// Fails for a pseudo-type.
     /// Example: `CREATE TABLE t AS SELECT 1.5::numeric(5,2) AS x` declares `x numeric(5,2)`.
-    fn declared_type(&self, column: &str, ty: ValueType) -> Result<(ast::Type, Option<ast::Name>)> {
+    fn declaration_of_type(
+        &self,
+        column: &str,
+        ty: ValueType,
+    ) -> Result<(ast::Type, Option<ast::Name>)> {
         let (typid, typmod) = (ty.ty.id.0, ty.ty.modifier.0);
         self.check_attribute_type(column, typid)?;
         // int2vector and oidvector are true arrays, but `int2[]` reads back as _int2,

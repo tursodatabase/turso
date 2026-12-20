@@ -2205,9 +2205,12 @@ fn catalog_hooks() {
     use turso_ast::{FunctionId, OperatorId, TypeId};
     let t = T::new("catalog_hooks");
     let typer = t.typer();
-    t.catalog("select 'bool'::regtype::oid", typer.boolean().0.to_string());
+    t.catalog(
+        "select 'bool'::regtype::oid",
+        typer.boolean_type().0.to_string(),
+    );
     let function = |oid: u32| {
-        let info = typer.function(FunctionId(oid)).unwrap();
+        let info = typer.function_info(FunctionId(oid)).unwrap();
         let volatility = match info.volatility {
             FunctionVolatility::Immutable => "i",
             FunctionVolatility::Stable => "s",
@@ -2246,9 +2249,9 @@ fn catalog_hooks() {
     // The member that an index search runs for an operator. Cases: int4 < int8 with the key
     // on each side, int4 = int4, int4 = int4 on a text key, text > text, int4 + int4 (no
     // member), int4 - int4 (no commutator) and xid = xid (no btree operator class).
-    let key_member = |operator: u32, key: u32, key_is_right: bool| {
+    let key_search = |operator: u32, key: u32, key_is_right: bool| {
         typer
-            .key_member(OperatorId(operator), TypeId(key), key_is_right)
+            .key_search(OperatorId(operator), TypeId(key), key_is_right)
             .expect("the types are in the catalog")
             .map_or(String::new(), |member| {
                 let strategy = match member.strategy {
@@ -2265,20 +2268,20 @@ fn catalog_hooks() {
         "select '-(int4,int4)'::regoperator::oid, '=(xid,xid)'::regoperator::oid, '>(text,text)'::regoperator::oid",
         "555|352|666".to_string(),
     );
-    t.keymember("37 23 left", key_member(37, 23, false));
-    t.keymember("37 20 right", key_member(37, 20, true));
-    t.keymember("37 23 right", key_member(37, 23, true));
-    t.keymember("96 23 right", key_member(96, 23, true));
-    t.keymember("96 25 left", key_member(96, 25, false));
-    t.keymember("666 25 right", key_member(666, 25, true));
-    t.keymember("551 23 right", key_member(551, 23, true));
-    t.keymember("555 23 right", key_member(555, 23, true));
-    t.keymember("352 28 left", key_member(352, 28, false));
+    t.keymember("37 23 left", key_search(37, 23, false));
+    t.keymember("37 20 right", key_search(37, 20, true));
+    t.keymember("37 23 right", key_search(37, 23, true));
+    t.keymember("96 23 right", key_search(96, 23, true));
+    t.keymember("96 25 left", key_search(96, 25, false));
+    t.keymember("666 25 right", key_search(666, 25, true));
+    t.keymember("551 23 right", key_search(551, 23, true));
+    t.keymember("555 23 right", key_search(555, 23, true));
+    t.keymember("352 28 left", key_search(352, 28, false));
     // The hash functions for a hash join. Cases: `=` of int4, int4 with int8, text, numeric,
     // bpchar and float8. Not hashable: `=` of bit and of date with timestamp, and int4 < int8.
-    let hash_functions = |operator: u32, left: u32| {
+    let hash_keys = |operator: u32, left: u32| {
         typer
-            .hash_functions(OperatorId(operator), TypeId(left))
+            .hash_keys(OperatorId(operator), TypeId(left))
             .expect("the types are in the catalog")
             .map_or(String::new(), |hash| {
                 format!("{} {}", hash.left.0, hash.right.0)
@@ -2288,19 +2291,19 @@ fn catalog_hooks() {
         "select '=(bit,bit)'::regoperator::oid, '=(date,timestamp)'::regoperator::oid, '=(numeric,numeric)'::regoperator::oid, '=(bpchar,bpchar)'::regoperator::oid, '=(text,text)'::regoperator::oid, '=(int4,int8)'::regoperator::oid, '=(float8,float8)'::regoperator::oid",
         "1784|2347|1752|1054|98|15|670".to_string(),
     );
-    t.hashfuncs("96", hash_functions(96, 23));
-    t.hashfuncs("15", hash_functions(15, 23));
-    t.hashfuncs("98", hash_functions(98, 25));
-    t.hashfuncs("1752", hash_functions(1752, 1700));
-    t.hashfuncs("1054", hash_functions(1054, 1042));
-    t.hashfuncs("670", hash_functions(670, 701));
-    t.hashfuncs("1784", hash_functions(1784, 1560));
-    t.hashfuncs("37", hash_functions(37, 23));
-    t.hashfuncs("2347", hash_functions(2347, 1082));
+    t.hashfuncs("96", hash_keys(96, 23));
+    t.hashfuncs("15", hash_keys(15, 23));
+    t.hashfuncs("98", hash_keys(98, 25));
+    t.hashfuncs("1752", hash_keys(1752, 1700));
+    t.hashfuncs("1054", hash_keys(1054, 1042));
+    t.hashfuncs("670", hash_keys(670, 701));
+    t.hashfuncs("1784", hash_keys(1784, 1560));
+    t.hashfuncs("37", hash_keys(37, 23));
+    t.hashfuncs("2347", hash_keys(2347, 1082));
     // Array `=` hashes only when the element type does. The catalog rule of `hashfuncs` cannot
     // show it, but PostgreSQL picks a Hash Join for `int4[] = int4[]` and not for
     // `bit(3)[] = bit(3)[]`.
-    assert_eq!(hash_functions(1070, 1007), "626 626");
-    assert_eq!(hash_functions(1070, 1561), "");
+    assert_eq!(hash_keys(1070, 1007), "626 626");
+    assert_eq!(hash_keys(1070, 1561), "");
     t.done();
 }

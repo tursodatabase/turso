@@ -28,7 +28,7 @@ use crate::typing::nodes::{
     make_bool_const, make_bool_expr, make_const, make_not, typed,
 };
 use crate::typing::oids::*;
-use crate::typing::typer::Parse;
+use crate::typing::typer::ParseState;
 
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,7 +41,7 @@ enum CompareType {
     Ne = 6,
 }
 
-impl Parse<'_> {
+impl ParseState<'_> {
     /// Port of `transformExprRecurse` for one node whose children are typed.
     pub(super) fn transform_expr(&mut self, node: &mut Expr) -> Result<()> {
         if matches!(
@@ -716,7 +716,7 @@ impl Parse<'_> {
         for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
     }
 
-    /// [Parse::refresh_params] for a parameter that `coerce_type` changes in place.
+    /// [ParseState::refresh_params] for a parameter that `coerce_type` changes in place.
     fn refresh_coerced_param(&self, expr: &mut Expr) {
         let Expr::Typed(node) = expr else {
             return;

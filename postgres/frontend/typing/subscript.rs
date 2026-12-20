@@ -15,9 +15,9 @@ use crate::typing::coerce::CoercionContext;
 use crate::typing::error::{Error, Result};
 use crate::typing::nodes::{dialect_type, make_int4_const, typed};
 use crate::typing::oids::*;
-use crate::typing::typer::Parse;
+use crate::typing::typer::ParseState;
 
-impl Parse<'_> {
+impl ParseState<'_> {
     /// Port of `transformContainerSubscripts` when the container is not an assignment target.
     pub(super) fn transform_container_subscripts(
         &mut self,

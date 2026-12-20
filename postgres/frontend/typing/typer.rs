@@ -2,9 +2,9 @@
 
 //! The typer and the typing state of one statement.
 //!
-//! [Typer] holds what all statements share: the catalog, the environment and the search path.
-//! [StatementTyper] adds one statement's parameter types (`ParseState` with the hooks of
-//! parse_param.c).
+//! [TyperState] holds what all statements share: the catalog, the environment and the search
+//! path. [StatementTyperState] adds one statement's parameter types. [ParseState] is
+//! PostgreSQL's `ParseState` with the hooks of parse_param.c.
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -22,13 +22,13 @@ use crate::typing::nodes::{self, dialect_type, typed};
 
 /// Types expressions by PostgreSQL's parse analysis rules.
 #[derive(Clone)]
-pub(crate) struct Typer {
+pub(crate) struct TyperState {
     pub(super) catalog: Arc<dyn Catalog>,
     pub(super) env: Arc<dyn Environment>,
     pub(super) path: SearchPath,
 }
 
-impl Typer {
+impl TyperState {
     pub(super) fn new(
         catalog: Arc<dyn Catalog>,
         env: Arc<dyn Environment>,
@@ -50,8 +50,8 @@ impl Typer {
     }
 
     /// Returns the typer for one statement.
-    pub(super) fn statement(&self) -> StatementTyper {
-        StatementTyper {
+    pub(super) fn statement(&self) -> StatementTyperState {
+        StatementTyperState {
             typer: self.clone(),
             params: Params { types: Vec::new() },
         }
@@ -66,15 +66,15 @@ pub(super) struct Params {
 }
 
 /// The typing of one statement.
-pub(crate) struct StatementTyper {
-    pub(super) typer: Typer,
+pub(crate) struct StatementTyperState {
+    pub(super) typer: TyperState,
     pub(super) params: Params,
 }
 
-impl StatementTyper {
-    /// Returns the [Parse] state that types one expression, which reads its columns from `cx`.
-    pub(super) fn parse<'p>(&'p mut self, cx: &'p dyn ColumnTypes) -> Parse<'p> {
-        Parse {
+impl StatementTyperState {
+    /// Returns the [ParseState] that types one expression, which reads its columns from `cx`.
+    pub(super) fn parse_state<'p>(&'p mut self, cx: &'p dyn ColumnTypes) -> ParseState<'p> {
+        ParseState {
             typer: &self.typer,
             params: &mut self.params,
             cx,
@@ -84,21 +84,21 @@ impl StatementTyper {
 
 /// What PostgreSQL passes as `ParseState *pstate`: the typer, the parameter types, and the
 /// columns that the expression can read.
-pub(super) struct Parse<'p> {
-    typer: &'p Typer,
+pub(super) struct ParseState<'p> {
+    typer: &'p TyperState,
     pub(super) params: &'p mut Params,
     pub(super) cx: &'p dyn ColumnTypes,
 }
 
-impl<'p> Deref for Parse<'p> {
-    type Target = Typer;
+impl<'p> Deref for ParseState<'p> {
+    type Target = TyperState;
 
-    fn deref(&self) -> &Typer {
+    fn deref(&self) -> &TyperState {
         self.typer
     }
 }
 
-impl Parse<'_> {
+impl ParseState<'_> {
     /// `exprType`.
     pub(super) fn expr_type(&self, expr: &Expr) -> Result<Oid> {
         nodes::expr_type(self.cx, expr)
@@ -219,7 +219,7 @@ impl Parse<'_> {
     }
 }
 
-impl Typer {
+impl TyperState {
     fn require_implementation(&self, funcid: Oid) -> Result<()> {
         if self.env.has_implementation(funcid) {
             return Ok(());
@@ -255,7 +255,7 @@ mod tests {
     fn the_engine_can_keep_the_typers() {
         fn shared<T: Send + Sync + 'static>() {}
         fn owned<T: 'static>() {}
-        shared::<Typer>();
-        owned::<StatementTyper>();
+        shared::<TyperState>();
+        owned::<StatementTyperState>();
     }
 }

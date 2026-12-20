@@ -19,7 +19,7 @@ use crate::typing::nodes::{
     make_int4_const, typed,
 };
 use crate::typing::oids::*;
-use crate::typing::typer::{Parse, Typer};
+use crate::typing::typer::{ParseState, TyperState};
 
 /// Port of `CoercionContext`: where a cast is inserted. A later context allows every cast that
 /// an earlier one allows. Example: int8 to int4 is an assignment cast, so `INSERT` of `8::int8`
@@ -59,7 +59,7 @@ pub(super) enum CoercionPath {
     CoerceViaIo,
 }
 
-impl Parse<'_> {
+impl ParseState<'_> {
     /// Port of `coerce_to_target_type`. Returns None when `ccontext` allows no conversion.
     /// - `cformat`: how a printer shows the conversion.
     pub(super) fn coerce_to_target_type(
@@ -649,7 +649,7 @@ impl Parse<'_> {
     }
 }
 
-impl Typer {
+impl TyperState {
     /// Port of `can_coerce_type`: true when each input type converts to its target in `ccontext`.
     pub(super) fn can_coerce_type(
         &self,

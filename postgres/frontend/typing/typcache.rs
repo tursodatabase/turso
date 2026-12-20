@@ -18,7 +18,7 @@ use crate::functions::INVALID_OID;
 use crate::typing::catalog::{AmopRow, Oid};
 use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
-use crate::typing::typer::Typer;
+use crate::typing::typer::TyperState;
 
 /// A type's default operators and support functions, as `lookup_type_cache` returns them with
 /// every flag set. 0 means none.
@@ -35,7 +35,7 @@ pub(super) struct TypeCacheEntry {
     hash_proc: Oid,
 }
 
-/// The btree family member that an index search on a key runs ([Typer::key_member]).
+/// The btree family member that an index search on a key runs ([TyperState::key_search]).
 /// Example: `x < 5::int8` on an int4 key runs `<(integer,bigint)` of the family `integer_ops`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KeyMember {
@@ -56,10 +56,10 @@ pub(super) struct HashFunctions {
     pub(super) right: FunctionId,
 }
 
-impl Typer {
+impl TyperState {
     /// The hash functions for a hash join on `operator`, or None when it cannot hash.
     /// Port of `op_hashjoinable` and `get_op_hash_functions`.
-    pub(super) fn hash_functions(
+    pub(super) fn hash_keys(
         &self,
         operator: OperatorId,
         left: TypeId,
@@ -156,7 +156,7 @@ impl Typer {
     /// or None. The caller checks the key's collation.
     /// - `key_is_right`: the key is the right operand, so the member is the commutator.
     ///   Example: `5 > x` searches the key `x` with `x < 5`.
-    pub(super) fn key_member(
+    pub(super) fn key_search(
         &self,
         operator: OperatorId,
         key: TypeId,

@@ -1,4 +1,4 @@
-//! Tests of [Typer::foreign_key_operators]. For each case `expected/generate.py` runs
+//! Tests of [TyperState::foreign_key_comparison]. For each case `expected/generate.py` runs
 //! `CREATE TABLE p (a <parent type> PRIMARY KEY)` and
 //! `CREATE TABLE c (x <child type> REFERENCES p)`, and writes pg_constraint's operators and
 //! the key's operator class, or the error.
@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use super::common::T;
 use crate::typing::{
-    Builtins, Catalog, Environment, ForeignKeyOperators, Oid, Result, SearchPath, TypeRow, Typer,
+    Builtins, Catalog, Environment, ForeignKeyOperators, Oid, Result, SearchPath, TypeRow,
+    TyperState,
 };
 
 const INT4: Oid = 23;
@@ -102,8 +103,8 @@ impl Environment for NoEnvironment {
     }
 }
 
-fn typer() -> Typer {
-    Typer::new(
+fn typer() -> TyperState {
+    TyperState::new(
         Arc::new(UserTypes),
         Arc::new(NoEnvironment),
         SearchPath::new(&[PUBLIC]),
@@ -112,7 +113,7 @@ fn typer() -> Typer {
 
 /// The operators of `c_x_fkey` from a `child` column to a `parent` key column.
 fn operators(child: Oid, parent: Oid) -> Result<ForeignKeyOperators> {
-    typer().foreign_key_operators("c_x_fkey", "x", "a", parent, child)
+    typer().foreign_key_comparison("c_x_fkey", "x", "a", parent, child)
 }
 
 /// The fields that PostgreSQL does not store: the cast of the child value, and the base types.

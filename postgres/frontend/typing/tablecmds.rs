@@ -12,7 +12,7 @@ use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
 use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
-use crate::typing::typer::Typer;
+use crate::typing::typer::TyperState;
 
 /// The equality operators of one foreign key column (pg_constraint's conpfeqop,
 /// conppeqop and conffeqop).
@@ -37,11 +37,11 @@ pub(crate) struct ForeignKeyOperators {
     pub(super) fk_base_type: Oid,
 }
 
-impl Typer {
+impl TyperState {
     /// Port of the type loop body of `ATAddForeignKeyConstraint`. Fails with 42804.
     // FIXME(pg-opclass): Turso indexes always use the type's default btree operator class,
     // so use that instead of pg_index.indclass.
-    pub(super) fn foreign_key_operators(
+    pub(super) fn foreign_key_comparison(
         &self,
         conname: &str,
         fk_attr: &str,
@@ -113,7 +113,7 @@ impl Typer {
     }
 }
 
-impl Typer {
+impl TyperState {
     /// The type name for a cast in a foreign key check's query, with its schema.
     fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
         let row = self.type_row(typid)?;

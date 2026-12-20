@@ -17,7 +17,7 @@ use crate::typing::catalog::{Oid, ProcRow};
 use crate::typing::error::{Error, Result};
 use crate::typing::nodes::{as_typed, dialect_type};
 use crate::typing::oids::*;
-use crate::typing::typer::StatementTyper;
+use crate::typing::typer::StatementTyperState;
 
 /// The argument modes (OUT, INOUT, TABLE) whose arguments are result columns.
 const OUTPUT_ARGUMENT_MODES: [char; 3] = ['o', 'b', 't'];
@@ -34,7 +34,7 @@ enum TypeFuncClass {
     Other,
 }
 
-impl StatementTyper {
+impl StatementTyperState {
     /// The table name and columns of a function call in FROM.
     /// - `call`: the typed call node, with its collations.
     /// - `name`: the function name as written.
@@ -253,7 +253,7 @@ impl StatementTyper {
                     ColumnConstraint::Collate { collation_name } => Some(collation_name),
                     _ => None,
                 });
-            let value_type = self.typer.column_type(ty, collation)?;
+            let value_type = self.typer.type_of_declaration(ty, collation)?;
             columns.push((name, value_type));
         }
         // Check the names first, then the types, as PostgreSQL does.

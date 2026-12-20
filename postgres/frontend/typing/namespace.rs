@@ -231,7 +231,7 @@ pub(super) fn funcname_get_candidates(
     Ok(result)
 }
 
-impl crate::typing::typer::Typer {
+impl crate::typing::typer::TyperState {
     /// `FuncnameGetCandidates` for a qualified or unqualified name. `nargs` None matches any
     /// count. With `missing_ok`, a missing schema returns no candidates.
     fn funcname_get_candidates(

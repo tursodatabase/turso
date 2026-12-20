@@ -17,9 +17,9 @@ use crate::typing::namespace::{
 };
 use crate::typing::nodes::typed;
 use crate::typing::oids::*;
-use crate::typing::typer::{Parse, Typer};
+use crate::typing::typer::{ParseState, TyperState};
 
-impl Typer {
+impl TyperState {
     /// Port of `binary_oper_exact`. An untyped operand takes the other operand's type.
     /// Example: `SELECT 1 = '1'` finds `int4 = int4`.
     fn binary_oper_exact(&self, opname: QualifiedName<'_>, arg1: Oid, arg2: Oid) -> Result<Oid> {
@@ -213,7 +213,7 @@ impl Typer {
     }
 }
 
-impl Parse<'_> {
+impl ParseState<'_> {
     /// Port of `make_op`. `ltree` is None for a prefix operator.
     pub(super) fn make_op(
         &mut self,

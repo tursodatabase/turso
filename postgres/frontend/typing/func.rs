@@ -21,7 +21,7 @@ use crate::typing::error::{Error, Result};
 use crate::typing::namespace::{funcname_get_candidates, Candidate, QualifiedName};
 use crate::typing::nodes::{dialect_type, is_const, is_param, typed};
 use crate::typing::oids::*;
-use crate::typing::typer::{Parse, Typer};
+use crate::typing::typer::{ParseState, TyperState};
 
 /// Port of `FuncDetailCode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +69,7 @@ impl FuncDetail {
     }
 }
 
-impl Typer {
+impl TyperState {
     /// Port of `func_match_argtypes`.
     pub(super) fn func_match_argtypes(
         &self,
@@ -479,7 +479,7 @@ enum ResolvedCall {
     },
 }
 
-impl Parse<'_> {
+impl ParseState<'_> {
     /// Port of `make_fn_arguments`.
     pub(super) fn make_fn_arguments(
         &mut self,
@@ -1143,7 +1143,7 @@ impl Parse<'_> {
     // parser, so this reads constants only. All pg_catalog defaults are constants.
     fn function_defaults(&mut self, funcid: Oid, ndargs: usize) -> Result<Vec<Expr>> {
         let pform = self.proc_row(funcid)?;
-        let unsupported = |typer: &Typer| -> Result<Error> {
+        let unsupported = |typer: &TyperState| -> Result<Error> {
             Ok(Error::unsupported(format!(
                 "the default arguments of function {} are not supported",
                 typer.func_signature_string(&pform.proname, &pform.proargtypes)?
