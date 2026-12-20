@@ -8248,7 +8248,7 @@ impl Column {
         self.info.hidden()
     }
     #[inline]
-    fn set_primary_key(&mut self, v: bool) {
+    pub(crate) fn set_primary_key(&mut self, v: bool) {
         self.info.set_primary_key(v)
     }
     #[inline]

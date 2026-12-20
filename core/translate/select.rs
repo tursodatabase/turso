@@ -388,11 +388,18 @@ pub(super) fn bind_select_arms(
                             resolver,
                         ) =>
                 {
+                    let columns_as_written = std::cell::RefCell::new(Vec::new());
                     resolver.typing.finish_unevaluated_result_list(
                         &mut select.result_columns,
                         &select.table_references,
-                        |expr| keep_only_window_calls(expr, &clauses.windows, |_| true),
+                        |expr| {
+                            columns_as_written.borrow_mut().push(expr.clone());
+                            keep_only_window_calls(expr, &clauses.windows, |_| true)
+                        },
                     )?;
+                    if let Some(clauses) = &mut select.bound_clauses {
+                        clauses.columns_as_written = columns_as_written.into_inner();
+                    }
                 }
                 // An INSERT source and a recursive CTE term keep untyped columns. They get
                 // their types later from the target column or from the other term.
@@ -793,7 +800,7 @@ fn bind_expanded_select(
             .dialect
             .exists_drops_result_columns(&exists_query);
     let named_windows = bind_window_clause(&window_clause, &columns, &order_by, resolver, binder)?;
-    let query = QueryBindContext::select(named_windows);
+    let query = QueryBindContext::select(named_windows, group_by.is_some());
     let outer_scope = scope;
     let scope = &BindScope {
         query: Some(&query),
@@ -1118,6 +1125,7 @@ fn bind_select_clauses(
             distinctness.as_ref(),
         );
     }
+    let subqueries_of_group_by = query.subqueries_of_group_by();
     let QueryBindContext {
         subqueries,
         aggregates,
@@ -1128,6 +1136,27 @@ fn bind_select_clauses(
     plan.non_from_clause_subqueries = subqueries.into_inner();
     plan.aggregates = aggregates.into_inner();
     let (windows, _) = windows.into_inner();
+    if matches!(distinctness, Some(ast::SelectDistinctness::Distinct)) {
+        check_order_by_of_distinct_is_in_select_list(&key, &plan, resolver)?;
+    }
+    if group_by.is_some() || !plan.aggregates.is_empty() {
+        resolver
+            .catalog
+            .dialect
+            .checks()
+            .check_ungrouped_columns(&|| {
+                super::ungrouped_columns::first_ungrouped_column(
+                    &plan,
+                    group_by.as_ref(),
+                    having_predicates.as_deref(),
+                    &key,
+                    distinctness.as_ref(),
+                    &windows,
+                    &subqueries_of_group_by,
+                    resolver,
+                )
+            })?;
+    }
     plan.group_by = group_by.map(|group| {
         Box::new(GroupBy {
             exprs: group.exprs.into_iter().map(|expr| *expr).collect(),
@@ -1151,6 +1180,7 @@ fn bind_select_clauses(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        columns_as_written: Vec::new(),
     }));
     Ok(Box::new(plan))
 }
@@ -1162,7 +1192,7 @@ pub(super) struct BoundSelectClauses {
     pub(super) sequence: Option<(crate::namespace::NamespaceRef, Box<crate::schema::Sequence>)>,
     // The enclosing SELECT scopes have closed by the time we plan windows.
     remaining_query_depth: usize,
-    distinctness: Option<ast::SelectDistinctness>,
+    pub(super) distinctness: Option<ast::SelectDistinctness>,
     /// Errors follow the original ORDER BY terms until the planner drops unused terms.
     order_by_errors: Vec<Option<crate::LimboError>>,
     order_by_codegen_error: Option<crate::LimboError>,
@@ -1170,6 +1200,10 @@ pub(super) struct BoundSelectClauses {
     aggregates_before_order_by: usize,
     columns_never_evaluated: bool,
     exists_query: ExistsQuery,
+    /// The result columns before the typer dropped them from an EXISTS subquery.
+    /// The GROUP BY check of the enclosing query reads them. Example: PostgreSQL rejects
+    /// `SELECT a FROM t GROUP BY a HAVING EXISTS (SELECT t.b)`.
+    pub(super) columns_as_written: Vec<ast::Expr>,
 }
 
 impl BoundSelectClauses {
@@ -1203,6 +1237,7 @@ pub(super) fn plan_bound_select(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        columns_as_written: _columns_as_written,
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();
@@ -1262,9 +1297,6 @@ pub(super) fn plan_bound_select(
         .as_ref()
         .is_some_and(|gb| !gb.exprs.is_empty());
 
-    if matches!(distinctness, Some(ast::SelectDistinctness::Distinct)) {
-        check_order_by_of_distinct_is_in_select_list(&key, plan, resolver)?;
-    }
     // Remove duplicate ORDER BY expressions, keeping the first occurrence.
     // Duplicates are semantically redundant.
     let mut i = 0;

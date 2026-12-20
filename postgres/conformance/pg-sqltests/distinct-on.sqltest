@@ -723,15 +723,11 @@ expect {
 }
 
 @setup rows
-@compat-gap "syntax:distinct-on"
 test error-key-reads-a-column-that-is-not-grouped {
     SELECT DISTINCT ON (b) a, count(*) FROM t GROUP BY a;
 }
 @sqlstate 42803
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # tursopg computes the select list before it drops rows, so it refuses these.

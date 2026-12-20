@@ -20,7 +20,8 @@ use crate::typer::PgTyper;
 
 /// `CREATE TABLE` for a virtual table with the columns of the catalog or system
 /// view `name`. Each column gets its PostgreSQL type. With `tableoid`, a hidden
-/// `tableoid` column follows them.
+/// `tableoid` column follows them. A catalog gets its primary key of `pg_constraint`, so
+/// that `SELECT oid, relname FROM pg_class GROUP BY oid` works.
 pub(crate) fn typed_schema(name: &str, tableoid: bool) -> String {
     let mut columns: Vec<String> = relation_columns(name)
         .iter()
@@ -29,7 +30,25 @@ pub(crate) fn typed_schema(name: &str, tableoid: bool) -> String {
     if tableoid {
         columns.push("tableoid oid HIDDEN".to_string());
     }
+    if let Some(key) = primary_key(name) {
+        let key: Vec<&str> = key
+            .iter()
+            .map(|attnum| relation_columns(name)[*attnum as usize - 1].0)
+            .collect();
+        columns.push(format!("PRIMARY KEY ({})", key.join(", ")));
+    }
     format!("CREATE TABLE {name} ({})", columns.join(", "))
+}
+
+/// The `conkey` of the primary key of the catalog `name`. None for a system view.
+fn primary_key(name: &str) -> Option<&'static [i16]> {
+    let catalog = turso_pg_catalog::BUILTIN_CATALOGS
+        .iter()
+        .find(|catalog| catalog.name == name)?;
+    turso_pg_catalog::PG_CONSTRAINT
+        .iter()
+        .find(|row| row.conrelid == catalog.oid && row.contype == 'p')?
+        .conkey
 }
 
 /// The name and the `postgres.bki` type of each column of the catalog or system
@@ -562,7 +581,7 @@ mod tests {
         assert_eq!(
             typed_schema("pg_am", true),
             "CREATE TABLE pg_am (oid oid, amname name, amhandler regproc, \
-             amtype char, tableoid oid HIDDEN)"
+             amtype char, tableoid oid HIDDEN, PRIMARY KEY (oid))"
         );
     }
 }

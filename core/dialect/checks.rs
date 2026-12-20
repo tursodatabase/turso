@@ -61,6 +61,14 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
+    /// Checks a query with GROUP BY or an aggregate. `SELECT a, b FROM t GROUP BY a` reads `b`
+    /// from one row of the group in SQLite. PostgreSQL fails with 42803.
+    /// - `first_ungrouped`: the first such column. It walks the query, so call it only if needed.
+    fn check_ungrouped_columns<'a>(
+        &self,
+        first_ungrouped: &dyn Fn() -> Result<Option<UngroupedColumn<'a>>>,
+    ) -> Result<()>;
+
     /// Checks a statement that names `table`.
     /// - `is_stored_root_table`: whether it is a schema table or a root namespace table.
     ///   It looks up the schema, so call it only if needed.
@@ -205,4 +213,15 @@ pub enum RowCountColumn {
     OfQuery,
     /// Only an enclosing query.
     OfEnclosingQuery,
+}
+
+/// A column that a grouped query reads outside an aggregate, when GROUP BY names neither the
+/// column nor the whole primary key of its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UngroupedColumn<'a> {
+    /// The table's name in the query.
+    pub table: &'a str,
+    pub column: &'a str,
+    /// A subquery reads the column from the grouped outer query.
+    pub from_outer_query: bool,
 }
