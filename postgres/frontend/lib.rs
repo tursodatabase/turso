@@ -48,6 +48,7 @@ mod session;
 mod set_returning;
 mod settings;
 mod sql_functions;
+mod sqlite_typing;
 mod statement;
 mod text;
 mod text_functions;
