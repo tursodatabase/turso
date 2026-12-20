@@ -354,8 +354,9 @@ pub(super) fn apply_relabel_type(
     }))
 }
 
-/// Calls `visit` on each direct child of a typed node (`expression_tree_walker`).
-/// A subquery's query is not a child.
+/// Calls `visit` on each direct child of a typed tree's node (`expression_tree_walker`).
+/// A subquery's query is not a child. A window or set-returning call stays core's call node,
+/// and its arguments and FILTER are its children, as those of WindowFunc and FuncExpr are.
 pub(super) fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
     match expr {
         Expr::Binary(left, _, right) => {
@@ -365,6 +366,21 @@ pub(super) fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg),
         Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs),
         Expr::Typed(node) => node.for_each_child(visit),
+        Expr::FunctionCall {
+            args, filter_over, ..
+        } => {
+            args.iter().for_each(|arg| visit(arg));
+            if let Some(filter) = &filter_over.filter_clause {
+                visit(filter);
+            }
+        }
+        Expr::FunctionCallStar { filter_over, .. } => {
+            if let Some(filter) = &filter_over.filter_clause {
+                visit(filter);
+            }
+        }
+        // The other kinds in a typed tree are leaves: a column, DEFAULT, or a subquery with
+        // no left operand.
         _ => {}
     }
 }
@@ -382,6 +398,22 @@ pub(super) fn for_each_child_mut<'a>(
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg)?,
         Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs)?,
         Expr::Typed(node) => node.for_each_child_mut(visit)?,
+        Expr::FunctionCall {
+            args, filter_over, ..
+        } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+            if let Some(filter) = &mut filter_over.filter_clause {
+                visit(filter)?;
+            }
+        }
+        Expr::FunctionCallStar { filter_over, .. } => {
+            if let Some(filter) = &mut filter_over.filter_clause {
+                visit(filter)?;
+            }
+        }
+        // The other kinds in a typed tree are leaves, as in [for_each_child].
         _ => {}
     }
     Ok(())
