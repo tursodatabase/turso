@@ -43,7 +43,7 @@ const MAX_CANDIDATES: usize = 800;
 /// edit if the candidate reproduces the same class (and, for errors, the same
 /// error prefix), so the reduction cannot drift onto a different bug.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Divergence {
+enum Divergence {
     /// Turso returned an error, SQLite did not. Holds an error prefix.
     TursoErr(String),
     /// SQLite returned an error, Turso did not. Holds an error prefix.
@@ -98,14 +98,14 @@ impl EnginePair {
     /// error there means that the replay differs from the original run, for
     /// example because the original run turned on a database option that
     /// the replay does not turn on. Shrinking does not cause such an error.
-    pub fn build_strict(state_sql: &str) -> Result<Self> {
+    pub(crate) fn build_strict(state_sql: &str) -> Result<Self> {
         Self::build_with(state_sql, ReplayErrors::Reject)
     }
 
     /// Like `build_strict`, for a run's executed-statement history: a
     /// statement that failed on both engines in the run fails on both again,
     /// and only a statement that fails on one engine fails the build.
-    pub fn build_from_history(history_sql: &str) -> Result<Self> {
+    pub(crate) fn build_from_history(history_sql: &str) -> Result<Self> {
         Self::build_with(history_sql, ReplayErrors::RejectDisagreement)
     }
 
@@ -177,7 +177,7 @@ impl EnginePair {
 
     /// Run `sql` on both engines and classify the outcome. `None` means the
     /// engines agreed (no divergence).
-    pub fn classify(&self, sql: &str) -> Option<Divergence> {
+    fn classify(&self, sql: &str) -> Option<Divergence> {
         let t = DifferentialOracle::execute_turso(&self.turso, sql);
         let s = DifferentialOracle::execute_sqlite(&self.sqlite, sql);
         match (&t, &s) {
@@ -833,7 +833,7 @@ fn walk_from(from: &mut turso_core::ast::FromClause, f: &mut dyn FnMut(&mut Expr
 fn walk_select_table(table: &mut SelectTable, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
     match table {
         SelectTable::Table(..) => false,
-        SelectTable::TableCall(_, args, _) => {
+        SelectTable::TableCall(_, args, _, _) => {
             for a in args {
                 if walk_expr(a, f) {
                     return true;
@@ -1139,11 +1139,11 @@ fn sets_foreign_key_mode(line: &str) -> bool {
 }
 
 /// The minimized reproduction for an oracle failure.
-pub struct Minimized {
+pub(crate) struct Minimized {
     /// The reduced state script the divergence needs.
-    pub state_sql: String,
+    pub(crate) state_sql: String,
     /// The reduced failing statement.
-    pub statement: String,
+    pub(crate) statement: String,
 }
 
 /// Minimize `failing_sql` — and then the state script it needs — against the
@@ -1156,7 +1156,7 @@ pub struct Minimized {
 /// dump, so the dump-based baseline shows no divergence — but replaying the
 /// statements that built the table hits the divergence again. The ddmin pass
 /// then deletes every history line the divergence does not need.
-pub fn shrink_statement(
+pub(crate) fn shrink_statement(
     state_sql: &str,
     history_sql: &str,
     failing_sql: &str,

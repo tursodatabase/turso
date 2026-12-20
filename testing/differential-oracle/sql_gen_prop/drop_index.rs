@@ -8,8 +8,8 @@ use crate::create_table::identifier;
 /// A DROP INDEX statement.
 #[derive(Debug, Clone)]
 pub struct DropIndexStatement {
-    pub index_name: String,
-    pub if_exists: bool,
+    pub(crate) index_name: String,
+    pub(crate) if_exists: bool,
 }
 
 impl fmt::Display for DropIndexStatement {

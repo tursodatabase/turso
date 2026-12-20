@@ -66,7 +66,7 @@ struct TmToChar {
 
 /// `timestamp_to_char` and `timestamptz_to_char`: NULL for an empty format
 /// and for an infinite timestamp.
-pub(crate) fn timestamp_to_char(
+pub(super) fn timestamp_to_char(
     micros: i64,
     format: &str,
     with_zone: bool,
@@ -99,7 +99,7 @@ pub(crate) fn timestamp_to_char(
 }
 
 /// `interval_to_char`.
-pub(crate) fn interval_to_char(interval: Interval, format: &str) -> Result<Option<String>> {
+pub(super) fn interval_to_char(interval: Interval, format: &str) -> Result<Option<String>> {
     if format.is_empty() || !interval.is_finite() {
         return Ok(None);
     }

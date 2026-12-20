@@ -66,7 +66,7 @@ pub(crate) struct RegisteredNames;
 
 impl Catalog for RegisteredNames {
     fn type_oid(&self, name: &str) -> Option<u32> {
-        let oid = crate::catalog::registered_type_oid(&name.to_lowercase())?;
+        let oid = crate::catalog::builtin_type_oid(&name.to_lowercase())?;
         Some(u32::try_from(oid).expect("a built-in type oid fits in 32 bits"))
     }
 

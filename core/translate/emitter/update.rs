@@ -64,6 +64,7 @@ use crate::{
     },
     CaptureDataChangesExt, Connection, HashSet, Result, MAIN_DB_ID,
 };
+use compact_str::CompactString;
 use std::num::NonZeroUsize;
 use tracing::{instrument, Level};
 use turso_macros::{turso_assert, turso_assert_eq};
@@ -100,7 +101,7 @@ fn rowid_update_info(
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_update(
+pub(super) fn emit_program_for_update(
     connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -544,7 +545,7 @@ fn prepare_update_write_phase(
         let mut write_phase_tables = TableReferences::new(
             vec![JoinedTable {
                 table: Table::BTree(scratch_table),
-                identifier: "ephemeral_scratch".to_string(),
+                identifier: CompactString::const_new("ephemeral_scratch"),
                 has_alias: false,
                 internal_id: scratch_table_internal_id,
                 op: Operation::Scan(Scan::BTreeTable {
@@ -664,7 +665,7 @@ fn emit_notnull_constraint_check(
     skip_row_label: BranchOffset,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let description = || format!("{}.{}", table_name, table_column.name);
+    let description = || compact_str::format_compact!("{}.{}", table_name, table_column.name);
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
@@ -1053,7 +1054,7 @@ fn emit_deferred_notnull_checks<'a>(
 /// The source of the new value of each column of a table with `column_count`
 /// columns. `set_values` gives the column index and the expression of each
 /// SET item, and `table_references` has the tables the expressions read.
-pub(crate) fn set_value_sources<'e>(
+pub(in crate::translate) fn set_value_sources<'e>(
     column_count: usize,
     table_references: &TableReferences,
     set_values: impl Iterator<Item = (usize, &'e ast::Expr)>,
@@ -1600,7 +1601,10 @@ fn emit_update_insns<'a>(
         let columns = target_table.table.columns();
         let is_strict = target_table.table.is_strict();
         // One entry for each column and one for the rowid.
-        t_ctx.resolver.register_columns.reserve(columns.len() + 1);
+        t_ctx
+            .resolver
+            .register_columns_mut()
+            .reserve(columns.len() + 1);
         for (idx, col) in columns.iter().enumerate() {
             let register_column =
                 RegisterColumn::table_column(col, is_strict, t_ctx.resolver.schema());
@@ -2012,7 +2016,7 @@ fn emit_update_insns<'a>(
             if needs_delete {
                 program.emit_insn(Insn::Delete {
                     cursor_id: target_table_cursor_id,
-                    table_name: table_name.to_string(),
+                    table_name: CompactString::from(&*table_name),
                     is_part_of_update: true,
                 });
             }
@@ -2028,7 +2032,7 @@ fn emit_update_insns<'a>(
                 } else {
                     InsertFlags::new()
                 },
-                table_name: target_table.identifier.clone(),
+                table_name: target_table.identifier.as_str().into(),
             });
 
             // CDC must capture the row exactly as written by this UPDATE, before any FK
@@ -2491,7 +2495,7 @@ fn emit_update_index_and_fk_checks(
                         .aff_mask()
                 }
             })
-            .collect::<String>();
+            .collect::<CompactString>();
         program.emit_insn(Insn::Affinity {
             start_reg: idx_start_reg,
             count: NonZeroUsize::new(num_cols).expect("nonzero col count"),
@@ -2502,7 +2506,7 @@ fn emit_update_index_and_fk_checks(
             start_reg: to_u32(idx_start_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(*record_reg),
-            index_name: Some(index.name.as_str().to_string()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: None,
         });
 
@@ -2917,9 +2921,12 @@ fn emit_rowid_conflict_halt(
 ) {
     let table_name = target_table.table.name();
     let raw_desc = if let Some(idx) = rowid_alias_index {
-        table_name.to_string() + "." + target_table.table.columns().get(idx).unwrap().name.as_str()
+        compact_str::format_compact!(
+            "{table_name}.{}",
+            target_table.table.columns().get(idx).unwrap().name
+        )
     } else {
-        table_name.to_string() + ".rowid"
+        compact_str::format_compact!("{table_name}.rowid")
     };
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(ConstraintInfo::primary_key(

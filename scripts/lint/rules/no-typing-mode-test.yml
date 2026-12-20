@@ -1,0 +1,225 @@
+# Refuses a test of "does this statement (or this dialect) type its
+# expressions" in core. Such a test is a branch on the dialect in disguise.
+# Core does one of these in its place:
+# - it reads its own data: a typed node (ast::Expr::Typed), the type of a
+#   column (Column::value_type), the types of the result columns
+#   (plan::result_value_types);
+# - it calls a step of crate::translate::typing::TyperHandle, which does nothing
+#   for a statement with no typer;
+# - it asks the dialect one named rule (a method of Dialect or DialectChecks).
+#
+# core/translate/typing.rs holds the one type that knows that a statement can
+# have no typer, so the rule does not read it.
+#
+# The places that stay are listed below, one rule for each file. A file of the
+# list may test the mode only in the function that its rule names. To add a
+# place, change this file and give the reason.
+#
+# scripts/lint/utils/typing-mode-test.yml says what a test is. It also
+# matches each test of the Option that Dialect::typer gives.
+id: no-typing-mode-test
+language: rust
+severity: error
+message: "Do not test whether the statement or the dialect has a typer. Read a typed node or the type of a column, call a step of TyperHandle, or ask the dialect a named rule. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/**/*.rs
+ignores:
+  - core/translate/typing.rs
+  - core/schema.rs
+  - core/translate/expr/binding.rs
+  - core/translate/planner.rs
+  - core/translate/schema/mod.rs
+  - core/vtab.rs
+  - core/translate/index.rs
+  - core/translate/optimizer/unnest.rs
+  - core/translate/expand.rs
+rule:
+  matches: typing-mode-test
+---
+# Root. A column gets its type here: the type of the typer, or none, and
+# then the affinity and the collation of the engine.
+id: no-typing-mode-test-schema
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in declared_value_type. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/schema.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(declared_value_type)$
+---
+# Root. The two walks of name binding start here: the typer types each
+# node in the order of PostgreSQL's transformExpr, or the engine binds in
+# SQLite's order, which decides the error that SQLite reports.
+# analyze_self_reference: the check of a generated column. With a typer the
+# dialect checks that the typed expression is immutable. With no typer the
+# engine refuses a comparison of a timestamp with a timestamptz, and that
+# rule reads the types of the expression with DialectTyping, which cannot
+# read a typed node.
+id: no-typing-mode-test-bind
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in analyze_names and analyze_self_reference. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/translate/expr/binding.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(analyze_names|analyze_self_reference)$
+---
+# Root, not folded into analyze_names. BETWEEN in WHERE is rewritten to
+# two comparisons before the bind, only with no typer: the typer writes
+# the two comparisons itself. The rewrite is of WHERE only, and the root
+# binds every clause.
+id: no-typing-mode-test-where
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in parse_where. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/translate/planner.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(parse_where)$
+---
+# Root, not folded into declared_value_type. CREATE TABLE resolves the
+# COLLATE of a column with the engine's rule only with no typer: the typer
+# reads the collation with the type. The columns are still syntax here,
+# and declared_value_type also runs when the schema is loaded, where this
+# refusal must not run.
+# check_column_type: the declared type of a column of CREATE TABLE, ADD
+# COLUMN and ALTER COLUMN. The column is syntax here too. With a typer, the
+# typer refuses a type that the dialect does not have when the column is
+# built. With no typer the engine checks the type against its own types
+# and its custom types.
+id: no-typing-mode-test-create-table
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in validate and check_column_type. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/translate/schema/mod.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(validate|check_column_type)$
+---
+# Root, not folded into declared_value_type. The word HIDDEN in the
+# declared type of a column of a virtual table is taken out before the
+# typer reads the type. With no typer it stays, because SQLite computes
+# the affinity with the word in it.
+id: no-typing-mode-test-vtab
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in columns_from_definitions. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/vtab.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(columns_from_definitions)$
+---
+# The collation of an index key that is an expression. The typer types
+# only a bound expression, and the schema load builds the key columns
+# before it binds them. It waits for the schema load plan: bind the keys
+# of a stored index first, then give this function the order of each key.
+# translate_create_index: the check of the keys and of the WHERE clause, as
+# in analyze_self_reference of core/translate/expr/binding.rs.
+id: no-typing-mode-test-index
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in resolve_sorted_columns_with_catalog and translate_create_index. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/translate/index.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(resolve_sorted_columns_with_catalog|translate_create_index)$
+---
+# A named gap, FIXME(pg-opfamily). The rewrite writes an equality of the
+# engine and reads the engine's comparison rules. The optimizer seam owns
+# it: it goes when the typer writes the comparison from the operator
+# family.
+id: no-typing-mode-test-unnest
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in rewrite_correlated_subqueries. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/translate/optimizer/unnest.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(rewrite_correlated_subqueries)$
+---
+# Three places.
+# parse_named_table: a function in FROM. One syntax node
+# (SelectTable::TableCall) has two meanings: a table-valued function of
+# the engine, or a function that the typer chooses. It goes when the
+# PostgreSQL parser writes a node of its own.
+# parenthesized_join_output_columns: the row id column of a parenthesized
+# join. The row id has no type in a statement with a typer.
+# Dialect::row_id_names does not say the same thing: a dialect that types
+# can have such names (the typing mock has them), and its name binding
+# refuses the name.
+# plan_join_constraint: the two columns of a USING name. With no typer the
+# pair must pass the check of the results of DialectTyping, which reads
+# the types of columns with no type of a dialect. With a typer, the typer
+# checks the pair when it types the comparison.
+id: no-typing-mode-test-from
+language: rust
+severity: error
+message: "This file may test whether the statement or the dialect has a typer only in parse_named_table, parenthesized_join_output_columns and plan_join_constraint. See scripts/lint/rules/no-typing-mode-test.yml."
+files:
+  - core/translate/expand.rs
+rule:
+  all:
+    - matches: typing-mode-test
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(parse_named_table|parenthesized_join_output_columns|plan_join_constraint)$

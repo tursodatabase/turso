@@ -584,7 +584,7 @@ fn upserts_do_nothing_where_sqlite_skips_a_set_null_check_while_the_gap_is_avoid
 #[test]
 fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avoided() {
     // `t` has two UNIQUE indexes besides its INTEGER PRIMARY KEY, and a key
-    // with an ON UPDATE action references it.
+    // with or without an action references it.
     let parent = Table::new(
         "t",
         vec![
@@ -639,8 +639,56 @@ fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avo
     let mut all_but_gap = AvoidedGaps::all();
     all_but_gap.remove(gap);
     assert!(replaces(FkAction::Cascade, all_but_gap).0 > 0);
-    // A NO ACTION key does not show the gap, so nothing is avoided.
-    assert!(replaces(FkAction::NoAction, AvoidedGaps::all()).0 > 0);
+    // SQLite 3.50 shows the gap for a key without an action too.
+    assert_eq!(replaces(FkAction::NoAction, AvoidedGaps::all()).0, 0);
+    let update_or_replaces = |schema: &Schema| {
+        let mut policy = Policy::default();
+        policy.update_config.or_replace_probability = 1.0;
+        let (statements, _) = generate_all(
+            schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_update,
+        );
+        statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("UPDATE OR REPLACE t "))
+            .count()
+    };
+    let p = Table::new(
+        "p",
+        vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+    );
+    // SQLite 3.50 also shows the gap when `t` has a key and no key
+    // references `t`.
+    let child_only = SchemaBuilder::new()
+        .table(p.clone())
+        .table(
+            Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("a", DataType::Integer).primary_key(),
+                    ColumnDef::new("d", DataType::Integer).unique(),
+                    ColumnDef::new("b", DataType::Integer),
+                    ColumnDef::new("f", DataType::Integer),
+                ],
+            )
+            .with_unique_key(vec!["a".to_string(), "b".to_string()])
+            .with_foreign_key(ForeignKey {
+                columns: vec!["f".to_string()],
+                parent_database: None,
+                parent_table: "p".to_string(),
+                parent_columns: vec!["id".to_string()],
+                on_delete: FkAction::NoAction,
+                on_update: FkAction::NoAction,
+                deferred: false,
+            }),
+        )
+        .build();
+    assert_eq!(update_or_replaces(&child_only), 0);
+    // Without a key of `t` or one that references `t`, nothing is avoided.
+    let unrelated = SchemaBuilder::new().table(p).table(parent.clone()).build();
+    assert!(update_or_replaces(&unrelated) > 0);
 
     // An UPDATE in a trigger on `c` uses the OR REPLACE of the INSERT that
     // fires it, so INSERT OR REPLACE into `c` can show the gap too.

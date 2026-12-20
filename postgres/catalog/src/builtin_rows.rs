@@ -19,7 +19,7 @@ pub(crate) trait CatalogRow: Sync + 'static {
 
 /// Gives the object that a row belongs to: the oid of the catalog of the
 /// object, and the oid of the object.
-pub(crate) type ObjectOf<R> = fn(&R) -> (Oid, Oid);
+type ObjectOf<R> = fn(&R) -> (Oid, Oid);
 
 /// The built-in rows of a catalog, over its table.
 pub(crate) struct CatalogRows<R: 'static> {

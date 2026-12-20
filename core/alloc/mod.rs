@@ -237,7 +237,7 @@ pub type VecDeque<T> = std::collections::VecDeque<T>;
 
 pub type BinaryHeap<T> = std::collections::BinaryHeap<T>;
 
-pub type LinkedList<T> = std::collections::LinkedList<T>;
+type LinkedList<T> = std::collections::LinkedList<T>;
 
 // TODO: design allocator-aware shared-pointer support that still preserves
 // shuttle's deterministic sync behavior.

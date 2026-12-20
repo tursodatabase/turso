@@ -128,7 +128,7 @@ impl StatementOrigin {
 
     /// Whether the statement counts toward
     /// `Connection::n_active_root_statements`.
-    pub(crate) const fn is_top_level(self) -> bool {
+    const fn is_top_level(self) -> bool {
         matches!(
             self,
             Self::Root
@@ -423,7 +423,7 @@ impl Statement {
         self.tail_offset
     }
 
-    pub fn get_trigger(&self) -> Option<Arc<Trigger>> {
+    pub(crate) fn get_trigger(&self) -> Option<Arc<Trigger>> {
         self.program.trigger.clone()
     }
 
@@ -509,13 +509,13 @@ impl Statement {
             .store(n, crate::sync::atomic::Ordering::SeqCst);
     }
 
-    pub fn n_total_change(&self) -> i64 {
+    pub(crate) fn n_total_change(&self) -> i64 {
         self.state
             .n_total_change
             .load(crate::sync::atomic::Ordering::SeqCst)
     }
 
-    pub fn set_mv_tx(&mut self, mv_tx: Option<(u64, TransactionMode)>) {
+    pub(crate) fn set_mv_tx(&mut self, mv_tx: Option<(u64, TransactionMode)>) {
         self.connection.set_mv_tx(mv_tx);
     }
 
@@ -1007,7 +1007,7 @@ impl Statement {
     /// arming, busy handler, metrics recording, and schema retry.
     /// The parent statement handles all of those concerns.
     #[inline]
-    pub fn step_subprogram(&mut self) -> Result<StepResult> {
+    pub(crate) fn step_subprogram(&mut self) -> Result<StepResult> {
         self.stepped = true;
         self.program
             .step(
@@ -1577,15 +1577,15 @@ impl Statement {
     /// returned struct is `#[non_exhaustive]` so additional metadata can be
     /// added over time without breaking callers.
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
-        if !self.connection.experimental_custom_types_enabled() {
+        let Some(types) = &self.program.result_column_types else {
             return Err(LimboError::ParseError(
                 "get_column_type_info is not supported in SQLite mode".to_string(),
             ));
-        }
+        };
         if self.query_mode != QueryMode::Normal {
             return Ok(None);
         }
-        Ok(self.program.result_column_types.get(idx).cloned().flatten())
+        Ok(types.get(idx).cloned().flatten())
     }
 
     /// Returns the type affinity name of a result column (e.g., "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC").
@@ -1742,7 +1742,7 @@ impl Statement {
         self.state.sequence_inner_commit = None;
     }
 
-    pub fn reset_best_effort(&mut self) {
+    pub(crate) fn reset_best_effort(&mut self) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reset())) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -1764,7 +1764,7 @@ impl Statement {
     /// Skips transaction handling and abort(): the caller (op_program) has
     /// already handled trigger execution tracking. Only resets ProgramState
     /// fields so the subprogram can run again from the beginning.
-    pub fn reset_for_subprogram_reuse(&mut self) {
+    pub(crate) fn reset_for_subprogram_reuse(&mut self) {
         self.cleanup_orphaned_seq_inner_tx();
         self.state.reset(None, None);
         self.state

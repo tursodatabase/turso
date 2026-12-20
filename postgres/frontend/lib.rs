@@ -53,6 +53,7 @@ mod text;
 mod text_functions;
 mod time_zone;
 mod trigger_body;
+mod type_catalog;
 #[cfg(test)]
 #[path = "tests/type_differential/mod.rs"]
 mod type_differential;

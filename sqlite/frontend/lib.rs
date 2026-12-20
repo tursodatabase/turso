@@ -13,9 +13,10 @@ use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, Dependent, DropColumnInTableForeignKey,
-    ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, FunctionChoice, OperandType,
-    OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
+    CastDecision, CastSource, Catalog, ClauseKind, Dependent, DialectTyper,
+    DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog,
+    TypeRef, Visibility,
 };
 use turso_core::schema::{
     BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
@@ -66,7 +67,7 @@ impl Dialect for SqliteDialect {
     }
 
     fn foreign_key_comparison_lookup(&self) -> turso_core::dialect::ForeignKeyComparisonLookup {
-        |_, _| turso_core::dialect::ForeignKeyComparison::StoredValues
+        |_, _, _| turso_core::dialect::ForeignKeyComparison::StoredValues
     }
 
     fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
@@ -146,6 +147,10 @@ impl Dialect for SqliteDialect {
         self
     }
 
+    fn typer<'a>(&'a self, _schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
+        None
+    }
+
     fn format_error(&self, error: LimboError) -> LimboError {
         error.into_sqlite_error()
     }
@@ -172,6 +177,14 @@ impl Dialect for SqliteDialect {
         body: &CreateTableBody,
     ) -> Result<String> {
         format_table_sql(tbl_name, body)
+    }
+
+    fn qualify_calls_in_ddl(
+        &self,
+        _statement: &str,
+        _calls: &[turso_core::dialect::CallQualifier],
+    ) -> Result<String> {
+        unreachable!("the typer of this dialect gives no schema for a function")
     }
 
     fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
@@ -205,7 +218,9 @@ impl Dialect for SqliteDialect {
         name: &str,
         _args: &[Value],
     ) -> Result<Value> {
-        Err(LimboError::ParseError(format!("no such function: {name}")))
+        Err(LimboError::UndefinedFunction(format!(
+            "no such function: {name}"
+        )))
     }
 
     fn requires_custom_types(&self) -> bool {
@@ -387,6 +402,10 @@ impl Dialect for SqliteDialect {
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
         false
+    }
+
+    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+        turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
@@ -705,5 +724,21 @@ impl DialectChecks for SqliteDialect {
         _column_index: usize,
     ) -> Result<()> {
         Ok(())
+    }
+
+    // Core already refuses a non-deterministic function in a schema expression, as SQLite does:
+    // `CREATE INDEX i ON t (random())`.
+    fn check_schema_expression_is_immutable(
+        &self,
+        _kind: turso_core::dialect::SelfReference,
+        _calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_array_column_type(&self) -> Result<()> {
+        Err(LimboError::ParseError(
+            "Array column types are not supported in SQLite mode".to_string(),
+        ))
     }
 }

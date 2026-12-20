@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Translate ATTACH statement
-pub fn translate_attach(
+pub(crate) fn translate_attach(
     expr: &Expr,
     resolver: &Resolver,
     db_name: &Expr,
@@ -129,7 +129,7 @@ pub fn translate_attach(
 }
 
 /// Translate DETACH statement
-pub fn translate_detach(
+pub(crate) fn translate_detach(
     expr: &Expr,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -654,9 +654,9 @@ impl Connection {
         // and get_pager_from_database_index read `attached_databases`, so we
         // must not hold the write lock during the rollback.
         let Some(database_id) = self.qualifiers.database_id(alias) else {
-            return Err(LimboError::InvalidArgument(format!(
-                "no such database: {alias}"
-            )));
+            return Err(LimboError::UndefinedDatabase {
+                name: alias.to_string(),
+            });
         };
         if database_id == MAIN_DB_ID || database_id == TEMP_DB_ID {
             return Err(LimboError::InvalidArgument(format!(

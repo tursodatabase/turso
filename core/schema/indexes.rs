@@ -28,23 +28,23 @@ pub struct NamespaceIndexes {
 }
 
 impl NamespaceIndexes {
-    pub fn by_table(&self) -> &HashMap<String, VecDeque<Arc<Index>>> {
+    pub(super) fn by_table(&self) -> &HashMap<String, VecDeque<Arc<Index>>> {
         &self.by_table
     }
 
-    pub fn all_mut(&mut self) -> impl Iterator<Item = &mut Arc<Index>> {
+    pub(super) fn all_mut(&mut self) -> impl Iterator<Item = &mut Arc<Index>> {
         self.by_table.values_mut().flatten()
     }
 
     /// A slice, so that the caller cannot add or remove an index.
-    pub fn of_table_mut(&mut self, table_name: &str) -> Option<&mut [Arc<Index>]> {
+    pub(super) fn of_table_mut(&mut self, table_name: &str) -> Option<&mut [Arc<Index>]> {
         self.by_table
             .get_mut(table_name)
             .map(VecDeque::make_contiguous)
     }
 
     /// The index named `name`, in any case of ASCII letters.
-    pub fn by_name(&self, rules: &dyn IdentRules, name: &str) -> Option<&Arc<Index>> {
+    pub(super) fn by_name(&self, rules: &dyn IdentRules, name: &str) -> Option<&Arc<Index>> {
         let name = normalize_ident(rules, name);
         let table_name = self.table_by_index_name.get(&name)?;
         let index = self
@@ -111,7 +111,7 @@ impl NamespaceIndexes {
 
     /// Takes every index of the table with lookup name `table_name` out of
     /// the namespace.
-    pub fn take_table(&mut self, table_name: &str) -> Option<VecDeque<Arc<Index>>> {
+    pub(super) fn take_table(&mut self, table_name: &str) -> Option<VecDeque<Arc<Index>>> {
         let indexes = self.by_table.remove(table_name)?;
         for index in &indexes {
             self.table_by_index_name.remove(&index.name.key());
@@ -123,7 +123,7 @@ impl NamespaceIndexes {
     /// Puts `indexes`, which `take_table` took, back as the indexes of the
     /// table with lookup name `table_name`. Adding them oldest first keeps
     /// their order.
-    pub fn insert_table(&mut self, table_name: String, indexes: VecDeque<Arc<Index>>) {
+    pub(super) fn insert_table(&mut self, table_name: String, indexes: VecDeque<Arc<Index>>) {
         for index in indexes.into_iter().rev() {
             self.insert(table_name.clone(), index);
         }
@@ -131,7 +131,7 @@ impl NamespaceIndexes {
 
     /// Checks that `table_by_index_name` has the name of each index and no
     /// other name. The check walks every index, so only debug builds do it.
-    pub fn debug_assert_maps_agree(&self) {
+    pub(super) fn debug_assert_maps_agree(&self) {
         #[cfg(debug_assertions)]
         {
             let count = self.by_table.values().map(VecDeque::len).sum::<usize>();

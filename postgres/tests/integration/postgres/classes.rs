@@ -1961,3 +1961,63 @@ fn the_rows_of_pg_enum_and_their_oids_survive_a_reopen() {
     conn.execute("ALTER TYPE mood ADD VALUE 'c'").unwrap();
     assert!(label_oid(&conn, "c").unwrap() > *before.iter().max().unwrap());
 }
+
+#[test]
+fn stored_type_rows_and_their_links_survive_reopen_and_rollback() {
+    let db = TempDatabase::builder().build();
+    let pg = db.connect_postgres();
+    let stored = |pg: &turso_pg::PgConnection| {
+        pg.inner()
+            .prepare_engine_schema_statement(
+                "SELECT oid, typname, typelem, typarray, typbasetype FROM pg_type ORDER BY oid",
+            )
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+    };
+    pg.execute("CREATE TYPE mood AS ENUM ('ok')").unwrap();
+    pg.execute("CREATE DOMAIN feeling AS mood").unwrap();
+    let rows = stored(&pg);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][2], rows[1][0]);
+    assert_eq!(rows[1][3], rows[0][0]);
+    assert_eq!(rows[2][2], rows[3][0]);
+    assert_eq!(rows[3][4], rows[1][0]);
+    drop(pg);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    assert_eq!(stored(&pg), rows);
+    pg.execute("BEGIN").unwrap();
+    pg.execute("DROP DOMAIN feeling").unwrap();
+    pg.execute("DROP TYPE mood").unwrap();
+    assert!(stored(&pg).is_empty());
+    pg.execute("ROLLBACK").unwrap();
+    assert_eq!(stored(&pg), rows);
+    pg.execute("ALTER TYPE mood ADD VALUE 'good'").unwrap();
+    let labels = pg
+        .query("SELECT enumtypid FROM pg_enum ORDER BY enumsortorder")
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(labels, vec![vec![rows[1][0].clone()]; 2]);
+}
+
+#[test]
+fn generated_array_column_keeps_its_element_and_dimensions_after_reopen() {
+    let db = TempDatabase::builder().build();
+    let pg = db.connect_postgres();
+    pg.execute("CREATE SCHEMA later").unwrap();
+    pg.execute("CREATE TYPE mood AS ENUM ('ok')").unwrap();
+    pg.execute("CREATE TYPE later._mood AS ENUM ('bad')")
+        .unwrap();
+    pg.execute("SET search_path = public, later").unwrap();
+    pg.execute("CREATE TABLE t (items _mood)").unwrap();
+    drop(pg);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    pg.execute("INSERT INTO t VALUES ('{ok}')").unwrap();
+    let rows = pg.query("SELECT atttypid = 'mood[]'::regtype::oid FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'items'")
+        .unwrap().unwrap().run_collect_rows().unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+}

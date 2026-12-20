@@ -10,7 +10,7 @@ pub enum Cell {
     Blob(Vec<u8>),
 }
 
-pub const NULL: Cell = Cell::Null;
+pub(crate) const NULL: Cell = Cell::Null;
 
 impl From<i64> for Cell {
     fn from(value: i64) -> Self {
@@ -91,7 +91,7 @@ macro_rules! row {
     };
 }
 
-pub trait AssertColumn<'a, V> {
+pub(crate) trait AssertColumn<'a, V> {
     type Column;
 
     fn column(self, index: usize) -> Self::Column;
@@ -119,7 +119,7 @@ where
     }
 }
 
-pub trait PlanDetails {
+pub(crate) trait PlanDetails {
     fn plan_details(&self) -> Vec<String>;
 }
 
@@ -148,7 +148,7 @@ impl PlanDetails for Vec<(i64, i64, i64, String)> {
     }
 }
 
-pub trait AssertQueryPlan {
+pub(crate) trait AssertQueryPlan {
     fn uses_index(self, index_name: &str) -> Self;
     fn uses_no_index(self) -> Self;
     fn scans_table(self, table: &str) -> Self;

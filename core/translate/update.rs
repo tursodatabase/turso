@@ -16,7 +16,7 @@ use crate::translate::planner::ROWID_STRS;
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     schema::Table,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
@@ -173,7 +173,7 @@ pub(super) fn split_update_set_values(
     }
 }
 
-pub fn translate_update_for_schema_change(
+pub(super) fn translate_update_for_schema_change(
     body: ast::Update,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -324,7 +324,8 @@ pub(super) fn bind_update(
         s.get_table(namespace.id, target_name.as_str())
     }) {
         Some(table) => table,
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&body.tbl_name)
         ),
@@ -715,6 +716,7 @@ fn bind_update_clauses(
     let set_scope = BindScope {
         allows_aggregates: set_computes_aggregates,
         computes_aggregates: set_computes_aggregates,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..where_scope.in_clause(set_origin)
     };
     for set in &mut body.sets {
@@ -728,6 +730,7 @@ fn bind_update_clauses(
                 connection,
             )
         })?;
+        resolver.typing.assign_set_values(set, &read_scope_tables)?;
     }
 
     let set_aggregates = query.aggregates.take();
@@ -750,7 +753,7 @@ fn bind_update_clauses(
         // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
         // still fails. PostgreSQL keeps the alias.
         if resolver.catalog.dialect.returning_uses_table_name() {
-            returning_target.identifier = returning_target.table.name().to_string();
+            returning_target.identifier = returning_target.table.name().into();
             returning_target.has_alias = false;
         }
         let mut returning_table_references = TableReferences::new(
@@ -880,10 +883,11 @@ fn build_update_from_select(
         result_columns.push(ResultSetColumn {
             contains_aggregates: first_aggregate_without_over_clause(&expr, resolver)?.is_some(),
             expr,
-            alias: Some(format!("__update_from_{idx}")),
+            alias: Some(compact_str::format_compact!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -915,6 +919,43 @@ fn build_update_from_select(
     // aggregate of this query runs after the aggregates are computed.
     assign_select_subquery_eval_phases(&mut write_set_plan.select)?;
     Ok(write_set_plan)
+}
+
+/// In a typed dialect, casts the values of `set` to the types of their columns in the first
+/// table of `tables`. The code after this reports a name that is not a column.
+pub(super) fn assign_set_values(
+    set: &mut ast::Set,
+    tables: &TableReferences,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> crate::Result<()> {
+    let table = &tables.joined_tables()[0].table;
+    let column = |name: &ast::Name| {
+        let name = table.ident_rules().key(name.as_str());
+        table.get_column_by_name(&name).map(|(_, column)| column)
+    };
+    let assign = |value: &mut Expr, name: &ast::Name| match (&*value, column(name)) {
+        (Expr::Default, _) | (_, None) => Ok(()),
+        (_, Some(column)) => typing.assign_to_column(
+            value,
+            column,
+            crate::dialect::AssignKind::Update,
+            Some(tables),
+        ),
+    };
+    match (set.col_names.as_slice(), set.expr.as_mut()) {
+        ([name], value) => assign(value, name),
+        (names, Expr::Parenthesized(values)) if values.len() == names.len() => {
+            for (value, name) in values.iter_mut().zip(names) {
+                assign(value, name)?;
+            }
+            Ok(())
+        }
+        // FIXME(pg-typer-hooks): PostgreSQL casts each column of the row in
+        // `SET (a, b) = (SELECT x, y FROM u)` to its target column. We have no node for one column.
+        _ => Err(crate::dialect::typer::typer_gap_error(
+            "a SET of several columns to one row value",
+        )),
+    }
 }
 
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.
@@ -973,7 +1014,12 @@ fn collect_update_set_clauses(
                 None => match rowid_name_column_index(table, &ident) {
                     Some(idx) => idx,
                     None => {
-                        crate::bail_parse_error!("no such column: {}.{}", table_name, col_name)
+                        crate::bail_error!(
+                            UndefinedColumn,
+                            "no such column: {}.{}",
+                            table_name,
+                            col_name
+                        )
                     }
                 },
             };
@@ -985,7 +1031,7 @@ fn collect_update_set_clauses(
     Ok(set_clauses)
 }
 
-pub(crate) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
+pub(super) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
     if !ROWID_STRS
         .iter()
         .any(|s| crate::schema::ident::same(table.ident_rules(), s, name))

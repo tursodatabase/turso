@@ -55,13 +55,13 @@ impl SimulatorIO {
         }
     }
 
-    pub fn file_sizes(&self) -> Arc<Mutex<HashMap<String, u64>>> {
+    pub(crate) fn file_sizes(&self) -> Arc<Mutex<HashMap<String, u64>>> {
         self.file_sizes.clone()
     }
 
     /// Copy the bytes in each database file (`.db`, `-wal`, `-log`).
     /// Return `(suffix, bytes)` pairs sorted by suffix.
-    pub fn db_file_bytes(&self) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn db_file_bytes(&self) -> Vec<(String, Vec<u8>)> {
         let files = self.files.lock().unwrap();
         let mut file_bytes: Vec<(String, Vec<u8>)> = files
             .iter()
@@ -80,7 +80,7 @@ impl SimulatorIO {
 
     /// Copy all database files to the output directory.
     /// Copy only the file bytes, not the unused space in the memory mapping.
-    pub fn dump_files(&self, out_dir: &std::path::Path) -> anyhow::Result<()> {
+    pub(crate) fn dump_files(&self, out_dir: &std::path::Path) -> anyhow::Result<()> {
         let files = self.files.lock().unwrap();
 
         for (path, file) in files.iter() {

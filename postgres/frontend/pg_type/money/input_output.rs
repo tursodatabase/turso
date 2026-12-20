@@ -42,7 +42,7 @@ fn skip_prefix(bytes: &[u8], index: usize, prefix: &[u8]) -> usize {
 
 /// `cash_in`: reads `[$]###[,]###[.##]` with an optional sign, parentheses
 /// for a negative amount, and a trailing sign or currency symbol.
-pub(crate) fn cash_in(text: &str) -> Result<Cash> {
+fn cash_in(text: &str) -> Result<Cash> {
     let bytes = text.as_bytes();
     let mut index = skip_spaces(bytes, 0);
     index = skip_prefix(bytes, index, CURRENCY_SYMBOL);
@@ -132,7 +132,7 @@ pub(crate) fn cash_in(text: &str) -> Result<Cash> {
 
 /// `cash_out`: the amount with the currency symbol, groups of three digits
 /// and two fraction digits, as `-$1,234.56`.
-pub(crate) fn cash_out(cents: Cash) -> String {
+fn cash_out(cents: Cash) -> String {
     let mut remaining = cents.unsigned_abs();
     let mut reversed = Vec::new();
     let mut position = FRACTION_DIGITS;
@@ -159,7 +159,7 @@ pub(crate) fn cash_out(cents: Cash) -> String {
 }
 
 /// `cash_recv`: the amount in the binary format, eight bytes in network order.
-pub(crate) fn cash_recv(message: &[u8]) -> Result<Cash> {
+fn cash_recv(message: &[u8]) -> Result<Cash> {
     if message.len() < 8 {
         return Err(sqlstate_error(
             ERRCODE_PROTOCOL_VIOLATION,
@@ -178,7 +178,7 @@ pub(crate) fn cash_recv(message: &[u8]) -> Result<Cash> {
 }
 
 /// `cash_send`: the amount in the binary format.
-pub(crate) fn cash_send(amount: Cash) -> [u8; 8] {
+fn cash_send(amount: Cash) -> [u8; 8] {
     amount.to_be_bytes()
 }
 

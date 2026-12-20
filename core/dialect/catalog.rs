@@ -571,6 +571,15 @@ pub struct CreateVirtualTable<'a> {
 pub struct CreateType<'a> {
     pub name: &'a str,
     pub sql: &'a TypeText,
+    pub domain: Option<DomainDefinition<'a>>,
+}
+
+/// Properties of a domain that a catalog stores apart from its SQL.
+#[derive(Debug, Clone, Copy)]
+pub struct DomainDefinition<'a> {
+    pub base: &'a str,
+    pub not_null: bool,
+    pub default: Option<&'a ast::Expr>,
 }
 
 /// What a statement does to the labels of an enum type.

@@ -1,9 +1,9 @@
 //! PostgreSQL's regtype type: the oid of a type.
 
 use super::oid::oid_input;
-use super::{built_in_type, lookup_type_name, type_format_name, NamedTypeKind};
-use crate::catalog::{custom_type_name, user_type_oid};
+use super::{lookup_type_name, type_format_name, NamedTypeKind};
 use crate::error::not_supported;
+use crate::type_catalog;
 use std::sync::Arc;
 use turso_core::{Connection, Numeric, Result, Value};
 
@@ -23,7 +23,11 @@ pub(crate) fn regtype_oid_of_text(conn: &Arc<Connection>, text: &str) -> Result<
     let named = lookup_type_name(conn, text)?;
     let element_oid = match named.kind {
         NamedTypeKind::BuiltIn { oid, .. } => oid,
-        NamedTypeKind::Custom { key } => user_type_oid(&key),
+        NamedTypeKind::Custom { key } => i64::from(
+            type_catalog::declared(&conn.current_schema(), &key)
+                .ok_or_else(|| type_catalog::missing(&key))?
+                .oid,
+        ),
         NamedTypeKind::RowOfRelation => {
             return Err(not_supported(format!(
                 "a regtype of the row type of the relation \"{}\"",
@@ -34,8 +38,8 @@ pub(crate) fn regtype_oid_of_text(conn: &Arc<Connection>, text: &str) -> Result<
     if named.array_dimensions == 0 {
         return Ok(element_oid);
     }
-    built_in_type(element_oid)
-        .map(|ty| ty.array_oid)
+    type_catalog::by_oid(&conn.current_schema(), element_oid)
+        .map(|ty| i64::from(ty.typarray))
         .filter(|array_oid| *array_oid != 0)
         .ok_or_else(|| {
             not_supported(format!(
@@ -51,8 +55,5 @@ pub(crate) fn regtype_text(conn: &Connection, oid: i64) -> String {
     if oid == 0 {
         return "-".to_string();
     }
-    if let Some(name) = type_format_name(oid, None) {
-        return name;
-    }
-    custom_type_name(conn, oid).unwrap_or_else(|| oid.to_string())
+    type_format_name(Some(conn), oid, None).unwrap_or_else(|| oid.to_string())
 }

@@ -35,6 +35,7 @@ use crate::vdbe::insn::{
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::Result;
 use crate::{turso_assert, turso_assert_eq};
+use compact_str::CompactString;
 use std::mem;
 
 const SUBQUERY_DATABASE_ID: usize = 0;
@@ -275,6 +276,7 @@ fn split_window_layer(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -718,20 +720,21 @@ fn push_new_subquery_column(
         written_name: None,
         contains_aggregates,
         values_type: None,
+        value_type: None,
     });
 }
 
 #[derive(Debug)]
 pub struct WindowMetadata<'a> {
-    pub labels: WindowLabels,
+    labels: WindowLabels,
     pub registers: WindowRegisters,
-    pub cursors: WindowCursors,
+    cursors: WindowCursors,
     /// Number of input columns in the source subquery.
-    pub src_column_count: usize,
+    src_column_count: usize,
     /// Maps expressions in the current query that reference subquery columns
     /// to their corresponding column indexes in the subquery’s result.
-    pub expressions_referencing_subquery: Vec<(&'a Expr, usize)>,
-    pub buffer_table_name: String,
+    expressions_referencing_subquery: Vec<(&'a Expr, usize)>,
+    buffer_table_name: String,
     /// For each window function, a sorted index used to compute `min()` or
     /// `max()` when the frame's start can move (so rows leave the frame as
     /// it slides). Most aggregates can cheaply undo one row's contribution
@@ -744,7 +747,7 @@ pub struct WindowMetadata<'a> {
     /// ever-increasing sequence number keeps equal values apart, so a
     /// leaving row deletes exactly its own entry. `None` for any function
     /// that isn't a min/max needing this index.
-    pub minmax: Vec<Option<WindowMinMax>>,
+    minmax: Vec<Option<WindowMinMax>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -845,10 +848,10 @@ fn allocate_window_minmax(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct WindowLabels {
+struct WindowLabels {
     /// Address of the flush subroutine — the code that, at the end of each
     /// partition, finishes off the rows still sitting in the buffer.
-    pub flush_buffer: BranchOffset,
+    flush_buffer: BranchOffset,
     /// Address of a small shared subroutine that hands one finished row to
     /// the rest of the query (into the SELECT output, or into the ORDER BY
     /// sorter). Every place that emits a row (RETURN_ROW) calls this same
@@ -856,10 +859,10 @@ pub struct WindowLabels {
     /// check for SELECT DISTINCT — is written once here instead of being
     /// repeated at every emit site. Mirrors SQLite's `addrGosub`
     /// (window.c:1988).
-    pub row_output: BranchOffset,
+    row_output: BranchOffset,
     /// Address of the instruction just past all window processing; control
     /// jumps here once the input rows have run out.
-    pub window_processing_end: BranchOffset,
+    window_processing_end: BranchOffset,
 }
 
 /// One of the three cursors that walk the buffered rows of a partition.
@@ -867,7 +870,7 @@ pub struct WindowLabels {
 /// RETURN_ROW → `Current`, AGGINVERSE → `Start`. Used to index per-cursor
 /// state by role so a cursor and its bookkeeping can't be mixed up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameCursor {
+enum FrameCursor {
     Start = 0,
     Current = 1,
     End = 2,
@@ -890,7 +893,7 @@ pub enum FrameCursor {
 /// (window.c:2897-2899). See `source_peer_values` for the INPUT-side
 /// counterpart.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct CursorPeerValues([Option<usize>; 3]);
+struct CursorPeerValues([Option<usize>; 3]);
 
 impl core::ops::Index<FrameCursor> for CursorPeerValues {
     type Output = Option<usize>;
@@ -919,29 +922,29 @@ pub struct WindowRegisters {
     /// of the current partition. Comparing the next row's PARTITION BY
     /// values against these is how we notice that a new partition has
     /// begun.
-    pub partition_start: Option<usize>,
+    partition_start: Option<usize>,
     /// Start of a block of registers, one per window function, holding that
     /// function's running total. AGGSTEP folds a row into these as it joins
     /// the frame; AGGINVERSE takes one back out as it leaves.
-    pub acc_start: usize,
+    acc_start: usize,
     /// Start of a block of registers, one per window function, holding the
     /// value to output for the current row. For aggregates this is worked
     /// out from the running total (AggValue). Ranking functions like
     /// row_number() have no running total and simply keep their value here.
-    pub acc_result_start: usize,
+    acc_result_start: usize,
     /// The return address the flush subroutine jumps back to once it has
     /// finished emptying the buffer.
-    pub flush_buffer_return_offset: usize,
+    flush_buffer_return_offset: usize,
     /// Start of consecutive registers holding the current row's column
     /// values, as read from the source subquery.
-    pub src_columns_start: usize,
+    src_columns_start: usize,
     /// Start of a block of registers holding the column values that have to
     /// be carried through from the subquery out to the parent query.
-    pub result_columns_start: usize,
+    result_columns_start: usize,
     /// Start of the register array holding ORDER BY column values for the current row.
     /// These registers are used to detect whether the current row is a "peer"
     /// (i.e., has identical ORDER BY values to the previous row).
-    pub new_order_by_columns_start: Option<usize>,
+    new_order_by_columns_start: Option<usize>,
     /// The INPUT side of peer tracking: the ORDER BY values of the peer
     /// group that the source rows coming in are currently in. (A peer group
     /// is a run of rows with equal ORDER BY values.) The main loop
@@ -956,10 +959,10 @@ pub struct WindowRegisters {
     /// Just one register block, because the input is read in one pass.
     /// Contrast `cursor_peer_values` below, the REPLAY side. Mirrors
     /// SQLite's `regPeer` (window.c:2896, updated at window.c:2984-2986).
-    pub source_peer_values: Option<usize>,
+    source_peer_values: Option<usize>,
     /// The REPLAY side of peer tracking, one entry per frame cursor. See
     /// [`CursorPeerValues`].
-    pub cursor_peer_values: CursorPeerValues,
+    cursor_peer_values: CursorPeerValues,
     /// The offset N from a frame whose start is `N PRECEDING` or
     /// `N FOLLOWING`, worked out once per partition (N can be an
     /// expression, not just a literal number).
@@ -975,7 +978,7 @@ pub struct WindowRegisters {
     ///   results (RETURN_ROW).
     ///
     /// Mirrors SQLite's `regStart` (window.c:2883).
-    pub start_offset_reg: Option<usize>,
+    start_offset_reg: Option<usize>,
     /// The offset N from a frame whose end is `N PRECEDING` or
     /// `N FOLLOWING`, worked out once at run time (N can be an expression,
     /// not just a literal number).
@@ -993,7 +996,7 @@ pub struct WindowRegisters {
     ///
     /// `None` for any other end (CURRENT ROW, UNBOUNDED FOLLOWING), which
     /// need no waiting. Mirrors SQLite's `regEnd` (window.c:2885-2887).
-    pub end_offset_reg: Option<usize>,
+    end_offset_reg: Option<usize>,
     /// The first and last buffer rowid of the frame as it stands right now.
     /// Only used when the window has an EXCLUDE clause. EXCLUDE means we
     /// cannot keep a running total as rows come and go, because which rows
@@ -1003,13 +1006,13 @@ pub struct WindowRegisters {
     /// join the frame, AGGINVERSE moves the first-rowid forward as rows
     /// drop off it. They start at first=1, last=0: with the first rowid
     /// past the last, the range covers no rows, so the frame starts empty.
-    pub frame_start_rowid: Option<usize>,
-    pub frame_end_rowid: Option<usize>,
+    frame_start_rowid: Option<usize>,
+    frame_end_rowid: Option<usize>,
     /// The register holding the return address for calls to the
     /// `row_output` subroutine (see `WindowLabels::row_output`): the
     /// subroutine jumps back to whatever address is stored here when it
     /// finishes. Mirrors SQLite's `regGosub` (window.c:2793).
-    pub row_output_return: usize,
+    row_output_return: usize,
     /// Two counters tracking where the frame's edges are, so `first_value`
     /// / `nth_value` can jump straight to a particular row of the frame by
     /// its position:
@@ -1025,7 +1028,7 @@ pub struct WindowRegisters {
     /// window shares the same frame. `None` without first_value /
     /// nth_value. Mirrors SQLite's `regApp` pair (window.c:1457-1459,
     /// 1726, 2010-2013).
-    pub frame_counters: Option<usize>,
+    frame_counters: Option<usize>,
 }
 
 /// Cursors over the "buffer": a temporary B-tree table, created just for
@@ -1033,20 +1036,20 @@ pub struct WindowRegisters {
 /// them more than once. The four cursor roles mirror SQLite's
 /// `sqlite3WindowCodeStep` allocation (`window.c:2834-2837`).
 #[derive(Debug, Clone, Copy)]
-pub struct WindowCursors {
+struct WindowCursors {
     /// The cursor used to append each incoming source row to the buffer.
     /// We never seek it; it simply advances as we `NewRowid` + `Insert` the
     /// next row.
-    pub csr_write: CursorID,
+    csr_write: CursorID,
     /// The row currently being sent to the outer query. Each function's
     /// result for this row is computed just before the cursor moves on,
     /// and the row's output columns are read from here.
-    pub csr_current: CursorID,
+    csr_current: CursorID,
     /// Points at the next row about to join the frame. `AggStep` reads
     /// that row, adds it to the running totals, then moves the cursor on.
     /// Under GROUPS/RANGE frames one advance steps over every row with
     /// equal ORDER BY values (a "peer group") at once.
-    pub csr_end: CursorID,
+    csr_end: CursorID,
     /// Points at the first row still inside the frame — the one
     /// `AggInverse` drops next as the frame's start moves forward. Only
     /// allocated when the frame start can move off the first row of the
@@ -1055,7 +1058,7 @@ pub struct WindowCursors {
     /// GROUPS/RANGE frames one advance steps over a whole peer group (rows
     /// with equal ORDER BY values). Mirrors SQLite's `s.start.csr`
     /// (`window.c:2836`).
-    pub csr_start: Option<CursorID>,
+    csr_start: Option<CursorID>,
     /// A separate cursor for functions that read one specific row rather
     /// than a running total — first_value, nth_value, lag, lead. At output
     /// time it jumps straight to the wanted row by its rowid (`SeekRowid`).
@@ -1063,7 +1066,7 @@ pub struct WindowCursors {
     /// on those jumps, so it never disturbs the three frame cursors.
     /// Allocated only when some function needs it (`None` otherwise).
     /// Mirrors SQLite's `pWin->csrApp` (`window.c`).
-    pub csr_app: Option<CursorID>,
+    csr_app: Option<CursorID>,
 }
 
 /// Builds `KeyInfo` entries for the window's ORDER BY columns, populating
@@ -1240,16 +1243,16 @@ fn emit_window_check_offset(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: msg.to_string(),
+        description: msg.into(),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(label_ok);
 }
 
-pub struct EmitWindow;
+pub(super) struct EmitWindow;
 impl EmitWindow {
-    pub fn init<'a>(
+    pub(super) fn init<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         window: &'a Window,
@@ -1545,7 +1548,7 @@ impl EmitWindow {
     /// The very first row's emission is deferred to the flush subroutine
     /// because `csr_current` was just rewound and there's no preceding row
     /// to emit yet.
-    pub fn emit_window_step(
+    pub(super) fn emit_window_step(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
         plan: &SelectPlan,
@@ -2264,7 +2267,7 @@ fn emit_insert_row_into_buffer(
         key_reg: registers.rowid,
         record_reg: reg_record,
         flag: InsertFlags::new().require_seek(),
-        table_name: table_name.to_string(),
+        table_name: table_name.into(),
     });
 }
 
@@ -3258,7 +3261,7 @@ fn emit_window_op(
     if window_delete_op(window) == Some(op) {
         program.emit_insn(Insn::Delete {
             cursor_id: cursor_for_op,
-            table_name: buffer_table_name,
+            table_name: buffer_table_name.into(),
             is_part_of_update: false,
         });
     }
@@ -3718,7 +3721,7 @@ fn emit_function_inverse(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: state.cursor,
-                table_name: String::new(),
+                table_name: CompactString::default(),
                 is_part_of_update: false,
             });
             program.preassign_label_to_next_insn(label_skip);
@@ -3996,7 +3999,9 @@ fn emit_first_value_nth_value_lookup(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: crate::error::SQLITE_ERROR,
-                description: "second argument to nth_value must be a positive integer".to_string(),
+                description: CompactString::const_new(
+                    "second argument to nth_value must be a positive integer",
+                ),
                 on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
@@ -4068,8 +4073,9 @@ fn emit_first_value_nth_value_lookup(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: crate::error::SQLITE_ERROR,
-            description: "first_value/nth_value could not find a saved row within its frame"
-                .to_string(),
+            description: CompactString::const_new(
+                "first_value/nth_value could not find a saved row within its frame",
+            ),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -4207,7 +4213,7 @@ fn emit_row_output_subroutine(
 /// - **Subroutine** (partition boundary): the main loop body Gosubs to
 ///   `labels.flush_buffer`; `Return` jumps back to the address stored in
 ///   `flush_buffer_return_offset`.
-pub fn emit_window_flush(
+pub(super) fn emit_window_flush(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,

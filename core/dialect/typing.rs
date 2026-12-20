@@ -66,23 +66,11 @@ pub struct FunctionInfo {
     /// The function returns NULL when any of its arguments is NULL
     /// (pg_proc.proisstrict in PostgreSQL).
     pub strict: bool,
-    pub volatility: Volatility,
+    pub volatility: super::FunctionVolatility,
     /// The function fails on no argument values (pg_proc.proleakproof in
     /// PostgreSQL), so the engine may run it on rows that the original plan
     /// does not read.
     pub leakproof: bool,
-}
-
-/// For how long calls of a function with the same arguments return the same
-/// value (pg_proc.provolatile in PostgreSQL).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Volatility {
-    /// Always.
-    Immutable,
-    /// For the whole statement.
-    Stable,
-    /// Not even for two calls in one statement.
-    Volatile,
 }
 
 /// A part of a statement that the dialect did not type, which the engine's

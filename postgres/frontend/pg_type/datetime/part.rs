@@ -24,7 +24,7 @@ const NUMERIC_MAX_PRECISION: i64 = 1000;
 
 /// The type of the value that a field is taken from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Source {
+pub(super) enum Source {
     Date,
     Timestamp,
     Timestamptz,
@@ -106,7 +106,7 @@ fn decode_unit(lowunits: &str) -> Unit {
 
 /// The value of a field: a numeric for `extract`, a float8 for `date_part`.
 #[derive(Debug)]
-pub(crate) enum Part {
+pub(super) enum Part {
     Null,
     Numeric(Value),
     Float(f64),
@@ -114,7 +114,7 @@ pub(crate) enum Part {
 
 /// `extract(units FROM value)` when `numeric`, and `date_part(units, value)`
 /// otherwise. `value` is the stored value of `source`.
-pub(crate) fn part_of(source: Source, units: &str, value: &Value, numeric: bool) -> Result<Part> {
+pub(super) fn part_of(source: Source, units: &str, value: &Value, numeric: bool) -> Result<Part> {
     let lowunits = lower_identifier(units);
     let unit = decode_unit(&lowunits);
     if source == Source::Date && !numeric {
