@@ -35,7 +35,8 @@ impl TyperState {
     }
 
     /// Reads the strictness, volatility, leakproof flag and return type of `function` from
-    /// pg_proc. [FunctionProperties::sequence] is always None here.
+    /// pg_proc. [FunctionProperties::sequence] is always None here. Fails only for an id with no
+    /// pg_proc row. Core's hook returns no Result, so the dialect asserts that this succeeds.
     pub(super) fn function_info(&self, function: FunctionId) -> Result<FunctionProperties> {
         let procform = self.proc_row(function.0)?;
         let volatility = match procform.provolatile {
@@ -541,7 +542,9 @@ impl StatementTyperState {
         Ok(())
     }
 
-    /// Returns the type, typmod and collation of a typed `expr`.
+    /// Returns the type, typmod and collation of a typed `expr`. Fails for a node with no type,
+    /// such as a window call. Core's hook returns no Result and does not ask for such a node, so
+    /// the dialect asserts that this succeeds.
     pub(super) fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> Result<ValueType> {
         Ok(value_type(
             nodes::expr_type(context, expr)?,
