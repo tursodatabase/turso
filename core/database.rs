@@ -4105,10 +4105,37 @@ fn journal_mode_mvcc_pragma() -> ast::Stmt {
     }
 }
 
+/// A database that a connection attached. It counts as one connection of
+/// `db` until it is released or dropped.
 pub(crate) struct AttachedDatabase {
     pub(crate) db: Arc<Database>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sync_mode: SyncMode,
+    /// Set by [`Self::release`], so that the drop does not lower the count a
+    /// second time.
+    released: bool,
+}
+
+impl AttachedDatabase {
+    /// Lowers the connection count of the database, and checkpoints its WAL
+    /// when this was the last connection that used it. DETACH and close call
+    /// this. `auto_actions` is the connection's setting of automatic WAL actions.
+    pub(crate) fn release(&mut self, auto_actions: WalAutoActions) -> Result<()> {
+        turso_assert!(!self.released, "attached database released twice");
+        self.released = true;
+        self.db
+            .release_connection(&self.pager, auto_actions, self.sync_mode)
+    }
+}
+
+impl Drop for AttachedDatabase {
+    fn drop(&mut self) {
+        // Like the drop of a connection that was not closed, this does not
+        // checkpoint.
+        if !self.released {
+            self.db.n_connections.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The databases of a connection other than main and temp, by database id.
@@ -4140,22 +4167,24 @@ impl DatabaseCatalog {
 
     pub(crate) fn insert(&mut self, db: Arc<Database>, pager: Arc<Pager>) -> usize {
         let idx = self.allocate_index();
+        db.n_connections.fetch_add(1, Ordering::SeqCst);
         self.index_to_data.insert(
             idx,
             AttachedDatabase {
                 db,
                 pager,
                 sync_mode: SyncMode::Full,
+                released: false,
             },
         );
         idx
     }
 
-    pub(crate) fn remove(&mut self, index: usize) {
+    pub(crate) fn remove(&mut self, index: usize) -> Option<AttachedDatabase> {
         // Should be impossible to remove main or temp.
         turso_assert_greater_than_or_equal!(index, 2);
         self.deallocate_index(index);
-        self.index_to_data.remove(&index);
+        self.index_to_data.remove(&index)
     }
 
     #[inline(always)]

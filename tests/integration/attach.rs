@@ -639,6 +639,80 @@ fn test_fresh_mvcc_attach_rejects_custom_durable_storage_without_attached_backen
     Ok(())
 }
 
+/// SQLite checkpoints the WAL of a database into its file when the last
+/// connection that uses the database closes it, also when the database is
+/// attached.
+#[turso_macros::test]
+fn test_close_checkpoints_attached_database(_tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    let aux_path = db.path.with_extension("close_checkpoint_aux.db");
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    conn.execute("CREATE TABLE aux.t(x)")?;
+    conn.execute("INSERT INTO aux.t VALUES (1)")?;
+
+    conn.close()?;
+
+    assert_that!(read_database_file_alone(&aux_path)?).is_equal_to(vec![1]);
+    Ok(())
+}
+
+/// SQLite also checkpoints when the last connection that uses an attached
+/// database detaches it.
+#[turso_macros::test]
+fn test_detach_checkpoints_attached_database(_tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    let aux_path = db.path.with_extension("detach_checkpoint_aux.db");
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    conn.execute("CREATE TABLE aux.t(x)")?;
+    conn.execute("INSERT INTO aux.t VALUES (1)")?;
+
+    conn.execute("DETACH aux")?;
+
+    assert_that!(read_database_file_alone(&aux_path)?).is_equal_to(vec![1]);
+    Ok(())
+}
+
+/// Each connection that attaches a database counts as a user of it, so only
+/// the close of the last one checkpoints.
+#[turso_macros::test]
+fn test_close_checkpoints_attached_database_after_last_user(
+    _tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let first = db.connect_limbo();
+    let second = db.connect_limbo();
+    let aux_path = db.path.with_extension("last_user_checkpoint_aux.db");
+    first.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    second.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    first.execute("CREATE TABLE aux.t(x)")?;
+    first.execute("INSERT INTO aux.t VALUES (1)")?;
+
+    first.close()?;
+    assert_that!(std::fs::metadata(aux_path.with_extension("db-wal"))?.len())
+        .described_as("the second connection still uses aux, so its WAL keeps the frames")
+        .is_greater_than(0);
+
+    second.close()?;
+    assert_that!(read_database_file_alone(&aux_path)?).is_equal_to(vec![1]);
+    Ok(())
+}
+
+/// Copies the database file at `path` without its WAL, and returns the
+/// values of column `x` of table `t` that SQLite reads from the copy.
+fn read_database_file_alone(path: &Path) -> anyhow::Result<Vec<i64>> {
+    let copy_dir = TempDir::new()?;
+    let copy_path = copy_dir.path().join("copy.db");
+    std::fs::copy(path, &copy_path)?;
+    let sqlite = RusqliteConnection::open(&copy_path)?;
+    let mut stmt = sqlite.prepare("SELECT x FROM t")?;
+    let values = stmt
+        .query_map((), |row| row.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+    Ok(values)
+}
+
 #[turso_macros::test]
 fn test_attach_supports_generated_columns_on_reattach(_tmp_db: TempDatabase) -> anyhow::Result<()> {
     let db = attach_enabled_db(DatabaseOpts::new());

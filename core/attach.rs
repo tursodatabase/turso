@@ -692,7 +692,11 @@ impl Connection {
         // acquiring database_schemas.write() to maintain consistent lock
         // ordering (attached_databases before database_schemas).
         self.remove_qualifier(alias);
-        self.attached_databases.write().remove(database_id);
+        let mut attached = self
+            .attached_databases
+            .write()
+            .remove(database_id)
+            .expect("attached database should be in the catalog");
         self.clear_sequence_currvals_of_database(database_id);
 
         // Invalidate the cached schema for this database index so that a future
@@ -700,6 +704,6 @@ impl Connection {
         self.database_schemas.write().remove(&database_id);
         self.bump_prepare_context_generation();
 
-        Ok(())
+        attached.release(self.wal_auto_actions())
     }
 }

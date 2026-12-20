@@ -2549,8 +2549,16 @@ impl Connection {
         self.index_methods_on_transaction_rolled_back();
         self.clear_mvcc_log_meta();
 
-        self.db
-            .release_connection(&pager, self.wal_auto_actions(), self.get_sync_mode())
+        // Release every database even when one checkpoint fails, so that
+        // each count goes down.
+        let auto_actions = self.wal_auto_actions();
+        let mut result = self
+            .db
+            .release_connection(&pager, auto_actions, self.get_sync_mode());
+        for entry in self.attached_databases.write().index_to_data.values_mut() {
+            result = result.and(entry.release(auto_actions));
+        }
+        result
     }
 
     /// Disable every automatic WAL maintenance action for this connection
