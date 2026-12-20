@@ -596,7 +596,8 @@ impl VirtualTable for CatalogVTab {
     /// Uses equalities on the first columns of the key to read only the
     /// rows with these key values. `idx_num` is the number of key columns
     /// with an equality, and the arguments are their values in key order.
-    /// Without one, it uses an `=` on a scan key ([key_scan_info]).
+    /// If no key column has an equality, it uses an `=` on one of the scan keys
+    /// ([key_scan_info]).
     ///
     /// The constraints are not omitted: the cursor can return rows that do
     /// not match, for example when a value is text, and VDBE then compares
@@ -783,8 +784,8 @@ impl VirtualTableCursor for CatalogCursor {
                     Key::AnyRow => break,
                 }
             }
-            // A text or blob argument stops the lookup at the key columns before it.
-            // A key scan then reads all rows. Example: `oid = 'x'` in a statement of the SQLite dialect.
+            // If an argument is text or a blob, look up by the key columns before it only.
+            // A key scan then reads all rows. Example: `oid = 'x'` written in the SQLite dialect.
             let (query, columns) = if values.len() == columns.len() {
                 (query, columns)
             } else {

@@ -719,9 +719,10 @@ impl VirtualTableCursor for BuiltinCatalogCursor {
     }
 }
 
-/// Returns the integer columns that lead an index of the catalog `oid` in pg_index, as
-/// positions in the visible columns of `schema`. A scan skips rows on an `=` with one of them.
-/// Example: `pg_attribute_relid_attnum_index` makes `attrelid` one. A view has none.
+/// Returns the positions of the integer columns that are the first column of an index on the
+/// catalog `oid`. A scan can skip rows by an `=` on one of them.
+/// Example: `pg_attribute` has an index on `(attrelid, attnum)`, so `attrelid` is one.
+/// A view has none.
 pub(crate) fn key_columns(oid: Option<i64>, schema: &str, inputs: &[ColumnInput]) -> Arc<[usize]> {
     let Some(oid) = oid else {
         return Arc::new([]);
@@ -749,9 +750,10 @@ pub(crate) fn key_columns(oid: Option<i64>, schema: &str, inputs: &[ColumnInput]
     keys.into()
 }
 
-/// Plans a scan that skips rows on the first usable `=` on a column of `keys`.
-/// `idx_num` is `-(column + 1)` and the other operand is the one argument. The prefix plans
-/// of the stored overlays use 0 and up. The term is not omitted, so core tests each row.
+/// Plans a scan that skips rows by the first usable `=` on a column of `keys`.
+/// `idx_num` is `-(column + 1)`, and the scan gets the other side of the `=` as its one
+/// argument. Lookups by key prefix use `idx_num` 0 and up. Core still checks the `=` on
+/// each row.
 pub(crate) fn key_scan_info(
     keys: &[usize],
     constraints: &[ConstraintInfo],
@@ -804,9 +806,9 @@ impl KeyFilter {
         })
     }
 
-    /// False only when the term cannot be true for `row`. Core tests the rows that it keeps.
-    /// The typer gives a scan a typed `=` only for a btree equality (`key_search`), which is
-    /// true for two integers only when they are equal.
+    /// Returns false only if `row` cannot match. Core checks the rows that this keeps.
+    /// The `=` of a typed statement is a btree equality here (`key_search`), so two integers
+    /// match only if they are equal.
     /// Example: `a.attrelid = c.oid` skips the pg_attribute rows of the other tables.
     pub(crate) fn may_match(&self, row: &[Value]) -> bool {
         let value = match self.key {

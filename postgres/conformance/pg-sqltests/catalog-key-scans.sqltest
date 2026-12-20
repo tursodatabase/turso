@@ -1,9 +1,9 @@
-# A scan of a catalog skips the rows that a term `=` on the first key
-# column of a catalog index cannot accept, such as pg_attribute.attrelid
-# or pg_class.oid. These tests compare an oid, a reg* value, an int8, an
-# int2, a text cast, NULL and an oid that no object has, on both sides of
-# a join and in correlated subqueries. A scan that skipped too many rows
-# would give lower counts.
+# A catalog scan with `=` on the first column of one of the catalog's
+# indexes, such as pg_attribute.attrelid or pg_class.oid, skips the rows
+# that cannot match. These tests compare such a column with an oid, a reg*
+# value, an int8, an int2, a text cast, NULL and an oid that no object has,
+# on both sides of a join and in correlated subqueries. A scan that skipped
+# too many rows would give lower counts.
 
 @database :memory:
 
