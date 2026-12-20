@@ -13,7 +13,7 @@ use turso_pg_catalog::errcodes;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     format_type_be, get_array_type, get_base_type, is_preferred_type, ANYOID, RECORDOID, TEXTOID,
-    UNKNOWNOID,
+    TYPCATEGORY_INVALID, UNKNOWNOID,
 };
 use crate::functions::regproc::FUNC_MAX_ARGS;
 use crate::functions::ruleutils::{

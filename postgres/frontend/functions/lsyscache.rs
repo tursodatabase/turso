@@ -46,19 +46,19 @@ pub(crate) const BOOLOID: Oid = 16;
 const BYTEAOID: Oid = 17;
 pub(crate) const NAMEOID: Oid = 19;
 pub(crate) const INT8OID: Oid = 20;
-pub(crate) const INT2OID: Oid = 21;
+pub(super) const INT2OID: Oid = 21;
 pub(crate) const INT2VECTOROID: Oid = 22;
 pub(crate) const INT4OID: Oid = 23;
 pub(crate) const TEXTOID: Oid = 25;
 pub(super) const OIDOID: Oid = 26;
 pub(crate) const OIDVECTOROID: Oid = 30;
-pub(crate) const JSONOID: Oid = 114;
-pub(crate) const FLOAT4OID: Oid = 700;
-pub(crate) const FLOAT8OID: Oid = 701;
+pub(super) const JSONOID: Oid = 114;
+pub(super) const FLOAT4OID: Oid = 700;
+pub(super) const FLOAT8OID: Oid = 701;
 pub(crate) const UNKNOWNOID: Oid = 705;
 pub(crate) const TEXTARRAYOID: Oid = 1009;
-pub(crate) const BPCHAROID: Oid = 1042;
-pub(crate) const VARCHAROID: Oid = 1043;
+const BPCHAROID: Oid = 1042;
+const VARCHAROID: Oid = 1043;
 pub(crate) const DATEOID: Oid = 1082;
 pub(crate) const TIMEOID: Oid = 1083;
 pub(crate) const TIMESTAMPOID: Oid = 1114;
@@ -66,7 +66,7 @@ pub(crate) const TIMESTAMPTZOID: Oid = 1184;
 pub(crate) const INTERVALOID: Oid = 1186;
 pub(crate) const TIMETZOID: Oid = 1266;
 pub(crate) const BITOID: Oid = 1560;
-pub(crate) const VARBITOID: Oid = 1562;
+const VARBITOID: Oid = 1562;
 pub(crate) const NUMERICOID: Oid = 1700;
 pub(crate) const RECORDOID: Oid = 2249;
 pub(crate) const CSTRINGOID: Oid = 2275;
@@ -95,7 +95,7 @@ pub(crate) const TYPTYPE_RANGE: char = 'r';
 
 /// `pg_type.typstorage` of a type that is never compressed or moved out of
 /// line (`TYPSTORAGE_PLAIN`).
-pub(crate) const TYPSTORAGE_PLAIN: char = 'p';
+const TYPSTORAGE_PLAIN: char = 'p';
 
 /// No category (`pg_type.typcategory`): the start value of a search.
 pub(crate) const TYPCATEGORY_INVALID: char = '\0';
@@ -122,18 +122,18 @@ const HASHEXTENDED_PROC: i16 = 2;
 // The operators and functions that `typcache.c` names
 // (`catalog/pg_operator_d.h`, `utils/fmgroids.h`).
 pub(crate) const ARRAY_EQ_OP: Oid = 1070;
-pub(crate) const ARRAY_LT_OP: Oid = 1072;
-pub(crate) const ARRAY_GT_OP: Oid = 1073;
+pub(super) const ARRAY_LT_OP: Oid = 1072;
+pub(super) const ARRAY_GT_OP: Oid = 1073;
 pub(crate) const RECORD_EQ_OP: Oid = 2988;
-pub(crate) const RECORD_LT_OP: Oid = 2990;
-pub(crate) const RECORD_GT_OP: Oid = 2991;
-pub(crate) const F_BTARRAYCMP: Oid = 382;
-pub(crate) const F_BTRECORDCMP: Oid = 2987;
+const RECORD_LT_OP: Oid = 2990;
+const RECORD_GT_OP: Oid = 2991;
+const F_BTARRAYCMP: Oid = 382;
+const F_BTRECORDCMP: Oid = 2987;
 pub(crate) const F_HASH_ARRAY: Oid = 626;
 const F_HASH_ARRAY_EXTENDED: Oid = 782;
-pub(crate) const F_HASH_RANGE: Oid = 3902;
+const F_HASH_RANGE: Oid = 3902;
 const F_HASH_RANGE_EXTENDED: Oid = 3417;
-pub(crate) const F_HASH_MULTIRANGE: Oid = 4278;
+const F_HASH_MULTIRANGE: Oid = 4278;
 const F_HASH_MULTIRANGE_EXTENDED: Oid = 4279;
 pub(crate) const F_HASH_RECORD: Oid = 6192;
 const F_HASH_RECORD_EXTENDED: Oid = 6193;
@@ -642,11 +642,7 @@ pub(crate) fn is_preferred_type(
 
 /// `IsBinaryCoercible` of `parse_coerce.c`: whether a value of the type
 /// `srctype` is a value of the type `targettype` with no conversion.
-pub(crate) fn is_binary_coercible(
-    session: &dyn TypeLookup,
-    srctype: Oid,
-    targettype: Oid,
-) -> Result<bool> {
+fn is_binary_coercible(session: &dyn TypeLookup, srctype: Oid, targettype: Oid) -> Result<bool> {
     if srctype == targettype {
         return Ok(true);
     }
@@ -1154,7 +1150,7 @@ pub(crate) fn quote_qualified_identifier(qualifier: Option<&str>, ident: &str) -
 }
 
 /// The element type of a true array type, or `InvalidOid`.
-pub(crate) fn true_array_element(row: &TypeRow) -> Oid {
+fn true_array_element(row: &TypeRow) -> Oid {
     if is_true_array_type(row) {
         row.typelem
     } else {

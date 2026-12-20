@@ -20,8 +20,6 @@ pub(super) const F_RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
 
 /// `pg_type.typcategory` of the string types.
 pub(super) const TYPCATEGORY_STRING: char = 'S';
-/// No category: the start value of a search.
-pub(super) const TYPCATEGORY_INVALID: char = '\0';
 
 pub(super) const AGGKIND_NORMAL: char = 'n';
 pub(super) const AGGKIND_ORDERED_SET: char = 'o';
