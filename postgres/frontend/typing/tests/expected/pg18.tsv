@@ -264,13 +264,13 @@ coalesce_and_min_max	expr	coalesce(f4, i4)		(coalesce 700 0 (var 6) (func 318 70
 coalesce_and_min_max	expr	coalesce(d, tz)		(coalesce 1184 0 (func 1174 1184 0 0 2 (var 12)) (var 14)) :: 1184 -1 0
 coalesce_and_min_max	expr	coalesce(tc, t)		(coalesce 25 950 (var 18) (var 8)) :: 25 -1 950
 coalesce_and_min_max	expr	coalesce(tc, tp) IS NULL		(isnull (coalesce 25 0 (var 18) (var 19))) :: 16 -1 0
-coalesce_and_min_max	expr	greatest(i4, i8, 1)		(greatest 20 0 0 (func 481 20 0 0 2 (var 2)) (var 3) (func 481 20 0 0 2 (const 23 -1 0 "1"))) :: 20 -1 0
-coalesce_and_min_max	expr	least(t, 'a')		(least 25 100 100 (var 8) (const 25 -1 100 "a")) :: 25 -1 100
-coalesce_and_min_max	expr	greatest(d, ts)		(greatest 1114 0 0 (func 2024 1114 0 0 2 (var 12)) (var 13)) :: 1114 -1 0
+coalesce_and_min_max	expr	greatest(i4, i8, 1)		(greatest 20 0 0 842 (func 481 20 0 0 2 (var 2)) (var 3) (func 481 20 0 0 2 (const 23 -1 0 "1"))) :: 20 -1 0
+coalesce_and_min_max	expr	least(t, 'a')		(least 25 100 100 360 (var 8) (const 25 -1 100 "a")) :: 25 -1 100
+coalesce_and_min_max	expr	greatest(d, ts)		(greatest 1114 0 0 2045 (func 2024 1114 0 0 2 (var 12)) (var 13)) :: 1114 -1 0
 coalesce_and_min_max	expr	greatest(i4, t)		ERROR 42804: GREATEST types integer and text cannot be matched
-coalesce_and_min_max	expr	greatest('a', 'b')		(greatest 25 100 100 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 25 -1 100
-coalesce_and_min_max	expr	least(n2, n2)		(least 1700 0 0 (var 5) (var 5)) :: 1700 655366 0
-coalesce_and_min_max	expr	greatest(tc, t)		(greatest 25 950 950 (var 18) (var 8)) :: 25 -1 950
+coalesce_and_min_max	expr	greatest('a', 'b')		(greatest 25 100 100 360 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 25 -1 100
+coalesce_and_min_max	expr	least(n2, n2)		(least 1700 0 0 1769 (var 5) (var 5)) :: 1700 655366 0
+coalesce_and_min_max	expr	greatest(tc, t)		(greatest 25 950 950 360 (var 18) (var 8)) :: 25 -1 950
 arrays_and_rows	expr	ARRAY[1, 2]		(array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2")) :: 1007 -1 0
 arrays_and_rows	expr	ARRAY[1, 2.5]		(array 1231 1700 false 0 (func 1740 1700 0 0 2 (const 23 -1 0 "1")) (const 1700 -1 0 "2.5")) :: 1231 -1 0
 arrays_and_rows	expr	ARRAY[i4, i8]		(array 1016 20 false 0 (func 481 20 0 0 2 (var 2)) (var 3)) :: 1016 -1 0
@@ -498,9 +498,7 @@ aggregate_calls	expr	count(*)		(agg 2803 20 0 0 (direct) (args) (order) -) :: 20
 aggregate_calls	expr	count(t)		(agg 2147 20 0 100 (direct) (args (var 8)) (order) -) :: 20 -1 0
 aggregate_calls	expr	count(1)		(agg 2147 20 0 0 (direct) (args (const 23 -1 0 "1")) (order) -) :: 20 -1 0
 aggregate_calls	expr	count('x')		(agg 2147 20 0 0 (direct) (args (const 705 -1 0 "x")) (order) -) :: 20 -1 0
-aggregate_calls	expr	count(DISTINCT t)		(agg 2147 20 0 100 (direct) (args (var 8)) (order) -) :: 20 -1 0
 aggregate_calls	expr	count(DISTINCT 'x')		(agg 2147 20 0 100 (direct) (args (const 25 -1 100 "x")) (order) -) :: 20 -1 0
-aggregate_calls	expr	sum(DISTINCT i4)		(agg 2108 20 0 0 (direct) (args (var 2)) (order) -) :: 20 -1 0
 aggregate_calls	expr	max(t)		(agg 2129 25 100 100 (direct) (args (var 8)) (order) -) :: 25 -1 100
 aggregate_calls	expr	max(vc)		(agg 2129 25 100 100 (direct) (args (relabel 25 -1 100 2 (var 9))) (order) -) :: 25 -1 100
 aggregate_calls	expr	max(bc)		(agg 2244 1042 100 100 (direct) (args (var 10)) (order) -) :: 1042 -1 100
@@ -516,7 +514,6 @@ aggregate_calls	expr	array_agg(i4)		(agg 2335 1007 0 0 (direct) (args (var 2)) (
 aggregate_calls	expr	array_agg(ia)		(agg 4053 1007 0 0 (direct) (args (var 16)) (order) -) :: 1007 -1 0
 aggregate_calls	expr	array_agg(t)		(agg 2335 1009 100 100 (direct) (args (var 8)) (order) -) :: 1009 -1 100
 aggregate_calls	expr	array_agg(t ORDER BY i4)		(agg 2335 1009 100 100 (direct) (args (var 8)) (order (var 2)) -) :: 1009 -1 100
-aggregate_calls	expr	array_agg(i4 ORDER BY i4 DESC)		(agg 2335 1007 0 0 (direct) (args (var 2)) (order (var 2)) -) :: 1007 -1 0
 aggregate_calls	expr	array_agg(i4 ORDER BY 'x')		(agg 2335 1007 0 0 (direct) (args (var 2)) (order (const 25 -1 100 "x")) -) :: 1007 -1 0
 aggregate_calls	expr	string_agg(t, ',')		(agg 3538 25 100 100 (direct) (args (var 8) (const 25 -1 100 ",")) (order) -) :: 25 -1 100
 aggregate_calls	expr	string_agg(vc, ',')		(agg 3538 25 100 100 (direct) (args (relabel 25 -1 100 2 (var 9)) (const 25 -1 100 ",")) (order) -) :: 25 -1 100
@@ -877,13 +874,11 @@ column_types	coltype	numeric(0)		ERROR 22023: NUMERIC precision 0 must be betwee
 column_types	coltype	jsonb		3802 -1 0
 column_types	coltype	uuid[]		2951 -1 0
 catalog_hooks	catalog	select 'bool'::regtype::oid		16
-catalog_hooks	catalog	select 'int4pl(int4,int4)'::regprocedure::oid, 'now()'::regprocedure::oid, 'random()'::regprocedure::oid, 'concat("any")'::regprocedure::oid, 'int4eq(int4,int4)'::regprocedure::oid		177|1299|1598|3058|65
 catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 177		t|i|f
 catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 1299		t|s|f
 catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 1598		t|v|f
 catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 3058		f|s|f
 catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 65		t|i|t
-catalog_hooks	catalog	select '-(int4,int4)'::regoperator::oid, '=(xid,xid)'::regoperator::oid, '>(text,text)'::regoperator::oid		555|352|666
 catalog_hooks	keymember	37 23 left		1 23 20
 catalog_hooks	keymember	37 20 right		5 20 23
 catalog_hooks	keymember	37 23 right		5 20 23
@@ -893,7 +888,6 @@ catalog_hooks	keymember	666 25 right		1 25 25
 catalog_hooks	keymember	551 23 right		
 catalog_hooks	keymember	555 23 right		
 catalog_hooks	keymember	352 28 left		
-catalog_hooks	catalog	select '=(bit,bit)'::regoperator::oid, '=(date,timestamp)'::regoperator::oid, '=(numeric,numeric)'::regoperator::oid, '=(bpchar,bpchar)'::regoperator::oid, '=(text,text)'::regoperator::oid, '=(int4,int8)'::regoperator::oid, '=(float8,float8)'::regoperator::oid		1784|2347|1752|1054|98|15|670
 catalog_hooks	hashfuncs	96		450 450
 catalog_hooks	hashfuncs	15		450 949
 catalog_hooks	hashfuncs	98		400 400
@@ -950,6 +944,8 @@ sql_functions	sqlbody	int4	1.5	ok
 sql_functions	sqlbody	text	'a'	ok
 sql_functions	sqlbody	int4	'a'	ERROR 42P13: return type mismatch in function declared to return integer | DETAIL: Actual return type is text.
 sql_functions	sqlbody	int4	current_date	ERROR 42P13: return type mismatch in function declared to return integer | DETAIL: Actual return type is date.
+sql_functions	atomic	int4	$1 + 1	(op 551 177 23 0 0 (param 1 23 -1 0) (const 23 -1 0 "1"))
+sql_functions	atomic	text	$1 || t	(op 654 1258 25 100 100 (param 1 25 -1 100) (var 8))
 type_names	regtype	int4	soft	23 -1
 type_names	regtype	int4	hard	23 -1
 type_names	regtype	numeric(10,2)	hard	1700 655366

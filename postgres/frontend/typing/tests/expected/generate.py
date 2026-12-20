@@ -36,7 +36,7 @@ create table t (
 # The kinds that take a second SQL text, and the methods of T that run no case.
 TWO_TEXTS = {
     "default", "prepared", "insert", "insertparam", "recursive", "funcdefaults", "fkey",
-    "funcsig", "regtype", "sqlbody",
+    "funcsig", "regtype", "sqlbody", "atomic",
 }
 ONE_TEXT = {
     "expr", "cond", "limit", "query", "prepare", "sublink", "orderby", "groupby", "coltype",
@@ -170,8 +170,11 @@ class Renderer:
 
     def __init__(self):
         self.constants = []
+        self.compare_types = []
 
     def finish(self, dsn, text):
+        for index, type_oid in enumerate(self.compare_types):
+            text = text.replace(f"\1{index}\1", default_btree_compare(dsn, type_oid))
         if not self.constants:
             return text
         selects = [f"select pg_temp.const_text('{node.replace(chr(39), chr(39) * 2)}')" for node in self.constants]
@@ -287,9 +290,13 @@ class Renderer:
         if tag == "COALESCEEXPR":
             return f"(coalesce {node['coalescetype']} {node['coalescecollid']}{self.render_list(node['args'])})"
         if tag == "MINMAXEXPR":
+            # MinMaxExpr holds no comparison function. The executor calls btree support
+            # function 1 of the type's default operator class, which `finish` looks up.
             name = "greatest" if node["op"] == "0" else "least"
+            compare = f"\1{len(self.compare_types)}\1"
+            self.compare_types.append(node["minmaxtype"])
             return (
-                f"({name} {node['minmaxtype']} {node['minmaxcollid']} {node['inputcollid']}"
+                f"({name} {node['minmaxtype']} {node['minmaxcollid']} {node['inputcollid']} {compare}"
                 f"{self.render_list(node['args'])})"
             )
         if tag == "SQLVALUEFUNCTION":
@@ -314,6 +321,26 @@ class Renderer:
                 f"(args{self.render_list(args)}) (order{self.render_list(order)}) {filter_})"
             )
         raise SystemExit(f"no rendering for node {tag}")
+
+
+def default_btree_compare(dsn, type_oid):
+    """Btree support function 1 of the default operator class of `type_oid`. An index with no
+    operator class gets the default one (GetDefaultOpClass), so the server chooses it."""
+    out, err = psql(
+        dsn,
+        "begin",
+        f"do $$ begin execute format('create temp table k (x %s)', format_type({type_oid}, null)); end $$",
+        "create index k_x on k (x)",
+        "select ap.amproc::oid from pg_index i"
+        " join pg_opclass oc on oc.oid = i.indclass[0]"
+        " join pg_amproc ap on ap.amprocfamily = oc.opcfamily and ap.amproclefttype = oc.opcintype"
+        " and ap.amprocrighttype = oc.opcintype and ap.amprocnum = 1"
+        " where i.indexrelid = 'k_x'::regclass",
+        "rollback",
+    )
+    if err.strip() or not out.strip():
+        raise SystemExit(f"no btree comparison for type {type_oid}:\n{err}")
+    return out.strip()
 
 
 def query_tree(dsn, create):
@@ -590,6 +617,19 @@ def run_case_with(dsn, renderer, kind, sql, sql2):  # noqa: C901
             "rollback",
         )
         return error_of(err) if err.strip() else "ok"
+    if kind == "atomic":
+        # A procedure with parameters of the types `sql` whose body selects `sql2` from t.
+        out, err = psql(
+            dsn,
+            "begin",
+            f"create procedure p({sql}) begin atomic select {sql2} from t; end",
+            "select prosqlbody from pg_proc where proname = 'p' and pronamespace = 'public'::regnamespace",
+            "rollback",
+        )
+        if err.strip():
+            return error_of(err)
+        query = Reader(out.strip()).value()[0][0]
+        return render(query["targetList"][0]["expr"])
     if kind == "sqlbody":
         # A function that returns `sql` and whose body is `SELECT sql2`.
         _, err = psql(

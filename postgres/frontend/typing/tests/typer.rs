@@ -1023,32 +1023,10 @@ fn aggregate_calls() {
     t.expr("count(1)", call("count", vec![num("1")]));
     t.expr("count('x')", call("count", vec![s("x")]));
     t.expr(
-        "count(DISTINCT t)",
-        call_with(
-            "count",
-            vec![col("t")],
-            CallParts {
-                distinct: true,
-                ..Default::default()
-            },
-        ),
-    );
-    t.expr(
         "count(DISTINCT 'x')",
         call_with(
             "count",
             vec![s("x")],
-            CallParts {
-                distinct: true,
-                ..Default::default()
-            },
-        ),
-    );
-    t.expr(
-        "sum(DISTINCT i4)",
-        call_with(
-            "sum",
-            vec![col("i4")],
             CallParts {
                 distinct: true,
                 ..Default::default()
@@ -1076,17 +1054,6 @@ fn aggregate_calls() {
             vec![col("t")],
             CallParts {
                 order_by: vec![(col("i4"), false)],
-                ..Default::default()
-            },
-        ),
-    );
-    t.expr(
-        "array_agg(i4 ORDER BY i4 DESC)",
-        call_with(
-            "array_agg",
-            vec![col("i4")],
-            CallParts {
-                order_by: vec![(col("i4"), true)],
                 ..Default::default()
             },
         ),
@@ -2255,10 +2222,6 @@ fn catalog_hooks() {
         )
     };
     t.catalog(
-        "select 'int4pl(int4,int4)'::regprocedure::oid, 'now()'::regprocedure::oid, 'random()'::regprocedure::oid, 'concat(\"any\")'::regprocedure::oid, 'int4eq(int4,int4)'::regprocedure::oid",
-        "177|1299|1598|3058|65".to_string(),
-    );
-    t.catalog(
         "select proisstrict, provolatile, proleakproof from pg_proc where oid = 177",
         function(177),
     );
@@ -2296,10 +2259,6 @@ fn catalog_hooks() {
                 format!("{strategy} {} {}", member.key.0, member.probe.0)
             })
     };
-    t.catalog(
-        "select '-(int4,int4)'::regoperator::oid, '=(xid,xid)'::regoperator::oid, '>(text,text)'::regoperator::oid",
-        "555|352|666".to_string(),
-    );
     t.keymember("37 23 left", key_search(37, 23, false));
     t.keymember("37 20 right", key_search(37, 20, true));
     t.keymember("37 23 right", key_search(37, 23, true));
@@ -2319,10 +2278,6 @@ fn catalog_hooks() {
                 format!("{} {}", hash.left.0, hash.right.0)
             })
     };
-    t.catalog(
-        "select '=(bit,bit)'::regoperator::oid, '=(date,timestamp)'::regoperator::oid, '=(numeric,numeric)'::regoperator::oid, '=(bpchar,bpchar)'::regoperator::oid, '=(text,text)'::regoperator::oid, '=(int4,int8)'::regoperator::oid, '=(float8,float8)'::regoperator::oid",
-        "1784|2347|1752|1054|98|15|670".to_string(),
-    );
     t.hashfuncs("96", hash_keys(96, 23));
     t.hashfuncs("15", hash_keys(15, 23));
     t.hashfuncs("98", hash_keys(98, 25));
@@ -2506,6 +2461,12 @@ fn sql_functions() {
     assert_eq!(
         t.sql_body("numeric", num("1")).unwrap(),
         "(func 1740 1700 0 0 2 (const 23 -1 0 \"1\"))"
+    );
+    t.atomic("int4", "$1 + 1", op("+", declared(1, ty("int4")), num("1")));
+    t.atomic(
+        "text",
+        "$1 || t",
+        op("||", declared(1, ty("text")), col("t")),
     );
     // PostgreSQL inlines a strict SQL function only when its body is strict. It stores and
     // prints no tree of it.

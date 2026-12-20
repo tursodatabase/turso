@@ -4,7 +4,7 @@
 //! order. The harness prints what the hooks return and compares it with PostgreSQL's answer for
 //! the same SQL in `expected/pg18.tsv`, which `expected/generate.py` writes from a live server.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -890,16 +890,17 @@ fn render_typed(node: &Typed) -> String {
         Typed::MinMax {
             greatest,
             ty,
+            compare,
             args,
             collation,
             input_collation,
-            ..
         } => format!(
-            "({} {} {} {}{})",
+            "({} {} {} {} {}{})",
             if *greatest { "greatest" } else { "least" },
             ty.0,
             collation.0,
             input_collation.0,
+            compare.0,
             render_list(args)
         ),
         Typed::BooleanTest { arg, test } => format!("(booltest {test:?} {})", render(arg)),
@@ -983,6 +984,8 @@ pub(super) struct T {
     expected: HashMap<Key, String>,
     compared: RefCell<HashSet<Key>>,
     failures: RefCell<Vec<String>>,
+    /// Whether [T::done] ran. A test that forgets it fails in `drop`.
+    done: Cell<bool>,
 }
 
 impl T {
@@ -991,13 +994,27 @@ impl T {
     pub(super) fn new(group: &'static str) -> Self {
         let mut expected = HashMap::new();
         let mut columns = None;
+        let mut version = None;
+        // The names of the tests, so that a line of a test that does not exist fails.
+        let sources = [
+            include_str!("../typer.rs"),
+            include_str!("../foreign_keys.rs"),
+        ];
         for line in include_str!("../expected/pg18.tsv").lines() {
             let fields: Vec<&str> = line.splitn(5, '\t').collect();
             let [line_group, kind, sql, sql2, result] = fields[..] else {
                 panic!("a line of pg18.tsv has five fields: {line}");
             };
-            if line_group.is_empty() && kind == "columns" {
-                columns = Some(result.to_string());
+            match (line_group, kind) {
+                ("", "columns") => columns = Some(result.to_string()),
+                ("", "version") => version = Some(result.to_string()),
+                ("", _) => panic!("pg18.tsv has an unknown line: {line}"),
+                _ => assert!(
+                    sources
+                        .iter()
+                        .any(|source| source.contains(&format!("T::new(\"{line_group}\")"))),
+                    "pg18.tsv has a case of the test {line_group}, which does not exist: {line}"
+                ),
             }
             if line_group == group {
                 let key = (kind.to_string(), sql.to_string(), sql2.to_string());
@@ -1007,6 +1024,12 @@ impl T {
                 );
             }
         }
+        assert!(
+            version
+                .as_deref()
+                .is_some_and(|version| version.starts_with("18.")),
+            "pg18.tsv comes from PostgreSQL 18, not {version:?}"
+        );
         let wanted: Vec<String> = COLUMNS
             .iter()
             .map(|(name, ty, modifier, collation)| format!("{name} {ty} {modifier} {collation}"))
@@ -1022,6 +1045,7 @@ impl T {
             expected,
             compared: RefCell::default(),
             failures: RefCell::default(),
+            done: Cell::new(false),
         }
     }
 
@@ -1085,6 +1109,19 @@ impl T {
         self.failures.borrow_mut().push(message);
     }
 
+    /// `CREATE PROCEDURE p(params) BEGIN ATOMIC SELECT sql FROM t; END`: the typed tree of
+    /// `sql`, whose `$n` are the procedure's parameters.
+    pub(super) fn atomic(&self, params: &str, sql: &str, mut expr: Expr) {
+        let mut typer = self.typer.statement();
+        let result = (|| {
+            bind(&mut typer, &mut expr, &CX)?;
+            typer.finish_expr(&mut expr, ExprClauseKind::Result, &CX)?;
+            typer.finish_result_list(&mut [&mut expr], ResultListUse::Query, &CX)?;
+            Ok(render(&expr))
+        })();
+        self.compare("atomic", params, sql, result);
+    }
+
     /// `SELECT 1 FROM t WHERE sql`: the typed tree of the condition.
     pub(super) fn cond(&self, sql: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
@@ -1145,7 +1182,8 @@ impl T {
                 }
                 [UnifyKind::JoinUsing] => {
                     // PostgreSQL types the equality of the two columns before it merges them, so
-                    // the equality's error comes first. Core at #13887 merges them first.
+                    // the equality's error comes first. Core's typed_using_equality at #13887 does
+                    // the same.
                     let mut equality = op("=", inputs[0].clone(), inputs[1].clone());
                     typer.type_node(&mut equality, &CX)?;
                     let (left, right) = inputs.split_at_mut(1);
@@ -1618,8 +1656,9 @@ impl T {
     /// Fails the test when a case differs from PostgreSQL, or when `expected/pg18.tsv` has a
     /// case of this test that the test did not run.
     pub(super) fn done(self) {
-        let mut failures = self.failures.into_inner();
-        let compared = self.compared.into_inner();
+        self.done.set(true);
+        let mut failures = self.failures.take();
+        let compared = self.compared.take();
         let mut stale: Vec<String> = self
             .expected
             .keys()
@@ -1639,6 +1678,19 @@ impl T {
             failures.len(),
             failures.join("\n\n")
         );
+    }
+}
+
+impl Drop for T {
+    fn drop(&mut self) {
+        // A test that panics already fails, and a second panic would abort.
+        if !std::thread::panicking() {
+            assert!(
+                self.done.get(),
+                "the test {} does not call T::done",
+                self.group
+            );
+        }
     }
 }
 
