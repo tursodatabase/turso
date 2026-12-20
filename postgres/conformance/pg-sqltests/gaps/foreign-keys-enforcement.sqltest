@@ -735,6 +735,55 @@ test fk-self-reference-on-delete-restrict-blocks-delete-of-referenced-row {
 @sqlstate 23001
 expect error {}
 
+# PostgreSQL deletes all rows of the statement before it runs the RI
+# triggers, row by row in the order in which the plan visits the rows, and
+# the triggers of one row in the order in which the keys were created. The
+# RESTRICT key comes first here, but the CASCADE of the first row (6) deletes
+# the child row before the RESTRICT check of the second row (5), so
+# PostgreSQL succeeds. tursopg checks the RESTRICT key of each row before it
+# deletes the row, and deletes 5 first. The differential fuzzer's KnownGap
+# TursopgChecksRestrictFirst avoids this: no RESTRICT key shares its child
+# table, parent table and event with a key that has an action.
+@compat-gap "syntax:foreign-key"
+test fk-on-delete-restrict-before-a-cascade-key-of-a-later-row {
+    CREATE TABLE p (id bigint PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, r bigint REFERENCES p (id) ON DELETE RESTRICT, k bigint REFERENCES p (id) ON DELETE CASCADE);
+    INSERT INTO p VALUES (6), (5);
+    INSERT INTO c VALUES (1, 5, 6);
+    DELETE FROM p;
+    SELECT count(*) FROM p;
+}
+expect {
+    0
+}
+@sqlstate 23001
+expect @tursopg error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_r_fkey" on table "c"
+}
+
+# The same order with a SET DEFAULT key (seed 3889798853924867031): the
+# action of the first row writes a default that no parent row has, but
+# PostgreSQL checks that write at the end of its trigger queue, after the
+# RESTRICT check of the second row fails. tursopg runs the action of the
+# first row before it goes to the second row, and fails on the default. The
+# differential fuzzer's KnownGap TursopgChecksRestrictFirst avoids this.
+@compat-gap "syntax:foreign-key"
+test fk-on-delete-restrict-before-a-set-default-key-of-an-earlier-row {
+    CREATE TABLE p (id bigint PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, r bigint REFERENCES p (id) ON DELETE RESTRICT, d bigint DEFAULT 99 REFERENCES p (id) ON DELETE SET DEFAULT);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1, 2, 1);
+    DELETE FROM p;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_r_fkey" on table "c"
+}
+@sqlstate 23503
+expect @tursopg error {
+    insert or update on table "c" violates foreign key constraint "c_d_fkey"
+}
+
 # When one row breaks a unique constraint and a foreign key, PostgreSQL
 # reports the unique constraint, because it inserts the index entries
 # before the foreign key triggers run.

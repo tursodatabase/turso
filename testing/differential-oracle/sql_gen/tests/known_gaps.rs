@@ -350,8 +350,16 @@ fn children_hold_every_parent_value_while_the_gap_is_avoided() {
     assert!(narrow_children(AvoidedGaps::none()).0 > 0);
 }
 
+/// Whether a foreign key action changes or deletes the child rows.
+fn changes_children(action: Option<FkAction>) -> bool {
+    matches!(
+        action,
+        Some(FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault)
+    )
+}
+
 #[test]
-fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
+fn no_restrict_key_shares_its_parent_with_an_action_while_the_gap_is_avoided() {
     let schema = SchemaBuilder::new()
         .table(Table::new(
             "p",
@@ -361,13 +369,7 @@ fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
             ],
         ))
         .build();
-    let changes_children = |action: Option<FkAction>| {
-        matches!(
-            action,
-            Some(FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault)
-        )
-    };
-    let late_restricts = |avoided| {
+    let paired_restricts = |avoided| {
         let mut policy = postgres_foreign_keys(avoided);
         policy.foreign_key_config.column_constraint_probability = 0.5;
         policy.foreign_key_config.max_per_table = 3;
@@ -378,7 +380,8 @@ fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
             KnownGap::TursopgChecksRestrictFirst,
             generate_create_table,
         );
-        let late = created_tables(&statements)
+        // Keys before and after the RESTRICT key count alike.
+        let paired = created_tables(&statements)
             .filter(|create| {
                 let keys = foreign_keys(create);
                 keys.iter().enumerate().any(|(index, key)| {
@@ -386,22 +389,80 @@ fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
                     events.iter().enumerate().any(|(event, action)| {
                         *action == Some(FkAction::Restrict)
                             && (key.parent_table == create.table
-                                || keys[..index].iter().any(|earlier| {
-                                    earlier.parent_table == key.parent_table
+                                || keys.iter().enumerate().any(|(other_index, other)| {
+                                    other_index != index
+                                        && other.parent_table == key.parent_table
                                         && changes_children(
-                                            [earlier.on_delete, earlier.on_update][event],
+                                            [other.on_delete, other.on_update][event],
                                         )
                                 }))
                     })
                 })
             })
             .count();
-        (late, count)
+        (paired, count)
     };
-    let (late, count) = late_restricts(AvoidedGaps::all());
-    assert_eq!(late, 0);
+    let (paired, count) = paired_restricts(AvoidedGaps::all());
+    assert_eq!(paired, 0);
     assert!(count > 0);
-    assert!(late_restricts(AvoidedGaps::none()).0 > 0);
+    assert!(paired_restricts(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_restrict_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoided() {
+    // A DELETE of `p` cascades to `b`, so it can also delete the rows of a
+    // table with an ON DELETE CASCADE key to `b`.
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "p",
+            vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+        ))
+        .table(
+            Table::new(
+                "b",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("pid", DataType::Integer),
+                ],
+            )
+            .with_foreign_key(ForeignKey {
+                columns: vec!["pid".to_string()],
+                parent_database: None,
+                parent_table: "p".to_string(),
+                parent_columns: vec!["id".to_string()],
+                on_delete: FkAction::Cascade,
+                on_update: FkAction::NoAction,
+                deferred: false,
+            }),
+        )
+        .build();
+    let chained_restricts = |avoided| {
+        let mut policy = postgres_foreign_keys(avoided);
+        policy.foreign_key_config.self_reference_probability = 0.0;
+        policy.foreign_key_config.max_per_table = 3;
+        policy.foreign_key_config.restrict_cascade_pair_probability = 0.8;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            KnownGap::TursopgChecksRestrictFirst,
+            generate_create_table,
+        );
+        let chained = created_tables(&statements)
+            .filter(|create| {
+                let keys = foreign_keys(create);
+                let has_key = |parent: &str, action: FkAction| {
+                    keys.iter()
+                        .any(|key| key.parent_table == parent && key.on_delete == Some(action))
+                };
+                has_key("p", FkAction::Restrict) && has_key("b", FkAction::Cascade)
+            })
+            .count();
+        (chained, count)
+    };
+    let (chained, count) = chained_restricts(AvoidedGaps::all());
+    assert_eq!(chained, 0);
+    assert!(count > 0);
+    assert!(chained_restricts(AvoidedGaps::none()).0 > 0);
 }
 
 /// The INSERTs into `table` with `clause` (`OR REPLACE`, ...) that the

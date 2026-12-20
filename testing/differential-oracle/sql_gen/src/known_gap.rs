@@ -56,25 +56,52 @@ pub enum KnownGap {
     /// Gaps D-53 and D-54 of the PostgreSQL frontend (see
     /// `postgres/tests/integration/postgres/cross_schema_foreign_keys/`),
     /// documented in PR #13021 and not fixed by it: tursopg checks an ON
-    /// DELETE or ON UPDATE RESTRICT key before it deletes or updates the
-    /// parent row. PostgreSQL checks it after the statement's own changes to
-    /// the parent table and after the actions of the keys created before it,
-    /// in the order of the CREATE TABLE text. So PostgreSQL passes and
-    /// tursopg fails with 23001 when an earlier CASCADE, SET NULL or SET
-    /// DEFAULT key of the same child and parent tables removes the child row
-    /// from the key. This also happens with a separate parent table, and for
-    /// ON UPDATE. Example: `CREATE TABLE t (id bigint PRIMARY KEY, a bigint
-    /// REFERENCES t(id) ON DELETE CASCADE, b bigint REFERENCES t(id) ON
-    /// DELETE RESTRICT); INSERT INTO t VALUES (7,NULL,NULL),(8,7,7); DELETE
-    /// FROM t WHERE id=7;`. The same holds when one statement changes both
-    /// rows of a table that references itself: `CREATE TABLE t (id bigint
-    /// PRIMARY KEY, b bigint REFERENCES t(id) ON DELETE RESTRICT); INSERT
-    /// INTO t VALUES (7,NULL),(8,7); DELETE FROM t WHERE id IN (7,8);`. Keys
-    /// of other child tables do not matter: the actions they cascade to run
-    /// after the RESTRICT check in PostgreSQL too. Avoided by declaring no
-    /// RESTRICT key after a key of the same child and parent tables with an
-    /// action for the same event (DELETE or UPDATE), and no RESTRICT key
-    /// that references its own table.
+    /// DELETE or ON UPDATE RESTRICT key of a parent row before it deletes or
+    /// updates the row, and runs the actions of the row, with all that they
+    /// cascade to, before it goes to the next row. PostgreSQL first deletes
+    /// or updates all rows of the statement. Then it runs the RI triggers of
+    /// each row in the order in which the statement's plan visits the rows
+    /// (the stored order for a sequential scan), and the triggers of one row
+    /// in the order in which the keys were created. The triggers of the rows
+    /// that an action changes go to the end of that queue. So the engines
+    /// differ when another key with an action for the same event removes
+    /// the child row from the RESTRICT key:
+    ///
+    /// - The action key comes first: `CREATE TABLE t (id bigint PRIMARY
+    ///   KEY, a bigint REFERENCES t(id) ON DELETE CASCADE, b bigint
+    ///   REFERENCES t(id) ON DELETE RESTRICT); INSERT INTO t VALUES
+    ///   (7,NULL,NULL),(8,7,7); DELETE FROM t WHERE id=7;` passes in
+    ///   PostgreSQL and fails with 23001 in tursopg.
+    /// - The RESTRICT key comes first, and the DELETE has more than one
+    ///   row: `CREATE TABLE p (id bigint PRIMARY KEY); CREATE TABLE c (id
+    ///   int PRIMARY KEY, r bigint REFERENCES p(id) ON DELETE RESTRICT, k
+    ///   bigint REFERENCES p(id) ON DELETE CASCADE); INSERT INTO p VALUES
+    ///   (6), (5); INSERT INTO c VALUES (1, 5, 6); DELETE FROM p;` passes in
+    ///   PostgreSQL (seed 3845342127523504269), and fails with 23001 in
+    ///   tursopg, which deletes 5 first. With `c VALUES (1, 6, 5)`,
+    ///   PostgreSQL fails and tursopg passes.
+    /// - A CASCADE key of the child to another table that a DELETE of the
+    ///   parent cascades to: `CREATE TABLE p (id bigint PRIMARY KEY); CREATE
+    ///   TABLE b (id bigint PRIMARY KEY, pid bigint REFERENCES p ON DELETE
+    ///   CASCADE); CREATE TABLE a (id bigint PRIMARY KEY, pid bigint
+    ///   REFERENCES p ON DELETE RESTRICT, bid bigint REFERENCES b ON DELETE
+    ///   CASCADE); INSERT INTO p VALUES (1), (2); INSERT INTO b VALUES (10,
+    ///   1); INSERT INTO a VALUES (100, 2, 10); DELETE FROM p;` fails with
+    ///   23001 in PostgreSQL. tursopg deletes the row of `a` through `b`
+    ///   before it checks the second row of `p`, and passes.
+    /// - One statement changes both rows of a table that references itself:
+    ///   `CREATE TABLE t (id bigint PRIMARY KEY, b bigint REFERENCES t(id)
+    ///   ON DELETE RESTRICT); INSERT INTO t VALUES (7,NULL),(8,7); DELETE
+    ///   FROM t WHERE id IN (7,8);` passes in PostgreSQL, which deletes both
+    ///   rows before it checks, and fails with 23001 in tursopg.
+    ///
+    /// When the order in which the plan visits the rows decides, Turso
+    /// cannot copy PostgreSQL. Avoided by giving NO ACTION to one key of
+    /// each such pair: no RESTRICT key shares its child table, parent table
+    /// and event with a CASCADE, SET NULL or SET DEFAULT key, no RESTRICT key
+    /// references its own table, and no ON DELETE RESTRICT key goes to a
+    /// table whose DELETE can also delete rows of the child through CASCADE
+    /// keys.
     TursopgChecksRestrictFirst,
     /// No issue yet: tursopg does not have the functions `initcap`, `md5`,
     /// `left` and `right`, nor the aggregates `bool_and` and `bool_or`, so a

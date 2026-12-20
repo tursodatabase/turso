@@ -250,6 +250,10 @@ impl NewTable<'_> {
     pub(super) fn owns(&self, key: &ParentKey) -> bool {
         key.database.as_deref() == self.database && key.table == self.name
     }
+
+    fn table_ref(&self) -> TableRef {
+        (self.database.map(str::to_string), self.name.to_string())
+    }
 }
 
 /// A parent key that a new foreign key can reference.
@@ -269,6 +273,10 @@ impl ParentKey {
     /// Whether the key is the rowid of its table: an INTEGER PRIMARY KEY.
     pub(super) fn is_rowid(&self) -> bool {
         self.is_primary_key && matches!(self.columns.as_slice(), [(_, DataType::Integer)])
+    }
+
+    fn table_ref(&self) -> TableRef {
+        (self.database.clone(), self.table.clone())
     }
 }
 
@@ -437,10 +445,10 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
             .collect()
     };
     let deferred = choose_deferral(ctx, policy, &mut table.deferral, options.deferred);
-    let mut as_column =
+    let as_column =
         child_columns.len() == 1 && ctx.gen_bool_with_prob(config.column_constraint_probability);
     if policy.avoids(KnownGap::TursopgChecksRestrictFirst) {
-        keep_restrict_before_actions(ctx, table, parent, options, &mut as_column);
+        keep_restrict_apart_from_actions(generator.schema(), ctx, table, parent, options);
     }
     let references = ForeignKeyClause {
         parent_schema: match policy.dialect {
@@ -463,68 +471,144 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
 }
 
 /// Keep a new foreign key of `table` to `parent` out of
-/// [`KnownGap::TursopgChecksRestrictFirst`]. PostgreSQL creates the keys of
-/// a table in the order of its text, where the column REFERENCES clauses
-/// come before the table constraints, and checks a RESTRICT key after the
-/// actions of the keys created before it. So a new key with an action
-/// becomes a table constraint, after every other key, when a column clause
-/// (`as_column`) would put it before a RESTRICT key of the same parent table
-/// and event. A new RESTRICT key gets NO ACTION when a key of the same
-/// parent table with an action for its event comes before it, or when it
-/// references its own table, whose rows the statement itself changes.
-fn keep_restrict_before_actions(
+/// [`KnownGap::TursopgChecksRestrictFirst`]. PostgreSQL first changes all
+/// rows of a statement, and then runs the RI triggers of the rows in the
+/// order in which the statement's plan visits the rows. So the result of a
+/// RESTRICT key depends on the actions of every key of the same child and
+/// parent tables for the same event, in both orders of declaration, and on
+/// the CASCADE keys that a DELETE runs before it. One key of each such pair
+/// gets NO ACTION: a new RESTRICT key when a key of the same parent table
+/// has an action for its event, when it references its own table, or when
+/// one DELETE can delete rows of the parent and, through CASCADE keys, rows
+/// of the new table; and a new key with an action when a key of the same
+/// parent table is RESTRICT for that event, or when its ON DELETE CASCADE
+/// would make such a DELETE for a RESTRICT key.
+fn keep_restrict_apart_from_actions(
+    schema: &Schema,
     ctx: &mut Context,
     table: &NewTable,
     parent: &ParentKey,
     options: &mut FkOptions,
-    as_column: &mut bool,
 ) {
     let gap = KnownGap::TursopgChecksRestrictFirst;
-    let same_parent = |clause: &&ForeignKeyClause| {
-        clause.parent_schema == parent.database && clause.parent_table == parent.table
-    };
-    let column_keys = table
-        .columns
-        .iter()
-        .filter_map(|column| column.references.as_ref())
-        .filter(same_parent);
-    let constraint_keys: Vec<&ForeignKeyClause> = table
-        .constraints
-        .iter()
-        .filter_map(|constraint| match constraint {
-            TableConstraint::ForeignKey { references, .. } => Some(references),
-            TableConstraint::PrimaryKey(_) | TableConstraint::Unique(_) => None,
-        })
-        .filter(same_parent)
-        .collect();
-    let actions = |clause: &ForeignKeyClause| [clause.on_delete, clause.on_update];
-    let new_actions = [options.on_delete, options.on_update];
-    let precedes_restrict = constraint_keys.iter().any(|clause| {
-        actions(clause)
-            .into_iter()
-            .zip(new_actions)
-            .any(|(old, new)| old == Some(FkAction::Restrict) && changes_children(new))
-    });
-    if *as_column && precedes_restrict {
-        *as_column = false;
-        ctx.record_avoided_gap(gap);
-    }
-    let earlier: Vec<[Option<FkAction>; 2]> = if *as_column {
-        column_keys.map(actions).collect()
-    } else {
-        column_keys.chain(constraint_keys).map(actions).collect()
-    };
+    let keys = declared_keys(table);
+    let parent_table = parent.table_ref();
     let self_reference = table.owns(parent);
+    let same_parent: Vec<[Option<FkAction>; 2]> = keys
+        .iter()
+        .filter(|key| key.parent == parent_table)
+        .map(|key| key.actions)
+        .collect();
+    let new_cascade_reaches_restrict = || {
+        let with_new = with_cascade_to(&keys, &parent_table);
+        keys.iter().any(|key| {
+            key.actions[ON_DELETE] == Some(FkAction::Restrict)
+                && delete_reaches_both(schema, table, &with_new, &key.parent)
+        })
+    };
     for (event, action) in [&mut options.on_delete, &mut options.on_update]
         .into_iter()
         .enumerate()
     {
-        let follows_action = earlier.iter().any(|old| changes_children(old[event]));
-        if *action == Some(FkAction::Restrict) && (self_reference || follows_action) {
+        let conflicts = if *action == Some(FkAction::Restrict) {
+            self_reference
+                || same_parent.iter().any(|old| changes_children(old[event]))
+                || (event == ON_DELETE && delete_reaches_both(schema, table, &keys, &parent_table))
+        } else if changes_children(*action) {
+            same_parent
+                .iter()
+                .any(|old| old[event] == Some(FkAction::Restrict))
+                || (*action == Some(FkAction::Cascade)
+                    && event == ON_DELETE
+                    && new_cascade_reaches_restrict())
+        } else {
+            false
+        };
+        if conflicts {
             *action = Some(FkAction::NoAction);
             ctx.record_avoided_gap(gap);
         }
     }
+}
+
+/// The index of the ON DELETE action in [`DeclaredKey::actions`].
+const ON_DELETE: usize = 0;
+
+/// `keys` with one more key, to `parent` with ON DELETE CASCADE.
+fn with_cascade_to(keys: &[DeclaredKey], parent: &TableRef) -> Vec<DeclaredKey> {
+    let mut with_new = keys.to_vec();
+    with_new.push(DeclaredKey {
+        parent: parent.clone(),
+        actions: [Some(FkAction::Cascade), None],
+    });
+    with_new
+}
+
+/// Whether one DELETE can delete rows of `parent` and, through ON DELETE
+/// CASCADE keys, rows of the new table `table`, whose keys are `keys`. That
+/// is so when a table is a cascade ancestor of both `parent` and a parent
+/// of a CASCADE key of `table`. PostgreSQL runs the triggers of the rows
+/// that a cascade deletes after the triggers of the rows that the statement
+/// deletes, so it checks a key of `table` to `parent` before such a
+/// cascade, where Turso runs the cascade first.
+fn delete_reaches_both(
+    schema: &Schema,
+    table: &NewTable,
+    keys: &[DeclaredKey],
+    parent: &TableRef,
+) -> bool {
+    let parent_ancestors = cascade_ancestors(schema, table, keys, parent);
+    cascade_parents(schema, table, keys, &table.table_ref())
+        .iter()
+        .any(|cascade_parent| {
+            !cascade_ancestors(schema, table, keys, cascade_parent).is_disjoint(&parent_ancestors)
+        })
+}
+
+/// The tables whose DELETE can delete rows of `start`: `start`, the parents
+/// of its ON DELETE CASCADE keys, their parents, and so on. The keys of the
+/// new table `table` are `keys`.
+fn cascade_ancestors(
+    schema: &Schema,
+    table: &NewTable,
+    keys: &[DeclaredKey],
+    start: &TableRef,
+) -> HashSet<TableRef> {
+    let mut ancestors = HashSet::from([start.clone()]);
+    let mut pending = vec![start.clone()];
+    while let Some(child) = pending.pop() {
+        for parent in cascade_parents(schema, table, keys, &child) {
+            if ancestors.insert(parent.clone()) {
+                pending.push(parent);
+            }
+        }
+    }
+    ancestors
+}
+
+/// The parents of the ON DELETE CASCADE keys of `child`. The keys of the
+/// new table `table` are `keys`.
+fn cascade_parents(
+    schema: &Schema,
+    table: &NewTable,
+    keys: &[DeclaredKey],
+    child: &TableRef,
+) -> Vec<TableRef> {
+    if *child == table.table_ref() {
+        return keys
+            .iter()
+            .filter(|key| key.actions[ON_DELETE] == Some(FkAction::Cascade))
+            .map(|key| key.parent.clone())
+            .collect();
+    }
+    schema
+        .tables
+        .iter()
+        .filter(|t| t.database == child.0 && t.name == child.1)
+        .flat_map(|t| &t.foreign_keys)
+        .filter(|fk| fk.on_delete == FkAction::Cascade)
+        .map(|fk| (fk.parent_database.clone(), fk.parent_table.clone()))
+        .collect()
 }
 
 /// Keep a new foreign key of `table` to `parent` out of
