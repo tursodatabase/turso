@@ -3934,6 +3934,60 @@ expect {
     2
 }
 
+# The count of violations compares the key 2 and the child value ' 2' with
+# NUMERIC affinity, so ' 2' is a child of 2. The TEXT index of the child
+# column cannot find it, and SQLite scans the table instead.
+@cross-check-integrity
+test fk-delete-count-skips-child-index-of-other-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a));
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# The RESTRICT trigger of SQLite gives a rowid parent key INTEGER affinity,
+# so it compares the key 2 and the child value ' 2' with NUMERIC affinity
+# and finds the child row. The TEXT index of the child column cannot find it.
+@cross-check-integrity
+test fk-delete-restrict-rowid-parent-skips-child-index-of-other-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER PRIMARY KEY);
+    CREATE TABLE c (x TEXT REFERENCES p(a) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    BEGIN;
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# A parent column without a type and a TEXT child column compare with no
+# affinity, so the integer key 2 does not match the text '2'. A search in
+# the index of the child column must not convert the key to text.
+@cross-check-integrity
+test fk-delete-count-child-index-keeps-key-without-affinity {
+    PRAGMA foreign_keys=OFF;
+    CREATE TABLE p (a UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a));
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES ('2');
+    PRAGMA foreign_keys=ON;
+    DELETE FROM p;
+    SELECT count(*) FROM p;
+}
+expect {
+    0
+}
+
 # ON UPDATE RESTRICT should ignore parent keys containing NULL (SQLite `=` semantics).
 @cross-check-integrity
 test fk-update-restrict-null-parent-key-noop {
