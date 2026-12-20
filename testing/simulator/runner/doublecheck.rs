@@ -13,7 +13,7 @@ use super::{
     execution::{Execution, ExecutionHistory, ExecutionResult},
 };
 
-pub fn run_simulation(
+pub(crate) fn run_simulation(
     env: Arc<Mutex<SimulatorEnv>>,
     doublecheck_env: Arc<Mutex<SimulatorEnv>>,
     plan: impl InteractionPlanIterator,
@@ -87,7 +87,7 @@ pub fn run_simulation(
     result
 }
 
-pub(crate) fn execute_plans(
+fn execute_plans(
     env: Arc<Mutex<SimulatorEnv>>,
     doublecheck_env: Arc<Mutex<SimulatorEnv>>,
     mut plan: impl InteractionPlanIterator,

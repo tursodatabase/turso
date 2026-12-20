@@ -8,7 +8,7 @@ use crate::{
 
 use super::{
     catalog::CatalogContext,
-    collate::{column_collation, expr_collation, CollationSeq, TextCollation},
+    collate::{column_collation, expr_collation, sort_key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
     expr::expr_type::TypeEnv,
     plan::TableReferences,
@@ -69,7 +69,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     /// The context of an expression stored in the schema, such as a generated
     /// column or an index expression of `table`, whose columns are bound to
     /// [crate::ast::TableInternalId::SELF_TABLE].
-    pub(crate) fn over_schema_table(
+    pub(super) fn over_schema_table(
         table: &'a BTreeTable,
         resolver: &'a Resolver<'schema>,
         refuse_timestamp_with_timestamptz: bool,
@@ -85,7 +85,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     }
 
     /// Whether this expression may compare a timestamp with a timestamptz.
-    pub(crate) fn compares_timestamp_with_timestamptz(&self) -> bool {
+    pub(super) fn compares_timestamp_with_timestamptz(&self) -> bool {
         !self
             .schema_table
             .is_some_and(|schema| schema.refuse_timestamp_with_timestamptz)
@@ -100,9 +100,29 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         expr_collation(expr, self)
     }
 
+    /// [Self::expr_collation] for a sort key.
+    pub(super) fn sort_key_collation(&self, expr: &Expr) -> Result<CollationSeq> {
+        sort_key_collation(expr, self)
+    }
+
+    /// The dialect type of the bound expression `expr`, or None without a typer.
+    pub(super) fn dialect_type(&self, expr: &Expr) -> Result<Option<crate::ast::ValueType>> {
+        // A schema expression reads the columns of its own table.
+        if let Some(schema_table) = self.schema_table {
+            return Ok(self.resolver.typing.schema_value_type(
+                expr,
+                self.tables.tables,
+                schema_table.table,
+            ));
+        }
+        self.resolver
+            .typing
+            .bound_value_type(expr, self.tables.tables, || self.resolver.self_table())
+    }
+
     /// What `type_of` needs to know the type of an expression here, such as
     /// the custom type of a column.
-    pub(crate) fn type_env(&self) -> TypeEnv<'_> {
+    pub(super) fn type_env(&self) -> TypeEnv<'_> {
         if let Some(schema) = &self.schema_table {
             return TypeEnv::over_table(
                 schema.table,
@@ -114,7 +134,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         TypeEnv::new(self.tables.tables, self.resolver)
     }
 
-    pub(crate) fn catalog(&self) -> &CatalogContext<'schema> {
+    pub(super) fn catalog(&self) -> &'a CatalogContext<'schema> {
         &self.resolver.catalog
     }
 
@@ -145,7 +165,7 @@ impl ExprProperties for ExprContext<'_, '_> {
             let column = table
                 .columns()
                 .get(column)
-                .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
+                .ok_or_else(|| LimboError::UndefinedColumn("column not found".to_string()))?;
             return Ok(column_collation(column));
         }
         // A column that a register holds has the collation of the register.
@@ -248,10 +268,10 @@ impl ExprProperties for TableMetadata<'_> {
         let (_, table) = self
             .tables
             .and_then(|tables| tables.find_table_by_internal_id(source))
-            .ok_or_else(|| LimboError::ParseError("table not found".to_string()))?;
+            .ok_or_else(|| LimboError::UndefinedTable("table not found".to_string()))?;
         let column = table
             .get_column_at(column)
-            .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
+            .ok_or_else(|| LimboError::UndefinedColumn("column not found".to_string()))?;
         Ok(column_collation(column))
     }
 

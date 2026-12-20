@@ -171,7 +171,7 @@ impl PostgresEngine {
     /// it. A database with the same name that an earlier, killed run left
     /// behind is dropped first. With `bytewise_text`, the database compares
     /// text by bytes, as tursopg does.
-    pub fn create(dsn: &str, database: &str, bytewise_text: bool) -> Result<Self> {
+    pub(super) fn create(dsn: &str, database: &str, bytewise_text: bool) -> Result<Self> {
         let mut params =
             ConnParams::parse(dsn).with_context(|| format!("invalid PostgreSQL DSN {dsn}"))?;
         let mut admin = PgConn::connect(&params, &[])
@@ -201,7 +201,7 @@ impl PostgresEngine {
     }
 
     /// The name of the database that this engine owns.
-    pub fn database(&self) -> &str {
+    pub(super) fn database(&self) -> &str {
         &self.database
     }
 }

@@ -6,7 +6,7 @@ mod shapes {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    pub struct Label(pub String);
+    pub(crate) struct Label(pub(crate) String);
 
     #[turso_macros::delegatable(module = crate::shapes)]
     pub trait Shape {
@@ -66,13 +66,13 @@ mod shapes {
     }
 }
 
-pub struct Unit;
+struct Unit;
 
 mod decorators {
     // Only the traits, not the types in their signatures.
     use crate::shapes::{Shape, Sum};
 
-    pub struct Square(pub u32);
+    pub(crate) struct Square(pub(crate) u32);
 
     impl Shape for Square {
         fn name(&self) -> &str {
@@ -105,9 +105,9 @@ mod decorators {
     }
 
     /// Forwards to a value.
-    pub struct Named<S> {
-        pub name: &'static str,
-        pub inner: S,
+    pub(crate) struct Named<S> {
+        pub(crate) name: &'static str,
+        pub(crate) inner: S,
     }
 
     #[turso_macros::delegate(to = self.inner)]
@@ -130,7 +130,7 @@ mod decorators {
     impl<S: Sum> Sum for Named<S> {}
 
     /// Forwards to a trait object behind a pointer.
-    pub struct Boxed(pub Box<dyn Shape>);
+    pub(crate) struct Boxed(pub(crate) Box<dyn Shape>);
 
     #[turso_macros::delegate(to = *self.0)]
     impl Shape for Boxed {
@@ -143,7 +143,7 @@ mod decorators {
     }
 
     /// Forwards to a value behind a lock.
-    pub struct Locked(pub std::sync::Mutex<Square>);
+    pub(crate) struct Locked(pub(crate) std::sync::Mutex<Square>);
 
     #[turso_macros::delegate(to = *self.0.lock().unwrap())]
     impl Shape for Locked {

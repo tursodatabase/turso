@@ -155,11 +155,13 @@ pub use dialect::{
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
     CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
-    DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, EnumLabelChange, FunctionScope, GrantedPrivilege, NewOwner, OwnerColumn,
-    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqlFunction,
-    SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
+    DomainDefinition, DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable,
+    DropTrigger, DropType, DropView, EnumLabelChange, FunctionScope, GrantedPrivilege, NewOwner,
+    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
+    SqlFunction, SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText,
+    TempTriggerOfRenamedTable,
 };
+pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
     ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
@@ -195,7 +197,7 @@ pub use numeric::{
     Numeric,
 };
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
-pub use security::roles::SessionRole;
+pub use security::roles::{SessionRole, UsageRole};
 pub use statement::{
     ColumnOrigin, ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter,
 };
@@ -256,7 +258,7 @@ pub const TEMP_DB_ID: usize = 1;
 /// First database index used for ATTACH-ed databases.
 /// SQLite reserves 0 for "main" and 1 for "temp", so attached databases
 /// start at index 2.
-pub const FIRST_ATTACHED_DB_ID: usize = 2;
+const FIRST_ATTACHED_DB_ID: usize = 2;
 
 /// Sentinel used when a SQL schema qualifier references an attached
 /// database name that cannot be resolved against the current
@@ -266,7 +268,7 @@ pub const FIRST_ATTACHED_DB_ID: usize = 2;
 /// `Trigger::target_database_id` so filters never accidentally match a
 /// real database. Never equal to any real db id — guaranteed by
 /// `usize::MAX`.
-pub const INVALID_DB_ID: usize = usize::MAX;
+const INVALID_DB_ID: usize = usize::MAX;
 
 /// Returns true if the database index refers to "main" or "temp"
 pub const fn is_main_or_temp_db(database_id: usize) -> bool {

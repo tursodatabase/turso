@@ -20,25 +20,40 @@
 #[cfg(test)]
 pub(crate) mod cannot_parse;
 pub mod catalog;
-mod checks;
+pub mod checks;
+pub mod funcs;
+pub mod typer;
 mod typing;
 
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
+pub use crate::translate::expr::SelfReference;
 pub use crate::translate::schema::SqliteCatalog;
 pub use crate::vdbe::value::push_hex_upper;
 pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
-    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    CreateVirtualTable, Dependent, DependentObject, DomainDefinition, DropColumn, DropFunction,
+    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView,
+    EnumLabelChange, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
-pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
+pub use funcs::{
+    AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
+    DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
+    TableFuncRows,
+};
+pub use typer::{
+    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallSyntax, CallTarget,
+    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
+    FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
+    ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
+};
+pub use typing::{DialectTyping, FunctionInfo, Untyped};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
@@ -176,7 +191,7 @@ impl StatementTimes {
 /// of its identity columns, as in `/* turso_identity 0:always 2:default */ `.
 // FIXME: temporary. Remove the marker once the real PostgreSQL catalog is
 // adopted (pedrocarlo is working on it) and stores the identity kind itself.
-pub const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
+const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
 
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are
@@ -289,6 +304,10 @@ pub trait Dialect: Send + Sync + 'static {
         tbl_name: &QualifiedName,
         body: &CreateTableBody,
     ) -> Result<String>;
+
+    /// Returns the text of a DDL `statement` with a schema name before each call in `calls`.
+    /// A stored definition is read with no search path, so its calls must be qualified.
+    fn qualify_calls_in_ddl(&self, statement: &str, calls: &[CallQualifier]) -> Result<String>;
 
     /// Produce stored SQL after the engine rewrites a `CREATE TABLE` AST.
     ///
@@ -536,6 +555,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// [DialectTyping] itself returns `self`.
     fn typing(&self) -> &dyn DialectTyping;
 
+    /// Returns the dialect's typer, or None in SQLite.
+    /// - `schema`: where the typer finds user types and functions. None for a definition that is
+    ///   read without a schema, such as a table's stored SQL.
+    fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper>;
+
     /// The id of the role named `name`, case-sensitively, when the dialect
     /// stores roles. A dialect without roles has none, so a connection can
     /// run only as the superuser.
@@ -718,6 +742,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL raises an error so that the result does not depend on the
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
+
+    /// How LIMIT and OFFSET values are computed and checked.
+    fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
 
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
     /// raises an error when it returns more than one row.
@@ -1340,6 +1367,16 @@ pub enum ForeignKeyOrder {
     OldestFirst,
 }
 
+/// How the counts of LIMIT and OFFSET are computed
+/// ([Dialect::limit_offset_evaluation]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitOffsetEvaluation {
+    /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
+    MustBeInteger,
+    /// PostgreSQL: OFFSET first, then LIMIT. A dialect function ([NodeOp::LimitOffsetCheck])
+    /// checks each value, and NULL means no limit. Example: `LIMIT -1` is an error.
+    ByDialect,
+}
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to
 /// the old one.
@@ -1359,8 +1396,11 @@ pub enum UnchangedChildKeyCheck {
 /// value of the parent key column that it references, from the types of the
 /// two columns. The schema calls it when it resolves a foreign key, for two
 /// columns of STRICT tables whose declared types differ.
-pub type ForeignKeyComparisonLookup =
-    fn(child: &KeyColumnTypes, parent: &KeyColumnTypes) -> ForeignKeyComparison;
+pub type ForeignKeyComparisonLookup = fn(
+    schema: &crate::schema::Schema,
+    child: &KeyColumnTypes,
+    parent: &KeyColumnTypes,
+) -> ForeignKeyComparison;
 
 /// The types of a key column of a foreign key (see [column_type_refs]).
 #[derive(Debug)]
@@ -1389,6 +1429,9 @@ pub enum ForeignKeyComparison {
     /// rows casts the value of each row, so it cannot seek an index of the
     /// child key.
     CastChild { to: &'static str },
+    /// Cast the child value to `to` before the comparison. Only a typed dialect returns this.
+    /// A search of child rows then cannot use an index on the child key.
+    CastChildToType { to: ast::Type },
 }
 
 /// The scalar functions that convert a key value of a foreign key between the
@@ -1435,6 +1478,18 @@ pub enum ForeignKeyColumnCountCheck {
     /// referenced table, its columns and its unique key are looked up, as in
     /// PostgreSQL.
     AfterTargetLookup,
+}
+
+/// A call that a statement writes without a schema, and the schema of the
+/// function that the typer chose for it. Example: `f(1)` when `f` is in the schema `app`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CallQualifier {
+    /// The name of the function as the statement writes it.
+    pub name: String,
+    /// The number of arguments that the statement writes.
+    pub args: usize,
+    /// The function's schema name.
+    pub schema: String,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that

@@ -55,8 +55,8 @@ pub(crate) fn check_foreign_key_column_types(
             continue;
         };
         let (Some(referencing_key), Some(referenced_key)) = (
-            KeyType::of(&referencing_type, &referencing_values),
-            KeyType::of(&referenced_type, &referenced_values),
+            KeyType::of(schema, &referencing_type, &referencing_values),
+            KeyType::of(schema, &referenced_type, &referenced_values),
         ) else {
             continue;
         };
@@ -91,12 +91,13 @@ pub(crate) fn check_foreign_key_column_types(
 /// because tursopg did not check them then. Such a key compares its stored
 /// values, as it did then.
 pub(crate) fn foreign_key_comparison(
+    schema: &Schema,
     child: &KeyColumnTypes,
     parent: &KeyColumnTypes,
 ) -> ForeignKeyComparison {
     let (Some(referencing), Some(referenced)) = (
-        KeyType::of(&child.declared, &child.without_domains),
-        KeyType::of(&parent.declared, &parent.without_domains),
+        KeyType::of(schema, &child.declared, &child.without_domains),
+        KeyType::of(schema, &parent.declared, &parent.without_domains),
     ) else {
         return ForeignKeyComparison::StoredValues;
     };
@@ -211,9 +212,9 @@ struct KeyType {
 impl KeyType {
     /// The type of a column from its declared type and its type without
     /// domains (`column_type_refs`), or None when tursopg knows no oid for it.
-    fn of(declared: &TypeRef, without_domains: &TypeRef) -> Option<Self> {
+    fn of(schema: &Schema, declared: &TypeRef, without_domains: &TypeRef) -> Option<Self> {
         let is_array = declared.array_dimensions > 0;
-        let declared_oid = element_type_oid(declared)?;
+        let declared_oid = element_type_oid(schema, declared)?;
         Some(KeyType {
             is_array,
             declared: declared_oid,
@@ -222,7 +223,7 @@ impl KeyType {
             base: if is_array {
                 declared_oid
             } else {
-                element_type_oid(without_domains)?
+                element_type_oid(schema, without_domains)?
             },
             base_is_enum: without_domains.enum_type().is_some(),
         })

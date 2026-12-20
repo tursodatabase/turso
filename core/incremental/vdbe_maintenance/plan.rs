@@ -279,7 +279,7 @@ fn build_select_plan_dag(
         let input = match &joined.table {
             crate::schema::Table::BTree(table) => builder.push(dag::OpNode::Scan {
                 table: table.clone(),
-                identifier: joined.identifier.clone(),
+                identifier: joined.identifier.to_string(),
                 logical_id: joined.internal_id,
             })?,
             crate::schema::Table::FromClauseSubquery(subquery) => {
@@ -291,7 +291,7 @@ fn build_select_plan_dag(
                 builder.push(dag::OpNode::Alias {
                     input,
                     table,
-                    identifier: joined.identifier.clone(),
+                    identifier: joined.identifier.to_string(),
                     logical_id: joined.internal_id,
                 })?
             }
@@ -681,6 +681,9 @@ fn supported_key_collation(collation: CollationSeq) -> Result<CollationSeq> {
     if collation.is_custom() {
         return unsupported("custom collations on grouping or dedup keys");
     }
+    if matches!(collation, CollationSeq::Dialect(_)) {
+        return unsupported("grouping or dedup keys that only the dialect can compare");
+    }
     Ok(collation)
 }
 
@@ -745,7 +748,7 @@ struct AuxiliaryTableDef {
 pub(super) struct OperatorStateDef {
     pub(super) node_id: dag::NodeId,
     pub(super) output: NodeOutputContract,
-    pub(super) state_table: Option<HiddenTableDef>,
+    state_table: Option<HiddenTableDef>,
     auxiliary_tables: Vec<AuxiliaryTableDef>,
     pub(super) arrangement_table: Option<HiddenTableDef>,
 }
@@ -878,7 +881,7 @@ impl MaintenancePlan {
     /// that pass the value on unchanged. A value computed from a chosen
     /// value is not reported.
     #[cfg(feature = "test_helper")]
-    pub(crate) fn chosen_value_collations(&self) -> Vec<Option<CollationSeq>> {
+    pub(super) fn chosen_value_collations(&self) -> Vec<Option<CollationSeq>> {
         let dag = &self.dag;
         let mut chosen: Vec<Vec<Option<CollationSeq>>> = Vec::with_capacity(dag.nodes.len());
         // The collation of input column `expr` when it passes on a chosen

@@ -1,4 +1,5 @@
 use crate::{alloc, turso_assert, turso_assert_eq, types::AsValueRef, Result, Value, ValueRef};
+use compact_str::CompactString;
 
 use crate::ast::{self, ResolveType, SortOrder, TableInternalId};
 use rustc_hash::FxHashMap as HashMap;
@@ -130,7 +131,10 @@ enum DmlColumnRegisters {
         layout: ColumnLayout,
     },
     Indexed {
-        column_regs: Vec<usize>,
+        /// The register of each column. The registers of a table of up to 8
+        /// columns are inline, so that the context of most writes makes no
+        /// allocation.
+        column_regs: smallvec::SmallVec<[usize; 8]>,
         rowid_reg: Option<usize>,
     },
 }
@@ -195,7 +199,7 @@ impl DmlColumnContext {
         form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
-        let mut column_regs = Vec::new();
+        let mut column_regs = smallvec::SmallVec::new();
         for (idx, (col, reg)) in pairs.enumerate() {
             column_regs.push(reg);
             if col.is_rowid_alias() {
@@ -332,9 +336,9 @@ pub struct ProgramBuilder {
     explain: ExplainInfo,
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
-    /// What `Statement::get_column_type_info` reports for each result column. Only
-    /// filled in when custom types are enabled.
-    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// What `Statement::get_column_type_info` reports for each result column.
+    /// None when no types were worked out for the statement.
+    pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     /// The result columns of each SELECT of a compound query, which give the type of each column
     /// together. Empty for a query that is not compound.
     pub(crate) result_column_branches: Vec<Vec<ResultSetColumn>>,
@@ -432,6 +436,12 @@ pub struct ProgramBuilder {
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
     subprogram_depth: usize,
+    /// The register that a [ast::Typed::CaseTest] node reads: the operand of
+    /// the CASE, or the element of the array cast, that is compiled now.
+    pub(crate) case_test_register: Option<usize>,
+    /// The domains whose CHECK constraints are compiled now, innermost last, each with the
+    /// register of the value it tests. [ast::Typed::CoerceToDomainValue] reads the last one.
+    pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -668,7 +678,7 @@ pub(crate) struct HashBuildSignature {
     /// Build-table columns stored as payload.
     pub(crate) payload_refs: Vec<MaterializedColumnRef>,
     /// Affinity string applied to join keys.
-    pub(crate) key_affinities: String,
+    pub(crate) key_affinities: CompactString,
     /// Whether a bloom filter is enabled for this build.
     pub(crate) use_bloom_filter: bool,
     /// Rowid input cursor when the build side is materialized.
@@ -938,18 +948,24 @@ impl ProgramBuilder {
             next_free_cursor_id: 0,
             free_cursor_ids: Vec::new(),
             next_hash_table_id: HASH_TABLE_ID_BASE,
-            insns: Vec::with_capacity(opts.approx_num_insns),
+            insns: take_spare(
+                SPARE_INSNS.with(std::cell::Cell::take),
+                opts.approx_num_insns,
+            ),
             cursor_ref: Vec::with_capacity(opts.num_cursors),
             constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
             expr_depth: 0,
-            label_to_resolved_offset: Vec::with_capacity(opts.approx_num_labels),
+            label_to_resolved_offset: take_spare(
+                SPARE_LABELS.with(std::cell::Cell::take),
+                opts.approx_num_labels,
+            ),
             max_label_anchor: None,
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
             result_columns: Vec::new(),
-            result_column_types: Vec::new(),
+            result_column_types: None,
             result_array_decode: Vec::new(),
             result_column_branches: Vec::new(),
             table_references: TableReferences::new(vec![], vec![]),
@@ -984,6 +1000,8 @@ impl ProgramBuilder {
             has_materialized_views: false,
             required_permissions: Vec::new(),
             subprogram_depth,
+            case_test_register: None,
+            open_domains: Vec::new(),
         }
     }
 
@@ -1155,7 +1173,7 @@ impl ProgramBuilder {
     /// Nesting level of this program: 0 for the program of a statement, and one
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
-    pub const fn subprogram_depth(&self) -> usize {
+    pub(crate) const fn subprogram_depth(&self) -> usize {
         self.subprogram_depth
     }
 
@@ -1546,11 +1564,12 @@ impl ProgramBuilder {
         let expr = ast::Expr::Id(ast::Name::empty());
         self.result_columns.push(ResultSetColumn {
             expr,
-            alias: Some(col_name),
+            alias: Some(col_name.into()),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -1774,16 +1793,16 @@ impl ProgramBuilder {
             constraint_info: None,
             err_code: 0,
             description: if rollback {
-                "rollback".to_string()
+                CompactString::const_new("rollback")
             } else {
-                String::new()
+                CompactString::default()
             },
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
     }
 
-    pub fn emit_halt_err(&mut self, err_code: usize, description: String) {
+    pub fn emit_halt_err(&mut self, err_code: usize, description: CompactString) {
         self.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code,
@@ -1796,8 +1815,7 @@ impl ProgramBuilder {
     pub(crate) fn add_comment(&mut self, insn_index: BranchOffset, comment: &'static str) {
         if let BuilderQueryMode::Explain | BuilderQueryMode::ExplainQueryPlan { .. } = self.mode {
             self.explain
-                .comments
-                .push((insn_index.as_offset_int(), comment));
+                .add_comment(insn_index.as_offset_int(), comment);
         }
     }
 
@@ -1849,13 +1867,11 @@ impl ProgramBuilder {
                 .filter(|&i| matches!(self.insns[i], Insn::Explain { .. }))
                 .collect();
             if !node_ids.is_empty() {
-                self.explain
-                    .cte_materializations
-                    .push(EqpCteMaterialization {
-                        cte_id,
-                        name: name.to_string(),
-                        node_ids,
-                    });
+                self.explain.add_cte_materialization(EqpCteMaterialization {
+                    cte_id,
+                    name: name.to_string(),
+                    node_ids,
+                });
             }
         }
         Ok(emitted)
@@ -1918,8 +1934,11 @@ impl ProgramBuilder {
         let num_non_constant = (0..len)
             .filter(|&idx| !Self::insn_is_constant(spans, &mut span_idx, idx))
             .count();
-        let mut constant = Vec::with_capacity(len - num_non_constant);
-        let mut old_to_new = vec![0usize; len];
+        // Most programs have a few constant instructions and less than 64
+        // instructions, so the two lists stay on the stack.
+        let mut constant: smallvec::SmallVec<[Insn; 4]> =
+            smallvec::SmallVec::with_capacity(len - num_non_constant);
+        let mut old_to_new: smallvec::SmallVec<[usize; 64]> = smallvec::smallvec![0usize; len];
         let mut span_idx = 0;
         let mut old_idx = 0;
         let mut non_const_pos = 0;
@@ -2296,6 +2315,10 @@ impl ProgramBuilder {
                 Insn::Program {
                     ignore_jump_target, ..
                 } => resolve(ignore_jump_target, "Program")?,
+                Insn::DialectArrayNext {
+                    target_pc_when_done,
+                    ..
+                } => resolve(target_pc_when_done, "DialectArrayNext")?,
                 _ => {}
             }
         }
@@ -2574,7 +2597,7 @@ impl ProgramBuilder {
             self.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: 0,
-                description: description.to_string(),
+                description: description.into(),
                 on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
@@ -2753,7 +2776,7 @@ impl ProgramBuilder {
         self.emit_insn(Insn::Affinity {
             start_reg: register,
             count: NonZeroUsize::MIN,
-            affinities: affinity.aff_mask().to_string(),
+            affinities: std::iter::once(affinity.aff_mask()).collect(),
         });
     }
 
@@ -2854,6 +2877,13 @@ impl ProgramBuilder {
         sql: &str,
     ) -> crate::Result<PreparedProgram> {
         self.resolve_labels()?;
+        // The labels are resolved, so the next builder of this thread can use
+        // the emptied label list.
+        keep_spare(
+            std::mem::take(&mut self.label_to_resolved_offset),
+            MAX_SPARE_LABELS,
+            |list| SPARE_LABELS.with(|spare| spare.set(list)),
+        );
 
         // Fill in the is_index field on Next and Prev, now that we know all cursor types
         for insn in self.insns.iter_mut() {
@@ -2875,25 +2905,32 @@ impl ProgramBuilder {
             }
         }
 
-        self.parameters.list.dedup();
-
         // The estimates of the translation reserve room for more instructions
         // than most programs have. A prepared program can stay in a statement
-        // cache for a long time, so free the room that it does not use. A
-        // shrink is a `realloc`. glibc shrinks the block in place. mimalloc
-        // keeps the block when the list uses at least half of it, and else
-        // copies the list into a smaller block. Thus a list of more than 128
-        // instructions (8 KiB) that uses less than half of its block does not
-        // shrink: the copy of such a list made the prepare of large queries
-        // 5% slower.
+        // cache for a long time, so it keeps no room that it does not use. A
+        // program of up to 128 instructions (8 KiB) gets a list of its exact
+        // size, and the list of the builder, emptied, is the spare list of
+        // the next builder of this thread. Thus a prepare allocates the list
+        // of its program one time, and not the list of the builder too. A
+        // larger list shrinks with a `realloc` if it uses at least half of
+        // its block. glibc shrinks the block in place. mimalloc keeps the
+        // block when the list uses at least half of it, and else copies the
+        // list into a smaller block: the copy of such a list made the
+        // prepare of large queries 5% slower.
         let insns_len = self.insns.len();
-        if self.insns.capacity() > insns_len
-            && (insns_len <= 128 || self.insns.capacity() <= 2 * insns_len)
-        {
+        if insns_len <= 128 {
+            let mut insns = Vec::with_capacity(insns_len);
+            insns.append(&mut self.insns);
+            keep_spare(
+                std::mem::replace(&mut self.insns, insns),
+                MAX_SPARE_INSNS,
+                |list| SPARE_INSNS.with(|spare| spare.set(list)),
+            );
+        } else if self.insns.capacity() <= 2 * insns_len {
             self.insns.shrink_to_fit();
         }
 
-        self.explain.build_ephemeral_cursors(&self.insns);
+        self.explain.build_ephemeral_cursors(&self.insns)?;
         let destroys_btree = self
             .insns
             .iter()
@@ -2967,6 +3004,70 @@ impl ProgramBuilder {
             sql,
         )?;
         Ok(Program::from_prepared(Arc::new(prepared)))
+    }
+}
+
+/// The largest spare instruction list that a thread keeps: 256 instructions
+/// (16 KiB).
+const MAX_SPARE_INSNS: usize = 256;
+
+/// The largest spare label list that a thread keeps: 256 labels (2 KiB).
+const MAX_SPARE_LABELS: usize = 256;
+
+crate::thread::thread_local! {
+    /// The instruction list of the last program of up to 128 instructions
+    /// that a builder of this thread built, emptied, for the next builder.
+    /// See [ProgramBuilder::build_prepared_program].
+    static SPARE_INSNS: std::cell::Cell<Vec<Insn>> = const { std::cell::Cell::new(Vec::new()) };
+    /// The label list of the last builder of this thread that built its
+    /// program, emptied, for the next builder.
+    static SPARE_LABELS: std::cell::Cell<Vec<Option<InsnReference>>> =
+        const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// An empty list with room for at least `capacity` items. It is `spare`, a
+/// spare list of this thread, if that list has room enough.
+fn take_spare<T>(spare: Vec<T>, capacity: usize) -> Vec<T> {
+    if spare.capacity() >= capacity {
+        spare
+    } else {
+        Vec::with_capacity(capacity)
+    }
+}
+
+/// Gives `spare`, which is empty, to `keep`, which keeps it as a spare list
+/// or map of this thread, unless it has room for more than `max` items.
+pub(crate) fn keep_spare<S: Spare>(spare: S, max: usize, keep: impl FnOnce(S)) {
+    turso_assert!(spare.is_empty(), "a spare list or map is empty");
+    if spare.room() <= max {
+        keep(spare);
+    }
+}
+
+/// A list or a map that a thread keeps, emptied, for its next user.
+pub(crate) trait Spare {
+    /// The number of items that it has room for.
+    fn room(&self) -> usize;
+    fn is_empty(&self) -> bool;
+}
+
+impl<T> Spare for Vec<T> {
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
+    }
+}
+
+impl<K, V, S> Spare for std::collections::HashMap<K, V, S> {
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+
+    fn is_empty(&self) -> bool {
+        std::collections::HashMap::is_empty(self)
     }
 }
 

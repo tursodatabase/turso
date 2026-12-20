@@ -1,3 +1,4 @@
+use crate::function::{AccumulatorFunc, AggFunc};
 use crate::schema::ident::Ident;
 use crate::translate::bind::BindContext;
 use std::sync::Arc;
@@ -13,7 +14,9 @@ use super::{
     plan::{Operation, QueryDestination, Search, SelectPlan},
     planner::TableMask,
 };
+use crate::dialect::{BinaryExprSide, KeyOrder, Strategy};
 use crate::translate::expr::comparison_affinity;
+use crate::translate::result_row::emit_columns_to_destination;
 use crate::turso_assert;
 use crate::{
     alloc::TursoIteratorExt,
@@ -32,8 +35,8 @@ use crate::{
             EqpDetail, EqpJoin, EqpSubquery, EqpSubqueryExec,
         },
         expr::{
-            bind_names_and_subqueries, get_expr_affinity, unwrap_parens, walk_expr, walk_expr_mut,
-            BindScope, QueryBindContext, WalkControl,
+            bind_names_and_subqueries, get_expr_affinity, translate_expr, unwrap_parens, walk_expr,
+            walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
         optimizer::optimize_select_plan,
         plan::{
@@ -58,7 +61,7 @@ struct DirectMaterializedSubquery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MaterializedFromClauseSubqueryStorage {
+pub(super) enum MaterializedFromClauseSubqueryStorage {
     TableBacked,
     DirectIndex,
 }
@@ -69,7 +72,7 @@ enum FromClauseSubqueryExecutionMode {
     DirectMaterializedIndex(DirectMaterializedSubquery),
 }
 
-pub(crate) fn materialized_from_clause_subquery_storage(
+pub(super) fn materialized_from_clause_subquery_storage(
     subquery: &crate::schema::FromClauseSubquery,
 ) -> Option<MaterializedFromClauseSubqueryStorage> {
     match subquery.plan.select_query_destination() {
@@ -155,7 +158,7 @@ fn count_shared_cte_references_in_plan(counts: &mut HashMap<usize, usize>, plan:
 
 /// Mark CTE references that must be materialized once and shared across
 /// multiple reads of the same query tree.
-pub(crate) fn mark_shared_cte_materialization_requirements(
+pub(super) fn mark_shared_cte_materialization_requirements(
     table_references: &mut TableReferences,
     non_from_clause_subqueries: &mut [NonFromClauseSubquery],
 ) {
@@ -308,7 +311,7 @@ pub(super) fn plan_select_arm(
 /// read them, and moves them from `bound` to `planned`. Each
 /// [ast::Expr::SubqueryResult] gets the registers or the cursor of its
 /// subquery.
-pub(crate) fn plan_bound_subqueries<'e>(
+fn plan_bound_subqueries<'e>(
     program: &mut ProgramBuilder,
     exprs: impl Iterator<Item = &'e mut ast::Expr>,
     bound: &mut Vec<NonFromClauseSubquery>,
@@ -377,6 +380,12 @@ fn plan_subquery_result(
     }
     if let Some(index) = bound.iter().position(|s| s.internal_id == *subquery_id) {
         let mut subquery = bound.remove(index);
+        // The typer wrote the IN comparison into the node after name binding listed the subquery.
+        if let (SubqueryType::In { tests, .. }, SubqueryType::In { tests: bound, .. }) =
+            (&mut *query_type, &mut subquery.query_type)
+        {
+            *bound = std::mem::take(tests);
+        }
         plan_bound_subquery(
             program,
             &mut subquery,
@@ -459,12 +468,14 @@ fn plan_bound_subquery(
             );
             SubqueryType::Exists { result_reg }
         }
-        SubqueryType::RowValue { .. } => finish_row_value_subquery_plan(program, plan, resolver),
-        SubqueryType::In { .. } => finish_in_subquery_plan(
+        SubqueryType::RowValue { .. } => finish_row_value_subquery_plan(program, plan, resolver)?,
+        SubqueryType::Array { .. } => finish_array_subquery_plan(program, plan, resolver)?,
+        SubqueryType::In { ref mut tests, .. } => finish_in_subquery_plan(
             program,
             plan,
             subquery.internal_id,
             lhs.expect("an IN subquery has a left side"),
+            std::mem::take(tests),
             referenced_tables,
             resolver,
         )?,
@@ -536,7 +547,7 @@ pub(super) fn plan_bound_query(
 /// windows of a SELECT is one of these (see
 /// [crate::translate::window::plan_windows]), so it is planned before the
 /// query that reads it.
-pub(crate) fn plan_from_clause_subqueries(
+pub(super) fn plan_from_clause_subqueries(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -562,7 +573,7 @@ fn finish_row_value_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     resolver: &Resolver,
-) -> SubqueryType {
+) -> Result<SubqueryType> {
     let reg_count = plan.select_result_columns().len();
     let reg_start = program.alloc_registers(reg_count);
 
@@ -590,6 +601,20 @@ fn finish_row_value_subquery_plan(
         .expect("a scalar subquery is a SELECT");
 
     let numeric = |n: i64| Box::new(ast::Expr::Literal(ast::Literal::Numeric(n.to_string())));
+    let query_type = SubqueryType::RowValue {
+        result_reg_start: reg_start,
+        num_regs: reg_count,
+        column: 0,
+        row_count_reg,
+    };
+    if resolver.catalog.dialect.limit_offset_evaluation()
+        == crate::dialect::LimitOffsetEvaluation::ByDialect
+        && limit.is_some()
+    {
+        // The dialect evaluates the LIMIT, because PostgreSQL rejects `LIMIT -1`. The row
+        // counter code lowers it afterwards.
+        return Ok(query_type);
+    }
     // When a second row is an error, the subquery stops after the second row:
     // LIMIT 0 and LIMIT 1 stay, and any other LIMIT (a negative one means no limit)
     // becomes 2, as `CASE X WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE 2 END`.
@@ -622,6 +647,7 @@ fn finish_row_value_subquery_plan(
                     Box::new(ast::Expr::cast(
                         ast::Expr::Literal(ast::Literal::Numeric("0".to_string())),
                         Some(ast::Type {
+                            namespace: None,
                             name: "NUMERIC".to_string(),
                             size: None,
                             array_dimensions: 0,
@@ -631,25 +657,77 @@ fn finish_row_value_subquery_plan(
             },
         });
     }
-    SubqueryType::RowValue {
-        result_reg_start: reg_start,
-        num_regs: reg_count,
-        column: 0,
-        row_count_reg,
-    }
+    Ok(query_type)
+}
+
+/// Sets the array register of a planned `ARRAY(subquery)` and the dialect aggregate that adds
+/// each row to the array. Unlike a scalar subquery, the rows are not limited.
+fn finish_array_subquery_plan(
+    program: &mut ProgramBuilder,
+    plan: &mut Plan,
+    resolver: &Resolver,
+) -> Result<SubqueryType> {
+    let typer = resolver.catalog.typer();
+    let [column] = crate::translate::typing::result_value_types(plan)[..] else {
+        unreachable!("the typer refuses an ARRAY subquery that has more than one column")
+    };
+    // The array has the column's type. Only the dialect knows that array type.
+    let aggregate = Arc::new(crate::dialect::DialectAggregate {
+        site: crate::dialect::CallSite {
+            function: None,
+            arguments: vec![column],
+            result: column,
+            input_collation: ast::CollationId::NONE,
+        },
+        func: typer.agg_func(crate::dialect::AggregateRequest::ArraySubLink { column })?,
+    });
+    let result_reg = program.alloc_register();
+    set_select_plan_destination(
+        plan,
+        &QueryDestination::ArraySubqueryResult {
+            result_reg,
+            aggregate,
+        },
+    );
+    Ok(SubqueryType::Array { result_reg })
 }
 
 /// Gives a planned IN subquery the ephemeral index that its rows go into.
-/// Before that, the operands get the casts of their comparison.
+/// Before that, a typed dialect checks the comparison.
+/// - `tests`: the comparison for each column. Empty without a typer.
 fn finish_in_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     subquery_id: TableInternalId,
     lhs: &mut ast::Expr,
+    tests: Vec<ast::InSubqueryColumnTest>,
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
-    cast_in_subquery_operands(lhs, referenced_tables, plan, resolver)?;
+    // The column types come from the typer. Without a typer they are None.
+    let types = plan.result_value_types();
+    let typed_key_collation = match &types {
+        Some(types) => {
+            turso_assert!(
+                tests.len() == types.len(),
+                "the typer compares each column of an IN subquery"
+            );
+            Some(check_typed_in_subquery(
+                lhs,
+                referenced_tables,
+                &tests,
+                resolver,
+            )?)
+        }
+        None => {
+            resolver
+                .typing
+                .assert_no_untyped_result_columns(plan.select_result_columns());
+            cast_in_subquery_operands(lhs, referenced_tables, plan, resolver)?;
+            None
+        }
+    };
+    let typed = typed_key_collation.is_some();
     let lhs = &*lhs;
     let result_columns = plan.select_result_columns();
     let table_references = plan.select_table_references();
@@ -671,6 +749,8 @@ fn finish_in_subquery_plan(
     // for its NotFound/Found probes.
     let rhs_context = ExprContext::new(Some(table_references), resolver);
     let rhs_affinities = match &*plan {
+        // Typed values get no SQLite affinity.
+        _ if typed => vec![crate::vdbe::affinity::Affinity::Blob; lhs_column_count],
         Plan::Select(select) => select.subquery_column_affinities(&rhs_context, resolver),
         Plan::CompoundSelect { right_most, .. } => {
             right_most.subquery_column_affinities(&rhs_context, resolver)
@@ -683,12 +763,16 @@ fn finish_in_subquery_plan(
     let mut affinity_chars = String::with_capacity(lhs_column_count);
     let mut lhs_exprs = Vec::with_capacity(lhs_column_count);
     for (lhs_expr, &rhs_affinity) in lhs_columns.zip(&rhs_affinities) {
-        let lhs_affinity = get_expr_affinity(
-            lhs_expr,
-            &ExprContext::new(Some(referenced_tables), resolver),
-        );
-        affinity_chars
-            .push(comparison_affinity(rhs_affinity, lhs_affinity, &rhs_context).aff_mask());
+        let affinity = if typed {
+            rhs_affinity
+        } else {
+            let lhs_affinity = get_expr_affinity(
+                lhs_expr,
+                &ExprContext::new(Some(referenced_tables), resolver),
+            );
+            comparison_affinity(rhs_affinity, lhs_affinity, &rhs_context)
+        };
+        affinity_chars.push(affinity.aff_mask());
         lhs_exprs.push(lhs_expr);
     }
     let in_affinity_str: Arc<String> = Arc::new(affinity_chars);
@@ -697,8 +781,12 @@ fn finish_in_subquery_plan(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let collation =
-                in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?;
+            // The typer refuses a row on the left side, so a typed IN has one column.
+            let collation = if let Some(collation) = &typed_key_collation {
+                collation.clone()
+            } else {
+                in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?
+            };
             Ok::<_, crate::LimboError>(IndexColumn {
                 name: c.name(table_references).unwrap_or("").to_string(),
                 order: SortOrder::Asc,
@@ -739,7 +827,45 @@ fn finish_in_subquery_plan(
     Ok(SubqueryType::In {
         cursor_id,
         affinity_str: in_affinity_str,
+        tests,
     })
+}
+
+/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`. Fails when an index
+/// search cannot run the typer's `=`.
+// FIXME(pg-opfamily): we only search an index with one comparison function, so `timestamp =
+// timestamptz` and other collations are refused. Run the operator per stored row instead.
+fn check_typed_in_subquery(
+    lhs: &ast::Expr,
+    referenced_tables: &TableReferences,
+    tests: &[ast::InSubqueryColumnTest],
+    resolver: &Resolver,
+) -> Result<crate::translate::collate::CollationSeq> {
+    let typing = resolver.typing.typer();
+    let typer = resolver.catalog.typer();
+    let [test] = tests else {
+        unreachable!("the typer refuses a row on the left side of IN (subquery)");
+    };
+    let search = |key: ast::ValueType, key_side: BinaryExprSide| -> Result<Option<KeyOrder>> {
+        Ok(typer
+            .key_search(test.operator, test.input_collation, key, key_side)?
+            .filter(|search| search.strategy == Strategy::Equal)
+            .map(|search| search.order))
+    };
+    // The optimizer can also search an index on the left side with each stored value,
+    // so a search keyed on the left side must run the operator too.
+    let stored = typing.value_type(&test.value, None);
+    let left = typing.value_type(lhs, Some(referenced_tables));
+    let (Some(order), Some(_)) = (
+        search(stored, BinaryExprSide::Rhs)?,
+        search(left, BinaryExprSide::Lhs)?,
+    ) else {
+        return Err(crate::LimboError::NotSupported(
+            "IN (subquery) on values that the engine cannot compare as the dialect does"
+                .to_string(),
+        ));
+    };
+    crate::translate::collate::key_order_collation(typer, stored, order)
 }
 
 /// Casts the operands of `lhs IN (subquery)` as the `=` that the dialect
@@ -840,6 +966,8 @@ pub(super) fn bind_subqueries_from_values(
         clause: SubqueryOrigin::SelectList,
         query: Some(&query),
         allows_aggregates: true,
+        // The VALUES list or the INSERT that reads it sets the types.
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for expr in values.iter_mut().flatten() {
@@ -898,6 +1026,8 @@ pub(super) fn bind_returning(
         clause: SubqueryOrigin::DmlReturning,
         query: Some(&query),
         pseudo_tables: &returned_row,
+        // The list is complete when all its terms are bound.
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for expr in returning_exprs(returning) {
@@ -910,6 +1040,9 @@ pub(super) fn bind_returning(
             connection,
         )?;
     }
+    resolver
+        .typing
+        .finish_returning_list(returning, table_references)?;
     let subqueries = query.subqueries.into_inner();
     let columns =
         super::expr::process_returning_clause(returning, table_references, &subqueries, resolver)?;
@@ -956,7 +1089,7 @@ fn returning_exprs(returning: &mut [ast::ResultColumn]) -> impl Iterator<Item = 
 /// query references. Trigger NEW/OLD references should already be rewritten
 /// to Expr::Register. `root` is the scope that the expression starts from.
 #[turso_macros::trace_stack]
-pub fn plan_subqueries_in_expr_without_from_clause(
+pub(super) fn plan_subqueries_in_expr_without_from_clause(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     expr: &mut ast::Expr,
@@ -1327,7 +1460,7 @@ fn choose_from_clause_subquery_execution_mode(
 
 /// Emit the subqueries contained in the FROM clause.
 /// This is done first so the results can be read in the main query loop.
-pub fn emit_from_clause_subqueries(
+pub(super) fn emit_from_clause_subqueries(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     tables: &mut TableReferences,
@@ -1920,8 +2053,16 @@ fn allocate_cursors_read_by_lateral_subquery(
     {
         return Ok(());
     }
-    let Table::FromClauseSubquery(subquery) = &table.table else {
-        unreachable!("only a FROM-clause subquery can be a LATERAL join");
+    let subquery = match &table.table {
+        Table::FromClauseSubquery(subquery) => subquery,
+        // The main loop evaluates the arguments of a FROM function, where the cursors of the
+        // tables on its left are open.
+        Table::Virtual(table)
+            if matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
+        {
+            return Ok(());
+        }
+        _ => unreachable!("only a FROM-clause subquery or a function can be a LATERAL join"),
     };
     let join_position = |internal_id: TableInternalId| {
         join_order
@@ -1958,7 +2099,7 @@ fn allocate_cursors_read_by_lateral_subquery(
 ///
 /// Since a subquery has its own Plan, it can contain nested subqueries,
 /// which can contain even more nested subqueries, etc.
-pub fn emit_from_clause_subquery(
+fn emit_from_clause_subquery(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     t_ctx: &mut TranslateCtx,
@@ -2255,13 +2396,24 @@ fn fork_resolver_boxed<'a>(resolver: &Resolver<'a>) -> Box<Resolver<'a>> {
 ///
 /// A correlated subquery is emitted as a subroutine, which is returned so
 /// that a `Gosub` can run the subquery again.
-pub fn emit_non_from_clause_subquery(
+pub(super) fn emit_non_from_clause_subquery(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: Plan,
     query_type: &SubqueryType,
     is_correlated: bool,
 ) -> Result<Option<Subroutine>> {
+    // A typed IN comparison can convert a subquery column. The rows then go through the
+    // conversion before they go into the ephemeral index.
+    let converted_columns = match query_type {
+        SubqueryType::In { tests, .. } => Some(tests.as_slice()).filter(|tests| {
+            tests.iter().any(|test| {
+                !matches!(&test.value, ast::Expr::Typed(node)
+                    if matches!(**node, ast::Typed::CaseTest { .. }))
+            })
+        }),
+        _ => None,
+    };
     program.nested(|program| {
         let subquery_id = program.next_subquery_eqp_id();
         match query_type {
@@ -2279,7 +2431,7 @@ pub fn emit_non_from_clause_subquery(
                     }
                 );
             }
-            SubqueryType::RowValue { .. } => {
+            SubqueryType::RowValue { .. } | SubqueryType::Array { .. } => {
                 emit_explain!(
                     program,
                     true,
@@ -2301,11 +2453,27 @@ pub fn emit_non_from_clause_subquery(
             None
         };
 
+        // AggFinal calls the dialect aggregate to build the array after the last row.
+        let array_final = match plan.select_query_destination() {
+            Some(QueryDestination::ArraySubqueryResult {
+                result_reg,
+                aggregate,
+            }) => Some(Insn::AggFinal {
+                register: *result_reg,
+                func: AccumulatorFunc::Agg(AggFunc::Dialect(aggregate.clone())),
+                collation: None,
+            }),
+            _ => None,
+        };
+
         // Helper closure to emit a select plan (simple or compound). The
         // closure captures `resolver` and `plan` from the enclosing scope; only `program` is passed explicitly so
         // that the outer scope can keep emitting instructions in between.
         // Called at most once, hence `FnOnce`.
         let emit_plan = move |program: &mut ProgramBuilder| -> Result<()> {
+            if let Some(tests) = converted_columns {
+                return emit_converted_in_subquery(program, resolver, plan, tests);
+            }
             match plan {
                 Plan::Select(select_plan) => emit_program_for_select_with_resolver(
                     program,
@@ -2351,6 +2519,13 @@ pub fn emit_non_from_clause_subquery(
                     is_table: false,
                 });
             }
+            // Each evaluation starts empty. AggFinal of a NULL state returns an empty array.
+            SubqueryType::Array { result_reg } => {
+                program.emit_insn(Insn::Null {
+                    dest: *result_reg,
+                    dest_end: None,
+                });
+            }
             SubqueryType::RowValue {
                 result_reg_start,
                 num_regs,
@@ -2372,6 +2547,9 @@ pub fn emit_non_from_clause_subquery(
             }
         }
         emit_plan(program)?;
+        if let Some(array_final) = array_final {
+            program.emit_insn(array_final);
+        }
         if let Some(subroutine) = subroutine {
             program.emit_insn(Insn::Return {
                 return_reg: subroutine.return_reg,
@@ -2389,7 +2567,79 @@ pub fn emit_non_from_clause_subquery(
     })
 }
 
-pub fn emit_non_from_clause_subqueries_for_phase(
+/// Emits a typed IN subquery whose comparison converts a column. The plan runs as a
+/// coroutine, and each row is converted before it goes into the ephemeral index.
+/// - `tests`: the value that the subquery stores for each column.
+fn emit_converted_in_subquery(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    mut plan: Plan,
+    tests: &[ast::InSubqueryColumnTest],
+) -> Result<()> {
+    let index_destination = plan
+        .select_query_destination()
+        .expect("a subquery has a query destination")
+        .clone();
+    let yield_reg = program.alloc_register();
+    let coroutine_start = program.allocate_label();
+    let coroutine_end = program.allocate_label();
+    set_select_plan_destination(
+        &mut plan,
+        &QueryDestination::CoroutineYield {
+            yield_reg,
+            coroutine_implementation_start: coroutine_start,
+        },
+    );
+    program.emit_insn(Insn::InitCoroutine {
+        yield_reg,
+        jump_on_definition: coroutine_end,
+        start_offset: coroutine_start,
+    });
+    program.preassign_label_to_next_insn(coroutine_start);
+    let columns_start = match plan {
+        Plan::Select(select_plan) => {
+            emit_program_for_select_with_resolver(
+                program,
+                resolver.fork_for_subquery(),
+                *select_plan,
+            )?;
+            program
+                .reg_result_cols_start
+                .expect("the code of a SELECT sets the registers of its result")
+        }
+        mut compound @ Plan::CompoundSelect { .. } => {
+            emit_program_for_compound_select(program, &resolver.fork_for_subquery(), &mut compound)?
+                .expect("a compound query that yields its rows has result registers")
+        }
+        _ => unreachable!("DML plans cannot be subqueries"),
+    };
+    program.emit_insn(Insn::EndCoroutine { yield_reg });
+    program.preassign_label_to_next_insn(coroutine_end);
+
+    let next_row = program.allocate_label();
+    let no_more_rows = program.allocate_label();
+    program.preassign_label_to_next_insn(next_row);
+    program.emit_insn(Insn::Yield {
+        yield_reg,
+        end_offset: no_more_rows,
+        subtype_clear_start_reg: 0,
+        subtype_clear_count: 0,
+    });
+    let converted_start = program.alloc_registers(tests.len());
+    for (i, test) in tests.iter().enumerate() {
+        with_case_test(program, Some(columns_start + i), |program| {
+            translate_expr(program, None, &test.value, converted_start + i, resolver)
+        })?;
+    }
+    emit_columns_to_destination(program, &index_destination, converted_start, tests.len())?;
+    program.emit_insn(Insn::Goto {
+        target_pc: next_row,
+    });
+    program.preassign_label_to_next_insn(no_more_rows);
+    Ok(())
+}
+
+pub(super) fn emit_non_from_clause_subqueries_for_phase(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     subqueries: &mut [NonFromClauseSubquery],
@@ -2441,7 +2691,7 @@ pub fn emit_non_from_clause_subqueries_for_phase(
     Ok(())
 }
 
-pub fn emit_non_from_clause_subqueries_for_eval_at(
+pub(super) fn emit_non_from_clause_subqueries_for_eval_at(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     subqueries: &mut [NonFromClauseSubquery],
@@ -2464,7 +2714,7 @@ pub fn emit_non_from_clause_subqueries_for_eval_at(
     )
 }
 
-pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
+pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
     let has_grouped_output = plan
         .group_by
         .as_ref()
@@ -2523,7 +2773,8 @@ pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
                 .reads_aggregate
                 .as_ref()
                 .expect("the subquery reads an aggregate of this query");
-            let error = crate::LimboError::ParseError(format!("misuse of aggregate: {name}()"));
+            let error =
+                crate::LimboError::MisusedAggregate(format!("misuse of aggregate: {name}()"));
             let SubqueryState::Unevaluated {
                 plan: Some(subquery_plan),
             } = &mut subquery.state
@@ -2624,7 +2875,7 @@ pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
 
 /// The columns of `plan`'s own tables that are read by its subqueries that run
 /// in `phase`.
-pub(crate) fn columns_read_by_subqueries(
+pub(super) fn columns_read_by_subqueries(
     plan: &SelectPlan,
     phase: SubqueryEvalPhase,
 ) -> Vec<ast::Expr> {

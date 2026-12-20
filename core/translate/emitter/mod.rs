@@ -28,6 +28,7 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{
     self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
 };
+use crate::dialect::LimitOffsetEvaluation;
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -39,7 +40,7 @@ use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::ColumnMask;
+use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
     affinity::Affinity,
@@ -58,6 +59,7 @@ use crate::{
     util::{exprs_are_equivalent, parse_numeric_literal},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -193,6 +195,8 @@ pub struct Resolver<'a> {
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     origin: StatementOrigin,
+    /// The statement's typer. Forks share it, because they compile parts of the same statement.
+    pub(super) typing: crate::translate::typing::TyperHandle,
 }
 
 /// The state that a resolver shares with its forks, which compile parts of
@@ -442,11 +446,13 @@ impl<'a> Resolver<'a> {
     pub(super) fn as_superuser<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let role = std::mem::replace(&mut self.row_security_role, RoleId::SUPERUSER);
         let role_is_not_superuser = std::mem::replace(&mut self.role_is_not_superuser, false);
-        let usage_role = self.catalog.replace_usage_role(None);
+        let usage = self
+            .catalog
+            .replace_usage_state(crate::security::roles::UsageState::NONE);
         let result = f(self);
         self.row_security_role = role;
         self.role_is_not_superuser = role_is_not_superuser;
-        self.catalog.replace_usage_role(usage_role);
+        self.catalog.replace_usage_state(usage);
         result
     }
 
@@ -454,7 +460,7 @@ impl<'a> Resolver<'a> {
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
-        temp_database: &'a RwLock<Option<crate::connection::TempDatabase>>,
+        temp_database: &'a RwLock<Option<Box<crate::connection::TempDatabase>>>,
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
@@ -465,18 +471,20 @@ impl<'a> Resolver<'a> {
         row_security_role: RoleId,
         origin: StatementOrigin,
     ) -> Self {
+        let catalog = CatalogContext::new(
+            schema,
+            database_schemas,
+            temp_database,
+            attached_databases,
+            qualifiers,
+            symbol_table,
+            enable_custom_types,
+            dialect,
+            search_path,
+        );
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
         Self {
-            catalog: CatalogContext::new(
-                schema,
-                database_schemas,
-                temp_database,
-                attached_databases,
-                qualifiers,
-                symbol_table,
-                enable_custom_types,
-                dialect,
-                search_path,
-            ),
+            catalog,
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
@@ -493,7 +501,15 @@ impl<'a> Resolver<'a> {
             required_permissions: RequiredPermissions::default(),
             row_security_role,
             origin,
+            typing,
         }
+    }
+
+    /// Makes the statement's schema lookups need USAGE of `role`. Restarts the typer so that
+    /// its lookups check the same role. Nothing is typed yet.
+    pub(super) fn require_usage_for(&mut self, role: RoleId) {
+        self.catalog.require_usage_for(role);
+        self.typing = crate::translate::typing::TyperHandle::start(&self.catalog);
     }
 
     pub fn schema(&self) -> &Schema {
@@ -533,6 +549,25 @@ impl<'a> Resolver<'a> {
         self.catalog.has_temp_database()
     }
 
+    /// The register map, to add registers to it. A resolver whose map has no
+    /// room takes the spare map of this thread first. A resolver takes the
+    /// spare map only here, so that it is free for a fork when the resolver
+    /// adds no registers, as the resolver of an UPDATE does.
+    pub(super) fn register_columns_mut(&mut self) -> &mut HashMap<usize, RegisterColumn> {
+        if self.register_columns.capacity() == 0 {
+            // The spare map of this thread, if it has one, is empty.
+            self.register_columns = SPARE_REGISTER_COLUMNS.with(Cell::take);
+        }
+        &mut self.register_columns
+    }
+
+    /// Empties the register map and keeps it as the spare map of this thread,
+    /// as the drop of a resolver does, so that the next map that this thread
+    /// fills, for example the map of a trigger firing, takes it.
+    pub(super) fn release_register_columns(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
+    }
+
     pub(super) fn fork(&self) -> Resolver<'a> {
         Resolver {
             catalog: self.catalog.fork(),
@@ -552,6 +587,7 @@ impl<'a> Resolver<'a> {
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
+            typing: self.typing.clone(),
         }
     }
 
@@ -574,16 +610,16 @@ impl<'a> Resolver<'a> {
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
+            typing: self.typing.clone(),
         }
     }
 
     /// Forks the resolver to make the code of a subquery, one query level
     /// deeper.
     pub(super) fn fork_for_subquery(&self) -> Resolver<'a> {
-        Resolver {
-            query_level: self.query_level + 1,
-            ..self.fork_with_expr_cache()
-        }
+        let mut fork = self.fork_with_expr_cache();
+        fork.query_level = self.query_level + 1;
+        fork
     }
 
     /// Counts a SELECT until the binder leaves its scope.
@@ -598,6 +634,20 @@ impl<'a> Resolver<'a> {
             depth: &self.fork_shared.query_nesting_depth,
             required_permissions: &self.required_permissions,
         })
+    }
+
+    /// Forks the resolver for an internal statement about SQLite tables, such as the
+    /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The fork has no typer.
+    pub(super) fn fork_for_internal_statement(&self) -> Resolver<'a> {
+        let catalog = self.catalog.for_internal_statement();
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
+        let mut fork = self.fork();
+        fork.catalog = catalog;
+        fork.role_is_not_superuser = false;
+        fork.row_security_role = RoleId::SUPERUSER;
+        fork.origin = StatementOrigin::InternalHelper;
+        fork.typing = typing;
+        fork
     }
 
     /// The outermost SELECT opens a scope but does not count as nesting.
@@ -956,6 +1006,44 @@ impl<'a> Resolver<'a> {
     }
 }
 
+impl Drop for Resolver<'_> {
+    /// Keeps the register map, emptied, as the spare map of this thread, for
+    /// the next resolver.
+    fn drop(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
+    }
+}
+
+/// The largest spare register map that a thread keeps: a map with room for
+/// 64 registers.
+const MAX_SPARE_REGISTER_COLUMNS: usize = 64;
+
+crate::thread::thread_local! {
+    /// The emptied register map of the last resolver or trigger firing of this
+    /// thread that had one, for the next one. Each INSERT, UPDATE and trigger
+    /// firing fills a register map, so without the spare map each of them
+    /// allocated one.
+    static SPARE_REGISTER_COLUMNS: Cell<HashMap<usize, RegisterColumn>> =
+        const { Cell::new(HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+}
+
+/// Keeps `map`, emptied, as the spare map of this thread, unless the thread
+/// keeps a map with as much room, or `map` has room for more than
+/// [MAX_SPARE_REGISTER_COLUMNS] registers.
+fn keep_spare_register_columns(mut map: HashMap<usize, RegisterColumn>) {
+    map.clear();
+    crate::vdbe::builder::keep_spare(map, MAX_SPARE_REGISTER_COLUMNS, |map| {
+        SPARE_REGISTER_COLUMNS.with(|spare| {
+            let current = spare.take();
+            spare.set(if current.capacity() >= map.capacity() {
+                current
+            } else {
+                map
+            });
+        });
+    });
+}
+
 /// Decrements the depth that [Resolver::enter_nested_query] counted, when the
 /// binder leaves the nested query.
 pub(super) struct NestedQueryGuard<'r> {
@@ -1266,7 +1354,7 @@ impl<'a> TranslateCtx<'a> {
 /// `Normal` is the default mode, it will iterate either the table itself or an index on the table.
 /// `PrebuiltEphemeralTable` is used when an ephemeral table containing the target rowids to update has
 /// been built and it is being used for iteration.
-pub(crate) enum UpdateRowSource {
+pub(super) enum UpdateRowSource {
     /// Iterate over the table itself or an index on the table
     Normal,
     /// Iterate over an ephemeral table containing the target rowids to update
@@ -1281,7 +1369,7 @@ pub(crate) enum UpdateRowSource {
 /// Used to distinguish database operations
 #[allow(clippy::upper_case_acronyms, dead_code)]
 #[derive(Debug, Clone)]
-pub(crate) enum OperationMode {
+pub(super) enum OperationMode {
     SELECT,
     INSERT,
     UPDATE(UpdateRowSource),
@@ -1366,10 +1454,10 @@ pub(super) fn prepare_cdc_if_necessary(
         }
     }
     let Some(turso_cdc_table) = schema.get_table(NamespaceId::ROOT, cdc_table) else {
-        crate::bail_parse_error!("no such table: {}", cdc_table);
+        crate::bail_error!(UndefinedTable, "no such table: {}", cdc_table);
     };
     let Some(cdc_btree) = turso_cdc_table.btree() else {
-        crate::bail_parse_error!("no such table: {}", cdc_table);
+        crate::bail_error!(UndefinedTable, "no such table: {}", cdc_table);
     };
     // A change to a table of an attached database writes its CDC row to the
     // main database too, so the statement needs a write transaction there. A
@@ -1424,7 +1512,7 @@ pub(super) fn emit_make_record<'a>(
     dest_reg: usize,
 ) {
     let mut storable_count = 0;
-    let affinity_str: String = cols
+    let affinity_str: CompactString = cols
         .into_iter()
         .filter(|c| !c.is_virtual_generated())
         .map(|c| {
@@ -1705,7 +1793,7 @@ pub(super) fn emit_cdc_insns(
         key_reg: change_id_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }
@@ -1780,7 +1868,7 @@ fn emit_cdc_commit_insns(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }
@@ -1963,6 +2051,7 @@ pub(super) fn init_limit(
     t_ctx: &mut TranslateCtx,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
+    destination: &QueryDestination,
     end_label: BranchOffset,
 ) -> Result<()> {
     if t_ctx.limit_ctx.is_none() && limit.is_some() {
@@ -1972,23 +2061,38 @@ pub(super) fn init_limit(
         return Ok(());
     };
 
-    if limit_ctx.initialize_counter {
-        if let Some(expr) = limit {
-            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+    match t_ctx.resolver.catalog.dialect.limit_offset_evaluation() {
+        LimitOffsetEvaluation::ByDialect => {
+            if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
+                let counters = emit_typed_counters(
+                    program,
+                    limit,
+                    limit_ctx.reg_limit,
+                    offset.as_deref(),
+                    destination,
+                    &t_ctx.resolver,
+                )?;
+                if let Some(OffsetCounter { offset, sum }) = counters {
+                    t_ctx.reg_offset = Some(offset);
+                    t_ctx.reg_limit_offset_sum = Some(sum);
+                }
+            }
         }
-    }
-
-    if t_ctx.reg_offset.is_none() {
-        if let Some(expr) = offset {
-            let offset_reg = program.alloc_register();
-            t_ctx.reg_offset = Some(offset_reg);
-            t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
-                program,
-                expr,
-                offset_reg,
-                limit_ctx.reg_limit,
-                &t_ctx.resolver,
-            )?);
+        LimitOffsetEvaluation::MustBeInteger => {
+            if let (true, Some(expr)) = (limit_ctx.initialize_counter, limit) {
+                emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+            }
+            if let (None, Some(expr)) = (t_ctx.reg_offset, offset) {
+                let offset_reg = program.alloc_register();
+                t_ctx.reg_offset = Some(offset_reg);
+                t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
+                    program,
+                    expr,
+                    offset_reg,
+                    limit_ctx.reg_limit,
+                    &t_ctx.resolver,
+                )?);
+            }
         }
     }
 
@@ -2108,6 +2212,15 @@ pub(super) fn emit_offset_counter(
         target_pc: None,
     });
 
+    Ok(emit_limit_offset_sum(program, reg_limit, reg_offset))
+}
+
+/// Emits the sum of the LIMIT and OFFSET counters, and returns its register.
+fn emit_limit_offset_sum(
+    program: &mut ProgramBuilder,
+    reg_limit: usize,
+    reg_offset: usize,
+) -> usize {
     let combined_reg = program.alloc_register();
     program.add_comment(program.offset(), "OFFSET + LIMIT");
     program.emit_insn(Insn::OffsetLimit {
@@ -2115,7 +2228,89 @@ pub(super) fn emit_offset_counter(
         offset_reg: reg_offset,
         combined_reg,
     });
-    Ok(combined_reg)
+    combined_reg
+}
+
+/// The registers of an OFFSET: its counter, and the sum of OFFSET and LIMIT.
+pub(crate) struct OffsetCounter {
+    pub(crate) offset: usize,
+    pub(crate) sum: usize,
+}
+
+/// [emit_limit_counter] and [emit_offset_counter] when a dialect function checks each count
+/// ([LimitOffsetEvaluation::ByDialect]). Computes OFFSET before LIMIT.
+pub(super) fn emit_typed_counters(
+    program: &mut ProgramBuilder,
+    limit: &Expr,
+    reg_limit: usize,
+    offset: Option<&Expr>,
+    destination: &QueryDestination,
+    resolver: &Resolver,
+) -> Result<Option<OffsetCounter>> {
+    let reg_offset = match offset {
+        Some(offset) => {
+            let reg_offset = program.alloc_register();
+            program.add_comment(program.offset(), "OFFSET counter");
+            crate::translate::expr::translate_row_count(
+                program, offset, "OFFSET", reg_offset, resolver,
+            )?;
+            emit_default_for_null_count(program, reg_offset, 0);
+            Some(reg_offset)
+        }
+        None => None,
+    };
+    if matches!(limit, Expr::Literal(_)) {
+        // Core wrote this count, for a scalar subquery with no LIMIT.
+        emit_limit_counter(program, limit, reg_limit, resolver)?;
+    } else {
+        program.add_comment(program.offset(), "LIMIT counter");
+        crate::translate::expr::translate_row_count(program, limit, "LIMIT", reg_limit, resolver)?;
+        match destination {
+            // A scalar subquery stops after its first row, or after the second
+            // when a second row is an error.
+            QueryDestination::RowValueSubqueryResult { row_count_reg, .. } => {
+                let most = if row_count_reg.is_some() { 2 } else { 1 };
+                emit_default_for_null_count(program, reg_limit, most);
+                emit_clamp_max(program, reg_limit, most);
+            }
+            _ => emit_default_for_null_count(program, reg_limit, -1),
+        }
+    }
+    Ok(reg_offset.map(|offset| OffsetCounter {
+        offset,
+        sum: emit_limit_offset_sum(program, reg_limit, offset),
+    }))
+}
+
+/// Sets the integer in `reg` to `most` when it is more than `most`.
+fn emit_clamp_max(program: &mut ProgramBuilder, reg: usize, most: i64) {
+    let most_reg = program.alloc_register();
+    program.emit_int(most, most_reg);
+    let done = program.allocate_label();
+    program.emit_insn(Insn::Le {
+        lhs: reg,
+        rhs: most_reg,
+        target_pc: done,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    program.emit_int(most, reg);
+    program.preassign_label_to_next_insn(done);
+}
+
+/// Sets the row count in `reg` to `count` when it is NULL. NULL means no LIMIT (a negative
+/// counter) and no OFFSET (0).
+fn emit_default_for_null_count(program: &mut ProgramBuilder, reg: usize, count: i64) {
+    let has_count = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg,
+        target_pc: has_count,
+    });
+    program.emit_insn(Insn::Integer {
+        value: count,
+        dest: reg,
+    });
+    program.preassign_label_to_next_insn(has_count);
 }
 
 /// Emits `target_columns`, plus the columns needed by `target_columns`, into a
@@ -2452,7 +2647,7 @@ fn emit_check_constraint_bytecode(
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code: SQLITE_CONSTRAINT_CHECK,
-                    description: constraint_name.to_string(),
+                    description: constraint_name.into(),
                     on_error: crate::vdbe::insn::HaltAction::Error(
                         crate::error::ErrorAction::from_resolve_type(or_conflict),
                     ),

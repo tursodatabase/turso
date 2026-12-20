@@ -14,46 +14,47 @@ pub(crate) mod bind;
 pub(crate) mod catalog;
 pub(crate) mod collate;
 mod compound_select;
-pub(crate) mod delete;
+mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
 pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
-pub(crate) mod expression_index;
-pub(crate) mod fkeys;
-pub(crate) mod foreign_key_check;
+mod expression_index;
+mod fkeys;
+mod foreign_key_check;
 pub(crate) mod group_by;
 pub(crate) mod index;
 pub(crate) mod insert;
 pub(crate) mod integrity_check;
 pub(crate) mod main_loop;
 pub(crate) mod optimizer;
-pub(crate) mod order_by;
+mod order_by;
 pub(crate) mod plan;
 pub(crate) mod planner;
 pub(crate) mod pragma;
-pub(crate) mod recursive_cte;
-pub(crate) mod result_column_types;
+mod recursive_cte;
+mod result_column_types;
 pub(crate) mod result_row;
 pub(crate) mod roles;
-pub(crate) mod rollback;
+mod rollback;
 pub(crate) mod row_security;
 pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
-pub(crate) mod stmt_journal;
-pub(crate) mod stored_names;
+mod stmt_journal;
+mod stored_names;
 mod subprogram;
-pub(crate) mod subquery;
-pub(crate) mod transaction;
+mod subquery;
+mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
-pub(crate) mod update;
-pub(crate) mod upsert;
-pub(crate) mod user_function;
-pub(crate) mod vacuum;
+pub(crate) mod typing;
+mod update;
+mod upsert;
+mod user_function;
+mod vacuum;
 mod values;
 pub(crate) mod view;
 mod window;
@@ -169,6 +170,9 @@ pub fn translate(
         }
         stmt => translate_statement(stmt, &mut resolver, &mut program, &connection, input)?,
     }
+
+    // Everything is typed now, so each parameter has the type of its first use.
+    resolver.typing.finish_statement(&mut program.parameters)?;
 
     let required_permissions = resolver.required_permissions.take();
     if !matches!(query_mode, QueryMode::Normal) {
@@ -360,7 +364,7 @@ fn analyze_top_level<'a>(
     let mut parameters = crate::parameters::Parameters::new();
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {
-            parameters.register_parameter(parameter);
+            parameters.register_parameter(parameter)?;
         }
         Ok(WalkControl::Continue)
     })?;
@@ -460,9 +464,7 @@ fn new_resolver<'a>(
             .dialect
             .role_is_superuser(schema, connection.current_role())
     {
-        resolver
-            .catalog
-            .limit_to_usable_namespaces(connection.current_role());
+        resolver.require_usage_for(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
@@ -544,7 +546,7 @@ pub(crate) fn build_program(
 ///
 /// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
-pub fn translate_inner(
+fn translate_inner(
     stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
@@ -728,31 +730,46 @@ fn translate_statement(
         }
     }
 
-    if !program.flags.reads_stored_values() {
-        // Only a compound SELECT has branches. The result columns of any other
-        // statement are its only branch, which needs no list.
-        program.result_array_decode = if program.result_column_branches.is_empty() {
-            result_row::array_decode_for_results(
-                &[program.result_columns.as_slice()],
-                &program.table_references,
-                resolver,
-            )
-        } else {
-            let branches: Vec<&[plan::ResultSetColumn]> = program
-                .result_column_branches
-                .iter()
-                .map(Vec::as_slice)
-                .collect();
-            result_row::array_decode_for_results(&branches, &program.table_references, resolver)
-        };
-    }
-
-    if connection.experimental_custom_types_enabled() {
-        program.result_column_types = result_column_types::result_column_types(
-            &program.result_columns,
-            &program.table_references,
-            resolver,
-        );
+    match plan::result_value_types(&program.result_columns) {
+        // Typed result columns leave in their type's stored form, and the frontend converts them
+        // for the client. Core does not decode their arrays.
+        Some(types) => {
+            program.result_column_types =
+                Some(result_column_types::typed_result_column_types(&types));
+        }
+        None => {
+            resolver
+                .typing
+                .assert_no_untyped_result_columns(&program.result_columns);
+            if !program.flags.reads_stored_values() {
+                // Only a compound SELECT has branches.
+                program.result_array_decode = if program.result_column_branches.is_empty() {
+                    result_row::array_decode_for_results(
+                        &[program.result_columns.as_slice()],
+                        &program.table_references,
+                        resolver,
+                    )
+                } else {
+                    let branches: Vec<&[plan::ResultSetColumn]> = program
+                        .result_column_branches
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect();
+                    result_row::array_decode_for_results(
+                        &branches,
+                        &program.table_references,
+                        resolver,
+                    )
+                };
+            }
+            if connection.experimental_custom_types_enabled() {
+                program.result_column_types = Some(result_column_types::result_column_types(
+                    &program.result_columns,
+                    &program.table_references,
+                    resolver,
+                ));
+            }
+        }
     }
 
     // After translation so that name resolution errors come first, as in
@@ -1048,12 +1065,14 @@ fn translate_other_statement(
             name,
             argument_count,
             body,
+            types,
             sql,
         } => user_function::translate_create_function(
             or_replace,
             &name,
             argument_count,
             &body,
+            types.as_ref(),
             &sql,
             resolver,
             program,

@@ -217,7 +217,7 @@ fn integer_and_inet(function: &str, args: &[Register]) -> Result<Option<(i64, In
 }
 
 /// `network_sub`: whether `a1` is a subnet of `a2`.
-pub(super) fn network_sub(a1: &InetStruct, a2: &InetStruct) -> bool {
+fn network_sub(a1: &InetStruct, a2: &InetStruct) -> bool {
     if a1.family == a2.family {
         return a1.bits > a2.bits && bitncmp(&a1.ipaddr, &a2.ipaddr, i32::from(a2.bits)) == 0;
     }
@@ -226,7 +226,7 @@ pub(super) fn network_sub(a1: &InetStruct, a2: &InetStruct) -> bool {
 }
 
 /// `network_subeq`: whether `a1` is a subnet of `a2` or equal to it.
-pub(super) fn network_subeq(a1: &InetStruct, a2: &InetStruct) -> bool {
+fn network_subeq(a1: &InetStruct, a2: &InetStruct) -> bool {
     if a1.family == a2.family {
         return a1.bits >= a2.bits && bitncmp(&a1.ipaddr, &a2.ipaddr, i32::from(a2.bits)) == 0;
     }
@@ -235,7 +235,7 @@ pub(super) fn network_subeq(a1: &InetStruct, a2: &InetStruct) -> bool {
 }
 
 /// `network_sup`: whether `a1` is a supernet of `a2`.
-pub(super) fn network_sup(a1: &InetStruct, a2: &InetStruct) -> bool {
+fn network_sup(a1: &InetStruct, a2: &InetStruct) -> bool {
     if a1.family == a2.family {
         return a1.bits < a2.bits && bitncmp(&a1.ipaddr, &a2.ipaddr, i32::from(a1.bits)) == 0;
     }
@@ -244,7 +244,7 @@ pub(super) fn network_sup(a1: &InetStruct, a2: &InetStruct) -> bool {
 }
 
 /// `network_supeq`: whether `a1` is a supernet of `a2` or equal to it.
-pub(super) fn network_supeq(a1: &InetStruct, a2: &InetStruct) -> bool {
+fn network_supeq(a1: &InetStruct, a2: &InetStruct) -> bool {
     if a1.family == a2.family {
         return a1.bits <= a2.bits && bitncmp(&a1.ipaddr, &a2.ipaddr, i32::from(a1.bits)) == 0;
     }
@@ -253,7 +253,7 @@ pub(super) fn network_supeq(a1: &InetStruct, a2: &InetStruct) -> bool {
 }
 
 /// `network_overlap`: whether one of the networks contains the other.
-pub(super) fn network_overlap(a1: &InetStruct, a2: &InetStruct) -> bool {
+fn network_overlap(a1: &InetStruct, a2: &InetStruct) -> bool {
     if a1.family == a2.family {
         return bitncmp(&a1.ipaddr, &a2.ipaddr, i32::from(a1.bits.min(a2.bits))) == 0;
     }

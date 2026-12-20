@@ -47,11 +47,11 @@ use turso_sync_engine::sync_encryption::SyncEncryption;
 #[command(author, version, about, long_about = None)]
 pub struct Opts {
     #[clap(index = 1, help = "SQLite database file", default_value = ":memory:")]
-    pub database: Option<PathBuf>,
+    pub(crate) database: Option<PathBuf>,
     #[clap(index = 2, help = "Optional SQL command to execute")]
-    pub sql: Option<String>,
+    sql: Option<String>,
     #[clap(short = 'm', long, default_value_t = OutputMode::Pretty)]
-    pub output_mode: OutputMode,
+    pub(crate) output_mode: OutputMode,
     #[clap(short, long, default_value = "")]
     pub output: String,
     #[clap(
@@ -60,48 +60,48 @@ pub struct Opts {
         help = "don't display program information on start",
         default_value_t = false
     )]
-    pub quiet: bool,
+    quiet: bool,
     #[clap(short, long, help = "Print commands before execution")]
-    pub echo: bool,
+    echo: bool,
     #[clap(
         short = 'v',
         long,
         help = "Select VFS. options are io_uring (if feature enabled), experimental_win_iocp (if feature enabled on windows), memory, and syscall"
     )]
-    pub vfs: Option<String>,
+    pub(crate) vfs: Option<String>,
     #[clap(long, help = "Open the database in read-only mode")]
-    pub readonly: bool,
+    pub(crate) readonly: bool,
     #[clap(long, help = "Enable experimental views feature")]
-    pub experimental_views: bool,
+    experimental_views: bool,
     #[clap(long, help = "Removed: custom types are not supported in SQLite mode")]
-    pub experimental_custom_types: bool,
+    experimental_custom_types: bool,
     #[clap(short = 't', long, help = "specify output file for log traces")]
-    pub tracing_output: Option<String>,
+    tracing_output: Option<String>,
     #[clap(long, help = "Start MCP server instead of interactive shell")]
-    pub mcp: bool,
+    pub(crate) mcp: bool,
     #[clap(
         long,
         help = "Start sync server instead of interactive shell and listen at given address (e.g. 0.0.0.0:8080)"
     )]
-    pub sync_server: Option<String>,
+    pub(crate) sync_server: Option<String>,
     #[clap(long, requires_all = ["sync_server", "sync_encryption_key_file"], help = "Cipher for encrypted sync databases (e.g. aes256gcm)")]
-    pub sync_encryption_cipher: Option<String>,
+    sync_encryption_cipher: Option<String>,
     #[clap(long, requires_all = ["sync_server", "sync_encryption_cipher"], help = "File containing the hex-encoded cloud database key")]
-    pub sync_encryption_key_file: Option<PathBuf>,
+    sync_encryption_key_file: Option<PathBuf>,
     #[clap(
         long,
         requires = "sync_server",
         conflicts_with = "database",
         help = "Serve every database under PATH over the sync server, addressed as /db/{name}"
     )]
-    pub sync_dir: Option<PathBuf>,
+    pub(crate) sync_dir: Option<PathBuf>,
     #[clap(
         long,
         requires = "sync_dir",
         default_value_t = 256,
         help = "Most databases held open at once under --sync-dir, one connection each; more may exist on disk"
     )]
-    pub sync_max_databases: usize,
+    pub(crate) sync_max_databases: usize,
     #[clap(
         long,
         requires = "sync_server",
@@ -109,37 +109,37 @@ pub struct Opts {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_SYNC_WORKERS),
         help = "Threads handling sync server requests at once; requests to the same database still run one at a time"
     )]
-    pub sync_workers: usize,
+    pub(crate) sync_workers: usize,
     #[clap(long, help = "Enable experimental encryption feature")]
-    pub experimental_encryption: bool,
+    experimental_encryption: bool,
     #[clap(long, help = "Enable experimental index method feature")]
-    pub experimental_index_method: bool,
+    experimental_index_method: bool,
     #[clap(long, help = "Enable experimental autovacuum feature")]
-    pub experimental_autovacuum: bool,
+    experimental_autovacuum: bool,
     #[clap(long, help = "Enable experimental vacuum feature")]
-    pub experimental_vacuum: bool,
+    experimental_vacuum: bool,
     #[clap(long, help = "Enable experimental attach feature")]
-    pub experimental_attach: bool,
+    experimental_attach: bool,
     #[clap(long, help = "Enable experimental WITHOUT ROWID tables feature")]
-    pub experimental_without_rowid: bool,
+    experimental_without_rowid: bool,
     #[clap(
         long,
         help = "Enable experimental multiprocess WAL coordination (on Windows, use --vfs experimental_win_iocp)"
     )]
-    pub experimental_multiprocess_wal: bool,
+    experimental_multiprocess_wal: bool,
     #[clap(
         long,
         help = "Enable experimental passive MVCC checkpointing (requires journal_mode=mvcc)"
     )]
-    pub experimental_mvcc_passive_checkpoint: bool,
+    pub(crate) experimental_mvcc_passive_checkpoint: bool,
     #[cfg(feature = "mvcc_repl")]
     #[clap(long, help = "Start MVCC concurrent transaction harness")]
-    pub mvcc: bool,
+    pub(crate) mvcc: bool,
     #[clap(
         long,
         help = "Enable unsafe testing features (e.g. sqlite_dbpage writes)"
     )]
-    pub unsafe_testing: bool,
+    unsafe_testing: bool,
 }
 
 const MAX_SYNC_WORKERS: u64 = 1024;
@@ -155,17 +155,17 @@ fn default_sync_workers() -> usize {
 const PROMPT: &str = "turso> ";
 
 pub struct Limbo {
-    pub prompt: String,
+    prompt: String,
     io: Arc<dyn turso_core::IO>,
     writer: Option<Box<dyn Write>>,
     conn: Arc<turso_core::Connection>,
-    pub interrupt_count: Arc<AtomicUsize>,
+    pub(crate) interrupt_count: Arc<AtomicUsize>,
     input_buff: ManuallyDrop<String>,
     pub(crate) opts: Settings,
     pub(crate) db_opts: turso_core::DatabaseOpts,
     pub(crate) sync_encryption: Option<SyncEncryption>,
     read_state: CompletionScanner,
-    pub rl: Option<Editor<LimboHelper, DefaultHistory>>,
+    rl: Option<Editor<LimboHelper, DefaultHistory>>,
     config: Option<Config>,
     had_query_error: bool,
     parameter_bindings: Vec<ParameterBinding>,
@@ -370,12 +370,12 @@ impl Limbo {
         Ok((app, guard))
     }
 
-    pub fn with_config(mut self, config: Config) -> Self {
+    pub(crate) fn with_config(mut self, config: Config) -> Self {
         self.config = Some(config);
         self
     }
 
-    pub fn with_readline(mut self, mut rl: Editor<LimboHelper, DefaultHistory>) -> Self {
+    pub(crate) fn with_readline(mut self, mut rl: Editor<LimboHelper, DefaultHistory>) -> Self {
         let h = LimboHelper::new(
             self.conn.clone(),
             self.config.as_ref().map(|c| c.highlight.clone()),
@@ -484,25 +484,25 @@ impl Limbo {
         Ok(())
     }
 
-    pub fn reset_input(&mut self) {
+    pub(crate) fn reset_input(&mut self) {
         self.prompt = PROMPT.to_string();
         self.input_buff.clear();
         self.read_state = CompletionScanner::default();
     }
 
-    pub fn close_conn(&mut self) -> Result<(), LimboError> {
+    pub(crate) fn close_conn(&mut self) -> Result<(), LimboError> {
         self.conn.close()
     }
 
-    pub fn get_connection(&self) -> Arc<turso_core::Connection> {
+    pub(crate) fn get_connection(&self) -> Arc<turso_core::Connection> {
         self.conn.clone()
     }
 
-    pub fn is_mcp_mode(&self) -> bool {
+    pub(crate) fn is_mcp_mode(&self) -> bool {
         self.opts.mcp
     }
 
-    pub fn is_sync_server_mode(&self) -> bool {
+    pub(crate) fn is_sync_server_mode(&self) -> bool {
         self.opts.sync_server_address.is_some()
     }
 
@@ -510,11 +510,11 @@ impl Limbo {
         self.io.clone()
     }
 
-    pub fn get_interrupt_count(&self) -> Arc<AtomicUsize> {
+    pub(crate) fn get_interrupt_count(&self) -> Arc<AtomicUsize> {
         self.interrupt_count.clone()
     }
 
-    pub fn has_query_error(&self) -> bool {
+    pub(crate) fn has_query_error(&self) -> bool {
         self.had_query_error
     }
 
@@ -800,7 +800,7 @@ impl Limbo {
     }
 
     // consume will consume `input_buff`
-    pub fn consume(&mut self, flush: bool) {
+    pub(crate) fn consume(&mut self, flush: bool) {
         if self.input_buff.trim().is_empty() {
             return;
         }
@@ -866,7 +866,7 @@ impl Limbo {
         }
     }
 
-    pub fn handle_dot_command(&mut self, line: &str) {
+    fn handle_dot_command(&mut self, line: &str) {
         let (args, unterminated_quote) = tokenize_dot_command(line);
         if let Some(quote) = unterminated_quote {
             let _ = self.writeln_fmt(format_args!("unterminated {quote} quote"));
@@ -1426,7 +1426,7 @@ impl Limbo {
         }
     }
 
-    pub fn init_tracing(opts: &Opts) -> Result<WorkerGuard, std::io::Error> {
+    fn init_tracing(opts: &Opts) -> Result<WorkerGuard, std::io::Error> {
         let ((non_blocking, guard), should_emit_ansi) = if let Some(file) = &opts.tracing_output {
             (
                 tracing_appender::non_blocking(
@@ -1836,7 +1836,7 @@ impl Limbo {
 
     // readline will read inputs from rustyline or stdin
     // and write it to input_buff.
-    pub fn readline(&mut self) -> Result<(), ReadlineError> {
+    pub(crate) fn readline(&mut self) -> Result<(), ReadlineError> {
         use std::fmt::Write;
 
         let prev_len = self.input_buff.len();
@@ -1861,7 +1861,7 @@ impl Limbo {
         Ok(())
     }
 
-    pub fn dump_database_from_conn<W: Write, P: ProgressSink>(
+    fn dump_database_from_conn<W: Write, P: ProgressSink>(
         fk: bool,
         conn: Arc<Connection>,
         out: &mut W,

@@ -543,7 +543,7 @@ impl ScalarReturn for Json {
 
 /// A `jsonb` value in its text form. Returning one gives the function the
 /// type `jsonb`, as in PostgreSQL, instead of text.
-pub(crate) struct Jsonb(pub(crate) String);
+struct Jsonb(String);
 
 impl ScalarReturn for Jsonb {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("jsonb"));
@@ -567,7 +567,7 @@ impl ScalarReturn for Boolean {
 }
 
 /// A `uuid` value as its 16 bytes.
-pub(crate) struct Uuid(pub(crate) [u8; 16]);
+struct Uuid([u8; 16]);
 
 impl ScalarReturn for Uuid {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("uuid"));
@@ -2089,12 +2089,13 @@ fn json_array_layout(
 ) -> (JsonElement, usize, Option<TextOutput>) {
     let element_type = type_name.trim_end_matches("[]");
     let dimensions = (type_name.len() - element_type.len()) / 2;
-    // A type whose values are arrays, such as int2vector, says so where it
-    // is registered, and adds one dimension.
-    let element_of_values = crate::pg_type::BUILT_IN_TYPES
-        .iter()
-        .find(|ty| ty.name == element_type)
-        .and_then(|ty| ty.support.array_element());
+    // Vectors add a dimension. A fixed-length type such as name has
+    // typelem too, but its subscripts address raw storage.
+    let element_of_values =
+        turso_pg_catalog::PgType::by_name(crate::procs::PG_CATALOG, element_type)
+            .filter(|ty| ty.typcategory == 'A')
+            .and_then(|ty| turso_pg_catalog::PgType::by_oid(ty.typelem))
+            .map(|element| element.typname);
     let (element, dimensions) = match element_of_values {
         Some(element) => (JsonElement::of_type(element), dimensions + 1),
         None => (JsonElement::of_type(element_type), dimensions),
@@ -2423,7 +2424,7 @@ pub(crate) fn invalid_json() -> LimboError {
     )
 }
 
-pub(crate) fn unsupported_unicode_escape() -> LimboError {
+fn unsupported_unicode_escape() -> LimboError {
     sqlstate_error(
         ERRCODE_UNTRANSLATABLE_CHARACTER,
         "unsupported Unicode escape sequence",
@@ -2769,22 +2770,20 @@ fn exec_pg_encoding_to_char(encoding: i64) -> &'static str {
 /// The name of a type as `format_type` prints it, where the connection also
 /// knows the types made by CREATE TYPE and CREATE DOMAIN.
 fn format_type_in(connection: &Connection, type_oid: i64, typemod: Option<i64>) -> String {
-    if crate::pg_type::type_format_name(type_oid, typemod).is_none() {
-        if let Some(name) = crate::catalog::custom_type_name(connection, type_oid) {
-            return name;
-        }
+    if type_oid == 0 {
+        return "-".to_string();
     }
-    format_type(type_oid, typemod)
+    crate::pg_type::type_format_name(Some(connection), type_oid, typemod)
+        .unwrap_or_else(|| "???".to_string())
 }
 
-/// FIXME(pg-catalog): The name of each type comes from the type that tursopg registers, or from its row in `BUILT_IN_TYPES`, because pg_type does not say how `format_type` prints a type. A rule in pg_type for that replaces both.
 /// The name of a type as `format_type` prints it: `-` for the oid 0 and `???`
 /// for an oid that no type of tursopg has.
 pub(crate) fn format_type(type_oid: i64, typemod: Option<i64>) -> String {
     if type_oid == 0 {
         return "-".to_string();
     }
-    crate::pg_type::type_format_name(type_oid, typemod).unwrap_or_else(|| "???".to_string())
+    crate::pg_type::type_format_name(None, type_oid, typemod).unwrap_or_else(|| "???".to_string())
 }
 
 /// pg_input_is_valid(text, type) → boolean
@@ -2936,7 +2935,7 @@ fn pg_type_name(value: &Value) -> &'static str {
 
 /// What is wrong with text as input of a type: PostgreSQL's message and
 /// SQLSTATE.
-pub(crate) type InputError = (String, String);
+type InputError = (String, String);
 
 /// What is wrong with `input` as text of the type that `type_name` names, or
 /// None when the type reads it. `type_name` is resolved as a statement
@@ -2949,6 +2948,15 @@ pub(crate) fn validate_pg_input(
 ) -> Result<Option<InputError>> {
     let ty = lookup_type_name(conn, type_name)?;
     // FIXME(pg-catalog): The text of an array, of an enum or a domain, and of a row type is not checked, because none of them has an INPUT. An INPUT for each type made by CREATE TYPE and for arrays replaces this refusal (see `Type::input`).
+    if let NamedTypeKind::BuiltIn { oid, .. } = ty.kind {
+        if crate::pg_type::built_in_type(oid).is_none() {
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!("type \"{}\" is not supported", ty.written_name),
+                None,
+            ));
+        }
+    }
     let element_name = match ty.kind {
         NamedTypeKind::BuiltIn { typname, .. } => typname,
         NamedTypeKind::Custom { .. } | NamedTypeKind::RowOfRelation => ty.written_name.as_str(),
@@ -3089,7 +3097,7 @@ fn hand_written_input_error(
 /// as PostgreSQL's boolean input (boolin) reads it: white space around the
 /// text does not matter, and [`parse_bool`] reads the remaining text.
 /// None when the text is not a boolean literal.
-pub fn parse_pg_bool(text: &str) -> Option<bool> {
+pub(crate) fn parse_pg_bool(text: &str) -> Option<bool> {
     // The white space is the white space of C's isspace, which includes the
     // vertical tab. Rust's is_ascii_whitespace does not include it.
     parse_bool(text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}'))
@@ -3169,22 +3177,24 @@ fn validate_json_braces(s: &str) -> bool {
 
 mod call;
 mod datum;
-mod error;
+pub(crate) mod error;
 mod numutils;
-mod session;
+pub(crate) use numutils::pg_strtoint64;
+pub(crate) mod session;
 
 // src/backend/utils/adt, src/backend/access/nbtree/nbtcompare.c,
 // src/backend/access/hash/hashfunc.c and src/common/hashfn.c.
 mod acl;
 mod array_userfuncs;
 mod arrayfuncs;
-mod arrayutils;
+pub(crate) mod arrayutils;
 mod ascii;
 mod bool;
 mod cash;
 mod char;
 mod cryptohashfuncs;
 mod date;
+pub(crate) use date::anytime_typmod_check;
 mod datetime;
 mod dbsize;
 mod domains;
@@ -3204,7 +3214,7 @@ mod jsonb;
 mod jsonb_op;
 mod jsonfuncs;
 mod like;
-mod lsyscache;
+pub(crate) mod lsyscache;
 mod mac;
 mod mac8;
 mod mbutils;
@@ -3214,28 +3224,29 @@ mod name;
 mod namespace;
 mod nbtcompare;
 mod network;
-mod numeric;
+pub(crate) mod numeric;
 mod oid;
 mod oracle_compat;
 mod orderedsetaggs;
 mod partitionfuncs;
 mod pg_crc;
-mod pg_locale;
+pub(crate) mod pg_locale;
 mod pg_lsn;
 mod pg_publication;
 mod pg_strong_random;
 mod pqformat;
 mod pseudorandomfuncs;
 mod pseudotypes;
-mod quote;
+pub(crate) mod quote;
 mod rangetypes;
 mod regex;
 mod regexp;
-mod regproc;
+pub(crate) mod regproc;
 mod rowtypes;
-mod ruleutils;
+pub(crate) mod ruleutils;
 mod tid;
 mod timestamp;
+pub(crate) use timestamp::anytimestamp_typmod_check;
 mod uuid;
 mod varbit;
 mod varchar;

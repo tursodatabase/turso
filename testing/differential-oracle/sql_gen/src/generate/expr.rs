@@ -19,7 +19,7 @@ use sql_gen_macros::trace_gen;
 
 /// Generate an expression. In the PostgreSQL dialect, the expression has the
 /// type of a column in scope or another PostgreSQL type.
-pub fn generate_expr<C: Capabilities>(
+pub(super) fn generate_expr<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     depth: usize,
@@ -154,7 +154,7 @@ fn filter_by_depth_validity<C: Capabilities>(
 }
 
 /// Check if an expression kind is valid given the current depth state.
-pub(crate) fn is_expr_valid_for_depth(
+pub(super) fn is_expr_valid_for_depth(
     kind: ExprKind,
     depth: usize,
     max_expr_depth: usize,
@@ -438,7 +438,7 @@ fn choose_pattern_column(ctx: &mut Context) -> Option<(Option<String>, String, C
 
 /// Returns the text that LIKE or GLOB sees for `lit`, or `None` for values
 /// whose text form is not worth building a pattern from.
-pub(crate) fn literal_pattern_source(lit: &Literal) -> Option<String> {
+pub(super) fn literal_pattern_source(lit: &Literal) -> Option<String> {
     match lit {
         Literal::Text(s) => Some(s.clone()),
         Literal::Integer(i) => Some(i.to_string()),
@@ -453,7 +453,7 @@ pub(crate) fn literal_pattern_source(lit: &Literal) -> Option<String> {
 /// character so that the pattern no longer matches. With an escape character,
 /// literal `%` and `_` in `source` are escaped, and an escaped wildcard is
 /// sometimes added.
-pub(crate) fn build_pattern(
+pub(super) fn build_pattern(
     ctx: &mut Context,
     source: &str,
     op: BinOp,
@@ -876,7 +876,7 @@ fn generate_exists<C: Capabilities>(
 
 /// Generate a WHERE clause condition.
 #[trace_gen(Origin::Where)]
-pub fn generate_condition<C: Capabilities>(
+pub(super) fn generate_condition<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
@@ -1076,7 +1076,7 @@ fn generate_column_literal<C: Capabilities>(
 
 /// Pick the escape character of a LIKE ... ESCAPE expression.
 #[trace_gen(Origin::LikeEscape)]
-pub(crate) fn generate_like_escape(ctx: &mut Context) -> char {
+pub(super) fn generate_like_escape(ctx: &mut Context) -> char {
     const ESCAPES: [char; 5] = ['!', '\\', '#', '^', 'x'];
     ESCAPES[ctx.gen_range(ESCAPES.len())]
 }

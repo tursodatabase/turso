@@ -8,9 +8,9 @@ use crate::{
     alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
     schema::{
-        BTreeTable, ColDef, Column, FromClauseSubquery, Index, ParenthesizedJoinColumnVisibility,
-        PseudoCursorType, RecursiveCteInput, RenamedColumn, Table, ROWID_SENTINEL,
-        SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
+        BTreeTable, ColDef, Column, FromClauseSubquery, Index, IndexColumn,
+        ParenthesizedJoinColumnVisibility, PseudoCursorType, RecursiveCteInput, RenamedColumn,
+        Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
         collate::{expr_text_collation, CollationSeq},
@@ -33,11 +33,12 @@ use crate::{
     vdbe::{
         affinity::{self, Affinity},
         builder::{CursorKey, CursorType, ProgramBuilder, Subroutine},
-        insn::{CmpInsFlags, HashDistinctData, Insn},
+        insn::{to_u32, CmpInsFlags, HashDistinctData, IdxInsertFlags, Insn},
         BranchOffset, CursorID,
     },
     Result, VirtualTable, MAIN_DB_ID, TEMP_DB_ID,
 };
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
@@ -249,16 +250,16 @@ pub struct ResultSetColumn {
     /// `a + 1` in `SELECT a + 1 FROM t`
     pub expr: ast::Expr,
     /// `col` in `SELECT a AS col FROM t`
-    pub(crate) alias: Option<String>,
+    pub(crate) alias: Option<CompactString>,
     /// Original SQL expression text for display as column name.
     /// Only used when there is no explicit alias and the expression is not
     /// a simple column reference. This preserves the verbatim SQL text
     /// (e.g. "f1+F2") as the column name, matching SQLite behavior.
-    pub(crate) implicit_column_name: Option<String>,
+    pub(crate) implicit_column_name: Option<CompactString>,
     /// The name of a column reference without an alias, as written and
     /// without its table: `X` in `SELECT t.X`, `rowid` in `SELECT rowid`.
     /// It names the column in a FROM subquery or a CTE.
-    pub(crate) written_name: Option<String>,
+    pub(crate) written_name: Option<CompactString>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub(crate) contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
@@ -266,6 +267,9 @@ pub struct ResultSetColumn {
     /// placeholder in a VALUES list. It is boxed because few columns have
     /// it, and a prepared program keeps its result columns.
     pub(crate) values_type: Option<Box<ExprType>>,
+    /// The column's type in a typed dialect, once the result list is complete. In a set
+    /// operation, the common type of all arms.
+    pub(crate) value_type: Option<ast::ValueType>,
     /// What names the column when it has no alias. See [NameSource].
     pub(crate) name_source: NameSource,
 }
@@ -648,7 +652,7 @@ impl Ord for EvalAt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SubqueryEvalPhase {
+pub(super) enum SubqueryEvalPhase {
     BeforeLoop,
     Loop(usize),
     /// Evaluate inside the row body so an unmatched-right scan runs it again.
@@ -660,7 +664,7 @@ pub(crate) enum SubqueryEvalPhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SubqueryOrigin {
+pub(super) enum SubqueryOrigin {
     #[default]
     SelectList,
     SelectWhere,
@@ -720,7 +724,7 @@ pub(super) type CompoundOrderByKey = (
 /// move rather than ~880 B on the stack.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
-pub enum Plan {
+pub(crate) enum Plan {
     Select(Box<SelectPlan>),
     CompoundSelect {
         left: Vec<(SelectPlan, ast::CompoundOperator)>,
@@ -751,6 +755,11 @@ pub struct RecursiveCtePlan {
 }
 
 impl Plan {
+    /// [result_value_types] for the result columns of this query.
+    pub(super) fn result_value_types(&self) -> Option<Vec<ast::ValueType>> {
+        result_value_types(naming_select(self).0)
+    }
+
     /// Return the estimated work for this plan's expected number of calls.
     pub(super) fn estimated_cost(&self) -> Option<f64> {
         match self {
@@ -1028,6 +1037,12 @@ pub(crate) enum QueryDestination {
         /// error (see [ast::SubqueryType::RowValue]).
         row_count_reg: Option<usize>,
     },
+    /// The rows of a typed `ARRAY(subquery)`. Each row adds its one column's value to the
+    /// `aggregate` state in `result_reg` (see [ast::SubqueryType::Array]).
+    ArraySubqueryResult {
+        result_reg: usize,
+        aggregate: Arc<crate::dialect::DialectAggregate>,
+    },
     /// The results of the query are stored in a RowSet (for DELETE operations with triggers).
     /// Rowids are added to the RowSet using RowSetAdd, then read back using RowSetRead.
     RowSet {
@@ -1085,7 +1100,7 @@ pub struct JoinOrderMember {
 #[derive(Debug, Clone, PartialEq)]
 
 /// Whether a column is DISTINCT or not.
-pub enum Distinctness {
+pub(crate) enum Distinctness {
     /// The column is not a DISTINCT column.
     NonDistinct,
     /// The column is a DISTINCT column,
@@ -1218,6 +1233,12 @@ enum DistinctMethod {
         previous_key_reg: usize,
         has_previous_reg: usize,
     },
+    /// An ephemeral index of the keys seen so far. A typed dialect uses it for keys that only
+    /// its own comparison orders, because a hash table uses SQLite's rules.
+    Index {
+        cursor_id: usize,
+        record_reg: usize,
+    },
 }
 
 /// Translation context for handling DISTINCT columns.
@@ -1237,13 +1258,19 @@ impl DistinctCtx {
         collations: Vec<CollationSeq>,
         ordered: bool,
     ) -> Result<Self> {
-        if let Some(collation) = collations.iter().find(|collation| !collation.can_hash()) {
+        if let Some(collation) = collations.iter().find(|collation| collation.is_custom()) {
             crate::bail_parse_error!("DISTINCT does not support the custom collation {collation}");
         }
         let method = if ordered {
             DistinctMethod::Ordered {
                 previous_key_reg: program.alloc_registers(collations.len()),
                 has_previous_reg: program.alloc_register(),
+            }
+        } else if collations.iter().any(|collation| !collation.can_hash()) {
+            DistinctMethod::Index {
+                cursor_id: program
+                    .alloc_cursor_id(CursorType::BTreeIndex(distinct_keys_index(&collations)?)),
+                record_reg: program.alloc_register(),
             }
         } else {
             DistinctMethod::Hash {
@@ -1275,6 +1302,16 @@ impl DistinctCtx {
                 program.emit_insn(Insn::Integer {
                     value: 0,
                     dest: *has_previous_reg,
+                });
+            }
+            // Opening an ephemeral index that is already open clears it.
+            DistinctMethod::Index {
+                cursor_id,
+                record_reg: _record_reg,
+            } => {
+                program.emit_insn(Insn::OpenEphemeral {
+                    cursor_id: *cursor_id,
+                    is_table: false,
                 });
             }
         }
@@ -1331,8 +1368,58 @@ impl DistinctCtx {
                     dest: *has_previous_reg,
                 });
             }
+            DistinctMethod::Index {
+                cursor_id,
+                record_reg,
+            } => {
+                program.emit_insn(Insn::Found {
+                    cursor_id: *cursor_id,
+                    target_pc: self.label_on_conflict,
+                    record_reg: start_reg,
+                    num_regs,
+                });
+                program.emit_insn(Insn::MakeRecord {
+                    start_reg: to_u32(start_reg),
+                    count: to_u32(num_regs),
+                    dest_reg: to_u32(*record_reg),
+                    index_name: None,
+                    affinity_str: None,
+                });
+                program.emit_insn(Insn::IdxInsert {
+                    cursor_id: *cursor_id,
+                    record_reg: *record_reg,
+                    unpacked_start: Some(start_reg),
+                    unpacked_count: Some(num_regs as u32),
+                    flags: IdxInsertFlags::new(),
+                });
+            }
         }
     }
+}
+
+/// The ephemeral index of [DistinctMethod::Index] for keys with `collations`.
+fn distinct_keys_index(collations: &[CollationSeq]) -> Result<Arc<Index>> {
+    Ok(Arc::new(Index {
+        columns: collations
+            .iter()
+            .enumerate()
+            .map(|(position, collation)| {
+                IndexColumn::new(position.to_string(), position, collation.clone())
+            })
+            .try_collect::<alloc::Vec<_>>()?,
+        name: crate::schema::ident::Ident::internal("distinct_keys".to_string()),
+        root_page: 0,
+        ephemeral: true,
+        table_name: String::new(),
+        unique: false,
+        has_rowid: false,
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint_name: None,
+        bound: None,
+    }))
 }
 
 /// Detected simple-aggregate optimization.
@@ -1350,7 +1437,7 @@ pub struct MinMaxDef {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum SimpleAggregate {
+pub(super) enum SimpleAggregate {
     /// `SELECT count(*) FROM <tbl>` — uses the `Insn::Count` opcode directly.
     Count,
     /// `SELECT min(expr) FROM …` or `SELECT max(expr) FROM …` — the optimizer
@@ -1375,7 +1462,7 @@ pub struct SelectPlan {
     /// order by clause
     pub(crate) order_by: Vec<(Box<ast::Expr>, SortOrder, Option<ast::NullsOrder>)>,
     /// all the aggregates collected from the result columns, order by, and (TODO) having clauses
-    pub aggregates: Vec<Aggregate>,
+    pub(crate) aggregates: Vec<Aggregate>,
     /// limit clause
     pub limit: Option<Box<Expr>>,
     /// offset clause
@@ -1588,7 +1675,7 @@ impl DmlSafety {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
-pub struct DeletePlan {
+pub(crate) struct DeletePlan {
     pub(super) table_references: TableReferences,
     /// the columns inside SELECT ... FROM
     pub(super) result_columns: Vec<ResultSetColumn>,
@@ -1641,13 +1728,13 @@ impl UpdateSetClause {
 /// The SELECT plan that is used for either a) UPDATE...FROM or b) a normal UPDATE where the write set must be prematerialized;
 /// see [crate::translate::plan::DmlSafety].
 #[derive(Debug, Clone)]
-pub(crate) struct WriteSetPlan {
+pub(super) struct WriteSetPlan {
     pub(super) select: SelectPlan,
     pub(super) scratch_table_id: TableInternalId,
 }
 
 #[derive(Debug, Clone)]
-pub struct UpdatePlan {
+pub(crate) struct UpdatePlan {
     /// The table whose rows this UPDATE mutates.
     pub(super) target_table: JoinedTable,
     /// The read-side FROM graph for `UPDATE ... FROM`.
@@ -1772,7 +1859,7 @@ impl JoinType {
 
 /// Join information for a table reference.
 #[derive(Debug, Clone)]
-pub struct JoinInfo {
+pub(crate) struct JoinInfo {
     /// The type of join.
     pub(crate) join_type: JoinType,
     /// The USING clause for the join, if any. NATURAL JOIN is transformed into USING (col1, col2, ...).
@@ -1887,7 +1974,7 @@ pub(super) fn resolve_unqualified_column_except(
         |table| lookup(table, !has_declared_column),
     );
     if found.ambiguous {
-        crate::bail_parse_error!("ambiguous column name: {}", column_name);
+        crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name);
     }
     // With no match, the binder must still try rowid names and outer query scopes.
     Ok((!found.sources.is_empty()).then(|| {
@@ -2106,7 +2193,7 @@ pub struct JoinedTable {
     /// Table object, which contains metadata about the table, e.g. columns.
     pub(crate) table: Table,
     /// The name of the table as referred to in the query, either the literal name or an alias e.g. "users" or "u"
-    pub(crate) identifier: String,
+    pub(crate) identifier: CompactString,
     /// Whether FROM gave this table an alias. Then `identifier` is the alias,
     /// and only the alias can qualify the table's columns.
     pub(crate) has_alias: bool,
@@ -2169,7 +2256,7 @@ pub struct TablePlanEstimate {
 #[derive(Debug, Clone)]
 pub(crate) struct OuterQueryReference {
     /// The name of the table as referred to in the query, either the literal name or an alias e.g. "users" or "u"
-    pub(super) identifier: String,
+    pub(super) identifier: CompactString,
     /// Whether FROM gave this table an alias. Then `identifier` is the alias,
     /// and only the alias can qualify the table's columns.
     pub(super) has_alias: bool,
@@ -3439,7 +3526,7 @@ pub(crate) struct MultiIndexScanOp {
 /// after the index seek satisfies the indexable part, these residuals filter
 /// the remaining conditions.
 #[derive(Debug, Clone)]
-pub(crate) struct UnionBranchPrePostFilters {
+pub(super) struct UnionBranchPrePostFilters {
     /// Outer-table-only residuals evaluated before the branch's index seek.
     /// These reference only tables from earlier (outer) loops, so they can
     /// short-circuit the entire branch without touching the index.
@@ -3590,6 +3677,18 @@ pub(super) fn query_output_columns(
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
     let (result_columns, table_references) = naming_select(plan);
+    if let Some(types) = result_value_types(result_columns) {
+        return typed_query_output_columns(
+            result_columns,
+            &types,
+            table_references,
+            explicit_columns,
+            names,
+        );
+    }
+    resolver
+        .typing
+        .assert_no_untyped_result_columns(result_columns);
 
     let compound_arms = match plan {
         Plan::CompoundSelect {
@@ -3691,6 +3790,51 @@ pub(super) fn query_output_columns(
         column.set_collation(Some(text_collation));
         column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
         column_types.try_push(result_type)?;
+    }
+    Ok((columns, column_types))
+}
+
+/// [query_output_columns] for typed result columns. Each column has its typer type and
+/// no SQLite type.
+fn typed_query_output_columns(
+    result_columns: &[ResultSetColumn],
+    types: &[ast::ValueType],
+    table_references: &TableReferences,
+    explicit_columns: Option<&[String]>,
+    names: OutputColumnNames,
+) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+    let mut columns = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
+    let mut column_types = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
+    for (column_index, (result_column, value_type)) in result_columns.iter().zip(types).enumerate()
+    {
+        let name = explicit_columns
+            .and_then(|names| names.get(column_index).cloned())
+            .or_else(|| {
+                match names {
+                    OutputColumnNames::AsWritten => {
+                        result_column.subquery_column_name(table_references)
+                    }
+                    OutputColumnNames::Resolved => {
+                        result_column.output_column_name(table_references)
+                    }
+                }
+                .map(String::from)
+            })
+            // A typed dialect's parser or binding names each result column.
+            .expect("a typed result column has a name");
+        let mut column = Column::new(
+            name,
+            String::new(),
+            None,
+            None,
+            crate::schema::Type::Blob,
+            None,
+            ColDef::default(),
+        );
+        column.set_value_type(*value_type);
+        columns.try_push(column)?;
+        // SQLite rules must not read a type from a typed column.
+        column_types.try_push(ExprType::Unknown)?;
     }
     Ok((columns, column_types))
 }
@@ -3813,6 +3957,24 @@ fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
     }
 }
 
+/// The dialect type of each result column, or None when the statement has no typer.
+/// A typer types all result columns at once, so either all have types or none do.
+pub(super) fn result_value_types(columns: &[ResultSetColumn]) -> Option<Vec<ast::ValueType>> {
+    let typed = columns.first()?.value_type.is_some();
+    assert!(
+        columns
+            .iter()
+            .all(|column| column.value_type.is_some() == typed),
+        "the result columns of a query have their types together or not at all"
+    );
+    typed.then(|| {
+        columns
+            .iter()
+            .filter_map(|column| column.value_type)
+            .collect()
+    })
+}
+
 /// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.
 /// A name that an earlier name already uses, without regard to the case of
 /// ASCII letters, gets the suffix `:N` with the lowest N that gives an
@@ -3898,7 +4060,7 @@ impl JoinedTable {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier,
+            identifier: identifier.into(),
             has_alias: false,
             internal_id,
             join_info,
@@ -3974,7 +4136,7 @@ impl JoinedTable {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier,
+            identifier: identifier.into(),
             has_alias: false,
             internal_id,
             join_info,
@@ -4020,7 +4182,7 @@ impl JoinedTable {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier,
+            identifier: identifier.into(),
             has_alias: false,
             internal_id,
             join_info: None,
@@ -4729,7 +4891,7 @@ pub struct IndexMethodQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Aggregate {
     pub(super) order_cursor: Option<usize>,
-    pub func: AggFunc,
+    pub(crate) func: AggFunc,
     pub args: Vec<ast::Expr>,
     pub(crate) original_expr: ast::Expr,
     pub(crate) distinctness: Distinctness,
@@ -4775,6 +4937,12 @@ impl Aggregate {
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
             } => order_by,
+            ast::Expr::Typed(typed) => {
+                let ast::Typed::Aggregate { order_by, .. } = &**typed else {
+                    unreachable!("the typed node of an aggregate call is Typed::Aggregate");
+                };
+                order_by
+            }
             _ => &[],
         }
     }
@@ -5038,7 +5206,7 @@ pub(super) struct NamedWindowBound {
 /// Example: `<mode: RANGE> <start: UNBOUNDED PRECEDING> TO <end: CURRENT ROW>`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    pub mode: ast::FrameMode,
+    pub(crate) mode: ast::FrameMode,
     pub start: FrameBound,
     pub end: FrameBound,
     /// The EXCLUDE clause the user wrote, or `None` if they wrote none.

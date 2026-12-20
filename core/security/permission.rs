@@ -56,7 +56,7 @@ impl PermissionDenied {
     /// or of the permissive policies together when it is None. The condition
     /// is a USING condition checked on the existing row when
     /// `using_condition` is set, and otherwise one checked on the new row.
-    pub fn policy(table: Object, policy: Option<String>, using_condition: bool) -> Self {
+    pub(crate) fn policy(table: Object, policy: Option<String>, using_condition: bool) -> Self {
         Self {
             action: Action::Write,
             object: table,
@@ -227,17 +227,17 @@ impl fmt::Display for Object {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationPermissions {
     /// The namespace of the relation.
-    pub namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     /// The name that the dialect stores the privileges of the relation under.
     pub name: String,
     /// The relation as a denial names it.
-    pub object: Object,
+    pub(crate) object: Object,
     /// The role to check the privileges of, when it is not the current role
     /// of the connection: the owner of the view that reads the relation.
-    pub check_as_user: Option<RoleId>,
+    pub(crate) check_as_user: Option<RoleId>,
     /// The privileges that the role must have, all of them, in the order that
     /// the statement asked for them.
-    pub required: Vec<Privilege>,
+    pub(crate) required: Vec<Privilege>,
     /// The columns that the statement reads. A role without SELECT on the
     /// relation needs SELECT on each of them.
     pub(crate) selected_columns: ColumnSet,

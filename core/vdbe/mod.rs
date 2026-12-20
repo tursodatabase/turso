@@ -1139,6 +1139,14 @@ impl CallerRegisters {
     }
 }
 
+/// A loop over the elements of a typed dialect's array ([Insn::DialectArrayOpen]).
+struct DialectArrayLoop {
+    /// The elements not read yet.
+    elements: std::vec::IntoIter<Value>,
+    /// The elements kept for the array that the loop builds.
+    kept: Vec<Value>,
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
@@ -1269,7 +1277,9 @@ pub struct ProgramState {
     /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations. It has the
     /// type of the probe keys of a hash table, because one function refills both.
     distinct_key_values: crate::alloc::Vec<Value>,
-    hash_tables: FxHashMap<usize, HashTable>,
+    /// The hash tables of the hash joins, keyed by hash table id. None until
+    /// the first hash table is made, because most programs have none.
+    hash_tables: Option<Box<FxHashMap<usize, HashTable>>>,
     /// TempFile handles for ephemeral cursors, keyed by cursor_id.
     /// Dropping removes the temp file from disk.
     ephemeral_temp_files: FxHashMap<usize, TempFile>,
@@ -1299,13 +1309,17 @@ pub struct ProgramState {
     pending_cdc_info: Option<Option<CaptureDataChangesInfo>>,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
-    subprogram_stmt_cache: FxHashMap<usize, crate::alloc::DynBox<Statement>>,
+    /// None until the first subprogram runs, because most programs have
+    /// none.
+    subprogram_stmt_cache: Option<Box<FxHashMap<usize, crate::alloc::DynBox<Statement>>>>,
     /// Number of trigger and foreign key action programs that execute this
     /// program, one inside the other. It is 0 for the program of a statement.
     pub(crate) subprogram_depth: usize,
     /// RowSet objects stored by register index. None until the first RowSet
     /// instruction runs, because most programs have none.
     rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
+    /// The typed array loops, by the register that names each loop.
+    dialect_array_loops: FxHashMap<usize, DialectArrayLoop>,
     // Cache of unused allocated Vecs
     spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
@@ -1443,9 +1457,10 @@ impl ProgramState {
             fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
+            dialect_array_loops: FxHashMap::default(),
             spare_agg_payloads: Vec::new(),
             bloom_filters: None,
-            hash_tables: FxHashMap::default(),
+            hash_tables: None,
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             is_active_write: false,
@@ -1461,7 +1476,7 @@ impl ProgramState {
             pending_fail_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
-            subprogram_stmt_cache: FxHashMap::default(),
+            subprogram_stmt_cache: None,
             subprogram_depth: 0,
             mv_store_cache: None,
             pending_fresh_tx: None,
@@ -1668,11 +1683,14 @@ impl ProgramState {
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
+        if !self.dialect_array_loops.is_empty() {
+            self.dialect_array_loops.clear();
+        }
         if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
             bloom_filters.clear();
         }
-        if !self.hash_tables.is_empty() {
-            self.hash_tables.clear();
+        if let Some(hash_tables) = self.hash_tables.as_deref_mut() {
+            hash_tables.clear();
         }
         if !self.ephemeral_temp_files.is_empty() {
             self.ephemeral_temp_files.clear();
@@ -1693,7 +1711,9 @@ impl ProgramState {
         self.pending_fail_error = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
-        self.subprogram_stmt_cache.clear();
+        if let Some(subprogram_stmt_cache) = self.subprogram_stmt_cache.as_deref_mut() {
+            subprogram_stmt_cache.clear();
+        }
         self.pending_fresh_tx = None;
     }
 
@@ -2581,7 +2601,9 @@ pub struct PreparedProgram {
     /// `Vdbe.bIsReader`.
     reads_database_file: bool,
     pub(crate) result_columns: Vec<ResultSetColumn>,
-    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// What `Statement::get_column_type_info` reports for each result column.
+    /// None when no types were worked out for the statement.
+    pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub(crate) table_references: TableReferences,
     pub sql: String,
@@ -4478,7 +4500,7 @@ impl Program {
                 }
                 // Transaction errors, e.g. trying to start a nested
                 // transaction, do not cause a rollback.
-                Some(LimboError::TxError(_)) => {}
+                Some(LimboError::TxError(_) | LimboError::UndefinedSavepoint { .. }) => {}
                 // Table locked errors, e.g. trying to checkpoint in an
                 // interactive transaction, do not cause a rollback.
                 Some(LimboError::TableLocked) => {}

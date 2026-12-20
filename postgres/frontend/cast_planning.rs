@@ -194,7 +194,7 @@ pub(crate) fn type_in_message(ty: &TypeRef) -> String {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
             turso_pg_parser::quote_identifier(type_def.display_name())
         }
-        _ => crate::catalog::element_type_oid(ty)
+        _ => crate::catalog::pg_type_oid(ty.name())
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
     };
     // PostgreSQL writes one pair of brackets for an array type of any number

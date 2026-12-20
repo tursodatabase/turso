@@ -12,6 +12,7 @@ use crate::{
             OperationMode, ResultSetColumn, TableMask, TranslateCtx,
         },
         expr::expr_references_subquery_id,
+        expr_context::ExprContext,
         group_by::{group_by_agg_phase, group_by_emit_row_phase, EmitGroupBy, GroupByRowSource},
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
@@ -40,7 +41,7 @@ use tracing::{instrument, Level};
 use turso_macros::turso_assert;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_select(
+pub(super) fn emit_program_for_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: SelectPlan,
@@ -48,7 +49,7 @@ pub fn emit_program_for_select(
     emit_program_for_select_with_resolver(program, resolver.fork(), plan)
 }
 
-pub fn emit_program_for_select_with_resolver(
+pub(in crate::translate) fn emit_program_for_select_with_resolver(
     program: &mut ProgramBuilder,
     resolver: Resolver,
     mut plan: SelectPlan,
@@ -88,7 +89,7 @@ fn emit_program_for_select_with_inputs(
 /// which is not inlined, so that its values are not in this frame while the
 /// subqueries are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_query<'a>(
+pub(in crate::translate) fn emit_query<'a>(
     program: &mut ProgramBuilder,
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
@@ -147,6 +148,7 @@ fn emit_values_query<'a>(
         t_ctx,
         &plan.limit,
         &plan.offset,
+        &plan.query_destination,
         after_main_loop_label,
     )?;
     let reg_result_cols_start = emit_values(program, plan, t_ctx)?;
@@ -292,7 +294,14 @@ fn emit_query_loops<'a>(
     }
 
     let end_label = program.allocate_label();
-    init_limit(program, t_ctx, &plan.limit, &plan.offset, end_label)?;
+    init_limit(
+        program,
+        t_ctx,
+        &plan.limit,
+        &plan.offset,
+        &plan.query_destination,
+        end_label,
+    )?;
 
     for aggregate in &mut plan.aggregates {
         if aggregate.order_by().is_empty() {
@@ -432,7 +441,7 @@ struct MaterializationSpec {
 /// represents the minimal context needed to evaluate build-side constraints.
 /// The table stores keys and payload for a filtered read or a multi-table
 /// prefix. It can store rowids for a single unfiltered table.
-pub(crate) fn emit_materialized_build_inputs(
+pub(in crate::translate) fn emit_materialized_build_inputs(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &mut SelectPlan,
@@ -528,11 +537,16 @@ pub(crate) fn emit_materialized_build_inputs(
                 || build_table.selected_index_stores_used_columns()
             {
                 let payload_columns = collect_materialized_payload_columns(plan, &included_tables)?;
+                // The table stores the hash table's keys.
+                let context = ExprContext::new(Some(&plan.table_references), resolver);
                 let key_exprs: Vec<Expr> = hash_join_op
                     .join_keys
                     .iter()
-                    .map(|key| key.get_build_expr(&plan.where_clause).clone())
-                    .collect();
+                    .map(|key| {
+                        let key_use = key.hash_use(&plan.where_clause, &context)?;
+                        Ok(key_use.build_key.into_owned())
+                    })
+                    .collect::<Result<_>>()?;
                 let mode = MaterializedBuildInputMode::KeyPayload {
                     num_keys: key_exprs.len(),
                     payload_columns: payload_columns.clone(),
@@ -1129,6 +1143,7 @@ fn build_materialized_build_input_plan(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
@@ -1145,6 +1160,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    value_type: None,
                     name_source: NameSource::Expression,
                 });
             }
@@ -1172,6 +1188,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    value_type: None,
                     name_source: NameSource::Expression,
                 });
             }

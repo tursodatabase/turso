@@ -82,7 +82,7 @@ impl Zone {
     }
 
     /// The zone of a POSIX TZ string, such as `EST5EDT,M3.2.0,M11.1.0`.
-    pub fn from_posix(spec: &str) -> Option<Zone> {
+    pub(crate) fn from_posix(spec: &str) -> Option<Zone> {
         let rule = PosixRule::parse(spec)?;
         let mut types = vec![rule.standard.clone()];
         if let Some(daylight) = &rule.daylight {

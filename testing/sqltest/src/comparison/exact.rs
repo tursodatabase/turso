@@ -3,7 +3,7 @@ use similar::{ChangeTag, TextDiff};
 
 /// Compare rows exactly (same order, same values)
 /// Uses the `similar` crate to produce a unified diff on mismatch
-pub fn compare(actual: &[Vec<String>], expected_lines: &[String]) -> ComparisonResult {
+pub(super) fn compare(actual: &[Vec<String>], expected_lines: &[String]) -> ComparisonResult {
     let expected_rows = parse_expected_rows(expected_lines);
 
     let actual_str = format_rows(actual);
