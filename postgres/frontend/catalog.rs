@@ -1210,22 +1210,36 @@ impl DialectChecks for PostgresDialect {
 
     fn check_row_count_column(
         &self,
-        clause: &str,
-        column: &mut dyn FnMut() -> Result<turso_core::dialect::RowCountColumn>,
+        clauses: &[&str],
+        column: &mut dyn FnMut(usize) -> Result<turso_core::dialect::RowCountColumn>,
     ) -> Result<()> {
-        match column()? {
-            turso_core::dialect::RowCountColumn::OfQuery => Err(sqlstate_error(
-                ERRCODE_INVALID_COLUMN_REFERENCE,
-                format!("argument of {clause} must not contain variables"),
-                None,
-            )),
+        // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), and `clauses` has
+        // the LIMIT first. Only a clause that PostgreSQL accepts can give 0A000, so that
+        // error waits until every clause is checked.
+        let mut enclosing_column_in = None;
+        for i in (0..clauses.len()).rev() {
+            match column(i)? {
+                turso_core::dialect::RowCountColumn::OfQuery => {
+                    return Err(sqlstate_error(
+                        ERRCODE_INVALID_COLUMN_REFERENCE,
+                        format!("argument of {} must not contain variables", clauses[i]),
+                        None,
+                    ))
+                }
+                turso_core::dialect::RowCountColumn::OfEnclosingQuery => {
+                    enclosing_column_in = enclosing_column_in.or(Some(clauses[i]));
+                }
+            }
+        }
+        match enclosing_column_in {
             // FIXME(pg-correlated-limit): PostgreSQL's LIMIT and OFFSET can read an outer
             // column and are computed per outer row. Core binds them with no tables, once.
-            turso_core::dialect::RowCountColumn::OfEnclosingQuery => Err(sqlstate_error(
+            Some(clause) => Err(sqlstate_error(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("a column of an enclosing query in {clause} is not supported"),
                 None,
             )),
+            None => Ok(()),
         }
     }
 

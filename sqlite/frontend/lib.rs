@@ -685,8 +685,8 @@ impl DialectChecks for SqliteDialect {
 
     fn check_row_count_column(
         &self,
-        _clause: &str,
-        _column: &mut dyn FnMut() -> Result<turso_core::dialect::RowCountColumn>,
+        _clauses: &[&str],
+        _column: &mut dyn FnMut(usize) -> Result<turso_core::dialect::RowCountColumn>,
     ) -> Result<()> {
         Ok(())
     }

@@ -75,6 +75,25 @@ expect error {
     argument of OFFSET must not contain variables
 }
 
+# An outer column in OFFSET is valid in PostgreSQL, so the LIMIT is checked next.
+@setup rows
+test column-in-limit-is-reported-after-an-outer-column-in-offset {
+    SELECT a FROM t t1 WHERE EXISTS (SELECT 1 FROM t t2 LIMIT t2.a OFFSET t1.a);
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
+@setup rows
+test unknown-column-in-limit-is-reported-after-an-outer-column-in-offset {
+    SELECT a FROM t t1 WHERE EXISTS (SELECT 1 FROM t t2 LIMIT zz OFFSET t1.a);
+}
+@sqlstate 42703
+expect error {
+    zz
+}
+
 # One column of the query itself is enough for the error, also next to a
 # column of an enclosing query (contain_vars_of_level in checkExprIsVarFree).
 @setup rows

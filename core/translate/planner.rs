@@ -1416,15 +1416,14 @@ pub(super) fn parse_limit(
             failed.push((clause, scope, written, error));
         }
     }
-    // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), so the check gets the
-    // OFFSET first. SQLite's check accepts every clause, and SQLite reports the error of
-    // the LIMIT.
-    for (clause, scope, written, error) in failed.iter().rev() {
+    if !failed.is_empty() {
+        let clauses: Vec<&str> = failed.iter().map(|(clause, ..)| *clause).collect();
         resolver
             .catalog
             .dialect
             .checks()
-            .check_row_count_column(clause, &mut || {
+            .check_row_count_column(&clauses, &mut |i| {
+                let (_, scope, written, error) = &failed[i];
                 row_count_column(
                     written,
                     error,

@@ -661,8 +661,8 @@ impl DialectChecks for DialectThatCannotParse {
 
     fn check_row_count_column(
         &self,
-        _clause: &str,
-        _column: &mut dyn FnMut() -> Result<crate::dialect::RowCountColumn>,
+        _clauses: &[&str],
+        _column: &mut dyn FnMut(usize) -> Result<crate::dialect::RowCountColumn>,
     ) -> Result<()> {
         Ok(())
     }

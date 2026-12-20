@@ -138,15 +138,18 @@ pub trait DialectChecks {
         condition_type: &TypeRef,
     ) -> Result<()>;
 
-    /// Checks a LIMIT or OFFSET that names a column. Example: `SELECT (SELECT 1 LIMIT t.a)
-    /// FROM t` works in PostgreSQL. SQLite refuses every column name there.
-    /// - `column`: binds the expression in the query's scope and says whose column it names.
-    ///   It returns the error of the bind when the expression names a hidden rowid or no
-    ///   declared column.
+    /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
+    /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
+    /// name there.
+    /// - `clauses`: the names of the clauses that name an unknown column, in the order of
+    ///   the query.
+    /// - `column`: binds the expression of `clauses[i]` in the query's scope and says whose
+    ///   column it names. It returns the error of the bind when the expression names a
+    ///   hidden rowid or no declared column.
     fn check_row_count_column(
         &self,
-        clause: &str,
-        column: &mut dyn FnMut() -> Result<RowCountColumn>,
+        clauses: &[&str],
+        column: &mut dyn FnMut(usize) -> Result<RowCountColumn>,
     ) -> Result<()>;
 
     /// Fails when an index key cannot have a column of the type `column_type`.
