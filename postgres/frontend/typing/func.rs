@@ -332,15 +332,16 @@ impl TyperState {
             return Ok(FuncDetail::without_function(FuncDetailCode::Multiple));
         }
         let pform = self.proc_row(best_candidate.oid)?;
-        if best_candidate.ndargs > pform.pronargdefaults {
-            return Err(Error::internal("not enough default arguments"));
-        }
+        assert!(
+            best_candidate.ndargs <= pform.pronargdefaults,
+            "a candidate uses only the defaults that pg_proc has"
+        );
         let code = match pform.prokind {
             PROKIND_AGGREGATE => FuncDetailCode::Aggregate,
             PROKIND_FUNCTION => FuncDetailCode::Normal,
             PROKIND_PROCEDURE => FuncDetailCode::Procedure,
             PROKIND_WINDOW => FuncDetailCode::WindowFunc,
-            other => return Err(Error::internal(format!("unrecognized prokind: {other}"))),
+            other => unreachable!("pg_proc has no prokind {other}"),
         };
         Ok(FuncDetail {
             code,
@@ -413,7 +414,10 @@ impl TyperState {
         if is_polymorphic_type(aggtranstype) {
             let mut declared_arg_types = self.proc_row(aggfuncid)?.proargtypes.to_vec();
             let agg_nargs = declared_arg_types.len();
-            assert!(agg_nargs <= input_types.len());
+            assert!(
+                agg_nargs <= input_types.len(),
+                "the call has the arguments that the aggregate declares"
+            );
             aggtranstype = self.enforce_generic_type_consistency(
                 &input_types[..agg_nargs],
                 &mut declared_arg_types,
@@ -551,7 +555,7 @@ impl ParseState<'_> {
             ),
             other => {
                 let node: &'static str = (&other).into();
-                return Err(Error::internal(format!("unrecognized node type: {node}")));
+                unreachable!("transform_func_call gets a call, not {node}");
             }
         };
         let agg_within_group = !within_group.is_empty();
@@ -940,7 +944,10 @@ impl ParseState<'_> {
         self.make_fn_arguments(&mut fargs, &actual_arg_types, &declared_arg_types)?;
 
         if !oid_is_valid(detail.vatype) {
-            assert_eq!(detail.nvargs, 0);
+            assert_eq!(
+                detail.nvargs, 0,
+                "a call with no VARIADIC element type passes no variadic arguments"
+            );
         }
         // Variadic arguments become one array, unless the parameter is VARIADIC "any".
         if detail.nvargs > 0 && detail.vatype != ANYOID {
@@ -1002,8 +1009,8 @@ impl ParseState<'_> {
             }
             CallKind::Aggregate
         } else {
-            assert!(over);
-            assert!(!agg_within_group);
+            assert!(over, "a window function is called with OVER");
+            assert!(!agg_within_group, "a window function has no WITHIN GROUP");
             let winagg = fdresult == FuncDetailCode::Aggregate;
             if agg_distinct {
                 return Err(Error::unsupported(
@@ -1052,19 +1059,15 @@ impl ParseState<'_> {
         declared_arg_types: &[Oid],
     ) -> Result<()> {
         let num_direct_args = fargs.len() - num_aggregated_args;
-        let Some(num_non_hypothetical_args) = num_direct_args.checked_sub(num_aggregated_args)
-        else {
-            return Err(Error::internal(
-                "incorrect number of arguments to hypothetical-set aggregate",
-            ));
-        };
+        let num_non_hypothetical_args = num_direct_args
+            .checked_sub(num_aggregated_args)
+            .expect("the function choice gives a hypothetical-set aggregate enough arguments");
         for hargpos in num_non_hypothetical_args..num_direct_args {
             let aargpos = num_direct_args + (hargpos - num_non_hypothetical_args);
-            if declared_arg_types[hargpos] != declared_arg_types[aargpos] {
-                return Err(Error::internal(
-                    "hypothetical-set aggregate has inconsistent declared argument types",
-                ));
-            }
+            assert_eq!(
+                declared_arg_types[hargpos], declared_arg_types[aargpos],
+                "pg_proc gives a hypothetical-set aggregate the same type for both argument lists"
+            );
             if declared_arg_types[hargpos] != ANYOID {
                 continue;
             }
@@ -1149,9 +1152,10 @@ impl ParseState<'_> {
                 typer.func_signature_string(&pform.proname, &pform.proargtypes)?
             )))
         };
-        let Some(text) = &pform.proargdefaults else {
-            return Err(Error::internal("not enough default arguments"));
-        };
+        let text = pform
+            .proargdefaults
+            .as_ref()
+            .expect("a function with pronargdefaults > 0 has proargdefaults");
         let Some(literals) = constant_list(text) else {
             return Err(unsupported(self)?);
         };

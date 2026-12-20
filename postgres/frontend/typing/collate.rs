@@ -179,7 +179,10 @@ impl ParseState<'_> {
                     ..
                 } => {
                     self.assign_collations_walker(arg, &mut loccontext)?;
-                    assert!(oid_is_valid(coll_oid.0));
+                    assert!(
+                        oid_is_valid(coll_oid.0),
+                        "a COLLATE clause names a collation"
+                    );
                     return context.merge(
                         self,
                         coll_oid.0,
@@ -251,7 +254,7 @@ impl ParseState<'_> {
                     let columns = self.cx.subquery_columns(*subquery_id);
                     let column = columns
                         .get(column)
-                        .ok_or_else(|| Error::internal("subquery has too few columns"))?;
+                        .expect("core gives a subquery all the columns that a node reads");
                     loccontext.merge(
                         self,
                         column.collation.0,
@@ -304,9 +307,7 @@ impl ParseState<'_> {
                             &mut sort_keys,
                             &mut loccontext,
                         )?,
-                        other => {
-                            return Err(Error::internal(format!("unrecognized aggkind: {other}")))
-                        }
+                        other => unreachable!("pg_aggregate has no aggkind {other}"),
                     }
                     if let Some(filter) = filter {
                         self.assign_expr_collations(filter)?;
@@ -430,11 +431,10 @@ impl ParseState<'_> {
     ) -> Result<()> {
         let merge_sort_collations =
             sort_keys.len() == 1 && self.get_func_variadictype(aggfnoid)? == INVALID_OID;
-        let Some(extra_args) = direct_args.len().checked_sub(sort_keys.len()) else {
-            return Err(Error::internal(
-                "incorrect number of arguments to hypothetical-set aggregate",
-            ));
-        };
+        let extra_args = direct_args
+            .len()
+            .checked_sub(sort_keys.len())
+            .expect("the function choice gives a hypothetical-set aggregate enough arguments");
         let (extra, hypothetical) = direct_args.split_at_mut(extra_args);
         for arg in extra {
             self.assign_collations_walker(arg, loccontext)?;

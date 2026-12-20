@@ -110,7 +110,10 @@ pub(super) fn funcname_get_candidates(
     expand_defaults: bool,
     include_out_arguments: bool,
 ) -> Result<Vec<Candidate>> {
-    assert!(nargs.is_some() || !(expand_variadic || expand_defaults));
+    assert!(
+        nargs.is_some() || !(expand_variadic || expand_defaults),
+        "an expansion needs the number of arguments"
+    );
     let mut result: Vec<Candidate> = Vec::new();
     let mut any_special = false;
     let namespace_id = match name.schema {
@@ -361,7 +364,10 @@ pub(super) fn opername_get_candidates(
                 operform.oprleft == previous.args[0] && operform.oprright == previous.args[1]
             });
             if let Some(previous) = previous {
-                assert_ne!(pathpos, previous.pathpos);
+                assert_ne!(
+                    pathpos, previous.pathpos,
+                    "one schema has one operator per name and operand types"
+                );
                 if pathpos < previous.pathpos {
                     previous.pathpos = pathpos;
                     previous.oid = operform.oid;

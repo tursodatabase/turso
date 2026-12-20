@@ -148,9 +148,7 @@ impl ParseState<'_> {
                 else_expr.map(|else_expr| *else_expr),
             ),
             Expr::Cast { expr, type_name } => {
-                let Some(type_name) = type_name else {
-                    return Err(Error::internal("a cast names no type"));
-                };
+                let type_name = type_name.expect("PostgreSQL's grammar gives each cast a type");
                 self.transform_type_cast(*expr, &type_name)
             }
             Expr::Collate(arg, collname) => self.transform_collate_clause(*arg, &collname),
@@ -159,7 +157,9 @@ impl ParseState<'_> {
             }
             other => {
                 let name: &'static str = (&other).into();
-                Err(Error::internal(format!("unrecognized node type: {name}")))
+                Err(Error::unsupported(format!(
+                    "the expression {name} is not supported"
+                )))
             }
         }
     }
@@ -246,9 +246,9 @@ impl ParseState<'_> {
                 }
                 Ok(call)
             }
-            Unresolved::ArraySubLink(_) => Err(Error::internal(
-                "the binder replaces an ARRAY sublink with the result of its subquery",
-            )),
+            Unresolved::ArraySubLink(_) => {
+                unreachable!("the binder replaces an ARRAY sublink with the result of its subquery")
+            }
         }
     }
 
@@ -656,7 +656,7 @@ impl ParseState<'_> {
                 Some(result) => make_bool_expr(use_or, result, cmp),
             });
         }
-        result.ok_or_else(|| Error::internal("IN with an empty list"))
+        Ok(result.expect("PostgreSQL's grammar gives IN at least one value"))
     }
 
     /// Port of `transformAExprBetween`.
@@ -816,7 +816,7 @@ impl ParseState<'_> {
             resulttypes.push(self.expr_type(result)?);
         }
         let ptype = self.select_common_type(&resulttypes, Some("CASE"))?;
-        assert!(oid_is_valid(ptype));
+        assert!(oid_is_valid(ptype), "select_common_type returns a type");
         let defresult = self.coerce_to_common_type(defresult, ptype, "CASE/ELSE")?;
         let mut whens = Vec::with_capacity(newargs.len());
         for (condition, result) in newargs.into_iter().zip(results) {
@@ -851,7 +851,10 @@ impl ParseState<'_> {
                 Expr::Array { elements } => {
                     let newe =
                         self.transform_array_expr(elements, array_type, element_type, typmod)?;
-                    assert!(array_type == INVALID_OID || array_type == self.expr_type(&newe)?);
+                    assert!(
+                        array_type == INVALID_OID || array_type == self.expr_type(&newe)?,
+                        "an inner ARRAY has the type of the outer one"
+                    );
                     multidims = true;
                     newe
                 }
@@ -875,7 +878,10 @@ impl ParseState<'_> {
         let coerce_type;
         let coerce_hard;
         if oid_is_valid(array_type) {
-            assert!(oid_is_valid(element_type));
+            assert!(
+                oid_is_valid(element_type),
+                "an array type has an element type"
+            );
             coerce_type = if multidims { array_type } else { element_type };
             coerce_hard = true;
         } else {
@@ -1152,9 +1158,7 @@ fn transform_sql_value_function(
             typmod.min(MAX_TIME_PRECISION)
         }
         (Some(_), None) => {
-            return Err(Error::internal(
-                "a keyword function that has no precision got one",
-            ))
+            unreachable!("the grammar gives a precision only to a function that has one")
         }
     };
     Ok(typed(Typed::SqlValueFunction {

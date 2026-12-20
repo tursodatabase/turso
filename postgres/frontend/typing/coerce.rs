@@ -271,11 +271,9 @@ impl ParseState<'_> {
             return Ok(node);
         }
         // can_coerce_type accepts these only through row_type_is_a, which accepts nothing.
-        Err(Error::internal(format!(
-            "failed to find conversion function from {} to {}",
-            self.format_type_be(input_type_id)?,
-            self.format_type_be(target_type_id)?
-        )))
+        unreachable!(
+            "can_coerce_type accepted the conversion from {input_type_id} to {target_type_id}"
+        )
     }
 
     /// Converts an untyped constant with the target type's input function.
@@ -308,11 +306,7 @@ impl ParseState<'_> {
         let value = match value {
             Datum::Null => Datum::Null,
             Datum::Text(text) => self.string_type_datum(&base_type, &text, input_type_mod)?,
-            other => {
-                return Err(Error::internal(format!(
-                    "a constant of type unknown holds {other:?}, not its text"
-                )))
-            }
+            other => unreachable!("a constant of type unknown holds its text, not {other:?}"),
         };
         let result = typed(Typed::Const {
             value,
@@ -339,7 +333,7 @@ impl ParseState<'_> {
         ccontext: CoercionContext,
         cformat: CoercionForm,
     ) -> Result<Expr> {
-        assert!(oid_is_valid(base_type_id));
+        assert!(oid_is_valid(base_type_id), "a domain has a base type");
         if base_type_id == type_id {
             return Ok(arg);
         }
@@ -422,12 +416,27 @@ impl ParseState<'_> {
             CoercionPath::Func(func_id) => {
                 let procstruct = self.proc_row(func_id)?;
                 // A cast function takes the value, and optionally the typmod and an explicit flag.
-                assert!(!procstruct.proretset);
-                assert_eq!(procstruct.prokind, PROKIND_FUNCTION);
+                assert!(
+                    !procstruct.proretset,
+                    "a length conversion function returns one value"
+                );
+                assert_eq!(
+                    procstruct.prokind, PROKIND_FUNCTION,
+                    "a length conversion is a plain function"
+                );
                 let nargs = procstruct.proargtypes.len();
-                assert!((1..=3).contains(&nargs));
-                assert!(nargs < 2 || procstruct.proargtypes[1] == INT4OID);
-                assert!(nargs < 3 || procstruct.proargtypes[2] == BOOLOID);
+                assert!(
+                    (1..=3).contains(&nargs),
+                    "a length conversion function has 1 to 3 arguments"
+                );
+                assert!(
+                    nargs < 2 || procstruct.proargtypes[1] == INT4OID,
+                    "the second argument of a length conversion is the int4 typmod"
+                );
+                assert!(
+                    nargs < 3 || procstruct.proargtypes[2] == BOOLOID,
+                    "the third argument of a length conversion is the boolean isExplicit"
+                );
                 self.require_implementation(func_id)?;
 
                 let mut args = vec![node];
@@ -453,13 +462,19 @@ impl ParseState<'_> {
                 let source_base_type_id = self
                     .get_base_type_and_typmod(self.expr_type(&node)?, &mut source_base_type_mod)?;
                 let source_element_type = self.get_element_type(source_base_type_id);
-                assert!(oid_is_valid(source_element_type));
+                assert!(
+                    oid_is_valid(source_element_type),
+                    "an array conversion starts from an array type"
+                );
                 let ctest = typed(Typed::CaseTest {
                     ty: dialect_type(source_element_type, source_base_type_mod),
                     collation: CollationId::NONE,
                 });
                 let target_element_type = self.get_element_type(target_type_id);
-                assert!(oid_is_valid(target_element_type));
+                assert!(
+                    oid_is_valid(target_element_type),
+                    "an array conversion ends at an array type"
+                );
                 let elemexpr = self
                     .coerce_to_target_type(
                         ctest,
@@ -469,9 +484,7 @@ impl ParseState<'_> {
                         ccontext,
                         cformat,
                     )?
-                    .ok_or_else(|| {
-                        Error::internal("failed to coerce array element type as expected")
-                    })?;
+                    .expect("find_coercion_pathway found the conversion of the element type");
                 // The element conversion can return a different typmod than the one asked for.
                 let result_typmod = self.expr_typmod(&elemexpr)?;
                 Ok(typed(Typed::ArrayCoerce {
@@ -496,9 +509,9 @@ impl ParseState<'_> {
                     format: cformat,
                 }))
             }
-            CoercionPath::None | CoercionPath::RelabelType => Err(Error::internal(format!(
-                "unsupported pathtype {pathtype:?} in build_coercion_expression"
-            ))),
+            CoercionPath::None | CoercionPath::RelabelType => {
+                unreachable!("the caller builds no node for the path {pathtype:?}")
+            }
         }
     }
 
@@ -721,7 +734,7 @@ impl TyperState {
 
     /// The shared rule of the two `select_common_type` ports. Only the error differs.
     fn select_common_type_of(&self, types: &[Oid], mismatch: CategoryMismatch<'_>) -> Result<Oid> {
-        assert!(!types.is_empty());
+        assert!(!types.is_empty(), "a common type needs one input or more");
         let mut ptype = types[0];
         // Inputs of one known type keep it, even a domain.
         if ptype != UNKNOWNOID && types.iter().all(|ntype| *ntype == ptype) {
@@ -1502,7 +1515,10 @@ impl TyperState {
     /// Port of `TypeCategory`.
     pub(super) fn type_category(&self, typid: Oid) -> Result<char> {
         let (typcategory, _) = self.get_type_category_preferred(typid)?;
-        assert_ne!(typcategory, TYPCATEGORY_INVALID);
+        assert_ne!(
+            typcategory, TYPCATEGORY_INVALID,
+            "pg_type gives each type a category"
+        );
         Ok(typcategory)
     }
 
@@ -1581,24 +1597,14 @@ impl TyperState {
                 'i' => CoercionContext::Implicit,
                 'a' => CoercionContext::Assignment,
                 'e' => CoercionContext::Explicit,
-                other => {
-                    return Err(Error::internal(format!(
-                        "unrecognized castcontext: {}",
-                        other as u32
-                    )))
-                }
+                other => unreachable!("pg_cast has no castcontext {other}"),
             };
             if ccontext >= castcontext {
                 result = match cast_form.castmethod {
                     'f' => CoercionPath::Func(cast_form.castfunc),
                     'i' => CoercionPath::CoerceViaIo,
                     'b' => CoercionPath::RelabelType,
-                    other => {
-                        return Err(Error::internal(format!(
-                            "unrecognized castmethod: {}",
-                            other as u32
-                        )))
-                    }
+                    other => unreachable!("pg_cast has no castmethod {other}"),
                 };
             }
         } else {

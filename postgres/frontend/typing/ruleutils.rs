@@ -62,12 +62,7 @@ impl TyperState {
         let found = match operform.oprkind {
             'b' => self.oper(oprname, arg1, arg2, true)?,
             'l' => self.left_oper(oprname, arg2, true)?,
-            other => {
-                return Err(Error::internal(format!(
-                    "unrecognized oprkind: {}",
-                    u32::from(other)
-                )))
-            }
+            other => unreachable!("a call of a prefix or infix operator, not oprkind {other}"),
         };
         if found.is_some_and(|row| row.oid == operid) {
             return Ok(operform.oprname.into_owned());

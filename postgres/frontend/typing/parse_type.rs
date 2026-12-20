@@ -396,8 +396,8 @@ impl TyperState {
             | Literal::CurrentDate
             | Literal::CurrentTime
             | Literal::CurrentTimestamp => {
-                return Err(Error::internal(format!(
-                    "unrecognized node type: {literal:?}"
+                return Err(Error::unsupported(format!(
+                    "the constant {literal:?} is not supported"
                 )))
             }
         })

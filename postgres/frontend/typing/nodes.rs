@@ -87,7 +87,7 @@ pub(super) fn unrecognized(expr: &Expr) -> Error {
         );
     }
     let name: &'static str = expr.into();
-    Error::internal(format!("unrecognized node type: {name}"))
+    Error::unsupported(format!("the expression {name} is not supported"))
 }
 
 /// Port of `expression_returns_set`.
@@ -304,10 +304,10 @@ fn sublink_column(
     subquery_id: ast::TableInternalId,
     column: usize,
 ) -> Result<ast::ValueType> {
-    cx.subquery_columns(subquery_id)
+    Ok(*cx
+        .subquery_columns(subquery_id)
         .get(column)
-        .copied()
-        .ok_or_else(|| Error::internal("subquery has too few columns"))
+        .expect("core gives a subquery all the columns that a node reads"))
 }
 
 /// Port of `applyRelabelType` with `overwrite_ok`.

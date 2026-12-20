@@ -349,7 +349,10 @@ impl TyperState {
 
     /// `printTypmod`: the type name with the text of the modifier.
     fn print_typmod(&self, typname: &str, typmod: i32, typmodout: Oid) -> String {
-        assert!(typmod >= 0);
+        assert!(
+            typmod >= 0,
+            "the caller prints a typmod only when there is one"
+        );
         if oid_is_valid(typmodout) {
             format!("{typname}{}", self.env.typmod_out(typmodout, typmod))
         } else {

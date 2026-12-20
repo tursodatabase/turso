@@ -41,12 +41,7 @@ impl TyperState {
             'i' => FunctionVolatility::Immutable,
             's' => FunctionVolatility::Stable,
             'v' => FunctionVolatility::Volatile,
-            other => {
-                return Err(Error::internal(format!(
-                    "unrecognized provolatile value {other} of function {}",
-                    function.0
-                )))
-            }
+            other => unreachable!("pg_proc has no provolatile {other}"),
         };
         Ok(FunctionProperties {
             strict: procform.proisstrict,
@@ -306,7 +301,11 @@ impl StatementTyperState {
         place: UnifyKind,
     ) -> Result<ValueType> {
         assert!(!inputs.is_empty(), "a column has at least one input");
-        assert_eq!(inputs.len(), contexts.len());
+        assert_eq!(
+            inputs.len(),
+            contexts.len(),
+            "each input has its typing context"
+        );
         match place {
             UnifyKind::Values => self.unify_values(inputs, contexts),
             UnifyKind::Union => self.unify_set_operation(inputs, contexts, "UNION", false),
