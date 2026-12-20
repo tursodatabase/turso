@@ -96,6 +96,9 @@ pub(crate) const TYPTYPE_RANGE: char = 'r';
 /// line (`TYPSTORAGE_PLAIN`).
 pub(crate) const TYPSTORAGE_PLAIN: char = 'p';
 
+/// No category (`pg_type.typcategory`): the start value of a search.
+pub(crate) const TYPCATEGORY_INVALID: char = '\0';
+
 // The oids of pg_am rows (`catalog/pg_am_d.h`).
 pub(crate) const BTREE_AM_OID: Oid = 403;
 pub(crate) const HASH_AM_OID: Oid = 405;
@@ -606,10 +609,16 @@ fn get_default_opclass(session: &dyn TypeLookup, type_id: Oid, am_id: Oid) -> Re
     Ok(INVALID_OID)
 }
 
-/// `IsPreferredType` of `parse_coerce.c`.
-fn is_preferred_type(session: &dyn TypeLookup, category: char, type_id: Oid) -> Result<bool> {
+/// `IsPreferredType` of `parse_coerce.c`: whether the type is the preferred
+/// type of `category`, or of its own category when `category` is
+/// [TYPCATEGORY_INVALID].
+pub(crate) fn is_preferred_type(
+    session: &dyn TypeLookup,
+    category: char,
+    type_id: Oid,
+) -> Result<bool> {
     let row = existing_type_row(session, type_id)?;
-    Ok(category == row.typcategory && row.typispreferred)
+    Ok((category == row.typcategory || category == TYPCATEGORY_INVALID) && row.typispreferred)
 }
 
 /// `IsBinaryCoercible` of `parse_coerce.c`: whether a value of the type
@@ -1603,6 +1612,22 @@ mod tests {
         assert!(type_is_rowtype(&FixedSession::default(), RECORDOID).unwrap());
         assert!(type_is_rowtype(&FixedSession::default(), oid_of("pg_am")).unwrap());
         assert!(!type_is_rowtype(&FixedSession::default(), INT4OID).unwrap());
+    }
+
+    // PostgreSQL 18: float8 is the preferred type of the category N, and text
+    // that of S. With TYPCATEGORY_INVALID, the preferred type of each category
+    // counts.
+    #[test]
+    fn preferred_types() {
+        let preferred = |category, type_id| {
+            is_preferred_type(&FixedSession::default(), category, type_id).unwrap()
+        };
+        assert!(preferred('N', FLOAT8OID));
+        assert!(!preferred('N', INT4OID));
+        assert!(!preferred('S', FLOAT8OID));
+        assert!(preferred(TYPCATEGORY_INVALID, FLOAT8OID));
+        assert!(preferred(TYPCATEGORY_INVALID, TEXTOID));
+        assert!(!preferred(TYPCATEGORY_INVALID, INT4OID));
     }
 
     // The rows of pg_cast on PostgreSQL 18: varchar has binary casts to
