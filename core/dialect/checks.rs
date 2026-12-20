@@ -180,6 +180,16 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
+    /// Checks the column list `names` of a CTE. `query_names` are the names that the query
+    /// gives its columns. SQLite needs one name for each column. In PostgreSQL's
+    /// `WITH c(x) AS (SELECT 1 AS a, 2 AS b)` the columns are `x` and `b`.
+    fn check_cte_column_names(
+        &self,
+        cte: &str,
+        names: &[String],
+        query_names: &[Option<&str>],
+    ) -> Result<()>;
+
     /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
     /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;
@@ -205,4 +215,17 @@ pub enum RowCountColumn {
     OfQuery,
     /// Only an enclosing query.
     OfEnclosingQuery,
+}
+
+/// [DialectChecks::check_cte_column_names] of SQLite.
+pub fn sqlite_cte_column_names_check(
+    cte: &str,
+    names: &[String],
+    query_names: &[Option<&str>],
+) -> Result<()> {
+    let (names, columns) = (names.len(), query_names.len());
+    if names != columns {
+        crate::bail_parse_error!("table {cte} has {columns} values for {names} columns");
+    }
+    Ok(())
 }

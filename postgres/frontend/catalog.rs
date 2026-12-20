@@ -1138,6 +1138,37 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    fn check_cte_column_names(
+        &self,
+        cte: &str,
+        names: &[String],
+        query_names: &[Option<&str>],
+    ) -> Result<()> {
+        let Some(kept_names) = query_names.get(names.len()..) else {
+            // Port of the check in analyzeCTETargetList (parse_cte.c).
+            return Err(sqlstate_error(
+                ERRCODE_INVALID_COLUMN_REFERENCE,
+                format!(
+                    "WITH query \"{cte}\" has {} columns available but {} columns specified",
+                    query_names.len(),
+                    names.len()
+                ),
+                None,
+            ));
+        };
+        // FIXME(pg-ambiguous-column): core reads the first of two subquery columns with one name.
+        // In PostgreSQL, `SELECT b` from `WITH q(b) AS (SELECT 1 AS a, 2 AS b)` fails with 42702.
+        if let Some(name) = names
+            .iter()
+            .find(|name| kept_names.contains(&Some(name.as_str())))
+        {
+            return Err(not_supported(format!(
+                "a column list of WITH query \"{cte}\" that repeats the column name \"{name}\""
+            )));
+        }
+        Ok(())
+    }
+
     fn check_truncate(
         &self,
         schema: &Schema,

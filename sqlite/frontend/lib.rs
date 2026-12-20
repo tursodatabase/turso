@@ -592,4 +592,13 @@ impl DialectChecks for SqliteDialect {
     ) -> Result<()> {
         turso_core::dialect::sqlite_column_type_check(column, table_name, is_strict)
     }
+
+    fn check_cte_column_names(
+        &self,
+        cte: &str,
+        names: &[String],
+        query_names: &[Option<&str>],
+    ) -> Result<()> {
+        turso_core::dialect::sqlite_cte_column_names_check(cte, names, query_names)
+    }
 }

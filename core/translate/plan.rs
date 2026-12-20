@@ -3798,6 +3798,15 @@ pub(super) fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReference
     }
 }
 
+/// The names that `plan` gives its columns in a FROM subquery or a CTE.
+pub(super) fn subquery_column_names(plan: &Plan) -> Vec<Option<&str>> {
+    let (result_columns, tables) = naming_select(plan);
+    result_columns
+        .iter()
+        .map(|column| column.subquery_column_name(tables))
+        .collect()
+}
+
 /// The dialect type of each result column, or None when the statement has no typer.
 /// A typer types all result columns at once, so either all have types or none do.
 pub(super) fn result_value_types(columns: &[ResultSetColumn]) -> Option<Vec<ast::ValueType>> {
