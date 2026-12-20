@@ -8552,8 +8552,11 @@ pub struct ForeignKey {
     /// drops a column constraint together with its column.
     pub placement: ConstraintPlacement,
 }
+/// Like SQLite's `%w`, writes each `"` inside a table name as `""`.
 #[inline]
 fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
+    let child = child.replace('"', "\"\"");
+    let parent = parent.replace('"', "\"\"");
     crate::LimboError::ForeignKeyConstraint(format!(
         "foreign key mismatch - \"{child}\" referencing \"{parent}\""
     ))

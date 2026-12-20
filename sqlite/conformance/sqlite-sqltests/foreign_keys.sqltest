@@ -849,7 +849,7 @@ test fk-mismatch-names-tables-as-written {
     INSERT INTO ch2 VALUES (1);
 }
 expect error {
-    foreign key mismatch - "Ch2" referencing "BASE"
+    (?-i)foreign key mismatch - "Ch2" referencing "BASE"
 }
 
 test fk-mismatch-names-tables-as-written-on-update {
@@ -860,7 +860,17 @@ test fk-mismatch-names-tables-as-written-on-update {
     UPDATE chi SET y = 2;
 }
 expect error {
-    foreign key mismatch - "Chi" referencing "PAR"
+    (?-i)foreign key mismatch - "Chi" referencing "PAR"
+}
+
+test fk-mismatch-doubles-quotes-in-table-names {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE "Ba""se"(a INTEGER PRIMARY KEY);
+    CREATE TABLE "C""h"(x REFERENCES "BA""SE"(nocol));
+    INSERT INTO "C""h" VALUES (1);
+}
+expect error {
+    (?-i)foreign key mismatch - "C""h" referencing "BA""SE"
 }
 
 test fk-mismatch-update-fk-column {
