@@ -1993,6 +1993,16 @@ impl ProgramState {
         metrics
     }
 
+    /// The `search_count` field of [Self::metrics], without the cost of
+    /// building all the other fields.
+    pub(crate) fn search_count(&self) -> i64 {
+        let mut count = self.metrics.search_count;
+        if let Some(OpProgramState::Step { statement, .. }) = self.active_op_state.program_ref() {
+            count = count.wrapping_add(statement.search_count());
+        }
+        count
+    }
+
     pub(crate) fn reset_metrics(&mut self) {
         self.sync_step_counts();
         self.metrics.reset();
