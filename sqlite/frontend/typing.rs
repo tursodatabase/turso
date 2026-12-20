@@ -189,11 +189,13 @@ fn binary_type(
             if rhs.is_array() {
                 return rhs;
             }
-            // `||` of two blobs is a blob at runtime (`Value::exec_concat`).
+            // `||` of two blobs gives TEXT when the joined bytes are valid
+            // UTF-8 and BLOB when they are not (`Value::exec_concat`), so the
+            // type is not known before run time.
             if matches!(lhs, ExprType::Builtin(BuiltinType::Blob))
                 && matches!(rhs, ExprType::Builtin(BuiltinType::Blob))
             {
-                return rhs;
+                return ExprType::Builtin(BuiltinType::Any);
             }
             ExprType::Builtin(BuiltinType::Text)
         }

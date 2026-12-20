@@ -229,6 +229,20 @@ impl Text {
     }
 }
 
+/// `bytes` as a `String` when they are valid UTF-8, else `bytes` unchanged.
+/// The same as `String::from_utf8`, but it checks with [validate_utf8],
+/// which costs much less for short ASCII (`concat_blobs` bench). The vector
+/// is `std::vec::Vec`, because a `String` can only take the global allocator.
+pub(crate) fn utf8_string_from_vec(
+    bytes: std::vec::Vec<u8>,
+) -> std::result::Result<String, std::vec::Vec<u8>> {
+    if validate_utf8(&bytes).is_none() {
+        return Err(bytes);
+    }
+    // SAFETY: `validate_utf8` accepted these bytes as UTF-8.
+    Ok(unsafe { String::from_utf8_unchecked(bytes) })
+}
+
 /// UTF-8 validation tuned for record decoding. TEXT values are usually short
 /// ASCII read at arbitrary offsets inside a b-tree page: simdutf8 only uses
 /// SIMD from 64 bytes up, and core's `from_utf8` word-at-a-time path is

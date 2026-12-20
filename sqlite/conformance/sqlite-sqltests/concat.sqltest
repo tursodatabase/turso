@@ -137,6 +137,90 @@ expect {
     '€x'
 }
 
+test concat-blob-utf8-returns-text {
+    SELECT typeof(x'41' || x'42'), quote(x'41' || x'42');
+    SELECT typeof(x'01' || x'02'), hex(x'01' || x'02');
+    SELECT typeof(x'' || x''), quote(x'' || x'');
+    SELECT typeof(x'E282' || x'AC'), hex(x'E282' || x'AC'), x'E282' || x'AC';
+    SELECT typeof(x'c3' || x'a9'), hex(x'c3' || x'a9'), x'c3' || x'a9';
+    SELECT typeof(x'E2' || x'82' || x'AC'), hex(x'E2' || x'82' || x'AC');
+}
+expect {
+    text|'AB'
+    text|0102
+    text|''
+    text|E282AC|€
+    text|C3A9|é
+    text|E282AC
+}
+
+test concat-blob-invalid-utf8-keeps-bytes {
+    SELECT hex(x'c3' || x'a9ff'), hex(x'ff' || x'fe');
+    SELECT hex(x'41' || (x'42' || x'ff'));
+}
+expect {
+    C3A9FF|FFFE
+    4142FF
+}
+
+# From the second row on, the destination register can hold TEXT, and Concat
+# first tries to write into its buffer. These rows check that this path also
+# keeps the bytes of two BLOB operands.
+test concat-blob-rows-keep-bytes {
+    WITH t(id, a, b) AS (VALUES (1, 'A', 'B'), (2, x'ff', x'78'), (3, 'C', 'D'), (4, x'E282', x'AC'), (5, 'E', 'F'))
+    SELECT hex(a || b) FROM t ORDER BY id;
+}
+expect {
+    4142
+    FF78
+    4344
+    E282AC
+    4546
+}
+
+# SQLite gives TEXT that is not valid UTF-8. A Turso TEXT value must be valid
+# UTF-8, so for two BLOBs Turso gives a BLOB that has the same bytes. Because
+# of this, `(x'ff' || x'fe') = x'fffe'` is 1 in Turso and 0 in SQLite, and the
+# BLOB sorts after every TEXT value and among the other BLOBs.
+@skip-if sqlite "SQLite gives TEXT that is not valid UTF-8"
+test concat-blob-invalid-utf8-returns-blob {
+    SELECT typeof(x'ff' || x'fe'), typeof(x'c3' || x'a9ff');
+    SELECT (x'ff' || x'fe') = x'fffe';
+    SELECT hex(v) FROM (SELECT x'00' AS v UNION ALL SELECT x'ff' || x'fe') ORDER BY v;
+}
+expect {
+    blob|blob
+    1
+    00
+    FFFE
+}
+
+@skip-if sqlite "SQLite gives TEXT that is not valid UTF-8"
+test concat-blob-rows-typeof {
+    WITH t(id, a, b) AS (VALUES (1, 'A', 'B'), (2, x'ff', x'78'), (3, 'C', 'D'), (4, x'E282', x'AC'), (5, 'E', 'F'))
+    SELECT typeof(a || b) FROM t ORDER BY id;
+}
+expect {
+    text
+    blob
+    text
+    text
+    text
+}
+
+# With a TEXT operand, a BLOB that is not valid UTF-8 becomes text with U+FFFD
+# (EFBFBD), so the result stays TEXT. SQLite keeps the bytes. In a chain,
+# x'41' || x'42' gives TEXT first, so the last BLOB is changed too.
+@skip-if sqlite "SQLite keeps bytes that are not valid UTF-8 in TEXT"
+test concat-text-and-invalid-utf8-blob-replaces-bytes {
+    SELECT typeof('AB' || x'ff'), hex('AB' || x'ff'), hex(x'ff' || ''), hex(x'ff' || 1);
+    SELECT typeof(x'41' || x'42' || x'ff'), hex(x'41' || x'42' || x'ff');
+}
+expect {
+    text|4142EFBFBD|EFBFBD|EFBFBD31
+    text|4142EFBFBD
+}
+
 test concat-multibyte-text {
     SELECT quote('héllo' || '—');
     SELECT length('héllo' || '—');
