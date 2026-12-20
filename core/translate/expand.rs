@@ -2846,6 +2846,18 @@ fn plan_join_constraint(
                         &table_references.joined_tables()[first_visible_table..cur_table_idx];
                     turso_assert!(!left_tables.is_empty());
                     let right_table = table_references.joined_tables().last().unwrap();
+                    resolver.catalog.dialect.checks().check_join_using_column(
+                        distinct_name.as_str(),
+                        &|| {
+                            let right = std::slice::from_ref(right_table);
+                            match columns_with_name(left_tables, distinct_name.as_str()) {
+                                0 => None,
+                                1 => (columns_with_name(right, distinct_name.as_str()) > 1)
+                                    .then_some(crate::dialect::JoinSide::Right),
+                                _ => Some(crate::dialect::JoinSide::Left),
+                            }
+                        },
+                    )?;
                     // SQLite checks the right side before it checks ambiguity on the left.
                     // This order decides which error an invalid USING clause reports.
                     let Some((right_col_idx, right_col)) =
@@ -2930,6 +2942,45 @@ fn plan_join_constraint(
     });
 
     Ok(())
+}
+
+/// How many columns named `name` one side of a join adds to the query. Copies merged
+/// by an earlier USING count as one.
+fn columns_with_name(tables: &[JoinedTable], name: &str) -> usize {
+    let rules = crate::translate::plan::rules_of_tables(tables);
+    let merged_by_using = |table: &&JoinedTable| {
+        table
+            .join_info
+            .as_ref()
+            .is_some_and(|join| join.merges_column(rules, name))
+    };
+    let columns_of = |table: &JoinedTable| match table.table.parenthesized_join_columns() {
+        // A parenthesized join keeps its column names here. A column that its own USING
+        // merged is not visible by name.
+        Some(columns) => columns
+            .iter()
+            .filter(|column| {
+                column.visibility != ParenthesizedJoinColumnVisibility::QualifiedOnly
+                    && !column.source.is_rowid()
+                    && column.source.matches_column_name(rules, name)
+            })
+            .count(),
+        None => (0..table.columns().len())
+            .filter(|index| {
+                !table.columns()[*index].hidden()
+                    && crate::schema::ident::same(
+                        rules,
+                        table.table.column_name_in_query(*index),
+                        name,
+                    )
+            })
+            .count(),
+    };
+    tables
+        .iter()
+        .filter(|table| !merged_by_using(table))
+        .map(columns_of)
+        .sum()
 }
 
 /// Find the left operand for one USING equality term.

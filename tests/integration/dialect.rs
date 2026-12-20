@@ -2888,6 +2888,20 @@ mod typing {
                 "reading a sequence as a relation is not supported".to_string(),
             ))
         }
+
+        // As PostgreSQL: refuses a USING name that appears twice on one side.
+        fn check_join_using_column(
+            &self,
+            column: &str,
+            side_with_name_twice: &dyn Fn() -> Option<turso_core::dialect::JoinSide>,
+        ) -> Result<()> {
+            match side_with_name_twice() {
+                None => Ok(()),
+                Some(side) => Err(LimboError::ParseError(format!(
+                    "USING column {column} is two times on the {side:?} side"
+                ))),
+            }
+        }
     }
 
     #[derive(Default)]
@@ -7513,6 +7527,51 @@ fn compound_order_by_names_a_column_of_the_first_select() {
     ] {
         let found = typed_error(&conn, sql).to_string();
         assert!(found.contains(error), "{sql}: {found}");
+    }
+}
+
+/// A dialect can refuse a USING name that one side has twice. A column merged by an
+/// earlier USING counts once.
+#[test]
+fn dialect_refuses_a_using_name_that_one_side_has_twice() {
+    let (_dialect, _db, conn) =
+        typed_table_db("dialect_refuses_a_using_name_that_one_side_has_twice.db");
+    conn.execute("CREATE TABLE u (a INTEGER, c INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES (1, 10), (3, 30)")
+        .unwrap();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check("SELECT a, c FROM t JOIN u USING (a)", &["1|10", "3|30"]);
+    // The first USING merges `a`, so the left side has it once.
+    check(
+        "SELECT a FROM t JOIN u USING (a) JOIN u AS v USING (a)",
+        &["1", "3"],
+    );
+    for (sql, side) in [
+        (
+            "SELECT 1 FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)",
+            "Right",
+        ),
+        (
+            "SELECT 1 FROM (SELECT 1 AS a, 2 AS a) s JOIN t USING (a)",
+            "Left",
+        ),
+        (
+            "SELECT 1 FROM t JOIN u ON t.a = u.a JOIN u AS v USING (a)",
+            "Left",
+        ),
+        (
+            "SELECT 1 FROM t JOIN (u JOIN u AS v ON u.a = v.a) USING (a)",
+            "Right",
+        ),
+        (
+            "SELECT 1 FROM (SELECT 1 AS a, 2 AS a) s NATURAL JOIN t",
+            "Left",
+        ),
+    ] {
+        let found = typed_error(&conn, sql).to_string();
+        let expected = format!("USING column a is two times on the {side} side");
+        assert!(found.contains(&expected), "{sql}: {found}");
     }
 }
 

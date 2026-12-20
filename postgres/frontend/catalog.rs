@@ -34,9 +34,10 @@ use turso_core::{
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType, PG_ATTRIBUTE};
 use turso_pg_parser::quote_identifier;
@@ -1112,6 +1113,23 @@ impl DialectChecks for PostgresDialect {
             )),
             None => Ok(()),
         }
+    }
+
+    fn check_join_using_column(
+        &self,
+        column: &str,
+        side_with_name_twice: &dyn Fn() -> Option<turso_core::dialect::JoinSide>,
+    ) -> Result<()> {
+        let side = match side_with_name_twice() {
+            None => return Ok(()),
+            Some(turso_core::dialect::JoinSide::Left) => "left",
+            Some(turso_core::dialect::JoinSide::Right) => "right",
+        };
+        Err(sqlstate_error(
+            ERRCODE_AMBIGUOUS_COLUMN,
+            format!("common column name \"{column}\" appears more than once in {side} table"),
+            None,
+        ))
     }
 
     fn check_qualified_name_in_schema_expression(&self, _place: &str) -> Result<()> {
