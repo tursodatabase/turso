@@ -23,7 +23,7 @@ use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
 use crate::typing::collate::CollationState;
 use crate::typing::namespace::get_collation_name;
-use crate::typing::nodes::{self, dialect_type, typed};
+use crate::typing::nodes::{self, dialect_type, select_common_typmod, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{StatementTyperState, TyperState};
 use turso_core::Result;
@@ -311,7 +311,13 @@ impl StatementTyperState {
                 .parse_state(*context)
                 .coerce_to_common_type(node, coltype, "VALUES")?;
         }
-        let coltypmod = self.common_typmod(inputs, contexts, coltype)?;
+        let coltypmod = select_common_typmod(
+            coltype,
+            contexts
+                .iter()
+                .copied()
+                .zip(inputs.iter().map(|input| &**input)),
+        )?;
         // Values with different collations give a column with no collation.
         let colcoll = self
             .common_collation(inputs, contexts)?
@@ -441,7 +447,13 @@ impl StatementTyperState {
         assert_eq!(inputs.len(), 2, "JOIN USING merges two columns");
         let types = self.input_types(inputs, contexts)?;
         let outcoltype = self.typer.select_common_type(&types, Some("JOIN/USING"))?;
-        let outcoltypmod = self.common_typmod(inputs, contexts, outcoltype)?;
+        let outcoltypmod = select_common_typmod(
+            outcoltype,
+            contexts
+                .iter()
+                .copied()
+                .zip(inputs.iter().map(|input| &**input)),
+        )?;
         for ((input, context), vartype) in inputs.iter_mut().zip(contexts).zip(types) {
             let mut parse = self.parse_state(*context);
             let node = std::mem::take(&mut **input);
@@ -489,29 +501,6 @@ impl StatementTyperState {
             types.push(self.parse_state(*context).expr_type(input)?);
         }
         Ok(types)
-    }
-
-    /// Port of `select_common_typmod` for inputs that have different typing contexts.
-    fn common_typmod(
-        &mut self,
-        inputs: &[&mut Expr],
-        contexts: &[&dyn ColumnTypes],
-        common_type: Oid,
-    ) -> Result<i32> {
-        let mut result = -1;
-        for (index, (input, context)) in inputs.iter().zip(contexts).enumerate() {
-            let parse = self.parse_state(*context);
-            if parse.expr_type(input)? != common_type {
-                return Ok(-1);
-            }
-            let typmod = parse.expr_typmod(input)?;
-            if index == 0 {
-                result = typmod;
-            } else if result != typmod {
-                return Ok(-1);
-            }
-        }
-        Ok(result)
     }
 
     /// Port of `select_common_collation` for inputs that have different typing contexts.

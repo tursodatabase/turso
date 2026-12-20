@@ -671,23 +671,6 @@ impl ParseState<'_> {
         }
     }
 
-    /// Port of `select_common_typmod`. Returns -1 when the inputs differ.
-    pub(super) fn select_common_typmod(&self, exprs: &[&Expr], common_type: Oid) -> Result<i32> {
-        let mut result = -1;
-        for (index, expr) in exprs.iter().enumerate() {
-            if self.expr_type(expr)? != common_type {
-                return Ok(-1);
-            }
-            let typmod = self.expr_typmod(expr)?;
-            if index == 0 {
-                result = typmod;
-            } else if result != typmod {
-                return Ok(-1);
-            }
-        }
-        Ok(result)
-    }
-
     pub(super) fn expr_types(&self, exprs: &[&Expr]) -> Result<Vec<Oid>> {
         exprs.iter().map(|expr| self.expr_type(expr)).collect()
     }

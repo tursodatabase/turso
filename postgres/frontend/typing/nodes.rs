@@ -188,8 +188,8 @@ pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
                 let Some(default) = default else {
                     return Ok(-1);
                 };
-                let mut results = std::iter::once(default).chain(whens.iter().map(|when| &when.1));
-                common_typmod(cx, ty.0, &mut results)?
+                let results = std::iter::once(default).chain(whens.iter().map(|when| &when.1));
+                select_common_typmod(ty.0, results.map(|result| (cx, result)))?
             }
             Typed::Array {
                 ty,
@@ -199,10 +199,10 @@ pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
                 ..
             } => {
                 let commontype = if *multidims { ty.0 } else { element.0 };
-                common_typmod(cx, commontype, &mut elements.iter())?
+                select_common_typmod(commontype, elements.iter().map(|element| (cx, element)))?
             }
             Typed::Coalesce { ty, args, .. } | Typed::MinMax { ty, args, .. } => {
-                common_typmod(cx, ty.0, &mut args.iter())?
+                select_common_typmod(ty.0, args.iter().map(|arg| (cx, arg)))?
             }
             Typed::Op { .. }
             | Typed::Aggregate { .. }
@@ -218,28 +218,23 @@ pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
     })
 }
 
-/// The typmod that all `exprs` share with type `commontype`, or -1.
-fn common_typmod(
-    cx: &dyn ColumnTypes,
-    commontype: Oid,
-    exprs: &mut dyn Iterator<Item = &Expr>,
+/// Port of `select_common_typmod`: the typmod that all inputs of type `common_type` share,
+/// or -1. Each input is read with its own columns.
+pub(super) fn select_common_typmod<'c, 'e>(
+    common_type: Oid,
+    inputs: impl IntoIterator<Item = (&'c dyn ColumnTypes, &'e Expr)>,
 ) -> Result<i32> {
-    let Some(first) = exprs.next() else {
-        return Ok(-1);
-    };
-    if expr_type(cx, first)? != commontype {
-        return Ok(-1);
-    }
-    let typmod = expr_typmod(cx, first)?;
-    if typmod < 0 {
-        return Ok(-1);
-    }
-    for expr in exprs {
-        if expr_type(cx, expr)? != commontype || expr_typmod(cx, expr)? != typmod {
+    let mut result = None;
+    for (cx, expr) in inputs {
+        if expr_type(cx, expr)? != common_type {
+            return Ok(-1);
+        }
+        let typmod = expr_typmod(cx, expr)?;
+        if *result.get_or_insert(typmod) != typmod {
             return Ok(-1);
         }
     }
-    Ok(typmod)
+    Ok(result.unwrap_or(-1))
 }
 
 /// Port of `exprCollation`. 0 when the type has none.

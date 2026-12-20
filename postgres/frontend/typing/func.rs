@@ -24,7 +24,7 @@ use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::{CoercionContext, CoercionPath};
 use crate::typing::namespace::{funcname_get_candidates, Candidate, QualifiedName};
-use crate::typing::nodes::{dialect_type, is_const, is_param, typed};
+use crate::typing::nodes::{dialect_type, is_const, is_param, select_common_typmod, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{ParseState, TyperState};
 use turso_core::{LimboError, Result};
@@ -1093,7 +1093,7 @@ impl ParseState<'_> {
             let pair = [&fargs[aargpos], &fargs[hargpos]];
             let commontype =
                 self.select_common_type(&self.expr_types(&pair)?, Some("WITHIN GROUP"))?;
-            let commontypmod = self.select_common_typmod(&pair, commontype)?;
+            let commontypmod = select_common_typmod(commontype, pair.map(|arg| (self.cx, arg)))?;
             for position in [hargpos, aargpos] {
                 let node = std::mem::take(&mut fargs[position]);
                 fargs[position] = self.coerce_type(
