@@ -840,6 +840,41 @@ fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
 }
 
 #[test]
+fn no_upsert_in_trigger_bodies_while_the_gap_is_avoided() {
+    // No transaction is open when the trigger is created, but a multi-row
+    // statement in a later transaction can fire it.
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "t",
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Integer),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    let upserts = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.upsert_probability = 1.0;
+        policy.insert_config.cte_probability = 0.0;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().contains("ON CONFLICT"))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = upserts(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    assert!(upserts(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
 fn no_defer_foreign_keys_off_in_a_transaction_while_the_gap_is_avoided() {
     let weights = StmtWeights {
         select: 0,

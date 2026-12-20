@@ -330,9 +330,13 @@ pub enum KnownGap {
     /// `CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER) STRICT; INSERT
     /// INTO t VALUES (4, 1); BEGIN; INSERT INTO t VALUES (4, 8), (5, 1.5) ON
     /// CONFLICT (a) DO UPDATE SET b = excluded.b;`, the bundled SQLite has
-    /// the row (4, 8). Avoided by writing no ON CONFLICT DO UPDATE on an
-    /// INSERT of two or more rows while a transaction is open. Delete the
-    /// gap when the bundled SQLite is 3.54 or later.
+    /// the row (4, 8). An upsert in a trigger body shows the gap too, with
+    /// DO NOTHING or DO UPDATE, when a multi-row statement fires the trigger
+    /// and a later row fails: then the bundled SQLite keeps the rows that
+    /// the statement and the trigger wrote before. Avoided by writing no ON
+    /// CONFLICT DO UPDATE on an INSERT of two or more rows while a
+    /// transaction is open, and no ON CONFLICT clause in a trigger body.
+    /// Delete the gap when the bundled SQLite is 3.54 or later.
     UpsertKeepsEarlierRowsAfterErrorInBundledSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where

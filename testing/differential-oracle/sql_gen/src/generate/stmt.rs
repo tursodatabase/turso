@@ -6,7 +6,7 @@ use crate::ast::{
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, DeleteStmt, DropIndexStmt, DropTableStmt,
     DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TableConstraint,
     TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt,
-    TriggerTiming, UpdateStmt,
+    TriggerTiming, UpdateStmt, UpsertClause,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, TransactionState};
@@ -2152,6 +2152,7 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
             Stmt::Insert(mut stmt) => {
                 stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                stmt.upsert = without_upsert_in_trigger_body(ctx, policy, stmt.upsert);
                 ctx.remember_trigger_insert_target(stmt.table.clone());
                 Ok(TriggerStmt::Insert(stmt))
             }
@@ -2192,6 +2193,25 @@ pub(super) fn without_replace_in_trigger_body(
         return None;
     }
     conflict
+}
+
+/// `upsert`, or no ON CONFLICT clause while the policy avoids
+/// [`KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite`]. A trigger
+/// body runs once for each row of the statement that fires it, also in a
+/// transaction that starts after CREATE TRIGGER, so the check of
+/// [`generate_upsert`] when the generator writes the body is not enough. In a
+/// trigger body, DO NOTHING shows the gap too.
+fn without_upsert_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    upsert: Option<UpsertClause>,
+) -> Option<UpsertClause> {
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    if upsert.is_some() && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    upsert
 }
 
 /// The qualified name of the table `name` in `database`, as
