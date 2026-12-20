@@ -442,19 +442,19 @@ fn strtoint64(text: &str) -> Option<i64> {
     // The scanner accepts one `_` before each digit, also right after a radix prefix.
     let mut value: i128 = 0;
     let mut any_digit = false;
-    let mut previous_underscore = radix == 10;
+    let mut underscore_allowed = radix != 10;
+    let mut previous_underscore = false;
     for ch in digits.chars() {
         if ch == '_' {
-            if previous_underscore && (radix == 10 || any_digit) {
+            if !underscore_allowed {
                 return None;
             }
-            if radix == 10 && !any_digit {
-                return None;
-            }
+            underscore_allowed = false;
             previous_underscore = true;
             continue;
         }
         let digit = ch.to_digit(radix)?;
+        underscore_allowed = true;
         previous_underscore = false;
         any_digit = true;
         value = value * i128::from(radix) + i128::from(digit);
@@ -485,6 +485,7 @@ mod tests {
         assert_eq!(strtoint64("0b11"), Some(3));
         assert_eq!(strtoint64("1_000"), Some(1000));
         assert_eq!(strtoint64("0x_FF"), Some(255));
+        assert_eq!(strtoint64("0x__F"), None);
         assert_eq!(strtoint64("1.5"), None);
         assert_eq!(strtoint64("1e3"), None);
         assert_eq!(strtoint64("_1"), None);
