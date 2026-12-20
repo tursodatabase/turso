@@ -4114,7 +4114,9 @@ mod typing {
             };
             assert_stored(count, INT);
             count_call(&self.calls, "series");
-            Ok(Box::new((1..=int(count)).map(|n| Ok(vec![integer(n)]))))
+            Ok(Box::new(
+                (1..=int(count)).map(|n| Ok(IOResult::Done(vec![integer(n)]))),
+            ))
         }
     }
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::types::ValueRef;
 use crate::vdbe::Register;
-use crate::{ast, Connection, Result, Value};
+use crate::{ast, Connection, IOResult, Result, Value};
 
 /// What is known about a call when the statement is prepared.
 /// Example: for `lower(name)`, the function `lower`, a text argument, a text result and the
@@ -81,7 +81,9 @@ pub trait AggregateState: Debug + Send + Sync {
 }
 
 /// The rows of one call of a function in FROM.
-pub type TableFuncRows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
+/// An item can be IO to wait for. The engine passes it to the caller and asks for the
+/// next item when the statement resumes. A reset or drop during a wait drops the iterator.
+pub type TableFuncRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
 
 /// A function that returns rows, such as `generate_series(1, 3)`.
 pub trait DialectTableFunc: Debug + Send + Sync {
