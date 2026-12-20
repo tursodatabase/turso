@@ -8,7 +8,8 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_base_type, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, TYPTYPE_PSEUDO,
+    existing_type_row, format_type_be, get_base_type, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
+    TYPTYPE_PSEUDO,
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
@@ -119,7 +120,7 @@ impl TyperState {
 impl TyperState {
     /// The type name for a cast in a foreign key check's query, with its schema.
     pub(super) fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
-        let row = self.type_row(typid)?;
+        let row = existing_type_row(self, typid)?;
         if row.typtype == TYPTYPE_PSEUDO {
             // FIXME(pg-catalog): PostgreSQL casts to the opclass input type, which can be
             // polymorphic. The typer cannot cast to a polymorphic type. Comparing with conpfeqop

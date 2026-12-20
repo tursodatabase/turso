@@ -9,8 +9,8 @@ use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 use crate::deparse::unquote;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_array_type, get_element_type, get_typtype, BITOID, INT8OID, NUMERICOID,
-    TYPTYPE_PSEUDO, UNKNOWNOID,
+    existing_type_row, format_type_be, get_array_type, get_element_type, get_typtype, BITOID,
+    INT8OID, NUMERICOID, TYPTYPE_PSEUDO, UNKNOWNOID,
 };
 use crate::functions::{pg_strtoint64, INVALID_OID};
 use crate::typing::catalog::{Oid, TypeRow};
@@ -81,7 +81,7 @@ impl TyperState {
             element if get_array_type(self, element)? == typid => (element, 1),
             _ => (typid, 0),
         };
-        let row = self.type_row(base)?;
+        let row = existing_type_row(self, base)?;
         if row.typnamespace != PG_CATALOG_NAMESPACE {
             // FIXME(pg-search-path): a stored definition is read with only pg_catalog on the
             // search path. Writing the schema in `ast::Type::namespace` replaces this refusal.
@@ -202,7 +202,7 @@ impl TyperState {
         if !oid_is_valid(typoid) {
             return Ok(None);
         }
-        let namespace = self.type_row(typoid)?.typnamespace;
+        let namespace = existing_type_row(self, typoid)?.typnamespace;
         let schema = self
             .catalog
             .namespace_name(namespace)
@@ -335,7 +335,7 @@ impl TyperState {
         if !oid_is_valid(typoid) {
             return Ok(None);
         }
-        let tup = self.type_row(typoid)?;
+        let tup = existing_type_row(self, typoid)?;
         let typmod = self.typename_type_mod(type_name, &tup)?;
         Ok(Some((tup, typmod)))
     }

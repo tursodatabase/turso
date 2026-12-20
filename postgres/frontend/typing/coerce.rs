@@ -7,12 +7,12 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_array_type, get_base_type, get_base_type_and_typmod, get_element_type,
-    get_multirange_range, get_range_subtype, type_is_enum, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
-    ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID, ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID,
-    ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID, ANYNONARRAYOID, ANYOID, ANYRANGEOID, BOOLOID,
-    INT2VECTOROID, INT4OID, INTERVALOID, OIDVECTOROID, RECORDARRAYOID, RECORDOID, TEXTARRAYOID,
-    TEXTOID, TYPCATEGORY_INVALID, UNKNOWNOID,
+    existing_type_row, format_type_be, get_array_type, get_base_type, get_base_type_and_typmod,
+    get_element_type, get_multirange_range, get_range_subtype, type_is_enum, ANYARRAYOID,
+    ANYCOMPATIBLEARRAYOID, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID, ANYCOMPATIBLEOID,
+    ANYCOMPATIBLERANGEOID, ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID, ANYNONARRAYOID, ANYOID,
+    ANYRANGEOID, BOOLOID, INT2VECTOROID, INT4OID, INTERVALOID, OIDVECTOROID, RECORDARRAYOID,
+    RECORDOID, TEXTARRAYOID, TEXTOID, TYPCATEGORY_INVALID, UNKNOWNOID,
 };
 use crate::functions::ruleutils::PROKIND_FUNCTION;
 use crate::functions::INVALID_OID;
@@ -315,7 +315,7 @@ impl ParseState<'_> {
         } else {
             -1
         };
-        let base_type = self.type_row(base_type_id)?;
+        let base_type = existing_type_row(self, base_type_id)?;
         let value = match value {
             Datum::Null => Datum::Null,
             Datum::Text(text) => self.string_type_datum(&base_type, &text, input_type_mod)?,
@@ -512,9 +512,9 @@ impl ParseState<'_> {
             }
             CoercionPath::CoerceViaIo => {
                 let source_type_id = self.expr_type(&node)?;
-                let source = self.type_row(source_type_id)?;
+                let source = existing_type_row(self, source_type_id)?;
                 self.require_implementation(source.typoutput)?;
-                let target = self.type_row(target_type_id)?;
+                let target = existing_type_row(self, target_type_id)?;
                 self.require_implementation(target.typinput)?;
                 Ok(typed(Typed::CoerceViaIo {
                     arg: node,
@@ -1537,7 +1537,7 @@ impl TyperState {
 
     /// Port of `find_typmod_coercion_function`: the cast of the type to itself.
     fn find_typmod_coercion_function(&self, type_id: Oid) -> Result<CoercionPath> {
-        let type_form = self.type_row(type_id)?;
+        let type_form = existing_type_row(self, type_id)?;
         // An array applies its element type's function to each element.
         let (type_id, is_array) = if crate::functions::lsyscache::is_true_array_type(&type_form) {
             (type_form.typelem, true)

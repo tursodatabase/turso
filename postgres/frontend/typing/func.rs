@@ -12,8 +12,8 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_array_type, get_base_type, is_preferred_type, ANYOID, RECORDOID, TEXTOID,
-    TYPCATEGORY_INVALID, UNKNOWNOID,
+    existing_type_row, format_type_be, get_array_type, get_base_type, is_preferred_type, ANYOID,
+    RECORDOID, TEXTOID, TYPCATEGORY_INVALID, UNKNOWNOID,
 };
 use crate::functions::regproc::FUNC_MAX_ARGS;
 use crate::functions::ruleutils::{
@@ -370,7 +370,7 @@ impl TyperState {
                 let Some(typoid) = self.catalog.type_by_name(funcname.name, namespace) else {
                     return Ok(INVALID_OID);
                 };
-                self.type_row(typoid)?
+                existing_type_row(self, typoid)?
             }
             None => {
                 // FuncNameAsType skips composite types. The catalog lacks the row types of user

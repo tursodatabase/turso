@@ -4,8 +4,8 @@
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_extended, get_array_type, get_base_element_type, get_element_type,
-    get_type_io_param, type_or_domain_type_relid, FORMAT_TYPE_TYPEMOD_GIVEN,
+    existing_type_row, format_type_extended, get_array_type, get_base_element_type,
+    get_element_type, get_type_io_param, type_or_domain_type_relid, FORMAT_TYPE_TYPEMOD_GIVEN,
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
@@ -14,13 +14,6 @@ use crate::typing::typer::TyperState;
 use turso_core::Result;
 
 impl TyperState {
-    /// Returns the pg_type row of `typid`, or fails with "cache lookup failed for type".
-    pub(super) fn type_row(&self, typid: Oid) -> Result<TypeRow> {
-        self.catalog
-            .type_by_oid(typid)
-            .ok_or_else(|| Report::internal(format!("cache lookup failed for type {typid}")).into())
-    }
-
     /// Returns the pg_proc row of `funcid`, or fails with "cache lookup failed for function".
     pub(super) fn proc_row(&self, funcid: Oid) -> Result<ProcRow> {
         self.catalog.proc_by_oid(funcid).ok_or_else(|| {
@@ -46,7 +39,7 @@ impl TyperState {
     /// `get_type_category_preferred`: pg_type.typcategory and pg_type.typispreferred.
     /// Example: int4 is in category N and is not preferred. float8 is the preferred N type.
     pub(super) fn get_type_category_preferred(&self, typid: Oid) -> Result<(char, bool)> {
-        let typtup = self.type_row(typid)?;
+        let typtup = existing_type_row(self, typid)?;
         Ok((typtup.typcategory, typtup.typispreferred))
     }
 

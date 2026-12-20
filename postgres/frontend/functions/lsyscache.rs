@@ -1168,7 +1168,7 @@ pub(crate) fn is_true_array_type(row: &TypeRow) -> bool {
 /// `cache lookup failed` when the type does not exist. SQL can give such
 /// an oid, as in `array_in('{1}', 99999, -1)`, so it is an error and not a
 /// panic.
-pub(super) fn existing_type_row(session: &dyn TypeLookup, typid: Oid) -> Result<TypeRow> {
+pub(crate) fn existing_type_row(session: &dyn TypeLookup, typid: Oid) -> Result<TypeRow> {
     type_row(session, typid)?.ok_or_else(|| cache_lookup_failed(typid))
 }
 

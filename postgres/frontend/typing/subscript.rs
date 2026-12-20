@@ -9,8 +9,8 @@ use turso_pg_catalog::errcodes;
 use crate::functions::arrayutils::MAXDIM;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_base_type_and_typmod, F_ARRAY_SUBSCRIPT_HANDLER, INT2VECTOROID, INT4OID,
-    OIDVECTOROID,
+    existing_type_row, format_type_be, get_base_type_and_typmod, F_ARRAY_SUBSCRIPT_HANDLER,
+    INT2VECTOROID, INT4OID, OIDVECTOROID,
 };
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
@@ -30,7 +30,7 @@ impl ParseState<'_> {
         let container_type =
             self.transform_container_type(self.expr_type(&container)?, &mut container_typmod)?;
 
-        let row = self.type_row(container_type)?;
+        let row = existing_type_row(self, container_type)?;
         let handler = row.typsubscript;
         let element_type = row.typelem;
         if !oid_is_valid(handler) {
