@@ -807,6 +807,28 @@ expect @tursopg {
     0
 }
 
+# PostgreSQL updates all rows of the statement before it runs the actions,
+# so `p + 5` of the second row reads 1 and writes 6, which no row has.
+# tursopg runs the SET NULL action of the first row before it updates the
+# second row, so `p + 5` reads NULL. The differential fuzzer's KnownGap
+# TursopgRunsKeyActionsPerRow avoids this: it gives ON UPDATE NO ACTION to
+# every key to the table itself.
+@compat-gap "syntax:foreign-key"
+test fk-self-reference-on-update-set-null-runs-after-the-statement {
+    CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES t ON UPDATE SET NULL);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + 10, p = p + 5;
+    SELECT id, p FROM t ORDER BY id;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_p_fkey"
+}
+expect @tursopg {
+    11|
+    12|
+}
+
 # When one row breaks a unique constraint and a foreign key, PostgreSQL
 # reports the unique constraint, because it inserts the index entries
 # before the foreign key triggers run.

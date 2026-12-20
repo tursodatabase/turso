@@ -144,6 +144,39 @@ pub enum KnownGap {
     /// SET DEFAULT goes to a table whose DELETE can also delete rows of the
     /// child through CASCADE keys.
     TursopgChecksNoActionAtStatementEnd,
+    /// No issue yet, found by this fuzzer (see `FIXME(pg-triggers)` in
+    /// `op_program` in `core/vdbe/execute.rs`):
+    /// tursopg runs the action of a foreign key when it writes each parent
+    /// row, so the action can change a later row of the same statement
+    /// before the statement reads or writes that row. PostgreSQL first
+    /// writes all rows of the statement, and then runs the actions and the
+    /// checks as RI triggers, row by row. So the engines differ for a key
+    /// to the table itself with ON UPDATE CASCADE, SET NULL or SET DEFAULT,
+    /// when one UPDATE changes the parent key of some rows and reads or
+    /// writes the child columns of other rows:
+    ///
+    /// - `CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES t ON UPDATE
+    ///   SET NULL); INSERT INTO t VALUES (1, NULL), (2, 1); UPDATE t SET id
+    ///   = id + 10, p = p + 5;` fails with 23503 in PostgreSQL (seed
+    ///   18230411219035848534). tursopg computes `p + 5` from the NULL that
+    ///   the action of the first row wrote, and passes.
+    /// - In PostgreSQL, the check of a row can come before the action of a
+    ///   later row that repairs it, so the result depends on the order in
+    ///   which the plan visits the rows (seed 13700109510681127414).
+    /// - The same table with ON UPDATE CASCADE: `UPDATE t SET id = id + 10
+    ///   RETURNING *` returns `12 | 1` for the second row in PostgreSQL, and
+    ///   `12 | 11` in tursopg.
+    ///
+    /// DELETE ... RETURNING shows the same difference with ON DELETE
+    /// actions, but the generator does not write it: with `ON DELETE SET
+    /// NULL` in place of the ON UPDATE action, `DELETE FROM t RETURNING id,
+    /// p` returns `1|` and `2|1` in PostgreSQL, and `1|` and `2|` in
+    /// tursopg; with `ON DELETE CASCADE`, tursopg returns only `1|`. Avoided
+    /// by giving ON UPDATE NO ACTION to every key to the table itself. To
+    /// avoid it in the UPDATE statements instead, the generator would have
+    /// to keep out every read of the child columns, also in RETURNING,
+    /// upserts and UPDATE ... FROM, whenever the parent key changes.
+    TursopgRunsKeyActionsPerRow,
     /// No issue yet: tursopg does not have the functions `initcap`, `md5`,
     /// `left` and `right`, nor the aggregates `bool_and` and `bool_or`, so a
     /// call fails with 42883 (undefined_function) on tursopg only. Avoided
@@ -570,6 +603,7 @@ impl KnownGap {
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
             | KnownGap::TursopgChecksNoActionAtStatementEnd
+            | KnownGap::TursopgRunsKeyActionsPerRow
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
@@ -590,6 +624,7 @@ impl KnownGap {
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
             | KnownGap::TursopgChecksNoActionAtStatementEnd
+            | KnownGap::TursopgRunsKeyActionsPerRow
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes

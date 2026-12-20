@@ -539,6 +539,39 @@ fn no_no_action_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoi
     assert!(checked_cascade_chains(AvoidedGaps::none(), gap, checks_on_delete).0 > 0);
 }
 
+#[test]
+fn no_key_to_its_own_table_has_an_update_action_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "p",
+            vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+        ))
+        .build();
+    let acting_self_references = |avoided| {
+        let mut policy = postgres_foreign_keys(avoided);
+        policy.foreign_key_config.self_reference_probability = 0.8;
+        policy.foreign_key_config.max_per_table = 3;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            KnownGap::TursopgRunsKeyActionsPerRow,
+            generate_create_table,
+        );
+        let acting = created_tables(&statements)
+            .flat_map(|create| {
+                foreign_keys(create).into_iter().filter(|key| {
+                    key.parent_table == create.table && changes_children(key.on_update)
+                })
+            })
+            .count();
+        (acting, count)
+    };
+    let (acting, count) = acting_self_references(AvoidedGaps::all());
+    assert_eq!(acting, 0);
+    assert!(count > 0);
+    assert!(acting_self_references(AvoidedGaps::none()).0 > 0);
+}
+
 /// The INSERTs into `table` with `clause` (`OR REPLACE`, ...) that the
 /// SQLite foreign key policy generates for every seed, with the number of
 /// changes that avoiding `gap` made.

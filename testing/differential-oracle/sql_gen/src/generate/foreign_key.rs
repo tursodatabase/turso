@@ -447,6 +447,11 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
     let deferred = choose_deferral(ctx, policy, &mut table.deferral, options.deferred);
     let as_column =
         child_columns.len() == 1 && ctx.gen_bool_with_prob(config.column_constraint_probability);
+    let per_row_gap = KnownGap::TursopgRunsKeyActionsPerRow;
+    if policy.avoids(per_row_gap) && table.owns(parent) && changes_children(options.on_update) {
+        options.on_update = Some(FkAction::NoAction);
+        ctx.record_avoided_gap(per_row_gap);
+    }
     if policy.avoids(KnownGap::TursopgChecksRestrictFirst) {
         keep_restrict_apart_from_actions(generator.schema(), ctx, table, parent, options);
     }
