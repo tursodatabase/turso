@@ -56,6 +56,7 @@ pub(crate) const JSONOID: Oid = 114;
 pub(crate) const FLOAT4OID: Oid = 700;
 pub(crate) const FLOAT8OID: Oid = 701;
 pub(crate) const UNKNOWNOID: Oid = 705;
+pub(crate) const TEXTARRAYOID: Oid = 1009;
 pub(crate) const BPCHAROID: Oid = 1042;
 pub(crate) const VARCHAROID: Oid = 1043;
 pub(crate) const DATEOID: Oid = 1082;

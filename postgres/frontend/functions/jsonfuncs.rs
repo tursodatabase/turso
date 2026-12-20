@@ -2798,7 +2798,7 @@ pub(super) mod tests {
     use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::arrayfuncs::tests::array;
     use crate::functions::json::tests::{jsonb, t};
-    use crate::functions::lsyscache::TEXTOID;
+    use crate::functions::lsyscache::{TEXTARRAYOID, TEXTOID};
     use crate::functions::tests::{call, call_set, i, row_of, run};
 
     /// An action that does nothing.
@@ -3239,8 +3239,6 @@ pub(super) mod tests {
             other => panic!("no argument has the type {other}"),
         }
     }
-
-    const TEXTARRAYOID: Oid = 1009;
 
     #[test]
     fn the_functions_that_change_a_value() {
