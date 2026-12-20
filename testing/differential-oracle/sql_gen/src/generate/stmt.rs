@@ -19,8 +19,9 @@ use crate::generate::fk_shapes::{build_shape, choose_missing_shape, shape_databa
 use crate::generate::fk_trigger::generate_key_table_trigger;
 use crate::generate::foreign_key::{
     NewTable, add_recreated_parent_keys, choose_dropped_parent, generate_column_value,
-    generate_foreign_key, generate_key_condition, is_constrained_column,
-    is_referenced_by_another_table,
+    generate_foreign_key, generate_key_condition, has_checked_type, is_constrained_column,
+    is_referenced_by_another_table, keep_strict_table_types, keeps_checked_types,
+    with_checked_type,
 };
 use crate::generate::literal::{
     PgValueLimit, generate_integer, generate_literal, generate_pg_literal,
@@ -496,12 +497,20 @@ fn generate_insert_values<C: Capabilities>(
     let table_key = stored_literal_table_key(generator.policy(), &table);
     let postgres = generator.policy().dialect == Dialect::Postgres;
 
+    // A row that fails its type check must not leave the rows that the
+    // statement wrote before in SQLite (see `keeps_checked_types`).
+    let keeps_types = keeps_checked_types(ctx, generator.policy());
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(columns.len());
         for col_name in columns {
             let col = table.columns.iter().find(|c| &c.name == col_name).unwrap();
+            let checked = keeps_types && has_checked_type(&table, col);
             if let Some(expr_gen) = &insert_expr_gen {
-                if ctx.gen_bool_with_prob(expr_prob) {
+                let wants_expr = ctx.gen_bool_with_prob(expr_prob);
+                if wants_expr && checked {
+                    // An expression can have any type.
+                    ctx.record_avoided_gap(KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite);
+                } else if wants_expr {
                     let expr = if postgres {
                         // A subquery in VALUES cannot read the target table,
                         // so the expression sees an empty scope.
@@ -519,6 +528,7 @@ fn generate_insert_values<C: Capabilities>(
             }
             let lit = generate_column_value(generator, ctx, &table, col);
             let lit = with_rowid_value(ctx, generator.policy(), &table, col, lit);
+            let lit = with_checked_type(ctx, generator.policy(), &table, col, lit);
             ctx.remember_stored_literal(&table_key, &col.name, &lit);
             row.push(Expr::literal(ctx, lit));
         }
@@ -762,6 +772,12 @@ fn generate_update_sets<C: Capabilities>(
     } else {
         None
     };
+    // A row that fails its type check must not leave the rows that the
+    // statement wrote before in SQLite (see `keeps_checked_types`). A
+    // FROM-side column or an expression can have any type, so a column with
+    // a checked type gets a literal.
+    let keeps_types = keeps_checked_types(ctx, generator.policy());
+    let types_gap = KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite;
 
     for _ in 0..num_sets {
         // PostgreSQL rejects two assignments to one column, so each column
@@ -773,9 +789,14 @@ fn generate_update_sets<C: Capabilities>(
         };
         let col = &col;
 
+        let checked = keeps_types && has_checked_type(&table, col);
+
         // When FROM is active, try referencing a FROM-side column
         if !from_tables.is_empty() && ctx.gen_bool_with_prob(from_ref_prob) {
-            if let Some(expr) = generate_from_column_ref(ctx, col, &from_tables, generator.policy())
+            if checked {
+                ctx.record_avoided_gap(types_gap);
+            } else if let Some(expr) =
+                generate_from_column_ref(ctx, col, &from_tables, generator.policy())
             {
                 sets.push((col.name.clone(), expr));
                 continue;
@@ -783,7 +804,10 @@ fn generate_update_sets<C: Capabilities>(
         }
 
         if let Some(expr_gen) = &update_expr_gen {
-            if ctx.gen_bool_with_prob(expr_prob) {
+            let wants_expr = ctx.gen_bool_with_prob(expr_prob);
+            if wants_expr && checked {
+                ctx.record_avoided_gap(types_gap);
+            } else if wants_expr {
                 let expr = if postgres {
                     generate_typed_expr(expr_gen, ctx, 0, col.data_type)
                 } else {
@@ -796,6 +820,7 @@ fn generate_update_sets<C: Capabilities>(
             }
         }
         let lit = generate_column_value(generator, ctx, &table, col);
+        let lit = with_checked_type(ctx, generator.policy(), &table, col, lit);
         ctx.remember_stored_literal(&table_key, &col.name, &lit);
         sets.push((col.name.clone(), Expr::literal(ctx, lit)));
     }
@@ -1450,7 +1475,7 @@ pub fn generate_create_table<C: Capabilities>(
     }
     let NewTable {
         mut columns,
-        constraints,
+        mut constraints,
         ..
     } = table;
 
@@ -1490,6 +1515,23 @@ pub fn generate_create_table<C: Capabilities>(
                 col.type_name = Some("ANY");
             }
             col.generated = None;
+        }
+        if generator
+            .policy()
+            .avoids(KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite)
+        {
+            let name = qualified_table_name
+                .rsplit_once('.')
+                .map_or(qualified_table_name.as_str(), |(_, name)| name);
+            keep_strict_table_types(
+                generator.schema(),
+                ctx,
+                generator.policy(),
+                target_db,
+                name,
+                &mut columns,
+                &mut constraints,
+            );
         }
     }
 
@@ -2199,9 +2241,12 @@ fn generate_trigger_body<C: Capabilities>(
     let num_stmts = ctx.gen_range_inclusive(config.min_body_statements, config.max_body_statements);
     let mut body = Vec::with_capacity(num_stmts);
 
-    for _ in 0..num_stmts {
-        body.push(generate_trigger_body_stmt(generator, ctx, &writable)?);
-    }
+    ctx.in_trigger_body(|ctx| {
+        for _ in 0..num_stmts {
+            body.push(generate_trigger_body_stmt(generator, ctx, &writable)?);
+        }
+        Ok::<_, GenError>(())
+    })?;
 
     Ok(body)
 }

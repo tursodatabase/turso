@@ -519,6 +519,78 @@ pub enum KnownGap {
     /// are not avoided. Delete the gap when the bundled SQLite is 3.54 or
     /// later.
     ChildScanConvertsNewParentKeyInBundledSqlite,
+    /// No issue needed: a bug of the SQLite that rusqlite bundles in this
+    /// workspace (3.50.2), which SQLite 3.55 removes; SQLite 3.54 removes
+    /// only the INTEGER PRIMARY KEY case. In an open transaction, SQLite
+    /// undoes the writes of a failed statement only with a statement
+    /// journal, a record of the pages that the statement changed. It opens
+    /// one only when the statement can write more than one row in any table
+    /// (a trigger or a foreign key action counts) and has a check that ends
+    /// it with ABORT.
+    /// A check with OR IGNORE, FAIL, ROLLBACK or REPLACE does not count, and
+    /// a statement of a trigger body takes the conflict clause of the
+    /// statement that fired it. SQLite 3.50.2 does not count the type check
+    /// of a STRICT column (`OP_TypeCheck`) or the conversion of a new INTEGER
+    /// PRIMARY KEY value (`OP_MustBeInt`) either. So when one of them fails
+    /// after the statement wrote a row, SQLite keeps that row. The check of
+    /// an immediate foreign key counts and hides the gap, so the scripts
+    /// below use deferred keys. Turso opens a statement journal for foreign
+    /// keys, RETURNING and DO UPDATE, and undoes the row. With `PRAGMA
+    /// foreign_keys=ON; CREATE TABLE p (id INTEGER PRIMARY KEY);`:
+    ///
+    /// - A later row: `CREATE TABLE t (b INTEGER, c INTEGER REFERENCES p
+    ///   DEFERRABLE INITIALLY DEFERRED) STRICT; BEGIN; INSERT INTO t VALUES
+    ///   (1, NULL), ('x', NULL);` fails with "cannot store TEXT value in
+    ///   INTEGER column t.b" in both engines, and then SQLite 3.50.2 and 3.54
+    ///   keep `1|`, and Turso keeps no row. A later row of an UPDATE shows it
+    ///   too.
+    /// - A trigger body, after a statement of one row: `CREATE TABLE s (v
+    ///   INTEGER) STRICT; CREATE TABLE c (x, k INTEGER REFERENCES p
+    ///   DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER tr AFTER INSERT ON c
+    ///   BEGIN INSERT INTO s VALUES (NEW.x); END; BEGIN; INSERT INTO c VALUES
+    ///   ('a', NULL);` fails, and SQLite keeps the row of `c`.
+    /// - An ON DELETE SET DEFAULT action: `CREATE TABLE c (v INTEGER DEFAULT
+    ///   ('x') REFERENCES p ON DELETE SET DEFAULT DEFERRABLE INITIALLY
+    ///   DEFERRED) STRICT; INSERT INTO p VALUES (1); INSERT INTO c VALUES
+    ///   (1); BEGIN; DELETE FROM p;` fails, and SQLite keeps the DELETE. An
+    ///   ON UPDATE CASCADE action shows it when the parent UPDATE has OR
+    ///   IGNORE, FAIL or ROLLBACK.
+    /// - One row: INSERT OR REPLACE deletes the conflicting row before the
+    ///   type check of the new row, and a BEFORE INSERT trigger writes before
+    ///   the type check of a DO UPDATE.
+    /// - A new INTEGER PRIMARY KEY value that is not an integer, also in a
+    ///   table that is not STRICT: `CREATE TABLE t (a INTEGER PRIMARY KEY, c
+    ///   INTEGER REFERENCES t DEFERRABLE INITIALLY DEFERRED); INSERT INTO t
+    ///   VALUES (1, NULL), (2, NULL); BEGIN; UPDATE OR IGNORE t SET a = iif(a
+    ///   = 1, 10, 'x');` fails with "datatype mismatch" and keeps the row 10
+    ///   in SQLite 3.50.2.
+    ///
+    /// A NOT NULL error does not show it, because SQLite counts NOT NULL
+    /// with ABORT as a check that ends the statement. SQLite check-in
+    /// 028f3f96a0 (Git mirror 8532bf12f45b, in 3.54) fixes the INTEGER
+    /// PRIMARY KEY case, and f87579f05f (Git mirror 52acf77f59ba, in 3.55)
+    /// fixes the STRICT case.
+    ///
+    /// Avoided by writing only accepted literals to a column with a checked
+    /// type (a column of a STRICT table that is not ANY, or an INTEGER
+    /// PRIMARY KEY) in every INSERT, upsert DO UPDATE and UPDATE while a
+    /// transaction is open, and in every write of a trigger body. The
+    /// generator counts as accepted: for INTEGER, integers, and reals and
+    /// decimal text that are whole numbers below 2^53; for REAL, finite
+    /// numbers and numeric text; for TEXT, all values but blobs; for BLOB,
+    /// only blobs. A new STRICT table gets such a literal as the DEFAULT of
+    /// such a column. For a deferred key, a key-table trigger does not copy
+    /// a child value to a parent column with a checked type, the rowid
+    /// included, unless the child column has a checked type whose values
+    /// the parent column accepts; an ON UPDATE CASCADE from such a child
+    /// column becomes NO ACTION under the same condition; and a dropped
+    /// parent of such a CASCADE key is not created again. While the policy
+    /// avoids [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`], no new table
+    /// takes the name of a table that a trigger body writes, so the body
+    /// keeps the types it was written for. The generator writes no INSERT
+    /// ... SELECT now; a generator for one must keep the same rule. Delete
+    /// the gap when the bundled SQLite is 3.55 or later.
+    DatatypeErrorKeepsEarlierRowsInBundledSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
     /// SQLite accepts any order. For example, after `CREATE TABLE p (a, b,
@@ -592,6 +664,7 @@ impl KnownGap {
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
             | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
+            | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt
@@ -639,6 +712,7 @@ impl KnownGap {
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
             | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
+            | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,

@@ -74,6 +74,18 @@ pub(super) fn choose_dropped_parent<C: Capabilities>(
     if dropped.is_empty() || !(force || ctx.gen_bool_with_prob(probability)) {
         return None;
     }
+    // A child column with a checked type can have a deferred ON UPDATE
+    // CASCADE key to the dropped table only because the old parent column
+    // held values that it accepts (see `keep_strict_table_types`). The new
+    // table can hold other values, so it is not created.
+    let gap = KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite;
+    if generator.policy().avoids(gap) {
+        let candidates = dropped.len();
+        dropped.retain(|name| !has_deferred_cascade_from_checked_type(schema, name, target_db));
+        if dropped.len() < candidates {
+            ctx.record_avoided_gap(gap);
+        }
+    }
     let name = (*ctx.choose(&dropped)?).to_string();
     let mut keys: Vec<TypedKey> = Vec::new();
     let mut primary_key: Vec<DataType> = Vec::new();
@@ -114,6 +126,28 @@ pub(super) fn choose_dropped_parent<C: Capabilities>(
         name,
         keys,
         primary_key,
+    })
+}
+
+/// Whether a deferred foreign key with ON UPDATE CASCADE references the
+/// table `name` in `database` from a child column with a checked type (see
+/// [`has_checked_type`]).
+fn has_deferred_cascade_from_checked_type(
+    schema: &Schema,
+    name: &str,
+    database: Option<&str>,
+) -> bool {
+    schema.tables.iter().any(|child| {
+        child.foreign_keys.iter().any(|fk| {
+            fk.parent_table == name
+                && fk.parent_database.as_deref() == database
+                && fk.on_update == FkAction::Cascade
+                && fk.deferred
+                && child
+                    .columns
+                    .iter()
+                    .any(|c| fk.columns.contains(&c.name) && has_checked_type(child, c))
+        })
     })
 }
 
@@ -1216,6 +1250,270 @@ pub(super) fn generate_plain_value(
     }
 }
 
+/// Whether a write gives a column whose type SQLite checks for each row
+/// (see [`has_checked_type`]) only a literal that the column accepts, to
+/// avoid [`KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite`]: in the
+/// body of a trigger, which can run in a transaction after the statement
+/// wrote the row that fired it, and in every write while a transaction is
+/// open. Even a write of one row can change rows before its type check:
+/// REPLACE deletes the conflicting row first, and a BEFORE trigger runs
+/// before a DO UPDATE.
+pub(super) fn keeps_checked_types(ctx: &Context, policy: &Policy) -> bool {
+    policy.avoids(KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite)
+        && (ctx.writes_trigger_body() || ctx.transaction().is_open())
+}
+
+/// Whether SQLite checks the type of each value that a write gives
+/// `column` of `table`: a column of a STRICT table that is not ANY, or an
+/// INTEGER PRIMARY KEY.
+pub(super) fn has_checked_type(table: &Table, column: &ColumnDef) -> bool {
+    checked_type(table, column).is_some()
+}
+
+/// `lit`, or a key literal in its place when the write keeps checked types
+/// (see [`keeps_checked_types`]) and `column` of `table` has a checked type
+/// (see [`has_checked_type`]) that does not accept `lit`.
+pub(super) fn with_checked_type(
+    ctx: &mut Context,
+    policy: &Policy,
+    table: &Table,
+    column: &ColumnDef,
+    lit: Literal,
+) -> Literal {
+    if !keeps_checked_types(ctx, policy) {
+        return lit;
+    }
+    match checked_type(table, column) {
+        Some(data_type) if !accepts(data_type, &lit) => {
+            ctx.record_avoided_gap(KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite);
+            generate_key_literal(ctx, data_type, policy)
+        }
+        Some(_) | None => lit,
+    }
+}
+
+/// Whether a value of `source_column` of `source`, copied to
+/// `target_column` of `target`, always passes the type check of the target
+/// column (see [`has_checked_type`]).
+pub(super) fn copy_passes_type_check(
+    target: &Table,
+    target_column: &ColumnDef,
+    source: &Table,
+    source_column: &str,
+) -> bool {
+    let source_type = source
+        .columns
+        .iter()
+        .find(|c| c.name == source_column)
+        .and_then(|c| checked_type(source, c));
+    checked_type(target, target_column)
+        .is_none_or(|target_type| accepts_every_value(target_type, source_type))
+}
+
+/// Keep the new STRICT table `name` in `database`, with `columns` and
+/// `constraints`, out of
+/// [`KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite`]. An ON DELETE
+/// SET DEFAULT action, or the INSERT of a trigger body, writes a DEFAULT
+/// after the statement wrote another row, so a DEFAULT of a column with a
+/// checked type becomes a literal that the column accepts. An ON UPDATE
+/// CASCADE action writes the new parent key after the statement wrote the
+/// parent row, so a deferred key becomes ON UPDATE NO ACTION when a child
+/// column has a checked type that does not accept every value of its parent
+/// column. The check of an immediate key counts as one that ends the
+/// statement with ABORT, so that key keeps its action.
+pub(super) fn keep_strict_table_types(
+    schema: &Schema,
+    ctx: &mut Context,
+    policy: &Policy,
+    database: Option<&str>,
+    name: &str,
+    columns: &mut [ColumnDefStmt],
+    constraints: &mut [TableConstraint],
+) {
+    let gap = KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite;
+    let mut primary_key = columns.iter().filter(|c| c.primary_key);
+    let rowid = match (primary_key.next(), primary_key.next()) {
+        (Some(column), None) if column.data_type == DataType::Integer => Some(column.name.clone()),
+        _ => None,
+    };
+    let own: Vec<(String, Option<DataType>)> = columns
+        .iter()
+        .map(|c| {
+            let is_rowid = rowid.as_ref() == Some(&c.name);
+            (c.name.clone(), checked_type_of(true, is_rowid, c.data_type))
+        })
+        .collect();
+    let own_type = |column: &str| own.iter().find(|(c, _)| c == column).and_then(|(_, t)| *t);
+
+    for (column, (_, checked)) in columns.iter_mut().zip(&own) {
+        let Some(data_type) = *checked else {
+            continue;
+        };
+        let fits = match &column.default {
+            None => true,
+            Some(Expr::Literal(lit)) => accepts(data_type, lit),
+            Some(_) => false,
+        };
+        if !fits {
+            ctx.record_avoided_gap(gap);
+            let lit = generate_key_literal(ctx, data_type, policy);
+            column.default = Some(Expr::literal(ctx, lit));
+        }
+    }
+
+    // The parent column at `position` of `clause`. A clause without parent
+    // columns references the primary key, which is checked when it is the
+    // rowid.
+    let parent_type = |clause: &ForeignKeyClause, position: usize| {
+        let parent_column = clause.parent_columns.get(position);
+        if clause.parent_table == name {
+            return match parent_column {
+                Some(column) => own_type(column),
+                None => rowid.as_ref().map(|_| DataType::Integer),
+            };
+        }
+        let parent = schema.table_in_database(&clause.parent_table, database)?;
+        match parent_column {
+            Some(column) => parent
+                .columns
+                .iter()
+                .find(|c| &c.name == column)
+                .and_then(|c| checked_type(parent, c)),
+            None => parent.rowid_alias().map(|_| DataType::Integer),
+        }
+    };
+    let mut keep_cascade = |clause: &mut ForeignKeyClause, child_columns: &[String]| {
+        if clause.on_update != Some(FkAction::Cascade) || !clause.deferred {
+            return;
+        }
+        let fits = child_columns.iter().enumerate().all(|(position, column)| {
+            own_type(column).is_none_or(|child_type| {
+                accepts_every_value(child_type, parent_type(clause, position))
+            })
+        });
+        if !fits {
+            clause.on_update = Some(FkAction::NoAction);
+            ctx.record_avoided_gap(gap);
+        }
+    };
+    for column in columns.iter_mut() {
+        if let Some(clause) = &mut column.references {
+            keep_cascade(clause, std::slice::from_ref(&column.name));
+        }
+    }
+    for constraint in constraints.iter_mut() {
+        if let TableConstraint::ForeignKey {
+            columns,
+            references,
+        } = constraint
+        {
+            keep_cascade(references, columns);
+        }
+    }
+}
+
+/// The type that SQLite checks for each value written to `column` of
+/// `table`, if it checks one.
+fn checked_type(table: &Table, column: &ColumnDef) -> Option<DataType> {
+    let is_rowid = table.rowid_alias().is_some_and(|c| c.name == column.name);
+    checked_type_of(table.strict, is_rowid, column.data_type)
+}
+
+/// The type that SQLite checks for each value written to a column of type
+/// `data_type`: INTEGER for the rowid, and the column type in a STRICT
+/// table, unless the column is ANY.
+fn checked_type_of(strict: bool, is_rowid: bool, data_type: DataType) -> Option<DataType> {
+    if is_rowid {
+        return Some(DataType::Integer);
+    }
+    match data_type {
+        DataType::Integer | DataType::Real | DataType::Text | DataType::Blob => {
+            strict.then_some(data_type)
+        }
+        // A STRICT table cannot declare these types, except ANY, which has
+        // no type check.
+        DataType::Null | DataType::Numeric | DataType::Any | DataType::Boolean => None,
+    }
+}
+
+/// Whether a column that checks `target` accepts every value of a column
+/// that checks `source`, or of an unchecked column when `source` is `None`.
+fn accepts_every_value(target: DataType, source: Option<DataType>) -> bool {
+    matches!(
+        (target, source),
+        (DataType::Integer, Some(DataType::Integer))
+            | (DataType::Real, Some(DataType::Integer | DataType::Real))
+            | (
+                DataType::Text,
+                Some(DataType::Integer | DataType::Real | DataType::Text)
+            )
+            | (DataType::Blob, Some(DataType::Blob))
+    )
+}
+
+/// Whether a column that checks `data_type` accepts `lit` after it applies
+/// its affinity. NULL passes the type check; NOT NULL is another check,
+/// which SQLite counts as one that can stop the statement.
+fn accepts(data_type: DataType, lit: &Literal) -> bool {
+    match data_type {
+        DataType::Integer => match lit {
+            Literal::Null | Literal::Integer(_) | Literal::Boolean(_) => true,
+            Literal::Real(real) => is_whole(*real),
+            Literal::Text(text) => {
+                !text.contains(['e', 'E']) && numeric_text(text).is_some_and(is_whole)
+            }
+            Literal::Blob(_) => false,
+        },
+        DataType::Real => match lit {
+            Literal::Null | Literal::Integer(_) | Literal::Boolean(_) => true,
+            Literal::Real(real) => real.is_finite(),
+            Literal::Text(text) => numeric_text(text).is_some(),
+            Literal::Blob(_) => false,
+        },
+        DataType::Text => match lit {
+            Literal::Null
+            | Literal::Integer(_)
+            | Literal::Real(_)
+            | Literal::Text(_)
+            | Literal::Boolean(_) => true,
+            Literal::Blob(_) => false,
+        },
+        DataType::Blob => match lit {
+            Literal::Null | Literal::Blob(_) => true,
+            Literal::Integer(_) | Literal::Real(_) | Literal::Text(_) | Literal::Boolean(_) => {
+                false
+            }
+        },
+        DataType::Null | DataType::Numeric | DataType::Any | DataType::Boolean => {
+            unreachable!("checked_type_of gives only INTEGER, REAL, TEXT or BLOB")
+        }
+    }
+}
+
+/// Whether `real` is a whole number below 2^53. Above 2^53, the f64 that
+/// `numeric_text` parses can differ from the text, so the generator uses
+/// only smaller values. SQLite itself converts whole values up to the i64
+/// range.
+fn is_whole(real: f64) -> bool {
+    real.fract() == 0.0 && real.abs() < 9_007_199_254_740_992.0
+}
+
+/// The number that `text` holds when the affinity of a numeric column
+/// converts it: digits with a sign, a point or an exponent, between spaces.
+/// Other text, which SQLite can also convert, counts as not numeric, so
+/// that the caller writes a value that surely fits.
+fn numeric_text(text: &str) -> Option<f64> {
+    let number = text.trim_matches(' ');
+    if !number.contains(|c: char| c.is_ascii_digit())
+        || !number
+            .chars()
+            .all(|c| c.is_ascii_digit() || "+-.eE".contains(c))
+    {
+        return None;
+    }
+    number.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
 /// Whether `column` of `table` is in one of its keys or in one of its
 /// foreign keys.
 fn is_key_column(schema: &Schema, table: &Table, column: &str) -> bool {
@@ -1348,8 +1646,10 @@ pub(super) fn generate_key_condition<C: Capabilities>(
 mod tests {
     use super::*;
     use crate::Full;
-    use crate::ast::{CreateTableStmt, Stmt};
-    use crate::generate::stmt::{generate_create_table, generate_insert};
+    use crate::ast::{ConflictClause, CreateTableStmt, Stmt, TriggerStmt, UpsertAction};
+    use crate::generate::fk_trigger::generate_key_table_trigger;
+    use crate::generate::stmt::{generate_create_table, generate_insert, generate_update};
+    use crate::known_gap::AvoidedGaps;
     use crate::schema::SchemaBuilder;
 
     /// A schema with parents in the main database and in `aux`, with a
@@ -1737,5 +2037,228 @@ mod tests {
             assert_eq!(width, 2, "{stmt}");
         }
         assert!(recreated > 0, "no seed created `gone` again");
+    }
+
+    #[test]
+    fn writes_in_a_transaction_fit_checked_types_while_the_gap_is_avoided() {
+        // `s` is STRICT. Its INTEGER column `n` references the TEXT key of
+        // `p`, which holds 'x1', so a child value from the parent does not
+        // fit `n`. Expressions can have any type too. A single-row INSERT
+        // OR REPLACE deletes the conflicting row before the type check.
+        let integer_pk = || ColumnDef::new("id", DataType::Integer).primary_key();
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "p",
+                vec![
+                    integer_pk(),
+                    ColumnDef::new("code", DataType::Text).unique(),
+                ],
+            ))
+            .table(
+                Table::new_strict(
+                    "s",
+                    vec![
+                        integer_pk(),
+                        ColumnDef::new("n", DataType::Integer),
+                        ColumnDef::new("r", DataType::Real),
+                        ColumnDef::new("t", DataType::Text),
+                        ColumnDef::new("b", DataType::Blob),
+                    ],
+                )
+                .with_foreign_key(ForeignKey {
+                    columns: vec!["n".to_string()],
+                    parent_database: None,
+                    parent_table: "p".to_string(),
+                    parent_columns: vec!["code".to_string()],
+                    on_delete: FkAction::NoAction,
+                    on_update: FkAction::NoAction,
+                    deferred: false,
+                }),
+            )
+            .build();
+        // The checked values, those that do not fit, and the checked values
+        // of single-row INSERT OR REPLACE statements.
+        let misfits = |avoided| {
+            let mut policy = Policy {
+                avoided_gaps: avoided,
+                ..Policy::default().with_foreign_keys()
+            };
+            policy.insert_config.or_replace_probability = 0.3;
+            let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+            let table = generator.schema().tables[1].clone();
+            let (mut checked, mut misfits) = (0, 0);
+            let mut check = |column: &String, expr: &Expr| {
+                let column = table.columns.iter().find(|c| &c.name == column).unwrap();
+                if let Some(data_type) = checked_type(&table, column) {
+                    checked += 1;
+                    misfits +=
+                        usize::from(!matches!(expr, Expr::Literal(lit) if accepts(data_type, lit)));
+                }
+            };
+            let mut single_replaces = 0;
+            for seed in 0..300 {
+                let mut ctx = Context::new_with_seed(seed);
+                ctx.transaction_mut().apply(&Stmt::Begin);
+                ctx.remember_stored_literal("p", "code", &Literal::Text("x1".to_string()));
+                if let Ok(Stmt::Insert(insert)) = generate_insert(&generator, &mut ctx) {
+                    if insert.table == "s" {
+                        if insert.values.len() == 1
+                            && matches!(insert.conflict, Some(ConflictClause::Replace))
+                        {
+                            single_replaces += 1;
+                        }
+                        for row in &insert.values {
+                            insert
+                                .columns
+                                .iter()
+                                .zip(row)
+                                .for_each(|(c, e)| check(c, e));
+                        }
+                        if let Some(UpsertAction::Update { sets, .. }) =
+                            insert.upsert.as_ref().map(|upsert| &upsert.action)
+                        {
+                            // `excluded` holds values that passed the checks.
+                            sets.iter()
+                                .filter(|(_, e)| !matches!(e, Expr::ColumnRef(_)))
+                                .for_each(|(c, e)| check(c, e));
+                        }
+                    }
+                }
+                if let Ok(Stmt::Update(update)) = generate_update(&generator, &mut ctx) {
+                    if update.table == "s" {
+                        update.sets.iter().for_each(|(c, e)| check(c, e));
+                    }
+                }
+            }
+            (checked, misfits, single_replaces)
+        };
+        let (checked, avoided_misfits, single_replaces) = misfits(AvoidedGaps::all());
+        assert!(checked > 0 && single_replaces > 0);
+        assert_eq!(avoided_misfits, 0);
+        assert!(misfits(AvoidedGaps::none()).1 > 0);
+    }
+
+    #[test]
+    fn new_strict_tables_keep_checked_types_while_the_gap_is_avoided() {
+        // `p` is not STRICT, so its key `code` can hold any value, and a
+        // deferred ON UPDATE CASCADE key from a checked column to it can
+        // fail. Its stored 'x1' becomes the DEFAULT of a SET DEFAULT child
+        // column.
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "p",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("code", DataType::Text).unique(),
+                ],
+            ))
+            .build();
+        let misfits = |avoided| {
+            let mut policy = Policy {
+                avoided_gaps: avoided,
+                ..Policy::default().with_foreign_keys()
+            };
+            policy.create_table_config.strict_probability = 1.0;
+            policy.create_table_config.foreign_key_probability = 1.0;
+            policy.create_table_config.default_probability = 0.5;
+            policy.foreign_key_config.deferred_probability = 1.0;
+            let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+            let (mut defaults, mut cascades) = (0, 0);
+            for seed in 0..300 {
+                let mut ctx = Context::new_with_seed(seed);
+                ctx.remember_stored_literal("p", "code", &Literal::Text("x1".to_string()));
+                let Ok(Stmt::CreateTable(create)) = generate_create_table(&generator, &mut ctx)
+                else {
+                    continue;
+                };
+                let checked = |name: &str| {
+                    let column = create.columns.iter().find(|c| c.name == name)?;
+                    checked_type_of(true, column.primary_key, column.data_type)
+                };
+                for column in &create.columns {
+                    if let (Some(data_type), Some(default)) =
+                        (checked(&column.name), &column.default)
+                    {
+                        defaults += usize::from(
+                            !matches!(default, Expr::Literal(lit) if accepts(data_type, lit)),
+                        );
+                    }
+                }
+                for (child_columns, clause) in foreign_keys_of(&create) {
+                    cascades += usize::from(
+                        clause.parent_table == "p"
+                            && clause.parent_columns == ["code"]
+                            && clause.on_update == Some(FkAction::Cascade)
+                            && clause.deferred
+                            && child_columns.iter().any(|c| checked(c).is_some()),
+                    );
+                }
+            }
+            (defaults, cascades)
+        };
+        assert_eq!(misfits(AvoidedGaps::all()), (0, 0));
+        let (defaults, cascades) = misfits(AvoidedGaps::none());
+        assert!(defaults > 0 && cascades > 0, "{defaults} {cascades}");
+    }
+
+    #[test]
+    fn key_table_triggers_copy_no_value_that_fails_a_type_check_while_the_gap_is_avoided() {
+        // A trigger on `c` that inserts the text `NEW.x` into the key of
+        // `p` makes SQLite 3.50.2 keep the row of `c` when the copy fails
+        // the type check of the parent column and the key is deferred. With
+        // an immediate key, the key check of the statement counts as a check
+        // that ends it with ABORT, so SQLite undoes the row.
+        let schema = |strict: bool, key: &str, deferred: bool| {
+            let columns = vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new("k", DataType::Integer).unique(),
+            ];
+            let parent = if strict {
+                Table::new_strict("p", columns)
+            } else {
+                Table::new("p", columns)
+            };
+            let child = Table::new(
+                "c",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("x", DataType::Text),
+                ],
+            )
+            .with_foreign_key(ForeignKey {
+                columns: vec!["x".to_string()],
+                parent_database: None,
+                parent_table: "p".to_string(),
+                parent_columns: vec![key.to_string()],
+                on_delete: FkAction::NoAction,
+                on_update: FkAction::NoAction,
+                deferred,
+            });
+            SchemaBuilder::new().table(parent).table(child).build()
+        };
+        // The INSERTs of a trigger body into `p`.
+        let parent_inserts = |schema: &crate::Schema, avoided| {
+            let mut policy = Policy {
+                avoided_gaps: avoided,
+                ..Policy::default().with_foreign_keys()
+            };
+            policy.foreign_key_config.key_table_trigger_probability = 1.0;
+            let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+            (0..300)
+                .filter_map(|seed| {
+                    generate_key_table_trigger(&generator, &mut Context::new_with_seed(seed))
+                })
+                .filter(|trigger| {
+                    matches!(&trigger.body[..], [TriggerStmt::Insert(insert)] if insert.table == "p")
+                })
+                .count()
+        };
+        for (strict, key) in [(true, "k"), (false, "id")] {
+            let deferred = schema(strict, key, true);
+            assert_eq!(parent_inserts(&deferred, AvoidedGaps::all()), 0, "{key}");
+            assert!(parent_inserts(&deferred, AvoidedGaps::none()) > 0, "{key}");
+            let immediate = schema(strict, key, false);
+            assert!(parent_inserts(&immediate, AvoidedGaps::all()) > 0, "{key}");
+        }
     }
 }
