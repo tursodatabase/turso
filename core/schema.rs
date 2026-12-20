@@ -7129,9 +7129,7 @@ impl BTreeTable {
             && self
                 .get_column(&self.primary_key_columns[0].0)
                 .is_some_and(|(_, col)| col.primary_key())
-            && self
-                .primary_key_constraint_collation(&self.primary_key_columns[0].0)
-                .is_none();
+            && self.primary_key_constraint_collation(0).is_none();
         let mut rendered_column_fks = 0;
         // Add columns
         for (i, column) in self.columns.iter().enumerate() {
@@ -7244,7 +7242,7 @@ impl BTreeTable {
                     sql.push_str(", ");
                 }
                 sql.push_str(&quote_ident(&col.0));
-                push_collation(sql, self.primary_key_constraint_collation(&col.0));
+                push_collation(sql, self.primary_key_constraint_collation(i));
                 if col.1 == SortOrder::Desc {
                     sql.push_str(" DESC");
                 }
@@ -7392,16 +7390,15 @@ impl BTreeTable {
             })
     }
 
-    fn primary_key_constraint_collation(&self, column_name: &str) -> Option<TextCollation> {
+    /// The COLLATE written in PRIMARY KEY(...) for the column at `position` of
+    /// `primary_key_columns`. The lookup is by position and not by name,
+    /// because PRIMARY KEY(a COLLATE nocase, b, a) names a column twice with
+    /// a different collation each time.
+    fn primary_key_constraint_collation(&self, position: usize) -> Option<TextCollation> {
         self.unique_sets
             .iter()
             .find(|unique_set| unique_set.is_primary_key)
-            .and_then(|unique_set| {
-                unique_set
-                    .columns
-                    .iter()
-                    .find(|column| column.name == column_name)
-            })
+            .and_then(|unique_set| unique_set.columns.get(position))
             .and_then(|column| column.collation)
     }
 

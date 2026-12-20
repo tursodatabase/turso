@@ -3726,6 +3726,18 @@ expect {
     CREATE TABLE tbl (c TEXT COLLATE "fr-FR", d)
 }
 
+# Each entry of PRIMARY KEY(...) keeps its own collation, also when the
+# entry names a column that an earlier entry names with another collation.
+@cross-check-integrity
+test alter-table-add-column-preserve-primary-key-collate-of-repeated-column {
+    CREATE TABLE t (a, b, PRIMARY KEY (a COLLATE NOCASE, b, a));
+    ALTER TABLE t ADD COLUMN c;
+    SELECT sql FROM sqlite_schema WHERE name = 't';
+}
+expect {
+    CREATE TABLE t (a, b, c, PRIMARY KEY (a COLLATE NOCASE, b, a))
+}
+
 @skip-if mvcc "views not supported in MVCC mode"
 test alter-table-rename-view-rejected {
     CREATE TABLE t(a);
