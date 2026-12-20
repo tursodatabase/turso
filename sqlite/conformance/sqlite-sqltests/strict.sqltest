@@ -113,6 +113,22 @@ test table-options-comma-after-strict-needs-an-option {
 expect error {
 }
 
+# The record of a WITHOUT ROWID table starts with the key column k, so each
+# value is checked and stored with the type of its column.
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test strict-without-rowid-key-after-column {
+    CREATE TABLE s (a INTEGER, k TEXT, PRIMARY KEY (k)) STRICT, WITHOUT ROWID;
+    INSERT INTO s VALUES (7, 'x'), ('8', 9);
+    SELECT typeof(a), typeof(k), a, k FROM s;
+    PRAGMA integrity_check;
+}
+expect {
+    integer|text|8|9
+    integer|text|7|x
+    ok
+}
+
 test table-options-comma-after-without-rowid-needs-an-option {
     CREATE TABLE t(a INTEGER PRIMARY KEY) WITHOUT ROWID,;
 }

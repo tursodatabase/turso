@@ -7427,6 +7427,23 @@ impl BTreeTable {
         self.columns.get(logical)
     }
 
+    /// The stored columns, in the order of the record. The record of a WITHOUT
+    /// ROWID table starts with the primary key columns.
+    pub(crate) fn stored_columns_in_record_order(&self) -> Result<Vec<&Column>> {
+        let mut columns: Vec<(usize, &Column)> = self
+            .logical_to_physical_map
+            .iter()
+            .copied()
+            .zip(&self.columns)
+            .filter(|(_, column)| !column.is_virtual_generated())
+            .try_collect()?;
+        columns.sort_unstable_by_key(|(offset, _)| *offset);
+        Ok(columns
+            .into_iter()
+            .map(|(_, column)| column)
+            .try_collect()?)
+    }
+
     fn build_logical_to_physical_map(
         rules: &dyn IdentRules,
         columns: &[Column],

@@ -1053,3 +1053,21 @@ test in-select-unary-plus-removes-scalar-subquery-affinity {
 expect {
     0
 }
+
+# The record of a WITHOUT ROWID table starts with the key column k, so each
+# value gets the affinity of its column, not of the column at its place in the
+# table.
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test affinity-without-rowid-key-after-column {
+    CREATE TABLE w (a integer, k text, c real, PRIMARY KEY (k)) WITHOUT ROWID;
+    INSERT INTO w VALUES ('7', 5, 1);
+    INSERT INTO w SELECT '8', 6, '2';
+    SELECT typeof(a), typeof(k), typeof(c), a, k, quote(c) FROM w;
+    SELECT a FROM w WHERE k = '6';
+}
+expect {
+    integer|text|real|7|5|1.0
+    integer|text|real|8|6|2.0
+    8
+}

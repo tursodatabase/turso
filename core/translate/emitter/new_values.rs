@@ -96,11 +96,8 @@ pub(in crate::translate) fn emit_input_conversion(
         // UPDATE gives the new values their affinity itself, earlier.
         return Ok(());
     }
-    let affinities = table
-        .columns()
-        .iter()
-        .filter(|column| !column.is_virtual_generated())
-        .map(|column| column.affinity());
+    let columns = table.stored_columns_in_record_order()?;
+    let affinities = columns.iter().map(|column| column.affinity());
     // Typed columns have no affinity. The typer already converted their values.
     if affinities
         .clone()
