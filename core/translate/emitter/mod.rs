@@ -1296,6 +1296,8 @@ pub(super) struct InSeekMetadata {
     pub(super) ephemeral_cursor_id: CursorID,
     pub(super) outer_loop_start: BranchOffset,
     pub(super) next_val_label: BranchOffset,
+    /// Whether the loop reads the IN values from the last to the first.
+    pub(super) reverse: bool,
 }
 
 impl<'a> TranslateCtx<'a> {

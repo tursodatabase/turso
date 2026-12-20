@@ -1506,7 +1506,7 @@ fn choose_select_table_plan(
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
         !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
-        true,
+        false,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
 
@@ -2900,8 +2900,7 @@ fn optimize_table_access(
         initial_input_cardinality,
         None,
         true,
-        // FIXME: UPDATE and DELETE do not use an IN column in a seek key yet.
-        false,
+        true,
     )?
     else {
         return Ok(None);
@@ -2935,7 +2934,7 @@ fn find_table_access_plan(
     initial_input_cardinality: f64,
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
-    in_seek_keys: bool,
+    preserve_write_order: bool,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3142,16 +3141,12 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
-    // FIXME: The loop code of an outer join, and of the unmatched rows of a
-    // RIGHT or FULL JOIN, does not support an IN column in a seek key yet.
-    let has_right_or_full_join = table_references.has_right_or_full_join();
-    for (table, constraints) in table_references
-        .joined_tables()
-        .iter()
-        .zip(constraints_per_table.iter_mut())
-    {
-        let is_outer = table.join_info.as_ref().is_some_and(JoinInfo::is_outer);
-        if !in_seek_keys || is_outer || has_right_or_full_join {
+    let check_write_order = preserve_write_order
+        && constraints_per_table.len() == 1
+        && maybe_order_target.is_none()
+        && !constraints_per_table[0].in_keys.is_empty();
+    if preserve_write_order && !check_write_order {
+        for constraints in &mut constraints_per_table {
             constraints.remove_in_seek_keys();
         }
     }
@@ -3181,18 +3176,36 @@ fn find_table_access_plan(
         params,
     };
 
-    let Some(best_join_order_result) = compute_best_join_order_with_context(
-        table_references.joined_tables(),
-        initial_input_cardinality,
-        planning_context,
-        &constraints_per_table,
-        &base_table_rows,
-        &mut access_methods_arena,
-        &index_method_candidates,
-    )?
+    let choose = |constraints: &[TableConstraints], methods: &mut Vec<AccessMethod>| {
+        compute_best_join_order_with_context(
+            table_references.joined_tables(),
+            initial_input_cardinality,
+            planning_context,
+            constraints,
+            &base_table_rows,
+            methods,
+            &index_method_candidates,
+        )
+    };
+    let Some(mut best_join_order_result) =
+        choose(&constraints_per_table, &mut access_methods_arena)?
     else {
         return Ok(None);
     };
+    if check_write_order {
+        // A different index can change which row wins UPDATE OR IGNORE.
+        // Compare with the original read, even if the new costs chose a
+        // scan. Removing the candidate refs keeps the constraint positions.
+        constraints_per_table[0].remove_in_seek_keys();
+        let Some(original) = choose(&constraints_per_table, &mut access_methods_arena)? else {
+            return Ok(None);
+        };
+        let proposed = &access_methods_arena[best_join_order_result.best_plan.data[0].1];
+        let prior = &access_methods_arena[original.best_plan.data[0].1];
+        if !extends_write_seek(proposed, prior) {
+            best_join_order_result = original;
+        }
+    }
 
     let BestJoinOrderResult {
         best_plan,
@@ -3246,6 +3259,36 @@ fn find_table_access_plan(
         sort_eliminated,
         initial_input_rows: initial_input_cardinality,
     }))
+}
+
+/// An IN loop can skip nonmatching rows in an existing equality
+/// search while preserving the order in which the statement writes.
+fn extends_write_seek(proposed: &AccessMethod, prior: &AccessMethod) -> bool {
+    let (
+        AccessMethodParams::BTreeTable {
+            index: Some(index),
+            iter_dir,
+            constraint_refs: keys,
+            build_index: false,
+        },
+        AccessMethodParams::BTreeTable {
+            index: Some(old_index),
+            iter_dir: old_dir,
+            constraint_refs: prefix,
+            build_index: false,
+        },
+    ) = (&proposed.params, &prior.params)
+    else {
+        return false;
+    };
+    Arc::ptr_eq(index, old_index)
+        && iter_dir == old_dir
+        && !prefix.is_empty()
+        && keys.len() == prefix.len() + 1
+        && keys.last().is_some_and(|key| key.is_in_key())
+        && prefix.iter().zip(keys).all(|(old, new)| {
+            matches!((&old.eq, &new.eq), (Some(lhs), Some(rhs)) if lhs.constraint_pos == rhs.constraint_pos)
+        })
 }
 
 /// Plan the read that finds the unmatched right rows of each RIGHT or FULL JOIN.
@@ -4453,7 +4496,14 @@ impl Optimizable for ast::Expr {
             Expr::Binary(_, ast::Operator::Modulus | ast::Operator::Divide, _) => false, // 1 % 0, 1 / 0
             Expr::Binary(_, ast::Operator::ArrowRight | ast::Operator::ArrowRightShift, _) => false, // JSON path may be absent, yielding NULL
             Expr::Binary(_, ast::Operator::ArrayContains | ast::Operator::ArrayOverlap, _) => false,
-            Expr::Binary(lhs, _, rhs) => {
+            Expr::Binary(lhs, op, rhs) => {
+                if matches!(
+                    op,
+                    ast::Operator::Add | ast::Operator::Subtract | ast::Operator::Multiply
+                ) && arithmetic_can_produce_nan(lhs, *op, rhs, types)
+                {
+                    return false;
+                }
                 // A custom type's function may return NULL for any operands.
                 !runs_custom_type_function(self, types)
                     && lhs.is_nonnull(properties, types)
@@ -4798,6 +4848,75 @@ impl Optimizable for ast::Expr {
             }
             _ => Ok(None),
         }
+    }
+}
+
+/// SQLite converts NaN to NULL. A finite operand rules out inf - inf
+/// and inf + -inf. To rule out 0 * inf, both operands must be finite
+/// or one must be finite and nonzero.
+fn arithmetic_can_produce_nan(lhs: &Expr, op: ast::Operator, rhs: &Expr, types: &TypeEnv) -> bool {
+    let mut finite = 0;
+    for operand in [lhs, rhs] {
+        let operand = match operand {
+            Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, inner) => {
+                inner.as_ref()
+            }
+            _ => operand,
+        };
+        match operand {
+            Expr::Literal(ast::Literal::Numeric(text)) => {
+                let Ok(value) = crate::util::parse_numeric_literal(text) else {
+                    continue;
+                };
+                let n = value.as_float();
+                if !n.is_finite() {
+                    continue;
+                }
+                if n != 0.0 {
+                    return false;
+                }
+            }
+            Expr::RowId { .. }
+            | Expr::Column {
+                is_rowid_alias: true,
+                ..
+            } => {}
+            Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
+                // INTEGER affinity alone accepts infinities. Only a stored
+                // integer in a STRICT table has a finite range.
+                let TypeEnv::Statement {
+                    tables: Some(tables),
+                    ..
+                } = types
+                else {
+                    continue;
+                };
+                let Some((_, Table::BTree(table))) = tables.find_table_by_internal_id(*table)
+                else {
+                    continue;
+                };
+                let col = &table.columns()[*column];
+                if !table.is_strict
+                    || col.affinity() != Affinity::Integer
+                    || col.is_virtual_generated()
+                    || types.schema().column_has_custom_type(col, true)
+                {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        finite += 1;
+    }
+    if op == ast::Operator::Multiply {
+        finite < 2
+    } else {
+        finite == 0
     }
 }
 

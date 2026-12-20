@@ -14,6 +14,7 @@ use super::{
     cost_params::CostModelParams,
     multi_index::MultiIndexTableWork,
     order::OrderTarget,
+    unnest::expr_references_correlated_subquery,
     AvailableIndexes, IndexMethodCandidate,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -23,7 +24,7 @@ use crate::{
     stats::AnalyzeStats,
     translate::{
         emitter::Resolver,
-        expr::expr_references_subquery_id,
+        expr::{expr_is_volatile, expr_references_subquery_id},
         optimizer::{
             access_method::{
                 estimate_hash_join_cost, tables_in_hashable_equal_test,
@@ -38,7 +39,8 @@ use crate::{
         },
         plan::{
             HashJoinKey, HashJoinType, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
-            NonFromClauseSubquery, SubqueryOrigin, SubqueryState, TableReferences, WhereTerm,
+            NonFromClauseSubquery, SetOperation, SubqueryOrigin, SubqueryState, TableReferences,
+            WhereTerm,
         },
         planner::{expr_reads_an_outer_query, table_mask_from_expr, TableMask},
     },
@@ -476,10 +478,15 @@ struct WhereTermInfo {
     table_mask: TableMask,
     extra_steps: usize,
     equal_tables: Option<(TableInternalId, TableInternalId, Option<TableInternalId>)>,
-    /// Whether the term reads a table of an outer query. It is found the first
-    /// time that a hash join candidate needs it, because most searches have no
-    /// such candidate.
-    reads_an_outer_query: Cell<Option<bool>>,
+    /// Cached only when the search considers a materialized hash build.
+    hash_build_use: Cell<Option<HashBuildUse>>,
+}
+
+#[derive(Clone, Copy)]
+enum HashBuildUse {
+    SeekOrFilter,
+    FilterOnly,
+    Disallowed,
 }
 
 /// What the join order search reads about the `WHERE` terms. The search does
@@ -620,7 +627,7 @@ fn join_lhs_and_rhs(
         join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
-    let search = AccessMethodSearch {
+    let access_search = AccessMethodSearch {
         planning_context,
         rhs_table: rhs_table_reference,
         rhs_constraints,
@@ -631,7 +638,7 @@ fn join_lhs_and_rhs(
         table_rows: rhs_table_rows,
         multi_index_work: Some(&multi_index_work[rhs_table_number]),
     };
-    let Some(mut best_access_method) = search.find_best_access_method()? else {
+    let Some(mut best_access_method) = access_search.find_best_access_method()? else {
         return Ok(None);
     };
 
@@ -1015,20 +1022,17 @@ fn join_lhs_and_rhs(
                         let build_is_eligible =
                             build_am_is_plain_table_scan || needs_materialization;
 
-                        let materialization_reads_an_outer_query = needs_materialization
-                            && materialized_build_input_reads_an_outer_query(
-                                where_clause,
-                                where_terms,
-                                table_references,
-                                subqueries,
-                                lhs_mask,
-                            )?;
-
                         hash_join_allowed = build_is_eligible
                             && (!needs_materialization || build_has_rowid)
                             && (!materialization_too_large
                                 || *join_type == HashJoinType::FullOuter)
-                            && !materialization_reads_an_outer_query;
+                            && (!needs_materialization
+                                || can_materialize_build_input(
+                                    search,
+                                    lhs,
+                                    lhs_mask,
+                                    access_methods_arena,
+                                )?);
 
                         if hash_join_allowed {
                             let should_materialize = needs_materialization && build_has_rowid;
@@ -1226,42 +1230,70 @@ fn join_lhs_and_rhs(
     }))
 }
 
-/// The tables of each term are the ones that `where_terms` read once for the
-/// search, and each term is walked for outer query references at most once in
-/// the search, so the terms are not walked again for each hash join candidate.
-fn materialized_build_input_reads_an_outer_query(
-    where_clause: &[WhereTerm],
-    where_terms: &WhereTermsInfo,
-    table_references: &TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-    build_input_mask: &TableMask,
+/// A materialized hash build rechecks the WHERE terms of the join prefix.
+/// Check how each term is used before the build replaces the original loops.
+fn can_materialize_build_input(
+    search: &JoinSearch,
+    lhs: &JoinN,
+    lhs_mask: &TableMask,
+    methods: &[AccessMethod],
 ) -> Result<bool> {
-    for (term, term_info) in where_clause.iter().zip(&where_terms.terms) {
-        if build_input_mask.contains_all_set_bits_of(&term_info.table_mask)
-            && term_info.reads_an_outer_query(term, table_references, subqueries)?
-        {
-            return Ok(true);
+    let context = &search.planning_context;
+    for (pos, info) in search.where_terms.terms.iter().enumerate() {
+        if !lhs_mask.contains_all_set_bits_of(&info.table_mask) {
+            continue;
+        }
+        match info.hash_build_use(&context.where_clause[pos], context)? {
+            HashBuildUse::SeekOrFilter => continue,
+            HashBuildUse::Disallowed => return Ok(false),
+            HashBuildUse::FilterOnly => {}
+        }
+        for &(_, index) in &lhs.data {
+            let method = &methods[index];
+            let consumed = match &method.params {
+                // The estimate for an OR also counts terms numbered within
+                // each branch. Only the OR itself is a term of this query.
+                AccessMethodParams::MultiIndexScan {
+                    where_term_idx,
+                    set_op: SetOperation::Union,
+                    ..
+                } => *where_term_idx == pos,
+                _ => method.consumed_where_terms.get(pos),
+            };
+            if consumed {
+                return Ok(false);
+            }
         }
     }
-    Ok(false)
+    Ok(true)
 }
 
 impl WhereTermInfo {
-    /// The answer of `expr_reads_an_outer_query` for `term`, the term of this
-    /// info. The terms, the table references and the subqueries do not change
-    /// during the search, so the answer is the same each time.
-    fn reads_an_outer_query(
+    /// The expression and its subqueries are the same for every join order.
+    /// Walk them only on the first materialization candidate that needs them.
+    fn hash_build_use(
         &self,
         term: &WhereTerm,
-        table_references: &TableReferences,
-        subqueries: &[NonFromClauseSubquery],
-    ) -> Result<bool> {
-        if let Some(reads) = self.reads_an_outer_query.get() {
-            return Ok(reads);
+        context: &JoinPlanningContext,
+    ) -> Result<HashBuildUse> {
+        if let Some(usage) = self.hash_build_use.get() {
+            return Ok(usage);
         }
-        let reads = expr_reads_an_outer_query(&term.expr, table_references, subqueries)?;
-        self.reads_an_outer_query.set(Some(reads));
-        Ok(reads)
+        let reads_outer = !context.table_references.outer_query_refs().is_empty()
+            && expr_reads_an_outer_query(&term.expr, context.table_references, context.subqueries)?;
+        let usage = if reads_outer || expr_is_volatile(&term.expr, context.resolver)? {
+            // An outer cursor can be out of scope. A volatile function can
+            // give a different result when the build repeats the filter.
+            HashBuildUse::Disallowed
+        } else if expr_references_correlated_subquery(&term.expr, context.subqueries) {
+            // The build can defer the subquery until the filter runs, after
+            // a seek that already needs the result.
+            HashBuildUse::FilterOnly
+        } else {
+            HashBuildUse::SeekOrFilter
+        };
+        self.hash_build_use.set(Some(usage));
+        Ok(usage)
     }
 }
 
@@ -2482,7 +2514,7 @@ fn build_where_term_info(
                     term.origin.join_origin().and_then(JoinOrigin::outer_table),
                 )
             }),
-            reads_an_outer_query: Cell::new(None),
+            hash_build_use: Cell::new(None),
         });
     }
     Ok(terms)

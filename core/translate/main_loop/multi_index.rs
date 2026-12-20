@@ -83,7 +83,7 @@ fn emit_seek_multi_index_branch(
         .max(seek_def.size(&seek_def.end))
         .max(1);
     let key_start_reg = program.alloc_registers(max_key_regs);
-    SeekEmitter::new(
+    let in_values = SeekEmitter::new(
         program,
         table_references,
         seek_def,
@@ -94,6 +94,10 @@ fn emit_seek_multi_index_branch(
         branch.index.as_ref(),
     )
     .emit(branch_loop_start, false)?;
+    turso_assert!(
+        in_values.is_none(),
+        "a multi-index branch cannot loop over an IN key"
+    );
 
     if is_index {
         program.emit_insn(Insn::IdxRowId {
@@ -157,7 +161,7 @@ fn emit_in_seek_multi_index_branch(
     let branch_cursor_id = branch.index.as_ref().map(|index| {
         program.resolve_cursor_id(&CursorKey::index(table.internal_id, index.clone()))
     });
-    let ephemeral_cursor_id = open_in_seek_source_cursor(
+    let values = open_in_seek_source_cursor(
         program,
         table_references,
         &t_ctx.resolver,
@@ -166,7 +170,7 @@ fn emit_in_seek_multi_index_branch(
         0,
     )?;
 
-    let branch_loop_end = program.allocate_label();
+    let loop_end = program.allocate_label();
 
     if let Some(r) = &branch.union_residuals {
         emit_multi_index_or_residual_filters(
@@ -174,113 +178,53 @@ fn emit_in_seek_multi_index_branch(
             t_ctx,
             table_references,
             &r.pre_filter_exprs,
-            branch_loop_end,
+            loop_end,
             None,
             table_cursor_id,
             false,
         )?;
     }
 
-    program.emit_insn(Insn::NullRow {
-        cursor_id: ephemeral_cursor_id,
-    });
-    program.emit_insn(Insn::Rewind {
-        cursor_id: ephemeral_cursor_id,
-        pc_if_empty: branch_loop_end,
-    });
-
-    let outer_loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(outer_loop_start);
-    let next_value_label = program.allocate_label();
-    let seek_reg = program.alloc_register();
-    emit_in_seek_key(
+    let matching_rows = branch_cursor_id.map(|id| (id, program.allocate_label()));
+    let meta = values.emit_seek(
         program,
         table_references,
         &t_ctx.resolver,
-        branch.index.as_ref(),
-        source,
-        ephemeral_cursor_id,
-        next_value_label,
-        seek_reg,
-        0,
+        Some(table_cursor_id),
+        matching_rows,
+        loop_end,
     )?;
-
-    if let Some(branch_cursor_id) = branch_cursor_id {
-        let branch_loop_start = program.allocate_label();
-        let branch_next = program.allocate_label();
-        program.emit_insn(Insn::SeekGE {
-            cursor_id: branch_cursor_id,
-            start_reg: seek_reg,
-            num_regs: 1,
-            target_pc: next_value_label,
-            is_index: true,
-            eq_only: false,
-            null_matching_mask: Default::default(),
-        });
-        program.preassign_label_to_next_insn(branch_loop_start);
-        program.emit_insn(Insn::IdxGT {
-            cursor_id: branch_cursor_id,
-            start_reg: seek_reg,
-            num_regs: 1,
-            target_pc: next_value_label,
-        });
+    let next = if let Some(cursor_id) = branch_cursor_id {
         program.emit_insn(Insn::IdxRowId {
-            cursor_id: branch_cursor_id,
+            cursor_id,
             dest: rowsets.rowid_reg,
         });
-        if let Some(r) = &branch.union_residuals {
-            emit_multi_index_or_residual_filters(
-                program,
-                t_ctx,
-                table_references,
-                &r.post_filter_exprs,
-                branch_next,
-                Some(branch_cursor_id),
-                table_cursor_id,
-                r.requires_table_cursor,
-            )?;
-        }
-        rowsets.emit_add(program, branch_next);
-        program.preassign_label_to_next_insn(branch_next);
-        program.emit_insn(Insn::Next {
-            cursor_id: branch_cursor_id,
-            pc_if_next: branch_loop_start,
-            fullscan: false,
-            is_index: false,
-        });
+        program.allocate_label()
     } else {
-        program.emit_insn(Insn::SeekRowid {
-            cursor_id: table_cursor_id,
-            src_reg: seek_reg,
-            target_pc: next_value_label,
-        });
         program.emit_insn(Insn::RowId {
             cursor_id: table_cursor_id,
             dest: rowsets.rowid_reg,
         });
-        if let Some(r) = &branch.union_residuals {
-            emit_multi_index_or_residual_filters(
-                program,
-                t_ctx,
-                table_references,
-                &r.post_filter_exprs,
-                next_value_label,
-                None,
-                table_cursor_id,
-                r.requires_table_cursor,
-            )?;
-        }
-        rowsets.emit_add(program, next_value_label);
+        meta.next_val_label
+    };
+    if let Some(r) = &branch.union_residuals {
+        emit_multi_index_or_residual_filters(
+            program,
+            t_ctx,
+            table_references,
+            &r.post_filter_exprs,
+            next,
+            branch_cursor_id,
+            table_cursor_id,
+            r.requires_table_cursor,
+        )?;
     }
-
-    program.preassign_label_to_next_insn(next_value_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: ephemeral_cursor_id,
-        pc_if_next: outer_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(branch_loop_end);
+    rowsets.emit_add(program, next);
+    if branch_cursor_id.is_some() {
+        program.preassign_label_to_next_insn(next);
+    }
+    emit_in_seek_end(program, matching_rows, &meta);
+    program.preassign_label_to_next_insn(loop_end);
 
     Ok(())
 }

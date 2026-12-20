@@ -313,7 +313,7 @@ impl Affinity {
     /// comparisons fall through to `sqlite3IntFloatCompare`, which keeps the
     /// integer at full 64-bit precision.
     #[inline]
-    pub(super) fn convert_for_compare<'a>(
+    pub(crate) fn convert_for_compare<'a>(
         &self,
         val: &'a impl AsValueRef,
     ) -> Option<Either<ValueRef<'a>, Value>> {

@@ -694,3 +694,29 @@ snapshot-eqp compound-or-parenthesized-nested-or-eqp {
     SELECT a FROM t2
     WHERE b = 10 OR (c = 300 OR (b = 50));
 }
+
+# The second term in the left branch has no entry in the outer WHERE list.
+setup or_list {
+    CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER);
+    CREATE INDEX ab ON t(a, b);
+    CREATE INDEX ci ON t(c);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+    INSERT INTO t SELECT i%4, i/4, i%13 FROM n;
+}
+
+@setup or_list
+test in-after-equality-in-or {
+    SELECT count(*), sum(rowid) FROM t WHERE (a=1 AND b IN (1,2,3,5)) OR c=5;
+}
+expect {
+    157|153966
+}
+
+@setup or_list
+test in-after-equality-in-or-with-stats {
+    ANALYZE;
+    SELECT count(*), sum(rowid) FROM t WHERE (a=1 AND b IN (1,2,3,5)) OR c=5;
+}
+expect {
+    157|153966
+}

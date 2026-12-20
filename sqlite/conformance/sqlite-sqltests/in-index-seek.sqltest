@@ -1522,16 +1522,14 @@ expect {
     r|c2|d9
 }
 
-# The loop of an IN column cannot read its values in descending order yet.
-# Thus the seek stops before the IN column, and a backward scan of the index
-# gives the order without a sort.
+# The value loop follows the index scan in reverse for ORDER BY DESC.
 @setup in_key_pk4
 @skip-if sqlite "query plan explanation output is different in sqlite"
 test in-key-plan-order-by-in-column-desc-limit {
     EXPLAIN QUERY PLAN SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b DESC, c DESC LIMIT 6;
 }
 expect {
-    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=?)
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
 }
 
 @setup in_key_pk4
@@ -1722,4 +1720,168 @@ expect {
 @skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
 snapshot in-key-skip-bytecode {
     SELECT count(*) FROM ko WHERE EXISTS (SELECT 1 FROM ks WHERE ks.a = ko.x AND ks.b IN (6, 7, 8, 9, 10));
+}
+
+@setup in_key_desc
+@skip-if sqlite "Turso query plans"
+test in-key-desc-index-order {
+    EXPLAIN QUERY PLAN SELECT id FROM ds WHERE a = 1 AND b IN (3, 1) ORDER BY b DESC, c;
+    EXPLAIN QUERY PLAN SELECT id FROM ds WHERE a = 1 AND b IN (3, 1) ORDER BY b, c DESC;
+}
+expect {
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+}
+
+@setup in_key_desc
+test in-key-desc-index-order-and-limit {
+    SELECT id FROM ds WHERE a = 1 AND b IN (3, NULL, 1, 1, 2) ORDER BY b DESC, c LIMIT 4;
+    SELECT id FROM ds WHERE a = 1 AND b IN (2, 3, NULL, 1) ORDER BY b, c DESC LIMIT 4;
+}
+expect {
+    3
+    2
+    4
+    1
+    7
+    1
+    4
+    2
+}
+
+@setup in_key_join
+@skip-if sqlite "Turso query plans"
+test in-key-left-join-probes {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (1, 2);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+}
+
+@setup in_key_join
+test in-key-left-join-skipped-values {
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (2, 4, 5)
+    ORDER BY lo.id, li.id;
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a IS lo.k AND li.b IN (1, 2, 4)
+    ORDER BY lo.id, li.id;
+}
+expect {
+    1|11
+    2|
+    3|
+    4|
+    1|10
+    1|11
+    2|16
+    3|14
+    3|15
+    4|
+}
+
+@setup in_key_join
+@skip-if sqlite "Turso query plans"
+test in-key-preserved-right-input-plan {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo RIGHT JOIN li ON li.a = lo.k AND li.b IN (1, 2);
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo FULL JOIN li ON li.a = lo.k AND li.b IN (1, 3);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING INDEX li_ab (a=? AND b=?)
+    3|0|0|RIGHT-JOIN li
+    4|3|0|SCAN li
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+    3|0|0|RIGHT-JOIN li
+    4|3|0|SCAN li
+}
+
+@setup in_key_join
+test in-key-preserved-right-rows {
+    SELECT lo.id, li.id FROM lo FULL JOIN li ON li.a = lo.k AND li.b IN (2, 2, NULL, 4)
+    ORDER BY lo.id, li.id;
+    SELECT lo.id, li.id FROM lo RIGHT JOIN li ON li.a = lo.k AND li.b IN (1, 2)
+    WHERE li.b IN (3, 4) ORDER BY li.id;
+}
+expect {
+    |10
+    |12
+    |13
+    |14
+    |15
+    |16
+    1|11
+    2|
+    3|
+    4|
+    |12
+    |13
+}
+
+@setup in_key_join
+@skip-if sqlite "Turso query plans"
+test in-key-correlated-list-plan {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo CROSS JOIN li
+    ON li.a = lo.k AND li.b IN (lo.k, lo.k + 1);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?)
+}
+
+@setup in_key_join
+test in-key-rebuild-list-per-outer-row {
+    INSERT INTO lo VALUES (5, 1);
+    SELECT lo.id, li.id FROM lo LEFT JOIN li
+    ON li.a = lo.k AND li.b IN (lo.id, lo.k + 1, NULL, lo.id)
+    ORDER BY lo.id, li.id;
+}
+expect {
+    1|10
+    1|11
+    2|13
+    3|
+    4|
+    5|11
+}
+
+@setup in_key_dml
+@skip-if sqlite "Turso query plans"
+test in-key-update-delete-plan {
+    EXPLAIN QUERY PLAN UPDATE m SET c = c + 1 WHERE a = 1 AND b IN (2, 3);
+    EXPLAIN QUERY PLAN DELETE FROM m WHERE a = 1 AND b IN (1, 3);
+    EXPLAIN QUERY PLAN UPDATE m SET b = b + 10 WHERE a = 1 AND b IN (1, 11);
+}
+expect {
+    3|0|0|SEARCH m USING INDEX m_ab (a=? AND b=?)
+    3|0|0|SEARCH m USING COVERING INDEX m_ab (a=? AND b=?)
+    2|0|0|SEARCH m USING COVERING INDEX m_ab (a=? AND b=?)
+}
+
+@setup in_key_dml
+test in-key-delete-with-gaps {
+    DELETE FROM m WHERE a = 1 AND b IN (0, 2, 2, 5, 10, 11, 12);
+    SELECT id FROM m ORDER BY id;
+    PRAGMA integrity_check;
+}
+expect {
+    1
+    3
+    4
+    ok
+}
+
+test in-key-unique-write-order {
+    CREATE TABLE ud(id INTEGER PRIMARY KEY, a INT, b INT, c INT UNIQUE, UNIQUE (a, b));
+    INSERT INTO ud VALUES (1, 1, 3, 10), (2, 1, 2, 20), (3, 1, 1, 30);
+    UPDATE ud SET c = c + 100 WHERE a = 1 AND b IN (1, 2, 3) RETURNING id, c;
+    DELETE FROM ud WHERE a = 1 AND b IN (3, 1, 2) RETURNING id, b;
+}
+expect {
+    1|110
+    2|120
+    3|130
+    1|3
+    2|2
+    3|1
 }

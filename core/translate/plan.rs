@@ -4535,14 +4535,6 @@ impl SeekDef {
         }
     }
 
-    /// Whether the key component at `pos` is an IN column: the search reads
-    /// the IN values in a loop and seeks once for each value.
-    pub(super) fn is_in_key_component(&self, pos: usize) -> bool {
-        self.prefix
-            .get(pos)
-            .is_some_and(|component| component.in_values.is_some())
-    }
-
     /// The position and the values of the IN column of the key, if the key
     /// has one.
     pub(super) fn in_key_component(&self) -> Option<(usize, &InSeekSource)> {
@@ -4561,14 +4553,14 @@ impl SeekDef {
     /// compare NULLs as equal. Only equality prefix components can be
     /// NULL-matching; range bounds never are.
     ///
-    /// `x IS 5` does not count: a literal 5 is never NULL, so the component
-    /// behaves exactly like `x = 5`.
+    /// The planner converts `IS` to `=` when the key cannot be NULL after
+    /// the index column's type conversion.
     pub(super) fn is_null_matching_key_component(&self, pos: usize) -> bool {
         self.prefix.get(pos).is_some_and(|component| {
             component
                 .eq
                 .as_ref()
-                .is_some_and(|(op, expr, _)| *op == ast::Operator::Is && !is_non_null_literal(expr))
+                .is_some_and(|(op, ..)| *op == ast::Operator::Is)
         })
     }
 }

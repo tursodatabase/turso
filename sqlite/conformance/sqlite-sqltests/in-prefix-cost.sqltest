@@ -1,0 +1,90 @@
+@database :temp:
+
+# The averages are 1500 rows per b and 30 rows per (a, b).
+@skip-if sqlite "Turso query plans"
+test in-key-competing-index-stats {
+    CREATE TABLE t(a INTEGER, b INTEGER, v TEXT);
+    CREATE INDEX t_b ON t(b);
+    CREATE INDEX t_ab ON t(a, b);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('t', 't_b', '6000 1500'), ('t', 't_ab', '6000 120 30');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE a = 3 AND b IN (1, 2);
+}
+expect {
+    1|0|0|SEARCH t USING INDEX t_ab (a=? AND b=?)
+}
+
+# An integer comparison treats 1, '01' and 1.0 as the same key.
+@skip-if sqlite "Turso query plans"
+test in-key-distinct-probe-cost {
+    CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER);
+    CREATE INDEX abc ON t(a, b, c);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('t', 'abc', '100000 20 1 1');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE a = 1 AND b IN (1,2,3,4,5,6,7,8,9,10);
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE a = 1 AND b IN (1,'01',1.0,NULL,1,1,1,1,1,1);
+    UPDATE sqlite_stat1 SET stat = '10000 1000 1000 1';
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t
+      WHERE a = 1 AND b IN (1,2) AND rowid IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20);
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX abc (a=?)
+    1|0|0|SEARCH t USING COVERING INDEX abc (a=? AND b=?)
+    1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+@skip-if sqlite "Turso query plans"
+test in-key-range-alternative {
+    CREATE TABLE t(a INTEGER, b INTEGER, v TEXT);
+    CREATE INDEX ab ON t(a, b);
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES ('t', 'ab', '100000 1000 400');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE a = 1 AND b IN (1, 2, 3) AND b >= 3;
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE a = 1 AND b >= 3 AND b IN (1, 2, 3);
+}
+expect {
+    1|0|0|SEARCH t USING INDEX ab (a=? AND b>=?)
+    1|0|0|SEARCH t USING INDEX ab (a=? AND b>=?)
+}
+
+# A range or a gap before b means that b can only start a separate seek.
+@skip-if sqlite "Turso query plans"
+test in-key-requires-an-unbroken-equality-prefix {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v TEXT);
+    CREATE INDEX ab ON t(a, b);
+    CREATE INDEX b ON t(b);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('t', 'ab', '100000 10000 5000'), ('t', 'b', '100000 50000');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE a > 0 AND b IN (9, 10);
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE b IN (9, 10) AND a > 0;
+    DROP INDEX ab;
+    CREATE INDEX axb ON t(a, id, b);
+    INSERT INTO sqlite_stat1 VALUES ('t', 'axb', '100000 10000 1 1');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE a = 1 AND b IN (9, 10);
+}
+expect {
+    1|0|0|SEARCH t USING INDEX b (b=?)
+    1|0|0|SEARCH t USING INDEX b (b=?)
+    1|0|0|SEARCH t USING INDEX b (b=?)
+}
+
+@skip-if sqlite "Turso query plans"
+test in-key-distinct-probes-versus-range {
+    CREATE TABLE t(a INTEGER, b INTEGER, v TEXT);
+    CREATE INDEX ab ON t(a, b);
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE a = 1 AND b IN (1,1,1,1,1,1,1,1,1,1) AND b >= 0;
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE a = 1 AND b IN (1,2,3,4,5,6,7,8,9,10) AND b >= 0;
+}
+expect {
+    1|0|0|SEARCH t USING INDEX ab (a=? AND b=?)
+    1|0|0|SEARCH t USING INDEX ab (a=? AND b>=?)
+}

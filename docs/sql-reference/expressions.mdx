@@ -83,6 +83,8 @@ SELECT 10 / 3.0;         -- 3.333... (real division)
 SELECT CAST(10 AS REAL) / 3;  -- 3.333...
 ```
 
+In the SQLite frontend, arithmetic that produces NaN returns `NULL`. For example, `1e999` is positive infinity, so `0 * 1e999` returns `NULL`. A filter such as `WHERE a = (0 * 1e999)` matches no rows. Use `a IS (0 * 1e999)` to match rows where `a` is NULL. These rules also apply to index lookups.
+
 ### Comparison Operators
 
 | Operator | Description | Example |
@@ -373,6 +375,10 @@ FROM users;
 SELECT * FROM products
 WHERE price > (SELECT AVG(price) FROM products);
 ```
+
+A correlated subquery reads values from the current row of the outer query. In `r.a = (SELECT l.x)`, an index lookup on `r.a` uses the value of `l.x` for that row. If a hash join supplies `l.x`, the lookup uses the value from each matching row.
+
+The build and probe of a hash join use the same result for an uncorrelated scalar subquery.
 
 The `ORDER BY` of a subquery cannot name a column of an outer query, as in SQLite. It can name a result column of the subquery, and that result column can read an outer column:
 
