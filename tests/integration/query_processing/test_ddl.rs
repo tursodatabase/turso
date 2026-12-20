@@ -152,6 +152,41 @@ fn test_alter_column_strict_type_mismatch_keeps_table(tmp_db: TempDatabase) -> a
     Ok(())
 }
 
+/// ALTER COLUMN writes each row of a WITHOUT ROWID table again at its place, which
+/// is right only while the key of the row stays the same. Here sqlite3 changes the
+/// type of the key column in the schema, so the stored keys are TEXT in an INTEGER
+/// column, and the affinity of the rewrite would turn them into integers.
+#[test]
+fn test_alter_column_fails_when_rewrite_changes_without_rowid_key() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TABLE t(k TEXT, v TEXT, PRIMARY KEY (k)) WITHOUT ROWID;
+         INSERT INTO t VALUES ('1', 'a'), ('2', 'b');
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema
+         SET sql = 'CREATE TABLE t(k INTEGER, v TEXT, PRIMARY KEY (k)) WITHOUT ROWID'
+         WHERE name = 't';",
+    )?;
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+
+    assert_that!(conn.execute("ALTER TABLE t ALTER COLUMN v TO v INTEGER"))
+        .err()
+        .display_string()
+        .contains("cannot rewrite the rows of t: the conversion changes the PRIMARY KEY of a row");
+
+    let rows: Vec<(String, String, String)> = conn.exec_rows("SELECT k, typeof(k), v FROM t");
+    assert_eq!(
+        rows,
+        vec![
+            ("1".to_string(), "text".to_string(), "a".to_string()),
+            ("2".to_string(), "text".to_string(), "b".to_string()),
+        ]
+    );
+    Ok(())
+}
+
 #[turso_macros::test(
     mvcc,
     init_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT) STRICT;"

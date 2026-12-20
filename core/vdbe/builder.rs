@@ -2683,6 +2683,9 @@ impl ProgramBuilder {
         }
     }
 
+    /// Emits a loop over the rows of the table of `cursor_id`. `f` emits the
+    /// body of the loop and gets the register of the rowid of the row, which
+    /// holds NULL for a row of a WITHOUT ROWID table.
     #[inline]
     pub(crate) fn cursor_loop<R>(
         &mut self,
@@ -2703,11 +2706,6 @@ impl ProgramBuilder {
         self.emit_insn(Insn::RowId {
             cursor_id,
             dest: rowid,
-        });
-
-        self.emit_insn(Insn::IsNull {
-            reg: rowid,
-            target_pc: loop_end,
         });
 
         let result = f(self, rowid);
