@@ -19,7 +19,9 @@ use crate::generate::typed::{
 };
 use crate::known_gap::KnownGap;
 use crate::policy::{Dialect, ForeignKeyConfig, Policy};
-use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Schema, Table};
+use crate::schema::{
+    ColumnDef, DataType, FkAction, ForeignKey, Schema, Table, repeated_index_matches,
+};
 use crate::trace::Origin;
 use sql_gen_macros::trace_gen;
 use std::collections::HashSet;
@@ -558,7 +560,8 @@ fn parent_type_name(
 /// the existing tables the dialect allows as parents, and the keys of the
 /// new table itself. While the policy avoids
 /// [`KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite`], a key
-/// that lists a column twice is not a parent key.
+/// that lists a column twice, or that a unique index listing a column
+/// twice matches, is not a parent key.
 pub(super) fn parent_key_candidates<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -583,9 +586,13 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
             continue;
         }
         let primary_key = parent.primary_key_columns();
-        for key in schema.candidate_keys(parent) {
-            let repeats_column = key.iter().enumerate().any(|(i, c)| key[..i].contains(c));
-            if repeats_column && policy.avoids(repeated_column_gap) {
+        let keys = schema.candidate_keys(parent);
+        for key in &keys {
+            // The index can exist before any foreign key references the
+            // table, so CREATE INDEX could not make it non-unique.
+            if policy.avoids(repeated_column_gap)
+                && keys.iter().any(|index| repeated_index_matches(index, key))
+            {
                 ctx.record_avoided_gap(repeated_column_gap);
                 continue;
             }
@@ -604,7 +611,7 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
                     database: parent.database.clone(),
                     table: parent.name.clone(),
                     columns: typed,
-                    is_primary_key: key == primary_key,
+                    is_primary_key: *key == primary_key,
                 });
             }
         }

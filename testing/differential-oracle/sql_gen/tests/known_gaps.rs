@@ -1037,6 +1037,48 @@ fn no_foreign_key_references_a_repeated_column_while_the_gap_is_avoided() {
 }
 
 #[test]
+fn no_foreign_key_references_a_key_that_a_repeated_index_matches_while_the_gap_is_avoided() {
+    // `p` has UNIQUE (a, b) and the unique index `pi (a, a)`, which SQLite
+    // uses for a foreign key to `p (a, b)` and then does not compare `b`.
+    let schema = SchemaBuilder::new()
+        .table(
+            Table::new(
+                "p",
+                vec![
+                    ColumnDef::new("a", DataType::Integer),
+                    ColumnDef::new("b", DataType::Integer),
+                ],
+            )
+            .with_unique_key(vec!["a".to_string(), "b".to_string()]),
+        )
+        .index(Index::new("pi", "p", vec!["a".to_string(), "a".to_string()]).unique())
+        .build();
+    let matched_keys = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.create_table_config.foreign_key_probability = 1.0;
+        policy.foreign_key_config.self_reference_probability = 0.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite,
+            generate_create_table,
+        );
+        let matched = created_tables(&statements)
+            .flat_map(foreign_keys)
+            .filter(|references| references.parent_columns == ["a", "b"])
+            .count();
+        (matched, count)
+    };
+    let (matched, count) = matched_keys(AvoidedGaps::all());
+    assert_eq!(matched, 0);
+    assert!(count > 0);
+    assert!(matched_keys(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
 fn no_index_drop_leaves_a_permuted_parent_key_while_the_gap_is_avoided() {
     // `c` references `p (b, a)`, which only the index `p_ba` has in that
     // order. The UNIQUE constraint `(a, b)` stays after a drop of `p_ba`.

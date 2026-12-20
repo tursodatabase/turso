@@ -167,8 +167,9 @@ pub enum KnownGap {
     /// column once: after `CREATE UNIQUE INDEX pcc ON p (c, c)` on `p (c, d,
     /// UNIQUE (c, d))`, SQLite checks a foreign key to `p (c, d)` through
     /// `pcc` and never compares `d`. Avoided by not referencing a key that
-    /// lists a column twice, and by making a new index that lists a column
-    /// twice non-unique when it would match the parent key of a foreign key.
+    /// lists a column twice or that such a unique index matches, and by
+    /// making a new index that lists a column twice non-unique when it would
+    /// match the parent key of a foreign key.
     RepeatedParentColumnChecksOneChildColumnInSqlite,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy because Turso's behavior is the correct one. Both

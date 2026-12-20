@@ -573,6 +573,18 @@ impl Schema {
     }
 }
 
+/// Whether SQLite can use the unique index or key `index`, which lists a
+/// column more than once, for a foreign key to the parent key `key`.
+/// SQLite's `sqlite3FkLocateIndex` checks only that every index column is
+/// in the key, so `(c, c)` matches `(c, c)` and also `(c, d)`.
+pub(crate) fn repeated_index_matches(index: &[String], key: &[String]) -> bool {
+    let repeats_column = index
+        .iter()
+        .enumerate()
+        .any(|(i, c)| index[..i].contains(c));
+    repeats_column && index.len() == key.len() && index.iter().all(|c| key.contains(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

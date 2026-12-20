@@ -31,7 +31,9 @@ use crate::generate::typed::{
 use crate::generate::upsert::generate_upsert;
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
-use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
+use crate::schema::{
+    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table, repeated_index_matches,
+};
 use crate::trace::{Origin, StmtKind};
 use sql_gen_macros::trace_gen;
 
@@ -1774,13 +1776,12 @@ fn unique_index_gap<C: Capabilities>(
         .iter()
         .enumerate()
         .any(|(i, c)| columns[..i].contains(c));
-    // SQLite matches an index to a parent key when every index column is
-    // in the key, so an index (c, c) matches the key (c, d).
-    let matches_with_repeat = |key: &Vec<String>| {
-        repeats_column && key.len() == columns.len() && columns.iter().all(|c| key.contains(c))
-    };
     let repeated_gap = KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite;
-    if policy.avoids(repeated_gap) && parent_keys.iter().any(matches_with_repeat) {
+    if policy.avoids(repeated_gap)
+        && parent_keys
+            .iter()
+            .any(|key| repeated_index_matches(columns, key))
+    {
         return Some(repeated_gap);
     }
     let existing_keys = schema.candidate_keys(table);
