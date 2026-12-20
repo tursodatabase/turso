@@ -33,7 +33,7 @@ use crate::turso_assert;
 use crate::util::rewrite_select_expressions;
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::{BranchOffset, PreparedProgram};
-use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Result};
+use crate::{bail_error, CaptureDataChangesInfo, Connection, Result};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -262,7 +262,7 @@ fn compile_body(
 /// assignment to NEW sets.
 fn assigned_column<'a>(table: &'a BTreeTable, column: &ast::Name) -> Result<(usize, &'a Column)> {
     let Some(found) = table.get_column(column.as_str()) else {
-        bail_parse_error!("no such column: NEW.{}", column.as_str());
+        bail_error!(UndefinedColumn, "no such column: NEW.{}", column.as_str());
     };
     Ok(found)
 }
@@ -1166,7 +1166,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     .iter()
                     .any(|s| crate::schema::ident::same(table.name.rules(), s, name))
             {
-                crate::bail_parse_error!("no such column: {}", name);
+                bail_error!(UndefinedColumn, "no such column: {}", name);
             }
             return Ok(());
         }
@@ -1203,7 +1203,12 @@ fn rewrite_trigger_expr_single_for_when_clause(
                 return Ok(());
             }
             if !allow_non_trigger_qualified {
-                bail_parse_error!("no such column: {}.{}", ns.as_str(), col.as_str());
+                bail_error!(
+                    UndefinedColumn,
+                    "no such column: {}.{}",
+                    ns.as_str(),
+                    col.as_str()
+                );
             }
         }
         _ => {}
@@ -1243,7 +1248,7 @@ fn resolve_row_reference<'a>(
     {
         return Ok(Some((row, None)));
     }
-    bail_parse_error!("no such column: {ns}.{col}");
+    bail_error!(UndefinedColumn, "no such column: {ns}.{col}");
 }
 
 /// A reference to NEW or OLD, as [resolve_row_reference] resolves it: the

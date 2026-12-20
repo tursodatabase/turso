@@ -195,7 +195,9 @@ impl Dialect for DialectThatCannotParse {
         name: &str,
         _args: &[Value],
     ) -> Result<Value> {
-        Err(LimboError::ParseError(format!("no such function: {name}")))
+        Err(LimboError::UndefinedFunction(format!(
+            "no such function: {name}"
+        )))
     }
 
     fn requires_custom_types(&self) -> bool {

@@ -1454,10 +1454,10 @@ pub(super) fn prepare_cdc_if_necessary(
         }
     }
     let Some(turso_cdc_table) = schema.get_table(NamespaceId::ROOT, cdc_table) else {
-        crate::bail_parse_error!("no such table: {}", cdc_table);
+        crate::bail_error!(UndefinedTable, "no such table: {}", cdc_table);
     };
     let Some(cdc_btree) = turso_cdc_table.btree() else {
-        crate::bail_parse_error!("no such table: {}", cdc_table);
+        crate::bail_error!(UndefinedTable, "no such table: {}", cdc_table);
     };
     // A change to a table of an attached database writes its CDC row to the
     // main database too, so the statement needs a write transaction there. A

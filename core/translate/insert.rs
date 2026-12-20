@@ -276,7 +276,8 @@ pub(super) fn bind_insert_statement(
         s.get_table(namespace.id, table_name.as_str())
     }) {
         Some(table) => table,
-        None => crate::bail_parse_error!(
+        None => crate::bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&tbl_name)
         ),
@@ -319,7 +320,8 @@ pub(super) fn bind_insert_statement(
         allow_dbpage_write
     } else {
         if table.btree().is_none() {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                UndefinedTable,
                 "no such table: {}",
                 crate::util::table_name_for_error(&tbl_name)
             );
@@ -3136,7 +3138,8 @@ fn bind_insert_columns(
             {
                 Ok(InsertTarget::Rowid(name))
             } else {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    UndefinedColumn,
                     "table {} has no column named {}",
                     &table.legacy_name(),
                     key

@@ -161,6 +161,7 @@ pub use dialect::{
     SqlFunction, SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText,
     TempTriggerOfRenamedTable,
 };
+pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
     ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,

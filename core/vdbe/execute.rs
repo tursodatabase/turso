@@ -5961,7 +5961,10 @@ pub(super) fn op_savepoint(
             match release_result {
                 SavepointResult::NotFound => {
                     mark_unlikely();
-                    return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                    return Err(LimboError::UndefinedSavepoint {
+                        name: name.to_string(),
+                    }
+                    .into());
                 }
                 SavepointResult::Release => {
                     let _ = conn.release_named_savepoint_frame(name);
@@ -6002,7 +6005,10 @@ pub(super) fn op_savepoint(
 
             let Some(deferred_fk_snapshot) = deferred_fk_snapshot else {
                 mark_unlikely();
-                return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                return Err(LimboError::UndefinedSavepoint {
+                    name: name.to_string(),
+                }
+                .into());
             };
             let frame_info = conn.rollback_named_savepoint_frame(name);
             mirror_named_savepoint_to_active_non_main_databases(
@@ -14787,8 +14793,8 @@ pub(super) fn op_sequence_compute_next(
 
     let seq = connection
         .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
-        .ok_or_else(|| {
-            crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+        .ok_or_else(|| crate::LimboError::UndefinedSequence {
+            name: seq_name.to_string(),
         })?;
 
     let was_empty = state.registers[*was_empty_reg]
@@ -14936,8 +14942,8 @@ pub(super) fn op_sequence_track_allocation(
     if let Some(mv_store) = connection.mv_store_for_db(*db) {
         let seq = connection
             .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
-            .ok_or_else(|| {
-                crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+            .ok_or_else(|| crate::LimboError::UndefinedSequence {
+                name: seq_name.to_string(),
             })?;
         let current_watermark =
             crate::mvcc::database::first_unsafe_sequence_watermark(&seq, value, true);
