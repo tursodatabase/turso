@@ -350,7 +350,7 @@ pub(super) fn bind_select_arms(
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
     let cte_scope = with
-        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, binder))
+        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, resolver, binder))
         .transpose()?;
     let scope = BindScope {
         parent: start.parent,

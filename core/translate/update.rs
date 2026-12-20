@@ -312,7 +312,7 @@ pub(super) fn bind_update(
     let cte_scope = body
         .with
         .take()
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
