@@ -369,19 +369,32 @@ impl IndexMethod for FtsIndexMethod {
         from: &str,
         to: &str,
     ) -> Result<()> {
-        let Some((_, value)) = with_clause
-            .iter_mut()
-            .find(|(key, _)| key.as_str().eq_ignore_ascii_case("weights"))
-        else {
-            return Ok(());
-        };
-        let ast::Expr::Literal(ast::Literal::String(weights)) = value.as_mut() else {
-            return Ok(());
-        };
-        if let Some(renamed_weights) = rename_column_in_weights(weights, from, to)? {
-            *weights = renamed_weights;
+        for (key, value) in with_clause.iter_mut() {
+            let ast::Expr::Literal(ast::Literal::String(value)) = value.as_mut() else {
+                continue;
+            };
+            if let Some(renamed) = rename_column_in_parameter(key.as_str(), value, from, to)? {
+                *value = renamed;
+            }
         }
         Ok(())
+    }
+}
+
+/// Renames column `from` to `to` in the value of the WITH parameter `key`
+/// Returns None if the value does not name the column
+fn rename_column_in_parameter(
+    key: &str,
+    value: &str,
+    from: &str,
+    to: &str,
+) -> Result<Option<String>> {
+    match key.to_ascii_lowercase().as_str() {
+        "weights" => rename_column_in_weights(value, from, to),
+        "json_fields" => rename_column_in_json_fields(value, from, to),
+        "tokenizer" | "min_gram" | "max_gram" | "json_tokenizer" => Ok(None),
+        // The index was attached, so FtsIndexAttachment::with_patterns accepted each key
+        key => unreachable!("unsupported FTS WITH parameter '{key}'"),
     }
 }
 
@@ -424,6 +437,38 @@ fn rename_column_in_weights(weights: &str, from: &str, to: &str) -> Result<Optio
         )));
     }
     Ok(Some(renamed_weights))
+}
+
+/// Renames column `from` to `to` in a json_fields value like 'title,body'
+/// Returns None if the value does not name the column
+fn rename_column_in_json_fields(json_fields: &str, from: &str, to: &str) -> Result<Option<String>> {
+    let columns: Vec<&str> = split_json_fields(json_fields).collect();
+    if !columns
+        .iter()
+        .any(|column| column.eq_ignore_ascii_case(from))
+    {
+        return Ok(None);
+    }
+    let renamed: Vec<&str> = columns
+        .into_iter()
+        .map(|column| {
+            if column.eq_ignore_ascii_case(from) {
+                to
+            } else {
+                column
+            }
+        })
+        .collect();
+    let renamed_json_fields = format!(
+        "'{}'",
+        crate::util::escape_sql_string_literal(&renamed.join(","))
+    );
+    if !split_json_fields(&renamed_json_fields).eq(renamed.iter().copied()) {
+        return Err(LimboError::ParseError(format!(
+            "cannot rename column {from} to \"{to}\": the name cannot be written in FTS json_fields"
+        )));
+    }
+    Ok(Some(renamed_json_fields))
 }
 
 /// Splits a weights value like 'title=2.0, body=1.0' into (column, weight) pairs
@@ -1046,8 +1091,7 @@ fn parse_json_fields(value: Option<&Value>, columns: &[IndexColumn]) -> Result<H
             "FTS json_fields must be a comma-separated list of indexed columns".into(),
         ));
     };
-    let value = value.as_str().trim_matches(|c| c == '\'' || c == '"');
-    for name in value.split(',').map(str::trim) {
+    for name in split_json_fields(value.as_str()) {
         if name.is_empty() {
             return Err(LimboError::ParseError(
                 "empty column name in FTS json_fields".into(),
@@ -1064,6 +1108,14 @@ fn parse_json_fields(value: Option<&Value>, columns: &[IndexColumn]) -> Result<H
         }
     }
     Ok(names)
+}
+
+/// Splits a json_fields value like 'title, body' into column names
+fn split_json_fields(json_fields: &str) -> impl Iterator<Item = &str> + '_ {
+    json_fields
+        .trim_matches(|c| c == '\'' || c == '"')
+        .split(',')
+        .map(str::trim)
 }
 
 impl IndexMethodAttachment for FtsIndexAttachment {
@@ -1135,13 +1187,12 @@ impl IndexMethodAttachment for FtsIndexAttachment {
                 column.name = to.to_string();
             }
         }
-        if let Some((_, Value::Text(weights))) = cfg
-            .parameters
-            .iter_mut()
-            .find(|(key, _)| key.eq_ignore_ascii_case("weights"))
-        {
-            if let Some(renamed_weights) = rename_column_in_weights(weights.as_str(), from, to)? {
-                *weights = crate::types::Text::new(renamed_weights);
+        for (key, value) in &mut cfg.parameters {
+            let Value::Text(text) = value else {
+                continue;
+            };
+            if let Some(renamed) = rename_column_in_parameter(key, text.as_str(), from, to)? {
+                *text = crate::types::Text::new(renamed);
             }
         }
         Ok(Some(Arc::new(FtsIndexAttachment::new(dialect, cfg)?)))

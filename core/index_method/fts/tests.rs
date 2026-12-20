@@ -53,6 +53,37 @@ fn field_weights_rename_column() {
     }
 }
 
+#[test]
+fn json_fields_rename_column() {
+    let rename = |json_fields: &str, to: &str| -> Result<String> {
+        let mut with_clause = vec![(
+            Name::exact("JSON_FIELDS".to_string()),
+            Box::new(Expr::Literal(Literal::String(json_fields.to_string()))),
+        )];
+        FtsIndexMethod.rename_column_in_with_clause(&mut with_clause, "title", to)?;
+        let Expr::Literal(Literal::String(json_fields)) = *with_clause.remove(0).1 else {
+            panic!("json_fields must stay a string literal");
+        };
+        Ok(json_fields)
+    };
+    assert_eq!(
+        rename("'Title, body'", "Heading").unwrap(),
+        "'Heading,body'"
+    );
+    assert_eq!(rename("'body'", "heading").unwrap(), "'body'");
+    for to in ["a,b", " a", "a ", "it's", "a'"] {
+        assert!(rename("'title'", to).is_err(), "accepted {to:?}");
+    }
+}
+
+#[test]
+fn rename_column_handles_every_supported_with_key() {
+    for key in SUPPORTED_WITH_KEYS {
+        rename_column_in_parameter(&key.to_ascii_uppercase(), "'body=1.0'", "title", "heading")
+            .unwrap();
+    }
+}
+
 fn test_attachment() -> FtsIndexAttachment {
     FtsIndexAttachment::with_patterns(
         IndexMethodConfiguration {

@@ -3508,6 +3508,68 @@ fn test_fts_renames_keep_weights_and_queries_working(tmp_db: TempDatabase) {
 
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 #[turso_macros::test(mvcc)]
+fn test_fts_rename_json_column_keeps_json_fields_after_reopen(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(a, b, c) WITH (json_fields = 'a,c', weights = 'a=2.0')")
+        .unwrap();
+    conn.execute(
+        r#"INSERT INTO docs VALUES (1, '{"person":"ann"}', 'x', '{"city":"paris"}'), (2, '{"person":"bob"}', 'y', '{}')"#,
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE docs RENAME COLUMN a TO props")
+        .unwrap();
+    conn.execute("ALTER TABLE docs RENAME COLUMN c TO place")
+        .unwrap();
+    let query = "SELECT id FROM docs WHERE fts_match(props, b, place, 'props.person:ann AND place.city:paris')";
+    assert_eq!(
+        limbo_exec_rows(&conn, query),
+        vec![vec![rusqlite::types::Value::Integer(1)]]
+    );
+
+    let path = tmp_db.path.clone();
+    let opts = tmp_db.db_opts;
+    let flags = tmp_db.db_flags;
+    let mvcc = tmp_db.enable_mvcc;
+    conn.close().unwrap();
+    drop(conn);
+    drop(tmp_db);
+    let tmp_db = TempDatabase::builder()
+        .with_db_path(&path)
+        .with_opts(opts)
+        .with_flags(flags)
+        .with_mvcc(mvcc)
+        .build();
+    let conn = tmp_db.connect_limbo();
+
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT sql FROM sqlite_schema WHERE name = 'docs_fts'"
+        ),
+        vec![vec![rusqlite::types::Value::Text(
+            "CREATE INDEX docs_fts ON docs USING fts (props, b, place) WITH (json_fields = 'props,place', weights = 'props=2.0')"
+                .to_string()
+        )]]
+    );
+    assert_eq!(
+        limbo_exec_rows(&conn, query),
+        vec![vec![rusqlite::types::Value::Integer(1)]]
+    );
+    conn.execute(r#"INSERT INTO docs VALUES (3, '{"person":"ann"}', 'z', '{"city":"paris"}')"#)
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, &format!("{query} ORDER BY id")),
+        vec![
+            vec![rusqlite::types::Value::Integer(1)],
+            vec![rusqlite::types::Value::Integer(3)],
+        ]
+    );
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
 fn test_fts_rename_column_to_name_fts_cannot_use_fails(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
