@@ -5031,6 +5031,95 @@ fn test_passive_checkpoint_preserves_drop_committed_after_root_publication() {
     assert!(db.get_db().clone_schema().dropped_root_pages.is_empty());
 }
 
+/// Same as `test_passive_checkpoint_preserves_drop_committed_after_root_publication`, for a
+/// DROP TABLE on an attached database. Its commit installs the schema of the attached
+/// database, which must keep the root pages that the checkpoint listed as dropped.
+#[test]
+fn test_passive_checkpoint_preserves_attached_drop_committed_after_root_publication() {
+    use turso_core::StepResult;
+
+    let aux = MvccTestDbNoConn::new_with_random_db_passive();
+    let setup = aux.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup.execute("CREATE INDEX t_v ON t(v)").unwrap();
+    setup
+        .execute("CREATE TABLE driver(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    setup.execute("INSERT INTO t VALUES (1, 'live')").unwrap();
+
+    let checkpointer = aux.connect();
+    checkpointer
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let checkpoint_injector =
+        FixedYieldInjector::new([CheckpointYieldPoint::AfterCollectTableRows.point()]);
+    checkpointer.set_yield_injector(Some(checkpoint_injector.clone()));
+    let mut checkpoint = checkpointer
+        .prepare("INSERT INTO driver VALUES (1)")
+        .unwrap();
+    let io = checkpoint.get_pager().io.clone();
+    let mut checkpoint_yielded = false;
+    for _ in 0..200_000 {
+        match checkpoint.step().unwrap() {
+            StepResult::Yield if checkpoint_injector.is_empty() => {
+                checkpoint_yielded = true;
+                break;
+            }
+            StepResult::IO => io.step().unwrap(),
+            StepResult::Yield => {}
+            StepResult::Done => {
+                panic!("checkpoint completed before AfterCollectTableRows yielded")
+            }
+            other => panic!("unexpected checkpoint result before yield: {other:?}"),
+        }
+    }
+    assert!(checkpoint_yielded);
+
+    // The DROP copies the schema of aux while t and t_v still have negative root pages,
+    // and commits after the checkpoint has published the real ones.
+    let main = MvccTestDbNoConn::new_with_random_db_with_opts(
+        DatabaseOpts::new()
+            .with_attach(true)
+            .with_experimental_mvcc_passive_checkpoint(true),
+    );
+    let dropper = main.connect();
+    dropper
+        .execute(format!("ATTACH '{}' AS aux", aux.path()))
+        .unwrap();
+    dropper.execute("BEGIN").unwrap();
+    dropper.execute("DROP TABLE aux.t").unwrap();
+
+    checkpointer.set_yield_injector(None);
+    checkpoint.run_ignore_rows().unwrap();
+    drop(checkpoint);
+    let dropped_by_checkpoint = aux.get_db().clone_schema().dropped_root_pages.clone();
+    assert_eq!(dropped_by_checkpoint.len(), 2);
+
+    dropper.execute("COMMIT").unwrap();
+    assert_eq!(
+        aux.get_db().clone_schema().dropped_root_pages,
+        dropped_by_checkpoint
+    );
+
+    let observer = aux.connect();
+    assert!(get_rows(
+        &observer,
+        "SELECT name FROM sqlite_schema WHERE name IN ('t', 't_v')"
+    )
+    .is_empty());
+    assert_integrity_ok(&observer);
+
+    // The next checkpoint frees the B-trees of t and t_v.
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_integrity_ok(&observer);
+    assert!(aux.get_db().clone_schema().dropped_root_pages.is_empty());
+}
+
 /// A transaction that copied the schema before a passive checkpoint freed the B-tree of a
 /// dropped table, and that changes the schema after the free, must not list the freed root
 /// page as dropped again when it commits.
