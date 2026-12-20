@@ -2644,7 +2644,7 @@ fn resolve_compound_order_by_expr(
         _ => {}
     }
     if first_arm_name {
-        let index = compound_order_by_first_arm_name(expr, all_plans[0], resolver)?;
+        let index = compound_order_by_first_arm_name(expr, all_plans[0], root, resolver)?;
         return Ok((index, None));
     }
 
@@ -2714,17 +2714,61 @@ fn resolve_compound_order_by_expr(
 fn compound_order_by_first_arm_name(
     expr: &ast::Expr,
     first_arm: &SelectPlan,
+    root: &BindScope,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let Some((name, indexes)) = result_columns_with_name(expr, first_arm, resolver) else {
-        return Err(crate::LimboError::NotSupported(
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
-        ));
+    let name = match result_columns_with_name(expr, first_arm, resolver) {
+        Some((name, indexes)) => match indexes[..] {
+            [index] => return Ok(index),
+            [_, _, ..] => {
+                crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous")
+            }
+            [] => Some(name),
+        },
+        None => None,
     };
-    match indexes[..] {
-        [index] => Ok(index),
-        [_, _, ..] => crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous"),
-        [] => crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist"),
+    let invalid_term = || {
+        Err(crate::LimboError::NotSupported(
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
+        ))
+    };
+    if name.is_none()
+        && !matches!(
+            expr,
+            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..)
+        )
+    {
+        return invalid_term();
+    }
+    // PostgreSQL looks for any other name in the enclosing queries only, and refuses the
+    // term when it finds a column there. Example: `ORDER BY t.a` in `SELECT a FROM t UNION
+    // SELECT 9 ORDER BY t.a` fails with 42P01, because the tables of an arm are not
+    // visible in the ORDER BY.
+    let mut term = expr.clone();
+    let mut enclosing_tables = TableReferences::new(
+        Vec::new(),
+        first_arm.table_references.outer_query_refs().to_vec(),
+    );
+    let term_scope = BindScope {
+        completion: crate::translate::expr::FinishMode::Place(
+            crate::dialect::ExprClauseKind::SortOrGroup,
+        ),
+        ..*root
+    };
+    match (
+        bind_and_rewrite_expr(
+            &mut term,
+            Some(&mut enclosing_tables),
+            &term_scope,
+            resolver,
+        ),
+        name,
+    ) {
+        (Ok(()), _) => invalid_term(),
+        (Err(crate::LimboError::UndefinedColumn(_)), Some(name)) => {
+            crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist")
+        }
+        (Err(error), _) => Err(error),
     }
 }
 

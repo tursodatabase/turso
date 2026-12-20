@@ -128,3 +128,48 @@ test order-by-a-subquery {
 expect error {
     invalid UNION/INTERSECT/EXCEPT ORDER BY clause
 }
+
+# The tables of the SELECTs are not visible in the ORDER BY.
+@setup t
+test order-by-a-column-of-a-table-of-the-first-select {
+    SELECT a FROM t UNION SELECT 9 ORDER BY t.a;
+}
+# The messages differ: PostgreSQL reports a missing FROM-clause entry.
+@sqlstate 42P01
+expect error {}
+
+setup t_and_u {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y'), (2, 'z');
+    CREATE TABLE u (c int);
+    INSERT INTO u VALUES (5);
+}
+
+# A name that is a column of an enclosing query is an expression, not a result
+# column of the first SELECT.
+@setup t_and_u
+test order-by-a-column-of-an-enclosing-query {
+    SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY c LIMIT 1) FROM u;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t_and_u
+test order-by-a-qualified-column-of-an-enclosing-query {
+    SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY u.c LIMIT 1) FROM u;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t_and_u
+test order-by-a-name-that-no-query-has {
+    SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY zz LIMIT 1) FROM u;
+}
+@sqlstate 42703
+expect error {
+    column "zz" does not exist
+}
