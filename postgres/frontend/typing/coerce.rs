@@ -5,6 +5,13 @@
 use turso_ast::{CoercionForm, CollationId, Datum, Expr, TypeId, Typed};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{
+    ANYARRAYOID, ANYCOMPATIBLEARRAYOID, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID,
+    ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID, ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID,
+    ANYNONARRAYOID, ANYOID, ANYRANGEOID, BOOLOID, INT2VECTOROID, INT4OID, INTERVALOID,
+    OIDVECTOROID, RECORDARRAYOID, RECORDOID, TEXTOID, UNKNOWNOID,
+};
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
 use crate::typing::nodes::{

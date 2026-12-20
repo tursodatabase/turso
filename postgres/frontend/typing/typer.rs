@@ -12,12 +12,13 @@ use std::sync::Arc;
 use turso_ast::{CollationId, ColumnTypes, Expr, Parameter, ParameterKind, Typed};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::UNKNOWNOID;
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Catalog, Oid};
 use crate::typing::env::Environment;
 use crate::typing::error::{Error, Result};
 use crate::typing::namespace::SearchPath;
 use crate::typing::nodes::{self, dialect_type, typed};
-use crate::typing::oids::*;
 
 /// Types expressions by PostgreSQL's parse analysis rules.
 #[derive(Clone)]

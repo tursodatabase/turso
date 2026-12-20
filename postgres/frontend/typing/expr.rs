@@ -13,6 +13,12 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{
+    BOOLOID, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER,
+    BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
+    TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
+};
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
 use crate::typing::error::{Error, Result};
@@ -535,11 +541,11 @@ impl Parse<'_> {
                 continue;
             }
             result.push(match amop.amopstrategy {
-                BT_LESS_STRATEGY => CompareType::Lt,
-                BT_LESS_EQUAL_STRATEGY => CompareType::Le,
-                BT_EQUAL_STRATEGY => CompareType::Eq,
-                BT_GREATER_EQUAL_STRATEGY => CompareType::Ge,
-                BT_GREATER_STRATEGY => CompareType::Gt,
+                BT_LESS_STRATEGY_NUMBER => CompareType::Lt,
+                BT_LESS_EQUAL_STRATEGY_NUMBER => CompareType::Le,
+                BT_EQUAL_STRATEGY_NUMBER => CompareType::Eq,
+                BT_GREATER_EQUAL_STRATEGY_NUMBER => CompareType::Ge,
+                BT_GREATER_STRATEGY_NUMBER => CompareType::Gt,
                 _ => continue,
             });
         }
@@ -547,7 +553,9 @@ impl Parse<'_> {
             let op_negator = self.operator_row(opno)?.oprnegate;
             if oid_is_valid(op_negator) {
                 for amop in self.catalog.amops_of_operator(op_negator) {
-                    if amop.amopmethod == BTREE_AM_OID && amop.amopstrategy == BT_EQUAL_STRATEGY {
+                    if amop.amopmethod == BTREE_AM_OID
+                        && amop.amopstrategy == BT_EQUAL_STRATEGY_NUMBER
+                    {
                         result.push(CompareType::Ne);
                     }
                 }

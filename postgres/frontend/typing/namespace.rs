@@ -3,14 +3,13 @@
 //! Port of namespace.c: looks up the pg_proc, pg_operator, pg_type and pg_collation rows of a
 //! name, with or without a schema.
 
-use turso_pg_catalog::errcodes;
+use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Catalog, Oid};
 use crate::typing::env::Environment;
 use crate::typing::error::{Error, Result};
-use crate::typing::oids::{
-    oid_is_valid, DATABASE_ENCODING, DATABASE_ENCODING_NAME, INVALID_OID, PG_CATALOG_NAMESPACE,
-};
+use crate::typing::oids::{oid_is_valid, DATABASE_ENCODING, DATABASE_ENCODING_NAME};
 
 /// The schemas to search for an unqualified name, in order (`activeSearchPath`).
 #[derive(Debug, Clone, PartialEq, Eq)]

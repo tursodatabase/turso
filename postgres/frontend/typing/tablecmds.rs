@@ -6,6 +6,8 @@
 
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, TYPTYPE_PSEUDO};
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
 use crate::typing::error::{Error, Result};
@@ -52,7 +54,7 @@ impl Typer {
             oid_is_valid(opfamily),
             "the parent key has a unique index, so its type has a btree operator class"
         );
-        let eqstrategy = BT_EQUAL_STRATEGY;
+        let eqstrategy = BT_EQUAL_STRATEGY_NUMBER;
 
         let ppeqop = self.get_opfamily_member(opfamily, opcintype, opcintype, eqstrategy);
         assert!(

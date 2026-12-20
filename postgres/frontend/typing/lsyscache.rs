@@ -5,6 +5,13 @@
 use crate::functions::lsyscache::{
     get_type_io_param, is_true_array_type, quote_qualified_identifier, true_array_element,
 };
+use crate::functions::lsyscache::{
+    BITOID, BOOLOID, BPCHAROID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, INTERVALOID,
+    JSONOID, NUMERICOID, RECORDOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID,
+    TYPSTORAGE_PLAIN, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE,
+    TYPTYPE_RANGE, VARBITOID, VARCHAROID,
+};
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
 use crate::typing::error::{Error, Result};
 use crate::typing::namespace::type_is_visible;

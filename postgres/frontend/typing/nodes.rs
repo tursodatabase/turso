@@ -8,9 +8,11 @@ use turso_ast::{
     SubqueryType, TypeId, TypeMod, Typed, UnaryOperator,
 };
 
+use crate::functions::lsyscache::{BOOLOID, INT4OID, NAMEOID};
+use crate::functions::pg_locale::C_COLLATION_OID;
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
-use crate::typing::oids::*;
 
 /// Wraps a typed node as an expression.
 pub(super) fn typed(node: Typed) -> Expr {

@@ -7,6 +7,14 @@ use turso_ast::typed::{KeyOrder, KeyRequirement, OperatorFamily, Strategy};
 use turso_ast::{FunctionId, OperatorId, TypeId, ValueType};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{
+    ARRAY_EQ_OP, ARRAY_GT_OP, ARRAY_LT_OP, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
+    BT_GREATER_STRATEGY_NUMBER, BT_LESS_STRATEGY_NUMBER, F_BTARRAYCMP, F_BTRECORDCMP, F_HASH_ARRAY,
+    F_HASH_MULTIRANGE, F_HASH_RANGE, F_HASH_RECORD, HASHSTANDARD_PROC, HASH_AM_OID,
+    HT_EQUAL_STRATEGY_NUMBER, RECORDOID, RECORD_EQ_OP, RECORD_GT_OP, RECORD_LT_OP,
+    TYPTYPE_COMPOSITE,
+};
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::{AmopRow, Oid};
 use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
@@ -77,7 +85,7 @@ impl Typer {
         }
         // The operator can be `=` in several hash families. Take the first with both functions.
         for amop in self.catalog.amops_of_operator(operator.0) {
-            if amop.amopmethod != HASH_AM_OID || amop.amopstrategy != HT_EQUAL_STRATEGY {
+            if amop.amopmethod != HASH_AM_OID || amop.amopstrategy != HT_EQUAL_STRATEGY_NUMBER {
                 continue;
             }
             let hash_of = |ty: Oid| {
@@ -251,11 +259,16 @@ impl Typer {
                 btree_opf,
                 btree_opintype,
                 btree_opintype,
-                BT_EQUAL_STRATEGY,
+                BT_EQUAL_STRATEGY_NUMBER,
             );
         }
         let hash_eq_opr = if oid_is_valid(hash_opf) {
-            self.get_opfamily_member(hash_opf, hash_opintype, hash_opintype, HT_EQUAL_STRATEGY)
+            self.get_opfamily_member(
+                hash_opf,
+                hash_opintype,
+                hash_opintype,
+                HT_EQUAL_STRATEGY_NUMBER,
+            )
         } else {
             INVALID_OID
         };
@@ -276,13 +289,13 @@ impl Typer {
                 INVALID_OID
             }
         };
-        let mut lt_opr = member(BT_LESS_STRATEGY);
+        let mut lt_opr = member(BT_LESS_STRATEGY_NUMBER);
         if (lt_opr == ARRAY_LT_OP && !self.array_element_entry(type_id, |e| e.cmp_proc)?)
             || (lt_opr == RECORD_LT_OP && !self.record_fields_have(type_id)?)
         {
             lt_opr = INVALID_OID;
         }
-        let mut gt_opr = member(BT_GREATER_STRATEGY);
+        let mut gt_opr = member(BT_GREATER_STRATEGY_NUMBER);
         if (gt_opr == ARRAY_GT_OP && !self.array_element_entry(type_id, |e| e.cmp_proc)?)
             || (gt_opr == RECORD_GT_OP && !self.record_fields_have(type_id)?)
         {
@@ -459,11 +472,11 @@ impl Typer {
 /// The strategy of a btree pg_amop.amopstrategy number.
 fn btree_strategy(strategy: i16) -> Strategy {
     match strategy {
-        BT_LESS_STRATEGY => Strategy::Less,
-        BT_LESS_EQUAL_STRATEGY => Strategy::LessEqual,
-        BT_EQUAL_STRATEGY => Strategy::Equal,
-        BT_GREATER_EQUAL_STRATEGY => Strategy::GreaterEqual,
-        BT_GREATER_STRATEGY => Strategy::Greater,
+        BT_LESS_STRATEGY_NUMBER => Strategy::Less,
+        BT_LESS_EQUAL_STRATEGY_NUMBER => Strategy::LessEqual,
+        BT_EQUAL_STRATEGY_NUMBER => Strategy::Equal,
+        BT_GREATER_EQUAL_STRATEGY_NUMBER => Strategy::GreaterEqual,
+        BT_GREATER_STRATEGY_NUMBER => Strategy::Greater,
         other => unreachable!("a btree operator family has no strategy {other}"),
     }
 }

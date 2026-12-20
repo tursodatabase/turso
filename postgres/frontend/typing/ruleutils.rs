@@ -4,7 +4,9 @@
 //! The names that PostgreSQL's expression printer (ruleutils.c) writes for functions,
 //! operators and collations: bare when the search path finds the same row, else qualified.
 
-use crate::functions::lsyscache::quote_qualified_identifier;
+use turso_pg_catalog::PG_CATALOG_NAMESPACE;
+
+use crate::functions::lsyscache::{quote_qualified_identifier, ANYOID};
 use crate::functions::quote::quote_identifier;
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};

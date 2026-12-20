@@ -6,6 +6,10 @@
 use turso_ast::{CoercionForm, CollationId, Expr, SubscriptIndex, TypeId, Typed};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::arrayutils::MAXDIM;
+use crate::functions::lsyscache::{
+    F_ARRAY_SUBSCRIPT_HANDLER, INT2VECTOROID, INT4OID, OIDVECTOROID,
+};
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
 use crate::typing::error::{Error, Result};

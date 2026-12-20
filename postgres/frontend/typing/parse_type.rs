@@ -4,8 +4,10 @@
 //! of literals.
 
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
-use turso_pg_catalog::errcodes;
+use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
+use crate::functions::lsyscache::{BITOID, INT8OID, NUMERICOID, TYPTYPE_PSEUDO, UNKNOWNOID};
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, TypeRow};
 use crate::typing::error::{Error, Result};
 use crate::typing::namespace::{

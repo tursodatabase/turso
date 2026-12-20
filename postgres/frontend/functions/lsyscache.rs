@@ -43,96 +43,96 @@ use crate::functions::session::Session;
 use crate::functions::PgFunction;
 
 // The oids of pg_type rows that ports name (`catalog/pg_type_d.h`).
-pub(super) const BOOLOID: Oid = 16;
+pub(crate) const BOOLOID: Oid = 16;
 const BYTEAOID: Oid = 17;
-const NAMEOID: Oid = 19;
-pub(super) const INT8OID: Oid = 20;
-pub(super) const INT2OID: Oid = 21;
-#[cfg(test)]
-pub(super) const INT2VECTOROID: Oid = 22;
-pub(super) const INT4OID: Oid = 23;
-pub(super) const TEXTOID: Oid = 25;
+pub(crate) const NAMEOID: Oid = 19;
+pub(crate) const INT8OID: Oid = 20;
+pub(crate) const INT2OID: Oid = 21;
+pub(crate) const INT2VECTOROID: Oid = 22;
+pub(crate) const INT4OID: Oid = 23;
+pub(crate) const TEXTOID: Oid = 25;
 pub(super) const OIDOID: Oid = 26;
-#[cfg(test)]
-pub(super) const OIDVECTOROID: Oid = 30;
-pub(super) const JSONOID: Oid = 114;
-pub(super) const FLOAT4OID: Oid = 700;
-pub(super) const FLOAT8OID: Oid = 701;
-const BPCHAROID: Oid = 1042;
-const VARCHAROID: Oid = 1043;
-const TIMEOID: Oid = 1083;
-pub(super) const TIMESTAMPOID: Oid = 1114;
-pub(super) const TIMESTAMPTZOID: Oid = 1184;
-const INTERVALOID: Oid = 1186;
-const TIMETZOID: Oid = 1266;
-const BITOID: Oid = 1560;
-const VARBITOID: Oid = 1562;
-pub(super) const NUMERICOID: Oid = 1700;
-pub(super) const RECORDOID: Oid = 2249;
-pub(super) const CSTRINGOID: Oid = 2275;
-const ANYOID: Oid = 2276;
-pub(super) const ANYARRAYOID: Oid = 2277;
-const ANYELEMENTOID: Oid = 2283;
-pub(super) const RECORDARRAYOID: Oid = 2287;
-const ANYNONARRAYOID: Oid = 2776;
-const ANYENUMOID: Oid = 3500;
-const ANYRANGEOID: Oid = 3831;
-const ANYMULTIRANGEOID: Oid = 4537;
-const ANYCOMPATIBLEMULTIRANGEOID: Oid = 4538;
-const ANYCOMPATIBLEOID: Oid = 5077;
-pub(super) const ANYCOMPATIBLEARRAYOID: Oid = 5078;
-const ANYCOMPATIBLENONARRAYOID: Oid = 5079;
-const ANYCOMPATIBLERANGEOID: Oid = 5080;
+pub(crate) const OIDVECTOROID: Oid = 30;
+pub(crate) const JSONOID: Oid = 114;
+pub(crate) const FLOAT4OID: Oid = 700;
+pub(crate) const FLOAT8OID: Oid = 701;
+pub(crate) const UNKNOWNOID: Oid = 705;
+pub(crate) const BPCHAROID: Oid = 1042;
+pub(crate) const VARCHAROID: Oid = 1043;
+pub(crate) const DATEOID: Oid = 1082;
+pub(crate) const TIMEOID: Oid = 1083;
+pub(crate) const TIMESTAMPOID: Oid = 1114;
+pub(crate) const TIMESTAMPTZOID: Oid = 1184;
+pub(crate) const INTERVALOID: Oid = 1186;
+pub(crate) const TIMETZOID: Oid = 1266;
+pub(crate) const BITOID: Oid = 1560;
+pub(crate) const VARBITOID: Oid = 1562;
+pub(crate) const NUMERICOID: Oid = 1700;
+pub(crate) const RECORDOID: Oid = 2249;
+pub(crate) const CSTRINGOID: Oid = 2275;
+pub(crate) const ANYOID: Oid = 2276;
+pub(crate) const ANYARRAYOID: Oid = 2277;
+pub(crate) const ANYELEMENTOID: Oid = 2283;
+pub(crate) const RECORDARRAYOID: Oid = 2287;
+pub(crate) const ANYNONARRAYOID: Oid = 2776;
+pub(crate) const ANYENUMOID: Oid = 3500;
+pub(crate) const ANYRANGEOID: Oid = 3831;
+pub(crate) const ANYMULTIRANGEOID: Oid = 4537;
+pub(crate) const ANYCOMPATIBLEMULTIRANGEOID: Oid = 4538;
+pub(crate) const ANYCOMPATIBLEOID: Oid = 5077;
+pub(crate) const ANYCOMPATIBLEARRAYOID: Oid = 5078;
+pub(crate) const ANYCOMPATIBLENONARRAYOID: Oid = 5079;
+pub(crate) const ANYCOMPATIBLERANGEOID: Oid = 5080;
 
 // `pg_type.typtype` (`TYPTYPE_*`).
-const TYPTYPE_BASE: char = 'b';
-pub(super) const TYPTYPE_COMPOSITE: char = 'c';
-pub(super) const TYPTYPE_DOMAIN: char = 'd';
-const TYPTYPE_ENUM: char = 'e';
-const TYPTYPE_MULTIRANGE: char = 'm';
-const TYPTYPE_PSEUDO: char = 'p';
-const TYPTYPE_RANGE: char = 'r';
+pub(crate) const TYPTYPE_BASE: char = 'b';
+pub(crate) const TYPTYPE_COMPOSITE: char = 'c';
+pub(crate) const TYPTYPE_DOMAIN: char = 'd';
+pub(crate) const TYPTYPE_ENUM: char = 'e';
+pub(crate) const TYPTYPE_MULTIRANGE: char = 'm';
+pub(crate) const TYPTYPE_PSEUDO: char = 'p';
+pub(crate) const TYPTYPE_RANGE: char = 'r';
 
 /// `pg_type.typstorage` of a type that is never compressed or moved out of
 /// line (`TYPSTORAGE_PLAIN`).
-const TYPSTORAGE_PLAIN: char = 'p';
+pub(crate) const TYPSTORAGE_PLAIN: char = 'p';
 
 // The oids of pg_am rows (`catalog/pg_am_d.h`).
-const BTREE_AM_OID: Oid = 403;
-const HASH_AM_OID: Oid = 405;
+pub(crate) const BTREE_AM_OID: Oid = 403;
+pub(crate) const HASH_AM_OID: Oid = 405;
 
 // The strategy numbers of a B-tree operator class (`access/stratnum.h`).
-const BT_LESS_STRATEGY_NUMBER: i16 = 1;
-const BT_EQUAL_STRATEGY_NUMBER: i16 = 3;
-pub(super) const BT_GREATER_STRATEGY_NUMBER: i16 = 5;
+pub(crate) const BT_LESS_STRATEGY_NUMBER: i16 = 1;
+pub(crate) const BT_EQUAL_STRATEGY_NUMBER: i16 = 3;
+pub(crate) const BT_GREATER_STRATEGY_NUMBER: i16 = 5;
 /// The strategy number of equality in a hash operator class.
-const HT_EQUAL_STRATEGY_NUMBER: i16 = 1;
+pub(crate) const HT_EQUAL_STRATEGY_NUMBER: i16 = 1;
 
 // The support function numbers of a B-tree and of a hash operator class
 // (`access/nbtree.h`, `access/hash.h`).
-pub(super) const BTORDER_PROC: i16 = 1;
-const HASHSTANDARD_PROC: i16 = 1;
+pub(crate) const BTORDER_PROC: i16 = 1;
+pub(crate) const HASHSTANDARD_PROC: i16 = 1;
 const HASHEXTENDED_PROC: i16 = 2;
 
 // The operators and functions that `typcache.c` names
 // (`catalog/pg_operator_d.h`, `utils/fmgroids.h`).
-const ARRAY_EQ_OP: Oid = 1070;
-pub(super) const ARRAY_LT_OP: Oid = 1072;
-pub(super) const ARRAY_GT_OP: Oid = 1073;
-const RECORD_EQ_OP: Oid = 2988;
-const RECORD_LT_OP: Oid = 2990;
-const RECORD_GT_OP: Oid = 2991;
-const F_BTARRAYCMP: Oid = 382;
-const F_BTRECORDCMP: Oid = 2987;
-const F_HASH_ARRAY: Oid = 626;
+pub(crate) const ARRAY_EQ_OP: Oid = 1070;
+pub(crate) const ARRAY_LT_OP: Oid = 1072;
+pub(crate) const ARRAY_GT_OP: Oid = 1073;
+pub(crate) const RECORD_EQ_OP: Oid = 2988;
+pub(crate) const RECORD_LT_OP: Oid = 2990;
+pub(crate) const RECORD_GT_OP: Oid = 2991;
+pub(crate) const F_BTARRAYCMP: Oid = 382;
+pub(crate) const F_BTRECORDCMP: Oid = 2987;
+pub(crate) const F_HASH_ARRAY: Oid = 626;
 const F_HASH_ARRAY_EXTENDED: Oid = 782;
-const F_HASH_RANGE: Oid = 3902;
+pub(crate) const F_HASH_RANGE: Oid = 3902;
 const F_HASH_RANGE_EXTENDED: Oid = 3417;
-const F_HASH_MULTIRANGE: Oid = 4278;
+pub(crate) const F_HASH_MULTIRANGE: Oid = 4278;
 const F_HASH_MULTIRANGE_EXTENDED: Oid = 4279;
-pub(super) const F_HASH_RECORD: Oid = 6192;
+pub(crate) const F_HASH_RECORD: Oid = 6192;
 const F_HASH_RECORD_EXTENDED: Oid = 6193;
-const F_ARRAY_SUBSCRIPT_HANDLER: Oid = 6179;
+pub(crate) const F_ARRAY_SUBSCRIPT_HANDLER: Oid = 6179;
 
 // The flags of [format_type_extended] (`utils/builtins.h`).
 pub(super) const FORMAT_TYPE_TYPEMOD_GIVEN: u16 = 0x01;
@@ -1177,8 +1177,10 @@ mod tests {
             (JSONOID, "json"),
             (FLOAT4OID, "float4"),
             (FLOAT8OID, "float8"),
+            (UNKNOWNOID, "unknown"),
             (BPCHAROID, "bpchar"),
             (VARCHAROID, "varchar"),
+            (DATEOID, "date"),
             (TIMEOID, "time"),
             (TIMESTAMPOID, "timestamp"),
             (TIMESTAMPTZOID, "timestamptz"),

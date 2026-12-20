@@ -6,6 +6,8 @@
 use turso_ast::{CollationId, Expr, FunctionId, OperatorId, OperatorName, TypeId, Typed};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{BOOLOID, UNKNOWNOID};
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow};
 use crate::typing::error::{Error, Result};
 use crate::typing::func::FuncDetailCode;

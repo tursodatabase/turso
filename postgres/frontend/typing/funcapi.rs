@@ -9,6 +9,10 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{
+    CSTRINGOID, INT8OID, RECORDARRAYOID, RECORDOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
+    TYPTYPE_PSEUDO,
+};
 use crate::typing::catalog::{Oid, ProcRow};
 use crate::typing::error::{Error, Result};
 use crate::typing::nodes::{as_typed, dialect_type};

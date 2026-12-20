@@ -3,6 +3,10 @@
 
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{
+    ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLERANGEOID, ANYMULTIRANGEOID, ANYRANGEOID, RECORDOID,
+    TYPTYPE_PSEUDO,
+};
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;

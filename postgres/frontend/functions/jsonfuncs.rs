@@ -52,7 +52,7 @@ use crate::functions::jsonb::{
 use crate::functions::lsyscache::{
     get_base_type, get_type_input_info, get_type_io_data, get_typtype, type_is_array,
     type_is_rowtype, FmgrInfo, IOFuncSelector, ANYARRAYOID, ANYCOMPATIBLEARRAYOID, BOOLOID,
-    FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID, RECORDARRAYOID,
+    DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID, RECORDARRAYOID,
     RECORDOID, TIMESTAMPOID, TIMESTAMPTZOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
@@ -2734,9 +2734,8 @@ pub(super) enum JsonTypeCategory {
     Other,
 }
 
-/// The pg_type rows that [json_categorize_type] names and that
+/// The pg_type row that [json_categorize_type] names and that
 /// `lsyscache.rs` does not have.
-const DATEOID: Oid = 1082;
 const JSONBOID: Oid = 3802;
 
 /// The pg_proc rows that [json_categorize_type] names.

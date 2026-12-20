@@ -623,7 +623,7 @@ fn parse_name_and_arg_types(
 }
 
 /// `FUNC_MAX_ARGS`: the most arguments that a function can have.
-const FUNC_MAX_ARGS: usize = 100;
+pub(crate) const FUNC_MAX_ARGS: usize = 100;
 
 /// `parseDashOrOid`: for `-`, `InvalidOid`; for a text of only digits, the
 /// oid that `oidin` reads, or its soft error. None for another text.

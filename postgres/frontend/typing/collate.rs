@@ -8,6 +8,8 @@
 use turso_ast::{CoercionForm, CollationId, Expr, Operator, SubqueryType, Typed, UnaryOperator};
 use turso_pg_catalog::errcodes;
 
+use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
 use crate::typing::namespace::get_collation_name;

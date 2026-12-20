@@ -10,7 +10,11 @@ use turso_ast::{
 };
 use turso_pg_catalog::errcodes;
 
+use crate::functions::lsyscache::{ANYOID, RECORDOID, TEXTOID, UNKNOWNOID};
+use crate::functions::regproc::FUNC_MAX_ARGS;
+use crate::functions::ruleutils::{PROKIND_AGGREGATE, PROKIND_PROCEDURE};
 use crate::functions::session::split_constant_list;
+use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::{CoercionContext, CoercionPath};
 use crate::typing::error::{Error, Result};
