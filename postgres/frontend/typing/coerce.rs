@@ -7,10 +7,12 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    ANYARRAYOID, ANYCOMPATIBLEARRAYOID, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID,
-    ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID, ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID,
-    ANYNONARRAYOID, ANYOID, ANYRANGEOID, BOOLOID, INT2VECTOROID, INT4OID, INTERVALOID,
-    OIDVECTOROID, RECORDARRAYOID, RECORDOID, TEXTOID, UNKNOWNOID,
+    format_type_be, get_array_type, get_base_type, get_base_type_and_typmod, get_element_type,
+    get_multirange_range, get_range_subtype, type_is_enum, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
+    ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID, ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID,
+    ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID, ANYNONARRAYOID, ANYOID, ANYRANGEOID, BOOLOID,
+    INT2VECTOROID, INT4OID, INTERVALOID, OIDVECTOROID, RECORDARRAYOID, RECORDOID, TEXTOID,
+    UNKNOWNOID,
 };
 use crate::functions::ruleutils::PROKIND_FUNCTION;
 use crate::functions::INVALID_OID;
@@ -165,7 +167,7 @@ impl ParseState<'_> {
         ) && input_type_id != UNKNOWNOID
         {
             // Pass a domain over array, enum or range as its base type, which the function knows.
-            let base_type_id = self.get_base_type(input_type_id)?;
+            let base_type_id = get_base_type(self, input_type_id)?;
             if base_type_id != input_type_id {
                 return Ok(typed(Typed::Relabel {
                     arg: node,
@@ -220,8 +222,8 @@ impl ParseState<'_> {
         }
         let pathtype = self.find_coercion_pathway(target_type_id, input_type_id, ccontext)?;
         if pathtype != CoercionPath::None {
-            let mut base_type_mod = target_type_mod;
-            let base_type_id = self.get_base_type_and_typmod(target_type_id, &mut base_type_mod)?;
+            let (base_type_id, base_type_mod) =
+                get_base_type_and_typmod(self, target_type_id, target_type_mod)?;
             if pathtype != CoercionPath::RelabelType {
                 let result = self.build_coercion_expression(
                     node,
@@ -263,7 +265,7 @@ impl ParseState<'_> {
             // types from pg_attribute. The typer has no pg_attribute lookup.
             return Err(Report::unsupported(format!(
                 "cast of a row to composite type {} is not supported",
-                self.format_type_be(target_type_id)?
+                format_type_be(self, target_type_id)?
             ))
             .into());
         }
@@ -296,8 +298,8 @@ impl ParseState<'_> {
             unreachable!("the caller checked that the node is a Const");
         };
         // Use the base type's input function, not domain_in, so domain checks run at run time.
-        let mut base_type_mod = target_type_mod;
-        let base_type_id = self.get_base_type_and_typmod(target_type_id, &mut base_type_mod)?;
+        let (base_type_id, base_type_mod) =
+            get_base_type_and_typmod(self, target_type_id, target_type_mod)?;
         // Input functions get no typmod, and the caller applies the length conversion.
         // Only interval needs the typmod to read its input.
         let input_type_mod = if base_type_id == INTERVALOID {
@@ -461,10 +463,12 @@ impl ParseState<'_> {
                 }))
             }
             CoercionPath::ArrayCoerce => {
-                let mut source_base_type_mod = self.expr_typmod(&node)?;
-                let source_base_type_id = self
-                    .get_base_type_and_typmod(self.expr_type(&node)?, &mut source_base_type_mod)?;
-                let source_element_type = self.get_element_type(source_base_type_id);
+                let (source_base_type_id, source_base_type_mod) = get_base_type_and_typmod(
+                    self,
+                    self.expr_type(&node)?,
+                    self.expr_typmod(&node)?,
+                )?;
+                let source_element_type = get_element_type(self, source_base_type_id)?;
                 assert!(
                     oid_is_valid(source_element_type),
                     "an array conversion starts from an array type"
@@ -473,7 +477,7 @@ impl ParseState<'_> {
                     ty: dialect_type(source_element_type, source_base_type_mod),
                     collation: CollationId::NONE,
                 });
-                let target_element_type = self.get_element_type(target_type_id);
+                let target_element_type = get_element_type(self, target_type_id)?;
                 assert!(
                     oid_is_valid(target_element_type),
                     "an array conversion ends at an array type"
@@ -540,7 +544,7 @@ impl ParseState<'_> {
                         errcodes::ERRCODE_DATATYPE_MISMATCH,
                         format!(
                             "argument of {construct_name} must be type boolean, not type {}",
-                            self.format_type_be(input_type_id)?
+                            format_type_be(self, input_type_id)?
                         ),
                     )
                     .into())
@@ -583,8 +587,8 @@ impl ParseState<'_> {
                         errcodes::ERRCODE_DATATYPE_MISMATCH,
                         format!(
                             "argument of {construct_name} must be type {}, not type {}",
-                            self.format_type_be(target_type_id)?,
-                            self.format_type_be(input_type_id)?
+                            format_type_be(self, target_type_id)?,
+                            format_type_be(self, input_type_id)?
                         ),
                     )
                     .into())
@@ -640,8 +644,8 @@ impl ParseState<'_> {
                 errcodes::ERRCODE_CANNOT_COERCE,
                 format!(
                     "{context} could not convert type {} to {}",
-                    self.format_type_be(input_type_id)?,
-                    self.format_type_be(target_type_id)?
+                    format_type_be(self, input_type_id)?,
+                    format_type_be(self, target_type_id)?
                 ),
             )
             .into())
@@ -748,10 +752,10 @@ impl TyperState {
         if ptype != UNKNOWNOID && types.iter().all(|ntype| *ntype == ptype) {
             return Ok(ptype);
         }
-        ptype = self.get_base_type(ptype)?;
+        ptype = get_base_type(self, ptype)?;
         let (mut pcategory, mut pispreferred) = self.get_type_category_preferred(ptype)?;
         for &ntype in &types[1..] {
-            let ntype = self.get_base_type(ntype)?;
+            let ntype = get_base_type(self, ntype)?;
             if ntype == UNKNOWNOID || ntype == ptype {
                 continue;
             }
@@ -765,13 +769,13 @@ impl TyperState {
                     CategoryMismatch::NoType => return Ok(INVALID_OID),
                     CategoryMismatch::Construct(context) => format!(
                         "{context} types {} and {} cannot be matched",
-                        self.format_type_be(ptype)?,
-                        self.format_type_be(ntype)?
+                        format_type_be(self, ptype)?,
+                        format_type_be(self, ntype)?
                     ),
                     CategoryMismatch::Arguments => format!(
                         "argument types {} and {} cannot be matched",
-                        self.format_type_be(ptype)?,
-                        self.format_type_be(ntype)?
+                        format_type_be(self, ptype)?,
+                        format_type_be(self, ntype)?
                     ),
                 };
                 return Err(Report::new(errcodes::ERRCODE_DATATYPE_MISMATCH, message).into());
@@ -843,7 +847,7 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(array_typeid) && actual_type != array_typeid {
                         return Ok(false);
                     }
@@ -853,7 +857,7 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(range_typeid) && actual_type != range_typeid {
                         return Ok(false);
                     }
@@ -863,7 +867,7 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(multirange_typeid) && actual_type != multirange_typeid {
                         return Ok(false);
                     }
@@ -882,8 +886,8 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
-                    let elem_type = self.get_element_type(actual_type);
+                    actual_type = get_base_type(self, actual_type)?;
+                    let elem_type = get_element_type(self, actual_type)?;
                     if !oid_is_valid(elem_type) {
                         return Ok(false);
                     }
@@ -893,14 +897,14 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(anycompatible_range_typeid) {
                         if anycompatible_range_typeid != actual_type {
                             return Ok(false);
                         }
                     } else {
                         anycompatible_range_typeid = actual_type;
-                        anycompatible_range_typelem = self.get_range_subtype(actual_type);
+                        anycompatible_range_typelem = get_range_subtype(self, actual_type)?;
                         if !oid_is_valid(anycompatible_range_typelem) {
                             return Ok(false);
                         }
@@ -911,14 +915,14 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(anycompatible_multirange_typeid) {
                         if anycompatible_multirange_typeid != actual_type {
                             return Ok(false);
                         }
                     } else {
                         anycompatible_multirange_typeid = actual_type;
-                        anycompatible_multirange_typelem = self.get_multirange_range(actual_type);
+                        anycompatible_multirange_typelem = get_multirange_range(self, actual_type)?;
                         if !oid_is_valid(anycompatible_multirange_typelem) {
                             return Ok(false);
                         }
@@ -932,7 +936,7 @@ impl TyperState {
             if array_typeid == ANYARRAYOID {
                 // A pg_statistic column of type anyarray. Nothing constrains its element type.
             } else {
-                let array_typelem = self.get_element_type(array_typeid);
+                let array_typelem = get_element_type(self, array_typeid)?;
                 if !oid_is_valid(array_typelem) {
                     return Ok(false);
                 }
@@ -945,13 +949,13 @@ impl TyperState {
         }
 
         if oid_is_valid(multirange_typeid) {
-            let multirange_typelem = self.get_multirange_range(multirange_typeid);
+            let multirange_typelem = get_multirange_range(self, multirange_typeid)?;
             if !oid_is_valid(multirange_typelem) {
                 return Ok(false);
             }
             if !oid_is_valid(range_typeid) {
                 range_typeid = multirange_typelem;
-                if !oid_is_valid(self.get_range_subtype(multirange_typelem)) {
+                if !oid_is_valid(get_range_subtype(self, multirange_typelem)?) {
                     return Ok(false);
                 }
             } else if multirange_typelem != range_typeid {
@@ -960,7 +964,7 @@ impl TyperState {
         }
 
         if oid_is_valid(range_typeid) {
-            let range_typelem = self.get_range_subtype(range_typeid);
+            let range_typelem = get_range_subtype(self, range_typeid)?;
             if !oid_is_valid(range_typelem) {
                 return Ok(false);
             }
@@ -971,10 +975,10 @@ impl TyperState {
             }
         }
 
-        if have_anynonarray && self.type_is_array_domain(elem_typeid) {
+        if have_anynonarray && self.type_is_array_domain(elem_typeid)? {
             return Ok(false);
         }
-        if have_anyenum && !self.type_is_enum(elem_typeid) {
+        if have_anyenum && !type_is_enum(self, elem_typeid)? {
             return Ok(false);
         }
 
@@ -985,7 +989,7 @@ impl TyperState {
                 }
             } else {
                 anycompatible_range_typeid = anycompatible_multirange_typelem;
-                anycompatible_range_typelem = self.get_range_subtype(anycompatible_range_typeid);
+                anycompatible_range_typelem = get_range_subtype(self, anycompatible_range_typeid)?;
                 if !oid_is_valid(anycompatible_range_typelem) {
                     return Ok(false);
                 }
@@ -1002,7 +1006,7 @@ impl TyperState {
             if !self.verify_common_type(anycompatible_typeid, &anycompatible_actual_types)? {
                 return Ok(false);
             }
-            if have_anycompatible_nonarray && self.type_is_array_domain(anycompatible_typeid) {
+            if have_anycompatible_nonarray && self.type_is_array_domain(anycompatible_typeid)? {
                 return Ok(false);
             }
             // A range's subtype cannot be converted, so the common type must equal it.
@@ -1031,8 +1035,8 @@ impl TyperState {
                 report(format!("arguments declared \"{name}\" are not all alike"))
                     .detail(format!(
                         "{} versus {}",
-                        self.format_type_be(first)?,
-                        self.format_type_be(second)?
+                        format_type_be(self, first)?,
+                        format_type_be(self, second)?
                     ))
                     .into(),
             )
@@ -1044,8 +1048,8 @@ impl TyperState {
                 ))
                 .detail(format!(
                     "{} versus {}",
-                    self.format_type_be(first)?,
-                    self.format_type_be(second)?
+                    format_type_be(self, first)?,
+                    format_type_be(self, second)?
                 ))
                 .into())
             };
@@ -1102,7 +1106,7 @@ impl TyperState {
                         have_poly_unknowns = true;
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(array_typeid) && actual_type != array_typeid {
                         return Err(not_all_alike("anyarray", array_typeid, actual_type)?);
                     }
@@ -1114,7 +1118,7 @@ impl TyperState {
                         have_poly_unknowns = true;
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(range_typeid) && actual_type != range_typeid {
                         return Err(not_all_alike("anyrange", range_typeid, actual_type)?);
                     }
@@ -1127,7 +1131,7 @@ impl TyperState {
                         have_poly_unknowns = true;
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(multirange_typeid) && actual_type != multirange_typeid {
                         return Err(not_all_alike(
                             "anymultirange",
@@ -1153,12 +1157,12 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
-                    let anycompatible_elem_type = self.get_element_type(actual_type);
+                    actual_type = get_base_type(self, actual_type)?;
+                    let anycompatible_elem_type = get_element_type(self, actual_type)?;
                     if !oid_is_valid(anycompatible_elem_type) {
                         return Err(mismatch(format!(
                             "argument declared anycompatiblearray is not an array but type {}",
-                            self.format_type_be(actual_type)?
+                            format_type_be(self, actual_type)?
                         )));
                     }
                     anycompatible_actual_types.push(anycompatible_elem_type);
@@ -1169,7 +1173,7 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(anycompatible_range_typeid) {
                         if anycompatible_range_typeid != actual_type {
                             return Err(not_all_alike(
@@ -1180,11 +1184,11 @@ impl TyperState {
                         }
                     } else {
                         anycompatible_range_typeid = actual_type;
-                        anycompatible_range_typelem = self.get_range_subtype(actual_type);
+                        anycompatible_range_typelem = get_range_subtype(self, actual_type)?;
                         if !oid_is_valid(anycompatible_range_typelem) {
                             return Err(mismatch(format!(
                                 "argument declared anycompatiblerange is not a range type but type {}",
-                                self.format_type_be(actual_type)?
+                                format_type_be(self, actual_type)?
                             )));
                         }
                         anycompatible_actual_types.push(anycompatible_range_typelem);
@@ -1196,7 +1200,7 @@ impl TyperState {
                     if actual_type == UNKNOWNOID {
                         continue;
                     }
-                    actual_type = self.get_base_type(actual_type)?;
+                    actual_type = get_base_type(self, actual_type)?;
                     if oid_is_valid(anycompatible_multirange_typeid) {
                         if anycompatible_multirange_typeid != actual_type {
                             return Err(not_all_alike(
@@ -1207,11 +1211,11 @@ impl TyperState {
                         }
                     } else {
                         anycompatible_multirange_typeid = actual_type;
-                        anycompatible_multirange_typelem = self.get_multirange_range(actual_type);
+                        anycompatible_multirange_typelem = get_multirange_range(self, actual_type)?;
                         if !oid_is_valid(anycompatible_multirange_typelem) {
                             return Err(mismatch(format!(
                                 "argument declared anycompatiblemultirange is not a multirange type but type {}",
-                                self.format_type_be(actual_type)?
+                                format_type_be(self, actual_type)?
                             )));
                         }
                     }
@@ -1238,11 +1242,11 @@ impl TyperState {
                     }
                     ANYELEMENTOID
                 } else {
-                    let array_typelem = self.get_element_type(array_typeid);
+                    let array_typelem = get_element_type(self, array_typeid)?;
                     if !oid_is_valid(array_typelem) {
                         return Err(mismatch(format!(
                             "argument declared anyarray is not an array but type {}",
-                            self.format_type_be(array_typeid)?
+                            format_type_be(self, array_typeid)?
                         )));
                     }
                     array_typelem
@@ -1260,11 +1264,11 @@ impl TyperState {
             }
 
             if oid_is_valid(multirange_typeid) {
-                let multirange_typelem = self.get_multirange_range(multirange_typeid);
+                let multirange_typelem = get_multirange_range(self, multirange_typeid)?;
                 if !oid_is_valid(multirange_typelem) {
                     return Err(mismatch(format!(
                         "argument declared anymultirange is not a multirange type but type {}",
-                        self.format_type_be(multirange_typeid)?
+                        format_type_be(self, multirange_typeid)?
                     )));
                 }
                 if !oid_is_valid(range_typeid) {
@@ -1282,11 +1286,11 @@ impl TyperState {
             }
 
             if oid_is_valid(range_typeid) {
-                let range_typelem = self.get_range_subtype(range_typeid);
+                let range_typelem = get_range_subtype(self, range_typeid)?;
                 if !oid_is_valid(range_typelem) {
                     return Err(mismatch(format!(
                         "argument declared anyrange is not a range type but type {}",
-                        self.format_type_be(range_typeid)?
+                        format_type_be(self, range_typeid)?
                     )));
                 }
                 if !oid_is_valid(elem_typeid) {
@@ -1309,17 +1313,17 @@ impl TyperState {
             }
             if have_anynonarray
                 && elem_typeid != ANYELEMENTOID
-                && self.type_is_array_domain(elem_typeid)
+                && self.type_is_array_domain(elem_typeid)?
             {
                 return Err(mismatch(format!(
                     "type matched to anynonarray is an array type: {}",
-                    self.format_type_be(elem_typeid)?
+                    format_type_be(self, elem_typeid)?
                 )));
             }
-            if have_anyenum && elem_typeid != ANYELEMENTOID && !self.type_is_enum(elem_typeid) {
+            if have_anyenum && elem_typeid != ANYELEMENTOID && !type_is_enum(self, elem_typeid)? {
                 return Err(mismatch(format!(
                     "type matched to anyenum is not an enum type: {}",
-                    self.format_type_be(elem_typeid)?
+                    format_type_be(self, elem_typeid)?
                 )));
             }
         }
@@ -1338,11 +1342,11 @@ impl TyperState {
                 } else {
                     anycompatible_range_typeid = anycompatible_multirange_typelem;
                     anycompatible_range_typelem =
-                        self.get_range_subtype(anycompatible_range_typeid);
+                        get_range_subtype(self, anycompatible_range_typeid)?;
                     if !oid_is_valid(anycompatible_range_typelem) {
                         return Err(mismatch(format!(
                             "argument declared anycompatiblemultirange is not a multirange type but type {}",
-                            self.format_type_be(anycompatible_multirange_typeid)?
+                            format_type_be(self, anycompatible_multirange_typeid)?
                         )));
                     }
                     have_anycompatible_range = true;
@@ -1363,7 +1367,7 @@ impl TyperState {
                     ));
                 }
                 if have_anycompatible_array {
-                    anycompatible_array_typeid = self.get_array_type(anycompatible_typeid);
+                    anycompatible_array_typeid = get_array_type(self, anycompatible_typeid)?;
                     if !oid_is_valid(anycompatible_array_typeid) {
                         return Err(self.no_array_type(anycompatible_typeid)?);
                     }
@@ -1376,8 +1380,8 @@ impl TyperState {
                     if anycompatible_range_typelem != anycompatible_typeid {
                         return Err(mismatch(format!(
                             "anycompatiblerange type {} does not match anycompatible type {}",
-                            self.format_type_be(anycompatible_range_typeid)?,
-                            self.format_type_be(anycompatible_typeid)?
+                            format_type_be(self, anycompatible_range_typeid)?,
+                            format_type_be(self, anycompatible_typeid)?
                         )));
                     }
                 }
@@ -1388,15 +1392,15 @@ impl TyperState {
                     if anycompatible_range_typelem != anycompatible_typeid {
                         return Err(mismatch(format!(
                             "anycompatiblemultirange type {} does not match anycompatible type {}",
-                            self.format_type_be(anycompatible_multirange_typeid)?,
-                            self.format_type_be(anycompatible_typeid)?
+                            format_type_be(self, anycompatible_multirange_typeid)?,
+                            format_type_be(self, anycompatible_typeid)?
                         )));
                     }
                 }
-                if have_anycompatible_nonarray && self.type_is_array_domain(anycompatible_typeid) {
+                if have_anycompatible_nonarray && self.type_is_array_domain(anycompatible_typeid)? {
                     return Err(mismatch(format!(
                         "type matched to anycompatiblenonarray is an array type: {}",
-                        self.format_type_be(anycompatible_typeid)?
+                        format_type_be(self, anycompatible_typeid)?
                     )));
                 }
             } else {
@@ -1431,7 +1435,7 @@ impl TyperState {
                     ANYELEMENTOID | ANYNONARRAYOID | ANYENUMOID => *decl_type = elem_typeid,
                     ANYARRAYOID => {
                         if !oid_is_valid(array_typeid) {
-                            array_typeid = self.get_array_type(elem_typeid);
+                            array_typeid = get_array_type(self, elem_typeid)?;
                             if !oid_is_valid(array_typeid) {
                                 return Err(self.no_array_type(elem_typeid)?);
                             }
@@ -1459,7 +1463,7 @@ impl TyperState {
             ANYELEMENTOID | ANYNONARRAYOID | ANYENUMOID => Ok(elem_typeid),
             ANYARRAYOID => {
                 if !oid_is_valid(array_typeid) {
-                    array_typeid = self.get_array_type(elem_typeid);
+                    array_typeid = get_array_type(self, elem_typeid)?;
                     if !oid_is_valid(array_typeid) {
                         return Err(self.no_array_type(elem_typeid)?);
                     }
@@ -1524,54 +1528,6 @@ impl TyperState {
         Ok(typcategory)
     }
 
-    /// Port of `IsPreferredType`.
-    pub(super) fn is_preferred_type(&self, category: char, typid: Oid) -> Result<bool> {
-        let (typcategory, typispreferred) = self.get_type_category_preferred(typid)?;
-        Ok((category == typcategory || category == TYPCATEGORY_INVALID) && typispreferred)
-    }
-
-    /// Port of `IsBinaryCoercible`: true when no conversion runs. Example: varchar to text.
-    pub(super) fn is_binary_coercible(&self, srctype: Oid, targettype: Oid) -> Result<bool> {
-        Ok(self.is_binary_coercible_with_cast(srctype, targettype)?.0)
-    }
-
-    /// Port of `IsBinaryCoercibleWithCast`. Also returns the pg_cast row's oid, or 0.
-    fn is_binary_coercible_with_cast(&self, srctype: Oid, targettype: Oid) -> Result<(bool, Oid)> {
-        if srctype == targettype {
-            return Ok((true, INVALID_OID));
-        }
-        if matches!(targettype, ANYOID | ANYELEMENTOID | ANYCOMPATIBLEOID) {
-            return Ok((true, INVALID_OID));
-        }
-        let srctype = if oid_is_valid(srctype) {
-            self.get_base_type(srctype)?
-        } else {
-            srctype
-        };
-        if srctype == targettype {
-            return Ok((true, INVALID_OID));
-        }
-        let accepted = match targettype {
-            ANYARRAYOID | ANYCOMPATIBLEARRAYOID => self.type_is_array(srctype),
-            ANYNONARRAYOID | ANYCOMPATIBLENONARRAYOID => !self.type_is_array(srctype),
-            ANYENUMOID => self.type_is_enum(srctype),
-            ANYRANGEOID | ANYCOMPATIBLERANGEOID => self.type_is_range(srctype),
-            ANYMULTIRANGEOID | ANYCOMPATIBLEMULTIRANGEOID => self.type_is_multirange(srctype),
-            RECORDOID => self.is_complex(srctype)?,
-            RECORDARRAYOID => self.is_complex_array(srctype)?,
-            _ => false,
-        };
-        if accepted {
-            return Ok((true, INVALID_OID));
-        }
-        Ok(match self.catalog.cast(srctype, targettype) {
-            Some(cast_form) if cast_form.castmethod == 'b' && cast_form.castcontext == 'i' => {
-                (true, cast_form.oid)
-            }
-            _ => (false, INVALID_OID),
-        })
-    }
-
     /// Port of `find_coercion_pathway`: returns how to convert the source type to the target.
     pub(super) fn find_coercion_pathway(
         &self,
@@ -1580,12 +1536,12 @@ impl TyperState {
         ccontext: CoercionContext,
     ) -> Result<CoercionPath> {
         let source_type_id = if oid_is_valid(source_type_id) {
-            self.get_base_type(source_type_id)?
+            get_base_type(self, source_type_id)?
         } else {
             source_type_id
         };
         let target_type_id = if oid_is_valid(target_type_id) {
-            self.get_base_type(target_type_id)?
+            get_base_type(self, target_type_id)?
         } else {
             target_type_id
         };
@@ -1613,8 +1569,8 @@ impl TyperState {
             // No pg_cast row: an array converts when its elements do. int2vector and oidvector
             // have fixed bounds that an array conversion would break.
             if target_type_id != OIDVECTOROID && target_type_id != INT2VECTOROID {
-                let target_elem = self.get_element_type(target_type_id);
-                let source_elem = self.get_element_type(source_type_id);
+                let target_elem = get_element_type(self, target_type_id)?;
+                let source_elem = get_element_type(self, source_type_id)?;
                 if oid_is_valid(target_elem)
                     && oid_is_valid(source_elem)
                     && self.find_coercion_pathway(target_elem, source_elem, ccontext)?
@@ -1660,7 +1616,7 @@ impl TyperState {
 
     /// Port of `is_complex_array`.
     fn is_complex_array(&self, typid: Oid) -> Result<bool> {
-        let elemtype = self.get_element_type(typid);
+        let elemtype = get_element_type(self, typid)?;
         Ok(oid_is_valid(elemtype) && self.is_complex(elemtype)?)
     }
 }

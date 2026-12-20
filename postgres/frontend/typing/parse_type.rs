@@ -7,7 +7,10 @@ use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueT
 use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
 use crate::functions::error::Report;
-use crate::functions::lsyscache::{BITOID, INT8OID, NUMERICOID, TYPTYPE_PSEUDO, UNKNOWNOID};
+use crate::functions::lsyscache::{
+    format_type_be, get_array_type, get_element_type, get_typtype, BITOID, INT8OID, NUMERICOID,
+    TYPTYPE_PSEUDO, UNKNOWNOID,
+};
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, TypeRow};
 use crate::typing::namespace::{
@@ -47,7 +50,7 @@ impl TyperState {
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "collations are not supported by type {}",
-                    self.format_type_be(type_oid)?
+                    format_type_be(self, type_oid)?
                 ),
             )
             .into());
@@ -71,10 +74,10 @@ impl TyperState {
         self.check_attribute_type(column, typid)?;
         // int2vector and oidvector are true arrays, but `int2[]` reads back as _int2,
         // so they keep their own names.
-        let element = self.get_element_type(typid);
+        let element = get_element_type(self, typid)?;
         let (base, array_dimensions) = match element {
             INVALID_OID => (typid, 0),
-            element if self.get_array_type(element) == typid => (element, 1),
+            element if get_array_type(self, element)? == typid => (element, 1),
             _ => (typid, 0),
         };
         let row = self.type_row(base)?;
@@ -83,7 +86,7 @@ impl TyperState {
             // search path. Writing the schema in `ast::Type::namespace` replaces this refusal.
             return Err(Report::unsupported(format!(
                 "CREATE TABLE AS of a column of type {}, which is not in pg_catalog, is not supported",
-                self.format_type_be(typid)?
+                format_type_be(self, typid)?
             )).into());
         }
         let size = match typmod {
@@ -123,12 +126,12 @@ impl TyperState {
 
     /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
     fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
-        if self.get_typtype(typid) == TYPTYPE_PSEUDO {
+        if get_typtype(self, typid)? == TYPTYPE_PSEUDO {
             return Err(Report::new(
                 errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
                 format!(
                     "column \"{column}\" has pseudo-type {}",
-                    self.format_type_be(typid)?
+                    format_type_be(self, typid)?
                 ),
             )
             .into());
@@ -326,7 +329,7 @@ impl TyperState {
         type_name: &ast::Type,
     ) -> Result<Option<(TypeRow, i32)>> {
         if type_name.array_dimensions > 0 {
-            typoid = self.get_array_type(typoid);
+            typoid = get_array_type(self, typoid)?;
         }
         if !oid_is_valid(typoid) {
             return Ok(None);

@@ -14,8 +14,8 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    BOOLOID, INT8OID, TEXTOID, TYPTYPE_BASE, TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE,
-    TYPTYPE_RANGE, UNKNOWNOID,
+    format_type_be, get_typtype, type_is_rowtype, BOOLOID, INT8OID, TEXTOID, TYPTYPE_BASE,
+    TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE, TYPTYPE_RANGE, UNKNOWNOID,
 };
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
 use crate::functions::INVALID_OID;
@@ -150,8 +150,8 @@ impl StatementTyperState {
                 format!(
                     "column \"{}\" is of type {} but {what} is of type {}",
                     target.column,
-                    parse.format_type_be(attrtype)?,
-                    parse.format_type_be(type_id)?
+                    format_type_be(&parse, attrtype)?,
+                    format_type_be(&parse, type_id)?
                 ),
             )
             .hint("You will need to rewrite or cast the expression.")
@@ -191,20 +191,20 @@ impl StatementTyperState {
             if restype != VOIDOID {
                 return Err(Report::unsupported(format!(
                     "a call of a function that returns void, whose body is of type {}, is not supported",
-                    parse.format_type_be(restype)?
+                    format_type_be(&parse, restype)?
                 )).into());
             }
             return Ok(());
         }
         if !matches!(
-            parse.get_typtype(rettype),
+            get_typtype(&parse, rettype)?,
             TYPTYPE_BASE | TYPTYPE_DOMAIN | TYPTYPE_ENUM | TYPTYPE_RANGE | TYPTYPE_MULTIRANGE
         ) {
             // FIXME(pg-composite): a row result needs each column converted, and PostgreSQL
             // does not inline it.
             return Err(Report::unsupported(format!(
                 "a call of an SQL function that returns type {} is not supported",
-                parse.format_type_be(rettype)?
+                format_type_be(&parse, rettype)?
             ))
             .into());
         }
@@ -222,12 +222,12 @@ impl StatementTyperState {
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 format!(
                     "return type mismatch in function declared to return {}",
-                    parse.format_type_be(rettype)?
+                    format_type_be(&parse, rettype)?
                 ),
             )
             .detail(format!(
                 "Actual return type is {}.",
-                parse.format_type_be(restype)?
+                format_type_be(&parse, restype)?
             ))
             .into());
         };
@@ -257,7 +257,7 @@ impl StatementTyperState {
         }
         let mut condition = None;
         for (position, ty) in parameters.iter().enumerate() {
-            if parse.type_is_rowtype(ty.id.0)? {
+            if type_is_rowtype(&parse, ty.id.0)? {
                 // FIXME(pg-composite): a row of all NULLs is not a NULL argument, but
                 // `IS NOT NULL` tests each field. A test of the row value itself replaces this.
                 return Err(Report::unsupported(

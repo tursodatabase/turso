@@ -11,8 +11,8 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    CSTRINGOID, INT8OID, RECORDARRAYOID, RECORDOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
-    TYPTYPE_PSEUDO,
+    format_type_be, get_typtype, type_is_rowtype, CSTRINGOID, INT8OID, RECORDARRAYOID, RECORDOID,
+    TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN, TYPTYPE_PSEUDO,
 };
 use crate::typing::catalog::{Oid, ProcRow};
 use crate::typing::nodes::{as_typed, dialect_type};
@@ -118,7 +118,7 @@ impl StatementTyperState {
                     errcodes::ERRCODE_DATATYPE_MISMATCH,
                     format!(
                         "function \"{funcname}\" in FROM has unsupported return type {}",
-                        self.typer.format_type_be(result.ty.id.0)?
+                        format_type_be(&self.typer, result.ty.id.0)?
                     ),
                 )
                 .into());
@@ -169,7 +169,7 @@ impl StatementTyperState {
         if let Some(out) = self.build_function_result_tupdesc(procform)? {
             return Ok(TypeFuncClass::Composite(out));
         }
-        Ok(match self.typer.get_typtype(rettype) {
+        Ok(match get_typtype(&self.typer, rettype)? {
             TYPTYPE_COMPOSITE => {
                 // FIXME(pg-composite): needs pg_attribute. No catalog function returns a named
                 // composite type.
@@ -178,7 +178,7 @@ impl StatementTyperState {
                 )
                 .into());
             }
-            TYPTYPE_DOMAIN if self.typer.type_is_rowtype(rettype)? => {
+            TYPTYPE_DOMAIN if type_is_rowtype(&self.typer, rettype)? => {
                 return Err(Report::unsupported(
                     "a function in FROM that returns a domain over a composite type is not supported",
                 ).into());
@@ -276,7 +276,7 @@ impl StatementTyperState {
         }
         for (name, value_type) in &columns {
             let type_oid = value_type.ty.id.0;
-            if self.typer.get_typtype(type_oid) == TYPTYPE_PSEUDO
+            if get_typtype(&self.typer, type_oid)? == TYPTYPE_PSEUDO
                 && type_oid != RECORDOID
                 && type_oid != RECORDARRAYOID
             {
@@ -284,7 +284,7 @@ impl StatementTyperState {
                     errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
                     format!(
                         "column \"{name}\" has pseudo-type {}",
-                        self.typer.format_type_be(type_oid)?
+                        format_type_be(&self.typer, type_oid)?
                     ),
                 )
                 .into());

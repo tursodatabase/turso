@@ -6,6 +6,7 @@
 //! path. [StatementTyperState] adds one statement's parameter types. [ParseState] is
 //! PostgreSQL's `ParseState` with the hooks of parse_param.c.
 
+use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -13,9 +14,9 @@ use turso_ast::{CollationId, ColumnTypes, Expr, Parameter, ParameterKind, Typed}
 use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
-use crate::functions::lsyscache::UNKNOWNOID;
+use crate::functions::lsyscache::{format_type_be, TypeLookup, UNKNOWNOID};
 use crate::functions::INVALID_OID;
-use crate::typing::catalog::{Catalog, Oid};
+use crate::typing::catalog::{Catalog, Oid, TypeRow};
 use crate::typing::env::Environment;
 use crate::typing::namespace::SearchPath;
 use crate::typing::nodes::{self, dialect_type, typed};
@@ -45,17 +46,27 @@ impl TyperState {
         }
     }
 
-    /// Port of `TypeIsVisible`.
-    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
-        crate::typing::namespace::type_is_visible(&*self.catalog, &self.path, typid)
-    }
-
     /// Returns the typer for one statement.
     pub(super) fn statement(&self) -> StatementTyperState {
         StatementTyperState {
             typer: self.clone(),
             params: Params { types: Vec::new() },
         }
+    }
+}
+
+impl TypeLookup for TyperState {
+    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
+        Ok(self.catalog.type_by_oid(typid))
+    }
+
+    /// Port of `TypeIsVisible`.
+    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
+        crate::typing::namespace::type_is_visible(&*self.catalog, &self.path, typid)
+    }
+
+    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>> {
+        Ok(self.catalog.namespace_name(nspid).map(Cow::into_owned))
     }
 }
 
@@ -90,6 +101,9 @@ pub(super) struct ParseState<'p> {
     pub(super) params: &'p mut Params,
     pub(super) cx: &'p dyn ColumnTypes,
 }
+
+#[turso_macros::delegate(to = *self.typer)]
+impl TypeLookup for ParseState<'_> {}
 
 impl<'p> Deref for ParseState<'p> {
     type Target = TyperState;
@@ -206,8 +220,8 @@ impl ParseState<'_> {
             )
             .detail(format!(
                 "{} versus {}",
-                self.format_type_be(known)?,
-                self.format_type_be(target_type_id)?
+                format_type_be(self, known)?,
+                format_type_be(self, target_type_id)?
             ))
             .into());
         }
@@ -245,7 +259,7 @@ impl TyperState {
             errcodes::ERRCODE_UNDEFINED_OBJECT,
             format!(
                 "could not find array type for data type {}",
-                self.format_type_be(element)?
+                format_type_be(self, element)?
             ),
         )
         .into())
@@ -258,7 +272,7 @@ impl TyperState {
             if index > 0 {
                 signature.push_str(", ");
             }
-            signature.push_str(&self.format_type_be(*argtype)?);
+            signature.push_str(&format_type_be(self, *argtype)?);
         }
         signature.push(')');
         Ok(signature)

@@ -9,7 +9,8 @@ use turso_pg_catalog::errcodes;
 use crate::functions::arrayutils::MAXDIM;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    F_ARRAY_SUBSCRIPT_HANDLER, INT2VECTOROID, INT4OID, OIDVECTOROID,
+    format_type_be, get_base_type_and_typmod, F_ARRAY_SUBSCRIPT_HANDLER, INT2VECTOROID, INT4OID,
+    OIDVECTOROID,
 };
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
@@ -33,7 +34,7 @@ impl ParseState<'_> {
         let handler = row.typsubscript;
         let element_type = row.typelem;
         if !oid_is_valid(handler) {
-            return Err(cannot_subscript(&self.format_type_be(container_type)?));
+            return Err(cannot_subscript(&format_type_be(self, container_type)?));
         }
         let is_slice = indices.iter().any(|index| index.slice);
         let (upper, lower, result_type) = match handler {
@@ -50,14 +51,14 @@ impl ParseState<'_> {
             _ => {
                 return Err(Report::unsupported(format!(
                     "subscripts of type {} are not supported",
-                    self.format_type_be(container_type)?
+                    format_type_be(self, container_type)?
                 ))
                 .into())
             }
         };
         // array_subscript_handler returns no type for a type with no typelem.
         if !oid_is_valid(result_type) {
-            return Err(cannot_subscript(&self.format_type_be(container_type)?));
+            return Err(cannot_subscript(&format_type_be(self, container_type)?));
         }
         Ok(typed(Typed::SubscriptingRef {
             container,
@@ -73,7 +74,8 @@ impl ParseState<'_> {
 
     /// Port of `transformContainerType`.
     fn transform_container_type(&self, container_type: Oid, typmod: &mut i32) -> Result<Oid> {
-        let base = self.get_base_type_and_typmod(container_type, typmod)?;
+        let base;
+        (base, *typmod) = get_base_type_and_typmod(self, container_type, *typmod)?;
         // Read int2vector and oidvector as int2[] and oid[], because a slice can break the
         // vector rules.
         Ok(match base {

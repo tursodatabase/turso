@@ -7,7 +7,9 @@ use turso_ast::{CollationId, Expr, FunctionId, OperatorId, OperatorName, TypeId,
 use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
-use crate::functions::lsyscache::{BOOLOID, UNKNOWNOID};
+use crate::functions::lsyscache::{
+    format_type_be, get_array_type, get_base_element_type, get_base_type, BOOLOID, UNKNOWNOID,
+};
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow};
 use crate::typing::func::FuncDetailCode;
@@ -39,7 +41,7 @@ impl TyperState {
         }
         if was_unknown {
             // An operator on the domain's base type works too, because the conversion is free.
-            let basetype = self.get_base_type(arg1)?;
+            let basetype = get_base_type(self, arg1)?;
             if basetype != arg1 {
                 let result =
                     opername_get_oprid(&*self.catalog, &self.path, opname, basetype, basetype);
@@ -155,12 +157,12 @@ impl TyperState {
     fn op_signature_string(&self, op: QualifiedName<'_>, arg1: Oid, arg2: Oid) -> Result<String> {
         let mut argbuf = String::new();
         if oid_is_valid(arg1) {
-            argbuf.push_str(&self.format_type_be(arg1)?);
+            argbuf.push_str(&format_type_be(self, arg1)?);
             argbuf.push(' ');
         }
         argbuf.push_str(&op.to_string());
         argbuf.push(' ');
-        argbuf.push_str(&self.format_type_be(arg2)?);
+        argbuf.push_str(&format_type_be(self, arg2)?);
         Ok(argbuf)
     }
 
@@ -287,7 +289,7 @@ impl ParseState<'_> {
         let rtype_id = if atype_id == UNKNOWNOID {
             UNKNOWNOID
         } else {
-            let rtype_id = self.get_base_element_type(atype_id);
+            let rtype_id = get_base_element_type(self, atype_id)?;
             if !oid_is_valid(rtype_id) {
                 return Err(Report::new(
                     errcodes::ERRCODE_WRONG_OBJECT_TYPE,
@@ -328,7 +330,7 @@ impl ParseState<'_> {
         let res_atype_id = if is_polymorphic_type(declared_arg_types[1]) {
             atype_id
         } else {
-            let res_atype_id = self.get_array_type(declared_arg_types[1]);
+            let res_atype_id = get_array_type(self, declared_arg_types[1])?;
             if !oid_is_valid(res_atype_id) {
                 return Err(self.no_array_type(declared_arg_types[1])?);
             }

@@ -7,7 +7,7 @@
 use turso_pg_catalog::PG_CATALOG_NAMESPACE;
 
 use crate::functions::error::Report;
-use crate::functions::lsyscache::{quote_qualified_identifier, ANYOID};
+use crate::functions::lsyscache::{get_base_element_type, quote_qualified_identifier, ANYOID};
 use crate::functions::quote::quote_identifier;
 use crate::typing::catalog::Oid;
 use crate::typing::func::FuncDetailCode;
@@ -124,8 +124,8 @@ impl TyperState {
     }
 
     /// `get_base_element_type`.
-    pub(super) fn base_element_type(&self, typid: Oid) -> Oid {
-        self.get_base_element_type(typid)
+    pub(super) fn base_element_type(&self, typid: Oid) -> Result<Oid> {
+        get_base_element_type(self, typid)
     }
 
     /// Returns the name and schema oid of the function `funcid`.

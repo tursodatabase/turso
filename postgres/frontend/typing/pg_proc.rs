@@ -5,8 +5,8 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLERANGEOID, ANYMULTIRANGEOID, ANYRANGEOID, RECORDOID,
-    TYPTYPE_PSEUDO,
+    format_type_be, get_typtype, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLERANGEOID,
+    ANYMULTIRANGEOID, ANYRANGEOID, RECORDOID, TYPTYPE_PSEUDO,
 };
 use crate::typing::catalog::Oid;
 use crate::typing::oids::*;
@@ -47,7 +47,7 @@ impl TyperState {
         return_type: Oid,
         argument_types: &[Oid],
     ) -> Result<bool> {
-        if self.get_typtype(return_type) == TYPTYPE_PSEUDO
+        if get_typtype(self, return_type)? == TYPTYPE_PSEUDO
             && return_type != RECORDOID
             && return_type != VOIDOID
             && !is_polymorphic_type(return_type)
@@ -56,20 +56,20 @@ impl TyperState {
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 format!(
                     "SQL functions cannot return type {}",
-                    self.format_type_be(return_type)?
+                    format_type_be(self, return_type)?
                 ),
             )
             .into());
         }
         let mut has_polymorphic_argument = false;
         for &argument_type in argument_types {
-            if self.get_typtype(argument_type) == TYPTYPE_PSEUDO {
+            if get_typtype(self, argument_type)? == TYPTYPE_PSEUDO {
                 if !is_polymorphic_type(argument_type) {
                     return Err(Report::new(
                         errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                         format!(
                             "SQL functions cannot have arguments of type {}",
-                            self.format_type_be(argument_type)?
+                            format_type_be(self, argument_type)?
                         ),
                     )
                     .into());
@@ -126,7 +126,7 @@ impl TyperState {
         }
         Ok(Some(format!(
             "A result of type {} requires at least one input of type {inputs}.",
-            self.format_type_be(return_type)?
+            format_type_be(self, return_type)?
         )))
     }
 }

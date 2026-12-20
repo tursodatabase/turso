@@ -7,7 +7,9 @@
 use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
-use crate::functions::lsyscache::{BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, TYPTYPE_PSEUDO};
+use crate::functions::lsyscache::{
+    format_type_be, get_base_type, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, TYPTYPE_PSEUDO,
+};
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
@@ -63,7 +65,7 @@ impl TyperState {
             "missing operator {eqstrategy}({opcintype},{opcintype}) in opfamily {opfamily}"
         );
 
-        let fktyped = self.get_base_type(fktype)?;
+        let fktyped = get_base_type(self, fktype)?;
         let mut pfeqop = self.get_opfamily_member(opfamily, opcintype, fktyped, eqstrategy);
         let mut ffeqop = if oid_is_valid(pfeqop) {
             self.get_opfamily_member(opfamily, fktyped, fktyped, eqstrategy)
@@ -93,8 +95,8 @@ impl TyperState {
             )
             .detail(format!(
                 "Key columns \"{fk_attr}\" of the referencing table and \"{pk_attr}\" of the referenced table are of incompatible types: {} and {}.",
-                self.format_type_be(fktype)?,
-                self.format_type_be(pktype)?,
+                format_type_be(self, fktype)?,
+                format_type_be(self, pktype)?,
             )).into());
         }
 
@@ -108,7 +110,7 @@ impl TyperState {
             child_cast,
             opfamily,
             opcintype,
-            pk_base_type: self.get_base_type(pktype)?,
+            pk_base_type: get_base_type(self, pktype)?,
             fk_base_type: fktyped,
         })
     }
@@ -124,7 +126,7 @@ impl TyperState {
             // and no cast replaces this refusal.
             return Err(Report::unsupported(format!(
                 "a foreign key whose child values PostgreSQL casts to the type {} is not supported",
-                self.format_type_be(typid)?
+                format_type_be(self, typid)?
             ))
             .into());
         }

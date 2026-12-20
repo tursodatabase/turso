@@ -15,10 +15,11 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    BOOLOID, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, BT_GREATER_EQUAL_STRATEGY_NUMBER,
-    BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER, BT_LESS_STRATEGY_NUMBER, DATEOID,
-    INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID, TIMEOID, TIMESTAMPOID,
-    TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
+    format_type_be, get_array_type, get_base_type_and_typmod, get_element_type, lookup_type_cache,
+    type_is_array, type_is_rowtype, BOOLOID, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
+    BT_GREATER_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER,
+    BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
+    TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
@@ -268,7 +269,7 @@ impl ParseState<'_> {
             .into());
         };
         let element_type = column.ty.id.0;
-        let array_type = self.get_promoted_array_type(element_type);
+        let array_type = self.get_promoted_array_type(element_type)?;
         if !oid_is_valid(array_type) {
             return Err(self.no_array_type(element_type)?);
         }
@@ -471,7 +472,7 @@ impl ParseState<'_> {
                     errcodes::ERRCODE_DATATYPE_MISMATCH,
                     format!(
                         "row comparison operator must yield type boolean, not type {}",
-                        self.format_type_be(result.0)?
+                        format_type_be(self, result.0)?
                     ),
                 )
                 .into());
@@ -596,7 +597,7 @@ impl ParseState<'_> {
                 scalar_type = INVALID_OID;
             }
             let array_type = if oid_is_valid(scalar_type) && scalar_type != RECORDOID {
-                self.get_array_type(scalar_type)
+                get_array_type(self, scalar_type)?
             } else {
                 INVALID_OID
             };
@@ -738,7 +739,7 @@ impl ParseState<'_> {
 
     /// Port of the NullTest case of `transformExprRecurse`. A row tests each field.
     fn transform_null_test(&mut self, arg: Expr, is_null: bool) -> Result<Expr> {
-        if self.type_is_rowtype(self.expr_type(&arg)?)? {
+        if type_is_rowtype(self, self.expr_type(&arg)?)? {
             return Ok(typed(Typed::RowNullTest { arg, is_null }));
         }
         Ok(if is_null {
@@ -845,7 +846,7 @@ impl ParseState<'_> {
                         let newetype = self.expr_type(&newe)?;
                         if newetype != INT2VECTOROID
                             && newetype != OIDVECTOROID
-                            && self.type_is_array(newetype)
+                            && type_is_array(self, newetype)?
                         {
                             multidims = true;
                         }
@@ -881,20 +882,20 @@ impl ParseState<'_> {
             coerce_type = self.select_common_type(&types, Some("ARRAY"))?;
             if multidims {
                 array_type = coerce_type;
-                element_type = self.get_element_type(array_type);
+                element_type = get_element_type(self, array_type)?;
                 if !oid_is_valid(element_type) {
                     return Err(Report::new(
                         errcodes::ERRCODE_UNDEFINED_OBJECT,
                         format!(
                             "could not find element type for data type {}",
-                            self.format_type_be(array_type)?
+                            format_type_be(self, array_type)?
                         ),
                     )
                     .into());
                 }
             } else {
                 element_type = coerce_type;
-                array_type = self.get_array_type(element_type);
+                array_type = get_array_type(self, element_type)?;
                 if !oid_is_valid(array_type) {
                     return Err(self.no_array_type(element_type)?);
                 }
@@ -920,8 +921,8 @@ impl ParseState<'_> {
                             errcodes::ERRCODE_CANNOT_COERCE,
                             format!(
                                 "cannot cast type {} to {}",
-                                self.format_type_be(etype)?,
-                                self.format_type_be(coerce_type)?
+                                format_type_be(self, etype)?,
+                                format_type_be(self, coerce_type)?
                             ),
                         )
                         .into())
@@ -960,13 +961,13 @@ impl ParseState<'_> {
     fn transform_min_max_expr(&mut self, greatest: bool, args: Vec<Expr>) -> Result<Expr> {
         let funcname = if greatest { "GREATEST" } else { "LEAST" };
         let (minmaxtype, args) = self.coerce_to_common(funcname, args)?;
-        let cmp_proc = self.lookup_type_cache(minmaxtype)?.cmp_proc;
+        let cmp_proc = lookup_type_cache(self, minmaxtype)?.cmp_proc;
         if !oid_is_valid(cmp_proc) {
             return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify a comparison function for type {}",
-                    self.format_type_be(minmaxtype)?
+                    format_type_be(self, minmaxtype)?
                 ),
             )
             .into());
@@ -989,10 +990,9 @@ impl ParseState<'_> {
         // untyped constants and for an empty array: `ARRAY['1']::int4[]`, `ARRAY[]::int4[]`.
         let expr = match arg {
             Expr::Array { elements } => {
-                let mut target_base_typmod = target_typmod;
-                let target_base_type =
-                    self.get_base_type_and_typmod(target_type, &mut target_base_typmod)?;
-                let element_type = self.get_element_type(target_base_type);
+                let (target_base_type, target_base_typmod) =
+                    get_base_type_and_typmod(self, target_type, target_typmod)?;
+                let element_type = get_element_type(self, target_base_type)?;
                 if oid_is_valid(element_type) {
                     self.transform_array_expr(
                         elements,
@@ -1020,8 +1020,8 @@ impl ParseState<'_> {
                 errcodes::ERRCODE_CANNOT_COERCE,
                 format!(
                     "cannot cast type {} to {}",
-                    self.format_type_be(input_type)?,
-                    self.format_type_be(target_type)?
+                    format_type_be(self, input_type)?,
+                    format_type_be(self, target_type)?
                 ),
             )
             .into()),
@@ -1037,7 +1037,7 @@ impl ParseState<'_> {
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "collations are not supported by type {}",
-                    self.format_type_be(argtype)?
+                    format_type_be(self, argtype)?
                 ),
             )
             .into());

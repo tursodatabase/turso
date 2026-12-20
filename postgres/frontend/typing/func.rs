@@ -11,7 +11,10 @@ use turso_ast::{
 use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
-use crate::functions::lsyscache::{ANYOID, RECORDOID, TEXTOID, UNKNOWNOID};
+use crate::functions::lsyscache::{
+    format_type_be, get_array_type, get_base_type, is_preferred_type, ANYOID, RECORDOID, TEXTOID,
+    UNKNOWNOID,
+};
 use crate::functions::regproc::FUNC_MAX_ARGS;
 use crate::functions::ruleutils::{
     PROKIND_AGGREGATE, PROKIND_FUNCTION, PROKIND_PROCEDURE, PROKIND_WINDOW,
@@ -108,7 +111,7 @@ impl TyperState {
         let mut nunknowns = 0;
         for &input_typeid in input_typeids {
             if input_typeid != UNKNOWNOID {
-                input_base_typeids.push(self.get_base_type(input_typeid)?);
+                input_base_typeids.push(get_base_type(self, input_typeid)?);
             } else {
                 input_base_typeids.push(UNKNOWNOID);
                 nunknowns += 1;
@@ -136,7 +139,7 @@ impl TyperState {
             for i in 0..nargs {
                 if input_base_typeids[i] != UNKNOWNOID
                     && (candidate.args[i] == input_base_typeids[i]
-                        || self.is_preferred_type(slot_category[i], candidate.args[i])?)
+                        || is_preferred_type(self, slot_category[i], candidate.args[i])?)
                 {
                     nmatch += 1;
                 }
@@ -968,7 +971,7 @@ impl ParseState<'_> {
             let non_var_args = nargs - detail.nvargs;
             let vargs = fargs.split_off(non_var_args);
             let element_typeid = self.expr_type(&vargs[0])?;
-            let array_typeid = self.get_array_type(element_typeid);
+            let array_typeid = get_array_type(self, element_typeid)?;
             if !oid_is_valid(array_typeid) {
                 return Err(self.no_array_type(element_typeid)?);
             }
@@ -1148,7 +1151,7 @@ impl ParseState<'_> {
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
                     "could not identify an ordering operator for type {}",
-                    self.format_type_be(restype)?
+                    format_type_be(self, restype)?
                 ),
             )
             .detail("Aggregates with DISTINCT must be able to sort their inputs.")

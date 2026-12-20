@@ -2563,7 +2563,7 @@ fn catalog_lookups() {
     );
     t.catalog(
         "select string_agg((case when typsubscript = 'array_subscript_handler'::regproc then typelem else 0 end)::text, ' ' order by oid) from pg_type where oid in (19, 22, 23, 1007)",
-        oids(&[19, 22, 23, 1007].map(|oid| typer.base_element_type(oid))),
+        oids(&[19, 22, 23, 1007].map(|oid| typer.base_element_type(oid).unwrap())),
     );
     let compare = |left: u32, right: u32| {
         typer

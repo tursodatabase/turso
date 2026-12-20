@@ -1,20 +1,14 @@
-// Translated from PostgreSQL 18.4, src/backend/utils/cache/lsyscache.c, src/backend/parser/parse_type.c and src/backend/utils/adt/format_type.c. See licenses/postgres-license.md.
+// Translated from PostgreSQL 18.4, src/backend/utils/cache/lsyscache.c and src/backend/parser/parse_type.c. See licenses/postgres-license.md.
 
-//! Port of the lookup helpers of lsyscache.c, and of `format_type`.
+//! Port of the lookup helpers of lsyscache.c that [crate::functions::lsyscache] does not have.
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    get_type_io_param, is_true_array_type, quote_qualified_identifier, true_array_element,
-};
-use crate::functions::lsyscache::{
-    BITOID, BOOLOID, BPCHAROID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, INTERVALOID,
-    JSONOID, NUMERICOID, RECORDOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID,
-    TYPSTORAGE_PLAIN, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE,
-    TYPTYPE_RANGE, VARBITOID, VARCHAROID,
+    format_type_extended, get_array_type, get_base_element_type, get_element_type,
+    get_type_io_param, type_or_domain_type_relid, FORMAT_TYPE_TYPEMOD_GIVEN,
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
-use crate::typing::namespace::type_is_visible;
 use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
 use turso_core::Result;
@@ -49,25 +43,6 @@ impl TyperState {
             .map_or(INVALID_OID, |row| row.oprcom)
     }
 
-    /// `getBaseType`: the type under a domain, or the type itself.
-    pub(super) fn get_base_type(&self, typid: Oid) -> Result<Oid> {
-        let mut typmod = -1;
-        self.get_base_type_and_typmod(typid, &mut typmod)
-    }
-
-    /// Port of `getBaseTypeAndTypmod`.
-    pub(super) fn get_base_type_and_typmod(&self, mut typid: Oid, typmod: &mut i32) -> Result<Oid> {
-        loop {
-            let typ_tup = self.type_row(typid)?;
-            if typ_tup.typtype != TYPTYPE_DOMAIN {
-                return Ok(typid);
-            }
-            assert_eq!(*typmod, -1, "a domain has no type modifier");
-            typid = typ_tup.typbasetype;
-            *typmod = typ_tup.typtypmod;
-        }
-    }
-
     /// `get_type_category_preferred`: pg_type.typcategory and pg_type.typispreferred.
     /// Example: int4 is in category N and is not preferred. float8 is the preferred N type.
     pub(super) fn get_type_category_preferred(&self, typid: Oid) -> Result<(char, bool)> {
@@ -75,87 +50,21 @@ impl TyperState {
         Ok((typtup.typcategory, typtup.typispreferred))
     }
 
-    /// `get_typtype`: pg_type.typtype, or `\0` for no such type.
-    pub(super) fn get_typtype(&self, typid: Oid) -> char {
-        self.catalog
-            .type_by_oid(typid)
-            .map_or('\0', |row| row.typtype)
-    }
-
-    /// `get_element_type`: the element type of a true array type, else 0.
-    pub(super) fn get_element_type(&self, typid: Oid) -> Oid {
-        self.catalog
-            .type_by_oid(typid)
-            .map_or(INVALID_OID, |typtup| true_array_element(&typtup))
-    }
-
-    /// `get_array_type`: the array type over `typid`, else 0.
-    pub(super) fn get_array_type(&self, typid: Oid) -> Oid {
-        self.catalog
-            .type_by_oid(typid)
-            .map_or(INVALID_OID, |row| row.typarray)
-    }
-
     /// Port of `get_promoted_array_type`: the array type over `typid`, or `typid` if it is one.
-    pub(super) fn get_promoted_array_type(&self, typid: Oid) -> Oid {
-        let array_type = self.get_array_type(typid);
+    pub(super) fn get_promoted_array_type(&self, typid: Oid) -> Result<Oid> {
+        let array_type = get_array_type(self, typid)?;
         if oid_is_valid(array_type) {
-            return array_type;
+            return Ok(array_type);
         }
-        if oid_is_valid(self.get_element_type(typid)) {
-            return typid;
+        if oid_is_valid(get_element_type(self, typid)?) {
+            return Ok(typid);
         }
-        INVALID_OID
-    }
-
-    /// Port of `get_base_element_type`. Also looks through a domain over an array.
-    pub(super) fn get_base_element_type(&self, mut typid: Oid) -> Oid {
-        loop {
-            let Some(typ_tup) = self.catalog.type_by_oid(typid) else {
-                return INVALID_OID;
-            };
-            if typ_tup.typtype != TYPTYPE_DOMAIN {
-                return true_array_element(&typ_tup);
-            }
-            typid = typ_tup.typbasetype;
-        }
-    }
-
-    /// `type_is_array` of lsyscache.h.
-    pub(super) fn type_is_array(&self, typid: Oid) -> bool {
-        oid_is_valid(self.get_element_type(typid))
+        Ok(INVALID_OID)
     }
 
     /// `type_is_array_domain` of lsyscache.h.
-    pub(super) fn type_is_array_domain(&self, typid: Oid) -> bool {
-        oid_is_valid(self.get_base_element_type(typid))
-    }
-
-    /// `type_is_enum`.
-    pub(super) fn type_is_enum(&self, typid: Oid) -> bool {
-        self.get_typtype(typid) == TYPTYPE_ENUM
-    }
-
-    /// `type_is_range`.
-    pub(super) fn type_is_range(&self, typid: Oid) -> bool {
-        self.get_typtype(typid) == TYPTYPE_RANGE
-    }
-
-    /// `type_is_multirange`.
-    pub(super) fn type_is_multirange(&self, typid: Oid) -> bool {
-        self.get_typtype(typid) == TYPTYPE_MULTIRANGE
-    }
-
-    /// `type_is_rowtype`: record, a composite type, or a domain over one.
-    pub(super) fn type_is_rowtype(&self, typid: Oid) -> Result<bool> {
-        if typid == RECORDOID {
-            return Ok(true);
-        }
-        Ok(match self.get_typtype(typid) {
-            TYPTYPE_COMPOSITE => true,
-            TYPTYPE_DOMAIN => self.get_typtype(self.get_base_type(typid)?) == TYPTYPE_COMPOSITE,
-            _ => false,
-        })
+    pub(super) fn type_is_array_domain(&self, typid: Oid) -> Result<bool> {
+        Ok(oid_is_valid(get_base_element_type(self, typid)?))
     }
 
     /// `get_typcollation`: pg_type.typcollation, or 0.
@@ -170,20 +79,6 @@ impl TyperState {
         oid_is_valid(self.get_typcollation(typid))
     }
 
-    /// `get_range_subtype`: the element type of a range type, else 0.
-    pub(super) fn get_range_subtype(&self, range_oid: Oid) -> Oid {
-        self.catalog
-            .range_by_type(range_oid)
-            .map_or(INVALID_OID, |row| row.rngsubtype)
-    }
-
-    /// `get_multirange_range`: the range type of a multirange type, else 0.
-    pub(super) fn get_multirange_range(&self, multirange_oid: Oid) -> Oid {
-        self.catalog
-            .range_by_multirange(multirange_oid)
-            .map_or(INVALID_OID, |row| row.rngtypid)
-    }
-
     /// `get_range_multirange`: the multirange type of a range type, else 0.
     pub(super) fn get_range_multirange(&self, range_oid: Oid) -> Oid {
         self.catalog
@@ -191,20 +86,9 @@ impl TyperState {
             .map_or(INVALID_OID, |row| row.rngmultitypid)
     }
 
-    /// Port of `typeOrDomainTypeRelid`.
-    fn type_or_domain_type_relid(&self, mut type_id: Oid) -> Result<Oid> {
-        loop {
-            let type_tup = self.type_row(type_id)?;
-            if type_tup.typtype != TYPTYPE_DOMAIN {
-                return Ok(type_tup.typrelid);
-            }
-            type_id = type_tup.typbasetype;
-        }
-    }
-
     /// `ISCOMPLEX` of parse_type.h: true for a composite type or a domain over one.
     pub(super) fn is_complex(&self, type_id: Oid) -> Result<bool> {
-        Ok(oid_is_valid(self.type_or_domain_type_relid(type_id)?))
+        Ok(oid_is_valid(type_or_domain_type_relid(self, type_id)?))
     }
 
     /// `typeInheritsFrom` and `typeIsOfTypedTable`: whether an `input` row is also a `target` row.
@@ -261,103 +145,16 @@ impl TyperState {
             .input(typ.typinput, text, get_type_io_param(typ), atttypmod)
     }
 
-    /// `format_type_be`: the SQL name of a type, for a message.
-    /// Example: `integer[]` for the type int4[].
-    pub(super) fn format_type_be(&self, type_oid: Oid) -> Result<String> {
-        self.format_type_extended(type_oid, None)
-    }
-
     /// `format_type_with_typemod`: the SQL name of a type with its modifier.
     /// Example: `character varying(10)` for varchar with typmod 14.
     pub(super) fn format_type_with_typemod(&self, type_oid: Oid, typemod: i32) -> Result<String> {
-        self.format_type_extended(type_oid, Some(typemod))
-    }
-
-    /// Port of `format_type_extended`. `typemod` None means no `FORMAT_TYPE_TYPEMOD_GIVEN`.
-    fn format_type_extended(&self, mut type_oid: Oid, typemod: Option<i32>) -> Result<String> {
-        let mut typeform = self.type_row(type_oid)?;
-        let array_base_type = typeform.typelem;
-        let is_array = is_true_array_type(&typeform) && typeform.typstorage != TYPSTORAGE_PLAIN;
-        if is_array {
-            typeform = self.type_row(array_base_type)?;
-            type_oid = array_base_type;
-        }
-        let typemod_given = typemod.is_some();
-        let with_typemod = typemod.filter(|typemod| *typemod >= 0);
-        let print = |name: &str, typemod: i32| self.print_typmod(name, typemod, typeform.typmodout);
-        let either = |short: &str, long: &str| match with_typemod {
-            Some(typemod) => print(short, typemod),
-            None => long.to_string(),
-        };
-        let buf = match type_oid {
-            // With typmod -1, use bit and bpchar: the SQL name alone means length 1.
-            BITOID => match with_typemod {
-                Some(typemod) => Some(print("bit", typemod)),
-                None if typemod_given => None,
-                None => Some("bit".to_string()),
-            },
-            BOOLOID => Some("boolean".to_string()),
-            BPCHAROID => match with_typemod {
-                Some(typemod) => Some(print("character", typemod)),
-                None if typemod_given => None,
-                None => Some("character".to_string()),
-            },
-            FLOAT4OID => Some("real".to_string()),
-            FLOAT8OID => Some("double precision".to_string()),
-            INT2OID => Some("smallint".to_string()),
-            INT4OID => Some("integer".to_string()),
-            INT8OID => Some("bigint".to_string()),
-            NUMERICOID => Some(either("numeric", "numeric")),
-            INTERVALOID => Some(either("interval", "interval")),
-            TIMEOID => Some(either("time", "time without time zone")),
-            TIMETZOID => Some(either("time", "time with time zone")),
-            TIMESTAMPOID => Some(either("timestamp", "timestamp without time zone")),
-            TIMESTAMPTZOID => Some(either("timestamp", "timestamp with time zone")),
-            VARBITOID => Some(either("bit varying", "bit varying")),
-            VARCHAROID => Some(either("character varying", "character varying")),
-            JSONOID => Some("json".to_string()),
-            _ => None,
-        };
-        let mut buf = match buf {
-            Some(buf) => buf,
-            None => {
-                let nspname = if type_is_visible(&*self.catalog, &self.path, type_oid)? {
-                    None
-                } else {
-                    Some(
-                        self.catalog
-                            .namespace_name(typeform.typnamespace)
-                            .ok_or_else(|| {
-                                Report::internal(format!(
-                                    "cache lookup failed for namespace {}",
-                                    typeform.typnamespace
-                                ))
-                            })?,
-                    )
-                };
-                let name = quote_qualified_identifier(nspname.as_deref(), &typeform.typname);
-                match with_typemod {
-                    Some(typemod) => print(&name, typemod),
-                    None => name,
-                }
-            }
-        };
-        if is_array {
-            buf.push_str("[]");
-        }
-        Ok(buf)
-    }
-
-    /// `printTypmod`: the type name with the text of the modifier.
-    fn print_typmod(&self, typname: &str, typmod: i32, typmodout: Oid) -> String {
-        assert!(
-            typmod >= 0,
-            "the caller prints a typmod only when there is one"
-        );
-        if oid_is_valid(typmodout) {
-            format!("{typname}{}", self.env.typmod_out(typmodout, typmod))
-        } else {
-            format!("{typname}({typmod})")
-        }
+        let name = format_type_extended(
+            self,
+            type_oid,
+            typemod,
+            FORMAT_TYPE_TYPEMOD_GIVEN,
+            |typmodout, typemod| Ok(self.env.typmod_out(typmodout, typemod)),
+        )?;
+        Ok(name.expect("an invalid type is not allowed"))
     }
 }
