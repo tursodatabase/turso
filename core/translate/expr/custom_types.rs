@@ -42,18 +42,28 @@ pub(crate) fn runs_custom_type_function(expr: &ast::Expr, env: &TypeEnv) -> bool
 
 /// Emits the operator expression `expr` with a custom type's function, if one
 /// runs it, and returns the register holding the result. `None` means SQLite's
-/// operator runs.
+/// operator runs. `lhs_resolver` translates the left operand; it is `resolver`
+/// except for a BETWEEN comparison, whose left side is already in registers
+/// that the resolver's cache holds.
 pub(super) fn emit_custom_type_operator(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     expr: &ast::Expr,
     resolver: &Resolver,
+    lhs_resolver: &Resolver,
 ) -> Result<Option<usize>> {
     let env = TypeEnv::new(referenced_tables, resolver);
     let Some(call) = custom_operator_call(expr, &env)? else {
         return Ok(None);
     };
-    let result_reg = emit_operator_call(program, referenced_tables, expr, &call, resolver)?;
+    let result_reg = emit_operator_call(
+        program,
+        referenced_tables,
+        expr,
+        &call,
+        resolver,
+        lhs_resolver,
+    )?;
     Ok(Some(result_reg))
 }
 
@@ -143,7 +153,10 @@ pub(super) fn resolve_compared_value(
 }
 
 /// Translates the two operands of a comparison into `lhs_reg` and `rhs_reg`.
-/// See [translate_compared_operand].
+/// See [translate_compared_operand]. `lhs_resolver` translates the left
+/// operand; it is `resolver` except for a BETWEEN comparison, whose left side
+/// is already in registers that the resolver's cache holds.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn translate_compared_pair(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -152,8 +165,9 @@ pub(super) fn translate_compared_pair(
     lhs_reg: usize,
     rhs_reg: usize,
     resolver: &Resolver,
+    lhs_resolver: &Resolver,
 ) -> Result<()> {
-    translate_compared_operand(program, referenced_tables, lhs, rhs, lhs_reg, resolver)?;
+    translate_compared_operand(program, referenced_tables, lhs, rhs, lhs_reg, lhs_resolver)?;
     translate_compared_operand(program, referenced_tables, rhs, lhs, rhs_reg, resolver)?;
     Ok(())
 }

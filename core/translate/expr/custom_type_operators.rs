@@ -128,24 +128,27 @@ pub(crate) fn read_literal_operands(
         } else {
             None
         };
-        let (mut operands, uses) = operator_uses(expr);
-        let mut types = vec![None; operands.len()];
-        {
-            let shared: Vec<&ast::Expr> = operands.iter().map(|operand| &**operand).collect();
-            let env = context.type_env();
-            for operator in &uses {
-                read_as_chosen_types(operator, &shared, &env, dialect, &mut types)?;
+        if matches!(expr, ast::Expr::Between { .. }) {
+            // The two comparisons of a BETWEEN can cast the left side to
+            // different types, so BETWEEN does not share one operand list.
+            read_between_operands(expr, tables, resolver)?;
+        } else {
+            let (mut operands, uses) = operator_uses(expr);
+            let mut types = vec![None; operands.len()];
+            {
+                let shared: Vec<&ast::Expr> = operands.iter().map(|operand| &**operand).collect();
+                let env = context.type_env();
+                for operator in &uses {
+                    read_as_chosen_types(operator, &shared, &env, dialect, &mut types)?;
+                }
             }
-        }
-        for (operand, ty) in operands.iter_mut().zip(types) {
-            let Some(ty) = ty else {
-                continue;
-            };
-            let literal = std::mem::replace(*operand, ast::Expr::Literal(ast::Literal::Null));
-            **operand = ast::Expr::Cast {
-                expr: Box::new(literal),
-                type_name: Some(ty),
-            };
+            for (operand, ty) in operands.iter_mut().zip(types) {
+                let Some(ty) = ty else {
+                    continue;
+                };
+                let literal = std::mem::replace(*operand, ast::Expr::Literal(ast::Literal::Null));
+                **operand = cast_expression(literal, Some(ty));
+            }
         }
         if let Some(ty) = cast_to {
             let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
@@ -177,6 +180,88 @@ where
         })?;
     }
     func(expr)
+}
+
+/// Casts the bounds of the BETWEEN `expr` as the dialect chooses for each of
+/// its two comparisons. The dialect can choose a different cast of the left
+/// side for each comparison, for example a date left side compared with a
+/// date lower bound and a timestamp upper bound. A BETWEEN has one left side,
+/// so [translate_between_expr] casts the left side for each comparison from
+/// the register that holds its value. When both comparisons cast the left side
+/// the same way, that cast stays on the one left side here.
+fn read_between_operands(
+    expr: &mut ast::Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let ast::Expr::Between {
+        lhs,
+        not,
+        start,
+        end,
+    } = expr
+    else {
+        unreachable!("read_between_operands expects Expr::Between")
+    };
+    let context = ExprContext::new(tables, resolver);
+    let env = context.type_env();
+    let dialect = resolver.catalog.dialect.as_ref();
+    let [lower_types, upper_types] =
+        between_comparison_casts(lhs, start, end, *not, &env, dialect)?;
+    if lower_types[0] == upper_types[0] {
+        cast_operand_in_place(lhs, lower_types[0].clone());
+    }
+    cast_operand_in_place(start, lower_types[1].clone());
+    cast_operand_in_place(end, upper_types[1].clone());
+    Ok(())
+}
+
+/// The casts the dialect chooses for the two comparisons of a BETWEEN, as
+/// `[lower_types, upper_types]`. Each pair has the type to cast the left side
+/// to and the type to cast the bound to, with None for an operand that the
+/// dialect does not cast.
+pub(crate) fn between_comparison_casts(
+    lhs: &ast::Expr,
+    start: &ast::Expr,
+    end: &ast::Expr,
+    not: bool,
+    env: &TypeEnv,
+    dialect: &dyn Dialect,
+) -> Result<[[Option<ast::Type>; 2]; 2]> {
+    let (lower_name, upper_name) = if not { ("<", ">") } else { (">=", "<=") };
+    let mut types = [[None, None], [None, None]];
+    for (pair, (name, bound)) in types
+        .iter_mut()
+        .zip([(lower_name, start), (upper_name, end)])
+    {
+        let operator = OperatorUse {
+            name,
+            operands: vec![0, 1],
+            kind: UseKind::Each,
+        };
+        read_as_chosen_types(&operator, &[lhs, bound], env, dialect, pair)?;
+    }
+    Ok(types)
+}
+
+/// Wraps `operand` in a CAST to `ty` when `ty` is Some.
+fn cast_operand_in_place(operand: &mut Box<ast::Expr>, ty: Option<ast::Type>) {
+    let Some(ty) = ty else {
+        return;
+    };
+    let value = std::mem::replace(operand.as_mut(), ast::Expr::Literal(ast::Literal::Null));
+    **operand = cast_expression(value, Some(ty));
+}
+
+/// Returns `expr` wrapped in a CAST to `ty` when `ty` is Some.
+pub(crate) fn cast_expression(expr: ast::Expr, ty: Option<ast::Type>) -> ast::Expr {
+    match ty {
+        Some(ty) => ast::Expr::Cast {
+            expr: Box::new(expr),
+            type_name: Some(ty),
+        },
+        None => expr,
+    }
 }
 
 /// Casts each result of a CASE to the type the dialect chose for the CASE.
@@ -435,11 +520,11 @@ enum UseKind {
 }
 
 /// The operands of `expr` and the operators it applies to them: the
-/// arithmetic, bit and comparison operators, `||`, `LIKE` as `~~`, `@>`, the prefix `-` and `~`, the two
-/// comparisons of a BETWEEN, the `=` of each value of an IN list and of each
-/// WHEN of a CASE with a base, the `=` of NULLIF, a comparison of two row
-/// values as one comparison of each pair, and `IS [NOT] DISTINCT FROM` next
-/// to a string literal.
+/// arithmetic, bit and comparison operators, `||`, `LIKE` as `~~`, `@>`, the prefix `-` and `~`, the `=`
+/// of each value of an IN list and of each WHEN of a CASE with a base, the `=`
+/// of NULLIF, a comparison of two row values as one comparison of each pair,
+/// and `IS [NOT] DISTINCT FROM` next to a string literal. A BETWEEN is handled
+/// by [read_between_operands].
 ///
 /// Every kind of expression is named, so a new one must say whether it
 /// applies an operator.
@@ -495,13 +580,6 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
                 })
                 .unwrap_or_default();
             (vec![operand.as_mut()], uses)
-        }
-        ast::Expr::Between {
-            lhs, start, end, ..
-        } => {
-            let mut uses = first_with_each(">=", 1..2);
-            uses.extend(first_with_each("<=", 2..3));
-            (vec![lhs.as_mut(), start.as_mut(), end.as_mut()], uses)
         }
         ast::Expr::InList { lhs, not, rhs } => {
             let name = if *not { "<>" } else { "=" };
@@ -581,9 +659,12 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
             vec![lhs.as_mut(), rhs.as_mut()],
             first_with_each("~~", 1..2),
         ),
-        // The comparison with the values of a subquery is asked when the
-        // subquery is planned: see `in_subquery_collation`.
-        ast::Expr::InSelect { .. }
+        // A BETWEEN is read by [read_between_operands], which can split it
+        // into its two comparisons. The comparison with the values of a
+        // subquery is asked when the subquery is planned: see
+        // `in_subquery_collation`.
+        ast::Expr::Between { .. }
+        | ast::Expr::InSelect { .. }
         | ast::Expr::InTable { .. }
         | ast::Expr::SubqueryResult { .. }
         | ast::Expr::Case { base: None, .. }
@@ -1076,13 +1157,16 @@ pub(crate) struct OperatorCall {
 }
 
 /// Emits `call` on the operands of `expr` and returns the register holding its
-/// result.
+/// result. `lhs_resolver` translates the left operand; it is `resolver` except
+/// for a BETWEEN comparison, whose left side is already in registers that the
+/// resolver's cache holds.
 pub(super) fn emit_operator_call(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     expr: &ast::Expr,
     call: &OperatorCall,
     resolver: &Resolver,
+    lhs_resolver: &Resolver,
 ) -> Result<usize> {
     let operands: Vec<&ast::Expr> = match expr {
         ast::Expr::Binary(lhs, _, rhs) => vec![lhs, rhs],
@@ -1106,14 +1190,27 @@ pub(super) fn emit_operator_call(
     // set once and read on every row, so it must not be encoded in place.
     let start_reg = program.alloc_registers(operands.len());
     for (i, (operand, encode)) in operands.into_iter().zip(&call.encode).enumerate() {
+        let operand_resolver = if i == 0 { lhs_resolver } else { resolver };
         match encode {
             Some(to) => {
                 let value_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, operand, value_reg, resolver)?;
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    operand,
+                    value_reg,
+                    operand_resolver,
+                )?;
                 emit_encode(program, to, value_reg, start_reg + i, resolver)?;
             }
             None => {
-                translate_expr(program, referenced_tables, operand, start_reg + i, resolver)?;
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    operand,
+                    start_reg + i,
+                    operand_resolver,
+                )?;
             }
         }
     }

@@ -320,6 +320,18 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                 continue;
             }
 
+            // A consumed term is not evaluated here, but its access path can
+            // read the subquery result, such as a seek key of a later loop.
+            // The result must then be ready before that loop starts.
+            let eval_at_here = !self.from_outer_join
+                && subquery
+                    .get_eval_at(placements.join_order, Some(placements.table_references))?
+                    == EvalAt::Loop(self.join_index);
+            let consumed_condition_references = placements.predicates.iter().any(|condition| {
+                condition.consumed
+                    && expr_references_subquery_id(&condition.expr, subquery.internal_id)
+            });
+
             let mut conditions = placements
                 .predicates
                 .iter()
@@ -338,7 +350,8 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                         Some(placements.table_references),
                         resolver,
                     )
-                }) {
+                }) || (eval_at_here && consumed_condition_references)
+                {
                     subqueries_to_emit.push(subquery_index);
                 }
                 continue;
@@ -346,10 +359,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
 
             // The non-outer pass also emits correlated subqueries used outside
             // predicates, such as a subquery in the result list.
-            if !self.from_outer_join
-                && subquery.get_eval_at(placements.join_order, Some(placements.table_references))?
-                    == EvalAt::Loop(self.join_index)
-            {
+            if eval_at_here {
                 subqueries_to_emit.push(subquery_index);
             }
         }
