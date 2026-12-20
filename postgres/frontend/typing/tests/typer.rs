@@ -2468,8 +2468,8 @@ fn sql_functions() {
     t.funcsig("int4", "void");
     // PostgreSQL then skips the analysis of the body. No catalog row shows it.
     let typer = t.typer();
-    assert_eq!(typer.check_sql_function_types(2283, &[2283]).unwrap(), true);
-    assert_eq!(typer.check_sql_function_types(23, &[23]).unwrap(), false);
+    assert!(typer.check_sql_function_types(2283, &[2283]).unwrap());
+    assert!(!typer.check_sql_function_types(23, &[23]).unwrap());
     t.funcparam("int4", ty("int4"));
     t.funcparam("int4[]", array_of(ty("int4")));
     t.funcparam("varchar(5)", ty1("varchar", 5));
