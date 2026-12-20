@@ -10703,6 +10703,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 row.table_name,
                 root_page,
                 row.sql,
+                crate::MAIN_DB_ID,
                 &syms,
                 &mut unbuilt,
                 &attached_resolver,

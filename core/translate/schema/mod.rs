@@ -2583,6 +2583,7 @@ pub(super) fn translate_create_virtual_table(
         module_name: module_name_reg,
         table_name: table_name_reg,
         args_reg,
+        db: crate::MAIN_DB_ID,
     });
     let sql = create_vtable_body_to_str(&vtab, vtab_module.clone());
     let cmd_context = CmdContext::new(connection, resolver, crate::MAIN_DB_ID);

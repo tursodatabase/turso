@@ -1584,6 +1584,7 @@ pub(super) fn op_vcreate(
             module_name,
             table_name,
             args_reg,
+            db,
         },
         insn
     );
@@ -1612,7 +1613,7 @@ pub(super) fn op_vcreate(
         &conn.syms.read(),
     )?;
     {
-        Arc::make_mut(&mut conn.syms.write().vtabs).insert(table_name, table);
+        Arc::make_mut(&mut conn.syms.write().vtabs).insert((*db, table_name), table);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -15660,6 +15661,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                             &row.tbl_name,
                             row.root_page,
                             row.sql.as_deref(),
+                            db,
                             &syms,
                             &mut unbuilt,
                             &attached_resolver,

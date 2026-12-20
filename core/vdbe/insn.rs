@@ -1039,6 +1039,8 @@ pub enum Insn {
         module_name: usize, // P1: Name of the module that contains the virtual table implementation
         table_name: usize,  // P2: Name of the virtual table
         args_reg: Option<usize>,
+        /// The database within which the virtual table is created.
+        db: usize,
     },
 
     /// Initialize the position of the virtual table cursor.
