@@ -4,7 +4,7 @@
 //! decision that PostgreSQL's parse analysis makes at the same point.
 
 use turso_ast::typed::{
-    AssignKind, AssignTarget, CallResolution, CallSyntax, ExprClauseKind, FunctionProperties,
+    AssignKind, AssignTarget, CallResolution, ExprClauseKind, FunctionProperties,
     FunctionVolatility, ResultListUse, UnifyKind,
 };
 use turso_ast::{
@@ -63,7 +63,6 @@ impl StatementTyper {
     pub(super) fn call(
         &mut self,
         call: &mut Expr,
-        _shape: CallSyntax,
         context: &dyn ColumnTypes,
     ) -> Result<CallResolution> {
         self.parse(context).transform_func_call(call)

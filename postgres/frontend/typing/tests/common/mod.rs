@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::typing::{Builtins, Environment, Error, SearchPath, StatementTyper, Typer};
 use turso_ast::typed::{
-    AssignKind, AssignTarget, BooleanTest, CallKind, CallSyntax, ExprClauseKind, ResultListUse,
+    AssignKind, AssignTarget, BooleanTest, CallKind, ExprClauseKind, ResultListUse,
     SqlValueFunction, UnifyKind,
 };
 use turso_ast::{
@@ -563,9 +563,8 @@ fn bind_cast_operand(typer: &mut StatementTyper, operand: &mut Expr) -> Result<(
 
 /// A call: its parts, then the function choice, then the aggregate node that the binder writes.
 fn bind_call(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
-    let shape = match expr {
+    match expr {
         Expr::FunctionCall {
-            distinctness,
             args,
             order_by,
             within_group,
@@ -582,32 +581,16 @@ fn bind_call(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
                 bind(typer, filter)?;
                 typer.finish(filter, ExprClauseKind::Condition { clause: "FILTER" }, &CX)?;
             }
-            CallSyntax {
-                star: false,
-                distinct: distinctness.is_some(),
-                ordered: !order_by.is_empty(),
-                within_group: !within_group.is_empty(),
-                filter: filter_over.filter_clause.is_some(),
-                over: false,
-            }
         }
         Expr::FunctionCallStar { filter_over, .. } => {
             if let Some(filter) = &mut filter_over.filter_clause {
                 bind(typer, filter)?;
                 typer.finish(filter, ExprClauseKind::Condition { clause: "FILTER" }, &CX)?;
             }
-            CallSyntax {
-                star: true,
-                distinct: false,
-                ordered: false,
-                within_group: false,
-                filter: filter_over.filter_clause.is_some(),
-                over: false,
-            }
         }
         _ => unreachable!(),
-    };
-    let chosen = typer.call(expr, shape, &CX)?;
+    }
+    let chosen = typer.call(expr, &CX)?;
     match chosen.kind {
         CallKind::Scalar => Ok(()),
         CallKind::Aggregate => {
