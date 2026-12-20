@@ -2422,6 +2422,8 @@ fn create_table_as() {
     t.ctas("1.5::numeric(5,2)", cast(num("1.5"), ty2("numeric", 5, 2)));
     t.ctas("t COLLATE \"POSIX\"", collate(col("t"), "POSIX"));
     t.ctas("'a'::cstring", cast(s("a"), ty("cstring")));
+    t.ctas("tc || tp", op("||", col("tc"), col("tp")));
+    t.ctas("ARRAY[tc, tp]", array(vec![col("tc"), col("tp")]));
     t.done();
 }
 

@@ -71,6 +71,21 @@ impl TyperState {
         ty: ValueType,
     ) -> Result<(ast::Type, Option<ast::Name>)> {
         let (typid, typmod) = (ty.ty.id.0, ty.ty.modifier.0);
+        // `intorel_startup`: a declaration with no collation would give the column the
+        // default collation of the type.
+        // Example: `CREATE TABLE c AS SELECT tc || tp AS c FROM t`, where tc has the
+        // collation "C" and tp has "POSIX".
+        if ty.collation.0 == INVALID_OID && self.type_is_collatable(typid) {
+            return Err(Report::new(
+                errcodes::ERRCODE_INDETERMINATE_COLLATION,
+                format!(
+                    "no collation was derived for column \"{column}\" with collatable type {}",
+                    format_type_be(self, typid)?
+                ),
+            )
+            .hint("Use the COLLATE clause to set the collation explicitly.")
+            .into());
+        }
         self.check_attribute_type(column, typid)?;
         // int2vector and oidvector are true arrays, but `int2[]` reads back as _int2,
         // so they keep their own names.

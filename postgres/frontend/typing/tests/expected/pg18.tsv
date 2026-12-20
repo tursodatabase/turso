@@ -923,6 +923,8 @@ create_table_as	ctas	'a'		25 -1 100
 create_table_as	ctas	1.5::numeric(5,2)		1700 327686 0
 create_table_as	ctas	t COLLATE "POSIX"		25 -1 951
 create_table_as	ctas	'a'::cstring		ERROR 42P16: column "c" has pseudo-type cstring
+create_table_as	ctas	tc || tp		ERROR 42P22: no collation was derived for column "c" with collatable type text | HINT: Use the COLLATE clause to set the collation explicitly.
+create_table_as	ctas	ARRAY[tc, tp]		ERROR 42P22: no collation was derived for column "c" with collatable type text[] | HINT: Use the COLLATE clause to set the collation explicitly.
 sql_functions	funcsig	int4	int4	ok
 sql_functions	funcsig		anyelement	ERROR 42P13: cannot determine result data type | DETAIL: A result of type anyelement requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.
 sql_functions	funcsig	anyelement	anyelement	ok
