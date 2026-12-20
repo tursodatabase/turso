@@ -5,7 +5,7 @@
 //! Runs after the whole expression is typed. A node's collation comes from its children,
 //! and an explicit COLLATE wins over a column's collation.
 
-use turso_ast::{CoercionForm, CollationId, Expr, Operator, SubqueryType, Typed, UnaryOperator};
+use turso_ast::{CoercionForm, CollationId, Expr, Operator, Typed, UnaryOperator};
 use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;

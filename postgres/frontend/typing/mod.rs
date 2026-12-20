@@ -5,7 +5,6 @@
 //! [Environment].
 #![allow(
     dead_code,
-    unused_imports,
     reason = "nothing calls the typer port until #13887 switches the frontend to it"
 )]
 
@@ -31,13 +30,19 @@ mod tablecmds;
 mod typcache;
 mod typer;
 
-pub(crate) use builtins::Builtins;
-pub(crate) use catalog::{AggregateRow, Catalog, Oid, ProcRow, TypeRow};
-pub(crate) use coerce::CoercionContext;
-pub(crate) use env::Environment;
-pub(crate) use namespace::SearchPath;
-pub(crate) use tablecmds::ForeignKeyOperators;
-pub(crate) use typer::{StatementTyperState, TyperState};
+#[allow(
+    unused_imports,
+    reason = "nothing outside the typer port imports all of these until #13887"
+)]
+pub(crate) use self::{
+    builtins::Builtins,
+    catalog::{AggregateRow, Catalog, Oid, ProcRow, TypeRow},
+    coerce::CoercionContext,
+    env::Environment,
+    namespace::SearchPath,
+    tablecmds::ForeignKeyOperators,
+    typer::{StatementTyperState, TyperState},
+};
 
 #[cfg(test)]
 mod tests;
