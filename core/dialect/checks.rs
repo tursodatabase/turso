@@ -141,6 +141,8 @@ pub trait DialectChecks {
     /// Checks a LIMIT or OFFSET that names a column. Example: `SELECT (SELECT 1 LIMIT t.a)
     /// FROM t` works in PostgreSQL. SQLite refuses every column name there.
     /// - `column`: binds the expression in the query's scope and says whose column it names.
+    ///   It returns the error of the bind when the expression names a hidden rowid or no
+    ///   declared column.
     fn check_row_count_column(
         &self,
         clause: &str,

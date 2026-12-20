@@ -1419,7 +1419,7 @@ pub(super) fn parse_limit(
     // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), so the check gets the
     // OFFSET first. SQLite's check accepts every clause, and SQLite reports the error of
     // the LIMIT.
-    for (clause, scope, written, _) in failed.iter().rev() {
+    for (clause, scope, written, error) in failed.iter().rev() {
         resolver
             .catalog
             .dialect
@@ -1427,6 +1427,7 @@ pub(super) fn parse_limit(
             .check_row_count_column(clause, &mut || {
                 row_count_column(
                     written,
+                    error,
                     tables,
                     scope,
                     query_scope,
@@ -1442,11 +1443,15 @@ pub(super) fn parse_limit(
     Ok((Some(limit.expr), limit.offset))
 }
 
-/// Binds a copy of a LIMIT or OFFSET with the query's tables, then also with the enclosing
-/// tables, and returns which query owns the column it names, or the second bind's error.
-/// Example: PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
+/// Binds a copy of a LIMIT or OFFSET with the query's tables and the enclosing tables, also
+/// in its subqueries, and returns which query owns the columns it names. A column of the
+/// query comes before a column of an enclosing query. It returns `error`, the error of the
+/// bind without tables, when the copy names a hidden rowid or no column. Example:
+/// PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
+#[allow(clippy::too_many_arguments)]
 fn row_count_column(
     written: &Expr,
+    error: &crate::LimboError,
     (joined_tables, outer_query_refs): (&[JoinedTable], &[OuterQueryReference]),
     scope: &BindScope,
     query_scope: &BindScope,
@@ -1455,35 +1460,112 @@ fn row_count_column(
     connection: &Arc<crate::Connection>,
 ) -> Result<crate::dialect::RowCountColumn> {
     let query = crate::translate::expr::QueryBindContext::default();
+    // A subquery in a WHERE clause can name the tables of its query and of the enclosing
+    // queries, so the copy is bound as if it were in WHERE.
     let scope = BindScope {
         query: Some(&query),
-        ..*scope
-    };
-    let mut own_tables = TableReferences::new(joined_tables.to_vec(), vec![]);
-    if bind_names_and_subqueries(
-        &mut written.clone(),
-        Some(&mut own_tables),
-        &scope,
-        resolver,
-        binder,
-        connection,
-    )
-    .is_ok()
-    {
-        return Ok(crate::dialect::RowCountColumn::OfQuery);
-    }
-    let mut all_tables = TableReferences::new(joined_tables.to_vec(), outer_query_refs.to_vec());
-    let scope = BindScope {
         parent: query_scope.parent,
-        ..scope
+        ..scope.in_clause(SubqueryOrigin::SelectWhere)
     };
+    let mut tables = TableReferences::new(joined_tables.to_vec(), outer_query_refs.to_vec());
+    let mut bound = written.clone();
     bind_names_and_subqueries(
-        &mut written.clone(),
-        Some(&mut all_tables),
+        &mut bound,
+        Some(&mut tables),
         &scope,
         resolver,
         binder,
         connection,
     )?;
-    Ok(crate::dialect::RowCountColumn::OfEnclosingQuery)
+    let (mut of_query, mut of_enclosing_query, mut rowid) = (false, false, false);
+    let mut read = |table: &TableInternalId, reads_rowid: bool| {
+        rowid |= reads_rowid;
+        if joined_tables.iter().any(|t| t.internal_id == *table) {
+            of_query = true;
+        } else if outer_query_refs.iter().any(|t| t.internal_id == *table) {
+            of_enclosing_query = true;
+        }
+    };
+    let subqueries = query.subqueries.borrow();
+    walk_expr(&bound, &mut |expr: &Expr| -> Result<WalkControl> {
+        match expr {
+            Expr::Column { table, .. } => read(table, false),
+            Expr::RowId { table, .. } => read(table, true),
+            Expr::SubqueryResult { subquery_id, .. } => {
+                let subquery = subqueries
+                    .iter()
+                    .find(|subquery| subquery.internal_id == *subquery_id)
+                    .expect("the bind of the copy adds each of its subqueries");
+                tables_of_enclosing_queries_read(subquery, &mut |outer_ref| {
+                    read(&outer_ref.internal_id, outer_ref.rowid_referenced)
+                });
+            }
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    // A hidden rowid is not a declared column. In PostgreSQL, which has no hidden rowid,
+    // `SELECT a FROM t LIMIT a + rowid` fails with 42703 for `rowid`.
+    if rowid {
+        return Err(error.clone());
+    }
+    if of_query {
+        return Ok(crate::dialect::RowCountColumn::OfQuery);
+    }
+    if of_enclosing_query {
+        return Ok(crate::dialect::RowCountColumn::OfEnclosingQuery);
+    }
+    Err(error.clone())
+}
+
+/// Calls `read` with each table outside `subquery` that `subquery`, or a subquery in it,
+/// reads.
+fn tables_of_enclosing_queries_read(
+    subquery: &NonFromClauseSubquery,
+    read: &mut dyn FnMut(&OuterQueryReference),
+) {
+    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+        unreachable!("a bound subquery keeps its plan until it is emitted");
+    };
+    tables_read_by_plan(plan, read);
+}
+
+/// Calls `read` with each table outside `plan` that `plan`, or a subquery in it, reads.
+fn tables_read_by_plan(
+    plan: &crate::translate::plan::Plan,
+    read: &mut dyn FnMut(&OuterQueryReference),
+) {
+    use crate::translate::plan::Plan;
+    let selects: Vec<&crate::translate::plan::SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter()
+            .map(|(select, _)| select)
+            .chain([&**right_most])
+            .collect(),
+        Plan::RecursiveCte(cte) => {
+            tables_read_by_plan(&cte.initial_query, read);
+            tables_read_by_plan(&cte.recursive_query, read);
+            return;
+        }
+        Plan::Delete(_) | Plan::Update(_) => unreachable!("a subquery is a query"),
+    };
+    for select in selects {
+        select
+            .table_references
+            .outer_query_refs()
+            .iter()
+            .filter(|outer_ref| outer_ref.is_used())
+            .for_each(&mut *read);
+        for subquery in &select.non_from_clause_subqueries {
+            tables_of_enclosing_queries_read(subquery, read);
+        }
+        for table in select.table_references.joined_tables() {
+            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
+                tables_read_by_plan(&subquery.plan, read);
+            }
+        }
+    }
 }
