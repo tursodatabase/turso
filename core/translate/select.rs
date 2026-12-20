@@ -2607,11 +2607,13 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
+    let first_arm_name = resolver.catalog.dialect.compound_order_by_terms()
+        == crate::dialect::CompoundOrderByTerms::FirstArmName;
     match expr {
         // An explicit COLLATE wraps the column reference. Resolve the inner
         // reference and carry the collation so it overrides the referenced
         // column's own collation when the compound result is sorted.
-        ast::Expr::Collate(inner, collation_name) => {
+        ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
             let (col_idx, _) =
                 resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
             let collation = compound_order_by_collation(
@@ -2639,6 +2641,10 @@ fn resolve_compound_order_by_expr(
             }
         }
         _ => {}
+    }
+    if first_arm_name {
+        let index = compound_order_by_first_arm_name(expr, all_plans[0], resolver)?;
+        return Ok((index, None));
     }
 
     for plan in all_plans {
@@ -2700,6 +2706,34 @@ fn resolve_compound_order_by_expr(
         "{} ORDER BY term does not match any column in the result set",
         ordinal(term_number)
     );
+}
+
+/// The index of the first SELECT's result column that the ORDER BY term names.
+/// The term must name exactly one column.
+fn compound_order_by_first_arm_name(
+    expr: &ast::Expr,
+    first_arm: &SelectPlan,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let Some(name) = bare_name(expr) else {
+        return Err(crate::LimboError::NotSupported(
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
+        ));
+    };
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
+    let mut columns_with_name = first_arm
+        .result_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.name(&first_arm.table_references) == Some(name.as_str()))
+        .map(|(index, _)| index);
+    match (columns_with_name.next(), columns_with_name.next()) {
+        (Some(index), None) => Ok(index),
+        (Some(_), Some(_)) => {
+            crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous")
+        }
+        (None, _) => crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist"),
+    }
 }
 
 fn resolve_compound_order_by(

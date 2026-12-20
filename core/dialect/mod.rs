@@ -780,6 +780,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL 18 reports that `a` does not exist (42703).
     fn cte_body_sees_queries_around_its_use(&self) -> bool;
 
+    /// What a term of the ORDER BY of a compound SELECT can be.
+    /// Example: `SELECT 1 AS a UNION SELECT 2 AS b ORDER BY b` works in SQLite. PostgreSQL
+    /// fails with 42703, because only the first SELECT names the columns.
+    fn compound_order_by_terms(&self) -> CompoundOrderByTerms;
+
     /// Whether EXISTS drops the result columns, the DISTINCT and the ORDER BY
     /// of `query`, so that it never evaluates them.
     ///
@@ -1338,6 +1343,16 @@ pub struct Visibility {
     /// the result aliases that the enclosing clause can name. The tables on
     /// the left of a LATERAL subquery are not an enclosing query.
     pub enclosing_queries: bool,
+}
+
+/// What a term of the ORDER BY of a compound SELECT can be.
+/// A result column number works in every dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOrderByTerms {
+    /// A result column's alias, name or expression from any SELECT. SQLite.
+    AnyArm,
+    /// The name of exactly one result column of the first SELECT. PostgreSQL.
+    FirstArmName,
 }
 
 /// Where a clause can name the aliases of the result columns.

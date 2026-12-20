@@ -1,0 +1,130 @@
+# The ORDER BY of a set operation. In PostgreSQL a term is the number of a
+# result column, or the name of one result column of the first SELECT
+# (transformSetOperationStmt in PostgreSQL's parser/analyze.c). The expected
+# results are PostgreSQL 18's.
+
+@database :memory:
+
+setup t {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y'), (2, 'z');
+}
+
+@setup t
+test order-by-the-name-of-a-column-of-the-first-select {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY x, y;
+    SELECT a, b FROM t UNION SELECT 9, 'q' ORDER BY (b);
+    SELECT a AS "X", b FROM t UNION SELECT 9, 'q' ORDER BY "X", b;
+    SELECT count(*) FROM t UNION SELECT 9 ORDER BY count;
+}
+expect {
+    1|x
+    2|y
+    2|z
+    9|q
+    9|q
+    1|x
+    2|y
+    2|z
+    1|x
+    2|y
+    2|z
+    9|q
+    3
+    9
+}
+
+@setup t
+test order-by-the-number-of-a-column {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY 2 DESC, 1;
+    SELECT a, b FROM t EXCEPT SELECT 1, 'x' ORDER BY 2 DESC;
+}
+expect {
+    2|z
+    2|y
+    1|x
+    9|q
+    2|z
+    2|y
+}
+
+@setup t
+test order-by-the-name-of-a-column-of-a-later-select {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9 AS p, 'q' AS r ORDER BY p;
+}
+@sqlstate 42703
+expect error {
+    column "p" does not exist
+}
+
+@setup t
+test order-by-the-name-of-a-table-column-that-has-an-alias {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY a;
+}
+@sqlstate 42703
+expect error {
+    column "a" does not exist
+}
+
+@setup t
+test order-by-a-name-in-another-case {
+    SELECT a AS "X", b FROM t UNION SELECT 9, 'q' ORDER BY x;
+}
+@sqlstate 42703
+expect error {
+    column "x" does not exist
+}
+
+@setup t
+test order-by-a-name-of-two-columns {
+    SELECT a AS x, b AS x FROM t UNION SELECT 9, 'q' ORDER BY x;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "x" is ambiguous
+}
+
+@setup t
+test order-by-a-name-with-collate {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY y COLLATE "C";
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-an-expression-of-a-column {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY x + 1;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-an-expression-that-is-a-column-of-the-first-select {
+    SELECT count(*) FROM t UNION SELECT 9 ORDER BY count(*);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-function-of-a-column {
+    SELECT a, b FROM t UNION SELECT 9, 'q' ORDER BY lower(b);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-subquery {
+    SELECT a, b FROM t UNION SELECT 9, 'q' ORDER BY (SELECT 1);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
