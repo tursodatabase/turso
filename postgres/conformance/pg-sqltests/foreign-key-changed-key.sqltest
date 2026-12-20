@@ -1,0 +1,594 @@
+# When an UPDATE changes a key that a foreign key references.
+#
+# PostgreSQL compares the stored bytes of the old and the new key of the
+# referenced row (datum_image_eq in ri_KeysEqual). A new key that is equal to
+# the old one but has other bytes is a change: the numeric 1.00 for 1.0, the
+# float8 -0 for 0, the interval '24 hours' for '1 day'. The ON UPDATE action
+# of the foreign key then runs, and ON UPDATE RESTRICT fails. ON UPDATE NO
+# ACTION finds the new key, which is equal to the old one, and passes.
+#
+# A new key with the same bytes is no change, and nothing runs.
+#
+# These tests check the child rows and the result of the UPDATE. A query that
+# reads a parent key here reads it from the rows of the table: it has no
+# ORDER BY and no WHERE on the key, or it orders by a column with no index.
+
+@database :memory:
+
+# A numeric key of one column.
+
+test fk-on-update-cascade-gives-the-child-row-the-new-bytes-of-an-equal-numeric-key {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1.0);
+    INSERT INTO c VALUES (1.0);
+    UPDATE p SET a = 1.00;
+    SELECT a FROM p;
+    SELECT b FROM c;
+}
+expect {
+    1.00
+    1.00
+}
+
+test fk-on-update-set-null-runs-for-an-equal-numeric-key-with-other-bytes {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE SET NULL);
+    INSERT INTO p VALUES (1.0);
+    INSERT INTO c VALUES (1.0);
+    UPDATE p SET a = 1.00;
+    SELECT a FROM p;
+    SELECT count(*) FROM c WHERE b IS NULL;
+}
+expect {
+    1.00
+    1
+}
+
+test fk-on-update-set-default-runs-for-an-equal-numeric-key-with-other-bytes {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric DEFAULT 7.0 REFERENCES p ON UPDATE SET DEFAULT);
+    INSERT INTO p VALUES (1.0), (7.0);
+    INSERT INTO c VALUES (1.0);
+    UPDATE p SET a = 1.00 WHERE a = 1;
+    SELECT b FROM c;
+}
+expect {
+    7.0
+}
+
+test fk-on-update-restrict-fails-for-an-equal-numeric-key-with-other-bytes {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1.0);
+    INSERT INTO c VALUES (1.0);
+    UPDATE p SET a = 1.00;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_b_fkey" on table "c"
+}
+
+test fk-on-update-no-action-passes-for-an-equal-numeric-key-with-other-bytes {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE NO ACTION);
+    INSERT INTO p VALUES (1.0);
+    INSERT INTO c VALUES (1.0);
+    UPDATE p SET a = 1.00;
+    SELECT a FROM p;
+    SELECT b FROM c;
+}
+expect {
+    1.00
+    1.0
+}
+
+# Each row of the statement has its own test, and each child row that is
+# equal to the old key gets the new key.
+test fk-on-update-cascade-reaches-each-equal-child-row-of-each-updated-row {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1.0), (2.0);
+    INSERT INTO c VALUES (1.0), (2.0), (1.000);
+    UPDATE p SET a = a + 0.00;
+    SELECT b FROM c ORDER BY b;
+}
+expect {
+    1.00
+    1.00
+    2.00
+}
+
+test fk-on-update-no-action-passes-for-each-updated-row {
+    CREATE TABLE p (id int, a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric REFERENCES p);
+    INSERT INTO p VALUES (1, 1.0), (2, 2.0);
+    INSERT INTO c VALUES (1.0), (2.0), (2.00);
+    UPDATE p SET a = a * 1.00;
+    SELECT a FROM p ORDER BY id;
+    SELECT b::text FROM c ORDER BY b::text;
+}
+expect {
+    1.000
+    2.000
+    1.0
+    2.0
+    2.00
+}
+
+# The key of the row with 2.0 does not change, so its RESTRICT key does not
+# fail.
+test fk-on-update-restrict-looks-only-at-the-row-whose-key-changed {
+    CREATE TABLE p (id int, a numeric PRIMARY KEY);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1, 1.0), (2, 2.0);
+    INSERT INTO c VALUES (2.0);
+    UPDATE p SET a = 1.00 WHERE a = 1;
+    SELECT a FROM p ORDER BY id;
+}
+expect {
+    1.00
+    2.0
+}
+
+# An UPDATE that assigns a key with the same bytes changes no key.
+test fk-on-update-restrict-passes-when-the-new-key-has-the-same-bytes {
+    CREATE TABLE p (a numeric PRIMARY KEY, x int);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1.0, 1);
+    INSERT INTO c VALUES (1.0);
+    UPDATE p SET a = 1.0, x = 2;
+    UPDATE p SET a = a;
+    SELECT a, x FROM p;
+}
+expect {
+    1.0|2
+}
+
+# The column stores each assigned value as 1.00, so no UPDATE here changes
+# the key.
+test fk-on-update-restrict-passes-when-the-column-stores-the-new-numeric-key-with-the-same-bytes {
+    CREATE TABLE p (a numeric(10,2) PRIMARY KEY, x int);
+    CREATE TABLE c (b numeric(10,2) REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1.0, 1);
+    INSERT INTO c VALUES (1.0);
+    UPDATE p SET a = 1.0, x = 2;
+    UPDATE p SET a = 1, x = 3;
+    UPDATE p SET a = '1.000', x = 4;
+    SELECT a, x FROM p;
+}
+expect {
+    1.00|4
+}
+
+# The column stores each assigned value as 'ab' and one space.
+test fk-on-update-restrict-passes-when-the-column-stores-the-new-char-key-with-the-same-bytes {
+    CREATE TABLE p (a char(3) PRIMARY KEY, x int);
+    CREATE TABLE c (b char(3) REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES ('ab', 1);
+    INSERT INTO c VALUES ('ab');
+    UPDATE p SET a = 'ab', x = 2;
+    UPDATE p SET a = 'ab ', x = 3;
+    SELECT x FROM p;
+}
+expect {
+    3
+}
+
+# Each foreign key that references the key runs its own action.
+test fk-on-update-actions-of-three-keys-run-for-an-equal-key-with-other-bytes {
+    CREATE TABLE p (id int PRIMARY KEY, a numeric UNIQUE);
+    CREATE TABLE c1 (b numeric REFERENCES p (a) ON UPDATE CASCADE);
+    CREATE TABLE c2 (b numeric REFERENCES p (a) ON UPDATE SET NULL);
+    CREATE TABLE c3 (b numeric REFERENCES p (a));
+    INSERT INTO p VALUES (1, 1.0);
+    INSERT INTO c1 VALUES (1.0);
+    INSERT INTO c2 VALUES (1.0);
+    INSERT INTO c3 VALUES (1.0);
+    UPDATE p SET a = 1.00;
+    SELECT b FROM c1;
+    SELECT count(*) FROM c2 WHERE b IS NULL;
+    SELECT b FROM c3;
+}
+expect {
+    1.00
+    1
+    1.0
+}
+
+# The int child key is equal to 1.0 and to 1.00. The action assigns 1.00 to
+# it, and RESTRICT finds it.
+test fk-on-update-cascade-from-an-equal-numeric-key-keeps-the-int-child-key {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1.0);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET a = 1.00;
+    SELECT a FROM p;
+    SELECT b FROM c;
+}
+expect {
+    1.00
+    1
+}
+
+test fk-on-update-restrict-fails-for-an-int-child-key-of-an-equal-numeric-key {
+    CREATE TABLE p (a numeric PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1.0);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET a = 1.00;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_b_fkey" on table "c"
+}
+
+# INSERT ... ON CONFLICT DO UPDATE changes the key as an UPDATE does.
+test fk-on-update-cascade-runs-for-an-equal-key-that-on-conflict-do-update-assigns {
+    CREATE TABLE p (a numeric PRIMARY KEY, x int);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1.0, 1);
+    INSERT INTO c VALUES (1.0);
+    INSERT INTO p VALUES (1.00, 2) ON CONFLICT (a) DO UPDATE SET a = excluded.a, x = excluded.x;
+    SELECT a, x FROM p;
+    SELECT b FROM c;
+}
+expect {
+    1.00|2
+    1.00
+}
+
+test fk-on-update-restrict-fails-for-an-equal-key-that-on-conflict-do-update-assigns {
+    CREATE TABLE p (a numeric PRIMARY KEY, x int);
+    CREATE TABLE c (b numeric REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1.0, 1);
+    INSERT INTO c VALUES (1.0);
+    INSERT INTO p VALUES (1.00, 2) ON CONFLICT (a) DO UPDATE SET a = excluded.a, x = excluded.x;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_b_fkey" on table "c"
+}
+
+# A key of two columns. One column gets other bytes, the other does not
+# change.
+
+test fk-on-update-cascade-gives-the-child-row-the-new-bytes-of-an-equal-two-column-key {
+    CREATE TABLE p (a numeric, k int, PRIMARY KEY (a, k));
+    CREATE TABLE c (b numeric, k int, FOREIGN KEY (b, k) REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1.0, 5);
+    INSERT INTO c VALUES (1.0, 5);
+    UPDATE p SET a = 1.00;
+    SELECT a, k FROM p;
+    SELECT b, k FROM c;
+}
+expect {
+    1.00|5
+    1.00|5
+}
+
+test fk-on-update-set-null-runs-for-an-equal-two-column-key-with-other-bytes {
+    CREATE TABLE p (a numeric, k int, PRIMARY KEY (a, k));
+    CREATE TABLE c (b numeric, k int, FOREIGN KEY (b, k) REFERENCES p ON UPDATE SET NULL);
+    INSERT INTO p VALUES (1.0, 5);
+    INSERT INTO c VALUES (1.0, 5);
+    UPDATE p SET a = 1.00;
+    SELECT a, k FROM p;
+    SELECT count(*) FROM c WHERE b IS NULL AND k IS NULL;
+}
+expect {
+    1.00|5
+    1
+}
+
+test fk-on-update-set-default-runs-for-an-equal-two-column-key-with-other-bytes {
+    CREATE TABLE p (a numeric, k int, PRIMARY KEY (a, k));
+    CREATE TABLE c (b numeric DEFAULT 7.0, k int DEFAULT 9, FOREIGN KEY (b, k) REFERENCES p ON UPDATE SET DEFAULT);
+    INSERT INTO p VALUES (1.0, 5), (7.0, 9);
+    INSERT INTO c VALUES (1.0, 5);
+    UPDATE p SET a = 1.00 WHERE k = 5;
+    SELECT b, k FROM c;
+}
+expect {
+    7.0|9
+}
+
+test fk-on-update-restrict-fails-for-an-equal-two-column-key-with-other-bytes {
+    CREATE TABLE p (a numeric, k int, PRIMARY KEY (a, k));
+    CREATE TABLE c (b numeric, k int, FOREIGN KEY (b, k) REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1.0, 5);
+    INSERT INTO c VALUES (1.0, 5);
+    UPDATE p SET a = 1.00;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_b_k_fkey" on table "c"
+}
+
+test fk-on-update-no-action-passes-for-an-equal-two-column-key-with-other-bytes {
+    CREATE TABLE p (a numeric, k int, PRIMARY KEY (a, k));
+    CREATE TABLE c (b numeric, k int, FOREIGN KEY (b, k) REFERENCES p ON UPDATE NO ACTION);
+    INSERT INTO p VALUES (1.0, 5);
+    INSERT INTO c VALUES (1.0, 5);
+    UPDATE p SET a = 1.00;
+    SELECT a, k FROM p;
+    SELECT b, k FROM c;
+}
+expect {
+    1.00|5
+    1.0|5
+}
+
+test fk-on-update-restrict-passes-when-the-new-two-column-key-has-the-same-bytes {
+    CREATE TABLE p (a numeric, k int, u int, PRIMARY KEY (a, k));
+    CREATE TABLE c (b numeric, k int, FOREIGN KEY (b, k) REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (1.0, 5, 0);
+    INSERT INTO c VALUES (1.0, 5);
+    UPDATE p SET a = 1.0, k = 5, u = 1;
+    SELECT a, k, u FROM p;
+}
+expect {
+    1.0|5|1
+}
+
+# The first UPDATE gives the float8 column other bytes, the second one the
+# numeric column.
+test fk-on-update-cascade-runs-for-each-column-of-a-float8-and-numeric-key {
+    CREATE TABLE p (a float8, k numeric, PRIMARY KEY (a, k));
+    CREATE TABLE c (b float8, k numeric, FOREIGN KEY (b, k) REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (0, 1.0);
+    INSERT INTO c VALUES (0, 1.0);
+    UPDATE p SET a = '-0';
+    SELECT b, k FROM c;
+    UPDATE p SET k = 1.00;
+    SELECT b, k FROM c;
+}
+expect {
+    -0|1.0
+    -0|1.00
+}
+
+# A float8 key: -0 is equal to 0 and has other bytes.
+
+test fk-on-update-cascade-gives-the-child-row-the-float8-minus-zero {
+    CREATE TABLE p (a float8 PRIMARY KEY);
+    CREATE TABLE c (b float8 REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (0);
+    INSERT INTO c VALUES (0);
+    UPDATE p SET a = '-0';
+    SELECT a FROM p;
+    SELECT b FROM c;
+}
+expect {
+    -0
+    -0
+}
+
+test fk-on-update-set-null-runs-for-the-float8-minus-zero {
+    CREATE TABLE p (a float8 PRIMARY KEY);
+    CREATE TABLE c (b float8 REFERENCES p ON UPDATE SET NULL);
+    INSERT INTO p VALUES (0);
+    INSERT INTO c VALUES (0);
+    UPDATE p SET a = '-0';
+    SELECT a FROM p;
+    SELECT count(*) FROM c WHERE b IS NULL;
+}
+expect {
+    -0
+    1
+}
+
+test fk-on-update-restrict-fails-for-the-float8-minus-zero {
+    CREATE TABLE p (a float8 PRIMARY KEY);
+    CREATE TABLE c (b float8 REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES (0);
+    INSERT INTO c VALUES (0);
+    UPDATE p SET a = '-0';
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_b_fkey" on table "c"
+}
+
+test fk-on-update-no-action-passes-for-the-float8-minus-zero {
+    CREATE TABLE p (a float8 PRIMARY KEY);
+    CREATE TABLE c (b float8 REFERENCES p);
+    INSERT INTO p VALUES (0);
+    INSERT INTO c VALUES (0);
+    UPDATE p SET a = '-0';
+    SELECT a FROM p;
+    SELECT b FROM c;
+}
+expect {
+    -0
+    0
+}
+
+# An interval key: 24 hours is equal to 1 day and has other bytes.
+
+test fk-on-update-cascade-gives-the-child-row-the-new-bytes-of-an-equal-interval-key {
+    CREATE TABLE p (a interval PRIMARY KEY);
+    CREATE TABLE c (b interval REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('1 day');
+    INSERT INTO c VALUES ('1 day');
+    UPDATE p SET a = '24 hours';
+    SELECT a FROM p;
+    SELECT b FROM c;
+}
+expect {
+    24:00:00
+    24:00:00
+}
+
+test fk-on-update-set-null-runs-for-an-equal-interval-key-with-other-bytes {
+    CREATE TABLE p (a interval PRIMARY KEY);
+    CREATE TABLE c (b interval REFERENCES p ON UPDATE SET NULL);
+    INSERT INTO p VALUES ('1 day');
+    INSERT INTO c VALUES ('1 day');
+    UPDATE p SET a = '24 hours';
+    SELECT count(*) FROM c WHERE b IS NULL;
+}
+expect {
+    1
+}
+
+test fk-on-update-restrict-fails-for-an-equal-interval-key-with-other-bytes {
+    CREATE TABLE p (a interval PRIMARY KEY);
+    CREATE TABLE c (b interval REFERENCES p ON UPDATE RESTRICT);
+    INSERT INTO p VALUES ('1 day');
+    INSERT INTO c VALUES ('1 day');
+    UPDATE p SET a = '24 hours';
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_b_fkey" on table "c"
+}
+
+test fk-on-update-no-action-passes-for-an-equal-interval-key-with-other-bytes {
+    CREATE TABLE p (a interval PRIMARY KEY);
+    CREATE TABLE c (b interval REFERENCES p);
+    INSERT INTO p VALUES ('1 day');
+    INSERT INTO c VALUES ('1 day');
+    UPDATE p SET a = '24 hours';
+    SELECT a FROM p;
+    SELECT b FROM c;
+}
+expect {
+    24:00:00
+    1 day
+}
+
+# Other key types: a value inside an array, a jsonb or a domain, and spaces at
+# the end of a bpchar.
+
+test fk-on-update-cascade-gives-the-child-row-the-new-bytes-of-other-types {
+    CREATE DOMAIN dn AS numeric;
+    CREATE TABLE p (a numeric[] UNIQUE, j jsonb UNIQUE, d dn UNIQUE, s bpchar UNIQUE);
+    CREATE TABLE ca (b numeric[] REFERENCES p (a) ON UPDATE CASCADE);
+    CREATE TABLE cj (b jsonb REFERENCES p (j) ON UPDATE CASCADE);
+    CREATE TABLE cd (b dn REFERENCES p (d) ON UPDATE CASCADE);
+    CREATE TABLE cs (b bpchar REFERENCES p (s) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('{1.0}', '{"x": 1.0}', 1.0, 'ab');
+    INSERT INTO ca VALUES ('{1.0}');
+    INSERT INTO cj VALUES ('{"x": 1.0}');
+    INSERT INTO cd VALUES (1.0);
+    INSERT INTO cs VALUES ('ab');
+    UPDATE p SET a = '{1.00}', j = '{"x": 1.00}', d = 1.00, s = 'ab  ';
+    SELECT ca.b, cj.b, cd.b, octet_length(cs.b) FROM ca, cj, cd, cs;
+}
+expect {
+    {1.00}|{"x": 1.00}|1.00|4
+}
+
+# Two ways to write one value give the same stored bytes, so RESTRICT passes.
+test fk-on-update-restrict-passes-when-the-same-value-is-written-in-another-way {
+    CREATE TABLE p (n numeric UNIQUE, j jsonb UNIQUE, i interval UNIQUE, t timestamptz UNIQUE, f float8 UNIQUE);
+    CREATE TABLE cn (b numeric REFERENCES p (n) ON UPDATE RESTRICT);
+    CREATE TABLE cj (b jsonb REFERENCES p (j) ON UPDATE RESTRICT);
+    CREATE TABLE ci (b interval REFERENCES p (i) ON UPDATE RESTRICT);
+    CREATE TABLE ct (b timestamptz REFERENCES p (t) ON UPDATE RESTRICT);
+    CREATE TABLE cf (b float8 REFERENCES p (f) ON UPDATE RESTRICT);
+    INSERT INTO p VALUES ('1e2', '{"a": 1, "b": 2}', '1 year', '2024-01-01 00:00+00', 'NaN');
+    INSERT INTO cn SELECT n FROM p;
+    INSERT INTO cj SELECT j FROM p;
+    INSERT INTO ci SELECT i FROM p;
+    INSERT INTO ct SELECT t FROM p;
+    INSERT INTO cf SELECT f FROM p;
+    UPDATE p SET n = 100, j = '{"b": 2, "a": 1}', i = '12 months', t = '2024-01-01 02:00+02', f = 'nan';
+    SELECT n, j, i, f FROM p;
+}
+expect {
+    100|{"a": 1, "b": 2}|1 year|NaN
+}
+
+# A foreign key that references its own table. The updated row references
+# its own old key. Its new key is equal to the old one, so NO ACTION passes
+# and the actions change the row itself too. RESTRICT fails for the row
+# itself.
+
+test fk-on-update-cascade-of-a-self-reference-runs-for-an-equal-key-with-other-bytes {
+    CREATE TABLE t (id int, a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, 1.0, 1.0), (2, 2.0, 1.0);
+    UPDATE t SET a = 1.00 WHERE a = 1;
+    SELECT a, b FROM t ORDER BY id;
+}
+expect {
+    1.00|1.00
+    2.0|1.00
+}
+
+test fk-on-update-set-null-of-a-self-reference-runs-for-an-equal-key-with-other-bytes {
+    CREATE TABLE t (id int, a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE SET NULL);
+    INSERT INTO t VALUES (1, 1.0, 1.0), (2, 2.0, 1.0);
+    UPDATE t SET a = 1.00 WHERE a = 1;
+    SELECT a, b IS NULL FROM t ORDER BY id;
+}
+expect {
+    1.00|t
+    2.0|t
+}
+
+test fk-on-update-set-default-of-a-self-reference-runs-for-an-equal-key-with-other-bytes {
+    CREATE TABLE t (id int, a numeric PRIMARY KEY, b numeric DEFAULT 2.0 REFERENCES t ON UPDATE SET DEFAULT);
+    INSERT INTO t VALUES (2, 2.0, NULL), (1, 1.0, 1.0), (3, 3.0, 1.0);
+    UPDATE t SET a = 1.00 WHERE a = 1;
+    SELECT a, b FROM t WHERE b IS NOT NULL ORDER BY id;
+}
+expect {
+    1.00|2.0
+    3.0|2.0
+}
+
+test fk-on-update-no-action-of-a-self-reference-passes-for-an-equal-key-with-other-bytes {
+    CREATE TABLE t (id int, a numeric PRIMARY KEY, b numeric REFERENCES t);
+    INSERT INTO t VALUES (1, 1.0, 1.0), (2, 2.0, 1.0);
+    UPDATE t SET a = 1.00 WHERE a = 1;
+    SELECT a, b FROM t ORDER BY id;
+}
+expect {
+    1.00|1.0
+    2.0|1.0
+}
+
+test fk-on-update-no-action-of-a-self-reference-passes-when-both-keys-get-other-bytes {
+    CREATE TABLE t (a numeric PRIMARY KEY, b numeric REFERENCES t);
+    INSERT INTO t VALUES (1.0, 1.0);
+    UPDATE t SET a = 1.00, b = 1.000;
+    SELECT a, b FROM t;
+}
+expect {
+    1.00|1.000
+}
+
+# The action runs after the UPDATE and gives the child key of the row the
+# new parent key.
+test fk-on-update-cascade-of-a-self-reference-replaces-the-child-key-that-the-update-assigns {
+    CREATE TABLE t (a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1.0, 1.0);
+    UPDATE t SET a = 1.00, b = 1.000;
+    SELECT a, b FROM t;
+}
+expect {
+    1.00|1.00
+}
+
+test fk-on-update-restrict-of-a-self-reference-fails-for-the-row-itself {
+    CREATE TABLE t (a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE RESTRICT);
+    INSERT INTO t VALUES (1.0, 1.0);
+    UPDATE t SET a = 1.00;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "t" violates RESTRICT setting of foreign key constraint "t_b_fkey" on table "t"
+}
+
+test fk-on-update-restrict-of-a-self-reference-fails-for-another-row {
+    CREATE TABLE t (a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE RESTRICT);
+    INSERT INTO t VALUES (1.0, NULL), (2.0, 1.0);
+    UPDATE t SET a = 1.00 WHERE a = 1;
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "t" violates RESTRICT setting of foreign key constraint "t_b_fkey" on table "t"
+}

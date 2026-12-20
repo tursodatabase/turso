@@ -19,7 +19,7 @@ use crate::translate::expr::{
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
-    dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
+    dialect::{ForeignKeyComparison, ReferencedKeyChange, UnchangedChildKeyCheck},
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
     schema::{
         BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
@@ -29,7 +29,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
+        insn::{to_u32, CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -719,6 +719,7 @@ pub(super) fn emit_fk_update_checks(
         let changed = program.allocate_label();
         emit_key_change_check(
             program,
+            resolver.catalog.dialect.referenced_key_change(),
             key.old_key_start,
             key.new_key_start,
             key.parent_key.iter().map(|parent| &parent.collation),
@@ -732,6 +733,7 @@ pub(super) fn emit_fk_update_checks(
             fks,
             table_btree,
             key.old_key_start,
+            key.new_key_start,
             old_rowid_reg,
             new_start_reg,
             new_rowid_reg,
@@ -780,6 +782,7 @@ pub(super) fn emit_fk_update_checks(
         let changed = program.allocate_label();
         emit_key_change_check(
             program,
+            resolver.catalog.dialect.referenced_key_change(),
             key.old_key_start,
             key.new_key_start,
             key.parent_key.iter().map(|parent| &parent.collation),
@@ -926,12 +929,14 @@ fn prepare_parent_update_keys<'a>(
 /// `old_key_start`. For a self-referencing key, the table scan skips the
 /// current row (which still holds its OLD child key on disk) and a direct
 /// comparison checks whether this row's NEW child key references `old_key_start`.
+/// When the new parent key equals the old one, that comparison runs only for RESTRICT.
 #[expect(clippy::too_many_arguments)]
 fn emit_fk_parent_old_probes(
     program: &mut ProgramBuilder,
     fks: &[ResolvedFkRef],
     table_btree: &BTreeTable,
     old_key_start: usize,
+    new_key_start: usize,
     old_rowid_reg: usize,
     new_start_reg: usize,
     new_rowid_reg: usize,
@@ -952,6 +957,25 @@ fn emit_fk_parent_old_probes(
             resolver,
         )?;
         if is_self_ref {
+            let own_key_is_equal = program.allocate_label();
+            // The new key can equal the old one with other bytes, such as numeric 1.00 and 1.0.
+            // Then the row still has the key that its child key references. RESTRICT fails for
+            // it anyway, as in PostgreSQL.
+            if resolver.catalog.dialect.referenced_key_change()
+                == ReferencedKeyChange::OtherStoredBytes
+                && !restrict_fails_at_once(resolver, fk_ref.fk.on_update)
+            {
+                let own_key_is_unequal = program.allocate_label();
+                emit_unequal_key_check(
+                    program,
+                    old_key_start,
+                    new_key_start,
+                    fk_ref.parent_key().map(|parent| &parent.collation),
+                    own_key_is_equal,
+                    own_key_is_unequal,
+                );
+                program.preassign_label_to_next_insn(own_key_is_unequal);
+            }
             emit_fk_self_ref_old_key_check(
                 program,
                 fk_ref,
@@ -962,6 +986,7 @@ fn emit_fk_parent_old_probes(
                 layout,
                 resolver,
             )?;
+            program.preassign_label_to_next_insn(own_key_is_equal);
         }
     }
     Ok(())
@@ -969,8 +994,8 @@ fn emit_fk_parent_old_probes(
 
 /// Checks whether a self-referencing row's NEW child key references its own
 /// OLD parent key in `old_key_start`. Runs inside the `ParentProbePass::Old`
-/// key-changed block (so `old_key != new_key`), so the violation is reported
-/// as a parent-side violation before this row's child-side NEW checks run.
+/// key-changed block, so the violation is reported as a parent-side violation before
+/// this row's child-side NEW checks run.
 #[expect(clippy::too_many_arguments)]
 fn emit_fk_self_ref_old_key_check(
     program: &mut ProgramBuilder,
@@ -1774,13 +1799,60 @@ fn copy_key_from_values(
     Ok(())
 }
 
+/// Emit instructions that jump to `skip_label` when the parent key did not change and to
+/// `changed_label` when it did ([crate::dialect::Dialect::referenced_key_change]).
+fn emit_key_change_check<'a>(
+    program: &mut ProgramBuilder,
+    rule: ReferencedKeyChange,
+    old_key_start: usize,
+    new_key_start: usize,
+    parent_collations: impl ExactSizeIterator<Item = &'a CollationSeq>,
+    skip_label: BranchOffset,
+    changed_label: BranchOffset,
+) {
+    match rule {
+        ReferencedKeyChange::UnequalValue => emit_unequal_key_check(
+            program,
+            old_key_start,
+            new_key_start,
+            parent_collations,
+            skip_label,
+            changed_label,
+        ),
+        ReferencedKeyChange::OtherStoredBytes => {
+            // Two keys have the same record only when every column has the same stored
+            // bytes. Two NULLs have the same bytes.
+            let records = program.alloc_registers(2);
+            for (key_start, record) in [(old_key_start, records), (new_key_start, records + 1)] {
+                program.emit_insn(Insn::MakeRecord {
+                    start_reg: to_u32(key_start),
+                    count: to_u32(parent_collations.len()),
+                    dest_reg: to_u32(record),
+                    index_name: None,
+                    affinity_str: None,
+                });
+            }
+            program.emit_insn(Insn::Eq {
+                lhs: records,
+                rhs: records + 1,
+                target_pc: skip_label,
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            program.emit_insn(Insn::Goto {
+                target_pc: changed_label,
+            });
+        }
+    }
+}
+
 /// Emit instructions to detect if key values have changed between old and new
 /// registers. NULL values compare equal here, and each key column compares with
 /// the collation of its parent column, matching SQLite's FK action WHEN guard
 /// (`old.k IS new.k`, where old.k has the parent column's collation). Jumps to
 /// `skip_label` if all values are equal, falls through to `changed_label` if
 /// any differ.
-fn emit_key_change_check<'a>(
+fn emit_unequal_key_check<'a>(
     program: &mut ProgramBuilder,
     old_key_start: usize,
     new_key_start: usize,
@@ -2537,6 +2609,7 @@ pub(super) fn fire_fk_update_actions(
         let key_changed = program.allocate_label();
         emit_key_change_check(
             program,
+            resolver.catalog.dialect.referenced_key_change(),
             old_key_start,
             new_key_start,
             fk_ref.parent_key().map(|parent| &parent.collation),
@@ -2766,7 +2839,7 @@ mod tests {
         let changed = program.allocate_label();
 
         let binary = CollationSeq::BINARY;
-        emit_key_change_check(&mut program, 1, 2, std::iter::once(&binary), skip, changed);
+        emit_unequal_key_check(&mut program, 1, 2, std::iter::once(&binary), skip, changed);
 
         assert!(
             program.insns.iter().any(|insn| matches!(
