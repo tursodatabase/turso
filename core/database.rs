@@ -47,7 +47,7 @@ use crate::{
     Buffer, BufferPool, CipherMode, Completion, CompletionError, Connection, DatabaseStorage,
     Dialect, EncryptionKey, IOResult, InternalVirtualTable, LimboError, MemoryIO, MvStore,
     OpenFlags, PageCodec, PageCodecId, PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode,
-    SyscallIO, VirtualTable, Wal, WalFile, WalFileShared, IO,
+    SyscallIO, VirtualTable, Wal, WalAutoActions, WalFile, WalFileShared, IO,
 };
 use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap as HashMap;
@@ -2990,6 +2990,38 @@ impl Database {
 
     pub fn is_readonly(&self) -> bool {
         self.open_flags.contains(OpenFlags::ReadOnly)
+    }
+
+    /// Lowers the count of connections that use this database. When the
+    /// caller was the last one, checkpoints the WAL through `pager`, as SQLite
+    /// does when the last connection to a database closes it.
+    /// `auto_actions` is the caller's setting of automatic WAL actions.
+    pub(crate) fn release_connection(
+        &self,
+        pager: &Pager,
+        auto_actions: WalAutoActions,
+        sync_mode: SyncMode,
+    ) -> Result<()> {
+        // For MVCC the shutdown checkpoint only fsyncs the WAL, which is needed only while
+        // the WAL holds frames that are not yet copied into the database file.
+        let should_checkpoint_on_close = pager.wal.as_ref().is_none_or(|wal| {
+            wal.should_checkpoint_on_close()
+                && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
+        });
+        if self.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
+            && !self.is_readonly()
+            && !self.is_in_memory_db()
+            && should_checkpoint_on_close
+        {
+            // The MVCC checkpoint state machine drives the WAL of an MVCC database.
+            let auto_actions = if self.mvcc_enabled() {
+                WalAutoActions::empty()
+            } else {
+                auto_actions
+            };
+            pager.checkpoint_shutdown(auto_actions, sync_mode)?;
+        };
+        Ok(())
     }
 
     /// Non-blocking read of the 512-byte database file header (page 1's

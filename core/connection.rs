@@ -18,6 +18,7 @@ use crate::sync::{
     Arc, Mutex, RwLock,
 };
 use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
+use crate::turso_assert;
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::types::{WalFrameInfo, WalState};
@@ -42,7 +43,6 @@ use crate::{
     QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value, VirtualTable,
     WalAutoActions, WallClockInstant,
 };
-use crate::{is_memory_like, turso_assert};
 use crate::{MAIN_DB_ID, TEMP_DB_ID};
 use arc_swap::ArcSwap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -2549,23 +2549,8 @@ impl Connection {
         self.index_methods_on_transaction_rolled_back();
         self.clear_mvcc_log_meta();
 
-        let is_memory_db = is_memory_like(&self.db.path);
-        // For MVCC the shutdown checkpoint only fsyncs the WAL, which is needed only while
-        // the WAL holds frames that are not yet copied into the database file.
-        let should_checkpoint_on_close = pager.wal.as_ref().is_none_or(|wal| {
-            wal.should_checkpoint_on_close()
-                && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
-        });
-        if self.db.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
-            && !self.db.is_readonly()
-            && !is_memory_db
-            && should_checkpoint_on_close
-        {
-            self.pager
-                .load()
-                .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
-        };
-        Ok(())
+        self.db
+            .release_connection(&pager, self.wal_auto_actions(), self.get_sync_mode())
     }
 
     /// Disable every automatic WAL maintenance action for this connection
