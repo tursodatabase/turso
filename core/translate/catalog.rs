@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
@@ -10,7 +10,7 @@ use crate::function::Func;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
 use crate::security::permission::{Action, Object, PermissionDenied};
-use crate::security::roles::RoleId;
+use crate::security::roles::{RoleId, UsageRole, UsageState};
 use crate::sync::Arc;
 use crate::util::normalize_ident;
 use crate::{AggregateClause, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
@@ -49,11 +49,9 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: crate::namespace::SearchOrder,
-    /// The role that needs USAGE on a namespace of the main database to look
-    /// an object up in it, or None when no role does: the statement is the
-    /// engine's, or its role is a superuser. See
-    /// [`CatalogContext::limit_to_usable_namespaces`].
-    usage_role: Cell<Option<RoleId>>,
+    /// The role that needs USAGE on a schema to look up an object in it, as in `app.t`.
+    /// None for an internal statement or a superuser. The typer shares it.
+    usage_role: UsageRole,
 }
 
 /// How deep an expression may be after the calls of SQL functions in it
@@ -65,7 +63,7 @@ pub(crate) struct CatalogContext<'a> {
 /// 36 KB of stack in a debug build. A thread with a 2 MiB stack thus
 /// compiles about 55 such levels. A function whose body calls the function
 /// again would otherwise be inlined forever.
-const MAX_INLINE_DEPTH: usize = 48;
+pub(super) const MAX_INLINE_DEPTH: usize = 48;
 
 /// How many expressions the inlining of one call of a statement may add
 /// to the statement: the bodies of the SQL functions that are inlined for
@@ -137,7 +135,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(None),
             has_temp_schema,
             search_order: qualifiers.search_order_targets(search_path),
-            usage_role: Cell::new(None),
+            usage_role: UsageRole::none(),
         }
     }
 
@@ -146,11 +144,16 @@ impl<'a> CatalogContext<'a> {
     /// qualifier is not looked up in a namespace without it, so the search
     /// order leaves those out, and a name qualified with one fails with
     /// `permission denied` (see [`CatalogContext::check_namespace_usage`]).
-    pub(super) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
+    pub(super) fn require_usage_for(&mut self, role: RoleId) {
         let (schema, dialect) = (self.schema, self.dialect.clone());
         self.search_order
             .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
-        self.usage_role.set(Some(role));
+        self.usage_role.set_statement_role(role);
+    }
+
+    /// The search path: where the statement looks up an unqualified name, in order.
+    pub(super) fn search_order(&self) -> &[NamespaceRef] {
+        &self.search_order
     }
 
     /// Runs `f` with no USAGE checks, for an expression of a definition that
@@ -159,14 +162,28 @@ impl<'a> CatalogContext<'a> {
     pub(super) fn without_usage_checks<T>(&self, f: impl FnOnce() -> T) -> T {
         let role = self.usage_role.replace(None);
         let result = f();
-        self.usage_role.set(role);
+        self.usage_role.replace(role);
         result
     }
 
-    /// The role whose USAGE on a namespace a lookup needs, None for none.
-    /// Replaced while the statement compiles something as the superuser.
-    pub(super) fn replace_usage_role(&self, role: Option<RoleId>) -> Option<RoleId> {
-        self.usage_role.replace(role)
+    /// Runs `f` with the statement role's USAGE checks, for an SQL function body. PostgreSQL
+    /// binds the body as the caller, and tursopg refuses SECURITY DEFINER.
+    pub(super) fn as_caller_of_function_body<T>(&self, f: impl FnOnce() -> T) -> T {
+        let role = self.usage_role.replace(self.usage_role.statement_role());
+        let result = f();
+        self.usage_role.replace(role);
+        result
+    }
+
+    /// Sets the roles that need USAGE for a lookup and returns the old ones.
+    /// [UsageState::NONE] while the statement compiles something as the superuser.
+    pub(super) fn replace_usage_state(&self, state: UsageState) -> UsageState {
+        self.usage_role.replace_state(state)
+    }
+
+    /// The role that needs USAGE for a lookup, shared with the typer.
+    pub(super) fn usage_role(&self) -> &UsageRole {
+        &self.usage_role
     }
 
     /// The role whose USAGE on a namespace a name that the statement writes
@@ -207,12 +224,42 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(self.database_scope.borrow().clone()),
             has_temp_schema: self.has_temp_schema,
             search_order: self.search_order.clone(),
-            usage_role: Cell::new(self.usage_role.get()),
+            usage_role: self.usage_role.clone(),
         }
     }
 
     pub fn schema(&self) -> &Schema {
         self.schema
+    }
+
+    /// The context for an internal statement about SQLite tables that core writes while
+    /// it compiles this statement. No search path and no USAGE checks.
+    pub(super) fn for_internal_statement(&self) -> Self {
+        Self::new(
+            self.schema,
+            self.database_schemas,
+            self.temp_database,
+            self.attached_databases,
+            self.qualifiers,
+            self.symbol_table,
+            self.enable_custom_types,
+            self.dialect.get_internal_dialect(),
+            None,
+        )
+    }
+
+    /// The typer for the statement's schema. For code that holds a typed node or column,
+    /// which only a typed dialect makes.
+    #[track_caller]
+    pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
+        self.typer_if_any()
+            .expect("only a typed dialect has typed nodes and typed columns")
+    }
+
+    /// [Self::typer] for code that holds nothing typed but passes the typer on.
+    /// None without a typer.
+    pub(super) fn typer_if_any(&self) -> Option<&dyn crate::dialect::DialectTyper> {
+        self.dialect.typer(Some(self.schema))
     }
 
     pub(super) fn has_temp_database(&self) -> bool {
@@ -529,9 +576,12 @@ impl<'a> CatalogContext<'a> {
 
         Ok(expr_contains_subquery(expr)
             || crate::translate::expr::expr_references_any_subquery(expr)
-            || expr_contains_function(expr, self, |func| {
-                is_volatile_function(func, self.dialect.as_ref())
-            })?)
+            || expr_contains_function(
+                expr,
+                self,
+                |func| is_volatile_function(func, self.dialect.as_ref()),
+                |_| unreachable!("a typed statement inlines its calls when it is bound"),
+            )?)
     }
 
     /// Fails when a call of `name` with `argument_count` arguments calls an
@@ -1186,7 +1236,7 @@ pub(super) fn check_inlined_depth(expr: &ast::Expr) -> Result<()> {
 
 /// Whether `expr` is more than `levels` levels deep. It calls itself for
 /// at most `levels` levels.
-fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
+pub(super) fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
     use crate::translate::expr::{walk_expr, WalkControl};
 
     if levels == 0 {
@@ -1277,7 +1327,7 @@ fn resolve_function(
 
 /// Adds `count` to `added`, the expressions that inlining has added for a
 /// call of function `called`, and fails when they are too many.
-fn count_added_expressions(added: &mut usize, count: usize, called: &str) -> Result<()> {
+pub(super) fn count_added_expressions(added: &mut usize, count: usize, called: &str) -> Result<()> {
     *added = added.saturating_add(count);
     if *added > MAX_INLINED_EXPRESSIONS {
         return Err(LimboError::NotSupported(format!(

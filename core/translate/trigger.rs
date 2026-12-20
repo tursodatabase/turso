@@ -435,6 +435,8 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
                 | ast::Expr::TypedCall { .. }
+                | ast::Expr::Typed(_)
+                | ast::Expr::Unresolved(_)
                 | ast::Expr::MergedColumn(..)
                 | ast::Expr::Id(..)
                 | ast::Expr::Column { .. }
@@ -577,7 +579,7 @@ fn check_select_table_ref(
         ast::SelectTable::Table(qname, ..) => {
             check_qname(qname)?;
         }
-        ast::SelectTable::TableCall(qname, args, _) => {
+        ast::SelectTable::TableCall(qname, args, _, _) => {
             check_qname(qname)?;
             for arg in args {
                 check_expr(arg)?;

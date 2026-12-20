@@ -40,6 +40,39 @@ pub(crate) fn add_aggregate(
     expr: &Expr,
     resolver: &Resolver,
 ) -> Result<()> {
+    if let Expr::Typed(typed) = expr {
+        let ast::Typed::Aggregate {
+            distinct,
+            args,
+            filter,
+            ..
+        } = &**typed
+        else {
+            unreachable!("a typed aggregate call is an Aggregate node");
+        };
+        if aggs
+            .iter()
+            .all(|a| !exprs_are_equivalent(&a.original_expr, expr))
+        {
+            aggs.push(Aggregate {
+                order_cursor: None,
+                func: AggFunc::Dialect(resolver.typing.typer().aggregate(expr)),
+                args: args.clone(),
+                original_expr: expr.clone(),
+                distinctness: if *distinct {
+                    Distinctness::Distinct {
+                        ctx: None,
+                        ordered: false,
+                    }
+                } else {
+                    Distinctness::NonDistinct
+                },
+                filter_expr: filter.clone().map(Box::new),
+                fraction_reg: None,
+            });
+        }
+        return Ok(());
+    }
     let (name, args, distinctness, filter_over, order_by, within_group) = match expr {
         Expr::FunctionCall {
             name,
@@ -602,14 +635,22 @@ pub(super) fn parse_where(
     if let Some(mut where_expr) = where_clause {
         // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        rewrite_between_exprs(&mut where_expr, Some(resolver))?;
+        // The typer writes the two comparisons of `x BETWEEN a AND b` itself.
+        if !resolver.typing.has_typer() {
+            rewrite_between_exprs(&mut where_expr, Some(resolver))?;
+        }
         // SQLite resolves the names of the whole WHERE expression in one walk
         // (resolveSelectStep), and the order of the walk decides which error
         // it reports. So the expression is split into terms after binding.
         bind_names_and_subqueries(
             &mut where_expr,
             Some(table_references),
-            scope,
+            &BindScope {
+                completion: crate::translate::expr::FinishMode::Place(
+                    crate::dialect::ExprClauseKind::Condition { clause: "WHERE" },
+                ),
+                ..*scope
+            },
             resolver,
             binder,
             connection,
@@ -686,6 +727,9 @@ pub(super) fn bind_join_conditions(
             aliases: names.aliases,
             hides_enclosing_queries: names.hides_enclosing_queries,
             hidden_tables: &hidden_tables,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause: "JOIN/ON" },
+            ),
             ..*scope
         };
         bind_names_and_subqueries(
@@ -1180,14 +1224,19 @@ pub(super) fn append_vtab_predicates_to_where_clause(
         } else {
             Vec::new()
         };
-        let argument_scope = if reads_only_earlier_tables {
-            BindScope {
-                aliases: &[],
-                hidden_tables: &hidden_tables,
-                ..*scope
+        let argument_scope = BindScope {
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::FromFunction,
+            ),
+            ..if reads_only_earlier_tables {
+                BindScope {
+                    aliases: &[],
+                    hidden_tables: &hidden_tables,
+                    ..*scope
+                }
+            } else {
+                *scope
             }
-        } else {
-            *scope
         };
         bind_names_and_subqueries(
             &mut expr,
@@ -1335,10 +1384,16 @@ pub(super) fn parse_limit(
         query: scope.query,
         ..scope.root()
     };
-    // FIXME(pg-catalog): PostgreSQL converts LIMIT and OFFSET to int8
-    // (transformLimitClause). A typed LIMIT keeps the type of its expression
-    // here. The counter holds a 64-bit integer, so the value is the same.
-    for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
+    let clauses = [(&mut limit.expr, "LIMIT")]
+        .into_iter()
+        .chain(limit.offset.as_mut().map(|offset| (offset, "OFFSET")));
+    for (expr, clause) in clauses {
+        let scope = BindScope {
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::LimitOffset { clause },
+            ),
+            ..scope
+        };
         bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))

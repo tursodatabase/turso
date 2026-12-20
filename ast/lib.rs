@@ -2,6 +2,13 @@ pub mod check;
 pub mod error;
 pub mod fmt;
 pub mod keyword;
+pub mod typed;
+
+pub use typed::{
+    BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InSubqueryColumnTest,
+    OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId, TypeMod, Typed, Unresolved,
+    ValueType,
+};
 
 use std::{num::NonZeroU32, sync::Arc};
 
@@ -250,6 +257,9 @@ pub enum Stmt {
         /// parameters of the function as numbered parameters. The engine
         /// checks that it can compile the expression in place of a call.
         body: Box<Expr>,
+        /// The declared parameter and result types. None in SQLite, and when the types are
+        /// known only at a call, as for a parameter of type `anyelement`.
+        types: Option<FunctionTypes>,
         /// The text of the statement in the frontend's syntax. The engine
         /// does not read it; the dialect stores it.
         sql: String,
@@ -527,36 +537,6 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
-/// A dialect's type id (a pg_type oid in PostgreSQL). The engine only stores
-/// and compares it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TypeId(pub u32);
-
-/// A type modifier (PostgreSQL's typmod), such as the length in `varchar(5)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TypeMod(pub i32);
-
-impl TypeMod {
-    /// No modifier (-1 in PostgreSQL).
-    pub const NONE: TypeMod = TypeMod(-1);
-}
-
-/// A type and its modifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DialectType {
-    pub id: TypeId,
-    pub modifier: TypeMod,
-}
-
-/// A dialect's function id (a pg_proc oid in PostgreSQL). A typed call runs
-/// the function that the dialect registered under this id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct FunctionId(pub u32);
-
 /// What the engine tells a dialect while the dialect types a bound expression.
 pub trait TypingContext {
     /// The type of this column, or None if the engine doesn't know it.
@@ -568,6 +548,16 @@ pub trait TypingContext {
     /// Whether the engine reads a call of `name` with `arg_count` arguments
     /// as a call of an SQL function that a user defined.
     fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool;
+}
+
+/// Returns the types of the columns and subqueries that a bound expression reads.
+/// The typer calls it to type a column reference.
+pub trait ColumnTypes {
+    /// The type and collation of a column of a table, subquery, CTE or join.
+    fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
+
+    /// The result column types of the subquery behind an [Expr::SubqueryResult].
+    fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ValueType>;
 }
 
 /// SQL expression
@@ -826,6 +816,11 @@ pub enum Expr {
         /// pg_amop.
         comparison: Option<Operator>,
     },
+    /// Syntax that a typed dialect resolves from types. Binding replaces it with [Expr::Typed].
+    /// Example: PostgreSQL's `a + b` chooses its operator from the types of `a` and `b`.
+    Unresolved(Box<Unresolved>),
+    /// An expression that the typer typed. The parser never writes it.
+    Typed(Box<Typed>),
 }
 
 impl Default for Expr {
@@ -873,6 +868,8 @@ pub enum ParameterKind {
         /// OLD.rowid, or NEW.id when id is the INTEGER PRIMARY KEY. Like a
         /// rowid column, it has INTEGER affinity.
         is_rowid: bool,
+        /// The value's type in a typed dialect, without a type modifier.
+        dialect_type: Option<DialectType>,
     },
 }
 
@@ -916,6 +913,21 @@ impl Parameter {
                 custom_type: custom_type.map(Box::new),
                 collation: collation.map(Into::into),
                 is_rowid,
+                dialect_type: None,
+            },
+        }
+    }
+
+    /// A parameter that reads a caller's column, such as a foreign key action's parent key,
+    /// in a typed dialect.
+    pub fn for_typed_column(index: NonZeroU32, dialect_type: DialectType) -> Self {
+        Self {
+            index,
+            kind: ParameterKind::CallerColumn {
+                custom_type: None,
+                collation: None,
+                is_rowid: false,
+                dialect_type: Some(dialect_type),
             },
         }
     }
@@ -975,6 +987,8 @@ pub enum SubqueryType {
         /// result raises the error if it is NULL.
         row_count_reg: Option<usize>,
     },
+    /// `ARRAY(subquery)` in a typed dialect. The array is stored in one register.
+    Array { result_reg: usize },
     /// IN subquery; result is stored in an ephemeral index.
     /// Example: `x <NOT> IN (SELECT ...)`
     In {
@@ -982,6 +996,9 @@ pub enum SubqueryType {
         /// Affinity string used by the IN operator probe and ephemeral materialization.
         /// Mirrors SQLite's exprINAffinity behavior.
         affinity_str: Arc<String>,
+        /// The typer's comparison for each subquery column. Empty in SQLite, which compares
+        /// by `affinity_str`.
+        tests: Vec<InSubqueryColumnTest>,
     },
 }
 
@@ -1487,8 +1504,14 @@ pub struct JoinedSelectTable {
 pub enum SelectTable {
     /// table
     Table(QualifiedName, Option<As>, Option<Indexed>),
-    /// table function call
-    TableCall(QualifiedName, Vec<Box<Expr>>, Option<As>),
+    /// table function call. The last field has what PostgreSQL writes
+    /// after the call besides the alias. The SQLite parser writes None.
+    TableCall(
+        QualifiedName,
+        Vec<Box<Expr>>,
+        Option<As>,
+        Option<Box<TableCallColumns>>,
+    ),
     /// `SELECT` subquery
     Select {
         select: Select,
@@ -1497,6 +1520,20 @@ pub enum SelectTable {
     },
     /// subquery
     Sub(FromClause, Option<As>),
+}
+
+/// The clauses of a function in FROM that name or add its columns
+/// (PostgreSQL's RangeFunction).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TableCallColumns {
+    /// `WITH ORDINALITY`: one more column, the number of the row.
+    pub ordinality: bool,
+    /// The column alias list `AS t(a, b)`.
+    aliases: Vec<Name>,
+    /// The column definition list `AS t(a int, b text)`, for a function that
+    /// returns `record`.
+    pub definitions: Vec<ColumnDefinition>,
 }
 
 /// Join operators
@@ -1769,6 +1806,16 @@ impl Name {
     pub const fn quoted(&self) -> bool {
         self.quote.is_some()
     }
+}
+
+/// The declared types of a function that `CREATE FUNCTION` makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionTypes {
+    /// The type of each parameter, in order.
+    pub parameters: Vec<DialectType>,
+    /// The type of the result.
+    pub result: DialectType,
 }
 
 /// A function that `DROP FUNCTION` names.
@@ -2874,6 +2921,8 @@ pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Type {
+    /// The schema in a type name such as `s.mood`. Core does not read it.
+    pub namespace: Option<String>,
     /// type name
     pub name: String, // TODO Validate: Ids+
     /// type size

@@ -1139,6 +1139,14 @@ impl CallerRegisters {
     }
 }
 
+/// A loop over the elements of a typed dialect's array ([Insn::DialectArrayOpen]).
+struct DialectArrayLoop {
+    /// The elements not read yet.
+    elements: std::vec::IntoIter<Value>,
+    /// The elements kept for the array that the loop builds.
+    kept: Vec<Value>,
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
@@ -1310,6 +1318,8 @@ pub struct ProgramState {
     /// RowSet objects stored by register index. None until the first RowSet
     /// instruction runs, because most programs have none.
     rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
+    /// The typed array loops, by the register that names each loop.
+    dialect_array_loops: FxHashMap<usize, DialectArrayLoop>,
     // Cache of unused allocated Vecs
     spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
@@ -1447,6 +1457,7 @@ impl ProgramState {
             fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
+            dialect_array_loops: FxHashMap::default(),
             spare_agg_payloads: Vec::new(),
             bloom_filters: None,
             hash_tables: None,
@@ -1671,6 +1682,9 @@ impl ProgramState {
         self.fk_deferred_violations_when_stmt_started = Default::default();
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
+        }
+        if !self.dialect_array_loops.is_empty() {
+            self.dialect_array_loops.clear();
         }
         if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
             bloom_filters.clear();
@@ -2587,7 +2601,9 @@ pub struct PreparedProgram {
     /// `Vdbe.bIsReader`.
     reads_database_file: bool,
     pub(crate) result_columns: Vec<ResultSetColumn>,
-    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// What `Statement::get_column_type_info` reports for each result column.
+    /// None when no types were worked out for the statement.
+    pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub(crate) table_references: TableReferences,
     pub sql: String,

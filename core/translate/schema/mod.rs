@@ -41,7 +41,8 @@ use crate::translate::expr::expr_type::{
     without_wrappers, BuiltinType, ExprType,
 };
 use crate::translate::expr::{
-    bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
+    bind_generated_column, bind_self_reference, takes_input_of_type, walk_expr, SelfReference,
+    WalkControl,
 };
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
@@ -614,6 +615,9 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
+        // The typer already checked the types.
+        ast::Expr::Typed(_) => {}
+        ast::Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
         // The child expressions of these variants are not checked. SQLite accepts
         // a CHECK with a mismatched comparison inside them, so databases that hold
         // such a CHECK must still open and vacuum.
@@ -695,6 +699,8 @@ fn validate(
                     ast::ColumnConstraint::Default(expr) => {
                         validate_default_expr(expr, col_i)?;
                     }
+                    // In a typed dialect, the typer reads the collation with the column's type.
+                    ast::ColumnConstraint::Collate { .. } if binder.typing.has_typer() => {}
                     ast::ColumnConstraint::Collate { collation_name } => {
                         let collation = resolver.resolve_collation(collation_name.as_str())?;
                         if collation.is_custom() {
@@ -734,6 +740,11 @@ fn validate(
             resolver.schema().ident_rules(),
             resolver.dialect.foreign_key_column_count_check(),
             &*connection.dialect(),
+            crate::schema::ColumnTyping {
+                typer: resolver.typer_if_any(),
+                search_order: resolver.search_order(),
+                usage_role: resolver.usage_role(),
+            },
         )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
@@ -771,9 +782,18 @@ fn validate(
                 validate_check_types_in_expr(&expr, &col_refs, resolver)?;
             }
         }
-        for constraint in column_constraints {
-            if let ast::ColumnConstraint::Generated { expr, .. } = &constraint.constraint {
-                bind(expr, SelfReference::GeneratedColumn)?;
+        for (pos, column) in columns.iter().enumerate() {
+            for constraint in &column.constraints {
+                if let ast::ColumnConstraint::Generated { expr, .. } = &constraint.constraint {
+                    bind_generated_column(
+                        &mut expr.as_ref().clone(),
+                        &self_table,
+                        pos,
+                        TableInternalId::SELF_TABLE,
+                        namespace,
+                        binder,
+                    )?;
+                }
             }
         }
         // Rules for new tables only: VACUUM creates the tables the database
@@ -830,7 +850,20 @@ fn validate(
             // code gives the errors in the same order.
             for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
                 if let Some((_, column)) = table.get_column(&key.name) {
-                    check_index_key_column_type(column, &table, resolver)?;
+                    check_index_key_column_type(column, &table, binder, connection.mvcc_enabled())?;
+                }
+            }
+            // The table's rows are in rowid order, which orders alias values as integers.
+            if let Some((_, column)) = table.get_rowid_alias_column() {
+                if let Some(ty) = column.value_type() {
+                    check_index_key_column_type(column, &table, binder, connection.mvcc_enabled())?;
+                    // FIXME(pg-opfamily): a table's rows are in rowid order, and no typed
+                    // comparison can change it. PostgreSQL keeps a primary key in an index.
+                    crate::translate::collate::engine_order_collation(
+                        resolver.typer(),
+                        ty,
+                        crate::dialect::KeyRequirement::Order,
+                    )?;
                 }
             }
             check_foreign_key_targets(&table, namespace, binder, connection)?;
@@ -853,6 +886,7 @@ fn check_foreign_key_targets(
 ) -> Result<()> {
     let checks = binder.catalog.dialect.checks();
     let schema = binder.catalog.schema();
+    let typer = binder.catalog.typer_if_any();
     for fk in &table.foreign_keys {
         checks.check_foreign_key_target(&|| {
             foreign_key_target_problem(fk, table, true, namespace, binder)
@@ -862,12 +896,47 @@ fn check_foreign_key_targets(
         // accepts a key to a table that does not exist, as SQLite does, has no
         // column types to check.
         if references_new_table(fk, table, namespace) {
+            check_foreign_key_column_types(typer, fk, table, table)?;
             checks.check_foreign_key_column_types(schema, fk, table, table)?;
         } else if let Some(parent) =
             schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
         {
+            check_foreign_key_column_types(typer, fk, table, &parent)?;
             checks.check_foreign_key_column_types(schema, fk, table, &parent)?;
         }
+    }
+    Ok(())
+}
+
+/// Fails when a column of the foreign key `fk` cannot be compared with the parent column it
+/// references, as in PostgreSQL. Skips missing columns (a later check reports them) and pairs
+/// of untyped columns.
+pub(super) fn check_foreign_key_column_types(
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+    fk: &ForeignKey,
+    child: &BTreeTable,
+    parent: &BTreeTable,
+) -> Result<()> {
+    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
+        parent
+            .primary_key_columns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect()
+    } else {
+        fk.parent_columns.iter().map(String::as_str).collect()
+    };
+    for (child_column, parent_column) in fk.child_columns.iter().zip(parent_columns) {
+        let (Some((_, child_column)), Some((_, parent_column))) = (
+            child.get_column(child_column),
+            parent.get_column(parent_column),
+        ) else {
+            continue;
+        };
+        if (child_column.value_type(), parent_column.value_type()) == (None, None) {
+            continue;
+        }
+        crate::schema::typed_key_column_comparison(typer, fk, child, child_column, parent_column)?;
     }
     Ok(())
 }
@@ -1228,6 +1297,10 @@ pub(super) fn check_column_type(
     is_strict: bool,
     catalog: &CatalogContext,
 ) -> Result<()> {
+    // The typer already refused unknown types when it built the column. These are SQLite's rules.
+    if catalog.typer_if_any().is_some() {
+        return Ok(());
+    }
     let schema = catalog.schema();
     let Some(col_type) = &column.col_type else {
         if is_strict {
@@ -1306,6 +1379,9 @@ struct CtasInfo {
     schema_sql: String,
     column_names: Vec<String>,
     strict: bool,
+    /// Whether `schema_sql` is in the dialect's syntax ([typed_ctas_columns]). If not, it is
+    /// SQLite text.
+    dialect_text: bool,
 }
 
 /// Pre-plan the SELECT to derive the schema for a CTAS table.
@@ -1357,6 +1433,22 @@ fn derive_ctas_schema(
         .collect();
     crate::translate::plan::make_column_names_unique(resolver.schema().ident_rules(), &mut names);
 
+    // Typed result columns come from the typer. Without a typer they are None.
+    if let Some(types) = plan.result_value_types() {
+        let (sql_parts, col_defs) = typed_ctas_columns(types, &names, resolver)?;
+        let info = CtasInfo {
+            plan,
+            schema_sql: format!("CREATE TABLE {table_name_in_sql}({})", sql_parts.join(",")),
+            column_names: names,
+            strict: false,
+            dialect_text: true,
+        };
+        return Ok((info, col_defs));
+    }
+    resolver
+        .typing
+        .assert_no_untyped_result_columns(result_columns);
+
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
     let mut declared = Vec::with_capacity(result_columns.len());
@@ -1396,6 +1488,7 @@ fn derive_ctas_schema(
             None
         } else {
             Some(ast::Type {
+                namespace: None,
                 name: ty,
                 size: None,
                 array_dimensions,
@@ -1417,8 +1510,63 @@ fn derive_ctas_schema(
             if strict { " STRICT" } else { "" }
         ),
         strict,
+        dialect_text: false,
     };
     Ok((info, col_defs))
+}
+
+/// The column definitions and SQL text that CREATE TABLE AS makes for typed result columns.
+/// Each type name is quoted, so that it reads back as the same type: in PostgreSQL a bare
+/// `char` or `bit` gets a type modifier.
+fn typed_ctas_columns(
+    types: Vec<ast::ValueType>,
+    names: &[String],
+    resolver: &Resolver,
+) -> Result<(Vec<String>, Vec<ColumnDefinition>)> {
+    let typer = resolver.catalog.typer();
+    let mut sql_parts = Vec::with_capacity(names.len());
+    let mut col_defs = Vec::with_capacity(names.len());
+    for (name, ty) in names.iter().zip(types) {
+        let declared = typer.declaration_of_type(name, ty)?;
+        let read_back = typer
+            .type_of_declaration(
+                &declared.ty,
+                declared.collation.as_ref(),
+                &[],
+                &crate::UsageRole::none(),
+            )
+            .unwrap_or_else(|error| {
+                panic!("the declared type of column {name} of CREATE TABLE AS fails: {error}")
+            });
+        turso_assert!(
+            read_back == ty,
+            "the declared type of a column of CREATE TABLE AS reads back as the type of the column"
+        );
+        // Quote each name so that a dialect that folds unquoted names, like PostgreSQL, keeps it.
+        let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+        let mut text = format!("{} {}", quoted(name), quoted(&declared.ty.name));
+        if let Some(size) = &declared.ty.size {
+            text.push_str(&format!("({size})"));
+        }
+        text.push_str(&"[]".repeat(declared.ty.array_dimensions as usize));
+        let mut constraints = Vec::new();
+        if let Some(collation) = declared.collation {
+            text.push_str(&format!(" COLLATE {}", quoted(collation.as_str())));
+            constraints.push(ast::NamedColumnConstraint {
+                name: None,
+                constraint: ast::ColumnConstraint::Collate {
+                    collation_name: collation,
+                },
+            });
+        }
+        sql_parts.push(text);
+        col_defs.push(ColumnDefinition {
+            col_name: ast::Name::exact(name.clone()),
+            col_type: Some(declared.ty),
+            constraints,
+        });
+    }
+    Ok((sql_parts, col_defs))
 }
 
 /// The name of the registered type to declare for result column `column`, and the dimensions of
@@ -1561,6 +1709,11 @@ fn emit_ctas_insert(
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
         &*connection.dialect(),
+        crate::schema::ColumnTyping {
+            typer: resolver.catalog.typer_if_any(),
+            search_order: resolver.catalog.search_order(),
+            usage_role: resolver.catalog.usage_role(),
+        },
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
     // stored value consistent with the declared type of the CTAS column.
@@ -1682,11 +1835,16 @@ pub(super) fn translate_create_table(
         normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let mangled_tbl_name = resolver.mangle_name(namespace, &normalized_tbl_name);
 
+    // SQLite custom types have arrays. Without them, the dialect decides about array columns.
     if !connection.experimental_custom_types_enabled() {
         if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = &body {
             for col in columns {
                 if col.col_type.as_ref().is_some_and(|t| t.is_array()) {
-                    bail_parse_error!("Array column types are not supported in SQLite mode");
+                    resolver
+                        .catalog
+                        .dialect
+                        .checks()
+                        .check_array_column_type()?;
                 }
             }
         }
@@ -1719,7 +1877,9 @@ pub(super) fn translate_create_table(
     // The column types are checked after the name is known to be free, so IF NOT
     // EXISTS on an existing table succeeds whatever the SELECT returns.
     if let Some(info) = &ctas_info {
-        check_ctas_column_types(&info.plan, &info.column_names, resolver, connection)?;
+        if info.plan.result_value_types().is_none() {
+            check_ctas_column_types(&info.plan, &info.column_names, resolver, connection)?;
+        }
     }
 
     // Like SQLite, the body is only checked when the table is really created,
@@ -1873,6 +2033,11 @@ pub(super) fn translate_create_table(
         resolver.schema().ident_rules(),
         resolver.catalog.dialect.foreign_key_column_count_check(),
         &*connection.dialect(),
+        crate::schema::ColumnTyping {
+            typer: resolver.catalog.typer_if_any(),
+            search_order: resolver.catalog.search_order(),
+            usage_role: resolver.catalog.usage_role(),
+        },
     )?;
     // The schema of the table's database does the same when it loads the
     // table, so the catalog sees the table as a later statement will.
@@ -1883,7 +2048,10 @@ pub(super) fn translate_create_table(
         column.bind_default(resolver)?;
     }
     for column in table.columns() {
-        check_default_type(column, resolver)?;
+        // The typer already converted the DEFAULT of a typed column.
+        if column.value_type().is_none() {
+            check_default_type(column, resolver)?;
+        }
     }
     // The catalog command of the dialect reads the key columns of each
     // constraint, so a key column that the table does not have must fail
@@ -1935,7 +2103,12 @@ pub(super) fn translate_create_table(
         })
         .collect();
     let text = if let Some(ref info) = ctas_info {
-        TableText::FromSelect(&info.schema_sql)
+        // The dialect stores the text in its own syntax, like a CREATE TABLE,
+        // so that it reads the types back.
+        match info.dialect_text {
+            true => TableText::Statement(&info.schema_sql),
+            false => TableText::FromSelect(&info.schema_sql),
+        }
     } else if stored_names == StoredNames::Bound {
         TableText::Rewritten
     } else {

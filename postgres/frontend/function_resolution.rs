@@ -79,7 +79,7 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 ///
 /// FIXME(pg-expression-types): A value that has no type, such as a NULL, a
 /// subquery or a column of a table that is not STRICT, fails here, and an
-/// engine type is read as the PostgreSQL type it most often stands for. Typing
+/// engine type is read as the PostgreSQL type it most often stands for. TyperHandle
 /// every value removes both.
 pub(crate) fn argument_type(
     name: &str,
@@ -125,6 +125,7 @@ pub(crate) fn argument_type(
 /// The type to cast an argument to, `None` for a type that has no name here.
 fn cast_type(oid: i64) -> Option<ast::Type> {
     Some(ast::Type {
+        namespace: None,
         name: pg_type_name(oid)?.to_string(),
         size: None,
         array_dimensions: 0,

@@ -16,14 +16,14 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, ResultAliases,
-        ScalarFuncContext, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, FunctionVolatility,
+        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, ForeignKey, Index, IndexColumn, Schema, Sequence, Table, UniqueSet,
-        AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, ColumnTyping, ForeignKey, Index, IndexColumn, Schema, Sequence, Table,
+        UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -199,6 +199,11 @@ impl Dialect for PostgresDialect {
                 true,
                 self.ident_rules(),
                 self,
+                ColumnTyping {
+                    typer: None,
+                    search_order: &[],
+                    usage_role: &turso_core::UsageRole::none(),
+                },
             )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
@@ -228,6 +233,11 @@ impl Dialect for PostgresDialect {
                     true,
                     self.ident_rules(),
                     self,
+                    ColumnTyping {
+                        typer: None,
+                        search_order: &[],
+                        usage_role: &turso_core::UsageRole::none(),
+                    },
                 )?;
                 Ok(table)
             }
@@ -305,6 +315,14 @@ impl Dialect for PostgresDialect {
         let sql = turso_pg_parser::name_create_table(input, tbl_name.name.as_str())
             .unwrap_or_else(|_| input.to_string());
         Ok(encode_pg_schema_sql(&sql))
+    }
+
+    fn qualify_calls_in_ddl(
+        &self,
+        _statement: &str,
+        _calls: &[turso_core::dialect::CallQualifier],
+    ) -> Result<String> {
+        unreachable!("the typer of this dialect gives no schema for a function")
     }
 
     fn format_rewritten_table_sql(&self, stmt: &turso_core::ast::Stmt) -> Result<String> {
@@ -462,6 +480,7 @@ impl Dialect for PostgresDialect {
         Ok(
             crate::operators::common_type_name(construct, &inputs())?.map(|name| {
                 turso_core::ast::Type {
+                    namespace: None,
                     name: name.to_string(),
                     size: None,
                     array_dimensions: 0,
@@ -817,6 +836,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+        turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         true
     }
@@ -905,6 +928,13 @@ impl Dialect for PostgresDialect {
     fn typing(&self) -> &dyn DialectTyping {
         &self.typing
     }
+
+    fn typer<'a>(
+        &'a self,
+        _schema: Option<&'a Schema>,
+    ) -> Option<&'a dyn turso_core::dialect::DialectTyper> {
+        None
+    }
 }
 
 impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
@@ -925,9 +955,9 @@ impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
             strict: row.proisstrict,
             leakproof: row.proleakproof,
             volatility: match row.provolatile {
-                'i' => Volatility::Immutable,
-                's' => Volatility::Stable,
-                'v' => Volatility::Volatile,
+                'i' => FunctionVolatility::Immutable,
+                's' => FunctionVolatility::Stable,
+                'v' => FunctionVolatility::Volatile,
                 other => unreachable!("pg_proc.provolatile is i, s or v, not {other}"),
             },
         }
@@ -1374,6 +1404,39 @@ impl DialectChecks for PostgresDialect {
             foreign_key_detail_lines(connection, schema, &others, &format!("depends on {target}"));
 
         Err(LimboError::dependent_objects(target, dependents))
+    }
+
+    // Generated columns and index expressions must be immutable. PostgreSQL accepts a CHECK or a
+    // policy that is not immutable.
+    fn check_schema_expression_is_immutable(
+        &self,
+        kind: turso_core::dialect::SelfReference,
+        calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        use turso_core::dialect::SelfReference;
+        let message = match kind {
+            SelfReference::GeneratedColumn => "generation expression is not immutable",
+            SelfReference::IndexExpression => {
+                "functions in index expression must be marked IMMUTABLE"
+            }
+            SelfReference::PartialIndexWhere => {
+                "functions in index predicate must be marked IMMUTABLE"
+            }
+            SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
+        };
+        if calls_not_immutable()? {
+            return Err(sqlstate_error(
+                turso_pg_catalog::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
+                message,
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    // The typer gives a column its array type.
+    fn check_array_column_type(&self) -> Result<()> {
+        Ok(())
     }
 }
 

@@ -13,12 +13,13 @@ use crate::translate::expr::custom_type_operators::argument_types;
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
-    unqualified_column_sources, ColumnLookup, ColumnUsedMask, NonFromClauseSubquery,
-    OuterQueryReference, ResolvedColumn, SubqueryOrigin,
+    unqualified_column_sources, ColumnLookup, ColumnUsedMask, JoinInfo, JoinType,
+    NonFromClauseSubquery, OuterQueryReference, ResolvedColumn, SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
 use crate::translate::sequence::is_sequence_function;
+use crate::translate::typing::StatementTypingState;
 use crate::util::dequote;
 use crate::AggregateClause;
 
@@ -43,6 +44,10 @@ pub struct BindScope<'a> {
     pub(in crate::translate) aliases: &'a [ResultSetColumn],
     /// A bare name is an alias before it is a column, as in ORDER BY.
     pub(in crate::translate) aliases_before_columns: bool,
+    /// True when an alias that is a whole term means the result column itself, as a column number
+    /// does, so a subquery in the column is not copied. Example: `ORDER BY m` in
+    /// `SELECT (SELECT max(y) FROM u) AS m FROM t ORDER BY m` in PostgreSQL.
+    pub(in crate::translate) alias_is_result_column: bool,
     /// Joined tables of the query that the clause cannot name.
     pub(in crate::translate) hidden_tables: &'a [TableInternalId],
     /// Tables of the clause that are a row in registers, in no FROM clause:
@@ -82,6 +87,9 @@ pub struct BindScope<'a> {
     /// result columns and ORDER BY of a SELECT, but not the arguments of a
     /// call in them.
     pub(in crate::translate) allows_windows: bool,
+    /// True when the whole expression can be a set-returning call, as in
+    /// `SELECT generate_series(1, 3)`. Only `bind_result_columns` sets it.
+    pub(in crate::translate) allows_set_returning: bool,
     /// SQLite makes no code for the clause: the result columns of an EXISTS
     /// query (select.c:1433, selectInnerLoop with SRT_Exists) and its ORDER
     /// BY, which it drops (select.c:7475, IgnorableDistinct). A subquery in
@@ -99,6 +107,14 @@ pub struct BindScope<'a> {
     /// init.busy is set. A call of an unknown function is then not an error
     /// here. It fails when a statement translates the call.
     pub(in crate::translate) stored_schema: bool,
+    /// True for a column DEFAULT that the statement writes, as in `CREATE TABLE t (a int
+    /// DEFAULT 1)`. A DEFAULT cannot read a column, so it has no [SelfReference].
+    pub(in crate::translate) column_default: bool,
+    /// How a typed dialect completes the clause's expression.
+    pub(crate) completion: FinishMode,
+    /// The SQL functions whose inlined bodies hold the clause, innermost last. Empty outside a
+    /// body.
+    pub(in crate::translate) inlined_functions: &'a [ast::FunctionId],
 
     // Outputs.
     /// The lists of the query that the clause belongs to. Binding the clause
@@ -118,6 +134,23 @@ pub struct BindScope<'a> {
     /// it.
     pub(in crate::translate) subquery_reads_aggregate:
         Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+}
+
+/// Who calls the typer's `finish_expr` on a clause's expression, which applies the clause's rule.
+/// Example: `WHERE 1` fails, because PostgreSQL's WHERE needs a boolean.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FinishMode {
+    /// No one. A typed statement fails with 0A000.
+    // FIXME(pg-typer-hooks): every clause must say how its expression is completed. Remove this
+    // variant when each one does.
+    #[default]
+    Unspecified,
+    /// Name binding calls [crate::dialect::StatementTyper::finish_expr] with this place.
+    Place(crate::dialect::ExprClauseKind),
+    /// The caller, because the type depends on more than this expression: the other rows of a
+    /// VALUES list or a set operation, or the column that stores the value.
+    /// Example: `1` in `VALUES (1), (2.5)` becomes numeric.
+    ByCaller,
 }
 
 /// What binding adds to for one query: the parts of SQLite's NameContext
@@ -152,6 +185,9 @@ pub(crate) struct QueryBindContext {
     /// reported only when the query is coded. Only a SELECT moves the error
     /// into its plan. Another context drops it.
     pub(in crate::translate) codegen_error: std::cell::RefCell<Option<LimboError>>,
+    /// The function scan that [bind_set_returning_call] added for a result column.
+    /// Example: the scan of `generate_series` in `SELECT generate_series(1, 3) FROM t`.
+    pub(in crate::translate) set_returning_scan: std::cell::Cell<Option<TableInternalId>>,
 }
 
 impl QueryBindContext {
@@ -183,7 +219,7 @@ pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
 /// `type` of SQLite's sqlite3ResolveSelfReference, and decides what the
 /// expression cannot have (resolve.c notValidImpl).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SelfReference {
+pub enum SelfReference {
     Check,
     PartialIndexWhere,
     IndexExpression,
@@ -203,6 +239,18 @@ impl SelfReference {
             Self::IndexExpression => Some(ast::SchemaExprKind::IndexExpression),
             Self::GeneratedColumn => Some(ast::SchemaExprKind::GeneratedColumn),
             Self::RowSecurityPolicy => None,
+        }
+    }
+
+    /// The place's name in PostgreSQL's errors for an aggregate or window call.
+    /// Example: `aggregate functions are not allowed in check constraints`.
+    fn pg_error_clause_name(self) -> &'static str {
+        match self {
+            Self::Check => "check constraints",
+            Self::PartialIndexWhere => "index predicates",
+            Self::IndexExpression => "index expressions",
+            Self::GeneratedColumn => "column generation expressions",
+            Self::RowSecurityPolicy => "policy expressions",
         }
     }
 
@@ -254,6 +302,24 @@ pub(in crate::translate) struct SubqueryOuterReads {
     aggregate_owner: Option<(usize, String)>,
 }
 
+impl SubqueryOuterReads {
+    /// Adds the reads of `inner`, a part of this expression.
+    fn add(&mut self, inner: SubqueryOuterReads) {
+        if let Some(depth) = inner.column_depth {
+            self.column_depth = Some(self.column_depth.map_or(depth, |d| d.min(depth)));
+        }
+        if let Some((depth, name)) = inner.aggregate_owner {
+            if self
+                .aggregate_owner
+                .as_ref()
+                .is_none_or(|(d, _)| depth < *d)
+            {
+                self.aggregate_owner = Some((depth, name));
+            }
+        }
+    }
+}
+
 impl BindScope<'_> {
     /// The scope of the clause without its clause-specific fields: what a
     /// name in any clause of a query here can find besides the tables of the
@@ -263,6 +329,7 @@ impl BindScope<'_> {
     pub(crate) fn root(&self) -> BindScope<'_> {
         BindScope {
             ctes: self.ctes,
+            inlined_functions: self.inlined_functions,
             ..BindScope::default()
         }
     }
@@ -273,6 +340,24 @@ impl BindScope<'_> {
         BindScope {
             parent: Some(self),
             ..self.root()
+        }
+    }
+
+    /// Returns the clause's SQL name, such as `WHERE` or `GROUP BY`, when the scope knows it.
+    fn clause_name(&self) -> Option<&'static str> {
+        match self.completion {
+            FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause }
+                | crate::dialect::ExprClauseKind::LimitOffset { clause },
+            ) => return Some(clause),
+            FinishMode::Place(crate::dialect::ExprClauseKind::ValuesRow) => return Some("VALUES"),
+            _ => {}
+        }
+        match self.clause {
+            SubqueryOrigin::SelectGroupBy => Some("GROUP BY"),
+            SubqueryOrigin::DmlSet => Some("UPDATE"),
+            SubqueryOrigin::DmlReturning => Some("RETURNING"),
+            _ => None,
         }
     }
 
@@ -473,14 +558,73 @@ pub(crate) fn bind_self_reference(
     kind: SelfReference,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    bind_self_reference_of(expr, table, internal_id, namespace, kind, resolver, false)
+    assert_ne!(
+        kind,
+        SelfReference::GeneratedColumn,
+        "bind_generated_column binds a generated column"
+    );
+    let completion = finish_mode_of(kind);
+    let (_, analyzed) = analyze_self_reference(
+        expr,
+        table,
+        internal_id,
+        namespace,
+        self_reference_scope(kind, completion, false),
+        resolver,
+    )?;
+    inline_calls(expr, analyzed)
 }
 
-/// Binds an expression of `table`'s schema, as [bind_self_reference] does, to
-/// [TableInternalId::SELF_TABLE], when the expression comes from the stored
-/// schema. As in SQLite's resolveExprStep while init.busy is set, a call of an
-/// unknown function is not an error: the expression is valid when it was
-/// created, and the function can be one that this connection does not have.
+/// Binds a generated column's expression as [bind_self_reference] does, then casts it to the
+/// column's type with the typer. Example: `b int GENERATED ALWAYS AS (a * 1.5) STORED` stores 2
+/// for `a = 1`.
+pub(crate) fn bind_generated_column(
+    expr: &mut ast::Expr,
+    table: &Table,
+    column: usize,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let analyzed =
+        analyze_generated_column(expr, table, column, internal_id, namespace, false, resolver)?;
+    inline_calls(expr, analyzed)
+}
+
+/// [bind_generated_column] for a generated column of the stored schema.
+pub(crate) fn bind_stored_generated_column(
+    expr: &mut ast::Expr,
+    table: &Table,
+    column: usize,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let internal_id = TableInternalId::SELF_TABLE;
+    let analyzed =
+        analyze_generated_column(expr, table, column, internal_id, namespace, true, resolver)?;
+    inline_calls(expr, analyzed)
+}
+
+/// Stage 1 of [bind_generated_column].
+fn analyze_generated_column(
+    expr: &mut ast::Expr,
+    table: &Table,
+    column: usize,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Result<Analyzed> {
+    let kind = SelfReference::GeneratedColumn;
+    let scope = self_reference_scope(kind, finish_mode_of(kind), stored_schema);
+    let (tables, analyzed) =
+        analyze_self_reference(expr, table, internal_id, namespace, scope, resolver)?;
+    assign_generated_column(expr, table, column, &tables, resolver)?;
+    Ok(analyzed)
+}
+
+/// Binds an expression of `table`'s stored schema to [TableInternalId::SELF_TABLE]. As in SQLite,
+/// an unknown function is not an error, because this connection may lack a function.
 pub(crate) fn bind_stored_self_reference(
     expr: &mut ast::Expr,
     table: &Table,
@@ -488,40 +632,185 @@ pub(crate) fn bind_stored_self_reference(
     kind: SelfReference,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    bind_self_reference_of(
+    assert_ne!(
+        kind,
+        SelfReference::GeneratedColumn,
+        "bind_stored_generated_column binds a generated column"
+    );
+    let (_, analyzed) = analyze_self_reference(
         expr,
         table,
         TableInternalId::SELF_TABLE,
         namespace,
-        kind,
+        self_reference_scope(kind, finish_mode_of(kind), true),
         resolver,
-        true,
-    )
+    )?;
+    inline_calls(expr, analyzed)
 }
 
-/// Binds the DEFAULT of a column. It names no column and allows any call that
-/// a statement can make, so it has no table and no schema-expression rules.
-/// With `stored_schema`, the default comes from the stored schema, as in
-/// [bind_stored_self_reference].
-pub(crate) fn bind_column_default(
-    expr: &mut ast::Expr,
+/// Binds the `value` of a `(SELECT value)` in a row security policy as a one-column query.
+/// Returns its type, or None for SQLite.
+pub(crate) fn bind_policy_subquery_value(
+    value: &mut ast::Expr,
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> Result<Option<ast::ValueType>> {
+    let (ty, analyzed) =
+        analyze_policy_subquery_value(value, table, internal_id, namespace, false, resolver)?;
+    inline_calls(value, analyzed)?;
+    Ok(ty)
+}
+
+/// Stage 1 of [bind_policy_subquery_value].
+fn analyze_policy_subquery_value(
+    value: &mut ast::Expr,
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
     stored_schema: bool,
     resolver: &Resolver<'_>,
+) -> Result<(Option<ast::ValueType>, Analyzed)> {
+    let kind = SelfReference::RowSecurityPolicy;
+    let scope = self_reference_scope(kind, FinishMode::ByCaller, stored_schema);
+    let (tables, analyzed) =
+        analyze_self_reference(value, table, internal_id, namespace, scope, resolver)?;
+    resolver.typing.finish_result_exprs(
+        &mut [&mut *value],
+        crate::dialect::ResultListUse::Query,
+        &tables,
+    )?;
+    Ok((resolver.typing.value_type(value, Some(&tables)), analyzed))
+}
+
+/// Where the DEFAULT that [bind_column_default] binds comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultBind {
+    /// The statement that creates the column, as `CREATE TABLE t (a int DEFAULT 1)`.
+    Definition,
+    /// The DEFAULT comes from the stored schema.
+    Stored,
+    /// An INSERT computes the DEFAULT of the column's type, or NULL for a column with no DEFAULT.
+    Use,
+}
+
+/// Binds a column DEFAULT and casts it to the column's type. A DEFAULT reads no column, so the
+/// rules of [SelfReference] do not apply. Example: `DEFAULT now()` is allowed, but `now()` in a
+/// generated column is not.
+pub(crate) fn bind_column_default(
+    expr: &mut ast::Expr,
+    bind: DefaultBind,
+    column: &Column,
+    resolver: &Resolver<'_>,
 ) -> Result<()> {
+    let analyzed = analyze_column_default(expr, bind, column, resolver)?;
+    inline_calls(expr, analyzed)
+}
+
+/// Stage 1 of [bind_column_default].
+fn analyze_column_default(
+    expr: &mut ast::Expr,
+    bind: DefaultBind,
+    column: &Column,
+    resolver: &Resolver<'_>,
+) -> Result<Analyzed> {
     if !resolver.catalog.dialect.binds_names_at_create() {
-        return Ok(());
+        resolver.typing.assert_no_typer(
+            "a typed dialect binds a column DEFAULT to convert it to the column's type",
+        );
+        return Ok(Analyzed::default());
     }
     let scope = BindScope {
-        stored_schema,
+        stored_schema: bind == DefaultBind::Stored,
+        column_default: bind == DefaultBind::Definition,
+        completion: FinishMode::ByCaller,
         ..BindScope::default()
     };
     let mut no_tables = TableReferences::new(vec![], vec![]);
-    bind_names(expr, Some(&mut no_tables), &scope, resolver, None)
+    let analyzed = analyze_names(expr, Some(&mut no_tables), &scope, resolver, None)?;
+    // PostgreSQL casts a DEFAULT to the column's type at CREATE: `a int DEFAULT 'x'` fails.
+    resolver.typing.assign_to_column(
+        expr,
+        column,
+        crate::dialect::AssignKind::Default,
+        Some(&no_tables),
+    )?;
+    Ok(analyzed)
 }
 
-/// A copy of `expr`, a schema expression that is bound to
-/// [TableInternalId::SELF_TABLE], with its columns bound to `internal_id`: the
-/// table of the statement that evaluates the expression.
+/// Binds and types a domain's CHECK as a table CHECK with no table, and casts it to boolean.
+/// Example: `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
+pub(crate) fn bind_domain_check(
+    check: &mut Expr,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let analyzed = analyze_domain_check(check, stored_schema, resolver)?;
+    inline_calls(check, analyzed)
+}
+
+/// Stage 1 of [bind_domain_check].
+fn analyze_domain_check(
+    check: &mut Expr,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Result<Analyzed> {
+    resolver.typing.typer();
+    let scope = BindScope {
+        self_reference: Some(SelfReference::Check),
+        stored_schema,
+        completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition {
+            clause: "CHECK",
+        }),
+        ..BindScope::default()
+    };
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    analyze_names(check, Some(&mut no_tables), &scope, resolver, None)
+}
+
+/// Binds and types a SQL function's body at CREATE FUNCTION and casts it to the result type, only
+/// to report errors. The dialect stores the body as text. Example: `CREATE FUNCTION f() RETURNS
+/// int LANGUAGE sql AS 'SELECT 1 + true'` fails.
+pub(crate) fn check_typed_sql_function_body(
+    body: &Expr,
+    types: &ast::FunctionTypes,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let typing = resolver.typing.typer();
+    let mut body = body.clone();
+    type_parameters(&mut body, &types.parameters)?;
+    let scope = BindScope {
+        completion: FinishMode::ByCaller,
+        ..BindScope::default()
+    };
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    let mut binding = NameBinding {
+        tables: Some(&mut no_tables),
+        subquery_context: None,
+        error: None,
+        inlined_call: false,
+        has_call_of_sql_function: false,
+        binds_sql_function_body: false,
+        inlinable_calls: 0,
+        inlined_functions: Vec::new(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: true,
+    };
+    bind_and_type(&mut binding, &mut body, &scope, resolver, typing)?;
+    typing.coerce_sql_body_to_result(
+        &mut body,
+        ast::ValueType {
+            ty: types.result,
+            collation: ast::CollationId::NONE,
+        },
+        Some(&no_tables),
+    )
+}
+
+/// A copy of a schema expression with its [TableInternalId::SELF_TABLE] columns bound to
+/// `internal_id`, the table that the statement evaluates it on.
 pub(crate) fn bound_to_table(expr: &ast::Expr, internal_id: TableInternalId) -> ast::Expr {
     let mut expr = expr.clone();
     walk_expr_mut(&mut expr, &mut |e: &mut Expr| -> Result<WalkControl> {
@@ -536,15 +825,18 @@ pub(crate) fn bound_to_table(expr: &ast::Expr, internal_id: TableInternalId) -> 
     expr
 }
 
-fn bind_self_reference_of(
+/// Stage 1 of binding an expression of `table`'s schema. Returns the table it is bound to.
+fn analyze_self_reference(
     expr: &mut ast::Expr,
     table: &Table,
     internal_id: TableInternalId,
     namespace: NamespaceRef,
-    kind: SelfReference,
+    scope: BindScope<'_>,
     resolver: &Resolver<'_>,
-    stored_schema: bool,
-) -> Result<()> {
+) -> Result<(TableReferences, Analyzed)> {
+    let kind = scope
+        .self_reference
+        .expect("the scope of a schema expression has its kind");
     let mut tables = TableReferences::new(
         vec![crate::translate::plan::JoinedTable {
             op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
@@ -568,14 +860,8 @@ fn bind_self_reference_of(
         }],
         vec![],
     );
-    let scope = BindScope {
-        self_reference: Some(kind),
-        stored_schema,
-        ..BindScope::default()
-    };
-    // SQLite's resolveExprStep refuses the "." operator in an index
-    // expression and in a generated column, but goes on, so that any other
-    // error in the expression is the one it reports.
+    // SQLite refuses "." in an index expression or generated column, but goes on, so that any
+    // other error in the expression is the one reported.
     let place = match kind {
         SelfReference::IndexExpression
             if !resolver
@@ -593,22 +879,77 @@ fn bind_self_reference_of(
         qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
         Ok(WalkControl::Continue)
     })?;
-    bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
+    let analyzed = analyze_names(expr, Some(&mut tables), &scope, resolver, None)?;
     if let Some(place) = place.filter(|_| qualified) {
         crate::bail_parse_error!("the \".\" operator prohibited in {place}")
     }
-    // PostgreSQL checks each generated column after it binds the names of
-    // that column. It checks the expressions of an index only after it binds
-    // the names of all of them, so CREATE INDEX does that check.
-    if let (SelfReference::GeneratedColumn, Some(table)) = (kind, table.btree()) {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            expr, &table, kind, resolver,
-        )?;
+    // PostgreSQL checks a generated column right after it binds it. CREATE INDEX checks index
+    // expressions only after it binds all of them.
+    if matches!(kind, SelfReference::GeneratedColumn) {
+        if resolver.typing.has_typer() {
+            crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
+        } else if let Some(table) = table.btree() {
+            crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
+                expr, &table, kind, resolver,
+            )?;
+        }
     }
-    Ok(())
+    Ok((tables, analyzed))
 }
 
-#[turso_macros::trace_stack]
+/// The scope of a schema expression of `kind`.
+fn self_reference_scope(
+    kind: SelfReference,
+    completion: FinishMode,
+    stored_schema: bool,
+) -> BindScope<'static> {
+    BindScope {
+        self_reference: Some(kind),
+        stored_schema,
+        completion,
+        ..BindScope::default()
+    }
+}
+
+/// Returns how the typer finishes a schema expression of `kind`. Example: a CHECK must be boolean.
+fn finish_mode_of(kind: SelfReference) -> FinishMode {
+    match kind {
+        SelfReference::Check => {
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "CHECK" })
+        }
+        SelfReference::PartialIndexWhere => {
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "WHERE" })
+        }
+        SelfReference::RowSecurityPolicy => {
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "POLICY" })
+        }
+        SelfReference::IndexExpression => {
+            FinishMode::Place(crate::dialect::ExprClauseKind::IndexKey)
+        }
+        // [bind_generated_column] converts it to the column's type.
+        SelfReference::GeneratedColumn => FinishMode::ByCaller,
+    }
+}
+
+/// Casts a bound generated column expression to the column's type. Does nothing for SQLite.
+fn assign_generated_column(
+    expr: &mut ast::Expr,
+    table: &Table,
+    column: usize,
+    tables: &TableReferences,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let column = &table.columns()[column];
+    resolver.typing.assign_to_column(
+        expr,
+        column,
+        crate::dialect::AssignKind::Generated,
+        Some(tables),
+    )
+}
+
+/// Binds `top_level_expr` in two stages, as PostgreSQL does: name binding and typing
+/// ([analyze_names]), then inlining of SQL functions ([inline_calls]).
 fn bind_names(
     top_level_expr: &mut ast::Expr,
     referenced_tables: Option<&mut TableReferences>,
@@ -616,6 +957,59 @@ fn bind_names(
     resolver: &Resolver<'_>,
     subquery_context: Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
 ) -> Result<()> {
+    let analyzed = analyze_names(
+        top_level_expr,
+        referenced_tables,
+        scope,
+        resolver,
+        subquery_context,
+    )?;
+    inline_calls(top_level_expr, analyzed)
+}
+
+/// The result of stage 1 ([analyze_names]) that stage 2 ([inline_calls]) reads.
+#[must_use]
+#[derive(Default)]
+struct Analyzed {
+    /// The number of [ast::Typed::InlinableCall] nodes that stage 1 wrote.
+    inlinable_calls: usize,
+}
+
+/// Stage 2 of a bind: inlines the body of each [ast::Typed::InlinableCall], as PostgreSQL's
+/// planner does. Walks `expr` only when stage 1 wrote such a node.
+fn inline_calls(expr: &mut Expr, analyzed: Analyzed) -> Result<()> {
+    if analyzed.inlinable_calls == 0 {
+        return Ok(());
+    }
+    inline_sql_function_bodies(expr)?;
+    crate::translate::catalog::check_inlined_depth(expr)
+}
+
+/// Inlines the body of each [ast::Typed::InlinableCall] of `expr`.
+fn inline_sql_function_bodies(expr: &mut Expr) -> Result<()> {
+    walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
+        // A body can be an inlinable call itself, as when `f(x)` is `SELECT g(x)`.
+        while let Expr::Typed(typed) = node {
+            let ast::Typed::InlinableCall { call: _, body } = &mut **typed else {
+                break;
+            };
+            *node = std::mem::take(body);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// Stage 1 of a bind: binds names, and with a typer, types and finishes the expression.
+/// A SQL function call becomes an [ast::Typed::InlinableCall] that holds its bound body.
+#[turso_macros::trace_stack]
+fn analyze_names(
+    top_level_expr: &mut ast::Expr,
+    referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    subquery_context: Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
+) -> Result<Analyzed> {
     let mut binding = NameBinding {
         tables: referenced_tables,
         subquery_context,
@@ -623,7 +1017,33 @@ fn bind_names(
         inlined_call: false,
         has_call_of_sql_function: false,
         binds_sql_function_body: false,
+        inlinable_calls: 0,
+        inlined_functions: scope.inlined_functions.to_vec(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: false,
     };
+    if resolver.typing.has_typer() {
+        let typing = resolver.typing.typer();
+        crate::turso_assert!(
+            resolver.catalog.dialect.binding_stops_at_first_error(),
+            "a typed dialect stops name binding at the first error"
+        );
+        bind_and_type(&mut binding, top_level_expr, scope, resolver, typing)?;
+        let analyzed = Analyzed {
+            inlinable_calls: binding.inlinable_calls,
+        };
+        return match scope.completion {
+            FinishMode::Place(place) => {
+                typing.finish_expr(top_level_expr, place, binding.tables.as_deref())
+            }
+            FinishMode::ByCaller => Ok(()),
+            FinishMode::Unspecified => Err(crate::dialect::typer::typer_gap_error(
+                "an expression of a clause that does not say its place",
+            )),
+        }
+        .map(|()| analyzed);
+    }
     bind_expr(&mut binding, top_level_expr, scope, resolver)?;
     if binding.inlined_call {
         crate::translate::catalog::check_inlined_depth(top_level_expr)?;
@@ -641,7 +1061,872 @@ fn bind_names(
         type_bound_expr(top_level_expr, binding.tables.as_deref(), resolver)?;
     }
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
-    check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)
+    check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)?;
+    Ok(Analyzed::default())
+}
+
+/// Binds and types each node after its children in one walk, as PostgreSQL does, so that name
+/// errors and type errors come in expression order.
+fn bind_and_type(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    let in_function_body = !scope.inlined_functions.is_empty();
+    if matches!(expr, Expr::Typed(_)) || (in_function_body && matches!(expr, Expr::Column { .. })) {
+        // Already typed: the equality of a JOIN USING, or a call's argument that
+        // [substitute_params_in_subqueries] copied into a subquery of a SQL function body.
+        if in_function_body {
+            read_columns_of_argument(binding, expr, scope)?;
+        }
+        return Ok(());
+    }
+    if matches!(
+        expr,
+        Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
+    ) {
+        return bind_typed_call(binding, expr, scope, resolver, typing);
+    }
+    let is_name = matches!(
+        expr,
+        Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
+    );
+    let control = bind_node(binding, expr, scope, resolver)?;
+    if is_name {
+        count_column_reads(expr, binding.tables.as_deref(), scope)?;
+        match expr {
+            Expr::Column {
+                database: _database,
+                table,
+                column,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
+                check_column_has_type(*table, *column, binding.tables.as_deref())?;
+            }
+            Expr::Literal(_) => {}
+            Expr::RowId {
+                database: _database,
+                table: _table,
+            } => {
+                return Err(LimboError::NotSupported(
+                    "the row id of a table has no type in this dialect".to_string(),
+                ));
+            }
+            // FIXME(pg-typer-hooks): see typed_using_equality. The merged
+            // column of a FULL or RIGHT JOIN needs a typed COALESCE.
+            Expr::MergedColumn(_) => {
+                return Err(crate::dialect::typer::typer_gap_error(
+                    "a column that JOIN USING merges from several tables",
+                ));
+            }
+            // A result column alias, already replaced with the column's typed value: `ORDER BY m`.
+            Expr::Typed(_) | Expr::SubqueryResult { .. } => return Ok(()),
+            other => {
+                let node: &'static str = (&*other).into();
+                return Err(crate::dialect::typer::typer_gap_error(&format!(
+                    "a name that stands for a {node} node"
+                )));
+            }
+        }
+    } else if let (WalkControl::Continue, Expr::Cast { expr: arg, .. }) = (&control, &mut *expr) {
+        if let Expr::Array { elements } = &mut **arg {
+            // PostgreSQL types `ARRAY[]::int4[]` with the cast's type, so the typer types the
+            // array with the cast and only the elements are bound here.
+            bind_array_elements(binding, elements, scope, resolver, typing)?;
+        } else {
+            bind_and_type(binding, arg, scope, resolver, typing)?;
+        }
+    } else if matches!(control, WalkControl::Continue) {
+        for_each_child_mut(expr, &mut |child| {
+            bind_and_type(binding, child, scope, resolver, typing)
+        })?;
+    }
+    if let Expr::Parameter(ast::Parameter {
+        kind: ast::ParameterKind::CallerColumn {
+            dialect_type: None, ..
+        },
+        ..
+    }) = expr
+    {
+        // FIXME(pg-typer-hooks): the parameter is a column of the row that fires a trigger or a
+        // foreign key action. It must carry that column's type.
+        return Err(crate::dialect::typer::typer_gap_error(
+            "a column of the row of the calling statement",
+        ));
+    }
+    // Parentheses around one expression have no type. PostgreSQL keeps no node for them.
+    if let Expr::Parenthesized(exprs) = expr {
+        if exprs.len() == 1 {
+            let inner = exprs.pop().expect("the list has one expression");
+            *expr = *inner;
+            return Ok(());
+        }
+    }
+    typing.type_node(expr, binding.tables.as_deref())?;
+    // The operator is not written with a schema prefix, so `written_with_schema` is false.
+    wrap_as_inlinable_call(binding, expr, false, scope, resolver, typing)
+}
+
+/// Replaces a call of a SQL function, or of an operator that one implements, with an
+/// [ast::Typed::InlinableCall] that holds the typed body. Example: for `f(x)` defined as
+/// `SELECT x + 1`, `f(a)` becomes `a + 1`. A call that core cannot inline fails with 0A000.
+/// FIXME(pg-fmgr-sql): PostgreSQL does not inline when an argument that the body reads twice has a
+/// subquery or is costly. Inlining gives the same value unless the argument is volatile.
+fn wrap_as_inlinable_call(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    written_with_schema: bool,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    let Expr::Typed(typed) = &*expr else {
+        return Ok(());
+    };
+    let (function, args) = match &**typed {
+        ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => {
+            (*function, args)
+        }
+        _ => return Ok(()),
+    };
+    let typer = resolver.catalog.typer();
+    let Some(sql) = typer.sql_function_body(function)? else {
+        return Ok(());
+    };
+    let not_inlined = |why: &str| {
+        // FIXME(pg-fmgr-sql): PostgreSQL runs a call that it does not inline with its SQL function
+        // executor. Core has none.
+        LimboError::NotSupported(format!(
+            "a call of the SQL function {} {why} is not supported",
+            sql.name
+        ))
+    };
+    if binding.inlined_functions.contains(&function) {
+        return Err(not_inlined("that calls itself"));
+    }
+    let stored_definition = scope
+        .self_reference
+        .and_then(SelfReference::schema_expr_kind)
+        .or_else(|| {
+            scope
+                .column_default
+                .then_some(ast::SchemaExprKind::ColumnDefault)
+        })
+        .filter(|_| !scope.stored_schema && !written_with_schema)
+        .filter(|_| {
+            typer
+                .call_schema_qualifier(crate::dialect::CallTarget::Function(function))
+                .is_some()
+        });
+    if let Some(kind) = stored_definition {
+        // FIXME(pg-search-path): a stored definition is parsed again with only the dialect's own
+        // schema on the search path, so a user function must be called as `app.f(a)`. Storing the
+        // schema or an oid with the text, as PostgreSQL does for CHECK and DEFAULT, replaces this.
+        let place = match kind {
+            ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => {
+                "an index"
+            }
+            ast::SchemaExprKind::GeneratedColumn => "a generated column",
+            ast::SchemaExprKind::Check => "a CHECK constraint",
+            ast::SchemaExprKind::ColumnDefault => "a DEFAULT",
+        };
+        return Err(LimboError::NotSupported(format!(
+            "function {} is not supported in {place}",
+            sql.name
+        )));
+    }
+    let call_type = typing.value_type(expr, binding.tables.as_deref());
+    let info = typer.function_info(function);
+    // Each body parameter becomes a Param of its argument's type. Collations are assigned after
+    // inlining, which matches PostgreSQL unless the body has a COLLATE, refused below.
+    let parameters: Vec<ast::DialectType> = args
+        .iter()
+        .map(|arg| ast::DialectType::plain(typing.value_type(arg, binding.tables.as_deref()).ty.id))
+        .collect();
+    let mut body = sql.body;
+    // Core plans a subquery when it binds it, so the arguments must be in the body's subqueries
+    // before the bind.
+    let mut subquery_reads = vec![0usize; args.len()];
+    let has_subquery = substitute_params_in_subqueries(&mut body, args, &mut subquery_reads)?;
+    if has_subquery
+        && (binding.subquery_context.is_none()
+            || scope.query.is_none()
+            || scope.self_reference.is_some()
+            || scope.column_default)
+    {
+        // Workaround for the missing SQL function executor: core plans a subquery only in a
+        // query, not in a stored expression such as a CHECK or a DEFAULT.
+        // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
+        return Err(not_inlined(
+            "whose body has a subquery, in an expression that cannot have a subquery,",
+        ));
+    }
+    for (arg, reads) in args.iter().zip(&subquery_reads) {
+        if *reads > 0 {
+            check_argument_of_subquery(arg, &sql.name, resolver)?;
+        }
+    }
+    type_parameters(&mut body, &parameters)?;
+    // Core compiles an expression recursively, so the inlined bodies must not nest deeper than
+    // MAX_INLINE_DEPTH.
+    let depth = binding.inlined_depth;
+    if crate::translate::catalog::is_deeper_than(
+        &body,
+        crate::translate::catalog::MAX_INLINE_DEPTH.saturating_sub(depth),
+    )? {
+        return Err(LimboError::NotSupported(format!(
+            "an expression that is nested more than {} levels deep after the calls of SQL \
+             functions in it are inlined is not supported",
+            crate::translate::catalog::MAX_INLINE_DEPTH
+        )));
+    }
+    let mut body_depth = 0;
+    while crate::translate::catalog::is_deeper_than(&body, body_depth + 1)? {
+        body_depth += 1;
+    }
+    binding.inlined_functions.push(function);
+    binding.inlined_depth += body_depth;
+    let calls_before = binding.inlinable_calls;
+    let inlined_functions = binding.inlined_functions.clone();
+    let body_scope = BindScope {
+        inlined_functions: &inlined_functions,
+        ..*scope
+    };
+    let bound = resolver.catalog.as_caller_of_function_body(|| {
+        bind_and_type(binding, &mut body, &body_scope, resolver, typing)
+    });
+    binding.inlined_depth = depth;
+    binding.inlined_functions.pop();
+    bound?;
+    if binding.inlinable_calls > calls_before {
+        // Inline the body's own calls, so that the checks below see what core computes.
+        inline_sql_function_bodies(&mut body)?;
+    }
+    typing.coerce_sql_body_to_result(&mut body, call_type, binding.tables.as_deref())?;
+    if info.strict {
+        typing.make_sql_body_strict(&mut body, &parameters, binding.tables.as_deref())?;
+    }
+    // PostgreSQL does not inline a body that is more volatile than the function, and core cannot
+    // run it otherwise. Example: an IMMUTABLE function whose body calls random().
+    let body_too_volatile = match info.volatility {
+        crate::dialect::FunctionVolatility::Immutable => expr_is_nondeterministic(&body, resolver)?,
+        crate::dialect::FunctionVolatility::Stable => expr_is_volatile(&body, resolver)?,
+        crate::dialect::FunctionVolatility::Volatile => false,
+    };
+    if body_too_volatile {
+        return Err(not_inlined("whose body is more volatile than the function"));
+    }
+    let mut uses = vec![0usize; args.len()];
+    let mut has_collate = false;
+    walk_expr(&body, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Expr::Typed(typed) = node {
+            match &**typed {
+                ast::Typed::Param { parameter, .. } => {
+                    uses[parameter.index.get() as usize - 1] += 1
+                }
+                ast::Typed::Collate { .. } => has_collate = true,
+                _ => {}
+            }
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if has_collate {
+        // FIXME(pg-collation): PostgreSQL gives the inlined body the call's collation, which a
+        // COLLATE in the body can differ from. Here collations are assigned only after inlining.
+        return Err(not_inlined("whose body has a COLLATE clause"));
+    }
+    for (arg, uses) in args.iter().zip(&uses) {
+        if *uses > 1 && expr_is_volatile(arg, resolver)? {
+            return Err(not_inlined("that reads a volatile argument more than once"));
+        }
+    }
+    walk_expr_mut(&mut body, &mut |node: &mut Expr| -> Result<WalkControl> {
+        let Expr::Typed(typed) = node else {
+            return Ok(WalkControl::Continue);
+        };
+        let ast::Typed::Param { parameter, .. } = &**typed else {
+            return Ok(WalkControl::Continue);
+        };
+        *node = args[parameter.index.get() as usize - 1].clone();
+        Ok(WalkControl::SkipChildren)
+    })?;
+    // Stage 2 leaves only the body of an inlinable call argument, so the call node is not counted.
+    let mut nodes = 0;
+    walk_expr(&body, &mut |node: &Expr| -> Result<WalkControl> {
+        let is_call = matches!(node, Expr::Typed(typed) if matches!(**typed, ast::Typed::InlinableCall { .. }));
+        nodes += usize::from(!is_call);
+        Ok(WalkControl::Continue)
+    })?;
+    crate::translate::catalog::count_added_expressions(
+        &mut binding.inlined_expressions,
+        nodes,
+        &sql.name,
+    )?;
+    binding.inlinable_calls += 1;
+    let call = std::mem::take(expr);
+    *expr = Expr::Typed(Box::new(ast::Typed::InlinableCall { call, body }));
+    Ok(())
+}
+
+/// Replaces each `$n` in a SQL function body with a typed Param of type `parameters[n - 1]`.
+fn type_parameters(body: &mut Expr, parameters: &[ast::DialectType]) -> Result<()> {
+    walk_expr_mut(body, &mut |node: &mut Expr| -> Result<WalkControl> {
+        if let Expr::Parameter(parameter) = node {
+            let Some(ty) = parameters.get(parameter.index.get() as usize - 1) else {
+                unreachable!("the dialect checks the parameters of a function body");
+            };
+            *node = Expr::Typed(Box::new(ast::Typed::Param {
+                parameter: ast::Parameter {
+                    index: parameter.index,
+                    kind: ast::ParameterKind::Numbered,
+                },
+                ty: *ty,
+                collation: ast::CollationId::NONE,
+            }));
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// Replaces each `$n` in a subquery of `body` with a copy of argument n, and counts the copies in
+/// `reads`. Returns true when `body` has a subquery. A `$n` outside a subquery is replaced after
+/// the bind.
+fn substitute_params_in_subqueries(
+    body: &mut Expr,
+    args: &[Expr],
+    reads: &mut [usize],
+) -> Result<bool> {
+    let mut has_subquery = false;
+    walk_expr_mut(body, &mut |node: &mut Expr| -> Result<WalkControl> {
+        has_subquery |= put_arguments_in_subquery(node, args, reads)?;
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(has_subquery)
+}
+
+/// [substitute_params_in_subqueries] for `node` when it is a subquery. Returns whether it is one.
+fn put_arguments_in_subquery(node: &mut Expr, args: &[Expr], reads: &mut [usize]) -> Result<bool> {
+    // `x IN t`, with a table name, is SQLite-only syntax.
+    if matches!(node, Expr::InTable { .. }) {
+        return Err(LimboError::NotSupported(
+            "IN with the name of a table in the body of an SQL function is not supported"
+                .to_string(),
+        ));
+    }
+    let select = match node {
+        Expr::Subquery(select) | Expr::Exists(select) | Expr::InSelect { rhs: select, .. } => {
+            select
+        }
+        Expr::Unresolved(unresolved) => match &mut **unresolved {
+            ast::Unresolved::ArraySubLink(select) => select,
+            _ => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    crate::util::rewrite_select_expressions(select, &mut |node: &mut Expr| {
+        let Expr::Parameter(parameter) = node else {
+            return put_arguments_in_subquery(node, args, reads).map(|_| ());
+        };
+        let position = parameter.index.get() as usize - 1;
+        let Some(arg) = args.get(position) else {
+            unreachable!("the dialect checks the parameters of a function body");
+        };
+        let mut arg = arg.clone();
+        // Stage 2 does not walk a subquery plan, so inline the argument's own calls now.
+        inline_sql_function_bodies(&mut arg)?;
+        reads[position] += 1;
+        *node = arg;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+/// Fails with 0A000 when a subquery of the SQL function's body reads `arg`, and computing `arg`
+/// there can give a different value. Example: `f(random())` when the body reads `$1` in a
+/// subquery.
+fn check_argument_of_subquery(arg: &Expr, name: &str, resolver: &Resolver<'_>) -> Result<()> {
+    // Workaround for the missing SQL function executor: the body's subquery computes the argument
+    // again for each row. That is the same value only when the argument is not volatile and has no
+    // aggregate call or subquery.
+    // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
+    let mut computed_by_query = false;
+    walk_expr(arg, &mut |node: &Expr| -> Result<WalkControl> {
+        computed_by_query |= match node {
+            Expr::SubqueryResult { .. } | Expr::AggregateOfEnclosingQuery { .. } => true,
+            Expr::Typed(typed) => matches!(**typed, ast::Typed::Aggregate { .. }),
+            _ => false,
+        };
+        Ok(WalkControl::Continue)
+    })?;
+    let why = if computed_by_query {
+        "an argument with an aggregate call or a subquery"
+    } else if expr_is_volatile(arg, resolver)? {
+        "a volatile argument"
+    } else {
+        return Ok(());
+    };
+    Err(LimboError::NotSupported(format!(
+        "a call of the SQL function {name} that reads {why} in a subquery of its body is not supported"
+    )))
+}
+
+/// Marks the columns that an argument copied into a body subquery reads as outer reads of
+/// `scope`'s query, so core evaluates the subquery for each outer row.
+fn read_columns_of_argument(
+    binding: &mut NameBinding<'_, '_, '_>,
+    argument: &Expr,
+    scope: &BindScope<'_>,
+) -> Result<()> {
+    walk_expr(argument, &mut |node: &Expr| -> Result<WalkControl> {
+        let Expr::Column { table, column, .. } = node else {
+            return Ok(WalkControl::Continue);
+        };
+        let Some(tables) = binding
+            .tables
+            .as_deref_mut()
+            .filter(|tables| tables.find_table_by_internal_id(*table).is_some())
+        else {
+            // Workaround for the missing SQL function executor: the query computes the argument,
+            // and a FROM subquery without LATERAL or a LIMIT cannot name the outer tables.
+            // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
+            return Err(LimboError::NotSupported(
+                "an argument of a call of an SQL function that reads a column, in a query of \
+                 the body of the function that cannot read the column, is not supported"
+                    .to_string(),
+            ));
+        };
+        tables.mark_column_used(*table, *column);
+        Ok(WalkControl::Continue)
+    })?;
+    count_column_reads(argument, binding.tables.as_deref(), scope)
+}
+
+/// Binds and types the elements of an `ARRAY[...]` under a cast, but not the array, which takes the
+/// cast's type. A nested ARRAY stays untyped too. Example: `ARRAY[[1], [2]]::int8[]`.
+fn bind_array_elements(
+    binding: &mut NameBinding<'_, '_, '_>,
+    elements: &mut [Box<Expr>],
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    for element in elements {
+        match &mut **element {
+            Expr::Array { elements } => {
+                bind_array_elements(binding, elements, scope, resolver, typing)?
+            }
+            element => bind_and_type(binding, element, scope, resolver, typing)?,
+        }
+    }
+    Ok(())
+}
+
+/// Binds and types a function call: the arguments first, then the typer chooses the function from
+/// their types. Only the chosen function tells whether the call is an aggregate.
+fn bind_typed_call(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    // The arguments are not bound yet, so a table name is still an Id.
+    bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
+    // SQLite's check of a call in a schema expression does not apply to typed dialect functions.
+    // The statement checks later that the expression is immutable.
+    expand_star_arguments(expr, &mut binding.tables, resolver)?;
+    if let Some(kind) = scope
+        .self_reference
+        .and_then(SelfReference::schema_expr_kind)
+    {
+        if let Expr::FunctionCall { schema_expr, .. } | Expr::FunctionCallStar { schema_expr, .. } =
+            expr
+        {
+            *schema_expr = ast::SchemaExprCall(Some(kind));
+        }
+    }
+    let shape = match &*expr {
+        Expr::FunctionCall {
+            name: _name,
+            distinctness,
+            args: _args,
+            order_by,
+            within_group,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => crate::dialect::CallSyntax {
+            star: false,
+            distinct: matches!(distinctness, Some(ast::Distinctness::Distinct)),
+            ordered: !order_by.is_empty(),
+            within_group: !within_group.is_empty(),
+            filter: filter_over.filter_clause.is_some(),
+            over: filter_over.over_clause.is_some(),
+        },
+        Expr::FunctionCallStar {
+            name: _name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => crate::dialect::CallSyntax {
+            star: true,
+            distinct: false,
+            ordered: false,
+            within_group: false,
+            filter: filter_over.filter_clause.is_some(),
+            over: filter_over.over_clause.is_some(),
+        },
+        _ => unreachable!("bind_typed_call binds a function call"),
+    };
+    // The columns that the call's parts read decide which query computes an aggregate.
+    let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+    let parts_scope = BindScope {
+        outer_reads: Some(&reads),
+        allows_set_returning: false,
+        ..*scope
+    };
+    let subqueries_before = scope
+        .query
+        .map_or(0, |query| query.subqueries.borrow().len());
+    let (
+        CallParts {
+            arguments,
+            order_by,
+            filter,
+        },
+        _,
+    ) = function_call_parts(expr);
+    for argument in arguments {
+        bind_and_type(binding, argument, &parts_scope, resolver, typing)?;
+    }
+    for term in order_by {
+        bind_and_type(binding, term, &parts_scope, resolver, typing)?;
+        typing.finish_expr(
+            term,
+            crate::dialect::ExprClauseKind::SortOrGroup,
+            binding.tables.as_deref(),
+        )?;
+    }
+    if let Some(filter) = filter {
+        bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
+        typing.finish_expr(
+            filter,
+            crate::dialect::ExprClauseKind::Condition { clause: "FILTER" },
+            binding.tables.as_deref(),
+        )?;
+    }
+    // FIXME(pg-search-path): the dialect writes the schema into the call's name, before a dot. A
+    // schema field on the call replaces this test.
+    let written_with_schema =
+        matches!(&*expr, Expr::FunctionCall { name, .. } if name.as_str().contains('.'));
+    let chosen = typing.resolve_call(expr, shape, binding.tables.as_deref())?;
+    let reads = reads.into_inner();
+    if (binding.checks_function_body || !binding.inlined_functions.is_empty())
+        && !matches!(chosen.kind, crate::dialect::CallKind::Scalar)
+    {
+        // FIXME(pg-fmgr-sql): PostgreSQL runs such a body with its SQL function executor.
+        return Err(LimboError::NotSupported(
+            "an aggregate, window or set-returning call in the body of an SQL function is not supported"
+                .to_string(),
+        ));
+    }
+    if let Some(place) = scope.self_reference {
+        // PostgreSQL names the place: `aggregate functions are not allowed in check constraints`.
+        let what = match chosen.kind {
+            crate::dialect::CallKind::Window => Some("window"),
+            crate::dialect::CallKind::Aggregate => Some("aggregate"),
+            crate::dialect::CallKind::Scalar | crate::dialect::CallKind::SetReturning => None,
+        };
+        if let Some(what) = what {
+            crate::bail_parse_error!(
+                "{what} functions are not allowed in {}",
+                place.pg_error_clause_name()
+            );
+        }
+    }
+    match chosen.kind {
+        crate::dialect::CallKind::Scalar => {
+            crate::turso_assert!(
+                !matches!(
+                    expr,
+                    Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
+                ),
+                "the typer writes the node of a scalar call"
+            );
+            // Not an aggregate, so an aggregate around it reads what its parts read.
+            if let Some(outer) = scope.outer_reads {
+                outer.borrow_mut().add(reads);
+            }
+            if binding.checks_function_body {
+                // PostgreSQL inlines at plan time, so CREATE FUNCTION does not check the bodies it
+                // calls.
+                return Ok(());
+            }
+            wrap_as_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)
+        }
+        crate::dialect::CallKind::Aggregate => {
+            assert!(
+                !shape.over,
+                "the typer gives CallKind::Window for a call with OVER"
+            );
+            bind_typed_aggregate(
+                binding,
+                expr,
+                &chosen,
+                scope,
+                reads,
+                subqueries_before,
+                resolver,
+            )
+        }
+        // FIXME(pg-typer-hooks): a window call needs a typed node with a bound and typed window,
+        // and windows must take a dialect function. Core links window calls by name.
+        crate::dialect::CallKind::Window => Err(crate::dialect::typer::typer_gap_error(
+            "a window function call",
+        )),
+        crate::dialect::CallKind::SetReturning => {
+            bind_set_returning_call(binding, expr, &chosen, scope, resolver)
+        }
+    }
+}
+
+/// Replaces a set-returning call with the column of a scan of the function, joined after the FROM
+/// tables. Example: `SELECT a, generate_series(1, 2) FROM t` runs as a join of `t` and the scan.
+/// This matches PostgreSQL's rows and order only for one call that is a whole result column, with
+/// no step between the join and the result columns.
+fn bind_set_returning_call(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    chosen: &crate::dialect::CallResolution,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    // FIXME(pg-project-set): PostgreSQL also allows set-returning calls in arguments, GROUP BY,
+    // ORDER BY, and several in one select list. A step like ProjectSet replaces this refusal.
+    let (true, Some(query), Some(tables), Some((binder, _))) = (
+        scope.allows_set_returning,
+        scope.query,
+        binding.tables.as_deref_mut(),
+        binding.subquery_context.as_mut(),
+    ) else {
+        return Err(LimboError::NotSupported(
+            "a set-returning function is supported only in FROM and as a column of a select list"
+                .to_string(),
+        ));
+    };
+    if query.set_returning_scan.get().is_some() {
+        return Err(LimboError::NotSupported(
+            "more than one set-returning function in a select list is not supported".to_string(),
+        ));
+    }
+    let Expr::FunctionCall { name, .. } = &*expr else {
+        unreachable!("the typer keeps the node of a call that returns a set");
+    };
+    let name = name.as_str().to_string();
+    let mut scan = crate::translate::expand::function_scan_table(
+        std::mem::take(expr),
+        chosen,
+        &name,
+        None,
+        None,
+        resolver,
+        binder,
+        tables,
+    )?;
+    if scan.table.columns().len() != 1 {
+        // FIXME(pg-project-set): a call with several columns returns a row, which a scan column
+        // cannot hold.
+        return Err(LimboError::NotSupported(
+            "a set-returning function with several columns is supported only in FROM".to_string(),
+        ));
+    }
+    if !tables.joined_tables().is_empty() {
+        // The scan is the innermost loop, so the rows for one FROM row come together.
+        scan.join_info = Some(JoinInfo {
+            join_type: JoinType::Inner,
+            using: Vec::new(),
+            no_reorder: true,
+            lateral: false,
+        });
+    }
+    let table = scan.internal_id;
+    tables.add_joined_table(scan);
+    tables.mark_column_used(table, 0);
+    query.set_returning_scan.set(Some(table));
+    *expr = Expr::Column {
+        database: None,
+        table,
+        column: 0,
+        is_rowid_alias: false,
+    };
+    Ok(())
+}
+
+/// Writes the [ast::Typed::Aggregate] node of an aggregate call and lists it in the query that
+/// computes it: the nearest query whose columns its parts read, or its own query.
+/// Example: `count(t.x)` in `SELECT (SELECT count(t.x)) FROM t` belongs to the outer query.
+fn bind_typed_aggregate(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    chosen: &crate::dialect::CallResolution,
+    scope: &BindScope<'_>,
+    reads: SubqueryOuterReads,
+    subqueries_before: usize,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let owner = reads.column_depth.unwrap_or(0);
+    let (name, star, distinctness, args, order_by, within_group, filter_over) =
+        match std::mem::take(expr) {
+            Expr::FunctionCall {
+                name,
+                distinctness,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+                schema_expr: _schema_expr,
+            } => (
+                name,
+                false,
+                distinctness,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+            ),
+            Expr::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: _schema_expr,
+            } => (name, true, None, vec![], vec![], vec![], filter_over),
+            _ => unreachable!("the typer keeps the call node of an aggregate"),
+        };
+    if !scope.allows_aggregates {
+        if scope.clause_name() == Some("GROUP BY") {
+            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
+        }
+        crate::bail_parse_error!("misuse of aggregate function {}()", name.as_str());
+    }
+    let mut nested = false;
+    for part in args
+        .iter()
+        .map(|arg| &**arg)
+        .chain(order_by.iter().chain(&within_group).map(|term| &*term.expr))
+        .chain(filter_over.filter_clause.as_deref())
+    {
+        walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
+            if let Expr::Typed(typed) = node {
+                if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
+                    nested |= *levels_up == owner;
+                }
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    if nested {
+        crate::bail_parse_error!("aggregate function calls cannot be nested");
+    }
+    let is_within_group = !within_group.is_empty();
+    let distinct = matches!(distinctness, Some(ast::Distinctness::Distinct));
+    let mut order_by = order_by;
+    if let ([arg], true, true) = (args.as_slice(), distinct, order_by.is_empty()) {
+        // PostgreSQL sorts a DISTINCT aggregate's input by the argument, NULLs last:
+        // `array_agg(DISTINCT x)` returns `{1,3,NULL}`. Core sorts so for this ORDER BY.
+        order_by.push(ast::SortedColumn {
+            expr: arg.clone(),
+            order: None,
+            nulls: Some(ast::NullsOrder::Last),
+        });
+    }
+    let crate::dialect::CallTarget::Function(function) = chosen.target else {
+        unreachable!("the typer resolves an aggregate call to a function");
+    };
+    *expr = Expr::Typed(Box::new(ast::Typed::Aggregate {
+        function,
+        star,
+        distinct,
+        args: args.into_iter().map(|arg| *arg).collect(),
+        order_by: if is_within_group {
+            within_group
+        } else {
+            order_by
+        },
+        within_group: is_within_group,
+        filter: filter_over.filter_clause.map(|filter| *filter),
+        levels_up: owner,
+        result: chosen.result.ty,
+        collation: chosen.result.collation,
+        input_collation: chosen.input_collation,
+    }));
+    if binding.inlinable_calls > 0 {
+        // The query copies the call for the planner now, so inline its parts here.
+        inline_sql_function_bodies(expr)?;
+    }
+    // The query copies the call for the planner now, so it gets its collations here. They come
+    // only from the arguments, so completing the clause later gives the same ones.
+    resolver.typing.typer().finish_expr(
+        expr,
+        crate::dialect::ExprClauseKind::Result,
+        binding.tables.as_deref(),
+    )?;
+    resolve_agg_func(binding, expr, resolver)?;
+    let owner_clause = add_aggregate_of_query(expr, name.as_str(), scope, owner, resolver)?;
+    if owner > 0 {
+        move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
+    }
+    Ok(())
+}
+
+/// Looks up the dialect aggregate of `call` and stores it for the planner. Fails with 0A000 when
+/// core cannot run the call, as for `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+fn resolve_agg_func(
+    binding: &NameBinding<'_, '_, '_>,
+    call: &Expr,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let typing = resolver.typing.typer();
+    let typer = resolver.catalog.typer();
+    let Expr::Typed(typed) = call else {
+        unreachable!("the caller wrote the Aggregate node");
+    };
+    let ast::Typed::Aggregate {
+        function,
+        distinct,
+        args,
+        within_group,
+        input_collation,
+        ..
+    } = &**typed
+    else {
+        unreachable!("the caller wrote the Aggregate node");
+    };
+    let arguments: Vec<ast::ValueType> = args
+        .iter()
+        .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
+        .collect();
+    if *within_group {
+        return Err(LimboError::NotSupported(
+            "an ordered-set aggregate".to_string(),
+        ));
+    }
+    // Core removes duplicates of one argument only, not in `string_agg(DISTINCT x, ',')`.
+    if *distinct && arguments.len() != 1 {
+        return Err(LimboError::NotSupported(
+            "DISTINCT in an aggregate call with more than one argument".to_string(),
+        ));
+    }
+    let aggregate = crate::dialect::DialectAggregate {
+        site: crate::dialect::CallSite {
+            function: Some(*function),
+            arguments,
+            result: typed.value_type(typer.boolean_type()),
+            input_collation: *input_collation,
+        },
+        func: typer.agg_func(crate::dialect::AggregateRequest::Function(*function))?,
+    };
+    typing.add_aggregate(call, Arc::new(aggregate));
+    Ok(())
 }
 
 fn type_bound_expr(
@@ -861,6 +2146,16 @@ struct NameBinding<'t, 'p, 'b> {
     /// Whether the binding binds the body of an SQL function, before the
     /// arguments of the call take the place of its parameters.
     binds_sql_function_body: bool,
+    /// The number of [ast::Typed::InlinableCall] nodes written, for stage 2.
+    inlinable_calls: usize,
+    /// In a typed dialect, the SQL functions whose bodies are being bound, innermost last.
+    inlined_functions: Vec<ast::FunctionId>,
+    /// The sum of the depths of the bodies in [Self::inlined_functions].
+    inlined_depth: usize,
+    /// The number of nodes that the inlined bodies added to the expression, which has a limit.
+    inlined_expressions: usize,
+    /// Whether the expression is an SQL function body that CREATE FUNCTION checks.
+    checks_function_body: bool,
 }
 
 /// What [inline_call] found an expression to be.
@@ -915,10 +2210,7 @@ fn bind_expr(
             node,
             Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
         );
-        let is_subquery = matches!(
-            node,
-            Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. }
-        );
+        let is_subquery = is_subquery_expr(node);
         let is_parentheses = matches!(node, Expr::Parenthesized(exprs) if exprs.len() == 1);
         if binding.error.is_some() && !is_name && !is_subquery && !is_parentheses {
             stopped = true;
@@ -1358,43 +2650,51 @@ fn bind_aggregate_call(
         }
     };
     if owner > 0 {
-        // The subqueries in the arguments are evaluated with the
-        // arguments, by the query that computes the aggregate.
-        if let (Some(query), Some(owner_query)) = (scope.query, owner_clause.query) {
-            let moved = query.subqueries.borrow_mut().split_off(subqueries_before);
-            query
-                .first_scalar_subqueries
-                .borrow_mut()
-                .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
-            for mut subquery in moved {
-                subquery.same_query = None;
-                subquery.origin = owner_clause.clause;
-                if let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
-                    &subquery.state
-                {
-                    // This query reads the aggregate, so it still reads the
-                    // tables of the enclosing queries that the subquery
-                    // reads, as SQLite marks each query between them with
-                    // NC_VarSelect.
-                    if let Some(tables) = binding.tables.as_deref_mut() {
-                        for_each_outer_read(plan, &mut |read| {
-                            if let Some(table) =
-                                tables.find_outer_query_ref_by_internal_id_mut(read.internal_id)
-                            {
-                                table.col_used_mask.union_with(&read.col_used_mask)?;
-                                table.rowid_referenced |= read.rowid_referenced;
-                            }
-                            Ok(())
-                        })?;
-                    }
-                }
-                owner_query.subqueries.borrow_mut().push(subquery);
-            }
-        }
+        move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
         *expr = Expr::AggregateOfEnclosingQuery {
             call: Box::new(std::mem::take(expr)),
             queries_out: owner,
         };
+    }
+    Ok(())
+}
+
+/// Moves the subqueries in an aggregate's arguments to the query that computes it, when that is an
+/// outer query. `subqueries_before` is the subquery count before the arguments.
+fn move_argument_subqueries(
+    binding: &mut NameBinding<'_, '_, '_>,
+    scope: &BindScope<'_>,
+    owner_clause: &BindScope<'_>,
+    subqueries_before: usize,
+) -> Result<()> {
+    if let (Some(query), Some(owner_query)) = (scope.query, owner_clause.query) {
+        let moved = query.subqueries.borrow_mut().split_off(subqueries_before);
+        query
+            .first_scalar_subqueries
+            .borrow_mut()
+            .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
+        for mut subquery in moved {
+            subquery.same_query = None;
+            subquery.origin = owner_clause.clause;
+            if let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
+                &subquery.state
+            {
+                // This query reads the aggregate, so it still reads the outer tables that the
+                // subquery reads, as SQLite marks with NC_VarSelect.
+                if let Some(tables) = binding.tables.as_deref_mut() {
+                    for_each_outer_read(plan, &mut |read| {
+                        if let Some(table) =
+                            tables.find_outer_query_ref_by_internal_id_mut(read.internal_id)
+                        {
+                            table.col_used_mask.union_with(&read.col_used_mask)?;
+                            table.rowid_referenced |= read.rowid_referenced;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            owner_query.subqueries.borrow_mut().push(subquery);
+        }
     }
     Ok(())
 }
@@ -1500,7 +2800,7 @@ fn bind_node(
         {
             return Ok(WalkControl::SkipChildren)
         }
-        Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
+        expr if is_subquery_expr(expr) => {
             let Some((binder, connection)) = subquery_context.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
             };
@@ -1640,15 +2940,22 @@ fn bind_id(
             crate::bail_parse_error!("misuse of aliased aggregate {}", normalized_id);
         }
         *expr = result_column.expr.clone();
-        copy_subqueries_of_alias_value(
-            expr,
-            scope,
-            scope,
-            0,
-            Some(referenced_tables),
-            resolver,
-            subquery_context,
-        )?;
+        if scope.alias_is_result_column {
+            if scope.clause == SubqueryOrigin::SelectGroupBy {
+                let query = scope.query.expect("a GROUP BY clause belongs to a query");
+                check_result_column_reads_no_aggregate(expr, query)?;
+            }
+        } else {
+            copy_subqueries_of_alias_value(
+                expr,
+                scope,
+                scope,
+                0,
+                Some(referenced_tables),
+                resolver,
+                subquery_context,
+            )?;
+        }
         return Ok(WalkControl::SkipChildren);
     }
 
@@ -2061,6 +3368,9 @@ fn expand_star_arguments(
                     // is ambiguous.
                     let mut star_columns = Vec::new();
                     expand_star(referenced_tables, &mut star_columns, false, resolver)?;
+                    resolver
+                        .typing
+                        .check_star_columns_have_types(&star_columns, referenced_tables)?;
                     let mut args: Vec<Box<ast::Expr>> = Vec::new();
                     for column in star_columns {
                         let ast::ResultColumn::Expr(column_expr, Some(ast::As::As(column_name))) =
@@ -2480,6 +3790,15 @@ fn hold_misused_aggregate(scope: &BindScope<'_>, name: &str) {
     }
 }
 
+/// Whether `expr` is a subquery expression, which [bind_subquery] binds.
+fn is_subquery_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => true,
+        Expr::Unresolved(node) => matches!(**node, ast::Unresolved::ArraySubLink(_)),
+        _ => false,
+    }
+}
+
 /// Binds the SELECT of a subquery expression and replaces the expression with
 /// an [Expr::SubqueryResult] that reads the subquery, as SQLite's
 /// resolveExprStep binds the Select of TK_SELECT, TK_EXISTS and TK_IN. The
@@ -2506,9 +3825,17 @@ fn bind_subquery(
         }
         _ => crate::alloc::vec![],
     };
+    let mut is_array = false;
     let (select, lhs, not_in, is_exists) = match std::mem::take(expr) {
         Expr::Exists(select) => (select, None, false, true),
         Expr::Subquery(select) => (select, None, false, false),
+        Expr::Unresolved(node) => {
+            let ast::Unresolved::ArraySubLink(select) = *node else {
+                unreachable!("only ARRAY(subquery) is an unresolved subquery");
+            };
+            is_array = true;
+            (select, None, false, false)
+        }
         Expr::InSelect { lhs, not, rhs } => (rhs, Some(lhs), not, false),
         // SQLite's parser makes `x IN tab(args)` into
         // `x IN (SELECT * FROM tab(args))` (parse.y:1487).
@@ -2521,7 +3848,7 @@ fn bind_subquery(
             let table = if args.is_empty() {
                 ast::SelectTable::Table(*rhs, None, None)
             } else {
-                ast::SelectTable::TableCall(*rhs, args, None)
+                ast::SelectTable::TableCall(*rhs, args, None, None)
             };
             let select = ast::Select {
                 with: None,
@@ -2546,7 +3873,9 @@ fn bind_subquery(
         }
         _ => unreachable!("only subquery expressions are bound here"),
     };
-    let same_query = if lhs.is_none() && !is_exists {
+    // Equal scalar subqueries of one clause share one evaluation. `ARRAY(SELECT x FROM u)` shares
+    // none, because its value differs from `(SELECT x FROM u)`.
+    let same_query = if lhs.is_none() && !is_exists && !is_array {
         let first = &query.first_scalar_subqueries;
         let found = first
             .borrow()
@@ -2598,11 +3927,32 @@ fn bind_subquery(
         .nested(),
         query_destination,
         connection,
-        false,
+        crate::dialect::ResultListUse::Query,
     )?;
     let column_count = plan.select_result_columns().len();
+    resolver.typing.set_subquery_columns(subquery_id, &plan);
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
+    } else if is_array {
+        resolver.typing.typer();
+        SubqueryType::Array { result_reg: 0 }
+    } else if plan.result_value_types().is_some() {
+        // The typer typed the columns, so no SQLite affinity applies.
+        if lhs.is_some() {
+            SubqueryType::In {
+                cursor_id: 0,
+                affinity_str: Arc::default(),
+                // The typer writes the comparison when it types the node.
+                tests: Vec::new(),
+            }
+        } else {
+            SubqueryType::RowValue {
+                result_reg_start: 0,
+                num_regs: column_count,
+                column: 0,
+                row_count_reg: None,
+            }
+        }
     } else if lhs.is_some() {
         resolver.subqueries.insert_in_column_types(
             subquery_id,
@@ -2613,6 +3963,7 @@ fn bind_subquery(
         SubqueryType::In {
             cursor_id: 0,
             affinity_str: Arc::default(),
+            tests: Vec::new(),
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.
@@ -2666,6 +4017,28 @@ fn bind_subquery(
     Ok(())
 }
 
+/// Fails when a GROUP BY term that is a result column has a subquery that reads an aggregate of
+/// `query`. The GROUP BY binder does not see the subquery, because the column is bound.
+/// Example: `SELECT (SELECT count(t.x)) AS c FROM t GROUP BY c`.
+pub(crate) fn check_result_column_reads_no_aggregate(
+    expr: &Expr,
+    query: &QueryBindContext,
+) -> Result<()> {
+    let mut reads_aggregate = false;
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if let Expr::SubqueryResult { subquery_id, .. } = e {
+            reads_aggregate |= query.subqueries.borrow().iter().any(|s| {
+                s.internal_id == *subquery_id && matches!(s.reads_aggregate, Some((0, _)))
+            });
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if reads_aggregate {
+        crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
+    }
+    Ok(())
+}
+
 /// Gives each subquery in `value`, a copy of the value of an alias of
 /// `alias_scope`, a copy of its own, as SQLite's resolveAlias copies the
 /// Select of a subquery with sqlite3ExprDup. The copy gets a new id and goes
@@ -2713,6 +4086,8 @@ fn copy_subqueries_of_alias_value(
                 crate::translate::emitter::RowValueSubquery { columns },
             );
         }
+        // The typer reads the copy's column types by its id.
+        resolver.typing.copy_subquery_columns(*subquery_id, copy_id);
         if let Some(types) = resolver.subqueries.in_column_types(*subquery_id) {
             let types = types.to_vec();
             resolver.subqueries.insert_in_column_types(copy_id, types);
@@ -2847,7 +4222,7 @@ fn bind_row_arguments(
         return Ok(());
     }
     for arg in args.iter_mut() {
-        if let Some(record) = record_of_named_row(arg, tables, scope)? {
+        if let Some(record) = record_of_named_row(arg, tables, scope, resolver)? {
             **arg = record;
         }
     }
@@ -2863,6 +4238,7 @@ fn record_of_named_row(
     arg: &ast::Expr,
     tables: &mut TableReferences,
     scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
 ) -> Result<Option<ast::Expr>> {
     let (identifier, is_star) = match arg {
         Expr::Qualified(table, column) if column.as_str() == "*" => (table, true),
@@ -2886,6 +4262,9 @@ fn record_of_named_row(
     if !excluded_has_name
         && append_table_star(tables.ident_rules(), tables, &mut star, &identifier, false)?
     {
+        resolver
+            .typing
+            .check_star_columns_have_types(&star, tables)?;
         let Some(table) = tables
             .joined_tables()
             .iter()
@@ -2947,6 +4326,29 @@ fn record_of_named_row(
         tables.mark_column_used(internal_id, index);
     }
     Ok(Some(record_of_row(fields, missing_row_marker)))
+}
+
+/// Fails when a column has no type, such as a virtual table column whose declared type the dialect
+/// does not have.
+pub(crate) fn check_column_has_type(
+    table: TableInternalId,
+    column: usize,
+    tables: Option<&TableReferences>,
+) -> Result<()> {
+    let found = tables
+        .and_then(|tables| tables.find_table_by_internal_id(table))
+        .and_then(|(_, table)| Some((table, table.get_column_at(column)?)));
+    let Some((table, column)) = found else {
+        unreachable!("name binding found the column in a table of the expression");
+    };
+    if column.value_type().is_none() {
+        return Err(LimboError::NotSupported(format!(
+            "column \"{}\" of \"{}\" has a type that this dialect does not have",
+            column.name,
+            table.name()
+        )));
+    }
+    Ok(())
 }
 
 /// The name that the query gave the column of `table` that has the name

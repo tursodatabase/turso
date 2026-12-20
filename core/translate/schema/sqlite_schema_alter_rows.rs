@@ -622,7 +622,7 @@ fn emit_update_of_stored_sql(
 
     translate_update_for_schema_change(
         update_ast,
-        ctx.resolver,
+        &ctx.resolver.fork_for_internal_statement(),
         program,
         ctx.connection,
         update.statement,

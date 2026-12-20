@@ -336,9 +336,9 @@ pub struct ProgramBuilder {
     explain: ExplainInfo,
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
-    /// What `Statement::get_column_type_info` reports for each result column. Only
-    /// filled in when custom types are enabled.
-    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// What `Statement::get_column_type_info` reports for each result column.
+    /// None when no types were worked out for the statement.
+    pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     /// The result columns of each SELECT of a compound query, which give the type of each column
     /// together. Empty for a query that is not compound.
     pub(crate) result_column_branches: Vec<Vec<ResultSetColumn>>,
@@ -436,6 +436,12 @@ pub struct ProgramBuilder {
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
     subprogram_depth: usize,
+    /// The register that a [ast::Typed::CaseTest] node reads: the operand of
+    /// the CASE, or the element of the array cast, that is compiled now.
+    pub(crate) case_test_register: Option<usize>,
+    /// The domains whose CHECK constraints are compiled now, innermost last, each with the
+    /// register of the value it tests. [ast::Typed::CoerceToDomainValue] reads the last one.
+    pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -959,7 +965,7 @@ impl ProgramBuilder {
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
             result_columns: Vec::new(),
-            result_column_types: Vec::new(),
+            result_column_types: None,
             result_array_decode: Vec::new(),
             result_column_branches: Vec::new(),
             table_references: TableReferences::new(vec![], vec![]),
@@ -994,6 +1000,8 @@ impl ProgramBuilder {
             has_materialized_views: false,
             required_permissions: Vec::new(),
             subprogram_depth,
+            case_test_register: None,
+            open_domains: Vec::new(),
         }
     }
 
@@ -1561,6 +1569,7 @@ impl ProgramBuilder {
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -2306,6 +2315,10 @@ impl ProgramBuilder {
                 Insn::Program {
                     ignore_jump_target, ..
                 } => resolve(ignore_jump_target, "Program")?,
+                Insn::DialectArrayNext {
+                    target_pc_when_done,
+                    ..
+                } => resolve(target_pc_when_done, "DialectArrayNext")?,
                 _ => {}
             }
         }

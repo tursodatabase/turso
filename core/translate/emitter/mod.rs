@@ -28,6 +28,7 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{
     self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
 };
+use crate::dialect::LimitOffsetEvaluation;
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -39,7 +40,7 @@ use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::ColumnMask;
+use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
     affinity::Affinity,
@@ -194,6 +195,8 @@ pub struct Resolver<'a> {
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     origin: StatementOrigin,
+    /// The statement's typer. Forks share it, because they compile parts of the same statement.
+    pub(super) typing: crate::translate::typing::TyperHandle,
 }
 
 /// The state that a resolver shares with its forks, which compile parts of
@@ -443,11 +446,13 @@ impl<'a> Resolver<'a> {
     pub(super) fn as_superuser<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let role = std::mem::replace(&mut self.row_security_role, RoleId::SUPERUSER);
         let role_is_not_superuser = std::mem::replace(&mut self.role_is_not_superuser, false);
-        let usage_role = self.catalog.replace_usage_role(None);
+        let usage = self
+            .catalog
+            .replace_usage_state(crate::security::roles::UsageState::NONE);
         let result = f(self);
         self.row_security_role = role;
         self.role_is_not_superuser = role_is_not_superuser;
-        self.catalog.replace_usage_role(usage_role);
+        self.catalog.replace_usage_state(usage);
         result
     }
 
@@ -466,18 +471,20 @@ impl<'a> Resolver<'a> {
         row_security_role: RoleId,
         origin: StatementOrigin,
     ) -> Self {
+        let catalog = CatalogContext::new(
+            schema,
+            database_schemas,
+            temp_database,
+            attached_databases,
+            qualifiers,
+            symbol_table,
+            enable_custom_types,
+            dialect,
+            search_path,
+        );
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
         Self {
-            catalog: CatalogContext::new(
-                schema,
-                database_schemas,
-                temp_database,
-                attached_databases,
-                qualifiers,
-                symbol_table,
-                enable_custom_types,
-                dialect,
-                search_path,
-            ),
+            catalog,
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
@@ -494,7 +501,15 @@ impl<'a> Resolver<'a> {
             required_permissions: RequiredPermissions::default(),
             row_security_role,
             origin,
+            typing,
         }
+    }
+
+    /// Makes the statement's schema lookups need USAGE of `role`. Restarts the typer so that
+    /// its lookups check the same role. Nothing is typed yet.
+    pub(super) fn require_usage_for(&mut self, role: RoleId) {
+        self.catalog.require_usage_for(role);
+        self.typing = crate::translate::typing::TyperHandle::start(&self.catalog);
     }
 
     pub fn schema(&self) -> &Schema {
@@ -572,6 +587,7 @@ impl<'a> Resolver<'a> {
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
+            typing: self.typing.clone(),
         }
     }
 
@@ -594,6 +610,7 @@ impl<'a> Resolver<'a> {
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
+            typing: self.typing.clone(),
         }
     }
 
@@ -617,6 +634,20 @@ impl<'a> Resolver<'a> {
             depth: &self.fork_shared.query_nesting_depth,
             required_permissions: &self.required_permissions,
         })
+    }
+
+    /// Forks the resolver for an internal statement about SQLite tables, such as the
+    /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The fork has no typer.
+    pub(super) fn fork_for_internal_statement(&self) -> Resolver<'a> {
+        let catalog = self.catalog.for_internal_statement();
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
+        let mut fork = self.fork();
+        fork.catalog = catalog;
+        fork.role_is_not_superuser = false;
+        fork.row_security_role = RoleId::SUPERUSER;
+        fork.origin = StatementOrigin::InternalHelper;
+        fork.typing = typing;
+        fork
     }
 
     /// The outermost SELECT opens a scope but does not count as nesting.
@@ -2020,6 +2051,7 @@ pub(super) fn init_limit(
     t_ctx: &mut TranslateCtx,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
+    destination: &QueryDestination,
     end_label: BranchOffset,
 ) -> Result<()> {
     if t_ctx.limit_ctx.is_none() && limit.is_some() {
@@ -2029,23 +2061,38 @@ pub(super) fn init_limit(
         return Ok(());
     };
 
-    if limit_ctx.initialize_counter {
-        if let Some(expr) = limit {
-            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+    match t_ctx.resolver.catalog.dialect.limit_offset_evaluation() {
+        LimitOffsetEvaluation::ByDialect => {
+            if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
+                let counters = emit_typed_counters(
+                    program,
+                    limit,
+                    limit_ctx.reg_limit,
+                    offset.as_deref(),
+                    destination,
+                    &t_ctx.resolver,
+                )?;
+                if let Some(OffsetCounter { offset, sum }) = counters {
+                    t_ctx.reg_offset = Some(offset);
+                    t_ctx.reg_limit_offset_sum = Some(sum);
+                }
+            }
         }
-    }
-
-    if t_ctx.reg_offset.is_none() {
-        if let Some(expr) = offset {
-            let offset_reg = program.alloc_register();
-            t_ctx.reg_offset = Some(offset_reg);
-            t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
-                program,
-                expr,
-                offset_reg,
-                limit_ctx.reg_limit,
-                &t_ctx.resolver,
-            )?);
+        LimitOffsetEvaluation::MustBeInteger => {
+            if let (true, Some(expr)) = (limit_ctx.initialize_counter, limit) {
+                emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+            }
+            if let (None, Some(expr)) = (t_ctx.reg_offset, offset) {
+                let offset_reg = program.alloc_register();
+                t_ctx.reg_offset = Some(offset_reg);
+                t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
+                    program,
+                    expr,
+                    offset_reg,
+                    limit_ctx.reg_limit,
+                    &t_ctx.resolver,
+                )?);
+            }
         }
     }
 
@@ -2165,6 +2212,15 @@ pub(super) fn emit_offset_counter(
         target_pc: None,
     });
 
+    Ok(emit_limit_offset_sum(program, reg_limit, reg_offset))
+}
+
+/// Emits the sum of the LIMIT and OFFSET counters, and returns its register.
+fn emit_limit_offset_sum(
+    program: &mut ProgramBuilder,
+    reg_limit: usize,
+    reg_offset: usize,
+) -> usize {
     let combined_reg = program.alloc_register();
     program.add_comment(program.offset(), "OFFSET + LIMIT");
     program.emit_insn(Insn::OffsetLimit {
@@ -2172,7 +2228,89 @@ pub(super) fn emit_offset_counter(
         offset_reg: reg_offset,
         combined_reg,
     });
-    Ok(combined_reg)
+    combined_reg
+}
+
+/// The registers of an OFFSET: its counter, and the sum of OFFSET and LIMIT.
+pub(crate) struct OffsetCounter {
+    pub(crate) offset: usize,
+    pub(crate) sum: usize,
+}
+
+/// [emit_limit_counter] and [emit_offset_counter] when a dialect function checks each count
+/// ([LimitOffsetEvaluation::ByDialect]). Computes OFFSET before LIMIT.
+pub(super) fn emit_typed_counters(
+    program: &mut ProgramBuilder,
+    limit: &Expr,
+    reg_limit: usize,
+    offset: Option<&Expr>,
+    destination: &QueryDestination,
+    resolver: &Resolver,
+) -> Result<Option<OffsetCounter>> {
+    let reg_offset = match offset {
+        Some(offset) => {
+            let reg_offset = program.alloc_register();
+            program.add_comment(program.offset(), "OFFSET counter");
+            crate::translate::expr::translate_row_count(
+                program, offset, "OFFSET", reg_offset, resolver,
+            )?;
+            emit_default_for_null_count(program, reg_offset, 0);
+            Some(reg_offset)
+        }
+        None => None,
+    };
+    if matches!(limit, Expr::Literal(_)) {
+        // Core wrote this count, for a scalar subquery with no LIMIT.
+        emit_limit_counter(program, limit, reg_limit, resolver)?;
+    } else {
+        program.add_comment(program.offset(), "LIMIT counter");
+        crate::translate::expr::translate_row_count(program, limit, "LIMIT", reg_limit, resolver)?;
+        match destination {
+            // A scalar subquery stops after its first row, or after the second
+            // when a second row is an error.
+            QueryDestination::RowValueSubqueryResult { row_count_reg, .. } => {
+                let most = if row_count_reg.is_some() { 2 } else { 1 };
+                emit_default_for_null_count(program, reg_limit, most);
+                emit_clamp_max(program, reg_limit, most);
+            }
+            _ => emit_default_for_null_count(program, reg_limit, -1),
+        }
+    }
+    Ok(reg_offset.map(|offset| OffsetCounter {
+        offset,
+        sum: emit_limit_offset_sum(program, reg_limit, offset),
+    }))
+}
+
+/// Sets the integer in `reg` to `most` when it is more than `most`.
+fn emit_clamp_max(program: &mut ProgramBuilder, reg: usize, most: i64) {
+    let most_reg = program.alloc_register();
+    program.emit_int(most, most_reg);
+    let done = program.allocate_label();
+    program.emit_insn(Insn::Le {
+        lhs: reg,
+        rhs: most_reg,
+        target_pc: done,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    program.emit_int(most, reg);
+    program.preassign_label_to_next_insn(done);
+}
+
+/// Sets the row count in `reg` to `count` when it is NULL. NULL means no LIMIT (a negative
+/// counter) and no OFFSET (0).
+fn emit_default_for_null_count(program: &mut ProgramBuilder, reg: usize, count: i64) {
+    let has_count = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg,
+        target_pc: has_count,
+    });
+    program.emit_insn(Insn::Integer {
+        value: count,
+        dest: reg,
+    });
+    program.preassign_label_to_next_insn(has_count);
 }
 
 /// Emits `target_columns`, plus the columns needed by `target_columns`, into a
