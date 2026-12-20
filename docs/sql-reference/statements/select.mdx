@@ -608,6 +608,14 @@ SELECT name FROM employees
 ORDER BY name;
 ```
 
+With SQLite syntax an ORDER BY term can be the alias, the name or the expression of a result column of any SELECT. In the PostgreSQL frontend, as in PostgreSQL, a term can only be a column number or the name of one result column of the first SELECT.
+
+```sql
+SELECT a AS x FROM t UNION SELECT 9 AS y ORDER BY y;
+-- SQLite syntax: accepted, sorts by the result column y
+-- PostgreSQL frontend: error, column "y" does not exist
+```
+
 ## Examples
 
 ### Paginated Report with Aggregation
