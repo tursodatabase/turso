@@ -117,14 +117,19 @@ pub enum KnownGap {
     TursopgRefusesDropOfLastKeyOrderIndex,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy: SQLite (3.50 and 3.54) can store an orphan that INSERT
-    /// OR REPLACE, UPDATE OR REPLACE or an upsert's DO UPDATE writes, which
-    /// `PRAGMA foreign_key_check` then reports. Turso checks the row and
-    /// fails. It happens in two ways.
+    /// OR REPLACE, UPDATE OR REPLACE or an upsert's DO UPDATE writes, and,
+    /// when a trigger writes the parent table, also an orphan that another
+    /// write or a foreign key action writes. `PRAGMA foreign_key_check` then
+    /// reports the orphan. Turso checks the row and fails. It happens in two
+    /// ways.
     ///
     /// SQLite does not check a foreign key with an ON DELETE or ON UPDATE
     /// SET NULL action when the bytecode of the statement has that action
-    /// before the check, even if the action never runs. This happens in
-    /// these cases:
+    /// before the check, even if the action never runs. `isSetNullAction`
+    /// reads the trigger program that the statement started to compile
+    /// last, not the one that it compiles now. Without triggers, only the
+    /// conflict handling of REPLACE and DO UPDATE compiles the action of a
+    /// parent table before a check:
     ///
     /// - REPLACE deletes rows of the key's parent table, directly or
     ///   through a CASCADE: `CREATE TABLE t (id INTEGER PRIMARY KEY, c
@@ -133,12 +138,24 @@ pub enum KnownGap {
     /// - DO UPDATE sets the parent key: `CREATE TABLE w (id INTEGER PRIMARY
     ///   KEY, a INTEGER REFERENCES w(id) ON UPDATE SET NULL); INSERT INTO w
     ///   VALUES (6, 1) ON CONFLICT (id) DO UPDATE SET id = 9;`.
-    /// - An UPDATE trigger of the table, which the bytecode of DO UPDATE
-    ///   includes, writes the parent table: the same `w` with a column `j`
-    ///   and `CREATE TRIGGER tr AFTER UPDATE ON w BEGIN UPDATE w SET id = 4
-    ///   WHERE 0; END; INSERT INTO w (id, a) VALUES (6, 1) ON CONFLICT (id)
-    ///   DO UPDATE SET j = 4;`. A BEFORE INSERT trigger that writes the
-    ///   parent table does the same.
+    ///
+    /// A trigger body that changes the rows of the parent table, directly
+    /// or through foreign key actions, compiles the action when SQLite
+    /// compiles the trigger. Then SQLite can skip every later check of the
+    /// key in the statement. SQLite compiles the triggers of an UPDATE, the
+    /// BEFORE triggers of an INSERT and the triggers that DO UPDATE fires
+    /// before their checks, and a body compiles its statements in order.
+    /// For example, with `CREATE TABLE p (id INTEGER PRIMARY
+    /// KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, n INT REFERENCES p(id)
+    /// ON UPDATE SET NULL); CREATE TRIGGER tr AFTER UPDATE ON c BEGIN UPDATE
+    /// p SET id = 5 WHERE 0; END; INSERT INTO c VALUES (1, NULL);`, the
+    /// statement `UPDATE OR ABORT c SET n = 7;` stores an orphan. So does
+    /// the UPDATE that an ON DELETE SET DEFAULT action of the same key runs:
+    /// `CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER DEFAULT (99)
+    /// REFERENCES p(id) ON DELETE SET DEFAULT ON UPDATE SET NULL); CREATE
+    /// TRIGGER tr AFTER UPDATE ON c FOR EACH ROW WHEN NEW.x IS NOT NULL
+    /// BEGIN UPDATE p SET id = 7 WHERE id = NEW.x; END; INSERT INTO p VALUES
+    /// (5), (6); INSERT INTO c VALUES (3, 6); DELETE FROM p WHERE id = 6;`.
     ///
     /// And in a table that references itself, a DO UPDATE that sets the
     /// parent key of a row that references itself cancels the count of an
@@ -148,12 +165,18 @@ pub enum KnownGap {
     /// 'x'), (5, '2', NULL) ON CONFLICT (th) DO UPDATE SET th =
     /// excluded.th;`.
     ///
-    /// Avoided by writing neither OR REPLACE nor DO UPDATE to a table in
-    /// two cases: the table has a foreign key whose parent table the write
-    /// can change through foreign key actions (the table itself counts as
-    /// such a parent), or the table has a SET NULL key and a table that the
-    /// write can change has a trigger. A plain INSERT whose BEFORE INSERT
-    /// trigger writes the parent table of a SET NULL key is not avoided.
+    /// Avoided in two parts. No OR REPLACE and no DO UPDATE is written to a
+    /// table that has a foreign key whose parent table the write can change
+    /// through foreign key actions (the table itself counts as such a
+    /// parent). And no trigger body changes the rows of the parent table of
+    /// a SET NULL key: a body statement does not write a table whose write
+    /// would change them (it is a SELECT when every table is such a table),
+    /// a trigger on a key table does not get a body that would, a new SET
+    /// NULL key does not reference a table that a body changes, a new key
+    /// does not make a body change such a parent, and a new or renamed
+    /// table does not take the name of a table that a body writes. The
+    /// fuzzer reads the tables that each body writes from the stored
+    /// CREATE TRIGGER statement.
     ReplaceOrUpsertSkipsCheckInSqlite,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy: when the parent key of a foreign key lists a column

@@ -485,60 +485,135 @@ fn conflict_clauses_that_show_a_gap_are_not_written_while_it_is_avoided() {
     }
 }
 
-#[test]
-fn upserts_do_nothing_where_sqlite_skips_a_set_null_check_while_the_gap_is_avoided() {
-    // `child` has a SET NULL key and a trigger, whose writes to `parent`
-    // can fire the action.
-    let schema = SchemaBuilder::new()
-        .table(Table::new(
-            "parent",
-            vec![ColumnDef::new("id", DataType::Integer).primary_key()],
-        ))
-        .table(
-            Table::new(
-                "child",
-                vec![
-                    ColumnDef::new("id", DataType::Integer).primary_key(),
-                    ColumnDef::new("p", DataType::Integer),
-                ],
-            )
-            .with_foreign_key(ForeignKey {
-                columns: vec!["p".to_string()],
-                parent_database: None,
-                parent_table: "parent".to_string(),
-                parent_columns: vec!["id".to_string()],
-                on_delete: FkAction::NoAction,
-                on_update: FkAction::SetNull,
-                deferred: false,
-            }),
+/// `q`, its CASCADE child `p`, the SET NULL child `c` of `p`, and `o`,
+/// which no key uses. A write to `q` or `p` changes the parent table of
+/// the SET NULL key.
+fn set_null_chain() -> SchemaBuilder {
+    let key = |column: &str, parent: &str, on_delete, on_update| ForeignKey {
+        columns: vec![column.to_string()],
+        parent_database: None,
+        parent_table: parent.to_string(),
+        parent_columns: vec!["id".to_string()],
+        on_delete,
+        on_update,
+        deferred: false,
+    };
+    let table = |name: &str, column: &str| {
+        Table::new(
+            name,
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new(column, DataType::Integer),
+            ],
         )
-        .trigger(Trigger::new("child_trigger", "child"))
+    };
+    SchemaBuilder::new()
+        .table(table("q", "v"))
+        .table(table("p", "qid").with_foreign_key(key(
+            "qid",
+            "q",
+            FkAction::Cascade,
+            FkAction::NoAction,
+        )))
+        .table(table("c", "pid").with_foreign_key(key(
+            "pid",
+            "p",
+            FkAction::NoAction,
+            FkAction::SetNull,
+        )))
+        .table(table("o", "v"))
+}
+
+/// Whether `sql` has a statement that inserts into, updates or deletes
+/// from the table `table`.
+fn writes_table(sql: &str, table: &str) -> bool {
+    [
+        format!("INTO {table} "),
+        format!("UPDATE {table} "),
+        format!("DELETE FROM {table} "),
+        format!("DELETE FROM {table};"),
+    ]
+    .iter()
+    .any(|pattern| sql.contains(pattern.as_str()))
+}
+
+#[test]
+fn no_trigger_body_changes_the_parent_of_a_set_null_key_while_the_gap_is_avoided() {
+    // In SQLite, a write to `p` or `q` in a trigger body compiles the SET
+    // NULL action of `c`, and a later check of that key in the same
+    // statement can then read the action as the program that it is in.
+    let schema = set_null_chain().build();
+    let hiding_triggers = |avoided| {
+        let (statements, count) = generate_all(
+            &schema,
+            Policy {
+                avoided_gaps: avoided,
+                ..Policy::default().with_foreign_keys()
+            },
+            KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
+            generate_create_trigger,
+        );
+        let hiding = statements
+            .iter()
+            .map(ToString::to_string)
+            .filter(|sql| {
+                let body = sql.split_once(" BEGIN ").map_or("", |(_, body)| body);
+                writes_table(body, "p") || writes_table(body, "q")
+            })
+            .count();
+        let other_writes = statements
+            .iter()
+            .map(ToString::to_string)
+            .filter(|sql| {
+                let body = sql.split_once(" BEGIN ").map_or("", |(_, body)| body);
+                writes_table(body, "c") || writes_table(body, "o")
+            })
+            .count();
+        (hiding, other_writes, count)
+    };
+    let (hiding, other_writes, count) = hiding_triggers(AvoidedGaps::all());
+    assert_eq!(hiding, 0);
+    assert!(other_writes > 0);
+    assert!(count > 0);
+    assert!(hiding_triggers(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_new_set_null_key_references_a_table_that_a_trigger_changes_while_the_gap_is_avoided() {
+    // A trigger body writes `q`, so it changes `q` and, through the CASCADE
+    // key, `p`. A new SET NULL key to either would hide its own check.
+    let schema = set_null_chain()
+        .trigger(Trigger::new("o_trigger", "o").with_written_table("q"))
         .build();
-    let do_updates = |avoided| {
+    let set_null_keys = |avoided| {
         let mut policy = Policy {
             avoided_gaps: avoided,
             ..Policy::default().with_foreign_keys()
         };
-        policy.insert_config.upsert_probability = 1.0;
-        policy.insert_config.upsert_do_nothing_probability = 0.0;
-        policy.insert_config.cte_probability = 0.0;
+        policy.create_table_config.foreign_key_probability = 1.0;
         let (statements, count) = generate_all(
             &schema,
             policy,
             KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
-            sql_gen::generate::stmt::generate_insert,
+            generate_create_table,
         );
-        let do_updates = statements
-            .iter()
-            .map(ToString::to_string)
-            .filter(|sql| sql.starts_with("INSERT INTO child ") && sql.contains("DO UPDATE"))
-            .count();
-        (do_updates, count)
+        let to_table = |names: &[&str]| {
+            created_tables(&statements)
+                .flat_map(foreign_keys)
+                .filter(|references| names.contains(&references.parent_table.as_str()))
+                .filter(|references| {
+                    references.on_delete == Some(FkAction::SetNull)
+                        || references.on_update == Some(FkAction::SetNull)
+                })
+                .count()
+        };
+        (to_table(&["p", "q"]), to_table(&["c", "o"]), count)
     };
-    let (written, count) = do_updates(AvoidedGaps::all());
-    assert_eq!(written, 0);
+    let (changed_parents, other_parents, count) = set_null_keys(AvoidedGaps::all());
+    assert_eq!(changed_parents, 0);
+    assert!(other_parents > 0);
     assert!(count > 0);
-    assert!(do_updates(AvoidedGaps::none()).0 > 0);
+    assert!(set_null_keys(AvoidedGaps::none()).0 > 0);
 }
 
 #[test]

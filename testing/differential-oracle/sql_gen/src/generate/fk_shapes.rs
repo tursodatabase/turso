@@ -470,7 +470,7 @@ fn add_integer_column<C: Capabilities>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{CreateTableStmt, Stmt};
+    use crate::ast::{CreateTableStmt, Stmt, TriggerStmt};
     use crate::generate::stmt::pg_format_type;
     use crate::known_gap::AvoidedGaps;
     use crate::policy::{Policy, StmtWeights};
@@ -584,7 +584,17 @@ mod tests {
                     schema.tables.retain(|t| t.qualified_name() != stmt.table);
                 }
                 Ok(Stmt::CreateTrigger(stmt)) => {
-                    let trigger = Trigger::new(stmt.name, stmt.table);
+                    let mut trigger = Trigger::new(stmt.name, stmt.table);
+                    for body_stmt in &stmt.body {
+                        let written = match body_stmt {
+                            TriggerStmt::Insert(insert) => &insert.table,
+                            TriggerStmt::Update(update) => &update.table,
+                            TriggerStmt::Delete(delete) => &delete.table,
+                            TriggerStmt::Select(_) => continue,
+                        };
+                        let unqualified = written.rsplit('.').next().unwrap_or(written);
+                        trigger = trigger.with_written_table(unqualified);
+                    }
                     schema.triggers.push(if stmt.temporary {
                         trigger.in_database("temp")
                     } else {

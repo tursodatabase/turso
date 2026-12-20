@@ -11,7 +11,9 @@ use crate::ast::{BinOp, ColumnDefStmt, Expr, ForeignKeyClause, Literal, TableCon
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::generate::literal::generate_literal;
-use crate::generate::stmt::{choose_pg_type_name, pg_format_type};
+use crate::generate::stmt::{
+    changed_by_triggers, choose_pg_type_name, is_trigger_write_target, pg_format_type,
+};
 use crate::generate::typed::{
     child_type_holds_parent, foreign_key_child_type_name, generate_column_pg_literal,
     known_pg_type_name, pg_limited_type_names, pg_type_names, stored_literal_table_key,
@@ -351,6 +353,9 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
 ) {
     let policy = generator.policy();
     let config = &policy.foreign_key_config;
+    if policy.avoids(KnownGap::ReplaceOrUpsertSkipsCheckInSqlite) {
+        keep_set_null_checks(generator.schema(), ctx, table, parent, options);
+    }
     let sets_default = options.on_delete == Some(FkAction::SetDefault)
         || options.on_update == Some(FkAction::SetDefault);
     let mut child_columns = Vec::with_capacity(parent.columns.len());
@@ -502,6 +507,100 @@ fn keep_restrict_before_actions(
             ctx.record_avoided_gap(gap);
         }
     }
+}
+
+/// Keep a new foreign key of `table` to `parent` out of
+/// [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`]. No trigger body may
+/// change the rows of the parent table of a SET NULL key (see
+/// `trigger_write_hides_set_null_check`), and the key must not make it so.
+/// A SET NULL action of the new key becomes NO ACTION when a trigger body
+/// can change `parent`. Another action that changes child rows becomes NO
+/// ACTION when a trigger body can change `parent` and so would change
+/// `table`, while `table` has a SET NULL key to itself or another table
+/// references a table of its name.
+fn keep_set_null_checks(
+    schema: &Schema,
+    ctx: &mut Context,
+    table: &NewTable,
+    parent: &ParentKey,
+    options: &mut FkOptions,
+) {
+    let gap = KnownGap::ReplaceOrUpsertSkipsCheckInSqlite;
+    let changed = changed_by_triggers(schema);
+    let is_changed = |database: Option<&str>, name: &str| {
+        changed
+            .iter()
+            .any(|t| t.database.as_deref() == database && t.name == name)
+    };
+    let mut table_changed = is_trigger_write_target(schema, table.name);
+    let mut sets_null_on_itself = false;
+    for key in declared_keys(table) {
+        let (_, parent_table) = &key.parent;
+        if parent_table == table.name {
+            sets_null_on_itself |= key.actions.contains(&Some(FkAction::SetNull));
+        } else if key.actions.into_iter().any(changes_children)
+            && is_changed(table.database, parent_table)
+        {
+            table_changed = true;
+        }
+    }
+    let parent_changed = if table.owns(parent) {
+        table_changed
+    } else {
+        is_changed(parent.database.as_deref(), &parent.table)
+    };
+    if !parent_changed {
+        return;
+    }
+    let referenced = schema
+        .tables
+        .iter()
+        .flat_map(|t| &t.foreign_keys)
+        .any(|fk| fk.parent_table == table.name && fk.parent_database.as_deref() == table.database);
+    let key_adds_changed_table =
+        !table.owns(parent) && !table_changed && (sets_null_on_itself || referenced);
+    for action in [&mut options.on_delete, &mut options.on_update] {
+        if *action == Some(FkAction::SetNull)
+            || (key_adds_changed_table && changes_children(*action))
+        {
+            *action = Some(FkAction::NoAction);
+            ctx.record_avoided_gap(gap);
+        }
+    }
+}
+
+/// A table, as its database or schema (with the convention of
+/// `Table::database`) and its name.
+type TableRef = (Option<String>, String);
+
+/// A foreign key that a new table declares.
+#[derive(Clone)]
+struct DeclaredKey {
+    parent: TableRef,
+    /// The ON DELETE and ON UPDATE actions. `None` means NO ACTION.
+    actions: [Option<FkAction>; 2],
+}
+
+/// The foreign keys that `table` declares so far.
+fn declared_keys(table: &NewTable) -> Vec<DeclaredKey> {
+    let column_keys = table
+        .columns
+        .iter()
+        .filter_map(|column| column.references.as_ref());
+    let constraint_keys = table
+        .constraints
+        .iter()
+        .filter_map(|constraint| match constraint {
+            TableConstraint::ForeignKey { references, .. } => Some(references),
+            TableConstraint::PrimaryKey(_) | TableConstraint::Unique(_) => None,
+        });
+    column_keys
+        .chain(constraint_keys)
+        .map(|clause| DeclaredKey {
+            parent: (clause.parent_schema.clone(), clause.parent_table.clone()),
+            actions: [clause.on_delete, clause.on_update],
+        })
+        .collect()
 }
 
 /// Whether a foreign key action changes or deletes the child rows.

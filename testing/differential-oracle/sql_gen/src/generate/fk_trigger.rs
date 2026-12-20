@@ -16,8 +16,10 @@ use crate::context::Context;
 use crate::fk_shape::FkShape;
 use crate::generate::foreign_key::generate_column_value;
 use crate::generate::stmt::{
-    Write, with_rowid_value, without_conflict_gap, without_replace_in_trigger_body,
+    Write, trigger_write_hides_set_null_check, with_rowid_value, without_conflict_gap,
+    without_replace_in_trigger_body,
 };
+use crate::known_gap::KnownGap;
 use crate::policy::Dialect;
 use crate::schema::{ColumnDef, Schema, Table};
 
@@ -48,6 +50,17 @@ impl KeyTrigger {
         KeyTrigger::UpdateParentKeyOfChild,
         KeyTrigger::RaiseOnParentKeyUpdate,
     ];
+
+    /// The table of `link` that the body of the trigger writes.
+    fn written_table<'a>(self, link: &KeyLink<'a>) -> Option<&'a Table> {
+        match self {
+            KeyTrigger::DeleteChildrenOfDeletedParent => Some(link.child),
+            KeyTrigger::InsertParentOfNewChild | KeyTrigger::UpdateParentKeyOfChild => {
+                Some(link.parent)
+            }
+            KeyTrigger::RaiseOnParentKeyUpdate => None,
+        }
+    }
 }
 
 /// A foreign key whose child and parent tables and columns all exist.
@@ -86,7 +99,23 @@ pub(super) fn generate_key_table_trigger<C: Capabilities>(
         return None;
     }
     let link = ctx.choose(&links)?;
-    let kind = *ctx.choose(&KeyTrigger::ALL)?;
+    // While the policy avoids [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`],
+    // a body does not write a table for which
+    // `trigger_write_hides_set_null_check` holds. RAISE writes nothing, so
+    // a kind stays.
+    let gap = KnownGap::ReplaceOrUpsertSkipsCheckInSqlite;
+    let mut kinds = KeyTrigger::ALL.to_vec();
+    if policy.avoids(gap) {
+        kinds.retain(|kind| {
+            !kind
+                .written_table(link)
+                .is_some_and(|table| trigger_write_hides_set_null_check(schema, table))
+        });
+        if kinds.len() < KeyTrigger::ALL.len() {
+            ctx.record_avoided_gap(gap);
+        }
+    }
+    let kind = *ctx.choose(&kinds)?;
     Some(build_trigger(generator, ctx, link, kind))
 }
 
