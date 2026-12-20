@@ -669,6 +669,17 @@ pub trait Dialect: Send + Sync + 'static {
         name: &str,
     ) -> &'a [RowPolicy];
 
+    /// The name of a policy whose conditions read column `column` of table
+    /// `table` of `namespace`, or None when no policy does. The policy can be
+    /// one of a different table. `column` is the name as the table has it.
+    fn policy_reading_column<'a>(
+        &self,
+        schema: &'a Schema,
+        namespace: NamespaceId,
+        table: &str,
+        column: &str,
+    ) -> Option<&'a str>;
+
     /// The namespaces that a new database has. The catalog stores no row
     /// for them. When DROP SCHEMA drops one, the catalog records that, and
     /// gives its id to [`Schema::load_namespace_names`] when the schema is

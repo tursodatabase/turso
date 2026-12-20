@@ -421,6 +421,16 @@ expect error {
     column "missing" does not exist
 }
 
+test policy-with-column-of-a-table-that-is-not-in-scope-is-rejected {
+    CREATE TABLE rp_docs_48 (id INT PRIMARY KEY);
+    CREATE TABLE rp_other_48 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_48 USING (rp_other_48.id = 1);
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "rp_other_48"
+}
+
 test policy-of-a-missing-table-is-rejected {
     CREATE POLICY p ON rp_missing_26 USING (true);
 }

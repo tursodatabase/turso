@@ -3,6 +3,7 @@ use crate::alloc::TursoIteratorExt;
 use crate::dialect::SqlFunctionLookup;
 use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
+use crate::schema::stored_query::ROW_ALIAS;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
@@ -837,6 +838,9 @@ fn analyze_self_reference(
     let kind = scope
         .self_reference
         .expect("the scope of a schema expression has its kind");
+    // A policy names the row that it is about by the alias of the stored form,
+    // so it does not depend on the name of the table.
+    let has_row_alias = kind == SelfReference::RowSecurityPolicy;
     let mut tables = TableReferences::new(
         vec![crate::translate::plan::JoinedTable {
             op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
@@ -845,8 +849,12 @@ fn analyze_self_reference(
             }),
             unmatched_right_rows_plan: None,
             table: table.clone(),
-            identifier: table.name().to_ascii_lowercase().into(),
-            has_alias: false,
+            identifier: if has_row_alias {
+                ROW_ALIAS.into()
+            } else {
+                table.name().to_ascii_lowercase().into()
+            },
+            has_alias: has_row_alias,
             internal_id,
             join_info: None,
             col_used_mask: ColumnUsedMask::default(),
