@@ -1063,12 +1063,29 @@ pub(super) fn translate_alter_table(
                 }
             }
             if is_stored {
-                emit_halt_if_table_has_rows(
-                    program,
-                    &original_btree,
-                    database_id,
-                    "cannot add a STORED column",
-                )?;
+                if connection
+                    .dialect()
+                    .add_column_computes_default_for_existing_rows()
+                {
+                    // FIXME(pg-table-rewrite): PostgreSQL computes the stored column for
+                    // each existing row. This rewrite only copies old values. A rewrite
+                    // that computes generated columns would replace this refusal.
+                    emit_if_table_has_rows(program, &original_btree, database_id, |program| {
+                        program.emit_insn(Insn::NotSupported {
+                            message: "ADD COLUMN of a stored generated column on a table \
+                                      that has rows is not supported"
+                                .to_string(),
+                        });
+                        Ok(())
+                    })?;
+                } else {
+                    emit_halt_if_table_has_rows(
+                        program,
+                        &original_btree,
+                        database_id,
+                        "cannot add a STORED column",
+                    )?;
+                }
             }
 
             let mut computes_default_for_existing_rows = false;

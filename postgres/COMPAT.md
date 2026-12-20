@@ -544,7 +544,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | DROP object IF EXISTS | ✅ Supported | TABLE, INDEX, VIEW, MATERIALIZED VIEW, TYPE, DOMAIN, SEQUENCE, SCHEMA |
 | ON COMMIT clause for CREATE TEMPORARY TABLE | ❌ Not supported | Rejected, like TEMP itself |
 | REINDEX CONCURRENTLY | ❌ Not supported | REINDEX not supported at all |
-| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN; the type of the expression is checked against the column type at CREATE (42804), and an expression that is not immutable is refused with 42P17, as in PostgreSQL; a call of a function that CREATE FUNCTION made fails with 0A000 |
+| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN on an empty table; ADD COLUMN of one on a table with rows is refused with 0A000, where PostgreSQL computes it for each row; the type of the expression is checked against the column type at CREATE (42804), and an expression that is not immutable is refused with 42P17, as in PostgreSQL; a call of a function that CREATE FUNCTION made fails with 0A000 |
 | Temporal constraints | ❌ Not supported | |
 | Temporary tables (CREATE TEMP TABLE) | ❌ Not supported | Rejected |
 | Typed tables | ❌ Not supported | |
