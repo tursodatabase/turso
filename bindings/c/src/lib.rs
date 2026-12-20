@@ -2,6 +2,7 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::{self, CStr, CString};
+use std::io::Write as _;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2371,23 +2372,28 @@ unsafe fn column_text_cache(stmt: *mut sqlite3_stmt, idx: ffi::c_int) -> Option<
     if i >= stmt.text_cache.len() {
         return None;
     }
-    if stmt.text_cache[i].is_empty() {
-        stmt.text_cache[i] = text_with_nul(value)?;
+    let text = &mut stmt.text_cache[i];
+    if text.is_empty() {
+        // The buffer keeps the capacity that it had for the previous row.
+        push_text_with_nul(value, text)?;
     }
-    Some(&stmt.text_cache[i])
+    Some(text)
 }
 
-/// The value as NUL-terminated text: text bytes as-is, raw blob bytes, or
-/// the decimal rendering of a number. None for NULL.
-fn text_with_nul(value: &Value) -> Option<Vec<u8>> {
-    let mut buf = match value {
+/// Appends the value to `buf` as NUL-terminated text: text bytes as-is, raw
+/// blob bytes, or the decimal rendering of a number. None for NULL.
+fn push_text_with_nul(value: &Value, buf: &mut Vec<u8>) -> Option<()> {
+    match value {
         Value::Null => return None,
-        Value::Text(t) => t.as_str().as_bytes().to_vec(),
-        Value::Blob(b) => b.clone(),
-        numeric => numeric.to_string().into_bytes(),
-    };
+        Value::Text(t) => buf.extend_from_slice(t.as_str().as_bytes()),
+        Value::Blob(b) => buf.extend_from_slice(b),
+        Value::Numeric(turso_core::Numeric::Integer(i)) => {
+            write!(buf, "{i}").expect("a write to a Vec cannot fail")
+        }
+        numeric => write!(buf, "{numeric}").expect("a write to a Vec cannot fail"),
+    }
     buf.push(0);
-    Some(buf)
+    Some(())
 }
 
 #[no_mangle]
@@ -2436,7 +2442,8 @@ impl sqlite3_value {
     /// for NULL.
     fn text(&mut self) -> Option<&[u8]> {
         if self.text.is_none() {
-            self.text = text_with_nul(&self.value);
+            let mut text = Vec::new();
+            self.text = push_text_with_nul(&self.value, &mut text).map(|()| text);
         }
         self.text.as_deref().map(|text| &text[..text.len() - 1])
     }
