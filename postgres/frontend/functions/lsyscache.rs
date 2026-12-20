@@ -1678,7 +1678,6 @@ mod tests {
         assert!(!is_binary_coercible(&FixedSession::default(), OIDVECTOROID, oid_array).unwrap());
     }
 
-    // `select format_type(oid, null) from pg_type` on PostgreSQL 18.
     /// A catalog with one composite type that a user created.
     struct UserComposite(TypeRow);
 
@@ -1714,6 +1713,7 @@ mod tests {
         );
     }
 
+    // `select format_type(oid, null) from pg_type` on PostgreSQL 18.
     #[test]
     fn format_type() {
         let name =

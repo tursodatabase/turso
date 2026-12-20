@@ -3224,7 +3224,7 @@ mod name;
 mod namespace;
 mod nbtcompare;
 mod network;
-mod numeric;
+pub(crate) mod numeric;
 mod oid;
 mod oracle_compat;
 mod orderedsetaggs;

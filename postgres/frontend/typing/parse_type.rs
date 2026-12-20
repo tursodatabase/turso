@@ -12,6 +12,7 @@ use crate::functions::lsyscache::{
     existing_type_row, format_type_be, get_array_type, get_element_type, get_typtype, BITOID,
     INT8OID, NUMERICOID, TYPTYPE_PSEUDO, UNKNOWNOID,
 };
+use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::{pg_strtoint64, INVALID_OID};
 use crate::typing::catalog::{Oid, TypeRow};
 use crate::typing::namespace::{
@@ -23,8 +24,6 @@ use crate::typing::oids::*;
 use crate::typing::typer::TyperState;
 use turso_core::Result;
 
-/// The oid of `numeric_in`, which reads a constant that does not fit in 64 bits.
-const F_NUMERIC_IN: Oid = 1701;
 const F_BIT_IN: Oid = 1564;
 
 impl TyperState {
