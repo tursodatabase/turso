@@ -1625,7 +1625,7 @@ impl Typer {
     fn find_typmod_coercion_function(&self, type_id: Oid) -> Result<CoercionPath> {
         let type_form = self.type_row(type_id)?;
         // An array applies its element type's function to each element.
-        let (type_id, is_array) = if crate::typing::lsyscache::is_true_array_type(&type_form) {
+        let (type_id, is_array) = if crate::functions::lsyscache::is_true_array_type(&type_form) {
             (type_form.typelem, true)
         } else {
             (type_id, false)

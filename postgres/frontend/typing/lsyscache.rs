@@ -2,7 +2,9 @@
 
 //! Port of the lookup helpers of lsyscache.c, and of `format_type`.
 
-use crate::functions::lsyscache::quote_qualified_identifier;
+use crate::functions::lsyscache::{
+    get_type_io_param, is_true_array_type, quote_qualified_identifier, true_array_element,
+};
 use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
 use crate::typing::error::{Error, Result};
 use crate::typing::namespace::type_is_visible;
@@ -74,10 +76,9 @@ impl Typer {
 
     /// `get_element_type`: the element type of a true array type, else 0.
     pub(super) fn get_element_type(&self, typid: Oid) -> Oid {
-        match self.catalog.type_by_oid(typid) {
-            Some(typtup) if is_true_array_type(&typtup) => typtup.typelem,
-            _ => INVALID_OID,
-        }
+        self.catalog
+            .type_by_oid(typid)
+            .map_or(INVALID_OID, |typtup| true_array_element(&typtup))
     }
 
     /// `get_array_type`: the array type over `typid`, else 0.
@@ -106,11 +107,7 @@ impl Typer {
                 return INVALID_OID;
             };
             if typ_tup.typtype != TYPTYPE_DOMAIN {
-                return if is_true_array_type(&typ_tup) {
-                    typ_tup.typelem
-                } else {
-                    INVALID_OID
-                };
+                return true_array_element(&typ_tup);
             }
             typid = typ_tup.typbasetype;
         }
@@ -252,13 +249,8 @@ impl Typer {
         text: &str,
         atttypmod: i32,
     ) -> Result<turso_ast::Datum> {
-        // An array type passes its element type (getTypeIOParam).
-        let typioparam = if oid_is_valid(typ.typelem) {
-            typ.typelem
-        } else {
-            typ.oid
-        };
-        self.env.input(typ.typinput, text, typioparam, atttypmod)
+        self.env
+            .input(typ.typinput, text, get_type_io_param(typ), atttypmod)
     }
 
     /// `format_type_be`: the SQL name of a type, for a message.
@@ -357,10 +349,4 @@ impl Typer {
             format!("{typname}({typmod})")
         }
     }
-}
-
-/// `IsTrueArrayType` of pg_type.h: true when the type has an element type and array
-/// subscripting. Example: true for int4[] and int2vector, false for point.
-pub(super) fn is_true_array_type(typeform: &TypeRow) -> bool {
-    oid_is_valid(typeform.typelem) && typeform.typsubscript == F_ARRAY_SUBSCRIPT_HANDLER
 }

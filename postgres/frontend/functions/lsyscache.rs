@@ -784,7 +784,7 @@ pub(super) fn get_type_input_info(session: &dyn Session, type_id: Oid) -> Result
 
 /// `getTypeIOParam`: an array type gets its element type as the parameter,
 /// and every other type its own oid.
-pub(super) fn get_type_io_param(row: &TypeRow) -> Oid {
+pub(crate) fn get_type_io_param(row: &TypeRow) -> Oid {
     if row.typelem != INVALID_OID {
         row.typelem
     } else {
@@ -1102,7 +1102,7 @@ pub(crate) fn quote_qualified_identifier(qualifier: Option<&str>, ident: &str) -
 }
 
 /// The element type of a true array type, or `InvalidOid`.
-fn true_array_element(row: &TypeRow) -> Oid {
+pub(crate) fn true_array_element(row: &TypeRow) -> Oid {
     if is_true_array_type(row) {
         row.typelem
     } else {
@@ -1112,7 +1112,7 @@ fn true_array_element(row: &TypeRow) -> Oid {
 
 /// `IsTrueArrayType`: whether values of the type have the form of an array
 /// with dimensions and a null bitmap.
-fn is_true_array_type(row: &TypeRow) -> bool {
+pub(crate) fn is_true_array_type(row: &TypeRow) -> bool {
     row.typelem != INVALID_OID && row.typsubscript == F_ARRAY_SUBSCRIPT_HANDLER
 }
 
