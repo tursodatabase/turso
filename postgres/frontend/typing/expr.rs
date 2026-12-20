@@ -744,9 +744,11 @@ impl ParseState<'_> {
         let opname = if or { "OR" } else { "AND" };
         let left = self.coerce_to_boolean(left, opname)?;
         let right = self.coerce_to_boolean(right, opname)?;
-        // After TRUE OR or FALSE AND, drop the right arm, as PostgreSQL's planner does.
-        // FIXME(pg-const-fold): PostgreSQL also folds immutable calls first, so `1 = 1 OR x`
-        // drops x. Here only a literal TRUE or FALSE does.
+        // Core computes both arms, so `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's parse
+        // analysis keeps both arms, and its planner drops the right one and returns true.
+        // FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for
+        // a written TRUE or FALSE. Constant folding in the planner replaces this, and also
+        // folds `1 = 1 OR x`.
         if constant_bool(&left) == Some(or) && can_drop_arm(&right) {
             return Ok(left);
         }
