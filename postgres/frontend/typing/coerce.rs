@@ -135,6 +135,25 @@ impl ParseState<'_> {
         Ok(Some(result))
     }
 
+    /// Converts a value of type unknown to text, as PostgreSQL does for a value whose type no
+    /// context decides. Example: `'a'` in `SELECT 'a' ORDER BY 1`. Returns the new type.
+    pub(super) fn coerce_unknown_to_text(&mut self, expr: &mut Expr) -> Result<Oid> {
+        let restype = self.expr_type(expr)?;
+        if restype != UNKNOWNOID {
+            return Ok(restype);
+        }
+        let node = std::mem::take(expr);
+        *expr = self.coerce_type(
+            node,
+            restype,
+            TEXTOID,
+            -1,
+            CoercionContext::Implicit,
+            CoercionForm::ImplicitCast,
+        )?;
+        Ok(TEXTOID)
+    }
+
     /// Port of `coerce_type`. The caller checked the conversion with `can_coerce_type`.
     /// The typmod is only used for an untyped constant.
     pub(super) fn coerce_type(

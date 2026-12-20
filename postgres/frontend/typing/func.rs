@@ -1112,19 +1112,7 @@ impl ParseState<'_> {
 
     /// The type rules of `addTargetToSortList` for an aggregate's sort key.
     fn add_target_to_sort_list(&mut self, expr: &mut Expr, order: Option<SortOrder>) -> Result<()> {
-        let mut restype = self.expr_type(expr)?;
-        if restype == UNKNOWNOID {
-            let node = std::mem::take(expr);
-            *expr = self.coerce_type(
-                node,
-                restype,
-                TEXTOID,
-                -1,
-                CoercionContext::Implicit,
-                CoercionForm::ImplicitCast,
-            )?;
-            restype = TEXTOID;
-        }
+        let restype = self.coerce_unknown_to_text(expr)?;
         let descending = matches!(order, Some(SortOrder::Desc));
         self.get_sort_group_operators(restype, !descending, true, descending)?;
         Ok(())
@@ -1132,19 +1120,7 @@ impl ParseState<'_> {
 
     /// The type rules of `transformDistinctClause` for an argument of `agg(DISTINCT ..)`.
     fn add_distinct_aggregate_argument(&mut self, expr: &mut Expr) -> Result<()> {
-        let mut restype = self.expr_type(expr)?;
-        if restype == UNKNOWNOID {
-            let node = std::mem::take(expr);
-            *expr = self.coerce_type(
-                node,
-                restype,
-                TEXTOID,
-                -1,
-                CoercionContext::Implicit,
-                CoercionForm::ImplicitCast,
-            )?;
-            restype = TEXTOID;
-        }
+        let restype = self.coerce_unknown_to_text(expr)?;
         let operators = self.get_sort_group_operators(restype, false, true, false)?;
         if !oid_is_valid(operators.lt_opr) {
             return Err(Report::new(

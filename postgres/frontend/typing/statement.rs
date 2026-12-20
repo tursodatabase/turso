@@ -92,18 +92,7 @@ impl StatementTyperState {
             }
             // An untyped key is text, and a key needs one collation.
             ExprClauseKind::SortOrGroup => {
-                let restype = parse.expr_type(expr)?;
-                if restype == UNKNOWNOID {
-                    let node = std::mem::take(expr);
-                    *expr = parse.coerce_type(
-                        node,
-                        restype,
-                        TEXTOID,
-                        -1,
-                        CoercionContext::Implicit,
-                        CoercionForm::ImplicitCast,
-                    )?;
-                }
+                parse.coerce_unknown_to_text(expr)?;
                 return parse.assign_sort_key_collations(expr);
             }
             ExprClauseKind::Result
@@ -171,19 +160,7 @@ impl StatementTyperState {
     ) -> Result<()> {
         let mut parse = self.parse_state(context);
         let rettype = result.ty.id.0;
-        let mut restype = parse.expr_type(body)?;
-        if restype == UNKNOWNOID {
-            let node = std::mem::take(body);
-            *body = parse.coerce_type(
-                node,
-                restype,
-                TEXTOID,
-                -1,
-                CoercionContext::Implicit,
-                CoercionForm::ImplicitCast,
-            )?;
-            restype = TEXTOID;
-        }
+        let restype = parse.coerce_unknown_to_text(body)?;
         if rettype == VOIDOID {
             // Core can inline the call of a void function only when its body is void too.
             // FIXME(pg-fmgr-sql): PostgreSQL runs such a function in an SQL function executor and
@@ -567,17 +544,8 @@ impl StatementTyperState {
         }
         let mut parse = self.parse_state(context);
         for column in columns {
-            let restype = parse.expr_type(column)?;
-            if restype == UNKNOWNOID {
-                let node = std::mem::take(&mut **column);
-                **column = parse.coerce_type(
-                    node,
-                    restype,
-                    TEXTOID,
-                    -1,
-                    CoercionContext::Implicit,
-                    CoercionForm::ImplicitCast,
-                )?;
+            if parse.expr_type(column)? == UNKNOWNOID {
+                parse.coerce_unknown_to_text(column)?;
                 parse.assign_expr_collations(column)?;
             }
         }
