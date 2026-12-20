@@ -17,6 +17,7 @@ use crate::generate::foreign_key::{
     FkOptions, NewTable, ParentKey, can_cross_type, declare_foreign_key, parent_key_candidates,
 };
 use crate::generate::stmt::choose_pg_type_name;
+use crate::known_gap::KnownGap;
 use crate::policy::Dialect;
 use crate::schema::{DataType, FkAction, Schema};
 
@@ -277,21 +278,33 @@ fn build_set_default_child<C: Capabilities>(
 }
 
 /// Reference a key with a column whose type a child column can differ
-/// from, with child columns of other types.
+/// from, with child columns of other types. While the policy avoids
+/// [`KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite`],
+/// a key of the table itself is a candidate only when it is the rowid:
+/// `declare_foreign_key` gives the other ones child columns of the parent
+/// types.
 fn build_cross_type<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     table: &mut NewTable,
 ) {
-    let dialect = generator.policy().dialect;
-    let keys: Vec<ParentKey> = parent_key_candidates(generator, ctx, table)
+    let policy = generator.policy();
+    let gap = KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite;
+    let mut keys: Vec<ParentKey> = parent_key_candidates(generator, ctx, table)
         .into_iter()
         .filter(|key| {
             key.columns
                 .iter()
-                .any(|(_, data_type)| can_cross_type(dialect, *data_type))
+                .any(|(_, data_type)| can_cross_type(policy.dialect, *data_type))
         })
         .collect();
+    if policy.avoids(gap) {
+        let count = keys.len();
+        keys.retain(|key| !table.owns(key) || key.is_rowid());
+        if keys.len() < count {
+            ctx.record_avoided_gap(gap);
+        }
+    }
     reference_one_of(generator, ctx, table, keys, |options| {
         options.cross_type = true;
     });

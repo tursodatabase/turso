@@ -1028,6 +1028,38 @@ test fk-self-unique-parent-affinity-does-not-coerce-same-row-child {
 expect error {
 }
 
+# An UPDATE that sets the key of a row to its own parent key passes when the
+# affinity of the parent column makes the values equal, as the documented rule
+# and `PRAGMA foreign_key_check` say. For INSERT, Turso copies SQLite: see
+# fk-self-unique-parent-affinity-does-not-coerce-same-row-child.
+@skip-if sqlite "SQLite deletes the row's own index entry before it checks the new key, and compares the row's own key without affinity; KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite in testing/differential-oracle/sql_gen/src/known_gap.rs records this"
+@cross-check-integrity
+test fk-self-unique-parent-affinity-matches-same-row-child-on-update {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b));
+    INSERT INTO t VALUES (5, NULL);
+    UPDATE t SET d = 5;
+    SELECT b, d FROM t;
+}
+expect {
+    5|5
+}
+
+@skip-if sqlite "SQLite deletes the row's own index entry before it checks the new key, and compares the row's own key without affinity; KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite in testing/differential-oracle/sql_gen/src/known_gap.rs records this"
+@cross-check-integrity
+test fk-self-unique-parent-affinity-matches-same-row-child-on-update-deferred {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b) DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO t VALUES (5, NULL);
+    BEGIN;
+    UPDATE t SET d = 5;
+    COMMIT;
+    SELECT b, d FROM t;
+}
+expect {
+    5|5
+}
+
 @cross-check-integrity
 test fk-self-unique-parent-text-does-not-coerce-same-row-child {
     PRAGMA foreign_keys=ON;

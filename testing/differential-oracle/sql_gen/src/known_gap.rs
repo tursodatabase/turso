@@ -194,6 +194,41 @@ pub enum KnownGap {
     /// making a new index that lists a column twice non-unique when it would
     /// match the parent key of a foreign key.
     RepeatedParentColumnChecksOneChildColumnInSqlite,
+    /// No issue yet, found by this fuzzer; SQLite's behavior (3.50 and
+    /// 3.54), which Turso copies for INSERT but not for UPDATE. An UPDATE or
+    /// an upsert's DO UPDATE writes a row whose key to its own table, through
+    /// a UNIQUE index, equals the row's own parent key only after the
+    /// affinity of the parent column, or only under its collation. SQLite
+    /// counts a violation, and Turso does not. `PRAGMA foreign_keys=ON;
+    /// CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b)); INSERT
+    /// INTO t VALUES (5, NULL); UPDATE t SET d = 5;` fails in SQLite and
+    /// passes in Turso. With a deferred key the difference shows at COMMIT:
+    /// `CREATE TABLE t (u INTEGER UNIQUE, r TEXT REFERENCES t(u) DEFERRABLE
+    /// INITIALLY DEFERRED); BEGIN; INSERT INTO t VALUES (4, NULL); UPDATE t
+    /// SET r = 4; COMMIT;` fails in SQLite and commits in Turso. An INTEGER
+    /// child of a REAL parent shows it above 2^53: `CREATE TABLE r (b REAL
+    /// UNIQUE, d INTEGER REFERENCES r(b)); INSERT INTO r VALUES
+    /// (9007199254740992.0, NULL); UPDATE r SET d = 9007199254740993;`. A
+    /// parent key that is the rowid (INTEGER PRIMARY KEY) does not show it.
+    ///
+    /// `sqlite3Update` deletes the old index entries of the row before it
+    /// checks the new key. The check first compares the new key with the
+    /// row's own parent key (`fkLookupParent`), with `OP_Ne`, which applies
+    /// no affinity and no collation. Then it looks for the key in the index
+    /// with the affinity applied, but the row's own entry is gone. Turso
+    /// checks before it changes the index, so it finds the row's entry, as
+    /// the documented rule and `PRAGMA foreign_key_check` of both engines
+    /// say. For INSERT, Turso copies SQLite on purpose: see the test
+    /// `fk-self-unique-parent-affinity-does-not-coerce-same-row-child` in
+    /// `foreign_keys.sqltest`.
+    ///
+    /// Avoided by giving each child column of a key to its own table the
+    /// type of its parent column, when the parent key is not the rowid. So
+    /// `FkShape::CrossType` uses another parent table or the rowid. The
+    /// generator writes no COLLATE, so the collation case does not show. A
+    /// table that RENAME TO gives the name of the missing parent of its own
+    /// key gets a key to itself; that is not avoided.
+    SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy because Turso's behavior is the correct one. Both
     /// engines count open foreign key violations: the statement has a
@@ -449,6 +484,7 @@ impl KnownGap {
             KnownGap::FailedStatementKeepsDeferredViolations
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
+            | KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite
             | KnownGap::DropTableUndercountsMissingParentInSqlite
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
@@ -491,6 +527,7 @@ impl KnownGap {
             | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
+            | KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite
             | KnownGap::DropTableUndercountsMissingParentInSqlite
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite

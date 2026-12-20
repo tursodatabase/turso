@@ -1144,6 +1144,89 @@ fn no_dropped_parent_that_a_trigger_inserts_into_is_created_again_while_the_gap_
     assert!(recreated(AvoidedGaps::all(), false) > 0);
 }
 
+/// The number of foreign keys of `create` to its own table, through a
+/// parent key that is not the rowid, with a child column whose type
+/// differs from its parent column.
+fn cross_typed_self_references(create: &CreateTableStmt) -> usize {
+    let column = |name: &str| create.columns.iter().find(|c| c.name == name);
+    let primary_key: Vec<String> = create
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.clone())
+        .chain(
+            create
+                .constraints
+                .iter()
+                .flat_map(|constraint| match constraint {
+                    TableConstraint::PrimaryKey(columns) => columns.clone(),
+                    TableConstraint::Unique(_) | TableConstraint::ForeignKey { .. } => Vec::new(),
+                }),
+        )
+        .collect();
+    let column_keys = create.columns.iter().filter_map(|c| {
+        c.references
+            .as_ref()
+            .map(|references| (vec![c.name.clone()], references))
+    });
+    let constraint_keys = create
+        .constraints
+        .iter()
+        .filter_map(|constraint| match constraint {
+            TableConstraint::ForeignKey {
+                columns,
+                references,
+            } => Some((columns.clone(), references)),
+            TableConstraint::PrimaryKey(_) | TableConstraint::Unique(_) => None,
+        });
+    column_keys
+        .chain(constraint_keys)
+        .filter(|(_, references)| references.parent_table == create.table)
+        .filter(|(child_columns, references)| {
+            let parent_columns = if references.parent_columns.is_empty() {
+                &primary_key
+            } else {
+                &references.parent_columns
+            };
+            let rowid = matches!(parent_columns.as_slice(), [name]
+                if primary_key == [name.clone()]
+                    && column(name).is_some_and(|c| c.data_type == DataType::Integer));
+            !rowid
+                && child_columns
+                    .iter()
+                    .zip(parent_columns)
+                    .any(|(child, parent)| {
+                        column(child).map(|c| c.data_type) != column(parent).map(|c| c.data_type)
+                    })
+        })
+        .count()
+}
+
+#[test]
+fn no_self_reference_to_a_non_rowid_key_has_other_child_types_while_the_gap_is_avoided() {
+    // With no other table, every foreign key references the new table, and
+    // the missing `FkShape::CrossType` is built from its own keys.
+    let schema = SchemaBuilder::new().build();
+    let gap = KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite;
+    let cross_typed = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.create_table_config.foreign_key_probability = 1.0;
+        policy.foreign_key_config.self_reference_probability = 1.0;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_table);
+        let cross_typed: usize = created_tables(&statements)
+            .map(cross_typed_self_references)
+            .sum();
+        (cross_typed, count)
+    };
+    let (cross_typed_keys, count) = cross_typed(AvoidedGaps::all());
+    assert_eq!(cross_typed_keys, 0);
+    assert!(count > 0);
+    assert!(cross_typed(AvoidedGaps::none()).0 > 0);
+}
+
 #[test]
 fn no_foreign_key_references_a_repeated_column_while_the_gap_is_avoided() {
     // The only key of `p` is a unique index that lists `c` twice.

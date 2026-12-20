@@ -265,6 +265,13 @@ pub(super) struct ParentKey {
     pub(super) is_primary_key: bool,
 }
 
+impl ParentKey {
+    /// Whether the key is the rowid of its table: an INTEGER PRIMARY KEY.
+    pub(super) fn is_rowid(&self) -> bool {
+        self.is_primary_key && matches!(self.columns.as_slice(), [(_, DataType::Integer)])
+    }
+}
+
 /// How `declare_foreign_key` declares a foreign key. `None` omits an
 /// action, which means NO ACTION.
 pub(super) struct FkOptions {
@@ -343,7 +350,10 @@ pub(super) fn generate_foreign_key<C: Capabilities>(
 /// Declare a foreign key of `table` to `parent`: add new child columns for
 /// the parent key, and a column REFERENCES clause or a table FOREIGN KEY
 /// constraint. To avoid a known gap it may change the actions of
-/// `options`, which then hold the declared actions.
+/// `options`, which then hold the declared actions. While the policy avoids
+/// [`KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite`],
+/// a key to the table's own key, unless that key is the rowid, has child
+/// columns of the parent types.
 pub(super) fn declare_foreign_key<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -358,6 +368,8 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
     }
     let sets_default = options.on_delete == Some(FkAction::SetDefault)
         || options.on_update == Some(FkAction::SetDefault);
+    let own_key_gap = KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite;
+    let keeps_parent_types = policy.avoids(own_key_gap) && table.owns(parent) && !parent.is_rowid();
     let mut child_columns = Vec::with_capacity(parent.columns.len());
     for (parent_column, parent_type) in &parent.columns {
         let (data_type, type_name) = if options.cross_type {
@@ -377,6 +389,12 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
                 }
             };
             (data_type, type_name)
+        };
+        let data_type = if keeps_parent_types && data_type != *parent_type {
+            ctx.record_avoided_gap(own_key_gap);
+            *parent_type
+        } else {
+            data_type
         };
         let name = ctx.gen_unique_name("col", &table.col_names);
         table.col_names.insert(name.clone());
