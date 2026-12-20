@@ -1,8 +1,6 @@
-# PostgreSQL stops the evaluation of AND at the first false operand and of
-# OR at the first true operand, also outside a WHERE clause. tursopg
-# computes both operands of AND, OR and BETWEEN in a result column, so an
-# error in the second operand occurs. The differential fuzzer found these
-# gaps. PostgreSQL 18 gave every expected result.
+# PostgreSQL does not compute the right operand of AND when the left operand
+# is false, or of OR when the left operand is true. This is also true outside
+# a WHERE clause, so an error in the right operand does not occur.
 
 @database :memory:
 
@@ -11,7 +9,6 @@ setup zero {
     INSERT INTO t VALUES (0);
 }
 
-@compat-gap "syntax:and"
 @setup zero
 test and-in-a-result-column-stops-at-false {
     SELECT a > 0 AND 1 / a > 0 FROM t;
@@ -19,12 +16,7 @@ test and-in-a-result-column-stops-at-false {
 expect {
     f
 }
-@sqlstate 22012
-expect @tursopg error {
-    division by zero
-}
 
-@compat-gap "syntax:or"
 @setup zero
 test or-in-a-result-column-stops-at-true {
     SELECT a = 0 OR 1 / a > 0 FROM t;
@@ -32,16 +24,67 @@ test or-in-a-result-column-stops-at-true {
 expect {
     t
 }
-@sqlstate 22012
-expect @tursopg error {
-    division by zero
-}
 
 # PostgreSQL makes x BETWEEN y AND z into x >= y AND x <= z.
-@compat-gap "syntax:between"
 @setup zero
 test between-in-a-result-column-stops-at-the-lower-bound {
     SELECT 5 BETWEEN 10 AND 1 / a FROM t;
+}
+expect {
+    f
+}
+
+# When the left operand is true for AND, or NULL, the right operand runs.
+@setup zero
+test and-in-a-result-column-runs-the-right-operand-after-true {
+    SELECT a = 0 AND 1 / a > 0 FROM t;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup zero
+test and-in-a-result-column-runs-the-right-operand-after-null {
+    SELECT NULL::boolean AND 1 / a > 0 FROM t;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test and-or-in-a-result-column-with-null {
+    CREATE TABLE n (a boolean, b int);
+    INSERT INTO n VALUES (NULL, 1), (NULL, 2), (false, 1), (true, 1), (true, NULL);
+    SELECT coalesce(a::text, 'null'), coalesce(b::text, 'null'),
+        coalesce((a AND b = 1)::text, 'null'), coalesce((a OR b = 1)::text, 'null')
+    FROM n ORDER BY a, b;
+}
+expect {
+    false|1|false|true
+    true|1|true|true
+    true|null|null|true
+    null|1|null|true
+    null|2|false|null
+}
+
+# PostgreSQL computes a constant when it plans the statement, so a constant
+# right operand fails even when the table has no rows.
+test and-with-a-constant-error-on-the-right-fails-without-rows {
+    CREATE TABLE e (a boolean);
+    SELECT a AND 1 / 0 = 1 FROM e;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# tursopg runs a subquery of the result columns before it computes the
+# columns, so the error occurs although the left operand is false.
+@compat-gap "syntax:scalar-subquery"
+@setup zero
+test and-in-a-result-column-with-a-subquery-on-the-right {
+    SELECT a > 0 AND (SELECT 1 / a) > 0 FROM t;
 }
 expect {
     f

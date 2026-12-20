@@ -1021,6 +1021,68 @@ fn test_do_open_skips_registry() {
     );
 }
 
+/// SQLite runs both operands of AND and OR, so a right operand error shows even when the
+/// left decides. `StopWhenDecided` skips it. Results match when the right operand runs.
+#[test]
+fn test_boolean_value_evaluation_dialect() {
+    use crate::common::TempDatabase;
+    use std::sync::Arc;
+    use turso_core::dialect::BooleanEvaluation;
+    use turso_core::{Dialect, Value};
+
+    struct StopWhenDecidedDialect;
+    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+    impl Dialect for StopWhenDecidedDialect {
+        fn boolean_value_evaluation(&self) -> BooleanEvaluation {
+            BooleanEvaluation::StopWhenDecided
+        }
+    }
+
+    const SETUP: &str = "CREATE TABLE t(x); INSERT INTO t VALUES (0), (1), (NULL)";
+    const OVERFLOW: &str = "abs(-9223372036854775807 - 1)";
+    let decided_and = format!("SELECT x AND {OVERFLOW} FROM t WHERE x = 0");
+    let decided_or = format!("SELECT x OR {OVERFLOW} FROM t WHERE x = 1");
+    // The left operand decides nothing, so the right operand runs in each dialect.
+    let undecided = [
+        ("SELECT x AND 5 FROM t WHERE x = 1", Value::from_i64(1)),
+        ("SELECT x OR 0 FROM t WHERE x = 0", Value::from_i64(0)),
+        ("SELECT x AND 0 FROM t WHERE x IS NULL", Value::from_i64(0)),
+        ("SELECT x OR 1 FROM t WHERE x IS NULL", Value::from_i64(1)),
+        ("SELECT x AND 1 FROM t WHERE x IS NULL", Value::Null),
+        ("SELECT x OR 0 FROM t WHERE x IS NULL", Value::Null),
+    ];
+
+    let stopping = TempDatabase::builder()
+        .with_dialect(Arc::new(StopWhenDecidedDialect))
+        .build();
+    let conn = stopping.connect_limbo();
+    conn.execute(SETUP).unwrap();
+    for (sql, expected) in [(&decided_and, 0), (&decided_or, 1)] {
+        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(expected), "{sql}");
+    }
+    for (sql, expected) in &undecided {
+        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        assert_eq!(&rows[0][0], expected, "{sql}");
+    }
+
+    let both = TempDatabase::builder().build();
+    let conn = both.connect_limbo();
+    conn.execute(SETUP).unwrap();
+    for sql in [&decided_and, &decided_or] {
+        let err = conn
+            .prepare(sql)
+            .unwrap()
+            .run_collect_rows()
+            .expect_err(sql);
+        assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
+    }
+    for (sql, expected) in &undecided {
+        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        assert_eq!(&rows[0][0], expected, "{sql}");
+    }
+}
+
 #[test]
 fn registered_internal_vtab_is_visible_to_connections() {
     let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());

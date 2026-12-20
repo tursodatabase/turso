@@ -374,6 +374,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn boolean_value_evaluation(&self) -> crate::dialect::BooleanEvaluation {
+        crate::dialect::BooleanEvaluation::BothOperands
+    }
+
     fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
         crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }

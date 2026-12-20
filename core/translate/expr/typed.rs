@@ -789,6 +789,60 @@ fn translate_scalar_array_op(
     Ok(())
 }
 
+/// `lhs AND rhs` or `lhs OR rhs` as a value, with SQL three-valued logic. The right
+/// operand is skipped when the left decides the result: `false AND x` is false, and
+/// `true OR x` is true.
+pub(super) fn translate_and_or(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    is_and: bool,
+    rhs: &ast::Expr,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let lhs_reg = program.alloc_register();
+    let rhs_reg = program.alloc_register();
+    let decided = program.allocate_label();
+    let done = program.allocate_label();
+    translate_expr(program, referenced_tables, lhs, lhs_reg, resolver)?;
+    program.emit_insn(if is_and {
+        Insn::IfNot {
+            reg: lhs_reg,
+            target_pc: decided,
+            jump_if_null: false,
+        }
+    } else {
+        Insn::If {
+            reg: lhs_reg,
+            target_pc: decided,
+            jump_if_null: false,
+        }
+    });
+    // A constant in `rhs` is computed once before the first row, even when `lhs` decides.
+    // PostgreSQL computes constants when it plans: `SELECT a AND 1 / 0 = 1 FROM z` fails
+    // when `z` has no rows.
+    translate_expr(program, referenced_tables, rhs, rhs_reg, resolver)?;
+    program.emit_insn(if is_and {
+        Insn::And {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::Or {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    });
+    program.emit_insn(Insn::Goto { target_pc: done });
+    program.preassign_label_to_next_insn(decided);
+    program.emit_int(i64::from(!is_and), target_register);
+    program.preassign_label_to_next_insn(done);
+    Ok(target_register)
+}
+
 /// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
 /// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
 pub(crate) fn translate_row_count(

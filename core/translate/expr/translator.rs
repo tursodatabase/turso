@@ -184,6 +184,20 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Binary(lhs, operator @ (ast::Operator::And | ast::Operator::Or), rhs)
+            if resolver.catalog.dialect.boolean_value_evaluation()
+                == crate::dialect::BooleanEvaluation::StopWhenDecided =>
+        {
+            typed::translate_and_or(
+                program,
+                referenced_tables,
+                lhs,
+                *operator == ast::Operator::And,
+                rhs,
+                target_register,
+                resolver,
+            )
+        }
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
