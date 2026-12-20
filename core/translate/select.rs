@@ -2727,18 +2727,51 @@ fn compound_order_by_first_arm_name(
         },
         None => None,
     };
-    let invalid_term = || {
-        Err(crate::LimboError::NotSupported(
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
-        ))
-    };
+    // A cast of a result column names that column when the cast does not change the
+    // column's value, as in PostgreSQL. Example: `ORDER BY a::int` names `a` when the column
+    // is an int, and is refused when the column is a bigint. To find this out, the term is
+    // typed with the result column in place of its operand. The typer drops a cast to the
+    // type that its operand already has.
+    if let ast::Expr::Cast { expr: operand, .. } = expr {
+        let index = compound_order_by_first_arm_name(operand, first_arm, root, resolver)?;
+        let column = &first_arm.result_columns[index];
+        let placeholder = ast::Name::exact_str("result column");
+        let mut aliased_column = column.clone();
+        aliased_column.alias = Some(placeholder.as_str().into());
+        let mut term = expr.clone();
+        let ast::Expr::Cast { expr: operand, .. } = &mut term else {
+            unreachable!("the term is a cast");
+        };
+        **operand = ast::Expr::Id(placeholder);
+        let term_scope = BindScope {
+            aliases: std::slice::from_ref(&aliased_column),
+            aliases_before_columns: true,
+            alias_is_result_column: true,
+            allows_aggregates: true,
+            allows_windows: true,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::SortOrGroup,
+            ),
+            ..*root
+        };
+        bind_and_rewrite_expr(
+            &mut term,
+            Some(&mut first_arm.table_references.clone()),
+            &term_scope,
+            resolver,
+        )?;
+        if exprs_are_equivalent(&term, &column.expr) {
+            return Ok(index);
+        }
+        return Err(invalid_compound_order_by_term());
+    }
     if name.is_none()
         && !matches!(
             expr,
             ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..)
         )
     {
-        return invalid_term();
+        return Err(invalid_compound_order_by_term());
     }
     // PostgreSQL looks for any other name in the enclosing queries only, and refuses the
     // term when it finds a column there. Example: `ORDER BY t.a` in `SELECT a FROM t UNION
@@ -2764,12 +2797,18 @@ fn compound_order_by_first_arm_name(
         ),
         name,
     ) {
-        (Ok(()), _) => invalid_term(),
+        (Ok(()), _) => Err(invalid_compound_order_by_term()),
         (Err(crate::LimboError::UndefinedColumn(_)), Some(name)) => {
             crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist")
         }
         (Err(error), _) => Err(error),
     }
+}
+
+/// The error of PostgreSQL for an ORDER BY term of a set operation that is not a result column
+/// of the first SELECT.
+fn invalid_compound_order_by_term() -> crate::LimboError {
+    crate::LimboError::NotSupported("invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string())
 }
 
 /// The name that `expr` is, and the indexes of the result columns of `plan` that have this

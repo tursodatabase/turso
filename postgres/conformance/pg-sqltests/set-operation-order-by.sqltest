@@ -173,3 +173,46 @@ test order-by-a-name-that-no-query-has {
 expect error {
     column "zz" does not exist
 }
+
+# A cast to the type that the result column already has does not change the
+# value, so the term is the column.
+@setup t
+test order-by-a-cast-of-a-column-to-its-own-type {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a::int DESC;
+    SELECT a AS x FROM t UNION SELECT 9 ORDER BY CAST(x AS integer) DESC;
+    SELECT a FROM t UNION SELECT 9::bigint ORDER BY a::bigint DESC;
+    SELECT b FROM t UNION SELECT 'q' ORDER BY b::text DESC;
+}
+expect {
+    9
+    2
+    1
+    9
+    2
+    1
+    9
+    2
+    1
+    z
+    y
+    x
+    q
+}
+
+@setup t
+test order-by-a-cast-of-a-column-to-another-type {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a::bigint;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-cast-of-a-column-to-the-type-of-its-first-select {
+    SELECT a FROM t UNION SELECT 9::bigint ORDER BY a::int;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
