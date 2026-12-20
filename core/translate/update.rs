@@ -763,40 +763,36 @@ fn bind_update_clauses(
         // Binding can leave the list half bound, so the check below binds a copy
         // as written.
         let written = is_update_from.then(|| body.returning.clone());
-        let bound = match bind_returning(
+        let bound = bind_returning(
             binder,
             &mut returning_table_references,
             &mut body.returning,
             scope,
             resolver,
             connection,
-        ) {
-            Ok(bound) => bound,
-            Err(error) => {
-                if let Some(mut written) = written {
-                    resolver
-                        .catalog
-                        .dialect
-                        .checks()
-                        .check_returning_names_from_table(&mut || {
-                            let mut tables = TableReferences::new(
-                                read_scope_tables.joined_tables().to_vec(),
-                                read_scope_tables.outer_query_refs().to_vec(),
-                            );
-                            bind_returning(
-                                binder,
-                                &mut tables,
-                                &mut written,
-                                scope,
-                                resolver,
-                                connection,
-                            )
-                            .map(|_| ())
-                        })?;
-                }
-                return Err(error);
-            }
-        };
+        );
+        if let Some(mut written) = written {
+            resolver
+                .catalog
+                .dialect
+                .checks()
+                .check_update_from_returning(bound.is_ok(), &mut || {
+                    let mut tables = TableReferences::new(
+                        read_scope_tables.joined_tables().to_vec(),
+                        read_scope_tables.outer_query_refs().to_vec(),
+                    );
+                    bind_returning(
+                        binder,
+                        &mut tables,
+                        &mut written,
+                        scope,
+                        resolver,
+                        connection,
+                    )
+                    .map(|_| ())
+                })?;
+        }
+        let bound = bound?;
         Some((returning_table_references, bound))
     };
     // As in SQLite, WHERE cannot name a RETURNING alias.

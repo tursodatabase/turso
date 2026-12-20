@@ -1236,12 +1236,17 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
-    fn check_returning_names_from_table(
+    fn check_update_from_returning(
         &self,
+        binds_with_target: bool,
         binds_with_from: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        // A list with an error that the FROM tables do not fix: return that error.
+        // PostgreSQL reads the list with the target and the FROM tables, so an error
+        // there is PostgreSQL's error, such as 42702 for a column of both tables.
         binds_with_from()?;
+        if binds_with_target {
+            return Ok(());
+        }
         // FIXME(pg-update-from-returning): core keeps only the target row for RETURNING,
         // not the joined FROM rows.
         Err(sqlstate_error(
