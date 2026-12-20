@@ -43,7 +43,9 @@ impl StatementTyper {
         context: &dyn ColumnTypes,
     ) -> Result<(String, Vec<(String, ValueType)>)> {
         let Some(Typed::Func { function, .. }) = as_typed(call) else {
-            unreachable!("a function in FROM is the node of a call");
+            unreachable!(
+                "core writes a Func node for a call in FROM, also for one that returns a set"
+            );
         };
         // The function name without its schema.
         let funcname = name.rsplit_once('.').map_or(name, |(_, name)| name);
