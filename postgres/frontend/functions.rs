@@ -3179,6 +3179,7 @@ mod call;
 mod datum;
 pub(crate) mod error;
 mod numutils;
+pub(crate) use numutils::pg_strtoint64;
 pub(crate) mod session;
 
 // src/backend/utils/adt, src/backend/access/nbtree/nbtcompare.c,

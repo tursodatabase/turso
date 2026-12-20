@@ -6,12 +6,13 @@
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
 use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
+use crate::deparse::unquote;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     format_type_be, get_array_type, get_element_type, get_typtype, BITOID, INT8OID, NUMERICOID,
     TYPTYPE_PSEUDO, UNKNOWNOID,
 };
-use crate::functions::INVALID_OID;
+use crate::functions::{pg_strtoint64, INVALID_OID};
 use crate::typing::catalog::{Oid, TypeRow};
 use crate::typing::namespace::{
     get_collation_oid, lookup_explicit_namespace, type_of_namespace, typename_get_typid,
@@ -391,7 +392,7 @@ impl TyperState {
     pub(super) fn make_const(&self, literal: &Literal) -> Result<Expr> {
         Ok(match literal {
             Literal::Null => make_const_node(UNKNOWNOID, -1, INVALID_OID, Datum::Null),
-            Literal::Numeric(text) => match strtoint64(text) {
+            Literal::Numeric(text) => match pg_strtoint64(text).ok() {
                 Some(val64) => match i32::try_from(val64) {
                     Ok(val32) => make_int4_const(val32),
                     Err(_) => make_const_node(INT8OID, -1, INVALID_OID, Datum::Integer(val64)),
@@ -443,56 +444,7 @@ fn type_name_to_string(type_name: &ast::Type) -> String {
 
 /// The text of a string constant. The AST holds it quoted, with quotes doubled.
 fn unquote_string(text: &str) -> String {
-    match text
-        .strip_prefix('\'')
-        .and_then(|rest| rest.strip_suffix('\''))
-    {
-        Some(inner) => inner.replace("''", "'"),
-        None => text.to_string(),
-    }
-}
-
-/// Port of `pg_strtoint64_safe` for a numeric constant. Accepts `0x`, `0o`, `0b` and `_`.
-/// None for other text and for values that do not fit in 64 bits.
-fn strtoint64(text: &str) -> Option<i64> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (radix, digits) = match digits.get(..2) {
-        Some("0x" | "0X") => (16, &digits[2..]),
-        Some("0o" | "0O") => (8, &digits[2..]),
-        Some("0b" | "0B") => (2, &digits[2..]),
-        _ => (10, digits),
-    };
-    // The scanner accepts one `_` before each digit, also right after a radix prefix.
-    let mut value: i128 = 0;
-    let mut any_digit = false;
-    let mut underscore_allowed = radix != 10;
-    let mut previous_underscore = false;
-    for ch in digits.chars() {
-        if ch == '_' {
-            if !underscore_allowed {
-                return None;
-            }
-            underscore_allowed = false;
-            previous_underscore = true;
-            continue;
-        }
-        let digit = ch.to_digit(radix)?;
-        underscore_allowed = true;
-        previous_underscore = false;
-        any_digit = true;
-        value = value * i128::from(radix) + i128::from(digit);
-        if value > i128::from(i64::MAX) + 1 {
-            return None;
-        }
-    }
-    if !any_digit || previous_underscore {
-        return None;
-    }
-    let value = if negative { -value } else { value };
-    i64::try_from(value).ok()
+    unquote(text).expect("the AST keeps the quotes of a string constant")
 }
 
 #[cfg(test)]
@@ -500,24 +452,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strtoint64_reads_what_pg_strtoint64_reads() {
-        assert_eq!(strtoint64("0"), Some(0));
-        assert_eq!(strtoint64("2147483648"), Some(2_147_483_648));
-        assert_eq!(strtoint64("-9223372036854775808"), Some(i64::MIN));
-        assert_eq!(strtoint64("9223372036854775807"), Some(i64::MAX));
-        assert_eq!(strtoint64("9223372036854775808"), None);
-        assert_eq!(strtoint64("0x1F"), Some(31));
-        assert_eq!(strtoint64("0o17"), Some(15));
-        assert_eq!(strtoint64("0b11"), Some(3));
-        assert_eq!(strtoint64("1_000"), Some(1000));
-        assert_eq!(strtoint64("0x_FF"), Some(255));
-        assert_eq!(strtoint64("0x__F"), None);
-        assert_eq!(strtoint64("1.5"), None);
-        assert_eq!(strtoint64("1e3"), None);
-        assert_eq!(strtoint64("_1"), None);
-        assert_eq!(strtoint64("1_"), None);
-        assert_eq!(strtoint64("1__0"), None);
-        assert_eq!(strtoint64(""), None);
+    fn integer_constants_accept_one_underscore_after_the_prefix() {
+        assert_eq!(pg_strtoint64("0x_F").unwrap(), 15);
+        assert!(pg_strtoint64("0x__F").is_err());
     }
 
     #[test]
