@@ -1,0 +1,87 @@
+@database :memory:
+
+# The key of a WITHOUT ROWID table uses the collation written in the table's
+# PRIMARY KEY(...) clause. Keys that are equal under that collation are
+# duplicates, and rows are stored in the order of that collation.
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-collate-nocase-two-columns-duplicate {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE nocase, b)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1);
+    INSERT INTO t VALUES('a', 1);
+}
+expect error {
+    UNIQUE constraint failed: t.a, t.b
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-collate-rtrim-two-columns-duplicate {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE rtrim, b)) WITHOUT ROWID;
+    INSERT INTO t VALUES('a  ', 1);
+    INSERT INTO t VALUES('a', 1);
+}
+expect error {
+    UNIQUE constraint failed: t.a, t.b
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-collate-nocase-one-column-duplicate {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE nocase)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1);
+    INSERT INTO t VALUES('a', 1);
+}
+expect error {
+    UNIQUE constraint failed: t.a
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-collate-rtrim-one-column-duplicate {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE rtrim)) WITHOUT ROWID;
+    INSERT INTO t VALUES('a  ', 1);
+    INSERT INTO t VALUES('a', 1);
+}
+expect error {
+    UNIQUE constraint failed: t.a
+}
+
+# The collation in PRIMARY KEY(...) replaces the collation of the column:
+# 'a' and 'a ' are equal under rtrim, but not under nocase.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-collate-overrides-column-collation {
+    CREATE TABLE t(a COLLATE rtrim, b, PRIMARY KEY(a COLLATE nocase)) WITHOUT ROWID;
+    INSERT INTO t VALUES('a', 1);
+    INSERT INTO t VALUES('a ', 2);
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+
+# A scan returns the rows in key order: A, b, C under nocase, A, C, b under
+# BINARY.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-pk-collate-nocase-key-order {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE nocase)) WITHOUT ROWID;
+    INSERT INTO t VALUES('b', 1), ('A', 2), ('C', 3);
+    SELECT a FROM t;
+}
+expect {
+    A
+    b
+    C
+}
+
+# Keys that start with upper and lower case letters, and enough rows to split
+# the root page, so that sqlite3's integrity_check compares the key order in
+# each page and across pages.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-pk-collate-nocase-key-order-integrity {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE nocase, b)) WITHOUT ROWID;
+    WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 2000)
+        INSERT INTO t SELECT char(65 + (v % 26) + 32 * ((v / 26) % 2)) || v, v FROM n;
+    SELECT count(*), min(a), max(a) FROM t;
+}
+expect {
+    2000|A104|z987
+}

@@ -7390,6 +7390,31 @@ impl BTreeTable {
             })
     }
 
+    /// The collation that the primary key compares the column at `position`
+    /// of `primary_key_columns` with: the COLLATE written in PRIMARY KEY(...),
+    /// else the key collation of the column (see [Column::key_collation]).
+    /// The B-tree key of a WITHOUT ROWID table and the primary key index both
+    /// use it, so they agree.
+    pub(crate) fn primary_key_collation(
+        &self,
+        position: usize,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
+    ) -> Result<CollationSeq> {
+        match self.primary_key_constraint_collation(position) {
+            Some(collation) => Ok(CollationSeq::Text(collation)),
+            None => self
+                .primary_key_column(position)
+                .key_collation(typer, crate::dialect::KeyRequirement::Order),
+        }
+    }
+
+    fn primary_key_column(&self, position: usize) -> &Column {
+        let (_, column) = self
+            .get_column(&self.primary_key_columns[position].0)
+            .expect("primary key column should exist");
+        column
+    }
+
     /// The COLLATE written in PRIMARY KEY(...) for the column at `position` of
     /// `primary_key_columns`. The lookup is by position and not by name,
     /// because PRIMARY KEY(a COLLATE nocase, b, a) names a column twice with
@@ -10314,11 +10339,8 @@ impl Index {
                 )));
             };
             let (_, column) = table.get_column(col_name).unwrap();
-            let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
-            let collation = match explicit_collation {
-                Some(collation) => CollationSeq::Text(collation),
-                None => column.key_collation(typer, crate::dialect::KeyRequirement::Order)?,
-            };
+            let explicit_collation = table.primary_key_constraint_collation(i);
+            let collation = table.primary_key_collation(i, typer)?;
             primary_keys
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(table.name.rules(), col_name),
