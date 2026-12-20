@@ -486,7 +486,7 @@ fn rewrite_terminal_expr(
                     {
                         let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
                         if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {
-                            crate::bail_parse_error!("misuse of aggregate: {}()", name);
+                            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name);
                         }
                     }
                     // The whole expression moves into the source subquery. If an

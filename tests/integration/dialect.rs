@@ -8240,6 +8240,11 @@ fn typer_refuses_aggregate_calls_that_the_engine_cannot_run() {
     );
     let error = typed_error(&conn, "SELECT a FROM t WHERE sum(a) = 1");
     assert!(error.to_string().contains("misuse of aggregate"), "{error}");
+    let error = typed_error(&conn, "CREATE TABLE c (a INTEGER CHECK (sum(a) > 0))");
+    assert!(
+        matches!(error, LimboError::MisusedAggregate(_)),
+        "{error:?}"
+    );
 }
 
 /// The table `k(a INTEGER, n ABSINT, b TEXT)`. SQLite cannot order `n` (by absolute value)

@@ -359,7 +359,7 @@ fn resolve_func_return_type(
     resolver: &CatalogContext,
 ) -> Result<CheckExprType> {
     if func.is_aggregate() {
-        bail_parse_error!("misuse of aggregate function {}()", name);
+        bail_error!(MisusedAggregate, "misuse of aggregate function {}()", name);
     }
     let type_of = |arg: &ast::Expr| resolve_check_expr_type(arg, columns, resolver);
     // A call with the wrong number of arguments is reported when it is translated.

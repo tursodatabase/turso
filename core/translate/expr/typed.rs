@@ -653,7 +653,10 @@ pub(super) fn translate_typed_node(
             // A query keeps the aggregate's value in a register. With no such query the
             // aggregate is misplaced, such as an aggregate in WHERE.
             let Some(src_reg) = resolver.resolve_aggregate_of_query_reg(expr, *levels_up) else {
-                crate::bail_parse_error!("aggregate functions are not allowed in this clause");
+                crate::bail_error!(
+                    MisusedAggregate,
+                    "aggregate functions are not allowed in this clause"
+                );
             };
             program.emit_insn(Insn::Copy {
                 src_reg,

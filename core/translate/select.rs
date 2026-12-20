@@ -2375,7 +2375,8 @@ fn sort_by_distinct_on_exprs(
         .take(distinct_exprs.len())
         .all(|(expr, _, _)| is_distinct_expr(expr))
     {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            InvalidColumnReference,
             "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
         );
     }
@@ -2477,7 +2478,8 @@ fn check_order_by_of_distinct_is_in_select_list(
             .any(|column| exprs_are_equivalent_as_written(column, expr))
     };
     if !order_by.iter().all(|(expr, _, _)| is_in_select_list(expr)) {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            InvalidColumnReference,
             "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
         );
     }
@@ -2505,7 +2507,7 @@ fn check_sort_name_is_one_output_column(
         .filter(|column| column.name(&plan.table_references) == Some(name.as_str()));
     if let Some(first) = columns_with_name.next() {
         if columns_with_name.any(|other| !exprs_are_equivalent(&first.expr, &other.expr)) {
-            crate::bail_parse_error!("{clause} \"{name}\" is ambiguous");
+            crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
         }
     }
     Ok(())
@@ -2560,7 +2562,8 @@ fn replace_column_number_with_copy_of_column_expr(
         ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {
             if let ast::Expr::Literal(ast::Literal::Numeric(num)) = inner.as_ref() {
                 if num.parse::<i32>().is_ok() {
-                    crate::bail_parse_error!(
+                    crate::bail_error!(
+                        InvalidColumnReference,
                         "1st {} term out of range - should be between 1 and {}",
                         clause_name,
                         columns.len()
@@ -2578,7 +2581,8 @@ fn replace_column_number_with_copy_of_column_expr(
         // constant expressions, not column references.
         if let Ok(column_number) = num.parse::<i32>() {
             if column_number <= 0 || column_number as usize > columns.len() {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    InvalidColumnReference,
                     "1st {} term out of range - should be between 1 and {}",
                     clause_name,
                     columns.len()
@@ -2624,7 +2628,8 @@ fn resolve_compound_order_by_expr(
         ast::Expr::Literal(ast::Literal::Numeric(num)) => {
             if let Ok(column_number) = num.parse::<i32>() {
                 if column_number <= 0 || column_number as usize > num_result_columns {
-                    crate::bail_parse_error!(
+                    crate::bail_error!(
+                        InvalidColumnReference,
                         "{} ORDER BY term out of range - should be between 1 and {}",
                         column_number,
                         num_result_columns

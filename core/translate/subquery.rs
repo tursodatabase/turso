@@ -2767,7 +2767,8 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
                 .reads_aggregate
                 .as_ref()
                 .expect("the subquery reads an aggregate of this query");
-            let error = crate::LimboError::ParseError(format!("misuse of aggregate: {name}()"));
+            let error =
+                crate::LimboError::MisusedAggregate(format!("misuse of aggregate: {name}()"));
             let SubqueryState::Unevaluated {
                 plan: Some(subquery_plan),
             } = &mut subquery.state

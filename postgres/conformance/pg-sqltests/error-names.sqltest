@@ -119,6 +119,20 @@ test rename-column-to-one-that-exists-called-no-such-column {
 @sqlstate 42701
 expect error {}
 
+@setup odd_names
+test ambiguous-column-called-no-such-column {
+    SELECT "no such column" FROM "no such table" x, "no such table" y;
+}
+@sqlstate 42702
+expect error {}
+
+@setup odd_names
+test order-by-ambiguous-name-called-no-such-column {
+    SELECT a AS "no such column", "no such column" FROM "no such table" ORDER BY "no such column";
+}
+@sqlstate 42702
+expect error {}
+
 test create-table-in-missing-schema-called-no-such-table {
     CREATE TABLE "no such table".t(a int);
 }
@@ -150,6 +164,41 @@ test missing-window-called-no-such-table {
     SELECT count(*) OVER "no such table" FROM "no such table";
 }
 @sqlstate 42704
+expect error {}
+
+@setup odd_names
+test aggregate-in-where-of-table-called-no-such-table {
+    SELECT a FROM "no such table" WHERE sum("no such column") > 1;
+}
+@sqlstate 42803
+expect error {}
+
+@setup odd_names
+test aggregate-in-group-by-of-table-called-no-such-table {
+    SELECT 1 FROM "no such table" GROUP BY sum("no such column");
+}
+@sqlstate 42803
+expect error {}
+
+@setup odd_names
+test window-function-in-where-of-table-called-no-such-table {
+    SELECT a FROM "no such table" WHERE rank() OVER (ORDER BY a) = 1;
+}
+@sqlstate 42P20
+expect error {}
+
+@setup odd_names
+test order-by-position-after-the-last-column {
+    SELECT a FROM "no such table" ORDER BY 2;
+}
+@sqlstate 42P10
+expect error {}
+
+@setup odd_names
+test select-distinct-order-by-column-called-no-such-column {
+    SELECT DISTINCT a FROM "no such table" ORDER BY "no such column";
+}
+@sqlstate 42P10
 expect error {}
 
 test unique-constraint-on-missing-column-called-already-exists {
