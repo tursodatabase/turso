@@ -1138,6 +1138,17 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    fn check_returning_subquery_reads_target(&self, table: &str) -> Result<()> {
+        // FIXME(pg-snapshot): in PostgreSQL the subquery reads the table as it was before
+        // the statement. Core runs it after each written row, so it reads the new rows. A
+        // read of the table at the start of the statement would replace this refusal.
+        Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!("a subquery in RETURNING that reads the table \"{table}\" of the statement is not supported"),
+            None,
+        ))
+    }
+
     fn check_truncate(
         &self,
         schema: &Schema,

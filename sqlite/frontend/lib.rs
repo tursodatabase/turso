@@ -592,4 +592,8 @@ impl DialectChecks for SqliteDialect {
     ) -> Result<()> {
         turso_core::dialect::sqlite_column_type_check(column, table_name, is_strict)
     }
+
+    fn check_returning_subquery_reads_target(&self, _table: &str) -> Result<()> {
+        Ok(())
+    }
 }
