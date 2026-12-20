@@ -37,7 +37,7 @@ use crate::{
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
-            ChildRowWrite,
+            ChildRowWrite, ChildRowsSearch,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -4655,6 +4655,7 @@ fn emit_parent_side_fk_decrement_on_insert(
         emit_scan_fk_children(
             program,
             &pref,
+            ChildRowsSearch::ScanChildren,
             new_pk_start,
             None,
             database_id,

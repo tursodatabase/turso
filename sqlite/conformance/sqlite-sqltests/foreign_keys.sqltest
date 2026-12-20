@@ -3888,6 +3888,52 @@ expect {
     0
 }
 
+# SQLite's RESTRICT trigger compares `OLD.parent_col = child_col`. OLD has no
+# affinity, so the TEXT affinity of the child column applies and the text ' 2'
+# does not match the key 2. The count of the statement finds the match, but
+# the DELETE of the child row in the same statement cancels that violation.
+@cross-check-integrity
+test fk-delete-restrict-self-ref-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (a INTEGER UNIQUE, c TEXT REFERENCES t(a) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (2, NULL), (5, ' 2');
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+@cross-check-integrity
+test fk-update-restrict-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (a INTEGER UNIQUE, c TEXT REFERENCES t(a) ON UPDATE RESTRICT);
+    INSERT INTO t VALUES (2, NULL), (5, ' 2');
+    UPDATE t SET a = a + 10, c = NULL;
+    SELECT a, quote(c) FROM t ORDER BY a;
+}
+expect {
+    12|NULL
+    15|NULL
+}
+
+@cross-check-integrity
+test fk-delete-restrict-deferred-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    BEGIN;
+    DELETE FROM p;
+    INSERT INTO p VALUES (2);
+    COMMIT;
+    SELECT a FROM p;
+}
+expect {
+    2
+}
+
 # ON UPDATE RESTRICT should ignore parent keys containing NULL (SQLite `=` semantics).
 @cross-check-integrity
 test fk-update-restrict-null-parent-key-noop {

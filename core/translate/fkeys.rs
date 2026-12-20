@@ -28,6 +28,7 @@ use crate::{
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
+        affinity::Affinity,
         builder::{CursorType, QueryMode},
         insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
         BranchOffset, PreparedProgram,
@@ -391,16 +392,19 @@ fn emit_skip_if_any_null(
 
 /// Iterate a table and call `on_match` when all child columns equal the
 /// non-NULL key at `parent_key_start`, under the collation of the parent
-/// column. The value of a child column whose comparison casts it is cast first.
+/// column and the affinity that `search` selects. The value of a child column
+/// whose comparison casts it is cast first.
 ///
 /// Rows with any NULL FK column do not reference a parent and are ignored. For
 /// self-referential keys, `self_exclude_rowid` skips the row whose rowid is in
 /// this register: the row that the statement deletes or updates. A deleted row
 /// needs no parent, and the child-side checks of an UPDATE decide about the
 /// row's own references.
+#[expect(clippy::too_many_arguments)]
 fn table_scan_match_any<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
     parent_key_start: usize,
     self_exclude_rowid: Option<usize>,
     database_id: usize,
@@ -469,7 +473,7 @@ where
             lhs: value,
             rhs: parent_key_start + i,
             target_pc: cont,
-            flags: CmpInsFlags::default().with_affinity(column.comparison_affinity),
+            flags: CmpInsFlags::default().with_affinity(search.affinity(column)),
             collation: column.parent.collation.clone(),
         });
         program.emit_insn(Insn::Goto {
@@ -1145,6 +1149,7 @@ fn emit_fk_parent_key_probe(
     emit_scan_fk_children(
         program,
         fk_ref,
+        ChildRowsSearch::ScanChildren,
         parent_key_start,
         self_exclude_rowid,
         database_id,
@@ -2309,6 +2314,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
                     emit_scan_fk_children(
                         program,
                         fk_ref,
+                        ChildRowsSearch::RestrictTrigger,
                         *old_key_start,
                         None,
                         database_id,
@@ -2341,6 +2347,7 @@ fn emit_fk_delete_parent_existence_check_single(
     emit_scan_fk_children(
         program,
         fk_ref,
+        ChildRowsSearch::ScanChildren,
         parent_key_start,
         // The row does not count as a child of itself, because it goes away.
         fk_ref.is_self_referencing().then_some(parent_rowid_reg),
@@ -2553,6 +2560,7 @@ pub(super) fn fire_fk_update_actions(
             emit_scan_fk_children(
                 program,
                 fk_ref,
+                ChildRowsSearch::RestrictTrigger,
                 old_key_start,
                 None,
                 database_id,
@@ -2595,13 +2603,41 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
         && !resolver.facts().foreign_keys.checks_restrict_before_actions
 }
 
+/// Which comparison of SQLite a search of child rows copies. The two can
+/// find different rows when the parent and child key columns have different
+/// affinities.
+#[derive(Clone, Copy)]
+pub(super) enum ChildRowsSearch {
+    /// `parent_col = child_col` with the affinities of the two columns, as in
+    /// SQLite's `fkScanChildren`. The count of violations uses it. The
+    /// RESTRICT check of a dialect that checks RESTRICT before the actions
+    /// uses it too, because PostgreSQL compares the key values with the
+    /// equality of their type, and the RESTRICT trigger is a SQLite rule.
+    ScanChildren,
+    /// `OLD.parent_col = child_col`, as in SQLite's RESTRICT trigger. The
+    /// RESTRICT check at its turn uses it.
+    RestrictTrigger,
+}
+
+impl ChildRowsSearch {
+    fn affinity(self, column: &ForeignKeyColumn) -> Affinity {
+        match self {
+            Self::ScanChildren => column.comparison_affinity,
+            Self::RestrictTrigger => column.restrict_trigger_affinity,
+        }
+    }
+}
+
 /// Scans child rows referencing, through `fk_ref`, the parent key in the
 /// registers starting at `parent_key_start`, emitting `on_match` for each
-/// match. A key that has a NULL matches no row. `skip_child_rowid` leaves out
-/// the child row whose rowid is in that register.
+/// match. `search` selects how a child key and the parent key compare. A key
+/// that has a NULL matches no row. `skip_child_rowid` leaves out the child
+/// row whose rowid is in that register.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_scan_fk_children<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
     parent_key_start: usize,
     skip_child_rowid: Option<usize>,
     database_id: usize,
@@ -2623,6 +2659,7 @@ where
         table_scan_match_any(
             program,
             fk_ref,
+            search,
             parent_key_start,
             skip_child_rowid,
             database_id,
