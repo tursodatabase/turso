@@ -12,6 +12,7 @@ use crate::functions::lsyscache::{
     ANYNONARRAYOID, ANYOID, ANYRANGEOID, BOOLOID, INT2VECTOROID, INT4OID, INTERVALOID,
     OIDVECTOROID, RECORDARRAYOID, RECORDOID, TEXTOID, UNKNOWNOID,
 };
+use crate::functions::ruleutils::PROKIND_FUNCTION;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::nodes::{

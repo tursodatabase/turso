@@ -24,19 +24,12 @@ pub(super) const TYPCATEGORY_STRING: char = 'S';
 /// No category: the start value of a search.
 pub(super) const TYPCATEGORY_INVALID: char = '\0';
 
-pub(super) const PROKIND_FUNCTION: char = 'f';
-pub(super) const PROKIND_WINDOW: char = 'w';
-
 pub(super) const AGGKIND_NORMAL: char = 'n';
 pub(super) const AGGKIND_ORDERED_SET: char = 'o';
 pub(super) const AGGKIND_HYPOTHETICAL: char = 'h';
 
 /// `MaxTupleAttributeNumber`: the most fields of a row.
 pub(super) const MAX_TUPLE_ATTRIBUTE_NUMBER: usize = 1664;
-
-/// The btree strategy numbers of `<=` and `>=` (`stratnum.h`).
-pub(super) const BT_LESS_EQUAL_STRATEGY_NUMBER: i16 = 2;
-pub(super) const BT_GREATER_EQUAL_STRATEGY_NUMBER: i16 = 4;
 
 /// `pg_amop.amoppurpose` of an operator that a search uses.
 pub(super) const AMOP_SEARCH: char = 's';
@@ -78,8 +71,9 @@ pub(super) fn is_polymorphic_type(typid: Oid) -> bool {
 mod tests {
     use super::*;
     use crate::functions::lsyscache::{
-        BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER,
-        BT_LESS_STRATEGY_NUMBER, HASHSTANDARD_PROC, HASH_AM_OID, HT_EQUAL_STRATEGY_NUMBER, INT4OID,
+        BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER, BT_GREATER_EQUAL_STRATEGY_NUMBER,
+        BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER, BT_LESS_STRATEGY_NUMBER,
+        HASHSTANDARD_PROC, HASH_AM_OID, HT_EQUAL_STRATEGY_NUMBER, INT4OID,
     };
     use crate::functions::pg_locale::{C_COLLATION_OID, DEFAULT_COLLATION_OID};
     use crate::typing::builtins::Builtins;

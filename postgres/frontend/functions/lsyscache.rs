@@ -103,7 +103,9 @@ pub(crate) const HASH_AM_OID: Oid = 405;
 
 // The strategy numbers of a B-tree operator class (`access/stratnum.h`).
 pub(crate) const BT_LESS_STRATEGY_NUMBER: i16 = 1;
+pub(crate) const BT_LESS_EQUAL_STRATEGY_NUMBER: i16 = 2;
 pub(crate) const BT_EQUAL_STRATEGY_NUMBER: i16 = 3;
+pub(crate) const BT_GREATER_EQUAL_STRATEGY_NUMBER: i16 = 4;
 pub(crate) const BT_GREATER_STRATEGY_NUMBER: i16 = 5;
 /// The strategy number of equality in a hash operator class.
 pub(crate) const HT_EQUAL_STRATEGY_NUMBER: i16 = 1;
