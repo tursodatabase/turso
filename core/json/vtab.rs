@@ -937,7 +937,7 @@ impl InPlaceJsonPath {
         let inner = key_text
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .ok_or_else(|| crate::LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(crate::LimboError::MalformedJson)?;
         if key.element_type()? != jsonb::ElementType::TEXT5 {
             self.last_name = jsonb::unescape_string(inner);
             self.last_element = LastElement::Name;

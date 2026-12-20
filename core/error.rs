@@ -268,6 +268,9 @@ pub enum LimboError {
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
+    /// A text that is not valid JSON.
+    #[error("malformed JSON")]
+    MalformedJson,
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
@@ -838,7 +841,8 @@ impl LimboError {
             | Self::DuplicateColumn(..)
             | Self::DuplicateSchema(..)
             | Self::DuplicateObject(..)
-            | Self::NoSchemaToCreateIn => true,
+            | Self::NoSchemaToCreateIn
+            | Self::MalformedJson => true,
             Self::Corrupt(..)
             | Self::NotADB
             | Self::InternalError(..)
