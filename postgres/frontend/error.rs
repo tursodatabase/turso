@@ -455,6 +455,8 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::DuplicateColumn(_) => ERRCODE_DUPLICATE_COLUMN,
         LimboError::DuplicateSchema(_) => ERRCODE_DUPLICATE_SCHEMA,
         LimboError::DuplicateObject(_) => ERRCODE_DUPLICATE_OBJECT,
+        LimboError::AmbiguousAlias(_) => ERRCODE_AMBIGUOUS_ALIAS,
+        LimboError::DuplicateAlias(_) => ERRCODE_DUPLICATE_ALIAS,
         LimboError::UndefinedDatabase { .. } | LimboError::NoSchemaToCreateIn => {
             ERRCODE_INVALID_SCHEMA_NAME
         }
@@ -783,6 +785,14 @@ mod tests {
             (
                 LimboError::UndefinedColumn("c".to_string()),
                 ERRCODE_UNDEFINED_COLUMN,
+            ),
+            (
+                LimboError::AmbiguousAlias("table reference \"u\" is ambiguous".to_string()),
+                ERRCODE_AMBIGUOUS_ALIAS,
+            ),
+            (
+                LimboError::DuplicateAlias("table name \"u\" specified more than once".to_string()),
+                ERRCODE_DUPLICATE_ALIAS,
             ),
             (
                 LimboError::ForeignKeyConstraint("fk".to_string()),

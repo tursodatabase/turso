@@ -265,6 +265,13 @@ pub enum LimboError {
     /// The search path has no namespace to create an object in.
     #[error("no schema has been selected to create in")]
     NoSchemaToCreateIn,
+    /// A statement names a table with a name that two tables of its FROM
+    /// clause have.
+    #[error("{0}")]
+    AmbiguousAlias(String),
+    /// A FROM clause gives the same name to two tables.
+    #[error("{0}")]
+    DuplicateAlias(String),
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
@@ -842,6 +849,8 @@ impl LimboError {
             | Self::DuplicateSchema(..)
             | Self::DuplicateObject(..)
             | Self::NoSchemaToCreateIn
+            | Self::AmbiguousAlias(..)
+            | Self::DuplicateAlias(..)
             | Self::MalformedJson => true,
             Self::Corrupt(..)
             | Self::NotADB
