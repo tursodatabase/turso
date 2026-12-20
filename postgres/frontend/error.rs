@@ -531,7 +531,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
+    if msg == turso_core::STACK_DEPTH_LIMIT_EXCEEDED {
+        ERRCODE_STATEMENT_TOO_COMPLEX
+    } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
         ERRCODE_INVALID_PARAMETER_VALUE
     } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
         ERRCODE_WRONG_OBJECT_TYPE
@@ -779,6 +781,10 @@ mod tests {
             (
                 LimboError::Constraint("c".to_string()),
                 ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
+            ),
+            (
+                LimboError::ParseError(turso_core::STACK_DEPTH_LIMIT_EXCEEDED.to_string()),
+                ERRCODE_STATEMENT_TOO_COMPLEX,
             ),
         ] {
             assert_eq!(

@@ -273,3 +273,30 @@ fn test_invalid_operators() {
         );
     }
 }
+
+#[test]
+fn grammar_stack_exhaustion_is_a_depth_error() {
+    use turso_pg_parser::{split_statements, ParseError};
+
+    let sql = format!(
+        "SELECT {}1{}",
+        "(SELECT ".repeat(10_000),
+        ")".repeat(10_000)
+    );
+    for error in [
+        parse(&sql).unwrap_err(),
+        split_statements(&sql).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error,
+                ParseError::Sqlstate {
+                    sqlstate: "54001",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(error.to_string(), "stack depth limit exceeded");
+    }
+}

@@ -14,7 +14,7 @@ use crate::ParseError;
 /// table is renamed. A condition whose text does not parse back is refused,
 /// because pg_query does not print every expression as valid SQL.
 pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> {
-    let mut condition = condition.clone();
+    let mut condition = crate::copy_parse_tree(condition)?;
     for_each_node(&mut condition, &mut |node| {
         if let NodeEnum::ColumnRef(column) = node {
             let names_a_column = matches!(
@@ -26,7 +26,7 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
             }
         }
     })?;
-    let text = deparse_expr(&condition)?;
+    let text = deparse_expr(condition)?;
     if crate::parse(&format!("SELECT {text}")).is_err() {
         return Err(ParseError::not_supported(
             "this expression in a policy condition",
@@ -135,13 +135,13 @@ fn boxed(node: &mut Option<Box<Node>>) -> impl Iterator<Item = &mut Node> {
 }
 
 /// The text pg_query prints for `expr`.
-fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
+fn deparse_expr(expr: Node) -> Result<String, ParseError> {
     use pg_query::protobuf::{LimitOption, ResTarget, SetOperation};
 
     let select = NodeEnum::SelectStmt(Box::new(SelectStmt {
         target_list: vec![Node {
             node: Some(NodeEnum::ResTarget(Box::new(ResTarget {
-                val: Some(Box::new(expr.clone())),
+                val: Some(Box::new(expr)),
                 ..Default::default()
             }))),
         }],
@@ -149,8 +149,7 @@ fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
         limit_option: LimitOption::Default as i32,
         ..Default::default()
     }));
-    let sql = select
-        .deparse(pg_query::DeparseOptions::default())
+    let sql = crate::deparse_statement(select)
         // pg_query fails to deparse only a node that it does not support.
         .map_err(|e| {
             ParseError::sqlstate(

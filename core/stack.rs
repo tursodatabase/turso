@@ -88,3 +88,64 @@ pub(crate) fn trace_scope_with_detail(_label: &'static str, _detail: &'static st
 #[cfg(not(feature = "stacker"))]
 #[inline]
 pub(crate) fn trace_remaining(_label: &'static str) {}
+
+/// The message of the error for a query that is nested too deeply for the
+/// stack that is left. It is the message of PostgreSQL's error.
+pub const STACK_DEPTH_LIMIT_EXCEEDED: &str = "stack depth limit exceeded";
+
+std::thread_local! {
+    /// The reserve of the statement that this thread plans now, or None when
+    /// no check is active on this thread. The outermost check sets it, and its
+    /// guard clears it.
+    static STATEMENT_RESERVE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Clears the reserve of the statement when the outermost check that set it
+/// ends.
+#[must_use]
+pub(crate) struct StackCheckGuard {
+    outermost: bool,
+}
+
+impl Drop for StackCheckGuard {
+    fn drop(&mut self) {
+        if self.outermost {
+            STATEMENT_RESERVE.with(|reserve| reserve.set(None));
+        }
+    }
+}
+
+/// Refuses to plan one more level of nested query, or to code one more level
+/// of nested expression, when the stack is almost used. The frontends bound
+/// the depth of queries and expressions, but on a thread with a small stack,
+/// such as a server worker, a query within these bounds can still use all of
+/// the stack.
+///
+/// The first check of a statement on a thread is the outermost one. It sets
+/// the reserve that [turso_ast::stack_reserve] gives. The checks that the outermost
+/// check calls, directly or not, use the same reserve. Keep the returned guard
+/// until the level that the check is for ends.
+pub(crate) fn check_stack_depth() -> crate::Result<StackCheckGuard> {
+    // On wasm, stacker cannot read the stack and gives None. When the stack is
+    // not known, stack_reserve gives None. In both cases the check passes.
+    let Some((left, reserve_from_here)) = stacker::remaining_stack()
+        .and_then(|left| turso_ast::stack_reserve(left).map(|reserve| (left, reserve)))
+    else {
+        return Ok(StackCheckGuard { outermost: false });
+    };
+    STATEMENT_RESERVE.with(|reserve| match reserve.get() {
+        Some(limit) if left < limit => Err(stack_depth_limit_exceeded_error()),
+        Some(_) => Ok(StackCheckGuard { outermost: false }),
+        None => {
+            reserve.set(Some(reserve_from_here));
+            Ok(StackCheckGuard { outermost: true })
+        }
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn stack_depth_limit_exceeded_error() -> crate::LimboError {
+    crate::LimboError::ParseError(STACK_DEPTH_LIMIT_EXCEEDED.to_string())
+}
