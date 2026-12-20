@@ -1509,9 +1509,13 @@ fn row_count_column(
                     .iter()
                     .find(|subquery| subquery.internal_id == *subquery_id)
                     .expect("the bind of the copy adds each of its subqueries");
-                tables_of_enclosing_queries_read(subquery, &mut |outer_ref| {
-                    read(&outer_ref.internal_id, outer_ref.rowid_referenced)
-                });
+                let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+                    unreachable!("a bound subquery keeps its plan until it is emitted");
+                };
+                crate::translate::expr::for_each_outer_read(plan, &mut |outer_ref| {
+                    read(&outer_ref.internal_id, outer_ref.rowid_referenced);
+                    Ok(())
+                })?;
             }
             _ => {}
         }
@@ -1529,56 +1533,4 @@ fn row_count_column(
         return Ok(crate::dialect::RowCountColumn::OfEnclosingQuery);
     }
     Err(error.clone())
-}
-
-/// Calls `read` with each table outside `subquery` that `subquery`, or a subquery in it,
-/// reads.
-fn tables_of_enclosing_queries_read(
-    subquery: &NonFromClauseSubquery,
-    read: &mut dyn FnMut(&OuterQueryReference),
-) {
-    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
-        unreachable!("a bound subquery keeps its plan until it is emitted");
-    };
-    tables_read_by_plan(plan, read);
-}
-
-/// Calls `read` with each table outside `plan` that `plan`, or a subquery in it, reads.
-fn tables_read_by_plan(
-    plan: &crate::translate::plan::Plan,
-    read: &mut dyn FnMut(&OuterQueryReference),
-) {
-    use crate::translate::plan::Plan;
-    let selects: Vec<&crate::translate::plan::SelectPlan> = match plan {
-        Plan::Select(select) => vec![select],
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .iter()
-            .map(|(select, _)| select)
-            .chain([&**right_most])
-            .collect(),
-        Plan::RecursiveCte(cte) => {
-            tables_read_by_plan(&cte.initial_query, read);
-            tables_read_by_plan(&cte.recursive_query, read);
-            return;
-        }
-        Plan::Delete(_) | Plan::Update(_) => unreachable!("a subquery is a query"),
-    };
-    for select in selects {
-        select
-            .table_references
-            .outer_query_refs()
-            .iter()
-            .filter(|outer_ref| outer_ref.is_used())
-            .for_each(&mut *read);
-        for subquery in &select.non_from_clause_subqueries {
-            tables_of_enclosing_queries_read(subquery, read);
-        }
-        for table in select.table_references.joined_tables() {
-            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
-                tables_read_by_plan(&subquery.plan, read);
-            }
-        }
-    }
 }
