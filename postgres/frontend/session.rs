@@ -244,7 +244,7 @@ impl PgConnection {
         if !translated.prereqs.is_empty() || !translated.postreqs.is_empty() {
             return Err(crate::error::not_supported("analysis of a multi-step command").into());
         }
-        Ok(self.inner().analyze_query(query).map_err(schema_error)?)
+        Ok(self.inner().analyze_query(query)?)
     }
 
     pub fn prepare(&self, sql: impl AsRef<str>) -> crate::Result<crate::Statement> {
@@ -472,7 +472,7 @@ fn prepare_statement_inner(
         let stmt = pg_conn
             .conn
             .prepare_translated_cmd(translated.cmd, &sql)
-            .map_err(|error| read_only_transaction_error(schema_error(error), command))?;
+            .map_err(|error| read_only_transaction_error(error, command))?;
         return Ok(crate::Statement::new(stmt)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
@@ -490,7 +490,7 @@ fn prepare_statement_inner(
             pg_conn
                 .conn
                 .prepare_translated_stmt(prereq.clone(), &input)
-                .map_err(|error| read_only_transaction_error(schema_error(error), command))?,
+                .map_err(|error| read_only_transaction_error(error, command))?,
         );
     }
     let cmd = translated.cmd;
@@ -500,7 +500,7 @@ fn prepare_statement_inner(
         None => pg_conn
             .conn
             .prepare_translated_cmd(cmd.clone(), &sql)
-            .map_err(|error| read_only_transaction_error(schema_error(error), command))?,
+            .map_err(|error| read_only_transaction_error(error, command))?,
     };
     Ok(crate::Statement::with_deferred(
         inner,
@@ -644,11 +644,7 @@ fn translate_parsed<'a>(
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
     if let Some(table) = create_table_if_not_exists_name(&parse_result) {
-        if pg_conn
-            .conn
-            .create_table_if_not_exists_is_noop(&table)
-            .map_err(schema_error)?
-        {
+        if pg_conn.conn.create_table_if_not_exists_is_noop(&table)? {
             let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
                 table,
                 sql: sql.into_owned(),
@@ -1743,10 +1739,7 @@ impl DeferredOperation {
             }
             Self::CreateTableIfNotExistsRecheck { table, sql } => {
                 // Core checks the privileges first, as PostgreSQL does.
-                if conn
-                    .create_table_if_not_exists_is_noop(table)
-                    .map_err(schema_error)?
-                {
+                if conn.create_table_if_not_exists_is_noop(table)? {
                     return Ok(None);
                 }
                 Ok(Some(DeferredWork::Commands(CommandSequence {
@@ -1989,12 +1982,11 @@ impl CommandSequence {
     ) -> Result<crate::Statement> {
         let conn = &pg_conn.conn;
         Ok(match &self.current().command {
-            DeferredCommand::Translated(cmd, _) => crate::Statement::new(
-                conn.prepare_translated_cmd(cmd.clone(), sql)
-                    .map_err(schema_error)?,
-            ),
+            DeferredCommand::Translated(cmd, _) => {
+                crate::Statement::new(conn.prepare_translated_cmd(cmd.clone(), sql)?)
+            }
             DeferredCommand::Ast(stmt) => {
-                crate::Statement::new(conn.prepare_ast_stmt(stmt.clone()).map_err(schema_error)?)
+                crate::Statement::new(conn.prepare_ast_stmt(stmt.clone())?)
             }
             DeferredCommand::Postgres(_) => {
                 prepare_statement_inner(pg_conn, sql, &[])?.without_tx_tracking()
@@ -2504,20 +2496,8 @@ fn information_schema_view_error(name: &str) -> LimboError {
     )
 }
 
-/// Core reports a name whose namespace does not exist as a missing
-/// database; in PostgreSQL that is a missing schema.
 // FIXME(pg-engine-errors): parses the missing schema from the error text. A typed
 // `Refusal::MissingNamespace { name }` replaces this.
-fn schema_error(error: LimboError) -> LimboError {
-    let LimboError::InvalidArgument(message) = &error else {
-        return error;
-    };
-    match message.strip_prefix("no such database: ") {
-        Some(schema) => undefined_schema(schema),
-        None => error,
-    }
-}
-
 /// The schema that a CREATE TABLE statement naming its table without a
 /// schema creates the table in, with the byte offset of the table name: the
 /// first schema of `search_path` that exists, like PostgreSQL. None when the
@@ -2966,8 +2946,7 @@ fn prepare_lock_table(
                     }
                 }
                 None => {
-                    conn.prepare_translated_cmd(check.clone(), &sql)
-                        .map_err(schema_error)?;
+                    conn.prepare_translated_cmd(check.clone(), &sql)?;
                 }
             }
         }

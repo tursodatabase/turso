@@ -1252,10 +1252,7 @@ impl Connection {
         self: &Arc<Connection>,
         err: &LimboError,
     ) -> Result<bool> {
-        let LimboError::ParseError(msg) = err else {
-            return Ok(false);
-        };
-        if !msg.contains("no such table") && !msg.contains("table not found") {
+        if !matches!(err, LimboError::UndefinedTable(_)) {
             return Ok(false);
         }
         if self.get_tx_state() != TransactionState::None {
@@ -3117,7 +3114,7 @@ impl Connection {
                     Ok(()) => {}
                     // FIXME(pg-engine-errors): a duplicate is found by its message text. A
                     // typed error replaces the match.
-                    Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
+                    Err(LimboError::DuplicateTable(_)) => {}
                     Err(LimboError::ExtensionError(msg)) => {
                         eprintln!("Warning: {msg}");
                     }
@@ -3134,7 +3131,7 @@ impl Connection {
                 Ok(()) => {}
                 // FIXME(pg-engine-errors): a duplicate is found by its message text. A
                 // typed error replaces the match.
-                Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
+                Err(LimboError::DuplicateTable(_)) => {}
                 Err(LimboError::ExtensionError(msg)) => eprintln!("Warning: {msg}"),
                 Err(e) => return Err(e),
             }
@@ -3458,7 +3455,9 @@ impl Connection {
     pub fn get_database_id_by_name(&self, name: &str) -> Result<usize> {
         self.current_qualifiers()
             .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
-            .ok_or_else(|| LimboError::InvalidArgument(format!("no such database: {name}")))
+            .ok_or_else(|| LimboError::UndefinedDatabase {
+                name: name.to_string(),
+            })
     }
 
     /// Get the Database object for a given database id.
@@ -4125,10 +4124,10 @@ impl Connection {
         &self,
         name: &str,
     ) -> Result<(NamespaceRef, Arc<crate::schema::Sequence>)> {
-        let not_found = |seq_name: &str| {
+        let not_found = |seq_name: &str| LimboError::UndefinedSequence {
             // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal` that
             // the dialect words replaces it.
-            LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+            name: seq_name.to_string(),
         };
         let get = |namespace: NamespaceRef, seq_name: &str| {
             self.with_schema(namespace.database_id, |schema| {

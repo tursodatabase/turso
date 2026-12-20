@@ -1786,3 +1786,17 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
 }
+
+# A trigger is not a relation, so its name does not give 42P07.
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test create-trigger-that-exists {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a');
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a');
+}
+@sqlstate 42710
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+}

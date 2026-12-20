@@ -284,7 +284,7 @@ impl SelfReference {
     /// expression cannot name it, as SQLite's lookupName does.
     fn refuse_qualified(self, column: QualifiedMatch, name: &str) -> Result<()> {
         if !self.names_rowid() && matches!(column, QualifiedMatch::RowId) {
-            crate::bail_parse_error!("no such column: {name}");
+            crate::bail_error!(UndefinedColumn, "no such column: {name}");
         }
         Ok(())
     }
@@ -480,7 +480,7 @@ fn resolve_qualified_on_ref(
             .is_some()
             {
                 if !btree.has_rowid {
-                    crate::bail_parse_error!("no such column: {}", normalized_id);
+                    crate::bail_error!(UndefinedColumn, "no such column: {}", normalized_id);
                 }
                 return Ok(Some(QualifiedMatch::RowId));
             }
@@ -2645,7 +2645,7 @@ fn bind_id(
                     || joined_tables.len() != 1,
                 )? {
                     if !btree.has_rowid {
-                        crate::bail_parse_error!("no such column: {}", id.as_str());
+                        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
                     }
                     referenced_tables.select_rowid(joined_tables[0].internal_id);
                     *expr = row_id_expr;
@@ -2889,7 +2889,8 @@ fn bind_doubly_qualified(
     let db_name_clone = db_name.clone();
 
     let Some(referenced_tables) = referenced_tables else {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            UndefinedColumn,
             "no such column: {}.{}.{}",
             db_name_str,
             tbl_name_str,
@@ -2935,7 +2936,8 @@ fn bind_doubly_qualified(
                 return Ok(WalkControl::Continue);
             }
             QualifiedNameMatch::Found(..) | QualifiedNameMatch::NoColumn => {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    UndefinedColumn,
                     "no such column: {}.{}.{}",
                     db_name_str,
                     tbl_name_str,
@@ -2990,7 +2992,7 @@ fn bind_doubly_qualified(
                     resolved_as_db_table_col = true;
                 } else {
                     // Table exists in database but not in FROM clause
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedTable(format!(
                         "table {normalized_tbl_name} is not in FROM clause — \
                          cross-database column references require the table to be explicitly joined"
                     )));
@@ -3022,7 +3024,7 @@ fn bind_doubly_qualified(
                 )));
             }
         }
-        return Err(LimboError::ParseError(format!(
+        return Err(LimboError::UndefinedColumn(format!(
             "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
         )));
     }
@@ -3160,7 +3162,7 @@ fn function_call_error(
             name: name.as_str().to_string(),
             clause,
         }),
-        Ok(None) => Some(LimboError::ParseError(format!(
+        Ok(None) => Some(LimboError::UndefinedFunction(format!(
             "no such function: {}",
             name.as_str()
         ))),
@@ -3215,7 +3217,7 @@ fn check_schema_expr_node(
     not_valid_in_schema(expr, kind, &|name, argc| {
         let func = resolver.catalog.resolve_function(name, argc)?;
         if func.is_none() && !stored_schema {
-            crate::bail_parse_error!("no such function: {name}");
+            crate::bail_error!(UndefinedFunction, "no such function: {name}");
         }
         Ok(func)
     })
@@ -3986,7 +3988,7 @@ fn record_of_named_row(
         .find(|table| table.identifier == identifier)
     else {
         if is_star {
-            crate::bail_parse_error!("no such table: {}", identifier);
+            crate::bail_error!(UndefinedTable, "no such table: {}", identifier);
         }
         return Ok(None);
     };
@@ -4313,7 +4315,7 @@ fn outer_result_column_value(
         Ok(WalkControl::Continue)
     })?;
     if !can_compute {
-        crate::bail_parse_error!("no such column: {}", column_name);
+        crate::bail_error!(UndefinedColumn, "no such column: {}", column_name);
     }
     // An alias of an enclosing query can stand for that query's rowid.
     for table in rowids {

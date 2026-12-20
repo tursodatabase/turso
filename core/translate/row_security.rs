@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::ast::{self, TableInternalId};
 
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     dialect::{AccessStatement, CmdContext},
     namespace::{NamespaceId, NamespaceRef},
     schema::{BTreeTable, Column, Schema, Table},
@@ -890,8 +890,8 @@ fn row_security_table(
             // FIXME(pg-engine-errors): 42809 comes from this text. A typed Refusal replaces it.
             bail_parse_error!("\"{table_name}\" is not a table")
         }
-        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
         ),
@@ -980,9 +980,7 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::Parameter(_) => {
-                // FIXME(pg-engine-errors): 42P02 comes from this text.
-                // A typed Refusal replaces it.
-                bail_parse_error!("there is no parameter $1")
+                return Err(LimboError::UndefinedParameter(1));
             }
             _ => {}
         }
@@ -994,8 +992,11 @@ fn prepare_policy_expr(
 /// Column `name` of `table` as a policy stores it: unqualified and quoted.
 fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
-        // FIXME(pg-engine-errors): 42703 comes from this text. A typed Refusal replaces it.
-        bail_parse_error!("column \"{}\" does not exist", name.as_str());
+        bail_error!(
+            UndefinedColumn,
+            "column \"{}\" does not exist",
+            name.as_str()
+        );
     };
     if column.is_virtual_generated() {
         bail_parse_error!("policies cannot use generated column \"{}\"", name.as_str());

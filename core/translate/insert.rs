@@ -330,7 +330,8 @@ pub(super) fn bind_insert_statement(
         allow_dbpage_write
     } else {
         if table.btree().is_none() {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                UndefinedTable,
                 "no such table: {}",
                 crate::util::table_name_for_error(&tbl_name)
             );

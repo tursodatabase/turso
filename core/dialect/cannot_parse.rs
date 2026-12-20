@@ -229,7 +229,9 @@ impl Dialect for DialectThatCannotParse {
         name: &str,
         _args: &[Value],
     ) -> Result<Value> {
-        Err(LimboError::ParseError(format!("no such function: {name}")))
+        Err(LimboError::UndefinedFunction(format!(
+            "no such function: {name}"
+        )))
     }
 
     fn qualified_column_uses_nearest_table_only(&self) -> bool {

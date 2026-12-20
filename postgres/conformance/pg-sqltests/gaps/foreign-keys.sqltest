@@ -209,23 +209,6 @@ expect error {
     foreign key constraints not possible for domains
 }
 
-# In tursopg, a primary key that names a column that the table does not
-# have fails with 42601 and a message that differs from PostgreSQL's.
-# PostgreSQL checks the key before the foreign key, so the foreign key that
-# references the key must not fail first with 42804 about its column types.
-@compat-gap "syntax:primary-key"
-test fk-self-reference-to-primary-key-with-missing-column {
-    CREATE TABLE t (a int, b text REFERENCES t, PRIMARY KEY (a, zz));
-}
-@sqlstate 42703
-expect error {
-    column "zz" named in key does not exist
-}
-@sqlstate 42804
-expect @tursopg error {
-    foreign key constraint "t_b_fkey" cannot be implemented
-}
-
 # Foreign key options and statements that tursopg refuses with 0A000. Each
 # test gives the PostgreSQL result, so the tursopg run reports "gap fixed"
 # when tursopg gives it. Where an option can be wrong in two directions,

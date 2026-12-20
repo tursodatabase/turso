@@ -5456,7 +5456,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                          WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
                     )) {
                         Ok(stmt) => stmt,
-                        Err(LimboError::ParseError(msg)) if msg.contains("no such table") => {
+                        Err(LimboError::UndefinedTable(_)) => {
                             return Ok(IOResult::Done(None));
                         }
                         Err(err) => {

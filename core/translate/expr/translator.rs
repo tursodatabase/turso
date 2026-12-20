@@ -1000,7 +1000,7 @@ fn translate_function_call_expr(
     };
     let args_count = args.len();
     let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
     };
     let collation = if func.needs_collation() {
         first_collation(
@@ -1850,7 +1850,7 @@ fn translate_function_call_star_expr(
     let func_type = resolver.resolve_function(name.as_str(), args_count)?;
 
     if func_type.is_none() {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
     }
 
     let func = func_type.unwrap();
@@ -1945,7 +1945,7 @@ fn translate_id_expr(
     };
     // As in SQLite, only a double-quoted name may be read as a string.
     if !resolver.dqs_dml.is_enabled() || !id.quoted_with('"') {
-        crate::bail_parse_error!("no such column: {}", id.as_str());
+        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
     }
     // DQS enabled: treat double-quoted identifiers as string literals (SQLite compatibility)
     program.emit_insn(Insn::String8 {
@@ -2399,10 +2399,10 @@ fn translate_rowid_expr(
         return Ok(target_register);
     }
     let Table::BTree(btree) = table else {
-        crate::bail_parse_error!("no such column: rowid");
+        crate::bail_error!(UndefinedColumn, "no such column: rowid");
     };
     if !btree.has_rowid {
-        crate::bail_parse_error!("no such column: rowid");
+        crate::bail_error!(UndefinedColumn, "no such column: rowid");
     }
 
     if is_from_outer_query_scope {

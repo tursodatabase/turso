@@ -73,7 +73,16 @@ pub enum Refusal<'a> {
 impl Refusal<'_> {
     /// SQLite's error for the refusal.
     pub fn sqlite_error(&self) -> LimboError {
-        LimboError::ParseError(match self {
+        let variant = match self {
+            Self::MissingInsertColumn { .. }
+            | Self::MissingUpdateColumn { .. }
+            | Self::MissingUpsertColumn { .. }
+            | Self::MissingColumn { .. }
+            | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
+            Self::MissingRelation { .. } => LimboError::UndefinedTable,
+            _ => LimboError::ParseError,
+        };
+        variant(match self {
             Self::MissingInsertColumn { table, column } => {
                 format!("table {} has no column named {column}", table.legacy_name())
             }

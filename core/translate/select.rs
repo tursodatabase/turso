@@ -1724,7 +1724,10 @@ fn bind_window_clause(
             if !named_windows.is_empty() {
                 let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
                 let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-                    crate::bail_parse_error!("no such window: {}", base_name);
+                    return Err(crate::LimboError::UndefinedObject {
+                        kind: "window",
+                        name: base_name.to_string(),
+                    });
                 };
                 if !window_def.window.partition_by.is_empty() {
                     crate::bail_parse_error!(
@@ -3174,8 +3177,7 @@ fn compound_order_by_first_arm_name(
         (Some(index), None) => Ok(index),
         // FIXME(pg-engine-errors): 42702 comes from this text. A typed Refusal replaces it.
         (Some(_), Some(_)) => crate::bail_parse_error!("ORDER BY \"{name}\" is ambiguous"),
-        // FIXME(pg-engine-errors): 42703 comes from this text. A typed Refusal replaces it.
-        (None, _) => crate::bail_parse_error!("column \"{name}\" does not exist"),
+        (None, _) => crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist"),
     }
 }
 
