@@ -15,10 +15,7 @@ use crate::{
         sequence::emit_disk_read_nextval,
     },
     util::renamed_automatic_index_name,
-    vdbe::{
-        builder::ProgramBuilder,
-        insn::{Insn, TypeText},
-    },
+    vdbe::{builder::ProgramBuilder, insn::Insn},
     Connection, LimboError, Result, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
@@ -105,6 +102,37 @@ impl<'a> CmdContext<'a> {
             sqlite_schema_cursor: Cell::new(SqliteSchemaCursor::Unallocated),
             sqlite_schema_rowid_reg: Cell::new(None),
         }
+    }
+
+    /// Binds and types a domain CHECK constraint and returns the first error. Example: the
+    /// `VALUE > 0` of `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`. A user function call
+    /// must name its schema, as in a table CHECK.
+    pub fn check_domain_constraint(&self, mut check: ast::Expr) -> Result<()> {
+        crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
+    }
+
+    /// Binds and types an expression that the statement will store, and keeps each SQL
+    /// function call as a call. Catalogs read it to find dependencies, such as `f` in
+    /// `DEFAULT f(1)`. Like [Connection::analyze_stored_expression], but with the statement's
+    /// resolver, because the schema does not have the expression yet.
+    pub fn analyze_new_expression(
+        &self,
+        namespace: NamespaceId,
+        what: crate::AnalyzedExpression<'_>,
+        expr: &ast::Expr,
+    ) -> Result<ast::Expr> {
+        let mut expr = expr.clone();
+        let namespace = NamespaceRef {
+            database_id: self.database_id,
+            id: namespace,
+        };
+        crate::translate::expr::analyze_stored_expression(
+            &mut expr,
+            what,
+            namespace,
+            self.resolver,
+        )?;
+        Ok(expr)
     }
 
     /// Emits the bytecode that takes the next value of the sequence `name`
@@ -241,6 +269,7 @@ pub enum CatalogCmd<'a> {
     DropSchema(DropSchema<'a>),
     CreateFunction(CreateFunction<'a>),
     DropFunction(DropFunction<'a>),
+    DialectCatalog(DialectCatalog<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -318,6 +347,8 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The statement text, in the dialect's syntax.
+    pub input: &'a str,
     /// The index as the engine resolved the statement: which key is a
     /// column of the table and which is an expression. Its root page is not
     /// known yet.
@@ -579,6 +610,14 @@ pub struct DropFunction<'a> {
     pub functions: &'a [ast::FunctionSignature],
 }
 
+/// A statement about an object that only the dialect's catalog knows, such as
+/// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
+#[derive(Debug, Clone, Copy)]
+pub struct DialectCatalog<'a> {
+    /// The statement text, in the frontend's syntax.
+    pub sql: &'a str,
+}
+
 /// A statement about roles, ownership, privileges or row-level security.
 /// The engine stores none of these; the dialect's catalog does all of the
 /// work in [`Catalog::emit_access`].
@@ -714,6 +753,18 @@ pub trait CatalogApply: std::fmt::Debug + Send + Sync {
     /// are the values of the registers the instruction names, in the same
     /// order.
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()>;
+}
+
+/// Whether [`Insn::CatalogApply`](crate::Insn::CatalogApply) binds stored expressions
+/// again after the change. Example: `CREATE OR REPLACE FUNCTION f` changes the body that a
+/// bound `DEFAULT f(1)` has inlined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundExpressions {
+    /// The change does not touch what a bound expression reads.
+    Keep,
+    /// Bind every stored expression again ([`Schema::bind_schema_expressions_again`]).
+    /// If one fails, the instruction fails and the schema stays as it was.
+    BindAgain,
 }
 
 /// Whom a relation belongs to after an [`AccessStatement::ChangeOwner`].

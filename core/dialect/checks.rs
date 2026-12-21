@@ -1,10 +1,10 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, Dependent, TypeRef};
-use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, TypeDef};
+use super::Dependent;
+use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema};
 use crate::translate::expr::SelfReference;
-use crate::{ast, Connection, Result};
+use crate::{Connection, Result};
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
@@ -28,17 +28,14 @@ pub trait DialectChecks {
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
 
-    /// Refuses the registered type `type_def`, with `array_dimensions` array
-    /// dimensions, as the declared type of the column `column` of a table. It
-    /// runs after the statement is known to create the column.
-    ///
-    /// PostgreSQL refuses a pseudo-type such as void or anyelement, which
-    /// types an expression and never a column. SQLite registers no such type.
+    /// Checks a column's declared type in CREATE TABLE or ALTER TABLE. SQLite checks STRICT
+    /// tables ([crate::dialect::sqlite_column_type_check]). PostgreSQL accepts here,
+    /// because its typer checks the type later.
     fn check_column_type(
         &self,
-        column: &str,
-        type_def: &TypeDef,
-        array_dimensions: u32,
+        column: &crate::ast::ColumnDefinition,
+        table_name: &str,
+        is_strict: bool,
     ) -> Result<()>;
 
     /// Checks that a stored expression of kind `kind` is immutable. SQLite accepts everything
@@ -64,42 +61,18 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
-    /// Refuses the foreign key `fk` of the table `child` when a column of the
-    /// key has a type that cannot be compared with the type of the column of
-    /// `parent` that it references. PostgreSQL refuses such a foreign key.
-    /// SQLite accepts a foreign key whatever the types of its columns are.
+    /// Checks a statement that names `table`.
+    /// - `is_stored_root_table`: whether it is a schema table or a root namespace table.
+    ///   It looks up the schema, so call it only if needed.
     ///
-    /// Core calls this in CREATE TABLE and in ALTER TABLE ADD FOREIGN KEY,
-    /// after this dialect's [Self::check_foreign_key_target] accepted the
-    /// target of the key and after the check of the REFERENCES privilege, as
-    /// PostgreSQL does. Each column of the key is a column of `child`.
-    /// `parent` is the same table as `child` when the key references its own
-    /// table. The primary key of a new table can name a column that the table
-    /// does not have: a later check reports that.
-    fn check_foreign_key_column_types(
+    /// SQLite keeps user tables in the root namespace. In PostgreSQL it holds only
+    /// internal tables. Example: `SELECT * FROM sqlite_schema` works in SQLite and fails
+    /// with 42P01 in PostgreSQL.
+    fn check_names_stored_root_table(
         &self,
-        schema: &Schema,
-        fk: &ForeignKey,
-        child: &BTreeTable,
-        parent: &BTreeTable,
-    ) -> Result<()>;
-
-    /// Fails when `condition` cannot be the condition of `construct`, such as
-    /// CHECK, because of its type. `condition` can also be an argument of
-    /// `construct`, such as NOT, AND or OR. `source` gives the type of
-    /// `condition` without its domains. `domain` gives the name of the domain
-    /// that is the type of `condition`, or None when its type is not a domain.
-    /// `condition_type` is the type of conditions of the schema (see
-    /// `Schema::type_of_conditions`).
-    ///
-    /// SQLite takes a value of any type as a condition.
-    fn check_condition_type(
-        &self,
-        construct: &str,
-        condition: &ast::Expr,
-        source: &dyn Fn() -> CastSource,
-        domain: &dyn Fn() -> Option<String>,
-        condition_type: &TypeRef,
+        namespace: Option<&str>,
+        table: &str,
+        is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()>;
 
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
@@ -116,13 +89,10 @@ pub trait DialectChecks {
         column: &mut dyn FnMut(usize) -> Result<RowCountColumn>,
     ) -> Result<()>;
 
-    /// Fails when an index key cannot have a column of the type `column_type`.
-    /// `base_type` is the type of the values of the column: `column_type`
-    /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
-    /// KEY constraints of CREATE TABLE and ALTER TABLE also make an index.
-    ///
-    /// SQLite indexes values of any type.
-    fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+    /// Checks a qualified column name in an index or generated column expression.
+    /// Example: `CREATE INDEX ON t ((t.a + 1))` works in PostgreSQL. SQLite fails with
+    /// "the "." operator prohibited in index expressions".
+    fn check_qualified_name_in_schema_expression(&self, place: &str) -> Result<()>;
 
     /// Checks the RETURNING list of an UPDATE ... FROM. Example:
     /// `UPDATE t SET a = 2 FROM u WHERE t.a = u.a RETURNING u.a` works in PostgreSQL.
@@ -136,6 +106,22 @@ pub trait DialectChecks {
         &self,
         binds_with_target: bool,
         binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
+
+    /// Refuses the DROP of `dropped`, of `namespace`, while an object that
+    /// the statement does not remove uses it. `sequence_uses` looks in the text of the stored
+    /// expressions for an object that calls a sequence function on a
+    /// sequence that the DROP removes, and fails with the error of the DROP
+    /// when it finds one.
+    ///
+    /// SQLite runs `sequence_uses`. PostgreSQL reads its pg_depend rows,
+    /// which also hold the other uses, such as a default `'u'::regclass`.
+    fn check_drop_of_used_relation(
+        &self,
+        connection: &Connection,
+        namespace: NamespaceRef,
+        dropped: DroppedRelation<'_>,
+        sequence_uses: &dyn Fn() -> Result<()>,
     ) -> Result<()>;
 
     /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
@@ -184,8 +170,32 @@ pub trait DialectChecks {
         column_index: usize,
     ) -> Result<()>;
 
-    /// Checks a CREATE TABLE column with an array type (`INTEGER[]`). SQLite refuses it.
-    fn check_array_column_type(&self) -> Result<()>;
+    /// Checks the ORDER BY of a SELECT DISTINCT.
+    /// - `terms_are_result_columns`: whether each ORDER BY term is a result column.
+    ///
+    /// PostgreSQL refuses a term that is not a result column with SQLSTATE 42P10
+    /// (parse_clause.c, transformDistinctClause). SQLite sorts by any expression.
+    fn check_distinct_order_by(
+        &self,
+        terms_are_result_columns: &dyn Fn() -> Result<bool>,
+    ) -> Result<()>;
+
+    /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
+    /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
+    fn check_reads_sequence_as_relation(&self) -> Result<()>;
+}
+
+/// What a DROP removes ([DialectChecks::check_drop_of_used_relation]).
+#[derive(Debug, Clone, Copy)]
+pub enum DroppedRelation<'a> {
+    Sequence(&'a str),
+    /// A table, with the sequences that its columns own.
+    Table(&'a str),
+    /// A column, with the sequences that it owns.
+    Column {
+        table: &'a str,
+        column: &'a str,
+    },
 }
 
 /// Which query owns the column that a LIMIT or OFFSET names.

@@ -16,7 +16,7 @@ pub use crate::translate::optimizer::constraints::BinaryExprSide;
 use crate::{ast, Result};
 
 pub use ast::typed::{
-    AssignKind, AssignTarget, CallKind, CallResolution, CallSyntax, CallTarget, ExprClauseKind,
+    AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
     FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
     ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
@@ -177,10 +177,10 @@ pub struct HashKeys {
 /// The result of [DialectTyper::domain_constraints].
 #[derive(Debug, Clone)]
 pub struct DomainConstraints {
-    /// Checked before `checks`.
-    pub(crate) not_null: bool,
-    /// In the order in which they run.
-    pub(crate) checks: Vec<DomainCheck>,
+    /// Checked before the CHECK constraints.
+    pub not_null: bool,
+    /// The CHECK constraints, in run order.
+    pub checks: Vec<DomainCheck>,
 }
 
 /// One CHECK constraint of a domain.

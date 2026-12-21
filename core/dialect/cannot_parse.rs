@@ -7,17 +7,14 @@
 use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, CompoundOrderByTerms, Dependent, Dialect,
-    DialectChecks, DialectTyper, DialectTyping, DropColumnInTableForeignKey, ExistsQuery,
-    ForeignKeyColumnCountCheck, ForeignKeyOrder, FunctionChoice, OperandType, OperatorChoice,
-    ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
+    Dependent, Dialect, DialectChecks, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
+    ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext,
+    SqliteCatalog, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
-};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::trigger_body::TriggerBodyBuilder;
@@ -93,7 +90,7 @@ impl Dialect for DialectThatCannotParse {
         error.into_sqlite_error()
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(&self, _schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
         reject_postgres_table_sql(sql)?;
         BTreeTable::from_stored_sql(self, sql, root_page, false)
     }
@@ -120,21 +117,67 @@ impl Dialect for DialectThatCannotParse {
     fn qualify_calls_in_ddl(
         &self,
         _statement: &str,
-        _calls: &[crate::dialect::CallQualifier],
+        _calls: &[crate::dialect::WrittenCall],
+        _typer: &dyn DialectTyper,
     ) -> Result<String> {
-        unreachable!("the typer of this dialect gives no schema for a function")
+        unreachable!("a dialect without a typer records no calls")
     }
 
     fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
         crate::dialect::format_rewritten_table_sql(self, stmt)
     }
 
-    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        crate::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
+    // Every stored table is SQLite text.
+    fn rewrite_stored_table_sql(
+        &self,
+        _sql: &str,
+        _change: &crate::dialect::TableChange<'_>,
+    ) -> Result<crate::dialect::StoredRewrite> {
+        Ok(crate::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn format_index_sql(
+        &self,
+        _index: &crate::dialect::CreateIndex<'_>,
+        engine_sql: String,
+        _idx_name: &ast::Name,
+        _tbl_name: &ast::Name,
+    ) -> Result<String> {
+        Ok(engine_sql)
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        crate::dialect::parse_statement(self, sql)
+    }
+
+    // Every stored index is SQLite text.
+    fn rewrite_stored_index_sql(
+        &self,
+        _sql: &str,
+        _change: &crate::dialect::TableChange<'_>,
+    ) -> Result<crate::dialect::StoredRewrite> {
+        Ok(crate::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn schema_state_tables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn apply_schema_state_rows(
+        &self,
+        _schema: &mut Schema,
+        rows: &[crate::dialect::SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.is_empty(), "the dialect has no state table");
+        Ok(())
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
+    }
+
+    fn engine_table_modules(&self) -> crate::dialect::EngineTableModules {
+        crate::dialect::EngineTableModules::All
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -176,6 +219,22 @@ impl Dialect for DialectThatCannotParse {
 
     fn binds_names_at_create(&self) -> bool {
         false
+    }
+
+    fn stored_expression_bind_failure(
+        &self,
+        _cause: &LimboError,
+        malformed: LimboError,
+    ) -> LimboError {
+        malformed
+    }
+
+    fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
+        refusal.sqlite_error()
+    }
+
+    fn row_id_names(&self) -> &'static [&'static str] {
+        &crate::translate::planner::ROWID_STRS
     }
 
     fn relation_name_in_messages(
@@ -354,11 +413,12 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
-        false
+    fn update_clause_order(&self) -> [crate::dialect::UpdateClause; 3] {
+        use crate::dialect::UpdateClause::*;
+        [Set, Returning, Where]
     }
 
-    fn distinct_order_by_must_be_result_column(&self) -> bool {
+    fn having_makes_query_grouped(&self) -> bool {
         false
     }
 
@@ -426,23 +486,21 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_foreign_key_column_types(
+    fn check_drop_of_used_relation(
         &self,
-        _schema: &Schema,
-        _fk: &ForeignKey,
-        _child: &BTreeTable,
-        _parent: &BTreeTable,
+        _connection: &Connection,
+        _namespace: crate::NamespaceRef,
+        _dropped: crate::dialect::DroppedRelation<'_>,
+        sequence_uses: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        Ok(())
+        sequence_uses()
     }
 
-    fn check_condition_type(
+    fn check_names_stored_root_table(
         &self,
-        _construct: &str,
-        _condition: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _domain: &dyn Fn() -> Option<String>,
-        _condition_type: &TypeRef,
+        _namespace: Option<&str>,
+        _table: &str,
+        _is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()> {
         Ok(())
     }
@@ -455,8 +513,10 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
-        Ok(())
+    fn check_qualified_name_in_schema_expression(&self, place: &str) -> Result<()> {
+        Err(LimboError::ParseError(format!(
+            "the \".\" operator prohibited in {place}"
+        )))
     }
 
     fn check_update_from_returning(
@@ -498,6 +558,17 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_distinct_order_by(
+        &self,
+        _terms_are_result_columns: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_schema_expression_is_immutable(
         &self,
         _kind: crate::dialect::SelfReference,
@@ -506,10 +577,13 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_array_column_type(&self) -> Result<()> {
-        Err(LimboError::ParseError(
-            "Array column types are not supported in SQLite mode".to_string(),
-        ))
+    fn check_column_type(
+        &self,
+        column: &ast::ColumnDefinition,
+        table_name: &str,
+        is_strict: bool,
+    ) -> Result<()> {
+        crate::dialect::sqlite_column_type_check(column, table_name, is_strict)
     }
 }
 
