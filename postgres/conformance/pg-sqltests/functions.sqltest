@@ -2528,6 +2528,86 @@ expect {
     0.30|2.10
 }
 
+test numeric-column-functions-keep-every-digit {
+    -- abs, round, trunc, ceil and floor of a numeric compute exactly, so they
+    -- keep the digits that a float loses, and an UPDATE stores them.
+    CREATE TABLE numeric_function_values (n numeric(25,1));
+    INSERT INTO numeric_function_values VALUES ('12345678901234567890.5');
+    SELECT round(n), trunc(n), abs(n), ceil(n), floor(n) FROM numeric_function_values;
+    UPDATE numeric_function_values SET n = round(n);
+    SELECT n FROM numeric_function_values;
+}
+expect {
+    12345678901234567891|12345678901234567890|12345678901234567890.5|12345678901234567891|12345678901234567890
+    12345678901234567891.0
+}
+
+test numeric-column-round-and-trunc-to-a-scale {
+    -- -2.05 is exact in a numeric, so it rounds half away from zero to -2.1.
+    CREATE TABLE numeric_function_prices (amount numeric(10,2));
+    INSERT INTO numeric_function_prices VALUES (-2.05), (1.5);
+    SELECT round(amount, 1), trunc(amount, 1), round(amount, -1), abs(amount), ceiling(amount) FROM numeric_function_prices ORDER BY amount;
+    UPDATE numeric_function_prices SET amount = round(amount, 1);
+    SELECT amount FROM numeric_function_prices ORDER BY amount;
+}
+expect {
+    -2.1|-2.0|0|2.05|-2
+    1.5|1.5|0|1.50|2
+    -2.10
+    1.50
+}
+
+test mod-reads-a-quoted-number-as-the-type-of-the-other-argument {
+    -- mod(a, b) is a % b, so '2' is read as an int4 and '7' as a numeric.
+    CREATE TABLE mod_quoted_values (i int, n numeric(10,2));
+    INSERT INTO mod_quoted_values VALUES (7, -2.05);
+    SELECT mod(i, '2'), mod('7', i), mod(n, '0.3'), mod('7', n), mod(7, n) FROM mod_quoted_values;
+}
+expect {
+    1|0|-0.25|0.85|0.85
+}
+
+test mod-casts-an-integer-or-a-decimal-literal-to-numeric {
+    -- mod(numeric, numeric) takes the integer types and a decimal literal,
+    -- because they cast to numeric implicitly.
+    CREATE TABLE mod_integer_values (s smallint, b bigint, n numeric(10,2));
+    INSERT INTO mod_integer_values VALUES (7, 7, -2.05);
+    SELECT mod(s, n), mod(b, n), mod(2.5, n), mod(n, 1.5) FROM mod_integer_values;
+}
+expect {
+    0.85|0.85|0.45|-0.55
+}
+
+test mod-of-a-float-and-a-numeric-does-not-exist {
+    CREATE TABLE mod_float_values (f float8, n numeric(10,2));
+    INSERT INTO mod_float_values VALUES (3.4, -2.05);
+    SELECT mod(f, n) FROM mod_float_values;
+}
+@sqlstate 42883
+expect error {
+    function mod\(double precision, numeric\) does not exist
+}
+
+test mod-of-a-numeric-and-a-float-does-not-exist {
+    CREATE TABLE mod_float_divisors (n numeric(10,2), f float8);
+    INSERT INTO mod_float_divisors VALUES (-2.05, 3.4);
+    SELECT mod(n, f) FROM mod_float_divisors;
+}
+@sqlstate 42883
+expect error {
+    function mod\(numeric, double precision\) does not exist
+}
+
+test mod-of-a-text-column-and-a-numeric-does-not-exist {
+    CREATE TABLE mod_text_values (t text, n numeric(10,2));
+    INSERT INTO mod_text_values VALUES ('3', -2.05);
+    SELECT mod(t, n) FROM mod_text_values;
+}
+@sqlstate 42883
+expect error {
+    function mod\(text, numeric\) does not exist
+}
+
 test check-constraint-compares-a-timestamptz-column-with-now {
     CREATE TABLE past_events (at timestamptz CHECK (at <= now()));
     INSERT INTO past_events VALUES ('2000-01-01 00:00:00+00:00');
