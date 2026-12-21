@@ -2899,11 +2899,12 @@ mod typing {
     }
 
     impl DialectTyper for MockTyper {
-        // The mock types no name with a namespace, so it reads no role.
+        // The mock reads no role and no clock: it types no `s.f()` and no `'now'::date`.
         fn statement_typer(
             &self,
             search_order: &[turso_core::NamespaceRef],
             _usage_role: &turso_core::UsageRole,
+            _clock: &turso_core::dialect::StatementClock,
         ) -> Box<dyn StatementTyper> {
             *self.search_order.lock().unwrap() = search_order.to_vec();
             Box::new(MockStatement {

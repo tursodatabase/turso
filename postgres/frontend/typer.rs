@@ -92,6 +92,7 @@ impl DialectTyper for PgTyper {
         &self,
         search_order: &[NamespaceRef],
         usage_role: &turso_core::UsageRole,
+        _clock: &turso_core::dialect::StatementClock,
     ) -> Box<dyn StatementTyper> {
         // A constant such as `'t'::regclass` looks up its name with the statement's search path.
         let typer = TyperState::for_catalog(
