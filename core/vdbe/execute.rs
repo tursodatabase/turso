@@ -7402,8 +7402,8 @@ fn agg_payload_has_init_shape(func: &AggFunc, payload: &[Value]) -> bool {
     };
     match func {
         AggFunc::Count | AggFunc::Count0 => integers(0..1),
-        AggFunc::Avg => integers(2..5),
-        AggFunc::Sum | AggFunc::Total => integers(2..7),
+        AggFunc::Avg => integers(2..3),
+        AggFunc::Sum | AggFunc::Total => integers(2..5),
         _ => true,
     }
 }
