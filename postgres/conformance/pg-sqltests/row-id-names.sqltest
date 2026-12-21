@@ -1,0 +1,118 @@
+# In PostgreSQL, `rowid`, `_rowid_` and `oid` are ordinary names. A table
+# that has no column with such a name gives 42703. In SQLite these names
+# read and write the row id of the table.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 10);
+    CREATE TABLE u (a int PRIMARY KEY, b int);
+    INSERT INTO u VALUES (1, 10);
+}
+
+@setup tables
+test insert-cannot-name-rowid {
+    INSERT INTO t (rowid, a) VALUES (5, 2);
+}
+@sqlstate 42703
+expect error {
+    column "rowid" of relation "t" does not exist
+}
+
+@setup tables
+test insert-cannot-name-oid {
+    INSERT INTO t (oid, a) VALUES (5, 2);
+}
+@sqlstate 42703
+expect error {
+    column "oid" of relation "t" does not exist
+}
+
+@setup tables
+test insert-cannot-name-underscore-rowid {
+    INSERT INTO t (_rowid_, a) VALUES (5, 2);
+}
+@sqlstate 42703
+expect error {
+    column "_rowid_" of relation "t" does not exist
+}
+
+@setup tables
+test insert-names-a-missing-column {
+    INSERT INTO t (nosuch, a) VALUES (5, 2);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+@setup tables
+test update-cannot-set-rowid {
+    UPDATE t SET rowid = 7;
+}
+@sqlstate 42703
+expect error {
+    column "rowid" of relation "t" does not exist
+}
+
+@setup tables
+test update-sets-a-missing-column {
+    UPDATE t SET nosuch = 7;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+@setup tables
+test on-conflict-do-update-cannot-set-oid {
+    INSERT INTO u VALUES (1, 20) ON CONFLICT (a) DO UPDATE SET oid = 3;
+}
+@sqlstate 42703
+expect error {
+    column "oid" of relation "u" does not exist
+}
+
+@setup tables
+test on-conflict-do-update-sets-a-missing-column {
+    INSERT INTO u VALUES (1, 20) ON CONFLICT (a) DO UPDATE SET nosuch = 3;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "u" does not exist
+}
+
+@setup tables
+test select-cannot-read-rowid {
+    SELECT rowid FROM t;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup tables
+test select-cannot-read-qualified-oid {
+    SELECT t.oid FROM t;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup tables
+test order-by-cannot-read-underscore-rowid {
+    SELECT a FROM t ORDER BY _rowid_;
+}
+@sqlstate 42703
+expect error {
+}
+
+test columns-named-oid-and-rowid-are-ordinary-columns {
+    CREATE TABLE v (oid int, rowid text);
+    INSERT INTO v (oid, rowid) VALUES (7, 'x');
+    UPDATE v SET oid = oid + 1;
+    SELECT v.oid, rowid FROM v;
+}
+expect {
+    8|x
+}

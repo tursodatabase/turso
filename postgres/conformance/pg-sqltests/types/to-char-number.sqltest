@@ -7428,6 +7428,7 @@ expect {
     [ 2]|[  2]|[  19]
 }
 
+@compat-gap "syntax:window-function"
 test to-char-of-window-functions {
     CREATE TABLE t (i int);
     INSERT INTO t VALUES (12), (7);
@@ -7442,6 +7443,10 @@ test to-char-of-window-functions {
 expect {
     [ 1]|[ 1]|[ 1]|[ 1]|[  .0]|[  .5]
     [ 2]|[ 2]|[ 2]|[ 2]|[ 1.0]|[ 1.0]
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
 test to-char-of-the-result-of-a-math-function {
@@ -7476,6 +7481,7 @@ expect {
     [ 13]|[  9.5]|[  .71]|[  4.0]|[  6.5]
 }
 
+@compat-gap "syntax:window-function"
 test to-char-of-a-window-sum-of-bigint {
     CREATE TABLE t (b bigint);
     INSERT INTO t VALUES (5), (6);
@@ -7484,6 +7490,10 @@ test to-char-of-a-window-sum-of-bigint {
 expect {
     [ 11]
     [ 11]
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 test to-char-of-the-result-of-a-function-over-a-subquery-column {

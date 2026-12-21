@@ -237,10 +237,6 @@ test oid-column-refuses-a-decimal-number {
 expect error {
     column "o" is of type oid but expression is of type numeric
 }
-@sqlstate 42804
-expect @tursopg error {
-    a value of type numeric cannot be assigned to type oid
-}
 
 test oid-column-update-refuses-letters {
     CREATE TABLE t (o oid);

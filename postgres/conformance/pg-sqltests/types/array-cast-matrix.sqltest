@@ -7748,15 +7748,12 @@ test lit-int4-explicit-char {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:array constructor -> int2vector"
 test lit-int4-explicit-int2vector {
     SELECT ((ARRAY[1,2])::int2vector)::text;
 }
 expect {
     1 2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test lit-int4-explicit-mood {
     CREATE TYPE mood AS ENUM ('a', 'b');
@@ -7939,14 +7936,11 @@ test lit-text-explicit-char {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:array constructor -> int2vector"
 test lit-text-explicit-int2vector {
     SELECT ((ARRAY['a','b'])::int2vector)::text;
 }
 @sqlstate 22P02
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 test lit-text-explicit-mood {
     CREATE TYPE mood AS ENUM ('a', 'b');
@@ -8125,15 +8119,12 @@ test lit-num-text-explicit-char {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:array constructor -> int2vector"
 test lit-num-text-explicit-int2vector {
     SELECT ((ARRAY['1','2'])::int2vector)::text;
 }
 expect {
     1 2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test lit-num-text-explicit-mood {
     CREATE TYPE mood AS ENUM ('a', 'b');

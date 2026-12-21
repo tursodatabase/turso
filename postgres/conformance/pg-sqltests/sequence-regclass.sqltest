@@ -48,3 +48,33 @@ test drop-sequence-is-refused-while-a-regclass-cast-default-uses-it {
 expect error {
     cannot drop sequence cast_drop_seq because other objects depend on it
 }
+
+test drop-sequence-is-refused-while-a-qualified-nextval-default-uses-it {
+    CREATE SEQUENCE qualified_drop_seq;
+    CREATE TABLE qualified_drop (id bigint DEFAULT pg_catalog.nextval('qualified_drop_seq'));
+    DROP SEQUENCE qualified_drop_seq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop sequence qualified_drop_seq because other objects depend on it
+}
+
+test drop-table-is-refused-while-a-regclass-default-names-it {
+    CREATE TABLE named_by_default (z int);
+    CREATE TABLE names_a_table (a int, b regclass DEFAULT 'named_by_default'::regclass);
+    DROP TABLE named_by_default;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table named_by_default because other objects depend on it
+}
+
+test drop-of-a-table-and-the-table-whose-regclass-default-names-it {
+    CREATE TABLE named_by_default (z int);
+    CREATE TABLE names_a_table (b regclass DEFAULT 'named_by_default'::regclass);
+    DROP TABLE names_a_table, named_by_default;
+    SELECT count(*) FROM pg_class WHERE relname IN ('named_by_default', 'names_a_table');
+}
+expect {
+    0
+}

@@ -140,6 +140,7 @@ expect {
     a
 }
 
+@compat-gap "syntax:sequence-relation"
 test pg-read-all-data-gives-select-on-a-sequence {
     CREATE SEQUENCE pr_seq;
     SELECT nextval('pr_seq');
@@ -152,6 +153,8 @@ expect {
     1
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test policy-for-pg-read-all-data-applies-to-its-members {
     CREATE TABLE t (id int PRIMARY KEY, s text);

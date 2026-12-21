@@ -284,3 +284,227 @@ expect {
     parent_code_key
     parent_pkey
 }
+
+# Each stored expression depends on the types, functions and relations that it uses,
+# as recordDependencyOnExpr records them. A column depends on its type, a function on
+# the types of its parameters and result, and a domain on its base type. The query leaves
+# out the TOAST table that PostgreSQL makes for t. Turso has none.
+test pg-depend-has-the-rows-of-what-stored-expressions-use {
+    CREATE TYPE e AS ENUM ('a','b');
+    CREATE DOMAIN d AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS e CHECK (VALUE <> 'b'::e);
+    CREATE FUNCTION f(x e) RETURNS d LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    CREATE TABLE u (z int);
+    CREATE SEQUENCE s;
+    CREATE TABLE t (
+      a int,
+      c d,
+      g e[],
+      df int DEFAULT f('a'::e),
+      ds bigint DEFAULT nextval('s'),
+      dr regclass DEFAULT 'u'::regclass,
+      gen int GENERATED ALWAYS AS (a * 2 + CASE WHEN 'b'::e > 'a'::e THEN 1 ELSE 0 END) STORED,
+      CONSTRAINT ck CHECK ('a'::e < 'b'::e AND a > 0)
+    );
+    CREATE INDEX ti ON t ((a::d));
+    CREATE INDEX tp ON t (a) WHERE 'a'::e < 'b'::e;
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON t USING ('a'::e < 'b'::e);
+    SELECT * FROM (SELECT d.classid::regclass::text AS catalog,
+           CASE d.classid::regclass::text
+             WHEN 'pg_class' THEN (SELECT relname FROM pg_class WHERE oid = d.objid)
+             WHEN 'pg_type' THEN (SELECT typname FROM pg_type WHERE oid = d.objid)
+             WHEN 'pg_proc' THEN (SELECT proname FROM pg_proc WHERE oid = d.objid)
+             WHEN 'pg_constraint' THEN (SELECT conname FROM pg_constraint WHERE oid = d.objid)
+             WHEN 'pg_policy' THEN (SELECT polname FROM pg_policy WHERE oid = d.objid)
+             WHEN 'pg_attrdef' THEN (SELECT a.attname FROM pg_attrdef ad JOIN pg_attribute a
+                                     ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum WHERE ad.oid = d.objid)
+           END AS object,
+           coalesce((SELECT attname FROM pg_attribute WHERE d.classid = 'pg_class'::regclass AND attrelid = d.objid AND attnum = d.objsubid), '') AS col,
+           d.refclassid::regclass::text AS refcatalog,
+           CASE d.refclassid::regclass::text
+             WHEN 'pg_class' THEN (SELECT relname FROM pg_class WHERE oid = d.refobjid)
+             WHEN 'pg_type' THEN (SELECT typname FROM pg_type WHERE oid = d.refobjid)
+             WHEN 'pg_proc' THEN (SELECT proname FROM pg_proc WHERE oid = d.refobjid)
+             WHEN 'pg_namespace' THEN (SELECT nspname FROM pg_namespace WHERE oid = d.refobjid)
+           END AS referenced,
+           coalesce((SELECT attname FROM pg_attribute WHERE d.refclassid = 'pg_class'::regclass AND attrelid = d.refobjid AND attnum = d.refobjsubid), '') AS refcol,
+           d.deptype
+    FROM pg_depend d
+    WHERE d.objid >= 16384) x
+    WHERE object NOT LIKE 'pg_toast%'
+    ORDER BY catalog, object COLLATE "C", col COLLATE "C", refcatalog, referenced COLLATE "C", refcol COLLATE "C", deptype;
+}
+expect {
+    pg_attrdef|df||pg_class|t|df|a
+    pg_attrdef|df||pg_proc|f||n
+    pg_attrdef|df||pg_type|e||n
+    pg_attrdef|dr||pg_class|t|dr|a
+    pg_attrdef|dr||pg_class|u||n
+    pg_attrdef|ds||pg_class|s||n
+    pg_attrdef|ds||pg_class|t|ds|a
+    pg_attrdef|gen||pg_class|t|a|n
+    pg_attrdef|gen||pg_class|t|gen|i
+    pg_attrdef|gen||pg_type|e||n
+    pg_class|s||pg_namespace|public||n
+    pg_class|t||pg_namespace|public||n
+    pg_class|t|c|pg_type|d||n
+    pg_class|t|g|pg_type|_e||n
+    pg_class|ti||pg_class|t||a
+    pg_class|ti||pg_class|t|a|a
+    pg_class|ti||pg_type|d||n
+    pg_class|tp||pg_class|t|a|a
+    pg_class|tp||pg_type|e||n
+    pg_class|u||pg_namespace|public||n
+    pg_constraint|ck||pg_class|t|a|a
+    pg_constraint|ck||pg_class|t|a|n
+    pg_constraint|ck||pg_type|e||n
+    pg_constraint|d2_check||pg_type|d2||a
+    pg_constraint|d2_check||pg_type|e||n
+    pg_constraint|d_check||pg_type|d||a
+    pg_policy|p||pg_class|t||a
+    pg_policy|p||pg_type|e||n
+    pg_proc|f||pg_namespace|public||n
+    pg_proc|f||pg_type|d||n
+    pg_proc|f||pg_type|e||n
+    pg_type|_d||pg_type|d||i
+    pg_type|_d2||pg_type|d2||i
+    pg_type|_e||pg_type|e||i
+    pg_type|_t||pg_type|t||i
+    pg_type|_u||pg_type|u||i
+    pg_type|d||pg_namespace|public||n
+    pg_type|d2||pg_namespace|public||n
+    pg_type|d2||pg_type|e||n
+    pg_type|e||pg_namespace|public||n
+    pg_type|t||pg_class|t||i
+    pg_type|u||pg_class|u||i
+}
+
+# PostgreSQL records the columns of the keys and of the predicate of an index each in
+# a list of its own, so a column of both has two rows.
+test pg-depend-has-the-rows-of-the-columns-that-indexes-and-policies-use {
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX tp ON t (a) WHERE b > 0;
+    CREATE INDEX tq ON t (a) WHERE a > 0;
+    CREATE INDEX tr ON t ((a + b));
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON t USING (b > 0);
+    CREATE POLICY p2 ON t FOR INSERT WITH CHECK (a > 0);
+    SELECT * FROM (SELECT d.classid::regclass::text AS catalog,
+           CASE d.classid::regclass::text
+             WHEN 'pg_class' THEN (SELECT relname FROM pg_class WHERE oid = d.objid)
+             WHEN 'pg_type' THEN (SELECT typname FROM pg_type WHERE oid = d.objid)
+             WHEN 'pg_proc' THEN (SELECT proname FROM pg_proc WHERE oid = d.objid)
+             WHEN 'pg_constraint' THEN (SELECT conname FROM pg_constraint WHERE oid = d.objid)
+             WHEN 'pg_policy' THEN (SELECT polname FROM pg_policy WHERE oid = d.objid)
+             WHEN 'pg_attrdef' THEN (SELECT a.attname FROM pg_attrdef ad JOIN pg_attribute a
+                                     ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum WHERE ad.oid = d.objid)
+           END AS object,
+           coalesce((SELECT attname FROM pg_attribute WHERE d.classid = 'pg_class'::regclass AND attrelid = d.objid AND attnum = d.objsubid), '') AS col,
+           d.refclassid::regclass::text AS refcatalog,
+           CASE d.refclassid::regclass::text
+             WHEN 'pg_class' THEN (SELECT relname FROM pg_class WHERE oid = d.refobjid)
+             WHEN 'pg_type' THEN (SELECT typname FROM pg_type WHERE oid = d.refobjid)
+             WHEN 'pg_proc' THEN (SELECT proname FROM pg_proc WHERE oid = d.refobjid)
+             WHEN 'pg_namespace' THEN (SELECT nspname FROM pg_namespace WHERE oid = d.refobjid)
+           END AS referenced,
+           coalesce((SELECT attname FROM pg_attribute WHERE d.refclassid = 'pg_class'::regclass AND attrelid = d.refobjid AND attnum = d.refobjsubid), '') AS refcol,
+           d.deptype
+    FROM pg_depend d
+    WHERE d.objid >= 16384) x
+    ORDER BY catalog, object COLLATE "C", col COLLATE "C", refcatalog, referenced COLLATE "C", refcol COLLATE "C", deptype;
+}
+expect {
+    pg_class|t||pg_namespace|public||n
+    pg_class|tp||pg_class|t|a|a
+    pg_class|tp||pg_class|t|b|a
+    pg_class|tq||pg_class|t|a|a
+    pg_class|tq||pg_class|t|a|a
+    pg_class|tr||pg_class|t||a
+    pg_class|tr||pg_class|t|a|a
+    pg_class|tr||pg_class|t|b|a
+    pg_policy|p||pg_class|t||a
+    pg_policy|p||pg_class|t|b|n
+    pg_policy|p2||pg_class|t||a
+    pg_policy|p2||pg_class|t|a|n
+    pg_type|_t||pg_type|t||i
+    pg_type|t||pg_class|t||i
+}
+
+# The column names make the rows independent of the column numbers, which tursopg
+# changes when it drops a column.
+test pg-depend-follows-the-statements-that-change-or-drop-objects {
+    CREATE TYPE e AS ENUM ('a','b');
+    CREATE TYPE e2 AS ENUM ('x','y');
+    CREATE TYPE e3 AS ENUM ('p');
+    CREATE DOMAIN d AS int;
+    CREATE FUNCTION f(x e) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    CREATE FUNCTION g(x e2) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    CREATE TABLE t (a int, b e, c int DEFAULT f('a'::e), z e2, w int, q e3 DEFAULT 'p'::e3);
+    ALTER TABLE t ADD COLUMN m e2 DEFAULT 'x'::e2;
+    ALTER TABLE t ADD CONSTRAINT ck CHECK (b < 'b'::e);
+    CREATE INDEX ti ON t ((a::d));
+    CREATE INDEX tj ON t ((w::d));
+    DROP INDEX tj;
+    ALTER TABLE t DROP COLUMN z;
+    CREATE OR REPLACE FUNCTION f(x e) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2';
+    DROP FUNCTION g(e2);
+    CREATE TABLE t2 (a e);
+    DROP TABLE t2;
+    CREATE TYPE e4 AS ENUM ('r');
+    DROP TYPE e4;
+    SELECT * FROM (SELECT d.classid::regclass::text AS catalog,
+           CASE d.classid::regclass::text
+             WHEN 'pg_class' THEN (SELECT relname FROM pg_class WHERE oid = d.objid)
+             WHEN 'pg_type' THEN (SELECT typname FROM pg_type WHERE oid = d.objid)
+             WHEN 'pg_proc' THEN (SELECT proname FROM pg_proc WHERE oid = d.objid)
+             WHEN 'pg_constraint' THEN (SELECT conname FROM pg_constraint WHERE oid = d.objid)
+             WHEN 'pg_policy' THEN (SELECT polname FROM pg_policy WHERE oid = d.objid)
+             WHEN 'pg_attrdef' THEN (SELECT a.attname FROM pg_attrdef ad JOIN pg_attribute a
+                                     ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum WHERE ad.oid = d.objid)
+           END AS object,
+           coalesce((SELECT attname FROM pg_attribute WHERE d.classid = 'pg_class'::regclass AND attrelid = d.objid AND attnum = d.objsubid), '') AS col,
+           d.refclassid::regclass::text AS refcatalog,
+           CASE d.refclassid::regclass::text
+             WHEN 'pg_class' THEN (SELECT relname FROM pg_class WHERE oid = d.refobjid)
+             WHEN 'pg_type' THEN (SELECT typname FROM pg_type WHERE oid = d.refobjid)
+             WHEN 'pg_proc' THEN (SELECT proname FROM pg_proc WHERE oid = d.refobjid)
+             WHEN 'pg_namespace' THEN (SELECT nspname FROM pg_namespace WHERE oid = d.refobjid)
+           END AS referenced,
+           coalesce((SELECT attname FROM pg_attribute WHERE d.refclassid = 'pg_class'::regclass AND attrelid = d.refobjid AND attnum = d.refobjsubid), '') AS refcol,
+           d.deptype
+    FROM pg_depend d
+    WHERE d.objid >= 16384) x
+    ORDER BY catalog, object COLLATE "C", col COLLATE "C", refcatalog, referenced COLLATE "C", refcol COLLATE "C", deptype;
+}
+expect {
+    pg_attrdef|c||pg_class|t|c|a
+    pg_attrdef|c||pg_proc|f||n
+    pg_attrdef|c||pg_type|e||n
+    pg_attrdef|m||pg_class|t|m|a
+    pg_attrdef|m||pg_type|e2||n
+    pg_attrdef|q||pg_class|t|q|a
+    pg_attrdef|q||pg_type|e3||n
+    pg_class|t||pg_namespace|public||n
+    pg_class|t|b|pg_type|e||n
+    pg_class|t|m|pg_type|e2||n
+    pg_class|t|q|pg_type|e3||n
+    pg_class|ti||pg_class|t||a
+    pg_class|ti||pg_class|t|a|a
+    pg_class|ti||pg_type|d||n
+    pg_constraint|ck||pg_class|t|b|a
+    pg_constraint|ck||pg_class|t|b|n
+    pg_constraint|ck||pg_type|e||n
+    pg_proc|f||pg_namespace|public||n
+    pg_proc|f||pg_type|e||n
+    pg_type|_d||pg_type|d||i
+    pg_type|_e||pg_type|e||i
+    pg_type|_e2||pg_type|e2||i
+    pg_type|_e3||pg_type|e3||i
+    pg_type|_t||pg_type|t||i
+    pg_type|d||pg_namespace|public||n
+    pg_type|e||pg_namespace|public||n
+    pg_type|e2||pg_namespace|public||n
+    pg_type|e3||pg_namespace|public||n
+    pg_type|t||pg_class|t||i
+}

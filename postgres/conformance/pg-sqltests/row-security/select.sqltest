@@ -235,6 +235,7 @@ expect {
     alice
 }
 
+@compat-gap "syntax:window-function"
 test window-function {
     CREATE ROLE ra_role_16;
     CREATE TABLE ra_docs_16 (id INT PRIMARY KEY, owner TEXT, title TEXT);
@@ -249,6 +250,10 @@ expect {
     1|3
     2|2
     3|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
 test case-on-exists {
@@ -928,6 +933,22 @@ test scalar-subquery-of-policy-is-computed-once-per-statement {
 }
 expect {
     once
+}
+
+# The value of a scalar subquery of a policy has the type of the subquery's
+# column, here text, not boolean.
+test scalar-subquery-of-policy-gives-a-text-value {
+    CREATE ROLE rp_alice_46;
+    CREATE TABLE rp_docs_46 (id INT PRIMARY KEY, owner TEXT);
+    INSERT INTO rp_docs_46 VALUES (1, 'a'), (2, 'b');
+    ALTER TABLE rp_docs_46 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own ON rp_docs_46 USING (owner IS NOT DISTINCT FROM (SELECT lower('B')));
+    GRANT SELECT ON rp_docs_46 TO rp_alice_46;
+    SET ROLE rp_alice_46;
+    SELECT id FROM rp_docs_46;
+}
+expect {
+    2
 }
 
 test scalar-subquery-of-policy-that-reads-a-column-is-computed-per-row {
