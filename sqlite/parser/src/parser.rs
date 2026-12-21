@@ -5,18 +5,18 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use turso_ast::error::Error;
 use turso_ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, AlterTypeBody, As, Cmd, ColumnConstraint,
-    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
-    CreateTypeBody, CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel,
-    EnumPosition, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause, FrameExclude,
-    FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed, IndexedColumn,
-    InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType, JoinedSelectTable,
-    LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint, NamedTableConstraint,
-    NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName,
-    RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable,
-    Set, SortOrder, SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd,
-    TriggerEvent, TriggerTime, Type, TypeField, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
-    UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
+    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
+    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateVirtualTable,
+    DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause,
+    FrameExclude, FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed,
+    IndexedColumn, InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType,
+    JoinedSelectTable, LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint,
+    NamedTableConstraint, NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody,
+    PragmaValue, QualifiedName, RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody,
+    SelectDistinctness, SelectTable, Set, SortOrder, SortedColumn, Stmt, TableConstraint,
+    TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type, TypeSize,
+    UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
+    MAX_ARRAY_DIMENSIONS,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -1159,10 +1159,24 @@ impl<'a> Parser<'a> {
             TK_ID if first_tok.to_utf8().eq_ignore_ascii_case("SEQUENCE") => {
                 self.parse_create_sequence()
             }
-            _ => Err(Error::ParseError(format!(
-                "unexpected token: {}",
-                first_tok.to_utf8()
-            )))?,
+            _ => {
+                let token = first_tok.clone();
+                Err(unexpected_token_error(
+                    &token,
+                    self.offset(),
+                    &[
+                        TK_TEMP,
+                        TK_TABLE,
+                        TK_VIRTUAL,
+                        TK_VIEW,
+                        TK_INDEX,
+                        TK_UNIQUE,
+                        TK_TRIGGER,
+                        TK_MATERIALIZED,
+                        TK_ID,
+                    ],
+                ))
+            }
         }
     }
 
@@ -1318,40 +1332,10 @@ impl<'a> Parser<'a> {
     /// Like SQLite, the type name keeps the source text from its first word to
     /// its last one, comments and quotes included: both affect the affinity.
     fn parse_type(&mut self) -> Result<Option<Type>> {
-        let Some(token_type) = self.peek()?.map(|tok| tok.token_type) else {
-            return Ok(None);
-        };
+        // The peek moves the offset past the white space before the type name.
+        self.peek()?;
         let start = self.offset();
-        let is_struct_or_union =
-            |word: &str| word.eq_ignore_ascii_case("STRUCT") || word.eq_ignore_ascii_case("UNION");
-        let first_word_is_struct_or_union = match token_type.fallback_id_if_ok() {
-            TK_ID | TK_STRING => {
-                let tok = eat_assert!(self, TK_ID, TK_STRING);
-                is_struct_or_union(from_bytes_as_str(tok.as_bytes()))
-            }
-            TK_LBRACKET if !self.peeked_empty_brackets() => {
-                is_struct_or_union(self.parse_bracket_quoted_name()?.as_str())
-            }
-            _ => return Ok(None),
-        };
-        let mut end = self.offset();
-
-        // Inline STRUCT/UNION types (e.g. `col STRUCT(x INT)`) are only valid
-        // inside CREATE TYPE field lists (tracked by type_nesting_depth > 0).
-        // In column definitions and CAST expressions, reject them.
-        if first_word_is_struct_or_union && self.peek()?.is_some_and(|t| t.token_type == TK_LP) {
-            if self.type_nesting_depth == 0 {
-                return Err(Error::ParseError(
-                    "inline STRUCT/UNION column types are not supported; \
-                     use CREATE TYPE to define a named type first, then use the type name in the column definition".to_owned(),
-                ));
-            }
-            // Inside a CREATE TYPE field list — consume the field list but
-            // store only the bare type name. The nested fields are validated
-            // during schema loading (from_create_type), not here.
-            let _fields = self.parse_type_field_list()?;
-        }
-
+        let mut end = start;
         while let Some(tok) = self.peek()? {
             match tok.token_type.fallback_id_if_ok() {
                 TK_ID | TK_STRING => {
@@ -1363,6 +1347,9 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
             end = self.offset();
+        }
+        if end == start {
+            return Ok(None);
         }
         let type_name = from_bytes(&self.lexer.input[start..end]);
 
@@ -1443,7 +1430,7 @@ impl<'a> Parser<'a> {
             TK_NOT => Ok(Some(3)), // NOT is 3 because of binary operator
             TK_EQ | TK_NE | TK_IS | TK_BETWEEN | TK_IN | TK_MATCH | TK_LIKE_KW | TK_ISNULL
             | TK_NOTNULL => Ok(Some(3)),
-            TK_LT | TK_GT | TK_LE | TK_GE | TK_ARRAY_CONTAINS | TK_ARRAY_OVERLAP => Ok(Some(4)),
+            TK_LT | TK_GT | TK_LE | TK_GE => Ok(Some(4)),
             TK_ESCAPE => Ok(None), // ESCAPE will be consumed after parsing MATCH|LIKE_KW
             TK_BITAND | TK_BITOR | TK_LSHIFT | TK_RSHIFT => Ok(Some(6)),
             TK_PLUS | TK_MINUS => Ok(Some(7)),
@@ -2203,8 +2190,7 @@ impl<'a> Parser<'a> {
                 TK_IS => self.parse_is_expr(result, pre)?,
                 TK_BETWEEN => self.parse_between_expr(result, not, pre)?,
                 TK_IN => {
-                    let (in_expr, in_expr_is_leaf) =
-                        self.with_domain_default_rule_off(|p| p.parse_in_expr(result, not))?;
+                    let (in_expr, in_expr_is_leaf) = self.parse_in_expr(result, not)?;
                     leaf = in_expr_is_leaf;
                     in_expr
                 }
@@ -2231,30 +2217,11 @@ impl<'a> Parser<'a> {
                 TK_COLLATE => Box::new(Expr::Collate(result, self.parse_collate()?.unwrap())),
                 tt @ (TK_OR | TK_AND | TK_EQ | TK_NE | TK_LT | TK_GT | TK_LE | TK_GE
                 | TK_BITAND | TK_BITOR | TK_LSHIFT | TK_RSHIFT | TK_PLUS | TK_MINUS
-                | TK_STAR | TK_SLASH | TK_REM | TK_ARRAY_CONTAINS | TK_ARRAY_OVERLAP
-                | TK_CONCAT) => {
+                | TK_STAR | TK_SLASH | TK_REM | TK_CONCAT) => {
                     eat_assert!(
-                        self,
-                        TK_OR,
-                        TK_AND,
-                        TK_EQ,
-                        TK_NE,
-                        TK_LT,
-                        TK_GT,
-                        TK_LE,
-                        TK_GE,
-                        TK_BITAND,
-                        TK_BITOR,
-                        TK_LSHIFT,
-                        TK_RSHIFT,
-                        TK_PLUS,
-                        TK_MINUS,
-                        TK_STAR,
-                        TK_SLASH,
-                        TK_REM,
-                        TK_ARRAY_CONTAINS,
-                        TK_ARRAY_OVERLAP,
-                        TK_CONCAT,
+                        self, TK_OR, TK_AND, TK_EQ, TK_NE, TK_LT, TK_GT, TK_LE, TK_GE, TK_BITAND,
+                        TK_BITOR, TK_LSHIFT, TK_RSHIFT, TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH,
+                        TK_REM, TK_CONCAT,
                     );
                     Box::new(Expr::Binary(
                         result,
@@ -3025,6 +2992,7 @@ impl<'a> Parser<'a> {
             select,
             alias,
             lateral,
+            set_operation_input: false,
         }))
     }
 
@@ -4660,37 +4628,11 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let name = self.parse_nm()?;
-                // Check for array subscript: col[n] = value
-                // Desugar SET col[n] = val → SET col = array_set_element(col, n, val)
-                if self.peek()?.is_some_and(|t| t.token_type == TK_LBRACKET) {
-                    eat_assert!(self, TK_LBRACKET);
-                    let idx_expr = self.parse_expr(0)?;
-                    eat_expect!(self, TK_RBRACKET);
-                    eat_expect!(self, TK_EQ);
-                    let val_expr = self.parse_expr(0)?;
-                    let col_ref = Box::new(Expr::Id(name.clone()));
-                    Ok(Set {
-                        col_names: vec![name],
-                        expr: Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(b"array_set_element"),
-                            distinctness: None,
-                            args: vec![col_ref, idx_expr, val_expr],
-                            order_by: vec![],
-                            within_group: vec![],
-                            filter_over: FunctionTail {
-                                filter_clause: None,
-                                over_clause: None,
-                            },
-                            schema_expr: Default::default(),
-                        }),
-                    })
-                } else {
-                    eat_expect!(self, TK_EQ);
-                    Ok(Set {
-                        col_names: vec![name],
-                        expr: self.parse_expr(0)?,
-                    })
-                }
+                eat_expect!(self, TK_EQ);
+                Ok(Set {
+                    col_names: vec![name],
+                    expr: self.parse_expr(0)?,
+                })
             }
         }
     }
@@ -5096,7 +5038,7 @@ impl<'a> Parser<'a> {
 
     fn parse_drop_stmt(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_DROP);
-        let tok = peek_expect!(self, TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_TYPE, TK_ID);
+        let tok = peek_expect!(self, TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_ID);
 
         match tok.token_type {
             TK_TABLE => {
@@ -5144,10 +5086,14 @@ impl<'a> Parser<'a> {
                     seq_name,
                 })
             }
-            _ => Err(Error::ParseError(format!(
-                "unexpected token: {}",
-                tok.to_utf8()
-            )))?,
+            _ => {
+                let token = tok.clone();
+                Err(unexpected_token_error(
+                    &token,
+                    self.offset(),
+                    &[TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_ID],
+                ))
+            }
         }
     }
 
@@ -9515,6 +9461,7 @@ mod tests {
                                     },
                                     alias: None,
                                     lateral: false,
+                                    set_operation_input: false,
                                 }),
                                 joins: vec![]
                             }),
@@ -10259,6 +10206,7 @@ mod tests {
                                             },
                                             alias: None,
                                             lateral: false,
+                                            set_operation_input: false,
                                         }),
                                         constraint: None,
                                     }

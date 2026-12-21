@@ -11,20 +11,16 @@ use std::sync::Arc;
 use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, CompoundOrderByTerms, Dependent, DialectTyper,
-    DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
-    FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog,
-    TypeRef, Visibility,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
+    Dependent, DialectTyper, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
+    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
 };
-use turso_core::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
-};
+use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::{
-    Connection, Dialect, DialectChecks, DialectTyping, Func, LimboError, NamespaceId, OpenOptions,
-    Register, Result, ScalarFunc, Value,
+    Connection, Dialect, DialectChecks, Func, LimboError, NamespaceId, OpenOptions, Register,
+    Result, ScalarFunc, Value,
 };
 use turso_parser::parser::Parser;
 
@@ -101,10 +97,7 @@ impl Dialect for SqliteDialect {
         self
     }
 
-    fn typing(&self) -> &dyn DialectTyping {
-        self
-    }
-
+    // SQLite types expressions during code generation, with the engine's rules.
     fn typer<'a>(&'a self, _schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         None
     }
@@ -113,7 +106,7 @@ impl Dialect for SqliteDialect {
         error.into_sqlite_error()
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(&self, _schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
         reject_postgres_table_sql(sql)?;
         BTreeTable::from_stored_sql(self, sql, root_page, false)
     }
@@ -140,21 +133,67 @@ impl Dialect for SqliteDialect {
     fn qualify_calls_in_ddl(
         &self,
         _statement: &str,
-        _calls: &[turso_core::dialect::CallQualifier],
+        _calls: &[turso_core::dialect::WrittenCall],
+        _typer: &dyn DialectTyper,
     ) -> Result<String> {
-        unreachable!("the typer of this dialect gives no schema for a function")
+        unreachable!("a dialect without a typer records no calls")
     }
 
     fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
-    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
+    // Every stored table is engine text.
+    fn rewrite_stored_table_sql(
+        &self,
+        _sql: &str,
+        _change: &turso_core::dialect::TableChange<'_>,
+    ) -> Result<turso_core::dialect::StoredRewrite> {
+        Ok(turso_core::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn format_index_sql(
+        &self,
+        _index: &turso_core::dialect::CreateIndex<'_>,
+        engine_sql: String,
+        _idx_name: &ast::Name,
+        _tbl_name: &ast::Name,
+    ) -> Result<String> {
+        Ok(engine_sql)
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        turso_core::dialect::parse_statement(self, sql)
+    }
+
+    // Every stored index is engine text.
+    fn rewrite_stored_index_sql(
+        &self,
+        _sql: &str,
+        _change: &turso_core::dialect::TableChange<'_>,
+    ) -> Result<turso_core::dialect::StoredRewrite> {
+        Ok(turso_core::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn schema_state_tables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn apply_schema_state_rows(
+        &self,
+        _schema: &mut Schema,
+        rows: &[turso_core::dialect::SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.is_empty(), "the SQLite dialect has no state table");
+        Ok(())
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
+    }
+
+    fn engine_table_modules(&self) -> turso_core::dialect::EngineTableModules {
+        turso_core::dialect::EngineTableModules::All
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -196,6 +235,22 @@ impl Dialect for SqliteDialect {
 
     fn binds_names_at_create(&self) -> bool {
         false
+    }
+
+    fn stored_expression_bind_failure(
+        &self,
+        _cause: &LimboError,
+        malformed: LimboError,
+    ) -> LimboError {
+        malformed
+    }
+
+    fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
+        refusal.sqlite_error()
+    }
+
+    fn row_id_names(&self) -> &'static [&'static str] {
+        &turso_core::dialect::ROWID_STRS
     }
 
     fn relation_name_in_messages(
@@ -374,11 +429,12 @@ impl Dialect for SqliteDialect {
         true
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
-        false
+    fn update_clause_order(&self) -> [turso_core::dialect::UpdateClause; 3] {
+        use turso_core::dialect::UpdateClause::*;
+        [Set, Returning, Where]
     }
 
-    fn distinct_order_by_must_be_result_column(&self) -> bool {
+    fn having_makes_query_grouped(&self) -> bool {
         false
     }
 
@@ -446,25 +502,22 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    /// SQLite accepts a foreign key whatever the types of its columns and of
-    /// the columns that it references are.
-    fn check_foreign_key_column_types(
+    fn check_drop_of_used_relation(
         &self,
-        _schema: &Schema,
-        _fk: &ForeignKey,
-        _child: &BTreeTable,
-        _parent: &BTreeTable,
+        _connection: &Connection,
+        _namespace: turso_core::NamespaceRef,
+        _dropped: turso_core::dialect::DroppedRelation<'_>,
+        sequence_uses: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        Ok(())
+        sequence_uses()
     }
 
-    fn check_condition_type(
+    /// User tables are in the root namespace, and a statement may read the schema table.
+    fn check_names_stored_root_table(
         &self,
-        _construct: &str,
-        _condition: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _domain: &dyn Fn() -> Option<String>,
-        _condition_type: &TypeRef,
+        _namespace: Option<&str>,
+        _table: &str,
+        _is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()> {
         Ok(())
     }
@@ -477,8 +530,10 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
-        Ok(())
+    fn check_qualified_name_in_schema_expression(&self, place: &str) -> Result<()> {
+        Err(LimboError::ParseError(format!(
+            "the \".\" operator prohibited in {place}"
+        )))
     }
 
     fn check_update_from_returning(
@@ -520,6 +575,17 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_distinct_order_by(
+        &self,
+        _terms_are_result_columns: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     // Core already refuses a non-deterministic function in a schema expression, as SQLite does:
     // `CREATE INDEX i ON t (random())`.
     fn check_schema_expression_is_immutable(
@@ -530,9 +596,12 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_array_column_type(&self) -> Result<()> {
-        Err(LimboError::ParseError(
-            "Array column types are not supported in SQLite mode".to_string(),
-        ))
+    fn check_column_type(
+        &self,
+        column: &ast::ColumnDefinition,
+        table_name: &str,
+        is_strict: bool,
+    ) -> Result<()> {
+        turso_core::dialect::sqlite_column_type_check(column, table_name, is_strict)
     }
 }
