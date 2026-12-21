@@ -40,7 +40,7 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex,
-    PgInitPrivs, PgNamespace, PgPolicy, PgSequence, PgType,
+    PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgSequence, PgType,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1838,8 +1838,8 @@ macro_rules! builtin_catalogs {
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
             // pg_class, pg_constraint, pg_depend, pg_description, pg_enum,
-            // pg_index, pg_init_privs, pg_namespace, pg_policy, pg_sequence
-            // and pg_type.
+            // pg_index, pg_init_privs, pg_namespace, pg_parameter_acl,
+            // pg_policy, pg_sequence and pg_type.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1850,6 +1850,7 @@ macro_rules! builtin_catalogs {
             (PgIndex::OID as i64, PgIndex::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (PgParameterAcl::OID as i64, PgParameterAcl::NAME, RelationKind::Table, true),
             (PgPolicy::OID as i64, PgPolicy::NAME, RelationKind::Table, false),
             (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
             // register_catalog_modules registers these, which have no rows
