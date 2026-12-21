@@ -1104,14 +1104,16 @@ impl Page {
         }
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn get(&self) -> &mut PageInner {
+    pub fn get_mut(&mut self) -> &mut PageInner {
         unsafe { &mut *self.inner.get() }
     }
 
-    /// Returns a mutable reference to PageInner for accessing page contents.
+    pub fn get(&self) -> &PageInner {
+        unsafe { &*self.inner.get() }
+    }
+
     /// Panics if the page buffer is not loaded.
-    pub fn get_contents(&self) -> &mut PageInner {
+    pub fn get_contents(&self) -> &PageInner {
         let inner = self.get();
         turso_debug_assert!(
             inner.buffer().is_some(),
@@ -1119,6 +1121,42 @@ impl Page {
             { "page_id": inner.id() }
         );
         inner
+    }
+
+    /// # Safety
+    ///
+    /// Satisfies all safety requirements of [`Self::get_unchecked`] (exclusive
+    /// access to `PageInner` for the returned lifetime with no concurrent
+    /// references or raw-pointer aliases), and additionally requires the page's
+    /// buffer to be loaded (`buffer().is_some()`), panics otherwise.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) unsafe fn get_contents_unchecked(&self) -> &mut PageInner {
+        let inner = unsafe { self.get_unchecked() };
+        turso_debug_assert!(
+            inner.buffer().is_some(),
+            "page buffer not loaded",
+            { "page_id": inner.id() }
+        );
+        inner
+    }
+
+    /// # Safety
+    ///
+    /// The caller must have exclusive access to this page's `PageInner` for
+    /// the lifetime of the returned `&mut`: no other `&PageInner`,
+    /// `&mut PageInner`, or raw pointer to these bytes may be read or written
+    /// on any thread or task during that time.
+    ///
+    /// `Page` is shared via `Arc<Page>`, so the type system cannot enforce
+    /// this through a `&self` receiver. Satisfying it usually means holding a
+    /// lock or exclusive cache ownership that excludes every other reader and
+    /// writer of this page for the duration.
+    ///
+    /// Prefer [`get_mut`] when you have `&mut Page` — it provides this
+    /// guarantee structurally.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) unsafe fn get_unchecked(&self) -> &mut PageInner {
+        unsafe { &mut *self.inner.get() }
     }
 
     #[inline]
@@ -3344,7 +3382,7 @@ impl Pager {
 
         let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
         {
-            let inner = page.get();
+            let inner = unsafe { page.get_unchecked() };
             inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
         }
 
@@ -5963,7 +6001,7 @@ impl Pager {
                         }
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
-                    page.get().clear_overflow_cells();
+                    unsafe { page.get_unchecked().clear_overflow_cells() };
                     header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();
@@ -6674,7 +6712,7 @@ pub(super) fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> 
 fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
     let page = Arc::new(Page::new(page_id));
     {
-        let inner = page.get();
+        let inner = unsafe { page.get_unchecked() };
         inner.set_buffer(Arc::new(buffer));
         page.set_loaded();
         page.clear_wal_tag();
@@ -6700,7 +6738,7 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
     let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
 
     {
-        let inner = page.get();
+        let inner = unsafe { page.get_unchecked() };
         inner.set_buffer(Arc::new(Buffer::new_temporary(
             default_header.page_size.get() as usize,
         )));
@@ -7065,7 +7103,7 @@ mod tests {
 
     #[test]
     fn page_id_changes_keep_header_access_at_the_correct_offset() {
-        let mut page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
+        let page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
         for id in [1, 2, 1, 0, usize::MAX] {
             page.set_id(id);
             assert_eq!(page.id(), id);
