@@ -62,7 +62,8 @@ use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgIndex, PgInitPrivs,
     PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel,
-    PgSequence, PgStatisticExt, PgSubscription, PgTrigger, PgType, RowObject, RowSink,
+    PgSequence, PgStatisticExt, PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject,
+    RowSink,
 };
 
 use crate::casts::CastType;
@@ -88,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 22]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 23]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -237,6 +238,16 @@ static CATALOG_TABLES: LazyLock<[Catalog; 22]> = LazyLock::new(|| {
         // implicit casts of pg_cast from int4 and int8 to oid, applied to
         // each operand of a comparison, replace this.
         Catalog::of::<PgTrigger>(),
+        // No statement writes it yet: CREATE USER MAPPING is not supported.
+        // FIXME(pg-search-path): the name alone makes a relation this
+        // catalog. PostgreSQL finds a relation through the schema that the
+        // statement names, or else through search_path. A write of a user
+        // table public.pg_user_mapping is thus refused as a write of the
+        // catalog, and the name without a schema is the catalog also when
+        // search_path has public before pg_catalog. A lookup of the name
+        // in pg_class by the schemas of search_path would replace the
+        // list of names of is_catalog_table_name.
+        Catalog::of::<PgUserMapping>(),
     ]
 });
 

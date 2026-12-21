@@ -98,7 +98,7 @@ The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
 `pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info` and
 `pg_get_sequence_data` (only as a function in FROM). Present but
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
-`pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
+`pg_foreign_table`, `pg_user_mapping`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
 `pg_attribute`, `pg_proc` and `pg_database` have the columns of PostgreSQL 18, in its order.
 `pg_namespace` lists `pg_toast`, but `CREATE TYPE pg_toast.e AS ENUM ('a')` fails with
@@ -107,7 +107,7 @@ always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `tableoid`. The stored table has the name, the columns and the indexes of
 PostgreSQL's `pg_class`, and it holds the rows of the user relations. A read
 adds built-in rows from the running binary. The binary has the 415 rows of a
-new PostgreSQL 18 database, and a read shows the 57 rows of the relations
+new PostgreSQL 18 database, and a read shows the 58 rows of the relations
 that tursopg serves: the implemented catalogs and views, and the catalogs
 that are present but always empty. The other rows are hidden: the indexes of
 the catalogs, the relations of `pg_toast` and `information_schema`, and the
