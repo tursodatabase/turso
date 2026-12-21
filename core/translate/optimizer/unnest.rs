@@ -137,9 +137,9 @@ use crate::sync::Arc;
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        as_binary_components, as_comparison, expr_is_nondeterministic,
-        expr_references_any_subquery, expr_references_subquery_id, expr_type::TypeEnv,
-        expression_can_fail_on_input, get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
+        as_binary_components, as_comparison, as_typed_operator, expr_is_nondeterministic,
+        expr_references_any_subquery, expr_references_subquery_id, expression_can_fail_on_input,
+        get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
@@ -543,11 +543,11 @@ fn try_rewrite_in(
     if inner_plan.result_columns.len() != 1
         || expression_can_fail_on_input(
             &left,
-            &TypeEnv::new(Some(&plan.table_references), resolver),
+            &super::ExprContext::new(Some(&plan.table_references), resolver),
         )
         || expression_can_fail_on_input(
             &right,
-            &TypeEnv::new(Some(&inner_plan.table_references), resolver),
+            &super::ExprContext::new(Some(&inner_plan.table_references), resolver),
         )
     {
         return Ok(false);
@@ -1384,7 +1384,7 @@ fn aggregate_can_run_for_unused_rows(plan: &SelectPlan, resolver: &Resolver<'_>)
         .iter()
         .flat_map(|aggregate| aggregate.input_exprs());
     let filter_expressions = plan.where_clause.iter().map(|term| &term.expr);
-    let env = TypeEnv::new(Some(&plan.table_references), resolver);
+    let env = super::ExprContext::new(Some(&plan.table_references), resolver);
     !aggregate_expressions
         .chain(filter_expressions)
         .any(|expr| expression_can_fail_on_input(expr, &env))
@@ -1714,7 +1714,12 @@ fn can_rewrite_as_semi_join(
         return Ok(false);
     }
 
-    let env = TypeEnv::new(Some(&plan.table_references), resolver);
+    let env = super::ExprContext::new(Some(&plan.table_references), resolver);
+    // A semi-join stops at the first match, so it could skip a row whose term fails.
+    // FIXME(pg-sublink-pullup): this keeps a term that can fail as a subquery, such as
+    // `b.n = a.n` on numeric, whose `numeric_eq` is not leakproof. PostgreSQL pulls the EXISTS
+    // up into a join anyway (convert_EXISTS_sublink_to_join refuses only a volatile WHERE).
+    // A dialect fact that says whether a failing term blocks the rewrite would replace this.
     for term in &plan.where_clause {
         if expression_can_fail_on_input(&term.expr, &env)
             || expr_is_nondeterministic(&term.expr, resolver)?
@@ -1808,15 +1813,21 @@ fn find_in_term(where_clause: &[WhereTerm], subquery_id: TableInternalId) -> Opt
         if term.origin.is_outer_join() {
             return None;
         }
+        // FIXME(pg-opfamily): the join term of the rewrite is SQLite's `=`, so a typed IN, which
+        // compares with the typer's operator (`tests`), stays a subquery. A typed join term
+        // needs the operator's function, which the test does not have.
         let Expr::SubqueryResult {
             subquery_id: id,
             lhs: Some(left),
             not_in: false,
-            query_type: ast::SubqueryType::In { .. },
+            query_type: ast::SubqueryType::In { tests, .. },
         } = &term.expr
         else {
             return None;
         };
+        if !tests.is_empty() {
+            return None;
+        }
         (*id == subquery_id).then(|| (index, left.as_ref().clone()))
     })
 }
@@ -1851,7 +1862,11 @@ fn is_inner_outer_comparison(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> bool {
-    let Some((left, _operator, right)) = as_comparison(expr) else {
+    let operands = match as_comparison(expr) {
+        Some((left, _operator, right)) => Some((left, right)),
+        None => as_typed_operator(expr).map(|(_, left, right, _)| (left, right)),
+    };
+    let Some((left, right)) = operands else {
         return false;
     };
 

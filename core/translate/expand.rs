@@ -912,7 +912,8 @@ fn set_recursive_input_table(
     Ok(input_table_id)
 }
 
-/// The typed `left = right` condition of a JOIN USING, on the columns' common type.
+/// The typed `left = right` condition of a JOIN USING.
+/// Example: `a JOIN b USING (x)` compares `a.x = b.x`.
 pub(super) fn typed_using_equality(
     mut left: Expr,
     mut right: Expr,
@@ -933,25 +934,23 @@ pub(super) fn typed_using_equality(
             check_column_has_type(*table, *column, tables)?;
         }
     }
-    let converted = is_column(&left) && {
-        typing.unify(
-            &mut [&mut left, &mut right],
-            &[tables, tables],
-            crate::dialect::UnifyKind::JoinUsing,
-        )?;
-        is_column(&left) && is_column(&right)
-    };
-    if !converted {
-        // FIXME(pg-typer-hooks): name binding does not cast the merged USING column to the common
-        // type. Example: in `a JOIN b USING (x)` of int4 and int8, PostgreSQL's `x` is int8.
-        return Err(crate::dialect::typer::typer_gap_error(
+    // FIXME(pg-typer-hooks): name binding does not cast the merged USING column to the common
+    // type. Example: in `a JOIN b USING (x)` of int4 and int8, PostgreSQL's `x` is int8.
+    let merged_column_gap = || {
+        crate::dialect::typer::typer_gap_error(
             "a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged",
-        ));
+        )
+    };
+    if !is_column(&left) || !is_column(&right) {
+        return Err(merged_column_gap());
     }
+    // The `=` is typed before the common type, as PostgreSQL does. Example: for an int4 `x`
+    // and a text `x`, PostgreSQL fails with "operator does not exist: integer = text", and
+    // not with "JOIN/USING types integer and text cannot be matched".
     let mut equality = Expr::Unresolved(Box::new(ast::Unresolved::Operator {
         name: ast::OperatorName::unqualified("="),
-        left: Some(left),
-        right,
+        left: Some(left.clone()),
+        right: right.clone(),
     }));
     typing.type_node(&mut equality, tables)?;
     typing.finish_expr(
@@ -961,6 +960,14 @@ pub(super) fn typed_using_equality(
         },
         tables,
     )?;
+    typing.unify(
+        &mut [&mut left, &mut right],
+        &[tables, tables],
+        crate::dialect::UnifyKind::JoinUsing,
+    )?;
+    if !is_column(&left) || !is_column(&right) {
+        return Err(merged_column_gap());
+    }
     Ok(equality)
 }
 
@@ -1058,10 +1065,11 @@ fn finish_recursive_cte_binding(
 ) -> Result<Plan> {
     if initial_query.select_result_columns().len() != recursive_query.select_result_columns().len()
     {
-        crate::bail_parse_error!(
-            "SELECTs to the left and right of {} do not have the same number of result columns",
-            recursive_compound_operator
-        );
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::CompoundColumnCount {
+                operator: &recursive_compound_operator.to_string(),
+            },
+        ));
     }
     reject_aggregates_and_windows_in_recursive_query(&recursive_query)?;
     resolver.typing.unify_recursive_cte_columns(
@@ -1336,15 +1344,7 @@ fn parse_function_table(
             "a subquery in an argument of a function in FROM is not supported".to_string(),
         ));
     }
-    let shape = crate::dialect::CallSyntax {
-        star: false,
-        distinct: false,
-        ordered: false,
-        within_group: false,
-        filter: false,
-        over: false,
-    };
-    let chosen = typing.resolve_call(&mut call, shape, Some(&*table_references))?;
+    let chosen = typing.resolve_call(&mut call, Some(&*table_references))?;
     let alias_name = alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
@@ -1591,7 +1591,9 @@ fn bind_subquery_table(
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     let ast::SelectTable::Select {
-        select: subselect, ..
+        select: subselect,
+        set_operation_input,
+        ..
     } = *table
     else {
         unreachable!("the table is a subquery");
@@ -1606,14 +1608,23 @@ fn bind_subquery_table(
             connection,
         )
     } else {
-        bind_select(
-            subselect,
+        bind_select_arms(
+            subselect.body.select,
+            subselect.body.compounds,
+            subselect.with,
+            subselect.order_by,
+            subselect.limit,
             resolver,
             binder,
             table_references.outer_query_refs(),
             &from_scope.nested(),
             QueryDestination::placeholder_for_subquery(),
             connection,
+            if set_operation_input {
+                crate::dialect::ResultListUse::SetOperationInput
+            } else {
+                crate::dialect::ResultListUse::Query
+            },
         )
     }
 }
@@ -1764,10 +1775,7 @@ fn add_join_group_table(
     binder: &mut BindContext<'_>,
 ) -> Result<()> {
     let identifier = normalize_ident(resolver.schema().ident_rules(), alias.name().as_str());
-    let (columns, column_types, join_columns) =
-        parenthesized_join_output_columns(&mut subplan, resolver)?;
-    let dialect_column_types =
-        crate::translate::plan::query_dialect_column_types(&subplan, resolver)?;
+    let (columns, join_columns) = parenthesized_join_output_columns(&mut subplan, resolver)?;
     let mut joined_table = JoinedTable::new_from_clause_subquery(
         identifier.clone(),
         None,
@@ -1925,8 +1933,7 @@ fn parenthesized_join_output_columns(
         &select_plan.table_references,
     )?;
 
-    let (mut columns, column_types) =
-        query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
+    let mut columns = query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
     assert_eq!(columns.len(), join_columns.len());
     for column_index in 0..columns.len() {
         let original_name = columns[column_index].name.clone();
@@ -1956,7 +1963,7 @@ fn parenthesized_join_output_columns(
         }
         columns[column_index].name = column_name;
     }
-    Ok((columns, column_types, join_columns))
+    Ok((columns, join_columns))
 }
 
 fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetColumn {
@@ -2112,6 +2119,11 @@ fn parse_sequence_table(
     maybe_alias: Option<&As>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_reads_sequence_as_relation()?;
     roles::require_privilege(
         resolver,
         namespace,
@@ -2657,11 +2669,12 @@ fn unknown_table_error(
         );
     }
 
-    crate::bail_error!(
-        UndefinedTable,
-        "no such table: {}",
-        crate::util::table_name_for_error(qualified_name)
-    );
+    Err(resolver
+        .catalog
+        .dialect
+        .refusal_error(crate::dialect::Refusal::MissingRelation {
+            name: &crate::util::table_name_for_error(qualified_name),
+        }))
 }
 
 /// Plans one join of a FROM clause.
@@ -2871,16 +2884,8 @@ fn plan_join_constraint(
                         is_rowid_alias: right_col.is_rowid_alias(),
                     };
 
-                    if !resolver.typing.has_typer() {
-                        // USING makes one merged column with a type from both sides, so the
-                        // pair must pass the result check even where a comparison is allowed.
-                        check_comparable_results(
-                            [&left_column.expr, &right_column_expr].into_iter(),
-                            &ExprContext::new(Some(&*table_references), resolver),
-                        )?;
-                    }
-                    // USING compares the two columns, as SQLite writes `left = right`.
-                    // A typed dialect's typer replaces this with its own comparison.
+                    // USING compares the two columns as SQLite's `left = right`. A typer
+                    // replaces it with its dialect's comparison.
                     let mut expr = Expr::Binary(
                         Box::new(left_column.expr),
                         ast::Operator::Equals,

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder, TableInternalId};
+use crate::dialect::{DialectTyper, KeyRequirement};
 use crate::translate::expr_context::{ExprContext, TableMetadata};
 use crate::{
     function::{Func, ScalarFunc},
@@ -123,6 +124,9 @@ pub struct Constraint {
     /// of `x = y`. None for terms that are not collating comparisons (LIKE,
     /// MATCH and other virtual-table operators).
     pub collation: Option<CollationSeq>,
+    /// The typer chose the operator of the term, so `collation` is the order
+    /// of the column's type. See [KeyUse::typed].
+    typed: bool,
     /// Whether the constraining expression calls a volatile function, such as
     /// `random()`. A term the loop evaluates for each row then compares the
     /// column with a different value in each row.
@@ -263,25 +267,35 @@ impl Constraint {
     /// Whether this constraint can drive an index seek on its target column.
     /// Whether the term can drive a seek in a temporary index built over
     /// `columns`, whose key columns have the collation of their table column.
-    pub(super) fn can_drive_index_seek(&self, columns: &[Column]) -> bool {
+    /// - `typer`: the statement's typer, which gives the order of a typed column. A column whose
+    ///   type has equality but no order, such as xid, cannot be a key.
+    pub(super) fn can_drive_index_seek(
+        &self,
+        columns: &[Column],
+        typer: Option<&dyn DialectTyper>,
+    ) -> Result<bool> {
         if !self.usable || !self.outer_join_compatible {
-            return false;
+            return Ok(false);
         }
         let Some(pos) = self.table_col_pos else {
-            return false;
+            return Ok(false);
         };
         let col = columns.get(pos).unwrap_or_else(|| {
             unreachable!("constraint table_col_pos {pos} out of bounds for {columns:?}")
         });
-        // FIXME(pg-opfamily): typed tables, subqueries and views get no temporary index, because
-        // a column whose type has no order cannot be a key. PostgreSQL uses a hash or merge join.
-        if col.value_type().is_some() {
-            return false;
+        // A term over a typed column that the typer did not choose, as in a
+        // statement with SQLite's rules over a PostgreSQL catalog table, has
+        // no order of the column's type to build the index with.
+        if col.value_type().is_some() && !self.typed {
+            return Ok(false);
         }
-        self.collation
-            .clone()
-            .is_none_or(|collation| collation == col.collation())
-            && self.satisfies_index_affinity(col.comparison_affinity())
+        let Some(collation) = self.collation.clone() else {
+            return Ok(self.satisfies_index_affinity(col.affinity()));
+        };
+        Ok(col
+            .search_key_collation(typer)?
+            .is_some_and(|order| collation == order)
+            && self.satisfies_index_affinity(col.affinity()))
     }
 
     /// Whether an index key column can serve this term: a seek compares keys
@@ -371,41 +385,42 @@ impl TableConstraints {
     }
 }
 
+/// The collation of `column` in a temporary index. A search key compares in the order of the
+/// column ([Column::key_collation]). The other columns only keep the entries in a fixed order
+/// that no search reads, so a typed column there keeps the order of its stored values.
+pub(super) fn temporary_index_collation(
+    column: &Column,
+    is_key: bool,
+    typer: Option<&dyn DialectTyper>,
+) -> Result<CollationSeq> {
+    match column.value_type() {
+        Some(_) if !is_key => Ok(CollationSeq::BINARY),
+        _ => column.key_collation(typer, KeyRequirement::Order),
+    }
+}
+
 /// Build the search terms for an automatic index.
 ///
 /// Terms for the same table column use the same index column.
 fn automatic_index_terms(
     table: &JoinedTable,
     constraints: &TableConstraints,
-    schema: &Schema,
-) -> SmallVec<[ConstraintRef; 4]> {
+    typer: Option<&dyn DialectTyper>,
+) -> Result<SmallVec<[ConstraintRef; 4]>> {
     let columns = table.columns();
-    let can_use_term = |term: &Constraint| {
-        if !term.can_drive_index_seek(columns) {
-            return false;
+    let mut usable_constraints: SmallVec<[(usize, &Constraint); 4]> = SmallVec::new();
+    for (term_index, term) in constraints.constraints.iter().enumerate() {
+        if term.can_drive_index_seek(columns, typer)? {
+            usable_constraints.push((term_index, term));
         }
-        let column = &columns[term
-            .table_col_pos
-            .expect("a term that can drive an index seek has a column")];
-        if schema.column_is_lossy(column, table.table.is_strict()) {
-            return false;
-        }
-        !column.index_order_differs_from_value_order(schema, table.table.is_strict())
-            || term.operator == ast::Operator::Equals.into()
-    };
-    let usable_constraints: SmallVec<[&Constraint; 4]> = constraints
-        .constraints
-        .iter()
-        .filter(|term| can_use_term(term))
-        .collect();
-    let index_columns = ordered_ephemeral_key_columns(&usable_constraints);
+    }
+    let usable_terms: SmallVec<[&Constraint; 4]> =
+        usable_constraints.iter().map(|(_, term)| *term).collect();
+    let index_columns = ordered_ephemeral_key_columns(&usable_terms);
 
-    let mut terms: SmallVec<[ConstraintRef; 4]> = constraints
-        .constraints
+    let mut terms: SmallVec<[ConstraintRef; 4]> = usable_constraints
         .iter()
-        .enumerate()
-        .filter(|(_, term)| can_use_term(term))
-        .filter_map(|(term_index, term)| {
+        .filter_map(|&(term_index, term)| {
             let table_col_pos = term.table_col_pos?;
             Some(ConstraintRef {
                 constraint_vec_pos: term_index,
@@ -418,7 +433,7 @@ fn automatic_index_terms(
         })
         .collect();
     terms.sort_by_key(|term| term.index_col_pos);
-    terms
+    Ok(terms)
 }
 
 /// Estimate selectivity for IN expressions given the number of values and table row count.
@@ -1055,6 +1070,7 @@ pub(super) fn table_constraints_from_where_clause(
                     comparison_affinity: key_use.affinity,
                     null_matching: key_use.null_matching,
                     collation: key_use.collation,
+                    typed: key_use.typed,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
                 });
             }
@@ -1131,6 +1147,7 @@ pub(super) fn table_constraints_from_where_clause(
                         comparison_affinity: key_use.affinity,
                         null_matching: false,
                         collation: key_use.collation,
+                        typed: key_use.typed,
                         constraining_expr_is_volatile: rhs_is_volatile,
                     });
                 }
@@ -1220,6 +1237,9 @@ pub(super) fn table_constraints_from_where_clause(
                         comparison_affinity: cmp_aff,
                         null_matching: false,
                         collation: cmp_collation,
+                        // The typer does not choose the operator of
+                        // `x IN (SELECT y ...)`.
+                        typed: false,
                         constraining_expr_is_volatile: false,
                     });
                 }
@@ -1301,14 +1321,7 @@ pub(super) fn table_constraints_from_where_clause(
                 }
                 if let Some(table_col_pos) = constraint.table_col_pos {
                     let constrained_column = &table_reference.table.columns()[table_col_pos];
-                    if constrained_column.index_order_differs_from_value_order(
-                        schema,
-                        table_reference.table.is_strict(),
-                    ) && constraint.operator != ast::Operator::Equals.into()
-                    {
-                        continue;
-                    }
-                    let idx_col_aff = constrained_column.comparison_affinity();
+                    let idx_col_aff = constrained_column.affinity();
                     if !constraint.satisfies_index_affinity(idx_col_aff) {
                         continue;
                     }
@@ -1359,7 +1372,8 @@ pub(super) fn table_constraints_from_where_clause(
         }
         true
     });
-    cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
+    cs.temporary_index_terms =
+        automatic_index_terms(table_reference, &cs, resolver.catalog.typer_if_any())?;
     Ok(cs)
 }
 
@@ -2471,6 +2485,7 @@ impl AccessMethodSearch<'_, '_> {
                     collation,
                     affinity,
                     null_matching,
+                    typed,
                 },
             table_col_pos,
             constraining_expr,
@@ -2528,6 +2543,7 @@ impl AccessMethodSearch<'_, '_> {
             comparison_affinity: Some(affinity),
             null_matching,
             collation,
+            typed,
             constraining_expr_is_volatile: is_volatile,
         };
 
@@ -2609,7 +2625,7 @@ impl AccessMethodSearch<'_, '_> {
             .table
             .columns()
             .get(col_pos)
-            .is_some_and(|column| column.comparison_affinity().index_affinity_ok(affinity))
+            .is_some_and(|column| column.affinity().index_affinity_ok(affinity))
         {
             return (None, vec![]);
         }

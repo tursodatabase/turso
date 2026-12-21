@@ -108,10 +108,11 @@ pub(super) fn translate_create_trigger(
         &normalized_trigger_name,
     ) && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            trigger_name.name.as_str()
-        );
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: trigger_name.name.as_str(),
+            },
+        ));
     }
     let namespace =
         resolve_create_trigger_namespace(resolver, &trigger_name, &tbl_name, temporary)?;
@@ -452,8 +453,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Parameter(..)
                 | ast::Expr::SubqueryResult { .. }
                 | ast::Expr::Default
-                | ast::Expr::Array { .. }
-                | ast::Expr::Subscript { .. } => {}
+                | ast::Expr::Array { .. } => {}
             }
             Ok(WalkControl::Continue)
         })?;

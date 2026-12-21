@@ -11,7 +11,7 @@ use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::security::roles::{RoleId, UsageRole, UsageState};
 use crate::sync::Arc;
 use crate::util::normalize_ident;
-use crate::{AggregateClause, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
+use crate::{DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
 
 use super::collate::TextCollation;
 use super::plan::BitSet;
@@ -261,7 +261,11 @@ impl<'a> CatalogContext<'a> {
                 kind,
                 object_name,
             });
+        // A stored definition's lookups need no USAGE. The typer reads the shared role,
+        // so clear it too.
+        let role = self.usage_role.replace(None);
         let result = f();
+        self.usage_role.replace(role);
         *self.database_scope.borrow_mut() = previous;
         result
     }
@@ -342,7 +346,7 @@ impl<'a> CatalogContext<'a> {
                     // new_schema only fails if built-in type SQL is malformed (programmer bug).
                     let mut schema = self
                         .dialect
-                        .new_schema(self.enable_custom_types)
+                        .new_schema()
                         .expect("built-in type definitions are malformed");
                     schema.copy_table_valued_functions(self.schema);
                     Arc::new(schema)
@@ -457,18 +461,60 @@ impl<'a> CatalogContext<'a> {
     }
 
     pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
-        self.find_existing_table_named(table_name)
-            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {table_name}")))
+        let namespace = self
+            .find_existing_table_named(table_name)
+            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {table_name}")))?;
+        self.check_names_engine_table(namespace, None, table_name)?;
+        Ok(namespace)
     }
 
     pub(super) fn find_existing_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<Option<NamespaceRef>> {
-        if qualified_name.namespace.is_some() {
-            return self.resolve_namespace(qualified_name).map(Some);
+        let table_name = qualified_name.name.as_str();
+        let found = match &qualified_name.namespace {
+            Some(_) => Some(self.resolve_namespace(qualified_name)?),
+            None => self.find_existing_table_named(table_name),
+        };
+        if let Some(namespace) = found {
+            let written_namespace = qualified_name.namespace.as_ref().map(ast::Name::as_str);
+            self.check_names_engine_table(namespace, written_namespace, table_name)?;
         }
-        Ok(self.find_existing_table_named(qualified_name.name.as_str()))
+        Ok(found)
+    }
+
+    /// Calls the dialect's check of a table that core can own: a schema table, or a root
+    /// namespace table of the main database. Example: PostgreSQL fails
+    /// `SELECT * FROM sqlite_schema` with 42P01. Internal statements use the internal dialect.
+    fn check_names_engine_table(
+        &self,
+        namespace: NamespaceRef,
+        written_namespace: Option<&str>,
+        table_name: &str,
+    ) -> Result<()> {
+        let is_stored_root_table = || {
+            if !namespace.id.is_root() {
+                return false;
+            }
+            if Self::namespace_of_schema_table(table_name) == Some(namespace) {
+                return true;
+            }
+            namespace.database_id == crate::MAIN_DB_ID
+                && self
+                    .schema
+                    .get_btree_table(namespace.id, table_name)
+                    .is_some()
+                && !self
+                    .symbol_table
+                    .table_overlays
+                    .contains_key(&*self.schema.ident_rules().key(table_name))
+        };
+        self.dialect.checks().check_names_stored_root_table(
+            written_namespace,
+            table_name,
+            &is_stored_root_table,
+        )
     }
 
     fn find_existing_table_named(&self, table_name: &str) -> Option<NamespaceRef> {

@@ -10,9 +10,8 @@ use crate::translate::aggregation::{translate_aggregation_step, AggArgumentSourc
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{Resolver, TranslateCtx};
 use crate::translate::expr::{
-    custom_operator_call, emit_operator_call_on_registers, expr_is_nondeterministic,
-    translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
-    WalkControl,
+    expr_is_nondeterministic, translate_expr, translate_expr_no_constant_opt, walk_expr,
+    walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
@@ -1130,14 +1129,7 @@ fn emit_frame_offset(
         });
     }
     let integer_only = match mode {
-        crate::ast::FrameMode::Range => {
-            let window = plan.window.as_ref().expect("missing window");
-            let [(order_expr, ..)] = window.order_by.as_slice() else {
-                unreachable!("RANGE offsets require exactly one ORDER BY expression");
-            };
-            let context = ExprContext::new(Some(&plan.table_references), resolver);
-            check_range_offset_type(order_expr, is_constant.then_some(expr), &context.type_env())?
-        }
+        crate::ast::FrameMode::Range => false,
         crate::ast::FrameMode::Rows | crate::ast::FrameMode::Groups => true,
     };
     emit_window_check_offset(program, reg, integer_only, pos);
@@ -2763,25 +2755,21 @@ fn emit_window_range_test(
         });
     }
 
-    // For SQLite's operator, text and blobs sort at or above the empty
-    // string, so only numeric values fall through to Add/Subtract. NULL
-    // arithmetic remains NULL. A type's own operator always runs: numeric
-    // and date values are texts, and their `+` and `-` read them.
+    // Text and blobs sort at or above the empty string, so only numeric
+    // values fall through to Add/Subtract. NULL arithmetic remains NULL.
     let label_after_arithmetic = program.allocate_label();
-    if type_arithmetic.is_none() {
-        let reg_empty = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            value: String::new(),
-            dest: reg_empty,
-        });
-        program.emit_insn(Insn::Ge {
-            lhs: reg1,
-            rhs: reg_empty,
-            target_pc: label_after_arithmetic,
-            flags: crate::vdbe::insn::CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    }
+    let reg_empty = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        value: String::new(),
+        dest: reg_empty,
+    });
+    program.emit_insn(Insn::Ge {
+        lhs: reg1,
+        rhs: reg_empty,
+        target_pc: label_after_arithmetic,
+        flags: crate::vdbe::insn::CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
 
     // SQLite performs this comparison before arithmetic in the two cases
     // where overflow to +/-infinity cannot change a successful result.
@@ -2796,9 +2784,7 @@ fn emit_window_range_test(
             collation.clone(),
         );
     }
-    if let Some(call) = &type_arithmetic {
-        emit_operator_call_on_registers(program, call, &[reg1, offset_reg], reg1, resolver)?;
-    } else if subtract {
+    if subtract {
         program.emit_insn(Insn::Subtract {
             lhs: reg1,
             rhs: offset_reg,

@@ -25,7 +25,7 @@ use crate::translate::subquery::{
 };
 use crate::translate::{
     emitter::Resolver,
-    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
+    expr::{translate_expr, walk_expr_mut, BindScope},
     planner::ROWID_STRS,
     ProgramBuilder,
 };
@@ -1029,11 +1029,7 @@ fn emit_trigger_when_clause(
     crate::stack::trace_stack!("when_clause");
     let mut when_expr = when_clause.clone();
     // Rewrite NEW/OLD references in WHEN clause to use registers
-    // NEW and OLD registers hold decoded values, so they say which
-    // custom type they hold.
-    let column_types =
-        column_custom_type_names(table.columns(), table.is_strict, resolver.schema());
-    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows, &column_types)?;
+    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows)?;
 
     // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
     // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
@@ -1109,8 +1105,7 @@ fn populate_trigger_row_register_columns(
     );
     resolver.register_columns_mut().reserve(registers.len());
     for (column, &register) in columns.iter().zip(registers) {
-        let register_column =
-            RegisterColumn::trigger_row_column(column, table.is_strict, resolver.schema());
+        let register_column = RegisterColumn::trigger_row_column(column);
         resolver.register_columns.insert(register, register_column);
     }
     let rowid_register = *registers
@@ -1129,7 +1124,7 @@ fn rewrite_trigger_expr_for_when_clause(
     rows: &FiringRow,
 ) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, false)?;
+        rewrite_trigger_expr_single_for_when_clause(e, table, rows, false)?;
         Ok(WalkControl::Continue)
     })?;
     Ok(())
@@ -1142,7 +1137,7 @@ fn rewrite_expressions_in_select_for_when_clause(
     rows: &FiringRow,
 ) -> Result<()> {
     rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
-        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, true)
+        rewrite_trigger_expr_single_for_when_clause(e, table, rows, true)
     })
 }
 
@@ -1167,7 +1162,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Exists(select) | Expr::Subquery(select) => {
-            rewrite_expressions_in_select_for_when_clause(select, table, rows, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(select, table, rows)?;
             return Ok(());
         }
         Expr::InSelect {
@@ -1175,7 +1170,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
             lhs: _lhs,
             not: _not,
         } => {
-            rewrite_expressions_in_select_for_when_clause(rhs, table, rows, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(rhs, table, rows)?;
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
@@ -1189,9 +1184,22 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     .last()
                     .expect("a trigger row has a rowid register");
                 *expr = match column {
-                    // NEW of a rowid alias column reads the rowid register.
-                    Some((_, col_def)) if row == TriggerRow::New && col_def.is_rowid_alias() => {
-                        Expr::register(rowid_register)
+                    Some((idx, col_def)) => {
+                        // NEW of a rowid alias column reads the rowid register.
+                        let register = if row == TriggerRow::New && col_def.is_rowid_alias() {
+                            rowid_register
+                        } else {
+                            registers[idx]
+                        };
+                        match col_def.value_type() {
+                            // The typer reads the column's type from the node.
+                            Some(value_type) => Expr::Typed(Box::new(ast::Typed::ExecParam {
+                                register,
+                                ty: value_type.ty,
+                                collation: value_type.collation,
+                            })),
+                            None => Expr::register(register),
+                        }
                     }
                     None => Expr::register(rowid_register),
                 };

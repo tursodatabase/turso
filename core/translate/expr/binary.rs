@@ -68,15 +68,8 @@ fn emit_row_valued_binary_expr(
 
     let lhs_reg = program.alloc_registers(lhs_arity);
     let rhs_reg = program.alloc_registers(lhs_arity);
-    translate_compared_pair(
-        program,
-        referenced_tables,
-        e1,
-        e2,
-        lhs_reg,
-        rhs_reg,
-        resolver,
-    )?;
+    translate_row_value(program, referenced_tables, e1, lhs_arity, lhs_reg, resolver)?;
+    translate_row_value(program, referenced_tables, e2, lhs_arity, rhs_reg, resolver)?;
 
     emit_binary_expr_row_valued(
         program,
@@ -161,17 +154,10 @@ fn emit_binary_expr_scalar(
         }
         Ok(target_register)
     } else {
-        let (e1_reg, e2_reg) = if op.is_comparison() {
-            (
-                resolve_compared_value(program, referenced_tables, e1, e2, resolver)?,
-                resolve_compared_value(program, referenced_tables, e2, e1, resolver)?,
-            )
-        } else {
-            (
-                resolve_expr(program, referenced_tables, e1, resolver)?,
-                resolve_expr(program, referenced_tables, e2, resolver)?,
-            )
-        };
+        let (e1_reg, e2_reg) = (
+            resolve_expr(program, referenced_tables, e1, resolver)?,
+            resolve_expr(program, referenced_tables, e2, resolver)?,
+        );
 
         match emit_mode {
             BinaryEmitMode::Value => emit_binary_insn(
@@ -637,42 +623,10 @@ fn emit_binary_insn(
             })
         }
         ast::Operator::Concat => {
-            let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
-            let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
-            if lhs_is_array || rhs_is_array {
-                assert_engine_arrays(resolver);
-                // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
-                let mode = match (lhs_is_array, rhs_is_array) {
-                    (true, false) if !is_null_literal(rhs_expr) => {
-                        crate::vdbe::insn::ArrayConcatMode::Append
-                    }
-                    (false, true) if !is_null_literal(lhs_expr) => {
-                        crate::vdbe::insn::ArrayConcatMode::Prepend
-                    }
-                    _ => crate::vdbe::insn::ArrayConcatMode::Cat,
-                };
-                program.emit_insn(Insn::ArrayConcat {
-                    lhs,
-                    rhs,
-                    dest: target_register,
-                    mode,
-                });
-            } else {
-                program.emit_insn(Insn::Concat {
-                    lhs,
-                    rhs,
-                    dest: target_register,
-                });
-            }
-        }
-        ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
-            let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            let start = contiguous_operands(program, lhs, rhs);
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(start),
-                dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx::new(func, 2),
+            program.emit_insn(Insn::Concat {
+                lhs,
+                rhs,
+                dest: target_register,
             });
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),

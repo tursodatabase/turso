@@ -80,7 +80,7 @@ pub(super) fn do_emit_table_column(
             }
         }
         _ => {
-            emit_stored_column(program, cursor_id, column_index, target_register, resolver)?;
+            emit_stored_column(program, cursor_id, column_index, target_register);
             maybe_apply_affinity(column, target_register, program);
         }
     }
@@ -93,50 +93,6 @@ pub fn emit_stored_column(
     cursor_id: CursorID,
     column_index: usize,
     target_register: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    let table = program.btree_table_from_cursor(cursor_id).map(Arc::clone);
-    // A row written before ADD COLUMN reads the column's default, which must be
-    // turned into what the column stores: an array is stored as a record blob,
-    // and a custom type stores what its ENCODE and COERCE return.
-    let encoded_default = match table.as_ref() {
-        Some(table) => {
-            let column = &table.columns()[column_index];
-            let custom_type = match column.value_type() {
-                // The typer gave the column its type, so it has no SQLite custom type.
-                Some(_) => None,
-                None => resolver
-                    .schema()
-                    .resolve_type(&column.ty_str, table.is_strict)?,
-            };
-            // Only a row written before ADD COLUMN lacks the column, and ADD
-            // COLUMN leaves only a constant default unstored. Every row stores
-            // a column with another default, so that default is not compiled
-            // here. Its compilation can fail when the rows are fine: a
-            // dialect can change what a function that the default calls
-            // stands for.
-            let unstored_default = column.bound_default().filter(|_| {
-                column
-                    .default
-                    .as_ref()
-                    .is_some_and(|default| add_column_leaves_default_unstored(default))
-            });
-            match (unstored_default, custom_type) {
-                (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
-                (Some(default_expr), None) if column.is_array() => {
-                    Some((table, column, default_expr))
-                }
-                // A plain column's default is stored as written; without a
-                // DEFAULT, a row written before ADD COLUMN reads NULL.
-                (Some(_), None) | (None, _) => None,
-            }
-        }
-        None => None,
-    };
-    let Some((table, column, default_expr)) = encoded_default else {
-        program.emit_column_or_rowid(cursor_id, column_index, target_register);
-        return Ok(());
-    };
-    program.flags.set_suppress_column_default(true);
+) {
     program.emit_column_or_rowid(cursor_id, column_index, target_register);
 }

@@ -1,30 +1,24 @@
 use std::num::NonZeroUsize;
 
-use crate::ast;
-use crate::dialect::{CastContext, CastDecision, CastSource, Untyped};
-use crate::schema::{BTreeTable, Column, ColumnLayout};
-use crate::translate::expr::{
-    emit_custom_type_encode_columns, translate_expr_no_constant_opt, NoConstantOptReason,
-};
-use crate::translate::plan::ColumnMask;
+use crate::schema::{BTreeTable, ColumnLayout};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::Insn;
-use crate::{Arc, Result};
+use crate::{turso_assert, Arc, Result};
 
 use super::{ProgramBuilder, Resolver};
 
 /// Which columns of a row hold a value that the statement gave. The other
 /// columns hold stored values.
-pub(in crate::translate) enum StatementValues<'a> {
+pub(in crate::translate) enum StatementValues {
     /// Every column, as in an INSERT.
     All,
-    /// The columns of the mask, as the SET columns of an UPDATE.
-    Only(&'a ColumnMask),
+    /// Some of the columns, as the SET columns of an UPDATE.
+    Part,
     /// No column: the statement copies stored rows.
     Stored,
 }
 
-impl StatementValues<'_> {
+impl StatementValues {
     /// The values of a row that an INSERT writes.
     pub(in crate::translate) fn of_insert(program: &ProgramBuilder) -> Self {
         if program.flags.writes_stored_values() {
@@ -37,19 +31,7 @@ impl StatementValues<'_> {
 
 /// Converts the values that a statement gave for a row of `table`, in the
 /// registers that start at `start_reg`, to the input types of their columns:
-/// affinity, or for a STRICT table the dialect's cast on assignment and then
-/// the type check, which needs the converted values. `sources` has the source
-/// of the value of each column of the table, and a column past its end has a
-/// value with no known source type.
-// INSERT, UPDATE, UPSERT and ALTER convert new values only here and in
-// assignment_cast, so the cast, the type check and their order are the same
-// for each statement (PR 12382). Insn::TypeCheck is not banned: the check
-// after ENCODE (BTreeTable::type_check_table_ref) is a different step.
-#[turso_macros::funnel(
-    id = "input-conversion",
-    bans = ["$T::input_type_check_table_ref($$$)", "CastContext::Assignment"],
-    scope = ["core/translate/**/*.rs"],
-)]
+/// affinity, or for a STRICT table the cast on assignment and then the type check.
 pub(in crate::translate) fn emit_input_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -62,35 +44,18 @@ pub(in crate::translate) fn emit_input_conversion(
         resolver.typing.assert_no_typer(
             "STRICT tables are a SQLite feature. Typed dialects cannot have STRICT tables.",
         );
-        let only_columns = match values {
-            StatementValues::Stored => return Ok(()),
-            StatementValues::All => None,
-            StatementValues::Only(columns) => Some(columns),
-        };
-        for (i, column) in table.columns().iter().enumerate() {
-            let statement_gave_value = match only_columns {
-                Some(columns) => columns.get(i),
-                None => !column.is_generated(),
-            };
-            if statement_gave_value {
-                let source = || sources.get(i).cloned().unwrap_or(CastSource::Unnamed);
-                let reg = layout.to_register(start_reg, i);
-                emit_assignment_cast(program, resolver, column, reg, &source)?;
-            }
+        if let StatementValues::Stored = values {
+            return Ok(());
         }
         program.emit_insn(Insn::TypeCheck {
             start_reg,
             count: layout.num_non_virtual_cols(),
             check_generated: false,
-            table_reference: BTreeTable::input_type_check_table_ref(
-                table,
-                resolver.schema(),
-                only_columns,
-            )?,
+            table_reference: Arc::clone(table),
         });
         return Ok(());
     }
-    if let StatementValues::Only(_) = values {
+    if let StatementValues::Part = values {
         // UPDATE gives the new values their affinity itself, earlier.
         return Ok(());
     }
@@ -117,10 +82,9 @@ pub(in crate::translate) fn emit_input_conversion(
 }
 
 /// Emits a value for column `column_index` of `table` with `emit_value`, which
-/// writes the register that it gets, converts the value to the input type of
-/// the column, as [emit_input_conversion] converts the values of a row, and
-/// makes it the stored value of the column (see [emit_stored_values]). The
-/// value has no known source type. Returns the register of the value.
+/// writes the register that it gets, and converts the value to the column's
+/// input type, as [emit_input_conversion] converts the values of a row. Returns
+/// the register of the value.
 pub(in crate::translate) fn emit_converted_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -128,6 +92,10 @@ pub(in crate::translate) fn emit_converted_value(
     column_index: usize,
     emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
 ) -> Result<usize> {
+    turso_assert!(
+        table.columns()[column_index].value_type().is_none(),
+        "the typer casts a value for a typed column"
+    );
     if !table.is_strict {
         let reg = program.alloc_register();
         emit_value(program, reg)?;
@@ -154,22 +122,13 @@ pub(in crate::translate) fn emit_converted_value(
         table,
         row_start,
         &layout,
-        StatementValues::Only(&column),
-        &[],
-    )?;
-    emit_stored_values(
-        program,
-        resolver,
-        table,
-        row_start,
-        &layout,
-        StatementValues::Only(&column),
+        StatementValues::Part,
     )?;
     Ok(value_reg)
 }
 
 /// Checks the types of the generated columns of a STRICT `table` in the row
-/// of registers at `start_reg`, as the type check after ENCODE does. A
+/// of registers at `start_reg`, as the type check before the write does. A
 /// statement calls this after it computes the generated columns in the stored
 /// form for its BEFORE triggers: SQLite checks the types of the row before it
 /// fires them, so a generated value of a wrong type fails before a trigger
@@ -182,24 +141,14 @@ pub(in crate::translate) fn emit_generated_column_type_check(
     if !table.is_strict {
         return Ok(());
     }
-    let mut generated = ColumnMask::default();
-    for (index, column) in table.columns().iter().enumerate() {
-        if column.is_generated() {
-            generated.set(index)?;
-        }
-    }
-    if generated.is_empty() {
+    if !table.columns().iter().any(|column| column.is_generated()) {
         return Ok(());
     }
     program.emit_insn(Insn::TypeCheck {
         start_reg,
         count: table.columns().len(),
         check_generated: true,
-        table_reference: BTreeTable::type_check_table_ref(
-            table,
-            resolver.schema(),
-            Some(&generated),
-        ),
+        table_reference: Arc::clone(table),
     });
     Ok(())
 }

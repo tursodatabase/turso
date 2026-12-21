@@ -9,8 +9,8 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bound_to_table, emit_constraint_values_output, emit_schema_condition_flag,
-        emit_stored_column, emit_table_column, translate_check_constraint_jumps,
+        bound_to_table, emit_schema_condition_flag, emit_stored_column, emit_table_column,
+        emit_typed_constraint_values_output, translate_check_constraint_jumps,
         translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
@@ -43,9 +43,7 @@ use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
     affinity::Affinity,
-    builder::{
-        CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, SelfTableContext,
-    },
+    builder::{CursorKey, CursorType, DmlColumnContext, ProgramBuilder, SelfTableContext},
     insn::{
         to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, InsertFlags, Insn,
     },
@@ -159,8 +157,7 @@ pub struct Resolver<'a> {
     /// operates as a side-channel since limbo rewrites the AST rather than
     /// redirecting column reads at codegen time.
     pub(super) register_columns: HashMap<usize, RegisterColumn>,
-    /// The planned subqueries that give one row, and the types of the result
-    /// columns of the planned IN subqueries.
+    /// The planned subqueries that return one row.
     pub(super) subqueries: PlannedSubqueries,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
@@ -225,19 +222,18 @@ pub struct RegisterColumn {
 }
 
 impl RegisterColumn {
-    /// A column of the table being written, with its affinity, collation and
-    /// type.
-    pub(super) fn table_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    /// A column of the table being written, with its affinity and collation.
+    pub(super) fn table_column(column: &Column) -> Self {
         Self {
             affinity: column.affinity(),
             collation: crate::translate::collate::column_collation(column),
         }
     }
 
-    /// NEW.x or OLD.x in a trigger. It has the collation and type of column x
+    /// NEW.x or OLD.x in a trigger. It has the collation of column x
     /// but, as in SQLite, no affinity unless x is the rowid alias.
     /// See https://www.sqlite.org/forum/forumpost/819f2d6627
-    pub(super) fn trigger_row_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    pub(super) fn trigger_row_column(column: &Column) -> Self {
         Self {
             affinity: if column.is_rowid_alias() {
                 Affinity::Integer
@@ -256,15 +252,13 @@ impl RegisterColumn {
     }
 }
 
-/// The planned subqueries of a resolver: the ones that give one row, and the
-/// types of the result columns of the ones on the right of IN, each keyed by
-/// its internal ID. A forked resolver starts a new, empty layer on top of its
+/// The planned single-row subqueries of a resolver, by internal ID. A forked resolver
+/// starts a new, empty layer on top of its
 /// parent's layer instead of copying it: deeply nested subqueries fork
 /// thousands of times, and copying every entry on each fork made planning
 /// them quadratic. What a fork adds stays out of its parent, because a fork
 /// can compile a separate program (a trigger or a foreign key action) whose
-/// internal IDs repeat the parent's. A fork forks both kinds, so one layer
-/// holds both.
+/// internal IDs repeat the parent's.
 ///
 /// The layer of a resolver is made at its first entry, or when a fork needs
 /// it as its parent. Thus a resolver that plans no subquery and is not
@@ -281,44 +275,37 @@ pub(super) struct PlannedSubqueries {
 #[derive(Default)]
 struct SubqueryLayer {
     parent: Option<Rc<SubqueryLayer>>,
-    row_values: RefCell<HashMap<TableInternalId, Rc<RowValueSubquery>>>,
-    in_column_types: RefCell<HashMap<TableInternalId, Rc<Vec<ExprType>>>>,
+    /// The affinity of each result column of a subquery that gives one row, such as
+    /// `(SELECT e FROM u)` or `(SELECT x, y FROM v)`. Comparisons with it follow SQLite's
+    /// affinity rules, as in `(SELECT text_col FROM ...) > some_numeric_expr`.
+    row_values: RefCell<HashMap<TableInternalId, Rc<[Affinity]>>>,
 }
 
 impl PlannedSubqueries {
     pub(super) fn insert_row_value(
         &self,
         subquery_id: TableInternalId,
-        subquery: RowValueSubquery,
+        affinities: Rc<[Affinity]>,
     ) {
         self.layer()
             .row_values
             .borrow_mut()
-            .insert(subquery_id, Rc::new(subquery));
+            .insert(subquery_id, affinities);
     }
 
-    /// The subquery `subquery_id` that gives one row.
-    pub(super) fn row_value(&self, subquery_id: TableInternalId) -> Option<Rc<RowValueSubquery>> {
-        self.find(|layer| &layer.row_values, subquery_id)
-    }
-
-    pub(super) fn insert_in_column_types(
-        &self,
-        subquery_id: TableInternalId,
-        types: Vec<ExprType>,
-    ) {
-        self.layer()
-            .in_column_types
-            .borrow_mut()
-            .insert(subquery_id, Rc::new(types));
-    }
-
-    /// The types of the result columns of the IN subquery `subquery_id`.
-    pub(super) fn in_column_types(
-        &self,
-        subquery_id: TableInternalId,
-    ) -> Option<Rc<Vec<ExprType>>> {
-        self.find(|layer| &layer.in_column_types, subquery_id)
+    /// The column affinities of the single-row subquery `subquery_id`, from the layer of
+    /// this resolver or the nearest parent layer that has it.
+    pub(super) fn row_value(&self, subquery_id: TableInternalId) -> Option<Rc<[Affinity]>> {
+        let mut layer = match self.layer.get() {
+            Some(layer) => layer.as_ref(),
+            None => self.parent.as_deref()?,
+        };
+        loop {
+            if let Some(entry) = layer.row_values.borrow().get(&subquery_id) {
+                return Some(entry.clone());
+            }
+            layer = layer.parent.as_deref()?;
+        }
     }
 
     /// The subqueries of a fork of the resolver. The layer of the fork is
@@ -352,26 +339,16 @@ struct SelfTableScope {
 impl SelfTableScope {
     fn new(context: SelfTableContext) -> Self {
         let affinities = match &context {
-            SelfTableContext::ForDML { table, .. } => Some(
-                table
-                    .columns()
-                    .iter()
-                    .map(|c| c.comparison_affinity())
-                    .collect(),
-            ),
+            SelfTableContext::ForDML { table, .. } => {
+                Some(table.columns().iter().map(|c| c.affinity()).collect())
+            }
             SelfTableContext::ForSelect {
                 table_ref_id,
                 referenced_tables,
             } => referenced_tables
                 .find_table_by_internal_id(*table_ref_id)
                 .and_then(|(_, table_ref)| table_ref.btree())
-                .map(|btree| {
-                    btree
-                        .columns()
-                        .iter()
-                        .map(|c| c.comparison_affinity())
-                        .collect()
-                }),
+                .map(|btree| btree.columns().iter().map(|c| c.affinity()).collect()),
         };
 
         Self {
@@ -1503,13 +1480,7 @@ pub(super) fn emit_cdc_full_record(
                 extra_amount: 0,
             });
         } else {
-            emit_stored_column(
-                program,
-                table_cursor_id,
-                i,
-                columns_reg + 1 + slot,
-                resolver,
-            )?;
+            emit_stored_column(program, table_cursor_id, i, columns_reg + 1 + slot);
         }
         slot += 1;
     }
@@ -1583,8 +1554,7 @@ pub(super) fn emit_cdc_delete(
     rowid_reg: usize,
     table_name: &str,
 ) -> Result<()> {
-    let before_record_reg =
-        emit_cdc_full_record(program, resolver, columns, table_cursor_id, rowid_reg)?;
+    let before_record_reg = emit_cdc_full_record(program, columns, table_cursor_id, rowid_reg)?;
     emit_cdc_insns(
         program,
         resolver,
@@ -2062,11 +2032,7 @@ pub(super) fn emit_limit_counter(
     resolver: &Resolver,
 ) -> Result<()> {
     match limit {
-        Expr::Literal(Literal::Numeric(n))
-        | Expr::TypedConst {
-            value: Literal::Numeric(n),
-            ..
-        } => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.add_comment(program.offset(), "LIMIT counter");
                 program.emit_insn(Insn::Integer {
@@ -2118,11 +2084,7 @@ pub(super) fn emit_offset_counter(
     resolver: &Resolver,
 ) -> Result<usize> {
     match offset {
-        Expr::Literal(Literal::Numeric(n))
-        | Expr::TypedConst {
-            value: Literal::Numeric(n),
-            ..
-        } => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.emit_insn(Insn::Integer {
                     value,
@@ -2267,8 +2229,7 @@ fn emit_default_for_null_count(program: &mut ProgramBuilder, reg: usize, count: 
 /// Rowid-alias columns resolve to `rowid_reg`, so callers that need an unpacked contiguous key or record must
 /// materialize one from `DmlColumnContext::to_column_reg`.
 // DML code reads table columns only here or through emit_stored_column. A raw
-// read returns the stored bytes: it is wrong for a VIRTUAL generated column, and
-// it skips the ENCODE of a default for a row written before ADD COLUMN (PR 11087).
+// read returns the stored bytes: it is wrong for a VIRTUAL generated column.
 #[turso_macros::funnel(
     id = "table-column-read",
     bans = ["Insn::Column { $$$ }", "$P.emit_column_or_rowid($$$)"],
@@ -2338,7 +2299,7 @@ pub(super) fn emit_columns_and_dependencies(
         let reg = if let Some(pos) = non_rowid_target_positions[idx] {
             let reg = target_base + pos;
             if !col.is_virtual_generated() {
-                emit_stored_column(program, cursor_id, idx, reg, resolver)?;
+                emit_stored_column(program, cursor_id, idx, reg);
             }
             reg
         } else if col.is_rowid_alias() {
@@ -2346,7 +2307,7 @@ pub(super) fn emit_columns_and_dependencies(
         } else if needed_columns.get(idx) {
             let reg = extra_base + extra_idx;
             if !col.is_virtual_generated() {
-                emit_stored_column(program, cursor_id, idx, reg, resolver)?;
+                emit_stored_column(program, cursor_id, idx, reg);
             }
             extra_idx += 1;
             reg
@@ -2355,8 +2316,7 @@ pub(super) fn emit_columns_and_dependencies(
         };
         pairs.push((col, reg));
     }
-    let dml_ctx =
-        DmlColumnContext::from_column_reg_mapping(pairs.into_iter(), None, DmlRowForm::Stored);
+    let dml_ctx = DmlColumnContext::from_column_reg_mapping(pairs.into_iter(), None);
     if targets
         .iter()
         .all(|&idx| !table.columns()[idx].is_rowid_alias())
@@ -2421,13 +2381,7 @@ fn emit_index_column_value_old_image(
             resolver,
         )?;
     } else {
-        emit_stored_column(
-            program,
-            table_cursor_id,
-            idx_col.pos_in_table,
-            dest_reg,
-            resolver,
-        )?;
+        emit_stored_column(program, table_cursor_id, idx_col.pos_in_table, dest_reg);
     }
     Ok(())
 }
@@ -2581,7 +2535,7 @@ fn emit_check_constraint_bytecode(
                     if resolver.catalog.dialect.constraint_errors_show_values() {
                         let row_names: Vec<&str> =
                             column_mappings.iter().map(|(name, _)| *name).collect();
-                        emit_constraint_values_output(
+                        emit_typed_constraint_values_output(
                             program,
                             resolver,
                             &table,
@@ -2609,7 +2563,7 @@ fn emit_check_constraint_bytecode(
 
 /// Emit CHECK constraint evaluation with resolver cache setup and teardown.
 /// `stored_columns` gives each column's register, holding the row's stored
-/// value, after ENCODE.
+/// value, after the input conversion.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,
@@ -2656,7 +2610,7 @@ pub(super) fn emit_check_constraints<'a>(
 /// Runs `emit` with the resolver reading the columns of a row of a table,
 /// which `target` scans, from registers instead of a cursor: the rowid from
 /// `rowid_reg`, and each column from the register `stored_columns` gives,
-/// which holds its stored value, after ENCODE. `stored_columns` gives every
+/// which holds its stored value, after the input conversion. `stored_columns` gives every
 /// column of the table, in order. `emit` gets each column's name and stored
 /// register.
 pub(super) fn with_columns_in_registers<'a>(

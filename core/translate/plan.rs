@@ -1729,14 +1729,16 @@ pub(super) fn resolve_unqualified_column(
     tables: &[JoinedTable],
     column_name: &str,
 ) -> Result<Option<ResolvedColumn>> {
-    resolve_unqualified_column_except(tables, column_name, &[])
+    resolve_unqualified_column_except(tables, column_name, &[], None)
 }
 
-/// Like [resolve_unqualified_column], but the tables in `excluded` have no columns.
+/// Like [resolve_unqualified_column], but ignores the `excluded` tables. `dialect` gives the
+/// error for a name that several tables have, and None gives SQLite's error.
 pub(super) fn resolve_unqualified_column_except(
     tables: &[JoinedTable],
     column_name: &str,
     excluded: &[TableInternalId],
+    dialect: Option<&dyn crate::Dialect>,
 ) -> Result<Option<ResolvedColumn>> {
     let lookup = |table: &JoinedTable, include_rowid_names: bool| {
         if excluded.contains(&table.internal_id) {
@@ -1761,7 +1763,14 @@ pub(super) fn resolve_unqualified_column_except(
         |table| lookup(table, !has_declared_column),
     );
     if found.ambiguous {
-        crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name);
+        let refusal = crate::dialect::Refusal::AmbiguousColumn {
+            table: None,
+            column: column_name,
+        };
+        return Err(match dialect {
+            Some(dialect) => dialect.refusal_error(refusal),
+            None => refusal.sqlite_error(),
+        });
     }
     // With no match, the binder must still try rowid names and outer query scopes.
     Ok((!found.sources.is_empty()).then(|| {
@@ -3498,13 +3507,13 @@ pub(super) enum OutputColumnNames {
     Resolved,
 }
 
-/// The columns a query gives an outer query, and the type of each.
+/// The columns a query gives an outer query.
 pub(super) fn query_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
     resolver: &Resolver,
-) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+) -> Result<alloc::Vec<Column>> {
     let (result_columns, table_references) = naming_select(plan);
     if let Some(types) = result_value_types(result_columns) {
         return typed_query_output_columns(
@@ -3573,27 +3582,15 @@ pub(super) fn query_output_columns(
         .try_collect::<alloc::Vec<_>>()?;
 
     let context = ExprContext::new(Some(table_references), resolver);
-    let mut column_types = alloc::Vec::try_with_capacity_ext(columns.len())?;
-    for (column_index, column) in columns.iter_mut().enumerate() {
-        let result_expr = &result_columns[column_index].expr;
-        // A compound's column has the common type of every SELECT, but the
-        // text collation of the leftmost SELECT only, as in SQLite. The
-        // compound itself removes duplicates with the collation of
-        // `compound_column_collation`, which looks at every SELECT.
-        let result_type = query_column_type(plan, column_index, resolver);
-        let text_collation = expr_text_collation(result_expr, &context, context.catalog())?;
-        let dimensions = result_type.array_dimensions();
-        if dimensions > ast::MAX_ARRAY_DIMENSIONS {
-            crate::bail_parse_error!(
-                "result column {} is an array with {dimensions} dimensions, but arrays have at most {}",
-                column_index + 1,
-                ast::MAX_ARRAY_DIMENSIONS
-            );
-        }
-        column.set_array_dimensions(dimensions);
+    for (column, result_column) in columns.iter_mut().zip(result_columns) {
+        // A compound's column has the text collation of the leftmost SELECT
+        // only, as in SQLite. The compound itself removes duplicates with the
+        // collation of `compound_column_collation`, which looks at every
+        // SELECT.
+        let text_collation = expr_text_collation(&result_column.expr, &context, context.catalog())?;
         column.set_collation(Some(text_collation));
     }
-    Ok((columns, column_types))
+    Ok(columns)
 }
 
 /// [query_output_columns] for typed result columns. Each column has its typer type and
@@ -3604,7 +3601,7 @@ fn typed_query_output_columns(
     table_references: &TableReferences,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
-) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+) -> Result<alloc::Vec<Column>> {
     let mut columns = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
     for (column_index, (result_column, value_type)) in result_columns.iter().zip(types).enumerate()
     {
@@ -3635,23 +3632,18 @@ fn typed_query_output_columns(
         column.set_value_type(*value_type);
         columns.try_push(column)?;
     }
-    Ok((columns, column_types))
+    Ok(columns)
 }
 
-/// The columns of a subquery in FROM, with their types and the columns whose
-/// name is not the name that the query gave them.
+/// The columns of a subquery in FROM, and the columns whose name is not the
+/// name that the query gave them.
 fn subquery_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
     resolver: &Resolver,
-) -> Result<(
-    alloc::Vec<Column>,
-    alloc::Vec<ExprType>,
-    alloc::Vec<RenamedColumn>,
-)> {
-    let (mut columns, column_types) =
-        query_output_columns(plan, explicit_columns, names, resolver)?;
+) -> Result<(alloc::Vec<Column>, alloc::Vec<RenamedColumn>)> {
+    let mut columns = query_output_columns(plan, explicit_columns, names, resolver)?;
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
     make_column_names_unique(
         resolver.schema().ident_rules(),
@@ -3667,7 +3659,7 @@ fn subquery_output_columns(
             name_in_query,
         })
         .try_collect::<alloc::Vec<_>>()?;
-    Ok((columns, column_types, renamed_columns))
+    Ok((columns, renamed_columns))
 }
 
 /// The name that the query `plan` gave each of its output columns, which
@@ -3737,7 +3729,7 @@ pub(super) fn result_column_name_from_subquery(
 
 /// The result columns that give the output columns of `plan` their names,
 /// and the tables that the result columns read: those of the first SELECT.
-fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
+pub(super) fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
     match plan {
         Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
         Plan::CompoundSelect {
@@ -3838,7 +3830,7 @@ impl JoinedTable {
         resolver: &Resolver,
     ) -> Result<Self> {
         let plan = Plan::Select(Box::new(plan));
-        let (columns, column_types, renamed_columns) =
+        let (columns, renamed_columns) =
             subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
@@ -3889,7 +3881,7 @@ impl JoinedTable {
         materialize_hint: bool,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (columns, column_types, renamed_columns) =
+        let (columns, renamed_columns) =
             subquery_output_columns(&plan, explicit_columns, names, resolver)?;
         // Get result columns and table references from the plan
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
@@ -3951,7 +3943,7 @@ impl JoinedTable {
         explicit_columns: Option<&[String]>,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (mut columns, column_types, renamed_columns) = subquery_output_columns(
+        let (mut columns, renamed_columns) = subquery_output_columns(
             query,
             explicit_columns,
             OutputColumnNames::AsWritten,

@@ -15,15 +15,9 @@ use crate::ast;
 
 use super::{
     emitter::{LimitCtx, Resolver},
-    expr::{
-        expr_type::{type_of, TypeEnv},
-        translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
-    },
+    expr::{translate_expr, translate_expr_no_constant_opt, NoConstantOptReason},
     expr_context::ExprContext,
-    plan::{
-        Distinctness, QueryDestination, RecursiveCteQueue, ResultSetColumn, SelectPlan,
-        TableReferences,
-    },
+    plan::{Distinctness, QueryDestination, RecursiveCteQueue, SelectPlan},
 };
 
 /// Emits the bytecode for:

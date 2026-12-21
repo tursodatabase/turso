@@ -1,10 +1,6 @@
 use crate::ast::{Expr, TableInternalId};
 
-use crate::{
-    schema::{BTreeTable, Schema},
-    vdbe::affinity::Affinity,
-    LimboError, Result,
-};
+use crate::{schema::BTreeTable, vdbe::affinity::Affinity, LimboError, Result};
 
 use super::{
     catalog::CatalogContext,
@@ -38,15 +34,7 @@ pub(crate) struct ExprContext<'a, 'schema> {
     resolver: &'a Resolver<'schema>,
     /// Set for an expression stored in the schema: its columns are those of
     /// this table, in place of a statement's tables.
-    schema_table: Option<SchemaTable<'a>>,
-}
-
-/// The table that an expression stored in the schema reads, and whether a
-/// comparison of a timestamp with a timestamptz is refused there.
-#[derive(Clone, Copy)]
-struct SchemaTable<'a> {
-    table: &'a BTreeTable,
-    refuse_timestamp_with_timestamptz: bool,
+    schema_table: Option<&'a BTreeTable>,
 }
 
 impl<'a, 'schema> ExprContext<'a, 'schema> {
@@ -71,10 +59,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         Self {
             tables: TableMetadata::new(None),
             resolver,
-            schema_table: Some(SchemaTable {
-                table,
-                refuse_timestamp_with_timestamptz,
-            }),
+            schema_table: Some(table),
         }
     }
 
@@ -94,7 +79,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
             return Ok(self.resolver.typing.schema_value_type(
                 expr,
                 self.tables.tables,
-                schema_table.table,
+                schema_table,
             ));
         }
         self.resolver
@@ -106,8 +91,31 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         &self.resolver.catalog
     }
 
-    pub(crate) fn schema(&self) -> &'a Schema {
-        self.resolver.schema()
+    pub(super) fn resolver(&self) -> &'a Resolver<'schema> {
+        self.resolver
+    }
+
+    /// Runs `f` on the B-tree table whose columns the references with `id` read. None when
+    /// `id` names no B-tree table.
+    pub(super) fn with_btree_table<T>(
+        &self,
+        id: TableInternalId,
+        f: impl FnOnce(&BTreeTable) -> T,
+    ) -> Option<T> {
+        if let Some(table) = self.schema_table {
+            return id.is_self_table().then(|| f(table));
+        }
+        if let Some((_, crate::schema::Table::BTree(table))) = self
+            .tables
+            .tables
+            .and_then(|tables| tables.find_table_by_internal_id(id))
+        {
+            return Some(f(table));
+        }
+        if id.is_self_table() {
+            return self.resolver.self_table().map(|table| f(&table));
+        }
+        None
     }
 }
 
@@ -176,25 +184,11 @@ impl ExprProperties for ExprContext<'_, '_> {
     }
 
     fn subquery_affinity(&self, query: TableInternalId, column: usize) -> Option<Affinity> {
-        let subquery = self.resolver.subqueries.row_value(query)?;
-        Some(subquery.column(column)?.affinity)
-    }
-
-    fn cast_affinity(&self, ty: &crate::ast::Type) -> Option<Affinity> {
-        if ty.array_dimensions > 0 {
-            return None;
-        }
-        let schema = self.resolver.schema();
-        let name = crate::util::dequote(&ty.name);
-        if super::expr::is_sqlite_cast_to(schema.get_type_def_unchecked(&name)?, ty) {
-            return None;
-        }
-        Some(
-            schema
-                .resolve_type_unchecked(&name)
-                .ok()??
-                .comparison_affinity(),
-        )
+        self.resolver
+            .subqueries
+            .row_value(query)?
+            .get(column)
+            .copied()
     }
 }
 
@@ -212,9 +206,7 @@ impl<'a> TableMetadata<'a> {
 impl ExprProperties for TableMetadata<'_> {
     fn column_affinity(&self, source: TableInternalId, column: usize) -> Option<Affinity> {
         let (_, table) = self.tables?.find_table_by_internal_id(source)?;
-        table
-            .get_column_at(column)
-            .map(|column| column.comparison_affinity())
+        table.get_column_at(column).map(|column| column.affinity())
     }
 
     fn column_collation(

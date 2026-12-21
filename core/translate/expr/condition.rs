@@ -103,12 +103,12 @@ pub(super) fn translate_in_list(
     for (i, expr) in rhs.iter().enumerate() {
         let last_condition = i == rhs.len() - 1;
         let rhs_reg = program.alloc_registers(lhs_arity);
-        translate_compared_operand(program, referenced_tables, expr, lhs, rhs_reg, resolver)?;
-        // The left side as it is compared with this element.
-        let lhs_reg = translate_in_lhs_for_element(
+        translate_row_value(
             program,
             referenced_tables,
             expr,
+            lhs_arity,
+            rhs_reg,
             resolver,
         )?;
 
@@ -566,7 +566,12 @@ fn translate_leaf_condition_expr(
             SubqueryType::RowValue { num_regs, .. } => {
                 if *num_regs != 1 {
                     // A query like SELECT * FROM t WHERE (SELECT ...) must return a single column.
-                    crate::bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
+                    return Err(resolver.catalog.dialect.refusal_error(
+                        crate::dialect::Refusal::ScalarSubqueryColumnCount {
+                            columns: *num_regs,
+                            in_result_list: false,
+                        },
+                    ));
                 }
                 let result_reg = program.alloc_register();
                 translate_expr(program, Some(referenced_tables), expr, result_reg, resolver)?;
@@ -673,23 +678,17 @@ fn translate_leaf_condition_expr(
             }
         }
         ast::Expr::Binary(e1, op, e2) => {
-            if let Some(result_reg) =
-                emit_custom_type_operator(program, Some(referenced_tables), expr, resolver)?
-            {
-                emit_cond_jump(program, condition_metadata, result_reg);
-            } else {
-                let result_reg = program.alloc_register();
-                binary_expr_shared(
-                    program,
-                    Some(referenced_tables),
-                    e1,
-                    e2,
-                    op,
-                    result_reg,
-                    resolver,
-                    BinaryEmitMode::Condition(condition_metadata),
-                )?;
-            }
+            let result_reg = program.alloc_register();
+            binary_expr_shared(
+                program,
+                Some(referenced_tables),
+                e1,
+                e2,
+                op,
+                result_reg,
+                resolver,
+                BinaryEmitMode::Condition(condition_metadata),
+            )?;
         }
         ast::Expr::Unresolved(_) => {
             unreachable!("name binding replaces each unresolved node")
@@ -822,8 +821,8 @@ fn translate_leaf_condition_expr(
         ast::Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        ast::Expr::Array { .. } => {
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     }
     Ok(())

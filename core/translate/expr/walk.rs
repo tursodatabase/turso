@@ -184,11 +184,10 @@ macro_rules! define_walk_expr {
                             ast::Expr::Unary(_, expr) => {
                                 stack.push(WalkItem::Expr(expr));
                             }
-                            ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-                                unreachable!(
-                                    "Array and Subscript are desugared into function calls \
-                                     by the parser"
-                                )
+                            ast::Expr::Array { elements } => {
+                                for element in elements.$iter().rev() {
+                                    stack.push(WalkItem::Expr(element));
+                                }
                             }
                             ast::Expr::Id(_)
                             | ast::Expr::Column { .. }
@@ -424,9 +423,10 @@ pub(super) fn for_each_child_mut(
                 visit(raise_expr)?;
             }
         }
-        ast::Expr::FieldAccess { base, .. } => visit(base)?,
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        ast::Expr::Array { elements } => {
+            for element in elements.iter_mut() {
+                visit(element)?;
+            }
         }
         ast::Expr::Id(_)
         | ast::Expr::Column { .. }
@@ -499,28 +499,15 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 /// expression for other rows than the original plan: more rows, or fewer
 /// rows when it stops at the first match.
 ///
-/// An operator can fail when a custom type's function runs it: `date + 1`
-/// rejects text that is not a date. `env` gives the operands' types.
-pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> bool {
+/// `ctx` gives the typer of typed nodes and the tables of the columns.
+pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, ctx: &ExprContext) -> bool {
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         if let ast::Expr::Typed(typed) = expr {
-            can_fail |= typed_node_can_fail(typed, env.typer());
-        }
-        if let ast::Expr::TypedCall { function, .. } = expr {
-            can_fail |= !env.dialect().typing().function(*function).leakproof;
-        }
-        // A CAST without a type name is SQLite's cast to NUMERIC, which
-        // cannot fail.
-        if let ast::Expr::Cast {
-            expr: operand,
-            type_name: Some(type_name),
-        } = expr
-        {
-            can_fail |= super::translator::cast_can_fail(operand, type_name, env);
+            can_fail |= typed_node_can_fail(typed, ctx.catalog().typer());
         }
         if let ast::Expr::Column { table, column, .. } = expr {
-            can_fail |= virtual_column_read_can_fail(*table, *column, env);
+            can_fail |= virtual_column_read_can_fail(*table, *column, ctx);
         }
         if matches!(
             expr,
@@ -530,10 +517,7 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
                 | ast::Expr::Raise(_, _)
                 | ast::Expr::Binary(
                     _,
-                    ast::Operator::ArrowRight
-                        | ast::Operator::ArrowRightShift
-                        | ast::Operator::ArrayContains
-                        | ast::Operator::ArrayOverlap,
+                    ast::Operator::ArrowRight | ast::Operator::ArrowRightShift,
                     _
                 )
         ) {
@@ -551,14 +535,13 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 
 /// Return whether reading a column can fail. A virtual generated column
 /// computes its expression on each read. In a STRICT table the read then also
-/// converts the value to the type of the column and runs the ENCODE of a
-/// custom type, which can fail.
+/// converts the value to the type of the column, which can fail.
 fn virtual_column_read_can_fail(
     table_id: ast::TableInternalId,
     column: usize,
-    env: &TypeEnv,
+    ctx: &ExprContext,
 ) -> bool {
-    let can_fail = |table: &BTreeTable| {
+    ctx.with_btree_table(table_id, |table| {
         let column = table
             .columns()
             .get(column)
@@ -570,20 +553,10 @@ fn virtual_column_read_can_fail(
             .bound_generated_expr()
             .expect("a virtual column is generated");
         // The expression reads the other columns of the table as SELF_TABLE.
-        let column_env = TypeEnv::over_table(table, env.schema(), env.syms(), env.dialect());
-        table.is_strict || expression_can_fail_on_input(expr, &column_env)
-    };
-    match env {
-        TypeEnv::Statement { tables, resolver } => {
-            if let Some((_, Table::BTree(table))) =
-                tables.and_then(|tables| tables.find_table_by_internal_id(table_id))
-            {
-                return can_fail(table);
-            }
-            table_id.is_self_table() && resolver.self_table().is_some_and(|table| can_fail(&table))
-        }
-        TypeEnv::Table { table, .. } => table_id.is_self_table() && can_fail(table),
-    }
+        let column_ctx = ExprContext::over_schema_table(table, ctx.resolver());
+        table.is_strict || expression_can_fail_on_input(expr, &column_ctx)
+    })
+    .unwrap_or(false)
 }
 
 /// Whether a typed node can fail for some values. Its sub-expressions are checked separately.
@@ -659,22 +632,17 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// the same value for the whole statement, or a function that the dialect says
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(
-        expr,
-        &resolver.catalog,
-        |func| is_volatile_function(func, resolver.catalog.dialect.as_ref()),
-        |typed| {
-            typed_node_volatility(typed, resolver.catalog.typer())
-                == crate::dialect::FunctionVolatility::Volatile
-        },
-    )
+    expr_contains_function(expr, &resolver.catalog, is_volatile_function, |typed| {
+        typed_node_volatility(typed, resolver.catalog.typer())
+            == crate::dialect::FunctionVolatility::Volatile
+    })
 }
 
 /// Whether `func` is volatile: two calls of it with the same arguments within
 /// one statement can return different values, as for `random()`. A
-/// deterministic function, an aggregate, a window function, a date and time
-/// function and a function that `dialect` says is stable are not volatile.
-pub(crate) fn is_volatile_function(func: &Func, dialect: &dyn crate::dialect::Dialect) -> bool {
+/// deterministic function, an aggregate, a window function and a date/time function
+/// are not volatile.
+fn is_volatile_function(func: &Func) -> bool {
     is_nondeterministic_scalar_like_function(func)
         && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
 }
@@ -703,7 +671,7 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
 
 /// Whether the expression calls a function that `matches_function` accepts, or has a typed node
 /// that `matches_typed` accepts.
-pub(crate) fn expr_contains_function(
+pub(super) fn expr_contains_function(
     expr: &ast::Expr,
     catalog: &crate::translate::catalog::CatalogContext<'_>,
     matches_function: impl Fn(&Func) -> bool,

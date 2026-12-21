@@ -1,7 +1,5 @@
-use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom_type_column};
-use super::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
-};
+use super::gencol::{compute_generated_columns, emit_row_from_cursor};
+use super::new_values::{emit_generated_column_type_check, emit_input_conversion, StatementValues};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
@@ -29,10 +27,11 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_constraint_values_output, emit_dml_partial_index_where, emit_returning_results,
-            emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            emit_dml_partial_index_where, emit_returning_results, emit_returning_scan_back,
+            emit_table_column, emit_typed_constraint_values_output,
+            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, NoConstantOptReason,
+            ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
@@ -55,7 +54,7 @@ use crate::{
     util::normalize_ident,
     vdbe::{
         affinity::Affinity,
-        builder::{CursorKey, DmlColumnContext, DmlRowForm},
+        builder::{CursorKey, DmlColumnContext},
         insn::{
             to_u32, CmpInsFlags, ConstraintInfo, HaltAction, IdxInsertFlags, InsertFlags, Insn,
             RegisterOrLiteral,
@@ -829,11 +828,24 @@ fn emit_update_column_values<'a>(
                         reg: rowid_set_clause_reg,
                         target_pc: None,
                     });
-                    if table_column.is_rowid_alias() {
-                        crate::translate::expr::emit_coerce_rowid(
+
+                    program.emit_null(target_reg, None);
+                } else {
+                    if columns_modified_by_triggers.get(idx) {
+                        translate_expr_no_constant_opt(
                             program,
-                            table_column,
-                            rowid_set_clause_reg,
+                            Some(table_references),
+                            expr,
+                            target_reg,
+                            &t_ctx.resolver,
+                            NoConstantOptReason::TriggerAssignment,
+                        )?;
+                    } else {
+                        translate_expr(
+                            program,
+                            Some(table_references),
+                            expr,
+                            target_reg,
                             &t_ctx.resolver,
                         )?;
                     }
@@ -1368,33 +1380,17 @@ fn emit_update_insns<'a>(
                     &btree_table,
                     start,
                     &layout,
-                    StatementValues::Only(&set_user_value_columns),
-                    set_value_sources,
-                )?;
-                emit_stored_values(
-                    program,
-                    &t_ctx.resolver,
-                    &btree_table,
-                    start,
-                    &layout,
-                    StatementValues::Only(&set_user_value_columns),
+                    StatementValues::Part,
                 )?;
                 // NEW row values are already in 'start' registers.
                 // If the rowid is being updated (INTEGER PRIMARY KEY in SET clause),
                 // use the new rowid register; otherwise use the current rowid (beg).
                 let new_rowid_reg = effective_rowid_reg;
 
-                // Compute virtual columns for NEW values. emit_stored_values
-                // made the SET values stored values, so the row holds stored
-                // values only.
+                // Compute virtual columns for NEW values.
                 if let Table::BTree(ref btree) = target_table.table {
-                    let new_ctx = DmlColumnContext::layout(
-                        columns,
-                        start,
-                        new_rowid_reg,
-                        layout.clone(),
-                        DmlRowForm::Stored,
-                    );
+                    let new_ctx =
+                        DmlColumnContext::layout(columns, start, new_rowid_reg, layout.clone());
                     compute_generated_columns(
                         program,
                         &btree.columns_topo_sort()?,
@@ -1403,7 +1399,7 @@ fn emit_update_insns<'a>(
                         btree,
                     )?;
                 }
-                emit_generated_column_type_check(program, &t_ctx.resolver, &btree_table, start)?;
+                emit_generated_column_type_check(program, &btree_table, start)?;
 
                 let new_registers = (0..col_len)
                     .map(|i| layout.to_register(start, i))
@@ -1514,8 +1510,7 @@ fn emit_update_insns<'a>(
             .register_columns_mut()
             .reserve(columns.len() + 1);
         for (idx, col) in columns.iter().enumerate() {
-            let register_column =
-                RegisterColumn::table_column(col, is_strict, t_ctx.resolver.schema());
+            let register_column = RegisterColumn::table_column(col);
             t_ctx
                 .resolver
                 .register_columns
@@ -1536,8 +1531,7 @@ fn emit_update_insns<'a>(
             btree,
             start,
             &layout,
-            StatementValues::Only(&user_value_columns),
-            sources,
+            StatementValues::Part,
         )?;
         if notnull_checks_follow_type_check {
             // Before the generated columns are computed again below, so that
@@ -1587,13 +1581,8 @@ fn emit_update_insns<'a>(
             || index_references_virtual_column
             || cols.iter().any(Column::is_stored_generated)
         {
-            let dml_ctx = DmlColumnContext::layout(
-                cols,
-                start,
-                effective_rowid_reg,
-                layout.clone(),
-                DmlRowForm::StoredExceptUpdated(user_value_columns.clone()),
-            );
+            let dml_ctx =
+                DmlColumnContext::layout(cols, start, effective_rowid_reg, layout.clone());
             compute_generated_columns(
                 program,
                 &btree.columns_topo_sort()?,
@@ -1613,7 +1602,7 @@ fn emit_update_insns<'a>(
         &column_ctx,
         skip_row_label,
         t_ctx,
-        |column| column.is_generated() && !computes_generated_columns_after_encode,
+        Column::is_generated,
     )?;
     emit_cdc_updates_of_computed_columns(
         program,
@@ -1693,11 +1682,7 @@ fn emit_update_insns<'a>(
                 count: btree_table.columns().len(),
                 //TODO we should only type-check the generated columns whose dependencies were updated.
                 check_generated: true,
-                table_reference: BTreeTable::type_check_table_ref(
-                    &btree_table,
-                    t_ctx.resolver.schema(),
-                    None,
-                ),
+                table_reference: Arc::clone(&btree_table),
             });
         }
 
@@ -2094,8 +2079,7 @@ fn emit_update_insns<'a>(
             if let Some(firing) = &firing {
                 let after_triggers = t_ctx.resolver.triggers().of(firing, TriggerTime::After)?;
                 if !after_triggers.is_empty() {
-                    // Build raw NEW registers. Values are encoded at this point;
-                    // fire_trigger will decode them via decode_trigger_registers.
+                    // Build raw NEW registers.
                     let new_registers_after: Vec<usize> = (0..col_len)
                         .map(|i| layout.to_register(start, i))
                         .chain(std::iter::once(effective_rowid_reg))
@@ -2270,9 +2254,7 @@ fn emit_update_index_and_fk_checks(
             .expect("index.where_clause was checked to be Some above");
 
             // Evaluate the partial index predicate against the NEW row image.
-            // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML,
-            // allowing resolve_union_from_column to find type definitions for custom type
-            // functions like union_tag() in the WHERE clause.
+            // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML.
             let new_where_expr = index
                 .bound_where_clause()
                 .expect("checked where clause to exist");
@@ -2463,7 +2445,7 @@ fn emit_update_index_and_fk_checks(
                     emit_unique_conflict_halt(
                         program,
                         &t_ctx.resolver,
-                        &*target_table.table.require_btree()?,
+                        target_table,
                         index,
                         idx_start_reg,
                         num_cols,
@@ -2583,7 +2565,7 @@ fn emit_update_index_and_fk_checks(
             emit_unique_conflict_halt(
                 program,
                 &t_ctx.resolver,
-                &*target_table.table.require_btree()?,
+                target_table,
                 index,
                 ctx.idx_start_reg,
                 ctx.num_cols,
@@ -2775,6 +2757,7 @@ fn emit_rowid_conflict_halt(
     };
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(ConstraintInfo::primary_key(
+            target_table.namespace.id,
             table_name,
             target_table
                 .table
@@ -2798,15 +2781,20 @@ fn emit_rowid_conflict_halt(
 fn emit_unique_conflict_halt(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    btree_table: &BTreeTable,
+    target_table: &JoinedTable,
     index: &Index,
     idx_start_reg: usize,
     num_cols: usize,
     on_conflict: ResolveType,
 ) -> crate::Result<()> {
-    let mut constraint_info =
-        ConstraintInfo::unique_index(btree_table, index, idx_start_reg..idx_start_reg + num_cols);
-    emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
+    let btree_table = &*target_table.table.require_btree()?;
+    let mut constraint_info = ConstraintInfo::unique_index(
+        target_table.namespace.id,
+        btree_table,
+        index,
+        idx_start_reg..idx_start_reg + num_cols,
+    );
+    emit_typed_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(constraint_info)),

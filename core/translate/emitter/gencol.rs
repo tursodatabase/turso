@@ -1,10 +1,6 @@
-use crate::schema::{BTreeTable, Column, ColumnLayout, ColumnsTopologicalSort};
-use crate::translate::expr::{
-    emit_custom_type_encode_columns, emit_stored_column, maybe_apply_affinity, translate_expr,
-    translate_expr_no_constant_opt, NoConstantOptReason,
-};
-use crate::translate::plan::ColumnMask;
-use crate::vdbe::builder::{DmlColumnContext, DmlRowForm, SelfTableContext};
+use crate::schema::{BTreeTable, ColumnsTopologicalSort};
+use crate::translate::expr::{emit_stored_column, maybe_apply_affinity, translate_expr};
+use crate::vdbe::builder::{DmlColumnContext, SelfTableContext};
 use crate::{Arc, Result};
 
 use super::{ProgramBuilder, Resolver};
@@ -21,7 +17,7 @@ pub(in crate::translate) fn emit_row_from_cursor(
     let columns = table.columns();
     for (idx, column) in columns.iter().enumerate() {
         if !column.is_virtual_generated() {
-            emit_stored_column(program, cursor_id, idx, column_regs[idx], resolver)?;
+            emit_stored_column(program, cursor_id, idx, column_regs[idx]);
             maybe_apply_affinity(column, column_regs[idx], program);
         }
     }
@@ -120,37 +116,7 @@ fn emit_generated_columns(
                 continue;
             };
             let target_reg = dml_ctx.to_column_reg(idx);
-            let stores_value = dml_ctx.holds_stored_value(idx);
-            if stores_value
-                && resolver
-                    .schema()
-                    .column_has_custom_type(column, table.is_strict)
-            {
-                // ENCODE changes the register in place below, so the expression must
-                // write the register again for each row.
-                translate_expr_no_constant_opt(
-                    program,
-                    None,
-                    expr,
-                    target_reg,
-                    resolver,
-                    NoConstantOptReason::CustomTypeEncode,
-                )?;
-            } else {
-                translate_expr(program, None, expr, target_reg, resolver)?;
-            }
-            let source = crate::translate::expr::expr_type::cast_source_of(
-                expr,
-                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-                resolver.schema(),
-            );
-            if stores_value {
-                emit_virtual_column_store(program, resolver, column, target_reg, table, source)?;
-            } else {
-                emit_generated_column_assignment_cast(
-                    program, resolver, column, target_reg, table, source,
-                )?;
-            }
+            translate_expr(program, None, expr, target_reg, resolver)?;
             program.emit_column_affinity(target_reg, column.affinity());
         }
         Ok(())

@@ -3,8 +3,8 @@
 use crate::ast;
 use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
-    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
-    DropIndex, DropSequence, DropTable, DropTrigger, DropType, DropView, TableText,
+    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, DropIndex,
+    DropSequence, DropTable, DropTrigger, DropView, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::translate::collate::CollationSeq;
@@ -17,16 +17,13 @@ use crate::translate::schema::sqlite_schema_alter_rows::{
     emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
     emit_rename_column_rows, emit_rename_table_rows,
 };
-use crate::translate::schema::{collect_autoindexes, emit_schema_cookie, SQLITE_TABLEID};
+use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_table_sql};
 use crate::translate::ProgramBuilder;
-use crate::util::{renamed_automatic_index_name, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX};
+use crate::util::renamed_automatic_index_name;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{
-    to_u32, CmpInsFlags, ConstraintInfo, Cookie, IdxInsertFlags, InsertFlags, Insn,
-    RegisterOrLiteral, TypeText,
-};
-use crate::{turso_assert, CaptureDataChangesExt, Result, MAIN_DB_ID};
+use crate::vdbe::insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral};
+use crate::{CaptureDataChangesExt, Result};
 
 /// The catalog of a SQLite database: a row of `sqlite_schema` per object,
 /// with the SQL text that creates it.
@@ -81,6 +78,12 @@ impl Catalog for SqliteCatalog {
             }
             CatalogCmd::DropFunction(_) => {
                 crate::bail_parse_error!("DROP FUNCTION is not supported")
+            }
+            CatalogCmd::DialectCatalog(statement) => {
+                unreachable!(
+                    "SQLite writes no statement that only a dialect knows: {}",
+                    statement.sql
+                )
             }
         }
     }
@@ -203,11 +206,14 @@ fn emit_create_index_row(
     // SQLite stores the index name as the statement wrote it, and the
     // table name as the CREATE statement of the table wrote it.
     let stored_name = resolver.mangle_name(namespace, index.written_name.as_str());
-    let sql = canonical_create_index_sql(
-        index.statement,
-        resolver.name_in_sql(namespace, index.written_name),
-        resolver.name_in_sql(namespace, index.written_table),
-    );
+    let idx_name = resolver.name_in_sql(namespace, index.written_name);
+    let tbl_name = resolver.name_in_sql(namespace, index.written_table);
+    let sql = canonical_create_index_sql(index.statement, idx_name.clone(), tbl_name.clone());
+    // The resolver's dialect parsed the statement, as for a table ([table_sql]).
+    let sql = resolver
+        .catalog
+        .dialect
+        .format_index_sql(index, sql, &idx_name, &tbl_name)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     let cdc_table = prepare_cdc_if_necessary(

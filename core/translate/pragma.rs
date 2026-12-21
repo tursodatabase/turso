@@ -1892,7 +1892,8 @@ fn query_pragma(
             let base_reg = register;
             program.alloc_registers(5); // 6 total (1 already allocated)
 
-            // Built-in types: NULL parent, encode, coerce, default, operators
+            // One row for each built-in STRICT type, with NULL in the parent, encode,
+            // coerce, default and operators columns.
             for builtin in &["INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
                 program.emit_string8(builtin.to_string(), base_reg);
                 program.emit_null(base_reg + 1, Some(base_reg + 5));

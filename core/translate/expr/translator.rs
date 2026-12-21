@@ -13,7 +13,7 @@ pub enum NoConstantOptReason {
     /// all values into the last one.
     InListEphemeral,
     /// A BEFORE trigger of the statement assigns to the column, so it writes
-    /// the register of the column for each row. A constant that the statement
+    /// the column's register for each row. A constant that the statement
     /// loads into that register one time keeps the value that the trigger set
     /// for an earlier row.
     TriggerAssignment,
@@ -73,9 +73,7 @@ pub fn resolve_expr(
     if let Some(reg) = resolver.resolve_cached_expr_reg(expr) {
         return Ok(reg);
     }
-    // As in SQLite, a constant that calls a function is not reused: the
-    // translation of some functions depends on where they are called, such as
-    // `union_value()` on the column it writes.
+    // As in SQLite, a constant that calls a function is not reused.
     let reusable = expr.is_constant(resolver)
         && !walk::expr_contains_function(
             expr,
@@ -115,7 +113,7 @@ pub fn translate_expr(
             .catalog
             .dialect
             .evaluates_failing_constants_when_reached()
-            && expression_can_fail_on_input(expr, &TypeEnv::new(referenced_tables, resolver))
+            && expression_can_fail_on_input(expr, &ExprContext::new(referenced_tables, resolver))
         {
             // Like SQLite's sqlite3ExprCodeRunJustOnce(): a constant that can raise an
             // error must not run before the code that uses it is reached, e.g.
@@ -259,31 +257,7 @@ fn translate_expr_by_kind(
         ast::Expr::Like { .. } => {
             translate_like_expr(program, referenced_tables, expr, target_register, resolver)
         }
-        // The dialect gives the value of its keyword when the statement runs,
-        // because the value can be different in the next run of a prepared
-        // statement.
-        ast::Expr::Literal(ast::Literal::Keyword(word))
-            if resolver.catalog.dialect.is_value_keyword(word) =>
-        {
-            emit_function_call(
-                program,
-                FuncCtx::new(Func::Dialect(word.clone()), 0),
-                &[],
-                target_register,
-            )?;
-            Ok(target_register)
-        }
-        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
-            emit_literal(program, lit, target_register)
-        }
-        ast::Expr::TypedCall { function, args, .. } => translate_typed_call(
-            program,
-            referenced_tables,
-            *function,
-            args,
-            target_register,
-            resolver,
-        ),
+        ast::Expr::Literal(lit) => emit_literal(program, lit, target_register),
         ast::Expr::Unresolved(_) => {
             unreachable!("name binding replaces each unresolved node")
         }
@@ -336,8 +310,8 @@ fn translate_expr_by_kind(
         ast::Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        ast::Expr::Array { .. } => {
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     }
 }
@@ -383,6 +357,7 @@ fn translate_subquery_result_expr(
         lhs,
         not_in,
         query_type,
+        ..
     } = expr
     else {
         unreachable!("translate_subquery_result_expr expects Expr::SubqueryResult");
@@ -420,42 +395,13 @@ fn translate_subquery_result_expr(
             let lhs_column_count = lhs_columns.len();
             let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
-                let read_as = read_untyped_operand_as(lhs_column, resolver.schema(), || {
-                    let column_types = resolver
-                        .subqueries
-                        .in_column_types(*subquery_id)
-                        .ok_or_else(|| {
-                            LimboError::InternalError(format!(
-                                "IN subquery {subquery_id} has no result column types"
-                            ))
-                        })?;
-                    column_types.get(i).cloned().ok_or_else(|| {
-                        LimboError::InternalError(format!(
-                            "IN subquery {subquery_id} has no result column {i}"
-                        ))
-                    })
-                })?;
-                match read_as {
-                    Some(resolved) => {
-                        translate_untyped_operand_as(
-                            program,
-                            referenced_tables,
-                            lhs_column,
-                            &resolved,
-                            lhs_column_regs_start + i,
-                            resolver,
-                        )?;
-                    }
-                    None => {
-                        translate_expr(
-                            program,
-                            referenced_tables,
-                            lhs_column,
-                            lhs_column_regs_start + i,
-                            resolver,
-                        )?;
-                    }
-                }
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    lhs_column,
+                    lhs_column_regs_start + i,
+                    resolver,
+                )?;
             }
             // The NULL checks come after every column is loaded, because the
             // scan at label_null_rewind compares all of them.
@@ -625,7 +571,12 @@ fn translate_subquery_result_expr(
             row_count_reg,
         } => {
             if *num_regs != 1 {
-                crate::bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
+                return Err(resolver.catalog.dialect.refusal_error(
+                    crate::dialect::Refusal::ScalarSubqueryColumnCount {
+                        columns: *num_regs,
+                        in_result_list: false,
+                    },
+                ));
             }
             if let Some(row_count_reg) = *row_count_reg {
                 program.emit_insn(Insn::HaltIfNull {
@@ -751,35 +702,14 @@ fn translate_case_expr(
         )?;
     };
     for (when_expr, then_expr) in when_then_pairs {
-        let when_type = match base {
-            Some(base_expr) => {
-                untyped_operand_type(when_expr, base_expr, referenced_tables, resolver)?
-            }
-            None => None,
-        };
-        // A WHEN value read as a value of the base's type gets its own
-        // register, so its conversion is computed once.
-        let when_reg = match when_type {
-            Some(resolved) => {
-                let reg = program.alloc_register();
-                translate_untyped_operand_as(
-                    program,
-                    referenced_tables,
-                    when_expr,
-                    &resolved,
-                    reg,
-                    resolver,
-                )?
-            }
-            None => translate_expr_no_constant_opt(
-                program,
-                referenced_tables,
-                when_expr,
-                expr_reg,
-                resolver,
-                NoConstantOptReason::RegisterReuse,
-            )?,
-        };
+        let when_reg = translate_expr_no_constant_opt(
+            program,
+            referenced_tables,
+            when_expr,
+            expr_reg,
+            resolver,
+            NoConstantOptReason::RegisterReuse,
+        )?;
         match base_reg {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
             Some(base_reg) => program.emit_insn(Insn::Ne {
@@ -810,12 +740,13 @@ fn translate_case_expr(
             }),
         };
         // THEN...
-        translate_returned_value(
+        translate_expr_no_constant_opt(
             program,
             referenced_tables,
             then_expr,
             target_register,
             resolver,
+            NoConstantOptReason::RegisterReuse,
         )?;
         program.emit_insn(Insn::Goto {
             target_pc: return_label,
@@ -827,12 +758,13 @@ fn translate_case_expr(
     }
     match else_expr {
         Some(expr) => {
-            translate_returned_value(
+            translate_expr_no_constant_opt(
                 program,
                 referenced_tables,
                 expr,
                 target_register,
                 resolver,
+                NoConstantOptReason::RegisterReuse,
             )?;
         }
         // If ELSE isn't specified, it means ELSE null.
@@ -859,24 +791,7 @@ fn translate_cast_expr(
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
     let type_name = type_name.as_ref();
-    // A CAST to a custom type gives the value a column of the type reads, after
-    // ENCODE and then DECODE, so that operators, functions and comparisons see
-    // both alike: `CAST(42 AS cents)` is 42, and `-CAST(1.5 AS numeric(10,2))`
-    // runs numeric's `-` on 1.50.
-    translate_expr(
-        program,
-        referenced_tables,
-        operand,
-        target_register,
-        resolver,
-    )?;
-
-    if let (CastDecision::EngineRules, Some(tn)) = (&applied, type_name) {
-        let source = type_of(expr, &env);
-        let target = custom_type_cast_chain(tn, resolver.schema())?;
-        check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
-        emit_output_before_cast(program, &source, tn, target_register, resolver)?;
-    }
+    translate_expr(program, referenced_tables, expr, target_register, resolver)?;
 
     let cast_type_name = type_name.as_ref().map(|tn| crate::util::dequote(&tn.name));
 
@@ -903,8 +818,7 @@ fn translate_collate_expr(
         unreachable!("translate_collate_expr expects Expr::Collate");
     };
     // COLLATE does not change the value. Comparisons read the collation from
-    // the expression tree; resolving it here only rejects unknown names and
-    // types that take no collation, such as `d COLLATE nocase` for a date d.
+    // the expression tree; resolving it here only rejects unknown names.
     translate_expr(program, referenced_tables, expr, target_register, resolver)?;
     resolver.resolve_collation(collation.as_str())?;
     Ok(target_register)
@@ -920,11 +834,11 @@ fn translate_function_call_expr(
 ) -> Result<usize> {
     let ast::Expr::FunctionCall {
         name,
-        distinctness,
+        distinctness: _,
         args,
         filter_over,
-        order_by,
-        within_group,
+        order_by: _,
+        within_group: _,
         schema_expr,
     } = expr
     else {
@@ -984,31 +898,14 @@ fn translate_function_call_expr(
                 name.as_str()
             )
         }
-        Func::External(_) | Func::Dialect(_) => {
-            let argument_types: Vec<String> = match &func_ctx.func {
-                Func::External(external) if external.func.receives_argument_types() => {
-                    let env = TypeEnv::new(referenced_tables, resolver);
-                    let written_types: Vec<ExprType> =
-                        args.iter().map(|arg| type_of(arg, &env)).collect();
-                    written_types
-                        .into_iter()
-                        .map(|ty| argument_type_text(ty, resolver.schema()))
-                        .collect()
-                }
-                _ => Vec::new(),
-            };
-            let total_count = args_count + argument_types.len();
-            let regs = program.alloc_registers(total_count);
+        Func::External(_) => {
+            let regs = program.alloc_registers(args_count);
             for (i, arg_expr) in args.iter().enumerate() {
                 translate_expr(program, referenced_tables, arg_expr, regs + i, resolver)?;
             }
 
             // Use shared function call helper
-            let arg_registers: Vec<usize> = (regs..regs + total_count).collect();
-            let func_ctx = FuncCtx {
-                arg_count: crate::vdbe::insn::to_u32(total_count),
-                ..func_ctx
-            };
+            let arg_registers: Vec<usize> = (regs..regs + args_count).collect();
             emit_function_call(program, func_ctx, &arg_registers, target_register)?;
 
             Ok(target_register)
@@ -1084,35 +981,7 @@ fn translate_function_call_expr(
                 ScalarFunc::Cast => {
                     unreachable!("this is always ast::Expr::Cast")
                 }
-                // Arity and custom-types checks are done at bind time
-                // in validate_custom_type_function_call.
-                ScalarFunc::Array => {
-                    let elements_are_arrays =
-                        array_constructor_of_arrays(referenced_tables, resolver, args);
-                    let values: Vec<&ast::Expr> = args.iter().map(|arg| arg.as_ref()).collect();
-                    translate_make_array(
-                        program,
-                        referenced_tables,
-                        resolver,
-                        &values,
-                        target_register,
-                        elements_are_arrays,
-                    )
-                }
-                ScalarFunc::ArrayElement => translate_array_element(
-                    program,
-                    referenced_tables,
-                    resolver,
-                    args,
-                    target_register,
-                    false,
-                ),
-                ScalarFunc::ArraySetElement => {
-                    assert_engine_arrays(resolver);
-                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
-                                [array_reg <- 0, index_reg <- 1, value_reg <- 2],
-                                Insn::ArraySetElement { array_reg, index_reg, value_reg, dest: target_register })
-                }
+                // Arity is checked at bind time.
                 ScalarFunc::Changes | ScalarFunc::TotalChanges => {
                     if !args.is_empty() {
                         crate::bail_parse_error!("{} function with more than 0 arguments", srf);
@@ -1133,12 +1002,13 @@ fn translate_function_call_expr(
                     // whenever a not null check succeeds, we jump to the end of the series
                     let label_coalesce_end = program.allocate_label();
                     for (index, arg) in args.iter().enumerate() {
-                        let reg = translate_returned_value(
+                        let reg = translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             arg,
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                         if index < args.len() - 1 {
                             program.emit_insn(Insn::NotNull {
@@ -1210,12 +1080,13 @@ fn translate_function_call_expr(
                         );
                     }
                     let temp_reg = program.alloc_register();
-                    translate_returned_value(
+                    translate_expr_no_constant_opt(
                         program,
                         referenced_tables,
                         &args[0],
                         temp_reg,
                         resolver,
+                        NoConstantOptReason::RegisterReuse,
                     )?;
                     let before_copy_label = program.allocate_label();
                     program.emit_insn(Insn::NotNull {
@@ -1223,12 +1094,13 @@ fn translate_function_call_expr(
                         target_pc: before_copy_label,
                     });
 
-                    translate_returned_value(
+                    translate_expr_no_constant_opt(
                         program,
                         referenced_tables,
                         &args[1],
                         temp_reg,
                         resolver,
+                        NoConstantOptReason::RegisterReuse,
                     )?;
                     program.preassign_label_to_next_insn(before_copy_label);
                     program.emit_insn(Insn::Copy {
@@ -1265,12 +1137,13 @@ fn translate_function_call_expr(
                             jump_if_null: true,
                         });
 
-                        translate_returned_value(
+                        translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             value_expr,
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                         program.emit_insn(Insn::Goto {
                             target_pc: iif_end_label,
@@ -1280,12 +1153,13 @@ fn translate_function_call_expr(
                     }
 
                     if args.len() % 2 != 0 {
-                        translate_returned_value(
+                        translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             args.last().unwrap(),
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                     } else {
                         program.emit_insn(Insn::Null {
@@ -1427,7 +1301,9 @@ fn translate_function_call_expr(
                         crate::bail_parse_error!("min function with no arguments");
                     }
                     let start_reg = program.alloc_registers(args.len());
-                    translate_compared_args(program, referenced_tables, args, start_reg, resolver)?;
+                    for (i, arg) in args.iter().enumerate() {
+                        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
+                    }
 
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
@@ -1449,20 +1325,8 @@ fn translate_function_call_expr(
                     // since translate_expr may allocate internal registers.
                     let first_reg = program.alloc_register();
                     let second_reg = program.alloc_register();
-                    if matches!(srf, ScalarFunc::Nullif) {
-                        translate_compared_pair(
-                            program,
-                            referenced_tables,
-                            &args[0],
-                            &args[1],
-                            first_reg,
-                            second_reg,
-                            resolver,
-                        )?;
-                    } else {
-                        translate_expr(program, referenced_tables, &args[0], first_reg, resolver)?;
-                        translate_expr(program, referenced_tables, &args[1], second_reg, resolver)?;
-                    }
+                    translate_expr(program, referenced_tables, &args[0], first_reg, resolver)?;
+                    translate_expr(program, referenced_tables, &args[1], second_reg, resolver)?;
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
                         start_reg: crate::vdbe::insn::to_u32(first_reg),
@@ -1821,17 +1685,7 @@ fn translate_id_expr(
     let ast::Expr::Id(id) = expr else {
         unreachable!("translate_id_expr expects Expr::Id");
     };
-    // Check for custom type expression overrides (e.g. `value` placeholder)
-    if let Some(reg) = program.id_register_override(id.as_str()) {
-        program.emit_insn(Insn::Copy {
-            src_reg: reg,
-            dst_reg: target_register,
-            extra_amount: 0,
-        });
-        return Ok(target_register);
-    }
-    // As in SQLite, only a double-quoted name may be read as a string, so in a
-    // custom type's `ENCODE value * f` an unknown `f` is an error, not 'f'.
+    // As in SQLite, only a double-quoted name may be read as a string.
     if !resolver.dqs_dml.is_enabled() || !id.quoted_with('"') {
         crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
     }
@@ -2107,33 +1961,18 @@ fn translate_column_expr(
                                 *column
                             };
 
-                        emit_stored_column(
-                            program,
-                            read_cursor,
-                            column,
-                            target_register,
-                            resolver,
-                        )?;
+                        emit_stored_column(program, read_cursor, column, target_register);
                     }
                 }
                 let table_col_idx = *column;
                 let Some(column) = table.get_column_at(table_col_idx) else {
                     crate::bail_parse_error!("column index out of bounds");
                 };
-                // Skip affinity for custom types — the stored value is
-                // already in BASE type format; the custom type name may
-                // produce wrong affinity (e.g. "doubled" → REAL due to "DOUB").
-                //
-                // Also skip for virtual columns without a stored index value,
+                // Skip for virtual columns without a stored index value,
                 // we already applied affinity for these.
                 let virtual_already_applied =
                     table_column.is_virtual_generated() && !read_from_index;
-                if !(virtual_already_applied
-                    || resolver
-                        .schema()
-                        .get_type_def(&column.ty_str, table.is_strict())
-                        .is_some())
-                {
+                if !virtual_already_applied {
                     maybe_apply_affinity(column, target_register, program);
                 }
             }
@@ -2604,9 +2443,7 @@ fn translate_raise_expr(
         }
         ResolveType::Replace => {
             crate::bail_parse_error!("REPLACE is not valid for RAISE");
-        } // If the custom type requires parameters but the CAST
-          // doesn't provide them (e.g. CAST(x AS NUMERIC) vs
-          // CAST(x AS numeric(10,2))), fall through to regular CAST.
+        }
     }
     Ok(target_register)
 }

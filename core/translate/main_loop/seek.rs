@@ -1,8 +1,5 @@
 use super::*;
-use crate::ast::{self, NullsOrder};
-use crate::schema::Column;
-use crate::translate::expr::bound_to_table;
-use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv};
+use crate::ast::NullsOrder;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
@@ -157,26 +154,16 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
 
         for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
             let reg = self.start_reg + i;
-            if let Some(source) = self
+            if self
                 .seek_def
                 .prefix
                 .get(i)
-                .and_then(|component| component.in_values.as_ref())
+                .is_some_and(|component| component.in_values.is_some())
             {
                 let cursor_id = self
                     .in_values_cursor_id
                     .expect("a seek key with an IN column needs the cursor of the IN values");
-                emit_in_seek_key(
-                    self.program,
-                    self.tables,
-                    &self.t_ctx.resolver,
-                    self.seek_index,
-                    source,
-                    cursor_id,
-                    self.loop_end,
-                    reg,
-                    i,
-                )?;
+                emit_in_seek_key(self.program, cursor_id, self.loop_end, reg);
                 continue;
             }
             match key {
@@ -193,10 +180,8 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     // soon as one shows up. `IS` matches NULL instead: keep the
                     // NULL in the seek register and let the index comparison
                     // find the rows whose key component is NULL.
-                    if !expr.is_nonnull(
-                        &TableMetadata::new(Some(self.tables)),
-                        &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
-                    ) && !self.seek_def.is_null_matching_key_component(i)
+                    if !expr.is_nonnull(&TableMetadata::new(Some(self.tables)))
+                        && !self.seek_def.is_null_matching_key_component(i)
                     {
                         self.program.emit_insn(Insn::IsNull {
                             reg,
@@ -347,17 +332,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     &self.t_ctx.resolver,
                     NoConstantOptReason::RegisterReuse,
                 )?;
-                if let Some(idx) = self.seek_index {
-                    encode_seek_keys_for_custom_types(
-                        self.program,
-                        self.tables,
-                        idx,
-                        last_reg,
-                        [Some(expr)],
-                        self.seek_def.prefix.len(),
-                        None,
-                        &self.t_ctx.resolver,
-                    )?;
+                if self.seek_index.is_some() {
                     let affinities = index_seek_affinities(self.seek_def, &self.seek_def.end);
                     if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
                         self.program.emit_insn(Insn::Affinity {
@@ -367,10 +342,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                         });
                     }
                 }
-                if !expr.is_nonnull(
-                    &TableMetadata::new(Some(self.tables)),
-                    &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
-                ) {
+                if !expr.is_nonnull(&TableMetadata::new(Some(self.tables))) {
                     self.program.emit_insn(Insn::IsNull {
                         reg: last_reg,
                         target_pc: self.loop_end,
