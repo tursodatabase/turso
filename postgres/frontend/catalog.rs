@@ -40,9 +40,9 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum,
-    PgEventTrigger, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
-    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
-    PgTrigger, PgType, PgUserMapping,
+    PgEventTrigger, PgForeignDataWrapper, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl,
+    PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt,
+    PgSubscription, PgTrigger, PgType, PgUserMapping,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1840,12 +1840,12 @@ macro_rules! builtin_catalogs {
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
             // pg_class, pg_constraint, pg_default_acl, pg_depend,
-            // pg_description, pg_enum, pg_event_trigger, pg_foreign_server,
-            // pg_index, pg_init_privs, pg_namespace, pg_parameter_acl,
-            // pg_policy, pg_publication, pg_publication_namespace,
-            // pg_publication_rel, pg_sequence, pg_statistic_ext,
-            // pg_subscription, pg_transform, pg_trigger, pg_type and
-            // pg_user_mapping.
+            // pg_description, pg_enum, pg_event_trigger,
+            // pg_foreign_data_wrapper, pg_foreign_server, pg_index,
+            // pg_init_privs, pg_namespace, pg_parameter_acl, pg_policy,
+            // pg_publication, pg_publication_namespace, pg_publication_rel,
+            // pg_sequence, pg_statistic_ext, pg_subscription, pg_transform,
+            // pg_trigger, pg_type and pg_user_mapping.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1875,6 +1875,12 @@ macro_rules! builtin_catalogs {
                 RelationKind::Table,
                 false,
             ),
+            (
+                PgForeignDataWrapper::OID as i64,
+                PgForeignDataWrapper::NAME,
+                RelationKind::Table,
+                false,
+            ),
             // register_catalog_modules registers these, which have no rows
             // and the number of columns of PostgreSQL.
             (3079, "pg_extension", RelationKind::Table, false),
@@ -1890,7 +1896,6 @@ macro_rules! builtin_catalogs {
             (3764, "pg_ts_template", RelationKind::Table, false),
             (3600, "pg_ts_dict", RelationKind::Table, false),
             (3602, "pg_ts_config", RelationKind::Table, false),
-            (2328, "pg_foreign_data_wrapper", RelationKind::Table, false),
             (2607, "pg_conversion", RelationKind::Table, false),
             (3541, "pg_range", RelationKind::Table, false),
             (2995, "pg_largeobject_metadata", RelationKind::Table, false),
@@ -4137,13 +4142,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             "CREATE TABLE pg_ts_config (
             oid INTEGER, cfgname name, cfgnamespace INTEGER, cfgowner INTEGER,
             cfgparser INTEGER, tableoid INTEGER HIDDEN
-        ) STRICT",
-        ),
-        (
-            "pg_foreign_data_wrapper",
-            "CREATE TABLE pg_foreign_data_wrapper (
-            oid INTEGER, fdwname name, fdwowner INTEGER, fdwhandler INTEGER,
-            fdwvalidator INTEGER, fdwacl TEXT[], fdwoptions TEXT[], tableoid INTEGER HIDDEN
         ) STRICT",
         ),
         (
