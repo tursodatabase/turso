@@ -41,7 +41,7 @@ use crate::skiplist::comparator::BasicComparator;
 use crate::skiplist::map::Entry;
 use crate::skiplist::SkipMap;
 use crate::sync::{Arc, Mutex};
-use crate::{turso_assert_eq, LimboError, Result};
+use crate::{turso_assert_eq, turso_assert_unreachable, LimboError, Result};
 use std::ops::Bound;
 use turso_macros::spec;
 
@@ -59,16 +59,6 @@ enum ChainWrite {
     /// The transaction ended a version and left none, for example a `DELETE` or
     /// an `UPDATE` that changes the key.
     Remove,
-}
-
-/// The writer of a `begin` or `end` field of a version, resolved through the
-/// state of the transaction when it was read.
-#[derive(Clone, Copy, Debug)]
-enum Writer {
-    /// A transaction that has not committed, with its id.
-    Uncommitted(TxID),
-    /// A committed transaction, with its commit timestamp.
-    Committed(u64),
 }
 
 /// The holders of the lock on one row.
@@ -235,7 +225,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return Err(LimboError::RowLockConflict);
         }
         for &holder_id in &holders.uncommitted {
-            if holder_id != tx.tx_id && self.other_tx_wins(tx, holder_id, end_ts) {
+            if holder_id != tx.tx_id && self.other_tx_wins(tx, holder_id, Some(end_ts)) {
                 tracing::debug!(
                     "check_row_locks_on_written_chain: tx {} removed {id:?}, which tx {holder_id} locked and wins",
                     tx.tx_id
@@ -259,58 +249,45 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let Some(end) = version.end() else {
                 return false;
             };
-            let writer_wins = match self.writer_of(end) {
-                Writer::Uncommitted(writer_id) if writer_id == tx.tx_id => false,
-                Writer::Uncommitted(writer_id) => match end_ts {
-                    Some(end_ts) => self.other_tx_wins(tx, writer_id, end_ts),
-                    // A writer that has not committed can still abort, so taking
-                    // the lock leaves the decision to the commit of either.
-                    None => false,
-                },
-                Writer::Committed(commit_ts) => commit_ts > tx.begin_ts,
+            let writer_wins = match end {
+                TxTimestampOrID::Timestamp(commit_ts) => commit_ts > tx.begin_ts,
+                TxTimestampOrID::TxID(writer_id) if writer_id == tx.tx_id => false,
+                TxTimestampOrID::TxID(writer_id) => self.other_tx_wins(tx, writer_id, end_ts),
             };
             writer_wins && chain_write_of(versions, end) == ChainWrite::Remove
         })
     }
 
-    /// True if the transaction `other_id`, which was not committed when the
-    /// caller found it as the writer of a version or as a lock holder, wins
-    /// over `tx`, which commits with `end_ts`.
-    fn other_tx_wins(&self, tx: &Transaction<A>, other_id: TxID, end_ts: u64) -> bool {
-        match lookup_tx_state(&self.txs, &self.finalized_tx_states, other_id) {
-            Some(TransactionState::Committed(commit_ts)) => commit_ts > tx.begin_ts,
+    /// True if the transaction `other_id` wins over `tx`. The caller found
+    /// `other_id` as the writer of a version or as a lock holder, and it still
+    /// has the lock of that version chain or of that lock entry. With `end_ts`,
+    /// `tx` is committing; without it, `tx` is taking a lock.
+    fn other_tx_wins(&self, tx: &Transaction<A>, other_id: TxID, end_ts: Option<u64>) -> bool {
+        let Some(other_state) = lookup_tx_state(&self.txs, &self.finalized_tx_states, other_id)
+        else {
+            // Commit rewrites the markers and the locks of a transaction, and
+            // rollback removes them, before the transaction leaves `txs`. Each
+            // of them takes the lock that the caller has.
+            turso_assert_unreachable!(
+                "a version or a row lock names a transaction that left the store",
+                { "tx_id": tx.tx_id, "other_id": other_id }
+            )
+        };
+        match other_state {
+            TransactionState::Committed(commit_ts) => commit_ts > tx.begin_ts,
             // A transaction preparing at or before `tx.begin_ts` is already in
             // `tx`'s snapshot via speculative reads/ignores and commit
             // dependencies. Otherwise the lower commit timestamp wins: `tx` is
             // preparing already, so a transaction with a higher one sees `tx`
-            // when it validates.
-            Some(TransactionState::Preparing(other_end_ts)) => {
-                other_end_ts > tx.begin_ts && other_end_ts < end_ts
+            // when it validates. A transaction that has not committed can
+            // still abort, so taking a lock leaves the decision to the commit
+            // of either.
+            TransactionState::Preparing(other_end_ts) => {
+                end_ts.is_some_and(|end_ts| other_end_ts > tx.begin_ts && other_end_ts < end_ts)
             }
             // An active transaction sees `tx` when it validates.
-            Some(TransactionState::Active) => false,
-            Some(TransactionState::Aborted) | Some(TransactionState::Terminated) => false,
-            // Commit rewrites the markers and the locks of a transaction, and
-            // rollback removes them, before the transaction leaves `txs`. If that
-            // ever fails, treat the other transaction as the winner.
-            None => {
-                tracing::debug!(
-                    "other_tx_wins: tx {other_id} is in neither txs nor finalized_tx_states; treating it as the winner"
-                );
-                true
-            }
-        }
-    }
-
-    fn writer_of(&self, field: TxTimestampOrID) -> Writer {
-        match field {
-            TxTimestampOrID::Timestamp(commit_ts) => Writer::Committed(commit_ts),
-            TxTimestampOrID::TxID(tx_id) => {
-                match lookup_tx_state(&self.txs, &self.finalized_tx_states, tx_id) {
-                    Some(TransactionState::Committed(commit_ts)) => Writer::Committed(commit_ts),
-                    _ => Writer::Uncommitted(tx_id),
-                }
-            }
+            TransactionState::Active => false,
+            TransactionState::Aborted | TransactionState::Terminated => false,
         }
     }
 

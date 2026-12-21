@@ -7150,8 +7150,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             );
             // Commit rewrites the id of the transaction in its row locks, and
             // rollback removes them, so no lock names a transaction that left
-            // `txs`. Lock checks treat a holder that they cannot find as a
-            // conflict.
+            // `txs`. Lock checks assert that they find each holder.
             turso_assert!(
                 tx.row_locks.lock().is_empty(),
                 "a transaction must rewrite or release its row locks before leaving txs",
