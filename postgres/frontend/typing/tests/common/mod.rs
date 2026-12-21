@@ -143,6 +143,14 @@ impl ColumnTypes for Cx {
         assert!(!self.subquery.is_empty(), "the case has no subquery");
         self.subquery.clone()
     }
+
+    fn column_level(&self, _table: TableInternalId) -> usize {
+        0
+    }
+
+    fn subquery_outer_tables(&self, _subquery_id: TableInternalId) -> Vec<TableInternalId> {
+        Vec::new()
+    }
 }
 
 static CX: Cx = Cx {
