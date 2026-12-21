@@ -391,7 +391,7 @@ pub(super) fn op_divide(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
+    _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Divide { lhs, rhs, dest }, insn);
@@ -402,7 +402,6 @@ pub(super) fn op_divide(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    check_divisor(connection, state, *lhs, *rhs)?;
     op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_divide)
 }
 
@@ -440,7 +439,7 @@ pub(super) fn op_remainder(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
+    _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Remainder { lhs, rhs, dest }, insn);
@@ -451,33 +450,7 @@ pub(super) fn op_remainder(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    check_divisor(connection, state, *lhs, *rhs)?;
     op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_remainder)
-}
-
-fn check_divisor(
-    connection: &Arc<Connection>,
-    state: &ProgramState,
-    lhs: usize,
-    rhs: usize,
-) -> Result<(), Box<LimboError>> {
-    if !connection.dialect_ref().errors_on_zero_divisor() {
-        return Ok(());
-    }
-    if matches!(state.registers[lhs].get_value(), Value::Null) {
-        return Ok(());
-    }
-    let rhs_val = state.registers[rhs].get_value();
-    if let Value::Text(t) = rhs_val {
-        match Numeric::from_value_strict(rhs_val) {
-            None => return Err(LimboError::InvalidTextRepresentation(t.as_str().to_owned()).into()),
-            Some(n) if !n.to_bool() => return Err(LimboError::DivisionByZero.into()),
-            _ => {}
-        }
-    } else if Numeric::from_value(rhs_val).is_some_and(|n| !n.to_bool()) {
-        return Err(LimboError::DivisionByZero.into());
-    }
-    Ok(())
 }
 
 pub(super) fn op_bit_and(
@@ -10395,9 +10368,7 @@ pub(super) fn op_function(
             MathFuncArity::Binary => {
                 let lhs = state.registers[*start_reg].get_value();
                 let rhs = state.registers[*start_reg + 1].get_value();
-                let dialect = connection.dialect();
-                let result =
-                    lhs.exec_math_binary(rhs, math_func, dialect.errors_on_zero_divisor())?;
+                let result = lhs.exec_math_binary(rhs, math_func);
                 state.registers.set_value(*dest, result);
             }
 

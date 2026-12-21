@@ -422,10 +422,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn errors_on_zero_divisor(&self) -> bool {
-        false
-    }
-
     fn evaluates_failing_constants_when_reached(&self) -> bool {
         true
     }

@@ -786,11 +786,6 @@ pub trait Dialect: Send + Sync + 'static {
     ///   havingQual), so `SELECT 1 FROM t HAVING true` returns one row.
     fn having_makes_query_grouped(&self) -> bool;
 
-    /// Whether integer division by zero raises an error.
-    ///
-    /// PostgreSQL raises SQLSTATE 22012. SQLite returns NULL.
-    fn errors_on_zero_divisor(&self) -> bool;
-
     /// Whether a constant expression that can raise an error, such as
     /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
     ///

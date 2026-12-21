@@ -798,10 +798,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn errors_on_zero_divisor(&self) -> bool {
-        true
-    }
-
     fn evaluates_failing_constants_when_reached(&self) -> bool {
         false
     }
