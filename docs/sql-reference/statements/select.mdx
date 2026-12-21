@@ -608,7 +608,7 @@ SELECT name FROM employees
 ORDER BY name;
 ```
 
-With SQLite syntax an ORDER BY term can be the alias, the name or the expression of a result column of any SELECT. In the PostgreSQL frontend, as in PostgreSQL, a term can only be a column number or the name of one result column of the first SELECT. A cast of that name to the type of the column in the set operation is also accepted. For an int column `a`, that is `a::int` in `SELECT a FROM t UNION SELECT 9`, and `a::numeric` in `SELECT a FROM t UNION SELECT 1.5`.
+With SQLite syntax an ORDER BY term can be the alias, the name or the expression of a result column of any SELECT. In the PostgreSQL frontend, as in PostgreSQL, a term can only be a column number or the name of one result column of the first SELECT. A cast of such a name follows the rule of SQLite syntax: it works when it is the same expression as a result column of a SELECT. For an int column `a`, `a::int` works in `SELECT a FROM t UNION SELECT 9`, and `a::numeric` works in `SELECT a FROM t UNION SELECT 1.5`.
 
 ```sql
 SELECT a AS x FROM t UNION SELECT 9 AS y ORDER BY y;

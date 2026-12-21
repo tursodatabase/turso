@@ -174,13 +174,16 @@ expect error {
     column "zz" does not exist
 }
 
-# A cast to the type that the result column already has does not change the
-# value, so the term is the column.
+# In PostgreSQL the ORDER BY sees the column with the type of the set
+# operation, so a cast to that type is the column. tursopg does not check the
+# type of a cast. It sorts by a cast that is the same expression as a result
+# column, as with SQLite syntax.
 @setup t
-test order-by-a-cast-of-a-column-to-its-own-type {
+test order-by-a-cast-of-a-column-to-the-type-of-the-set-operation {
     SELECT a FROM t UNION SELECT 9 ORDER BY a::int DESC;
-    SELECT a AS x FROM t UNION SELECT 9 ORDER BY CAST(x AS integer) DESC;
     SELECT a FROM t UNION SELECT 9::bigint ORDER BY a::bigint DESC;
+    SELECT a FROM t UNION SELECT 1.5 ORDER BY a::numeric DESC;
+    SELECT a FROM t UNION SELECT 1.5::float8 ORDER BY a::float8 DESC;
     SELECT b FROM t UNION SELECT 'q' ORDER BY b::text DESC;
 }
 expect {
@@ -190,8 +193,11 @@ expect {
     9
     2
     1
-    9
     2
+    1.5
+    1
+    2
+    1.5
     1
     z
     y
@@ -199,63 +205,46 @@ expect {
     q
 }
 
+# PostgreSQL refuses a cast to another type as an expression. tursopg reports
+# that the term matches no result column.
+@compat-gap "syntax:order-by"
 @setup t
 test order-by-a-cast-of-a-column-to-another-type {
     SELECT a FROM t UNION SELECT 9 ORDER BY a::bigint;
 }
 @sqlstate 0A000
-expect error {
-    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+expect error {}
+@sqlstate 42601
+expect @tursopg error {
+    1st ORDER BY term does not match any column in the result set
 }
 
+@compat-gap "syntax:order-by"
 @setup t
 test order-by-a-cast-of-a-column-to-the-type-of-its-first-select {
-    SELECT a FROM t UNION SELECT 9::bigint ORDER BY a::int;
-}
-@sqlstate 0A000
-expect error {
-    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
-}
-
-# The ORDER BY sees the column with the type of the set operation, which is
-# numeric or double precision here, not the int of the first SELECT.
-@setup t
-test order-by-a-cast-of-a-column-to-the-type-of-the-set-operation {
-    SELECT a FROM t UNION SELECT 1.5 ORDER BY a::numeric DESC;
-    SELECT a FROM t UNION SELECT 1.5::float8 ORDER BY a::float8 DESC;
-}
-expect {
-    2
-    1.5
-    1
-    2
-    1.5
-    1
-}
-
-@setup t
-test order-by-a-cast-of-a-column-to-the-type-of-its-first-select-in-a-numeric-set-operation {
     SELECT a FROM t UNION SELECT 1.5 ORDER BY a::int;
 }
 @sqlstate 0A000
-expect error {
-    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+expect error {}
+@sqlstate 42601
+expect @tursopg error {
+    1st ORDER BY term does not match any column in the result set
 }
 
-# PostgreSQL gives the column of the set operation the type varchar without a
-# length, so the cast to varchar(3) is an expression. tursopg keeps the length.
+# tursopg finds no table column x for the cast, as with SQLite syntax.
 @compat-gap "syntax:order-by"
 @setup t
-test order-by-a-cast-to-a-length-that-the-set-operation-drops {
-    SELECT b::varchar(3) AS v FROM t UNION SELECT 'q' ORDER BY v::varchar(3) DESC;
+test order-by-a-cast-of-an-alias {
+    SELECT a AS x FROM t UNION SELECT 9 ORDER BY CAST(x AS integer) DESC;
 }
-@sqlstate 0A000
-expect error {}
-expect @tursopg {
-    z
-    y
-    x
-    q
+expect {
+    9
+    2
+    1
+}
+@sqlstate 42601
+expect @tursopg error {
+    1st ORDER BY term does not match any column in the result set
 }
 
 # PostgreSQL checks the COLLATE against the column's type before it refuses the

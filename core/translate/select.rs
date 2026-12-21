@@ -2644,8 +2644,9 @@ fn resolve_compound_order_by_expr(
         _ => {}
     }
     if first_arm_name {
-        let index = compound_order_by_first_arm_name(expr, all_plans[0], root, resolver)?;
-        return Ok((index, None));
+        if let Some(index) = compound_order_by_first_arm_name(expr, all_plans[0], root, resolver)? {
+            return Ok((index, None));
+        }
     }
 
     for plan in all_plans {
@@ -2710,16 +2711,17 @@ fn resolve_compound_order_by_expr(
 }
 
 /// The index of the first SELECT's result column that the ORDER BY term names.
-/// The term must name exactly one column.
+/// The term must name exactly one column. None when the term is a cast of such a column,
+/// which the rule of the SQLite dialect decides.
 fn compound_order_by_first_arm_name(
     expr: &ast::Expr,
     first_arm: &SelectPlan,
     root: &BindScope,
     resolver: &Resolver,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
     let name = match result_columns_with_name(expr, first_arm, resolver) {
         Some((name, indexes)) => match indexes[..] {
-            [index] => return Ok(index),
+            [index] => return Ok(Some(index)),
             [_, _, ..] => {
                 crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous")
             }
@@ -2727,64 +2729,16 @@ fn compound_order_by_first_arm_name(
         },
         None => None,
     };
-    // In PostgreSQL the ORDER BY sees each result column with the type of the column in the
-    // set operation (transformSetOperationStmt), so a cast to that type does not change the
-    // value and the term is the column. Example: with `a` an int column, `SELECT a FROM t
-    // UNION SELECT 9 ORDER BY a::int` sorts by `a`, `ORDER BY a::bigint` fails with 0A000,
-    // and with `UNION SELECT 1.5` it is `ORDER BY a::numeric` that sorts by `a`. To find
-    // this out, the term is typed with the result column in place of its operand. The typer
-    // drops a cast to the type that its operand already has.
+    // FIXME(pg-typer-hooks): PostgreSQL takes a cast of a result column as that column when
+    // the cast is to the type of the set operation's column, and refuses any other cast
+    // with 0A000 (transformSetOperationStmt). Example: with `a` an int column,
+    // `SELECT a FROM t UNION SELECT 1.5 ORDER BY a::numeric` sorts by `a`, and
+    // `ORDER BY a::bigint` fails. That needs the type of the set operation's column, which
+    // the typer of the statement will give. Until then a cast of a column of the first
+    // SELECT follows the rule of the SQLite dialect.
     if let ast::Expr::Cast { expr: operand, .. } = expr {
-        let index = compound_order_by_first_arm_name(operand, first_arm, root, resolver)?;
-        let column = &first_arm.result_columns[index];
-        let placeholder = ast::Name::exact_str("result column");
-        let mut aliased_column = column.clone();
-        aliased_column.alias = Some(placeholder.as_str().into());
-        let mut term = expr.clone();
-        let ast::Expr::Cast { expr: operand, .. } = &mut term else {
-            unreachable!("the term is a cast");
-        };
-        **operand = ast::Expr::Id(placeholder);
-        let term_scope = BindScope {
-            aliases: std::slice::from_ref(&aliased_column),
-            aliases_before_columns: true,
-            alias_is_result_column: true,
-            allows_aggregates: true,
-            allows_windows: true,
-            completion: crate::translate::expr::FinishMode::Place(
-                crate::dialect::ExprClauseKind::SortOrGroup,
-            ),
-            ..*root
-        };
-        bind_and_rewrite_expr(
-            &mut term,
-            Some(&mut first_arm.table_references.clone()),
-            &term_scope,
-            resolver,
-        )?;
-        if exprs_are_equivalent(&term, &column.expr) {
-            return Ok(index);
-        }
-        // FIXME(pg-typer-hooks): without a typer for the statement, a column of the first
-        // SELECT whose type is not the type of the set operation's column is a cast to that
-        // type, and the typer does not drop a second cast to the same type. With typed result
-        // columns, the comparison above decides.
-        if let (
-            ast::Expr::Cast {
-                expr: cast_operand,
-                type_name: Some(term_type),
-            },
-            ast::Expr::Cast {
-                type_name: Some(column_type),
-                ..
-            },
-        ) = (&term, &column.expr)
-        {
-            if term_type == column_type && exprs_are_equivalent(cast_operand, &column.expr) {
-                return Ok(index);
-            }
-        }
-        return Err(invalid_compound_order_by_term());
+        compound_order_by_first_arm_name(operand, first_arm, root, resolver)?;
+        return Ok(None);
     }
     if name.is_none()
         && !matches!(
