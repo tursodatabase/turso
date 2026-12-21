@@ -38,7 +38,10 @@ has one line per row with every reference as an oid.
 verbatim. `genbki.pl` does not read it, and `initdb` runs it after it loads
 `postgres.bki`. It gives the argument defaults of the built-in functions,
 which `postgres.bki` leaves out, and the generator sets `pronargdefaults` and
-`proargdefaults` in `pg_proc` from it.
+`proargdefaults` in `pg_proc` from it. It also has the body of each function
+of `pg_catalog` that is written in SQL, as text. `pg_proc.prosqlbody` has the
+same body as a query tree, which only PostgreSQL can read. The generator
+writes the text to `PG_PROC_SQL_BODIES` in `../src/generated.rs`.
 
 `errcodes.txt` is `src/backend/utils/errcodes.txt` of the PostgreSQL source
 tree, copied verbatim. PostgreSQL's build makes `errcodes.h` from it. The

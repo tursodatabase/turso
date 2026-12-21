@@ -36,6 +36,7 @@
 //! - `bki` puts the rows of each catalog together.
 //! - `defaults` sets the argument defaults of the rows of `pg_proc` from
 //!   `system_functions.sql`, which `postgres.bki` does not have.
+//! - `sql_bodies` reads the SQL body text of the built-in SQL functions.
 //! - `column` gives a column its Rust type, and a value its Rust expression
 //!   and its SQL value.
 //! - `sql` writes the `CREATE TABLE` and `CREATE INDEX` statements of a
@@ -54,6 +55,11 @@
 //! built-in rows gets an empty table. A catalog gets a lookup by oid when
 //! a unique index of the file is on its first column alone.
 //!
+//! The struct of `pg_type` has a type parameter for its texts, so that the
+//! frontend keeps the rows that statements store as `PgType<String>`. Its
+//! `write_values` writes such a row in the form of the built-in rows, and
+//! `from_values` reads it back from these values.
+//!
 //! # The catalog as a SQLite table
 //!
 //! Each catalog also gets the SQL that stores it in a SQLite table:
@@ -71,25 +77,10 @@
 //! column can be the rowid of a table, so the rowid of a stored row is its
 //! oid.
 //!
-//! A column has a type of PostgreSQL that the PostgreSQL frontend
-//! registers. It is the type of the column in PostgreSQL when the frontend
-//! registers that type and can give its values in the form of the type.
-//! Any other column has the registered type that stores its values as the
-//! built-in rows write them:
-//!
-//! | bki type                                          | column type |
-//! |---------------------------------------------------|-------------|
-//! | `bool`, `name`, `text`, `oid`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector`, `timestamptz`, `bytea` | the bki type |
-//! | `char`                                            | `"char"`    |
-//! | `regproc`, `xid`                                  | `int4`      |
-//! | `_oid`, `_int2`, `_float4`, `_char`, `_text`      | the column type of the element and `[]`, such as `oid[]` and `"char"[]` |
-//! | `pg_node_tree`, `_aclitem`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `text` |
-//!
-//! The table is STRICT, so a column has the type that it names, and holds
-//! the values that the type stores. An
-//! array of `aclitem` is `text`, because the frontend does not register
-//! `aclitem`. A `regproc` holds the oid of a function, as PostgreSQL stores
-//! it.
+//! A column has the SQLite type of the values that the built-in rows
+//! write for it, as the next section gives them: `INTEGER`, `REAL` or
+//! `TEXT`. The table is STRICT, so a column holds only values of its type.
+//! `COLUMNS` gives the name and the PostgreSQL type of each column.
 //!
 //! # The built-in rows of a catalog
 //!
@@ -128,6 +119,7 @@ mod pin;
 #[path = "../../src/pinned.rs"]
 mod pinned;
 mod sql;
+mod sql_bodies;
 mod table;
 #[path = "../../src/text_out.rs"]
 mod text_out;
@@ -151,7 +143,7 @@ pub enum SqlValue {
 pub struct Upstream<'a> {
     /// `postgres.bki`: the columns and the indexes of each catalog.
     pub bki: &'a str,
-    /// `system_functions.sql`: the argument defaults of the functions.
+    /// `system_functions.sql`: argument defaults and SQL function bodies.
     pub system_functions: &'a str,
     /// `initdb.bki`: the rows of each catalog.
     pub initdb: &'a str,
@@ -177,6 +169,10 @@ pub fn generate(upstream: &Upstream) -> Result<String, String> {
         tables.push(table);
     }
     emit::emit_builtin_catalogs(&mut code, &tables);
+    emit::emit_sql_bodies(
+        &mut code,
+        &sql_bodies::read(&catalogs, upstream.system_functions)?,
+    );
     Ok(code)
 }
 
@@ -231,7 +227,7 @@ pub fn builtin_values(upstream: &Upstream) -> Result<Vec<(String, BuiltinValues)
 mod tests {
     use super::*;
 
-    const UPSTREAM: Upstream = Upstream {
+    pub(crate) const UPSTREAM: Upstream = Upstream {
         bki: include_str!("../../upstream/postgres.bki"),
         system_functions: include_str!("../../upstream/system_functions.sql"),
         initdb: include_str!("../../upstream/initdb.bki"),
@@ -244,7 +240,9 @@ mod tests {
         // PostgreSQL 18 has 64 catalogs. The bootstrap gives it 3,397
         // functions, and `initdb` adds 16: those of `information_schema`,
         // of the Snowball dictionaries and of PL/pgSQL.
+        // PG_PROC_SQL_BODIES is not a catalog, and only turso_pg_catalog reads it.
         assert_eq!(code.matches("\npub static PG_").count(), 64);
+        assert!(code.contains("pub(crate) static PG_PROC_SQL_BODIES: [(Oid, &str); 46] = ["));
         assert!(code.contains("pub static PG_PROC: [PgProc; 3413] = ["));
         // A catalog without built-in rows has an empty table.
         assert!(code.contains("pub static PG_TRIGGER: [PgTrigger; 0] = ["));
