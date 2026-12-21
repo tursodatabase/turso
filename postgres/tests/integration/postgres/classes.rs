@@ -1600,7 +1600,7 @@ fn assert_builtin_class_rows(pg: &turso_pg::PgConnection) {
             .as_int()
             .unwrap()
     };
-    assert_eq!(count("true"), 56);
+    assert_eq!(count("true"), 57);
     // Each row is a relation that regclass finds.
     assert_eq!(count("oid::regclass::text = oid::text"), 0);
     assert_eq!(count("relname IN ('pg_type', 'pg_foreign_table')"), 2);
