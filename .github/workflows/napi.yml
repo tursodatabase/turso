@@ -71,12 +71,12 @@ jobs:
           - host: blacksmith-4vcpu-ubuntu-2404
             target: x86_64-unknown-linux-musl
             artifact: db-bindings-x86_64-unknown-linux-musl
-            setup: rustup target add x86_64-unknown-linux-musl
+
             build: yarn workspace @tursodatabase/database napi-build --target x86_64-unknown-linux-musl -x
           - host: blacksmith-8vcpu-ubuntu-2404-arm
             target: aarch64-unknown-linux-musl
             artifact: db-bindings-aarch64-unknown-linux-musl
-            setup: rustup target add aarch64-unknown-linux-musl
+
             build: yarn workspace @tursodatabase/database napi-build --target aarch64-unknown-linux-musl -x
           - host: blacksmith-4vcpu-ubuntu-2404
             target: wasm32-wasip1-threads
@@ -306,6 +306,27 @@ jobs:
         shell: bash
       - name: Test bindings
         run: docker run --rm -v $(pwd):/build -w /build node:${{ matrix.node }}-alpine yarn workspace @tursodatabase/database test
+      - name: Test the packed database without workspace binaries
+        run: |
+          yarn workspace @tursodatabase/database tsc-build
+          cd packages/native
+          yarn napi-dirs
+          yarn napi-artifacts
+          yarn napi prepublish -t npm --skip-optional-publish --no-gh-release
+          mkdir packs
+          npm pack --pack-destination packs ../common . ./npm/linux-${{ matrix.arch }}-musl
+          docker run --rm -i --network none -v "$PWD/packs:/packs:ro" -w /app node:${{ matrix.node }}-alpine \
+            sh -ec 'npm install --offline --no-audit --no-fund /packs/*.tgz && node --input-type=module' <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { connect } from '@tursodatabase/database';
+          const pkg = JSON.parse(readFileSync('node_modules/@tursodatabase/database/package.json', 'utf8'));
+          assert.equal(pkg.optionalDependencies[`@tursodatabase/database-linux-${process.arch}-musl`], pkg.version);
+          const db = await connect(':memory:');
+          const stmt = await db.prepare('SELECT 1 AS x');
+          assert.equal((await stmt.get()).x, 1);
+          db.close();
+          JS
   test-db-windows-x64-msvc-binding:
     name: Test DB bindings on Windows-x64-msvc - node@${{ matrix.node }}
     timeout-minutes: 30
