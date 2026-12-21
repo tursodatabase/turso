@@ -8,6 +8,12 @@ use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![pgsql_version];
 
+/// The PostgreSQL version that version() and the `server_version` startup
+/// parameter of the server give. It is the version in `postgres/version`. A
+/// client such as psql chooses the catalog columns that it reads by this
+/// version.
+pub const SERVER_VERSION: &str = "18.7";
+
 /// The C function returns `PG_VERSION_STR`, a constant that the build of
 /// PostgreSQL makes:
 /// `PostgreSQL <PG_VERSION> on <host>, compiled by <compiler>, <n>-bit`.
@@ -16,8 +22,7 @@ pub(super) const PORTS: &[Port] = ports![pgsql_version];
 /// the platform and the compiler.
 fn pgsql_version(_call: &Call<'_>) -> Result<Value> {
     Ok(datum::text(format!(
-        "PostgreSQL {} (Turso v{})",
-        turso_pg_catalog::PG_VERSION,
+        "PostgreSQL {SERVER_VERSION} (Turso v{})",
         env!("CARGO_PKG_VERSION")
     )))
 }
@@ -33,7 +38,12 @@ mod tests {
     #[test]
     fn version_starts_with_the_version_of_postgresql() {
         let version = run("pgsql_version", &[]);
-        let prefix = format!("PostgreSQL {} (Turso v", turso_pg_catalog::PG_VERSION);
+        let prefix = format!("PostgreSQL {} (Turso v", super::SERVER_VERSION);
         assert!(datum::get_text(&version).starts_with(&prefix));
+        assert_eq!(
+            super::SERVER_VERSION,
+            include_str!("../../version").trim(),
+            "the version in postgres/version"
+        );
     }
 }

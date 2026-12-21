@@ -75,10 +75,6 @@ pub use text_out::push_array;
 /// The oid of the schema pg_catalog in `pg_namespace`.
 pub const PG_CATALOG_NAMESPACE: Oid = 11;
 
-/// The PostgreSQL release of the catalog files in `upstream/`. Clients such as psql choose
-/// their catalog queries by the server version, so the server reports this one.
-pub const PG_VERSION: &str = "18.4";
-
 /// The `pg_database` oid of the session's database. A tursopg file holds one database:
 /// the built-in `postgres` row, renamed to the database's name.
 pub const MY_DATABASE_ID: Oid = 5;
@@ -170,15 +166,6 @@ mod tests {
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
-    }
-
-    #[test]
-    fn the_version_is_the_release_of_the_upstream_files() {
-        let tag = include_str!("../upstream/VERSION")
-            .lines()
-            .find_map(|line| line.strip_prefix("tag: REL_"))
-            .expect("upstream/VERSION names the tag");
-        assert_eq!(PG_VERSION, tag.replace('_', "."));
     }
 
     #[test]

@@ -238,13 +238,12 @@ impl StartupHandler for UtcOnlyStartupHandler {
                 }
                 return Err(PgWireError::UserError(Box::new(info)));
             }
-        }
-        // Like `NoopHandler`, but with the catalog's server version instead of pgwire's default.
-        if let PgWireFrontendMessage::Startup(startup) = &message {
+            // The steps of pgwire's `NoopHandler`, with the version of
+            // tursopg in place of the version that pgwire gives.
             protocol_negotiation(client, startup).await?;
             save_startup_parameters_to_metadata(client, startup);
             let mut parameters = DefaultServerParameterProvider::default();
-            turso_pg_catalog::PG_VERSION.clone_into(&mut parameters.server_version);
+            turso_pg::SERVER_VERSION.clone_into(&mut parameters.server_version);
             finish_authentication(client, &parameters).await?;
         }
         Ok(())

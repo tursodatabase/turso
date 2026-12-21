@@ -81,6 +81,7 @@ mod varbit;
 mod varchar;
 mod varlena;
 mod version;
+pub use version::SERVER_VERSION;
 mod windowfuncs;
 mod xid;
 
