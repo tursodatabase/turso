@@ -2715,7 +2715,6 @@ pub enum Insn {
     /// nothing for its cursors.
     LockRow {
         cursor_id: CursorID,
-        mode: crate::mvcc::database::RowLockMode,
     },
 }
 

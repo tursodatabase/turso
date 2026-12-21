@@ -4238,9 +4238,7 @@ fn row_lock_gc_keeps_a_lock_committed_after_an_idle_horizon_sample() {
         .mvcc_store
         .begin_tx(db.conn.pager.load().clone())
         .unwrap();
-    db.mvcc_store
-        .lock_row(holder, parent.clone(), RowLockMode::KeyShare)
-        .unwrap();
+    db.mvcc_store.lock_row(holder, parent.clone()).unwrap();
     db.mvcc_store
         .insert(holder, generate_simple_string_row((-3).into(), 10, "child"))
         .unwrap();
@@ -4265,9 +4263,7 @@ fn row_lock_gc_incremental_with_zero_budget_does_not_report_completion() {
         .mvcc_store
         .begin_tx(db.conn.pager.load().clone())
         .unwrap();
-    db.mvcc_store
-        .lock_row(tx, parent, RowLockMode::KeyShare)
-        .unwrap();
+    db.mvcc_store.lock_row(tx, parent).unwrap();
     db.mvcc_store
         .insert(tx, generate_simple_string_row((-3).into(), 10, "child"))
         .unwrap();

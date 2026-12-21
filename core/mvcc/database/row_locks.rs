@@ -4,6 +4,14 @@
 //! write the row itself. A foreign key check locks the parent row that it found,
 //! because the child row that the transaction writes depends on the parent key.
 //!
+//! There is one kind of lock. It keeps the key of the row: a transaction that
+//! deletes the row or changes its key conflicts with the lock, and a
+//! transaction that changes other columns of the row does not. A lock covers
+//! one table row or one index entry. The key of a table row is its rowid, and
+//! the key of an index entry is the whole entry, rowid included. So a lock on
+//! an entry of a unique index also conflicts with a change of the rowid of the
+//! row. PostgreSQL counts only the columns of the unique index as the key.
+//!
 //! A lock never makes a transaction wait. A conflict between a lock and a write
 //! fails one of the two transactions with [`LimboError::RowLockConflict`]. The
 //! rules are the same as for a write-write conflict. A transaction wins if it
@@ -37,29 +45,6 @@ use crate::{turso_assert_eq, LimboError, Result};
 use std::ops::Bound;
 use turso_macros::spec;
 
-/// The strength of a row lock. The names are the ones of the PostgreSQL row
-/// lock modes, so that `SELECT ... FOR UPDATE` and the other locking clauses
-/// can add the stronger modes. A lock covers one table row or one index entry.
-/// So the key of a table row is its rowid, and the key of an index entry is the
-/// whole entry, rowid included. PostgreSQL counts the columns of every unique
-/// index as the key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowLockMode {
-    /// Keeps the key of the row. Another transaction may change other columns
-    /// of the row, but it may not delete the row or change its key. A foreign
-    /// key check takes it on the parent row.
-    KeyShare,
-}
-
-impl RowLockMode {
-    fn conflicts_with(self, write: ChainWrite) -> bool {
-        match (self, write) {
-            (RowLockMode::KeyShare, ChainWrite::Replace) => false,
-            (RowLockMode::KeyShare, ChainWrite::Remove) => true,
-        }
-    }
-}
-
 /// What a transaction did to a version chain that it wrote.
 ///
 /// A lock covers one version chain, that is one row of a table or one entry of
@@ -86,43 +71,22 @@ enum Writer {
     Committed(u64),
 }
 
-/// The holders of the locks on one row.
+/// The holders of the lock on one row.
 ///
 /// A committed holder conflicts with a writer only when the snapshot of the
-/// writer is older than the commit, so the newest commit of each mode decides
-/// for all committed holders of that mode. Keeping only that timestamp bounds
-/// the size of an entry by the number of open holders, also for a parent row
-/// that gets many child rows while an old snapshot keeps the locks alive.
+/// writer is older than the commit, so the newest commit decides for all
+/// committed holders. Keeping only that timestamp bounds the size of an entry
+/// by the number of open holders, also for a parent row that gets many child
+/// rows while an old snapshot keeps the locks alive.
 #[derive(Debug, Default)]
 struct RowLockHolders {
-    /// The holders that have not committed, with their modes.
-    uncommitted: Vec<(TxID, RowLockMode)>,
-    /// The newest commit timestamp of a transaction that held a key-share lock.
-    key_share_committed_ts: Option<u64>,
+    /// The holders that have not committed.
+    uncommitted: Vec<TxID>,
+    /// The newest commit timestamp of a holder.
+    committed_ts: Option<u64>,
 }
 
-impl RowLockHolders {
-    fn committed_ts_mut(&mut self, mode: RowLockMode) -> &mut Option<u64> {
-        match mode {
-            RowLockMode::KeyShare => &mut self.key_share_committed_ts,
-        }
-    }
-
-    /// True if a committed holder whose lock conflicts with `write` committed
-    /// after `begin_ts`.
-    fn committed_holder_conflicts(&self, write: ChainWrite, begin_ts: u64) -> bool {
-        RowLockMode::KeyShare.conflicts_with(write)
-            && self
-                .key_share_committed_ts
-                .is_some_and(|commit_ts| commit_ts > begin_ts)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.uncommitted.is_empty() && self.key_share_committed_ts.is_none()
-    }
-}
-
-/// The locks on one row.
+/// The lock on one row.
 #[derive(Debug, Default)]
 pub(super) struct RowLockEntry {
     holders: Mutex<RowLockHolders>,
@@ -136,7 +100,6 @@ type RowLockMapEntry<'a, A> = Entry<'a, RowID, Arc<RowLockEntry>, BasicComparato
 #[derive(Debug)]
 pub(super) struct HeldRowLock {
     id: RowID,
-    mode: RowLockMode,
     entry: Arc<RowLockEntry>,
 }
 
@@ -147,12 +110,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// committed after the snapshot of `tx_id` deleted the row or changed its
     /// key. The row must be visible to `tx_id`. Commit checks the lock again,
     /// because a transaction that has not committed yet can still conflict.
-    pub(in crate::mvcc) fn lock_row(
-        &self,
-        tx_id: TxID,
-        id: RowID,
-        mode: RowLockMode,
-    ) -> Result<()> {
+    pub(in crate::mvcc) fn lock_row(&self, tx_id: TxID, id: RowID) -> Result<()> {
         let tx = self
             .txs
             .get(&tx_id)
@@ -162,12 +120,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // A statement that writes many child rows of one parent locks the same
         // row again and again. Commit checks the held lock again, so a repeat
         // needs no check now.
-        if tx
-            .row_locks
-            .lock()
-            .last()
-            .is_some_and(|held| held.id == id && held.mode == mode)
-        {
+        if tx.row_locks.lock().last().is_some_and(|held| held.id == id) {
             return Ok(());
         }
         if let Some(versions) = self.version_chain_of(&id) {
@@ -178,9 +131,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if chain_write_of(&versions, TxTimestampOrID::TxID(tx_id)) == ChainWrite::Replace {
                 return Ok(());
             }
-            if self.lock_conflicts_with_chain(tx, &versions, mode, None) {
+            if self.lock_conflicts_with_chain(tx, &versions, None) {
                 tracing::debug!(
-                    "lock_row: tx {tx_id} cannot lock {id:?} in {mode:?}: a committed writer removed it"
+                    "lock_row: tx {tx_id} cannot lock {id:?}: a committed writer removed it"
                 );
                 return Err(LimboError::RowLockConflict);
             }
@@ -200,20 +153,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if map_entry.is_removed() {
                 continue;
             }
-            if holders
-                .uncommitted
-                .iter()
-                .any(|&(holder, held_mode)| holder == tx_id && held_mode == mode)
-            {
+            if holders.uncommitted.contains(&tx_id) {
                 return Ok(());
             }
             holders
                 .uncommitted
                 .try_reserve(1)
                 .map_err(TryReserveError::from)?;
-            holders.uncommitted.push((tx_id, mode));
+            holders.uncommitted.push(tx_id);
             drop(holders);
-            tx.row_locks.lock().push(HeldRowLock { id, mode, entry });
+            tx.row_locks.lock().push(HeldRowLock { id, entry });
             return Ok(());
         }
     }
@@ -234,11 +183,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let Some(versions) = self.version_chain_of(&lock.id) else {
                 continue;
             };
-            if self.lock_conflicts_with_chain(tx, &versions.read(), lock.mode, Some(end_ts)) {
+            if self.lock_conflicts_with_chain(tx, &versions.read(), Some(end_ts)) {
                 tracing::debug!(
-                    "check_held_row_locks: tx {} holds {:?} on {:?}, which a winning writer removed",
+                    "check_held_row_locks: tx {} holds a lock on {:?}, which a winning writer removed",
                     tx.tx_id,
-                    lock.mode,
                     lock.id
                 );
                 return Err(LimboError::RowLockConflict);
@@ -271,22 +219,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let Some(map_entry) = self.row_locks.get(id) else {
             return Ok(());
         };
-        let write = chain_write_of(&versions.read(), TxTimestampOrID::TxID(tx.tx_id));
+        if chain_write_of(&versions.read(), TxTimestampOrID::TxID(tx.tx_id)) == ChainWrite::Replace
+        {
+            return Ok(());
+        }
         let holders = map_entry.value().holders.lock();
-        if holders.committed_holder_conflicts(write, tx.begin_ts) {
+        if holders
+            .committed_ts
+            .is_some_and(|commit_ts| commit_ts > tx.begin_ts)
+        {
             tracing::debug!(
                 "check_row_locks_on_written_chain: tx {} removed {id:?}, which a holder that committed after its snapshot locked",
                 tx.tx_id
             );
             return Err(LimboError::RowLockConflict);
         }
-        for &(holder_id, mode) in &holders.uncommitted {
-            if holder_id != tx.tx_id
-                && mode.conflicts_with(write)
-                && self.other_tx_wins(tx, holder_id, end_ts)
-            {
+        for &holder_id in &holders.uncommitted {
+            if holder_id != tx.tx_id && self.other_tx_wins(tx, holder_id, end_ts) {
                 tracing::debug!(
-                    "check_row_locks_on_written_chain: tx {} removed {id:?}, which tx {holder_id} locked in {mode:?} and wins",
+                    "check_row_locks_on_written_chain: tx {} removed {id:?}, which tx {holder_id} locked and wins",
                     tx.tx_id
                 );
                 return Err(LimboError::RowLockConflict);
@@ -295,14 +246,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
-    /// True if another transaction deleted or changed the row of `versions` in a
-    /// way that conflicts with a lock of `tx` in `mode`, and wins over `tx`. With
-    /// `end_ts`, `tx` is committing; without it, `tx` is taking the lock.
+    /// True if another transaction deleted the row of `versions` or changed its
+    /// key, and wins over `tx`, which has a lock on the row. With `end_ts`,
+    /// `tx` is committing; without it, `tx` is taking the lock.
     fn lock_conflicts_with_chain(
         &self,
         tx: &Transaction<A>,
         versions: &[RowVersion],
-        mode: RowLockMode,
         end_ts: Option<u64>,
     ) -> bool {
         versions.iter().any(|version| {
@@ -319,7 +269,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 },
                 Writer::Committed(commit_ts) => commit_ts > tx.begin_ts,
             };
-            writer_wins && mode.conflicts_with(chain_write_of(versions, end))
+            writer_wins && chain_write_of(versions, end) == ChainWrite::Remove
         })
     }
 
@@ -378,11 +328,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let rewrite_from = held.len().saturating_sub(max);
         for lock in held.drain(rewrite_from..) {
             let mut holders = lock.entry.holders.lock();
-            holders
-                .uncommitted
-                .retain(|&(holder, held_mode)| !(holder == tx.tx_id && held_mode == lock.mode));
-            let committed_ts = holders.committed_ts_mut(lock.mode);
-            *committed_ts = Some(committed_ts.map_or(end_ts, |ts| ts.max(end_ts)));
+            holders.uncommitted.retain(|&holder| holder != tx.tx_id);
+            holders.committed_ts = Some(holders.committed_ts.map_or(end_ts, |ts| ts.max(end_ts)));
         }
         held.is_empty()
     }
@@ -401,7 +348,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .holders
                 .lock()
                 .uncommitted
-                .retain(|&(holder, held_mode)| !(holder == tx.tx_id && held_mode == lock.mode));
+                .retain(|&holder| holder != tx.tx_id);
         }
     }
 
@@ -467,9 +414,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 return last;
             }
             let mut holders = map_entry.value().holders.lock();
-            let committed_ts = holders.committed_ts_mut(RowLockMode::KeyShare);
-            if committed_ts.is_some_and(|commit_ts| commit_ts <= horizon) {
-                *committed_ts = None;
+            if holders
+                .committed_ts
+                .is_some_and(|commit_ts| commit_ts <= horizon)
+            {
+                holders.committed_ts = None;
             }
             if holders.is_empty() {
                 // `lock_row` checks the removed mark after it gets the lock of
@@ -480,6 +429,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             last = Some(map_entry.key().clone());
         }
         None
+    }
+}
+
+impl RowLockHolders {
+    fn is_empty(&self) -> bool {
+        self.uncommitted.is_empty() && self.committed_ts.is_none()
     }
 }
 

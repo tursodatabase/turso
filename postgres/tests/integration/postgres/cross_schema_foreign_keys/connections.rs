@@ -162,9 +162,9 @@ fn on_delete_cascade_into_another_schema_is_committed_in_mvcc_journal_mode(db: T
 // D-57: child row inserted after another transaction deleted its parent
 // The INSERT fails with SQLSTATE 40001 (serialization_failure), as in
 // PostgreSQL (REPEATABLE READ): its check locks user 2 (FOR KEY SHARE in
-// PostgreSQL, a key-share row lock in tursopg), and a transaction that
-// committed after the snapshot deleted that row. No profile references a
-// missing user.
+// PostgreSQL, a row lock in tursopg), and a transaction that committed
+// after the snapshot deleted that row. No profile references a missing
+// user.
 #[turso_macros::test]
 fn gap_d_57_child_insert_after_a_concurrent_parent_delete(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
@@ -189,7 +189,7 @@ fn gap_d_57_child_insert_after_a_concurrent_parent_delete(db: TempDatabase) {
 // tursopg: the DELETE succeeds, and the COMMIT fails with SQLSTATE 40001
 // (serialization_failure). The check of the DELETE looks for profiles in
 // the snapshot of its transaction, which does not have profile 20. The
-// commit finds the key-share row lock that the INSERT took on user 2.
+// commit finds the row lock that the INSERT took on user 2.
 // PostgreSQL (REPEATABLE READ): the DELETE fails with SQLSTATE 23503,
 // because its check also reads the rows that other transactions committed
 // after the snapshot. In both, no profile references a missing user.

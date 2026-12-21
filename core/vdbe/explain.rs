@@ -244,14 +244,14 @@ fn insn_to_row(
                     format!("r[{dest}..{end}]=NULL")
                 }),
             ),
-            Insn::LockRow { cursor_id, mode } => (
+            Insn::LockRow { cursor_id } => (
                 "LockRow",
                 *cursor_id as i64,
                 0,
                 0,
-                Value::build_text(format!("{mode:?}")),
+                Value::build_text(""),
                 0,
-                format!("Lock the row of cursor {cursor_id} in {mode:?} mode"),
+                format!("Lock the row of cursor {cursor_id}"),
             ),
             Insn::NullRow { cursor_id } => (
                 "NullRow",

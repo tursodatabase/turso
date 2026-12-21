@@ -77,7 +77,6 @@ mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 
 mod row_locks;
-pub use row_locks::RowLockMode;
 use row_locks::{HeldRowLock, RowLockMap};
 
 #[cfg(feature = "conn_raw_api")]
