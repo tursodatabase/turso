@@ -1913,6 +1913,22 @@ test pg-publication-rel-dump-discovery-is-empty {
 }
 expect {}
 
+# pg_publication_rel has a stored table, so these columns have the types of
+# PostgreSQL.
+test pg-publication-rel-columns-have-postgres-types {
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_publication_rel'::regclass
+      AND a.attname IN ('oid', 'prpubid', 'prrelid', 'prattrs')
+    ORDER BY a.attnum;
+}
+expect {
+    oid|oid|t
+    prpubid|oid|t
+    prrelid|oid|t
+    prattrs|int2vector|f
+}
+
 test pg-publication-namespace-pgdump-discovery-is-empty {
     SET search_path TO '';
     SELECT tableoid, oid, pnpubid, pnnspid
