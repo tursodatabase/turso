@@ -181,10 +181,10 @@ PRAGMA journal_mode = mvcc;
 
 Like BEGIN DEFERRED, BEGIN CONCURRENT itself opens nothing: the snapshot is taken when the transaction's first statement runs. Each connection reads from its own snapshot and writes independently. A commit that lands between BEGIN CONCURRENT and the transaction's first statement is visible to it.
 
-When COMMIT is issued, Turso checks whether any other transaction has modified the same rows since the snapshot was taken:
+When COMMIT is issued, Turso checks whether any other transaction has modified the same rows since the snapshot was taken. With foreign keys on, it also checks the row locks that are described below:
 
 - If there is no conflict, the transaction commits successfully.
-- If a write-write conflict is detected, the COMMIT fails and the transaction must be rolled back and retried.
+- If a write-write conflict or a row lock conflict is detected, the COMMIT fails and Turso rolls the transaction back. Retry the transaction.
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
 
@@ -201,6 +201,13 @@ The same applies when only one of the two uses `BEGIN CONCURRENT`, and to `ON DE
 - In each other case, both statements succeed, and the transaction that commits second fails at its `COMMIT`. This also applies when A is still open and deleted the parent row before B locked the parent key. Later statements of B that use the same parent row succeed too, because B has the lock already.
 
 No transaction waits for another one. So a transaction that deletes a parent row can fail again and again while other transactions insert child rows of that row and commit first.
+
+A row lock can also fail a transaction when no child row would lose its parent row:
+
+- The lock stays after transaction B commits, until every transaction that began before that commit has ended. So a transaction A with an older snapshot fails at its `COMMIT`, even if the child row was deleted again in the meantime.
+- A change of the rowid of the parent row conflicts with a lock on a `UNIQUE` key of that row, although the `UNIQUE` key itself stays.
+
+A transaction takes no row lock on a parent row that it inserted or updated itself. A write of another transaction to that row is a write-write conflict.
 
 Row locks apply only to connections that enforce foreign keys. A transaction that ran with `PRAGMA foreign_keys = OFF` takes no row lock, and it does not conflict with the row locks of other transactions. So it can delete a parent row while another transaction inserts a child row of it. The child row then has no parent row, as when the delete runs after the insert.
 

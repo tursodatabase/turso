@@ -1256,6 +1256,34 @@ fn passive_checkpoint_between_the_commits_keeps_the_conflict() {
     }
 }
 
+#[test]
+fn lock_of_a_committed_child_insert_stays_after_the_child_row_is_deleted() {
+    let db = parents_and_children("");
+    let parent_deleter = begin(&db);
+    let child_writer = connect(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+    child_writer
+        .execute("DELETE FROM child WHERE id = 20")
+        .unwrap();
+
+    // Parent 2 has no child row anymore. The lock stays until every
+    // transaction that began before the insert has ended, so this delete
+    // fails without need.
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+    assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 1);
+
+    // A transaction that begins now does not see the lock.
+    connect(&db)
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 0);
+}
+
 /// How [`commit_with_more_locks_than_one_step_moves`] ends the COMMIT.
 #[derive(Clone, Copy, Debug)]
 enum CommitEnd {

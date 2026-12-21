@@ -212,7 +212,7 @@ When a concurrent transaction commits, the database performs these steps:
    - The row is currently being modified by another active transaction, or
    - The row was modified by a transaction that committed after this transaction's begin timestamp
 
-3. **Row lock check**: A foreign key check locks the parent row that it finds, unless the transaction wrote that row itself. The lock stays after the transaction commits, until every transaction that began before that commit has ended. A row lock conflict occurs when another transaction has a commit timestamp that is after this transaction's begin timestamp and before this transaction's commit timestamp, and:
+3. **Row lock check**: A foreign key check locks the parent row that it finds, unless the transaction wrote that row itself. The lock stays after the transaction commits, until every transaction that began before that commit has ended. It stays even if the child row is deleted again in the meantime. A row lock conflict occurs when another transaction has a commit timestamp that is after this transaction's begin timestamp and before this transaction's commit timestamp, and:
    - It deleted a row that this transaction locked, or changed the key of that row, or
    - It holds a lock on a row that this transaction deleted, or whose key this transaction changed.
 
