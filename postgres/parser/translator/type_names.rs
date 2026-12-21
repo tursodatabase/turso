@@ -5,8 +5,6 @@ use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
 };
 use crate::ParseError;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use turso_ast as ast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,78 +360,6 @@ mod tests {
             (Some("s"), LONG_NAME) if resolution == TypeResolution::Created => {
                 Some(ResolvedTypeName::Scalar(format!("__turso_ns2_{LONG_NAME}")))
             }
-            _ => None,
-        })
-    }
-
-    fn translate_with(
-        sql: &str,
-        translator: PostgreSQLTranslator,
-    ) -> (ast::Stmt, Vec<(usize, String)>) {
-        let parsed = crate::parse(sql).unwrap();
-        let translator = translator.with_source_text(sql);
-        let stmt = translator.translate(&parsed).unwrap();
-        (stmt, translator.type_name_splices())
-    }
-
-    fn column_type(stmt: &ast::Stmt, index: usize) -> String {
-        let ast::Stmt::CreateTable {
-            body: ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
-            ..
-        } = stmt
-        else {
-            panic!("not a CREATE TABLE: {stmt:?}");
-        };
-        columns[index].col_type.as_ref().unwrap().name.clone()
-    }
-
-    #[test]
-    fn a_column_type_is_the_key_that_the_resolver_gives() {
-        let sql = "CREATE TABLE t (a s.color, b color, c int)";
-        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
-        let (stmt, splices) = translate_with(sql, translator);
-        assert_eq!(column_type(&stmt, 0), "__turso_ns2_color");
-        assert_eq!(column_type(&stmt, 1), "__turso_ns2_color");
-        assert_eq!(column_type(&stmt, 2), "int4");
-        assert_eq!(
-            splices,
-            [
-                (
-                    sql.find("color, c").unwrap(),
-                    "__turso_ns2_color".to_string()
-                ),
-                (
-                    sql.find("s.color").unwrap(),
-                    "__turso_ns2_color".to_string()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_name_that_the_resolver_does_not_know_keeps_its_name_and_has_no_splice() {
-        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
-        let (stmt, splices) = translate_with("CREATE TABLE t (a text, b varchar(5))", translator);
-        assert_eq!(column_type(&stmt, 0), "TEXT");
-        assert!(splices.is_empty());
-    }
-
-    #[test]
-    fn a_cast_is_read_once_and_has_one_splice() {
-        let sql = "SELECT 1::s.color, 2::color[]";
-        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
-        let (_, splices) = translate_with(sql, translator);
-        assert_eq!(splices.len(), 2);
-        assert!(splices.iter().all(|(_, key)| key == "__turso_ns2_color"));
-    }
-
-    #[test]
-    fn the_name_that_create_type_makes_is_spliced_with_its_key() {
-        let sql = "-- a comment\nCREATE TYPE s.color AS ENUM ('a')";
-        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
-        let (stmt, splices) = translate_with(sql, translator);
-        let ast::Stmt::CreateType { type_name, .. } = stmt else {
-            panic!("not a CREATE TYPE");
         };
         assert_eq!(type_name, "__turso_ns2_color");
         assert_eq!(

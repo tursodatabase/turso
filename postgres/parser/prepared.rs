@@ -6,8 +6,6 @@
 //! statement of its own, such as pg_dump, is the reason for this: a driver
 //! uses the extended query protocol instead.
 
-use pg_query::protobuf::a_const::Val;
-use pg_query::protobuf::{AConst, Node};
 use pg_query::{NodeEnum, NodeRef};
 
 use crate::type_name::written_type_name;
@@ -108,20 +106,6 @@ pub(crate) fn try_extract_prepare(
         .map_err(|error| {
             ParseError::not_supported(format!("this statement in PREPARE: {error}"))
         })?;
-    let mut parameters = parameters_of(&query)?;
-    if parameters
-        .iter()
-        .any(|(_, _, number)| *number as usize > parameter_count)
-    {
-        return Err(ParseError::not_supported(
-            "PREPARE with a parameter whose type is not written",
-        ));
-    }
-    parameters.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
-    let mut query = query;
-    for (_, end, _) in parameters {
-        query.insert_str(end, "::pg_catalog.oid");
-    }
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
         parameter_count,
@@ -137,11 +121,6 @@ pub fn try_extract_execute(
     else {
         return Ok(None);
     };
-    let args = stmt
-        .params
-        .iter()
-        .map(constant_text)
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(PgExecuteStmt {
         name: stmt.name.clone(),
         args,
@@ -157,66 +136,4 @@ pub(crate) fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDea
     Some(PgDeallocateStmt {
         name: (!stmt.isall).then(|| stmt.name.clone()),
     })
-}
-
-/// The byte span and the number of each parameter in `query`. The scanner
-/// finds every one, also in a part of the statement that the nodes of the
-/// parse tree do not list, such as the rows of a VALUES list.
-fn parameters_of(query: &str) -> Result<Vec<(usize, usize, i32)>, ParseError> {
-    use pg_query::protobuf::Token;
-
-    let scan = pg_query::scan(query).map_err(|error| ParseError::PgQuery(error.into()))?;
-    scan.tokens
-        .iter()
-        .filter(|token| token.token == Token::Param as i32)
-        .map(|token| {
-            let (start, end) = (token.start as usize, token.end as usize);
-            query
-                .get(start + 1..end)
-                .and_then(|digits| digits.parse::<i32>().ok())
-                .map(|number| (start, end, number))
-                .ok_or_else(|| ParseError::internal_error("a parameter is not $ and a number"))
-        })
-        .collect()
-}
-
-/// The text of a string or a number that is a constant of `EXECUTE`, which
-/// may be signed, and `None` for NULL.
-fn constant_text(node: &Node) -> Result<Option<String>, ParseError> {
-    let not_constant =
-        || ParseError::not_supported("EXECUTE with a parameter that is not a constant");
-    match node.node.as_ref() {
-        Some(NodeEnum::AConst(constant)) => text_of(constant),
-        Some(NodeEnum::AExpr(expr)) if expr.lexpr.is_none() => {
-            let sign = match expr.name.first().and_then(|name| name.node.as_ref()) {
-                Some(NodeEnum::String(sign)) if matches!(sign.sval.as_str(), "-" | "+") => {
-                    sign.sval.as_str()
-                }
-                _ => return Err(not_constant()),
-            };
-            match expr
-                .rexpr
-                .as_deref()
-                .and_then(|operand| operand.node.as_ref())
-            {
-                Some(NodeEnum::AConst(constant)) => {
-                    Ok(text_of(constant)?.map(|text| format!("{sign}{text}")))
-                }
-                _ => Err(not_constant()),
-            }
-        }
-        _ => Err(not_constant()),
-    }
-}
-
-fn text_of(constant: &AConst) -> Result<Option<String>, ParseError> {
-    match (constant.isnull, constant.val.as_ref()) {
-        (true, _) | (_, None) => Ok(None),
-        (_, Some(Val::Sval(text))) => Ok(Some(text.sval.clone())),
-        (_, Some(Val::Ival(number))) => Ok(Some(number.ival.to_string())),
-        (_, Some(Val::Fval(number))) => Ok(Some(number.fval.clone())),
-        (_, Some(Val::Boolval(_) | Val::Bsval(_))) => Err(ParseError::not_supported(
-            "EXECUTE with a boolean or a bit string argument",
-        )),
-    }
 }

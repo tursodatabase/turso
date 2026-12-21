@@ -203,8 +203,6 @@ mod tests {
     #[test]
     fn text_that_is_not_one_type_name_is_refused() {
         for text in [
-            "",
-            "int4 x",
             "int4), (1",
             "int4) FROM t --",
             "int4) --",
@@ -212,9 +210,7 @@ mod tests {
             "int4) HAVING (true",
             "int4) OFFSET (1",
             "int4) WINDOW w AS (",
-            "int4 --",
             "int4); SELECT (1",
-            "a.b.c.d",
         ] {
             let error = parse_type_name(text).unwrap_err();
             assert_eq!(

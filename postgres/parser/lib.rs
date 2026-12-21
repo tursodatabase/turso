@@ -4,7 +4,6 @@ pub mod cmdtag;
 pub mod copy;
 mod create_function;
 pub mod datetime_unit;
-pub mod functions;
 mod identifier_list;
 mod names;
 mod policy_condition;
@@ -55,30 +54,6 @@ pub enum ParseError {
         /// that is supported. The message does not repeat it.
         hint: Option<String>,
     },
-    /// A schema-qualified name of an object that the translator accepts only
-    /// without a schema. If the schema does not exist, PostgreSQL reports the
-    /// missing schema. Only a caller with a connection can find that out.
-    #[error("a schema-qualified {kind} name is not supported")]
-    SchemaQualifiedName {
-        kind: String,
-        schema: String,
-        name: String,
-    },
-    /// A type of a function's parameter or result that is not built in. It
-    /// is a relation or a custom type, which tursopg does not support in a
-    /// function, or it does not exist. Only a caller with a connection can
-    /// find that out.
-    #[error("{} is not supported", .used_as.unsupported_feature(.full_name))]
-    UnresolvedFunctionType {
-        schema: Option<String>,
-        name: String,
-        /// The type as PostgreSQL writes it in errors, such as `public.t[]`.
-        full_name: String,
-        /// Whether the name was written with `[]`, so that the question is
-        /// whether the array type exists.
-        is_array: bool,
-        used_as: FunctionTypeUse,
-    },
 }
 
 impl ParseError {
@@ -128,33 +103,6 @@ impl ParseError {
                 hint: Some(hint.into()),
             },
             other => unreachable!("a hint on an error without a SQLSTATE: {other:?}"),
-        }
-    }
-}
-
-/// Where a type appears in the signature of a function.
-#[derive(Debug, Clone, Copy)]
-pub enum FunctionTypeUse {
-    Parameter,
-    Result,
-    SetofResult,
-}
-
-impl FunctionTypeUse {
-    /// PostgreSQL's error when the type does not exist. PostgreSQL quotes
-    /// the name only in the error for a result.
-    pub fn missing_message(self, full_name: &str) -> String {
-        match self {
-            Self::Parameter => format!("type {full_name} does not exist"),
-            Self::Result | Self::SetofResult => format!("type \"{full_name}\" does not exist"),
-        }
-    }
-
-    fn unsupported_feature(self, full_name: &str) -> String {
-        match self {
-            Self::Parameter => format!("a function parameter of type {full_name}"),
-            Self::Result => format!("a function result of type {full_name}"),
-            Self::SetofResult => format!("a function result of type SETOF {full_name}"),
         }
     }
 }
@@ -520,9 +468,6 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
             }
             Some(StatementTarget::CreatedIn(schema_of(relation)))
         }
-        NodeRef::CreateDomainStmt(domain) => Some(StatementTarget::CreatedIn(schema_of_name(
-            &domain.domainname,
-        ))),
         NodeRef::CreateFunctionStmt(function) => Some(StatementTarget::FunctionCreatedIn(
             schema_of_name(&function.funcname),
         )),
@@ -732,7 +677,6 @@ pub fn reg_constants_to_resolve(parse_result: &ParseResult) -> Vec<RegConstant> 
     let sequence_names: Vec<usize> = nodes().filter_map(sequence_name_location).collect();
     let mut constants: Vec<RegConstant> = nodes()
         .filter_map(reg_constant)
-        .filter(|constant| !sequence_names.contains(&constant.location))
         .chain(stored.defaults)
         .collect();
     constants.sort_by_key(|constant| constant.location);
@@ -820,10 +764,6 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         NodeEnum::ColumnDef(column) => {
             collect_default_constants(column.type_name.as_ref(), &column.constraints, stored);
             nodes(&column.constraints, stored);
-        }
-        NodeEnum::CreateDomainStmt(domain) => {
-            collect_default_constants(domain.type_name.as_ref(), &domain.constraints, stored);
-            nodes(&domain.constraints, stored);
         }
         NodeEnum::Constraint(constraint) => {
             if let Some(expr) = constraint.raw_expr.as_deref().and_then(|e| e.node.as_ref()) {
@@ -997,32 +937,6 @@ fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseErr
         }
     }
     Ok(end)
-}
-
-/// The offset of the name that `CREATE TYPE`, `CREATE DOMAIN` or `ALTER TYPE`
-/// makes or changes: the token after the two first words of `sql`.
-pub(crate) fn type_statement_target_location(sql: &str) -> Option<usize> {
-    use pg_query::protobuf::Token;
-
-    let scan = pg_query::scan(sql).ok()?;
-    let mut tokens = scan.tokens.iter().filter(|token| {
-        token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
-    });
-    let first = tokens.next()?.token;
-    let second = tokens.next()?.token;
-    let makes_or_changes = first == Token::Create as i32 || first == Token::Alter as i32;
-    let is_type = second == Token::TypeP as i32 || second == Token::DomainP as i32;
-    (makes_or_changes && is_type)
-        .then(|| tokens.next().map(|token| token.start as usize))
-        .flatten()
-}
-
-/// The identifier at byte offset `location` of `sql`, read whole: the name
-/// that pg_query cut at its identifier limit.
-pub(crate) fn name_at_location(sql: &str, location: usize) -> Option<String> {
-    let end = qualified_name_end(sql, location).ok()?;
-    sql.get(location..end)
-        .map(|text| turso_ast::Name::from_string(text).as_str().to_string())
 }
 
 /// The byte offset just past the name that starts at byte offset
