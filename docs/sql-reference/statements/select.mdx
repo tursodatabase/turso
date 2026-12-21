@@ -686,8 +686,8 @@ The catalog currently returns no rows. Select `tableoid` explicitly; it is
 not included in `SELECT *`. The catalog has the columns of PostgreSQL 18, and
 `pg_attribute` lists them.
 
-`pg_catalog.pg_trigger` exposes `tgparentid` for parent-trigger lookup during
-`pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
+`pg_catalog.pg_trigger` has the columns of PostgreSQL 18, such as `tgparentid`
+for parent-trigger lookup during `pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
 must be selected explicitly and is not included in `SELECT *`. This catalog
 currently returns no rows.
 

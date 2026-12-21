@@ -292,8 +292,9 @@ of a double next to a numeric is compared as text, `x IS DISTINCT FROM y` does n
 PostgreSQL 18. No statement writes it, because `CREATE STATISTICS` is not
 supported, so it has no rows. `stxexprs` has the type `text`, where
 PostgreSQL has `pg_node_tree`. It exposes the hidden system column
-`tableoid` for pg_dump discovery. `pg_trigger` exposes `tgparentid` for
-parent-trigger lookup and hidden `tableoid` during dump discovery.
+`tableoid` for pg_dump discovery. `pg_trigger` has the columns of
+PostgreSQL 18, such as `tgparentid` for parent-trigger lookup, and hidden
+`tableoid` during dump discovery.
 `pg_rewrite` also exposes hidden `tableoid` for rule discovery, and `pg_policy`
 exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 `pg_publication_namespace` expose hidden `tableoid` for publication discovery.

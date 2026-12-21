@@ -1839,6 +1839,39 @@ test pg-trigger-dump-discovery-is-empty {
 }
 expect {}
 
+# pg_trigger has the columns of PostgreSQL, with their types and in their
+# order. The test leaves out tgqual, whose type pg_node_tree tursopg does not
+# have.
+test pg-trigger-has-the-columns-of-postgresql {
+    SELECT attname, atttypid::regtype, attnotnull
+    FROM pg_attribute
+    WHERE attrelid = 'pg_trigger'::regclass AND attnum > 0 AND attname <> 'tgqual'
+    ORDER BY attnum;
+    SELECT relname, relkind FROM pg_class WHERE oid = 'pg_trigger'::regclass;
+    SELECT tgtype, tgnargs, tgargs, tgqual, tgoldtable, tgnewtable FROM pg_trigger;
+}
+expect {
+    oid|oid|t
+    tgrelid|oid|t
+    tgparentid|oid|t
+    tgname|name|t
+    tgfoid|oid|t
+    tgtype|smallint|t
+    tgenabled|"char"|t
+    tgisinternal|boolean|t
+    tgconstrrelid|oid|t
+    tgconstrindid|oid|t
+    tgconstraint|oid|t
+    tgdeferrable|boolean|t
+    tginitdeferred|boolean|t
+    tgnargs|smallint|t
+    tgattr|int2vector|t
+    tgargs|bytea|t
+    tgoldtable|name|f
+    tgnewtable|name|f
+    pg_trigger|r
+}
+
 test pg-rewrite-dump-discovery-is-empty {
     SET search_path TO '';
     SELECT tableoid, oid, rulename, ev_class AS ruletable, ev_type, is_instead, ev_enabled

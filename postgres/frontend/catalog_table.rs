@@ -62,7 +62,7 @@ use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgIndex, PgInitPrivs,
     PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel,
-    PgSequence, PgStatisticExt, PgSubscription, PgType, RowObject, RowSink,
+    PgSequence, PgStatisticExt, PgSubscription, PgTrigger, PgType, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -88,7 +88,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 21]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 22]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -227,6 +227,16 @@ static CATALOG_TABLES: LazyLock<[Catalog; 21]> = LazyLock::new(|| {
         // no pg_node_tree type. A row of pg_type for pg_node_tree would
         // replace it.
         Catalog::of::<PgStatisticExt>(),
+        // No statement writes it yet: CREATE TRIGGER does not write a row.
+        // FIXME(pg-catalog): tgqual has the type text, because tursopg has
+        // no pg_node_tree type. PostgreSQL has pg_node_tree. A row of
+        // pg_type for pg_node_tree would replace it.
+        // FIXME(pg-catalog): The hidden column tableoid of the overlay has
+        // the type oid but the operator rows do not check it, so core
+        // compares it and refuses an integer: `tableoid = 2620` fails. The
+        // implicit casts of pg_cast from int4 and int8 to oid, applied to
+        // each operand of a comparison, replace this.
+        Catalog::of::<PgTrigger>(),
     ]
 });
 
