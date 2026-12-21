@@ -794,16 +794,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL evaluates constants when it plans the statement and raises the error.
     fn evaluates_failing_constants_when_reached(&self) -> bool;
 
-    /// Whether `sum()` and `avg()` count their infinite inputs apart from
-    /// the total of the finite ones.
-    ///
-    /// PostgreSQL does, so a moving window frame gives a finite result again
-    /// once its infinite values leave it. SQLite adds them to the total.
-    /// Removing a row from a window frame adds its negation, so once an
-    /// infinite value leaves, the total is `Inf - Inf`, which is NaN, and
-    /// the result stays NULL.
-    fn sum_counts_infinite_inputs(&self) -> bool;
-
     /// Whether a REAL can be NaN.
     ///
     /// SQLite cannot: a result that is not a number is NULL, and the bits of a

@@ -828,10 +828,6 @@ impl Dialect for PostgresDialect {
         ForeignKeyColumnCountCheck::AfterTargetLookup
     }
 
-    fn sum_counts_infinite_inputs(&self) -> bool {
-        true
-    }
-
     fn nan_is_a_value(&self) -> bool {
         true
     }

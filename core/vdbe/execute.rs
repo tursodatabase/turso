@@ -6921,12 +6921,11 @@ fn kbn_init_from_int(acc: &mut Value, i: i64, state: &mut SumAggState) {
 /// Initialize aggregate payload with default values.
 /// Payload layout by aggregate type:
 /// - Count/Count0: [Integer(0)]
-/// - Sum: [Null, Float(0.0), Integer(0), Integer(0), Integer(0), Integer(0), Integer(0)]
-///   // acc, r_err, approx, ovrfl, count, pos_inf, neg_inf
-/// - Total: [Float(0.0), Float(0.0), Integer(0), Integer(0), Integer(0), Integer(0), Integer(0)]
+/// - Sum: [Null, Float(0.0), Integer(0), Integer(0), Integer(0)]
+///   // acc, r_err, approx, ovrfl, count
+/// - Total: [Float(0.0), Float(0.0), Integer(0), Integer(0), Integer(0)]
 ///   // same but starts at 0.0
-/// - Avg: [Float(0.0), Float(0.0), Integer(0), Integer(0), Integer(0)]
-///   // sum, r_err, count, pos_inf, neg_inf - uses KBN like SUM
+/// - Avg: [Float(0.0), Float(0.0), Integer(0)]  // sum, r_err, count - uses KBN like SUM
 /// - Min/Max: [Null]
 /// - GroupConcat/StringAgg:
 ///   [Null|Text, Integer(count), Integer(first separator length),
@@ -6941,7 +6940,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.push(Value::from_i64(0));
         }
         AggFunc::Sum | AggFunc::Total => {
-            payload.try_reserve_exact(7)?;
+            payload.try_reserve_exact(5)?;
             let acc = if matches!(func, AggFunc::Total) {
                 Value::from_f64(0.0)
             } else {
@@ -6952,15 +6951,11 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.push(Value::from_i64(0));
             payload.push(Value::from_i64(0));
             payload.push(Value::from_i64(0));
-            payload.push(Value::from_i64(0));
-            payload.push(Value::from_i64(0));
         }
         AggFunc::Avg => {
-            payload.try_reserve_exact(5)?;
+            payload.try_reserve_exact(3)?;
             payload.push(Value::from_f64(0.0));
             payload.push(Value::from_f64(0.0));
-            payload.push(Value::from_i64(0));
-            payload.push(Value::from_i64(0));
             payload.push(Value::from_i64(0));
         }
         AggFunc::Min | AggFunc::Max => {
@@ -7026,17 +7021,13 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
 /// # Payload layouts (see `init_agg_payload` for initial values):
 /// - **Count**: `[count: Integer]` - increments if arg is not NULL
 /// - **Count0**: `[count: Integer]` - always increments (COUNT(*))
-/// - **Avg**: `[sum: Float, r_err: Float, count: Integer, pos_inf: Integer, neg_inf: Integer]`
-///   - uses KBN compensation like SUM
+/// - **Avg**: `[sum: Float, r_err: Float, count: Integer]` - uses KBN compensation like SUM
 /// - **Sum/Total**:
-///   `[acc, r_err: Float, approx: Integer, ovrfl: Integer, count: Integer,
-///     pos_inf: Integer, neg_inf: Integer]`
+///   `[acc, r_err: Float, approx: Integer, ovrfl: Integer, count: Integer]`
 ///   - `acc`: running sum (Null/Integer/Float depending on inputs)
 ///   - `r_err`: Kahan-Babuška-Neumaier compensation term for floating-point precision
 ///   - `approx`: 1 if result is approximate (float arithmetic used)
 ///   - `ovrfl`: 1 if integer overflow occurred (Total promotes to float, Sum errors)
-///   - `pos_inf`/`neg_inf`: number of +Inf/-Inf inputs, which are not added to `acc`
-///     when `counts_infinite_inputs` is set (see `Dialect::sum_counts_infinite_inputs`)
 /// - **Min/Max**: `[current_extreme: Value]` - tracks min/max seen so far
 /// - **GroupConcat/StringAgg**:
 ///   `[accumulated: Null|Text, count: Integer, first_separator_len: Integer,
@@ -7053,7 +7044,6 @@ fn update_agg_payload(
     maybe_arg2: Option<&Value>, // for GroupConcat/StringAgg, JsonGroupObject/JsonbGroupObject,
     payload: &mut crate::alloc::Vec<Value>,
     collation: &CollationSeq,
-    counts_infinite_inputs: bool,
 ) -> Result<()> {
     match func {
         AggFunc::Count => {
@@ -7085,9 +7075,8 @@ fn update_agg_payload(
                 return Ok(());
             }
             // invariant as per init_agg_payload: payload[0] is Float (sum), payload[1] is Float (r_err),
-            // payload[2] is Integer (count), payload[3] and payload[4] are Integer (pos_inf, neg_inf)
-            let [sum_val, r_err_val, count_val, pos_inf, neg_inf, ..] = payload.as_mut_slice()
-            else {
+            // payload[2] is Integer (count)
+            let [sum_val, r_err_val, count_val, ..] = payload.as_mut_slice() else {
                 mark_unlikely();
                 return Err(LimboError::InternalError(
                     "Avg: payload too short".to_string(),
@@ -7102,10 +7091,6 @@ fn update_agg_payload(
             // Every non-NULL row is counted, even once the sum is NaN, so
             // that removing the row from a window frame finds it counted.
             *count = count.checked_add(1).or_overflow()?;
-            let parsed = classify_numeric_arg(arg);
-            if counts_infinite_inputs && add_to_infinity_count(&parsed, pos_inf, neg_inf, 1)? {
-                return Ok(());
-            }
             if matches!(*sum_val, Value::Null) {
                 return Ok(());
             }
@@ -7114,7 +7099,7 @@ fn update_agg_payload(
                 r_err,
                 ..Default::default()
             };
-            match parsed {
+            match classify_numeric_arg(arg) {
                 NumericArg::Integer(i) => apply_kbn_step_int(sum_val, i, &mut sum_state),
                 NumericArg::Float(f) => apply_kbn_step(sum_val, f, &mut sum_state),
                 NumericArg::Null => unreachable!("NULL early-returned above"),
@@ -7124,10 +7109,8 @@ fn update_agg_payload(
         AggFunc::Sum | AggFunc::Total => {
             // invariant as per init_agg_payload: payload[0] is acc (Null/Integer/Float),
             // payload[1] is Float (r_err), payload[2] is Integer (approx),
-            // payload[3] is Integer (ovrfl), payload[4] is Integer (count),
-            // payload[5] and payload[6] are Integer (pos_inf, neg_inf)
-            let [acc, r_err_val, approx_val, ovrfl_val, count_val, pos_inf, neg_inf, ..] =
-                payload.as_mut_slice()
+            // payload[3] is Integer (ovrfl), payload[4] is Integer (count)
+            let [acc, r_err_val, approx_val, ovrfl_val, count_val, ..] = payload.as_mut_slice()
             else {
                 return Err(LimboError::InternalError(
                     "Sum/Total: payload too short".to_string(),
@@ -7159,24 +7142,6 @@ fn update_agg_payload(
             };
             if !matches!(arg, Value::Null) {
                 *count = count.checked_add(1).or_overflow()?;
-            }
-            if counts_infinite_inputs
-                && add_to_infinity_count(&classify_numeric_arg(arg), pos_inf, neg_inf, 1)?
-            {
-                // The result is a float, as for any other float input. A
-                // NULL total that is already a float stands for NaN.
-                match acc {
-                    Value::Null if *approx_i == 0 => *acc = Value::from_f64(0.0),
-                    Value::Numeric(Numeric::Integer(i)) => {
-                        let prev = *i;
-                        kbn_init_from_int(acc, prev, &mut sum_state);
-                        *r_err_val = Value::from_f64(sum_state.r_err);
-                    }
-                    _ => {}
-                }
-                *approx_i = 1;
-                *ovrfl_i = 0;
-                return Ok(());
             }
             if matches!(*acc, Value::Null) && sum_state.approx {
                 return Ok(());
@@ -7658,8 +7623,8 @@ fn finalize_ivm_sum(
 pub(crate) fn agg_payload_width(func: &AggFunc) -> Option<usize> {
     match func {
         AggFunc::Count | AggFunc::Count0 => Some(1),
-        AggFunc::Avg => Some(5),
-        AggFunc::Sum | AggFunc::Total => Some(7),
+        AggFunc::Avg => Some(3),
+        AggFunc::Sum | AggFunc::Total => Some(5),
         _ => None,
     }
 }
@@ -7678,12 +7643,10 @@ fn finalize_agg_payload(
     let val = match func {
         AggFunc::Count | AggFunc::Count0 => payload[0].clone(),
         AggFunc::Avg => {
-            // Payload: [sum, r_err, count, pos_inf, neg_inf]
+            // Payload: [sum, r_err, count]
             let count = payload[2].as_int().unwrap_or(0);
             if count == 0 || matches!(&payload[0], Value::Null) {
                 Value::Null
-            } else if let Some(infinite_sum) = sum_of_infinite_inputs(&payload[3], &payload[4]) {
-                infinite_sum
             } else {
                 let sum = payload[0].to_float_or_zero();
                 let r_err = payload[1].to_float_or_zero();
@@ -7711,11 +7674,6 @@ fn finalize_agg_payload(
                 mark_unlikely();
                 return Err(LimboError::IntegerOverflow);
             }
-            if !matches!(acc, Value::Null) {
-                if let Some(infinite_sum) = sum_of_infinite_inputs(&payload[5], &payload[6]) {
-                    return Ok(infinite_sum);
-                }
-            }
             match acc {
                 Value::Null => Value::Null,
                 Value::Numeric(Numeric::Integer(i)) if !approx => Value::from_i64(*i),
@@ -7729,15 +7687,10 @@ fn finalize_agg_payload(
             }
         }
         AggFunc::Total => {
-            // Payload: [acc, r_err, approx, ovrfl, count, pos_inf, neg_inf]
+            // Payload: [acc, r_err, approx, ovrfl, count]
             let acc = &payload[0];
             let approx = payload[2].as_int().unwrap_or(0) != 0;
             let r_err = payload[1].to_float_or_zero();
-            if !matches!(acc, Value::Null) {
-                if let Some(infinite_sum) = sum_of_infinite_inputs(&payload[5], &payload[6]) {
-                    return Ok(infinite_sum);
-                }
-            }
             match acc {
                 Value::Null if approx => Value::Null,
                 Value::Null => Value::from_f64(0.0),
@@ -8520,7 +8473,7 @@ pub(super) fn op_agg_inverse(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
+    _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -8550,9 +8503,7 @@ pub(super) fn op_agg_inverse(
         .into());
     };
     let payload = agg.payload_mut();
-    let counts_infinite_inputs = matches!(func, AggFunc::Sum | AggFunc::Total | AggFunc::Avg)
-        && connection.dialect_ref().sum_counts_infinite_inputs();
-    inverse_agg_payload(func, arg, payload, counts_infinite_inputs)?;
+    inverse_agg_payload(func, arg, payload)?;
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -8615,12 +8566,7 @@ fn kbn_step_int_neg(acc: &mut Value, i: i64, state: &mut SumAggState) {
 /// Subtract the contribution of a single row from the aggregate state,
 /// undoing a previous `update_agg_payload` call. Mirrors SQLite's
 /// xInverse implementations at `func.c:1859-1986`.
-fn inverse_agg_payload(
-    func: &AggFunc,
-    arg: Value,
-    payload: &mut [Value],
-    counts_infinite_inputs: bool,
-) -> Result<()> {
+fn inverse_agg_payload(func: &AggFunc, arg: Value, payload: &mut [Value]) -> Result<()> {
     match func {
         AggFunc::Count => {
             if !matches!(arg, Value::Null) {
@@ -8646,10 +8592,9 @@ fn inverse_agg_payload(
             if matches!(parsed, NumericArg::Null) {
                 return Ok(());
             }
-            let [acc, r_err_val, approx_val, ovrfl_val, count_val, pos_inf, neg_inf, ..] = payload
-            else {
+            let [acc, r_err_val, approx_val, ovrfl_val, count_val, ..] = payload else {
                 unreachable!(
-                    "Sum/Total payload has acc/r_err/approx/ovrfl/count/pos_inf/neg_inf per init_agg_payload"
+                    "Sum/Total payload has acc/r_err/approx/ovrfl/count per init_agg_payload"
                 );
             };
             let Value::Numeric(Numeric::Integer(approx_i)) = approx_val else {
@@ -8660,9 +8605,6 @@ fn inverse_agg_payload(
             };
             debug_assert!(*count > 0, "Sum/Total xInverse without matching xStep");
             *count -= 1;
-            if counts_infinite_inputs && add_to_infinity_count(&parsed, pos_inf, neg_inf, -1)? {
-                return Ok(());
-            }
             let r_err = r_err_val.to_float_or_zero();
             let ovrfl = matches!(ovrfl_val, Value::Numeric(Numeric::Integer(n)) if *n != 0);
             let mut sum_state = SumAggState {
@@ -8714,10 +8656,8 @@ fn inverse_agg_payload(
             if matches!(parsed, NumericArg::Null) {
                 return Ok(());
             }
-            let [sum_val, r_err_val, count_val, pos_inf, neg_inf, ..] = payload else {
-                unreachable!(
-                    "Avg payload has sum/r_err/count/pos_inf/neg_inf per init_agg_payload"
-                );
+            let [sum_val, r_err_val, count_val, ..] = payload else {
+                unreachable!("Avg payload has sum/r_err/count per init_agg_payload");
             };
             let r_err = r_err_val.to_float_or_zero();
             let Value::Numeric(Numeric::Integer(count)) = count_val else {
@@ -8725,9 +8665,6 @@ fn inverse_agg_payload(
             };
             debug_assert!(*count > 0, "Avg xInverse without matching xStep");
             *count -= 1;
-            if counts_infinite_inputs && add_to_infinity_count(&parsed, pos_inf, neg_inf, -1)? {
-                return Ok(());
-            }
             let mut sum_state = SumAggState {
                 r_err,
                 ..Default::default()
@@ -8865,60 +8802,6 @@ fn inverse_agg_payload(
     Ok(())
 }
 
-/// If `arg` is +Inf or -Inf, adds `delta` to the number of such inputs in
-/// `pos_inf` or `neg_inf` and returns true. A NaN is counted in both, as it
-/// makes the sum NaN as +Inf with -Inf does, and leaves it when the NaN is
-/// removed. Returns false for any other input.
-fn add_to_infinity_count(
-    arg: &NumericArg,
-    pos_inf: &mut Value,
-    neg_inf: &mut Value,
-    delta: i64,
-) -> Result<bool> {
-    let NumericArg::Float(f) = arg else {
-        return Ok(false);
-    };
-    if f.is_nan() {
-        add_to_count(pos_inf, delta)?;
-        add_to_count(neg_inf, delta)?;
-        return Ok(true);
-    }
-    if !f.is_infinite() {
-        return Ok(false);
-    }
-    add_to_count(
-        if f.is_sign_positive() {
-            pos_inf
-        } else {
-            neg_inf
-        },
-        delta,
-    )?;
-    Ok(true)
-}
-
-fn add_to_count(slot: &mut Value, delta: i64) -> Result<()> {
-    let Value::Numeric(Numeric::Integer(n)) = slot else {
-        unreachable!("sum/avg infinity counts are Integer per init_agg_payload");
-    };
-    *n = n.checked_add(delta).or_overflow()?;
-    debug_assert!(*n >= 0, "infinite input removed without a matching add");
-    Ok(())
-}
-
-/// The sum of the infinite inputs counted by `add_to_infinity_count`: +Inf,
-/// -Inf, or NaN when there are both. `None` when there are none.
-fn sum_of_infinite_inputs(pos_inf: &Value, neg_inf: &Value) -> Option<Value> {
-    let has_pos_inf = pos_inf.as_int().unwrap_or(0) > 0;
-    let has_neg_inf = neg_inf.as_int().unwrap_or(0) > 0;
-    match (has_pos_inf, has_neg_inf) {
-        (true, true) => Some(Value::from_f64(f64::NAN)),
-        (true, false) => Some(Value::from_f64(f64::INFINITY)),
-        (false, true) => Some(Value::from_f64(f64::NEG_INFINITY)),
-        (false, false) => None,
-    }
-}
-
 pub(super) fn op_agg_step(
     _program: &Program,
     state: &mut ProgramState,
@@ -9045,7 +8928,7 @@ pub(super) fn op_agg_step(
                 }
             }
             AggFunc::Min | AggFunc::Max => {
-                return op_agg_step_min_max(state, data, connection, matches!(agg, AggFunc::Max));
+                return op_agg_step_min_max(state, data, matches!(agg, AggFunc::Max));
             }
             AggFunc::Dialect(aggregate) => {
                 return op_agg_step_dialect(state, data, aggregate, connection);
@@ -9053,7 +8936,7 @@ pub(super) fn op_agg_step(
             _ => {}
         }
     }
-    op_agg_step_slow(state, data, connection)
+    op_agg_step_slow(state, data)
 }
 
 /// AggStep for a dialect aggregate. The aggregate creates the group's state at the first row and
@@ -9097,12 +8980,7 @@ fn op_agg_step_dialect(
 /// value needs were saved and restored on each call, also for COUNT, SUM and
 /// AVG.
 #[inline(never)]
-fn op_agg_step_min_max(
-    state: &mut ProgramState,
-    data: &AggStepData,
-    connection: &Connection,
-    is_max: bool,
-) -> InsnResult {
+fn op_agg_step_min_max(state: &mut ProgramState, data: &AggStepData, is_max: bool) -> InsnResult {
     let keeps_best = match state.registers.read_and_aggregate(data.col, data.acc_reg) {
         Some((Register::Value(arg), AggContext::Builtin(payload))) => match payload.first_mut() {
             Some(best) => Some(step_min_max(is_max, arg, best, &data.collation)?),
@@ -9122,7 +9000,7 @@ fn op_agg_step_min_max(
     if let Some(reg) = data.minmax_keeps_best_reg {
         state.registers.set_int(reg, 0);
     }
-    op_agg_step_slow(state, data, connection)
+    op_agg_step_slow(state, data)
 }
 
 /// One step of MIN (`is_max` false) or MAX (`is_max` true): `best` takes a
@@ -9167,11 +9045,7 @@ fn step_min_max(
 }
 
 #[inline(never)]
-fn op_agg_step_slow(
-    state: &mut ProgramState,
-    data: &AggStepData,
-    connection: &Connection,
-) -> InsnResult {
+fn op_agg_step_slow(state: &mut ProgramState, data: &AggStepData) -> InsnResult {
     let AggStepData {
         acc_reg,
         col,
@@ -9256,7 +9130,6 @@ fn op_agg_step_slow(
                     *acc_reg,
                     Some(arg2_slot.get_value()),
                     collation,
-                    connection,
                 )?;
             } else {
                 let maybe_arg2 = match arg2_reg {
@@ -9281,7 +9154,6 @@ fn op_agg_step_slow(
                     *acc_reg,
                     maybe_arg2.as_ref(),
                     collation,
-                    connection,
                 )?;
             }
         }
@@ -9293,7 +9165,7 @@ fn op_agg_step_slow(
 
 /// Steps the builtin aggregate in `acc_slot`, register `acc_reg`, with the
 /// value of `arg_reg`, and with `arg2` for an aggregate with a second
-/// argument. The connection supplies the dialect rules for this aggregate.
+/// argument.
 fn step_builtin_agg(
     func: &AggFunc,
     arg_reg: &Register,
@@ -9301,7 +9173,6 @@ fn step_builtin_agg(
     acc_reg: usize,
     arg2: Option<&Value>,
     collation: &CollationSeq,
-    connection: &Connection,
 ) -> Result<()> {
     let arg = arg_reg.get_value();
     let Register::Aggregate(agg) = acc_slot else {
@@ -9309,15 +9180,7 @@ fn step_builtin_agg(
             "AggStep: register {acc_reg} does not hold an aggregate accumulator"
         )));
     };
-    update_agg_payload(
-        func,
-        arg,
-        arg2,
-        agg.payload_vec_mut(),
-        collation,
-        matches!(func, AggFunc::Sum | AggFunc::Total | AggFunc::Avg)
-            && connection.dialect_ref().sum_counts_infinite_inputs(),
-    )
+    update_agg_payload(func, arg, arg2, agg.payload_vec_mut(), collation)
 }
 
 /// Adds `value` to a float total and its error term like [apply_kbn_step], or
@@ -20649,26 +20512,22 @@ mod tests {
     fn test_init_agg_payload_sum() {
         let mut payload = crate::alloc::vec![];
         init_agg_payload(&AggFunc::Sum, &mut payload).unwrap();
-        assert_eq!(payload.len(), 7);
+        assert_eq!(payload.len(), 5);
         assert_eq!(payload[0], Value::Null); // acc
         assert_eq!(payload[1], Value::from_f64(0.0)); // r_err
         assert_eq!(payload[2], Value::from_i64(0)); // approx
         assert_eq!(payload[3], Value::from_i64(0)); // ovrfl
         assert_eq!(payload[4], Value::from_i64(0)); // count
-        assert_eq!(payload[5], Value::from_i64(0)); // pos_inf
-        assert_eq!(payload[6], Value::from_i64(0)); // neg_inf
     }
 
     #[test]
     fn test_init_agg_payload_avg() {
         let mut payload = crate::alloc::vec![];
         init_agg_payload(&AggFunc::Avg, &mut payload).unwrap();
-        assert_eq!(payload.len(), 5);
+        assert_eq!(payload.len(), 3);
         assert_eq!(payload[0], Value::from_f64(0.0)); // sum
         assert_eq!(payload[1], Value::from_f64(0.0)); // r_err
         assert_eq!(payload[2], Value::from_i64(0)); // count
-        assert_eq!(payload[3], Value::from_i64(0)); // pos_inf
-        assert_eq!(payload[4], Value::from_i64(0)); // neg_inf
     }
 
     #[test]
@@ -20680,7 +20539,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(5)); // unchanged
@@ -20695,7 +20553,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(6));
@@ -20709,8 +20566,6 @@ mod tests {
             Value::from_i64(0),
             Value::from_i64(0),
             Value::from_i64(0),
-            Value::from_i64(0),
-            Value::from_i64(0),
         ];
         update_agg_payload(
             &AggFunc::Sum,
@@ -20718,7 +20573,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(10));
@@ -20729,7 +20583,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(15));
@@ -20743,8 +20596,6 @@ mod tests {
             Value::from_i64(0),
             Value::from_i64(0),
             Value::from_i64(1),
-            Value::from_i64(0),
-            Value::from_i64(0),
         ];
         update_agg_payload(
             &AggFunc::Sum,
@@ -20752,7 +20603,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(10)); // unchanged
@@ -20768,7 +20618,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(5));
@@ -20780,7 +20629,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(3));
@@ -20792,7 +20640,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_i64(3));
@@ -20800,12 +20647,10 @@ mod tests {
 
     #[test]
     fn test_update_avg() {
-        // Payload: [sum, r_err, count, pos_inf, neg_inf]
+        // Payload: [sum, r_err, count]
         let mut payload = crate::alloc::vec![
             Value::from_f64(0.0),
             Value::from_f64(0.0),
-            Value::from_i64(0),
-            Value::from_i64(0),
             Value::from_i64(0),
         ];
         update_agg_payload(
@@ -20814,7 +20659,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_f64(10.0));
@@ -20826,7 +20670,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         assert_eq!(payload[0], Value::from_f64(30.0));
@@ -20842,13 +20685,11 @@ mod tests {
 
     #[test]
     fn test_finalize_avg() {
-        // Payload: [sum, r_err, count, pos_inf, neg_inf]
+        // Payload: [sum, r_err, count]
         let mut payload = vec![
             Value::from_f64(30.0),
             Value::from_f64(0.0),
             Value::from_i64(3),
-            Value::from_i64(0),
-            Value::from_i64(0),
         ];
         let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false, None).unwrap();
         assert_eq!(result, Value::from_f64(10.0));
@@ -20856,12 +20697,10 @@ mod tests {
 
     #[test]
     fn test_finalize_avg_empty() {
-        // Payload: [sum, r_err, count, pos_inf, neg_inf]
+        // Payload: [sum, r_err, count]
         let mut payload = vec![
             Value::from_f64(0.0),
             Value::from_f64(0.0),
-            Value::from_i64(0),
-            Value::from_i64(0),
             Value::from_i64(0),
         ];
         let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false, None).unwrap();
@@ -20874,8 +20713,6 @@ mod tests {
             Value::from_f64(0.0),
             Value::from_f64(0.0),
             Value::from_i64(0),
-            Value::from_i64(0),
-            Value::from_i64(0),
         ];
 
         update_agg_payload(
@@ -20884,7 +20721,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
         update_agg_payload(
@@ -20893,7 +20729,6 @@ mod tests {
             None,
             &mut payload,
             &CollationSeq::BINARY,
-            false,
         )
         .unwrap();
 
