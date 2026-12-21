@@ -145,12 +145,13 @@ impl VTable for GenerateSeriesTable {
             constraints.len()
         ];
         for (argv_index, &pos) in (1..).zip(positions.iter().flatten()) {
-            // The bounds of the value column only make the scan shorter, so the
-            // WHERE clause still tests them.
-            let is_value_bound = constraints[pos].column_index == VALUE_COLUMN_INDEX;
+            // Like series.c, the scan returns only the values inside the bounds of the
+            // value column, so the WHERE clause does not test them again. This also
+            // gives SQLite's rows for a bound that is text or a blob, such as
+            // `value >= '12abc'`, which SQLite reads as the integer 12.
             constraint_usages[pos] = ConstraintUsage {
                 argv_index: Some(argv_index),
-                omit: !is_value_bound,
+                omit: true,
             };
         }
 
@@ -214,7 +215,7 @@ impl VTabCursor for GenerateSeriesCursor {
         let mut start: Option<i64> = None;
         let mut stop: Option<i64> = None;
         let mut step = 1;
-        let mut value_bounds = ValueBounds::all();
+        let mut value_bounds = Some((i64::MIN, i64::MAX));
         // SQLite default for stop when it is omitted
         const DEFAULT_STOP_OMITTED: Option<i64> = Some(u32::MAX as i64);
 
@@ -339,8 +340,8 @@ impl GenerateSeriesCursor {
     /// Moves `start` to the first series value inside `bounds`, and `stop` to the
     /// last value inside `bounds` that the scan can reach. Returns false when no
     /// series value is inside `bounds`.
-    fn restrict_to(&mut self, bounds: ValueBounds) -> bool {
-        let Some((min, max)) = bounds.as_i64() else {
+    fn restrict_to(&mut self, bounds: Option<(i64, i64)>) -> bool {
+        let Some((min, max)) = bounds else {
             return false;
         };
         let start = i128::from(self.start);
@@ -368,67 +369,45 @@ impl GenerateSeriesCursor {
     }
 }
 
-/// The range of integers that can satisfy the constraints on the value column.
-/// The bounds are inclusive. When `min > max`, no integer satisfies them.
-#[derive(Debug, Clone, Copy)]
-struct ValueBounds {
-    min: i128,
-    max: i128,
-}
-
-impl ValueBounds {
-    fn all() -> Self {
-        Self {
-            min: i128::from(i64::MIN),
-            max: i128::from(i64::MAX),
-        }
-    }
-
-    /// Returns the bounds as 64-bit integers, or `None` when no 64-bit integer is
-    /// inside them.
-    fn as_i64(self) -> Option<(i64, i64)> {
-        let min = self.min.max(i128::from(i64::MIN));
-        let max = self.max.min(i128::from(i64::MAX));
-        if min > max {
-            return None;
-        }
-        Some((i64::try_from(min).ok()?, i64::try_from(max).ok()?))
-    }
-}
-
 /// Reads the bounds on the value column that `best_index` selected. `args` holds
-/// the arguments that follow start, stop and step.
-fn value_bounds_from_args(args: &[Value], idx_num: i32) -> ValueBounds {
-    let mut bounds = ValueBounds::all();
+/// the arguments that follow start, stop and step. Returns the inclusive range of
+/// 64-bit integers that can satisfy the bounds, or `None` when no integer can.
+/// A bound that is not a number, such as a NaN, matches no integer.
+fn value_bounds_from_args(args: &[Value], idx_num: i32) -> Option<(i64, i64)> {
+    let mut min = i128::from(i64::MIN);
+    let mut max = i128::from(i64::MAX);
     let mut args = args.iter();
     if idx_num & (VALUE_EQ | VALUE_GE | VALUE_GT) != 0 {
-        if let Some((floor, ceil)) = args.next().and_then(integer_floor_and_ceil) {
-            bounds.min = if idx_num & VALUE_GT != 0 {
-                floor.saturating_add(1)
-            } else {
-                ceil
-            };
-            if idx_num & VALUE_EQ != 0 {
-                bounds.max = floor;
-            }
+        let (floor, ceil) = integer_floor_and_ceil(args.next()?)?;
+        min = if idx_num & VALUE_GT != 0 {
+            floor.saturating_add(1)
+        } else {
+            ceil
+        };
+        if idx_num & VALUE_EQ != 0 {
+            max = floor;
         }
     }
     if idx_num & (VALUE_LE | VALUE_LT) != 0 {
-        if let Some((floor, ceil)) = args.next().and_then(integer_floor_and_ceil) {
-            bounds.max = if idx_num & VALUE_LT != 0 {
-                ceil.saturating_sub(1)
-            } else {
-                floor
-            };
-        }
+        let (floor, ceil) = integer_floor_and_ceil(args.next()?)?;
+        max = if idx_num & VALUE_LT != 0 {
+            ceil.saturating_sub(1)
+        } else {
+            floor
+        };
     }
-    bounds
+    let min = min.max(i128::from(i64::MIN));
+    let max = max.min(i128::from(i64::MAX));
+    if min > max {
+        return None;
+    }
+    Some((i64::try_from(min).ok()?, i64::try_from(max).ok()?))
 }
 
 /// Returns the largest integer that is not more than `value`, and the smallest
 /// integer that is not less than `value`. Like SQLite's series.c, use the number
 /// that text holds, and read other text and blobs as integers, so that 'abc' is 0.
-/// Returns `None` for a NaN. Then the scan does not use the bound.
+/// Returns `None` for a NaN.
 fn integer_floor_and_ceil(value: &Value) -> Option<(i128, i128)> {
     let integer = |i: i64| Some((i128::from(i), i128::from(i)));
     let float = |f: f64| {

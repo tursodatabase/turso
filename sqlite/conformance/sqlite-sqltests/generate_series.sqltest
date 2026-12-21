@@ -88,6 +88,23 @@ expect {
     0
 }
 
+# Like SQLite, text that is not a number and a blob are read as integers, and the
+# WHERE clause does not test the bound again.
+test generate-series-value-bounds-with-text-and-blob-read-as-integers {
+    SELECT group_concat(value) FROM generate_series(0, 15) WHERE value >= '12abc';
+    SELECT group_concat(value) FROM generate_series(0, 15) WHERE value <= '3abc';
+    SELECT group_concat(value) FROM generate_series(0, 15) WHERE value = x'3130';
+    SELECT group_concat(value) FROM generate_series(1, 10) WHERE value > 'abc';
+    SELECT count(*) FROM generate_series(0, 5) WHERE value < 'abc';
+}
+expect {
+    12,13,14,15
+    0,1,2,3
+    10
+    1,2,3,4,5,6,7,8,9,10
+    0
+}
+
 test generate-series-value-bounds-keep-step {
     SELECT group_concat(value) FROM generate_series(1, 100, 7) WHERE value > 20 AND value < 60;
     SELECT group_concat(value) FROM generate_series(100, 1, -7) WHERE value > 20 AND value < 60;
