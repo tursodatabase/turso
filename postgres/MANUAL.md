@@ -422,7 +422,9 @@ where option can be:
 **Description:**
 
 `CREATE ROLE` adds a new role to the database. A new role is not a superuser
-and cannot log in. Roles are listed in the `pg_roles` catalog.
+and cannot log in. Roles are listed in the `pg_roles` catalog. The stored
+rows are in the `pg_authid` catalog, which only a superuser and a member
+of `pg_read_all_data` read.
 
 **Parameters:**
 
@@ -575,7 +577,8 @@ written by a superuser: the `__turso_internal_*` tables, which hold catalogs
 such as the roles and the privileges of each table, and the counter that
 gives the oids.
 Roles read the catalogs through `pg_class`, `pg_roles` and the other
-`pg_catalog` views. Every role reads `pg_description`, and no statement of a
+`pg_catalog` views. `pg_authid` is the exception, as in PostgreSQL: a role
+that is not a superuser and not a member of `pg_read_all_data` gets `permission denied for table pg_authid`. Every role reads `pg_description`, and no statement of a
 user writes it. `COMMENT ON` writes it for the owner of the object.
 
 The privileges are stored in the database file, in the table's access
@@ -621,7 +624,7 @@ nothing, as in PostgreSQL, which warns. `ALL TABLES IN SCHEMA` grants
 on the tables, views and materialized views of the schema, not on its
 sequences, and `ALL SEQUENCES IN SCHEMA` only on its sequences. A catalog view such as `pg_catalog.pg_class` can be named, but
 nothing is stored for it, since every role reads it already. `GRANT` on one
-of the engine's own tables, such as `pg_catalog.__turso_internal_authid`,
+of the engine's own tables, such as `pg_catalog.__turso_internal_auth_members`,
 fails as not supported (SQLSTATE 0A000). `ALTER ... OWNER TO` puts the new owner in the
 new owner's place in the list, and a rename keeps it.
 

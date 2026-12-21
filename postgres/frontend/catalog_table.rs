@@ -59,11 +59,11 @@ use turso_ext::{
 };
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex,
-    PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
-    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
-    PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgAuthid, PgClass,
+    PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger,
+    PgForeignDataWrapper, PgIndex, PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl,
+    PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt,
+    PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -89,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 27]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -264,6 +264,11 @@ static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
         // @>, <@ and && thus refuse lomacl, and its attndims is 0. A row of
         // pg_type for aclitem would replace it.
         Catalog::of::<PgLargeobjectMetadata>(),
+        // CREATE ROLE and DROP ROLE write it, and the load of the schema
+        // state reads the roles.
+        // FIXME(pg-search-path): The name alone decides that a relation is
+        // this catalog, as for pg_parameter_acl above.
+        Catalog::of::<PgAuthid>(),
     ]
 });
 

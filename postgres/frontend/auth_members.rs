@@ -4,10 +4,11 @@
 //! `GRANT role TO member` makes `member` a member of `role`: the member may
 //! `SET ROLE` to the role, and has its privileges when the membership
 //! inherits them. Roles and their members are stored by the engine's
-//! [`RoleId`], as the roles table stores them.
+//! [`RoleId`], which for a role of `CREATE ROLE` is the oid of its row of
+//! `pg_authid`.
 //!
-//! The frontend creates the table when it opens a database, next to the
-//! roles table. A database that an earlier version made has no table until
+//! The frontend creates the table when it opens a database, next to its
+//! other tables. A database that an earlier version made has no table until
 //! it is opened for writing, and has no memberships until then. The engine
 //! loads the rows into the [`crate::roles::RoleCatalog`] as part of the
 //! frontend's schema state, see [`crate::schema_state`]. `GRANT` and

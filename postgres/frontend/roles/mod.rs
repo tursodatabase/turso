@@ -1,22 +1,24 @@
-//! Roles, PostgreSQL's `pg_authid` rows, in the `__turso_internal_authid`
-//! table of the main database.
+//! Roles, the rows of PostgreSQL's `pg_authid`.
 //!
-//! The table has the `pg_authid` columns that tursopg uses: `rolname`,
-//! `rolsuper`, `rolinherit` and `rolbypassrls`. Its `id` column is the
-//! engine's [`RoleId`] of the role, which
-//! other catalog rows store, such as `relowner` of the relation catalog.
-//! [`crate::catalog::role_oid`] gives the role's PostgreSQL oid.
+//! `pg_authid` is a catalog of [`crate::catalog_table`]: its built-in rows
+//! are the roles of PostgreSQL itself, and its stored table holds a row for
+//! each role that `CREATE ROLE` made. The oid of a stored row comes from
+//! the counter of [`crate::oids`], and it is the engine's [`RoleId`] of the
+//! role, which other catalog rows store, such as `relowner` of the relation
+//! catalog. [`crate::catalog::role_oid`] gives the PostgreSQL oid of any
+//! role.
 //!
 //! In PostgreSQL, `pg_authid` belongs to the whole server and every database
 //! sees the same roles. A tursopg database is one file, so its roles belong
 //! to that database alone.
 //!
-//! The frontend creates the table when it opens a database, next to the
-//! relation catalog. The engine loads its rows into a [`RoleCatalog`] as part
-//! of the frontend's schema state, see [`crate::schema_state`], so looking up
-//! a role never reads the database. `CREATE ROLE` inserts a row and updates
-//! the in-memory catalog in the same statement, and bumps the schema cookie
-//! so that other connections load the change.
+//! The engine loads the stored rows into a [`RoleCatalog`] as part of the
+//! frontend's schema state, see [`crate::schema_state`], so looking up a
+//! role never reads the database. The catalog keeps the columns that
+//! tursopg uses: `rolname`, `rolsuper`, `rolinherit` and `rolbypassrls`.
+//! `CREATE ROLE` inserts a row and updates the in-memory catalog in the same
+//! statement, and bumps the schema cookie so that other connections load the
+//! change.
 
 pub(crate) mod predefined;
 
@@ -28,50 +30,45 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value, MAIN_DB_ID,
+    CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
+    MAIN_DB_ID,
 };
 use turso_pg_catalog::errcodes::{
     ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
-    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_IN_USE, ERRCODE_READ_ONLY_SQL_TRANSACTION,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_IN_USE,
 };
+use turso_pg_catalog::{CatalogTable, PgAuthid};
 
 use crate::auth_members::{emit_memberships_delete, Membership, Memberships};
 use crate::catalog::{pg_role_by_name, relation_name, PgRole};
+use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
 use crate::classes::class_catalog;
 use crate::error::sqlstate_error;
 use crate::namespace::acl::schemas_naming_role;
-use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 use predefined::{predefined_role_by_oid, predefined_role_oid};
 
-/// The table that stores the roles created with `CREATE ROLE`.
-const AUTHID_TABLE_NAME: &str = "__turso_internal_authid";
-
-/// Creates [`AUTHID_TABLE_NAME`]. The rowid of a row is the id of its role.
-const CREATE_AUTHID_TABLE_SQL: &str = "CREATE TABLE __turso_internal_authid (\
-    id INTEGER PRIMARY KEY, \
-    rolname TEXT NOT NULL, \
-    rolsuper INTEGER NOT NULL, \
-    rolinherit INTEGER NOT NULL, \
-    rolbypassrls INTEGER NOT NULL)";
-
-/// Keeps role names unique in the stored table, whatever writes it.
-const CREATE_AUTHID_NAME_INDEX_SQL: &str =
-    "CREATE UNIQUE INDEX __turso_internal_authid_rolname ON __turso_internal_authid (rolname)";
-
-pub(crate) const TABLE_INIT: TableInit = TableInit {
-    table: AUTHID_TABLE_NAME,
-    statements: &[CREATE_AUTHID_TABLE_SQL, CREATE_AUTHID_NAME_INDEX_SQL],
-};
+/// The positions of the columns of `pg_authid` that `CREATE ROLE` gives a
+/// value. `rolpassword` and `rolvaliduntil` stay NULL.
+const NAME_COLUMN: usize = 1;
+const SUPERUSER_COLUMN: usize = 2;
+const INHERIT_COLUMN: usize = 3;
+const CREATEROLE_COLUMN: usize = 4;
+const CREATEDB_COLUMN: usize = 5;
+const CANLOGIN_COLUMN: usize = 6;
+const REPLICATION_COLUMN: usize = 7;
+const BYPASSRLS_COLUMN: usize = 8;
+const CONNLIMIT_COLUMN: usize = 9;
 
 /// The query that reads the roles for the frontend's schema state, or None
-/// when the database has no roles table, as in a read-only open of an empty
-/// database.
+/// when the database has no stored table of `pg_authid`, as in a read-only
+/// open of an empty database.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
-    schema.get_btree_table(NamespaceId::ROOT, AUTHID_TABLE_NAME)?;
+    schema.get_btree_table(NamespaceId::ROOT, PgAuthid::NAME)?;
     Some(format!(
-        "SELECT id, rolname, rolsuper, rolinherit, rolbypassrls FROM {AUTHID_TABLE_NAME}"
+        "SELECT oid, rolname, rolsuper, rolinherit, rolbypassrls FROM {}",
+        PgAuthid::NAME
     ))
 }
 
@@ -92,10 +89,10 @@ pub(crate) fn schema_roles(schema: &Schema) -> &Arc<RoleCatalog> {
     }
 }
 
-/// A role stored in [`AUTHID_TABLE_NAME`].
+/// A role that the stored table of `pg_authid` has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Role {
-    /// The id of the role, its rowid in the roles table.
+    /// The id of the role, the oid of its row.
     pub(crate) id: RoleId,
     /// The name of the role. Names are case-sensitive and unique.
     pub(crate) name: String,
@@ -108,7 +105,7 @@ pub(crate) struct Role {
     pub(crate) bypassrls: bool,
 }
 
-/// The roles stored in the roles table of a database and their
+/// The roles that the stored table of `pg_authid` has and their
 /// memberships, in memory. The built-in role ids have no entry.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RoleCatalog {
@@ -118,9 +115,9 @@ pub(crate) struct RoleCatalog {
 }
 
 impl RoleCatalog {
-    /// Returns a catalog of the rows read from the roles table and the
-    /// membership table. Each role row is `(id, rolname, rolsuper,
-    /// rolinherit, rolbypassrls)`; the membership rows are those of
+    /// Returns a catalog of the rows read from the stored table of
+    /// `pg_authid` and the membership table. Each role row is `(oid,
+    /// rolname, rolsuper, rolinherit, rolbypassrls)`; the membership rows are those of
     /// [`crate::auth_members::schema_state_query`].
     pub(crate) fn new(
         rows: &[Vec<Value>],
@@ -132,7 +129,8 @@ impl RoleCatalog {
             if catalog.roles.contains_key(&role.id) || catalog.ids_by_name.contains_key(&role.name)
             {
                 return Err(LimboError::Corrupt(format!(
-                    "{AUTHID_TABLE_NAME} has a duplicate role: {role:?}"
+                    "{} has a duplicate role: {role:?}",
+                    PgAuthid::NAME
                 )));
             }
             catalog.add(role);
@@ -263,7 +261,7 @@ impl RoleCatalog {
 
 /// The role that a catalog row stores as `id`, such as the owner of a
 /// function or the role of a membership: the superuser (0), the positive id
-/// of a stored role, or the id of a predefined role. None for any other
+/// of a stored role, which is its oid, or the id of a predefined role. None for any other
 /// value, which a valid row does not have.
 pub(crate) fn stored_role_id(id: i64) -> Option<RoleId> {
     if id >= 0 {
@@ -295,7 +293,7 @@ fn role_from_row(row: &[Value]) -> turso_core::Result<Role> {
 }
 
 fn corrupt_row(row: &[Value]) -> LimboError {
-    LimboError::Corrupt(format!("{AUTHID_TABLE_NAME} has an invalid row: {row:?}"))
+    LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgAuthid::NAME))
 }
 
 /// `CREATE ROLE name`: inserts a role that is not a superuser and cannot log
@@ -303,42 +301,37 @@ fn corrupt_row(row: &[Value]) -> LimboError {
 /// catalog. Fails with PostgreSQL's 42710 when a role of that name exists.
 pub(crate) fn translate_create_role(
     program: &mut ProgramBuilder,
-    schema: &Schema,
+    ctx: &CmdContext<'_>,
     name: &str,
     options: &RoleOptions,
 ) -> turso_core::Result<()> {
-    if schema_roles(schema).get_by_name(name).is_some() {
+    if schema_roles(ctx.schema).get_by_name(name).is_some() {
         return Err(sqlstate_error(
             ERRCODE_DUPLICATE_OBJECT,
             format!("role \"{name}\" already exists"),
             None,
         ));
     }
-    let writer = open_authid_writer(program, schema)?;
-
-    // The id column is the rowid, which the record stores as NULL.
-    let row = writer.alloc_row(program);
-    program.emit_insn(Insn::NewRowid {
-        cursor: writer.table_cursor(),
-        rowid_reg: row.rowid,
-        prev_largest_reg: 0,
-    });
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAuthid>())?;
+    let row = writer.alloc_row_with_oid(program, ctx)?;
     program.emit_insn(Insn::String8 {
         value: name.to_string(),
-        dest: row.column(1),
+        dest: row.column(NAME_COLUMN),
     });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: row.column(2),
-    });
-    program.emit_insn(Insn::Integer {
-        value: options.inherit as i64,
-        dest: row.column(3),
-    });
-    program.emit_insn(Insn::Integer {
-        value: options.bypassrls as i64,
-        dest: row.column(4),
-    });
+    // CREATE ROLE takes no option that gives one of these attributes.
+    for column in [
+        SUPERUSER_COLUMN,
+        CREATEROLE_COLUMN,
+        CREATEDB_COLUMN,
+        CANLOGIN_COLUMN,
+        REPLICATION_COLUMN,
+    ] {
+        program.emit_int(0, row.column(column));
+    }
+    program.emit_int(i64::from(options.inherit), row.column(INHERIT_COLUMN));
+    program.emit_int(i64::from(options.bypassrls), row.column(BYPASSRLS_COLUMN));
+    // A role has no connection limit, which PostgreSQL stores as -1.
+    program.emit_int(-1, row.column(CONNLIMIT_COLUMN));
     writer.insert(program, &row);
 
     RoleCreated {
@@ -479,7 +472,7 @@ pub(crate) fn translate_drop_role(
         .collect();
     emit_memberships_delete(program, schema, &memberships)?;
 
-    let writer = open_authid_writer(program, schema)?;
+    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgAuthid>())?;
     for role in dropped {
         emit_role_delete(program, &writer, role);
     }
@@ -570,20 +563,6 @@ fn dependents_detail(dependents: Vec<String>) -> String {
     lines.join("\n")
 }
 
-/// Opens [`AUTHID_TABLE_NAME`] and its name index for writing.
-fn open_authid_writer(
-    program: &mut ProgramBuilder,
-    schema: &Schema,
-) -> turso_core::Result<CatalogWriter> {
-    CatalogWriter::open_table(program, schema, AUTHID_TABLE_NAME, 1)?.ok_or_else(|| {
-        sqlstate_error(
-            ERRCODE_READ_ONLY_SQL_TRANSACTION,
-            "the database has no roles table",
-            None,
-        )
-    })
-}
-
 /// Deletes the row of `role` and its name index entry, and tells the engine
 /// to remove the role from the in-memory catalog. The catalog was loaded
 /// from the table, so the row must be there.
@@ -597,7 +576,7 @@ fn emit_role_delete(program: &mut ProgramBuilder, writer: &CatalogWriter, role: 
     let row = writer.seek_row(
         program,
         id_reg,
-        format!("{AUTHID_TABLE_NAME} has no role with id {id}"),
+        format!("{} has no role with the oid {id}", PgAuthid::NAME),
     );
     writer.delete(program, &row);
     RoleDropped.emit(program, id_reg);
