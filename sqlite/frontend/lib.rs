@@ -192,8 +192,8 @@ impl Dialect for SqliteDialect {
         options
     }
 
-    fn engine_table_modules(&self) -> turso_core::dialect::EngineTableModules {
-        turso_core::dialect::EngineTableModules::All
+    fn registers_engine_table_modules(&self) -> bool {
+        true
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {

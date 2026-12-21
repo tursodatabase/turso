@@ -176,8 +176,8 @@ impl Dialect for DialectThatCannotParse {
         options
     }
 
-    fn engine_table_modules(&self) -> crate::dialect::EngineTableModules {
-        crate::dialect::EngineTableModules::All
+    fn registers_engine_table_modules(&self) -> bool {
+        true
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {

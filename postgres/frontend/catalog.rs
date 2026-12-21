@@ -417,8 +417,8 @@ impl Dialect for PostgresDialect {
         register_catalog_modules(options)
     }
 
-    fn engine_table_modules(&self) -> turso_core::dialect::EngineTableModules {
-        turso_core::dialect::EngineTableModules::None
+    fn registers_engine_table_modules(&self) -> bool {
+        false
     }
 
     /// None: the typer chooses each call's function from pg_proc.

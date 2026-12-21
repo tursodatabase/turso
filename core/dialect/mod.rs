@@ -324,9 +324,11 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// Whether core registers its built-in table-valued function modules, such as
     /// `generate_series`. `json_each` is in every dialect's schema.
-    /// Example: in PostgreSQL, `FROM generate_series(1, 3)` calls the pg_proc function,
-    /// because core's module declares SQLite column types.
-    fn engine_table_modules(&self) -> EngineTableModules;
+    ///
+    /// SQLite does. PostgreSQL does not, because it has its own functions in FROM:
+    /// `FROM generate_series(1, 3)` calls the pg_proc function and gives one column
+    /// named `generate_series`, and core's module declares SQLite column types.
+    fn registers_engine_table_modules(&self) -> bool;
 
     /// Resolve a function name in user SQL to the engine's function IR.
     ///
@@ -929,16 +931,6 @@ pub enum ResultAliases {
     /// SQLite ignores a COLLATE around a name (resolveOrderGroupBy), and the
     /// first result column with the name is used.
     AnyName,
-}
-
-/// Which of core's built-in table-valued function modules core registers
-/// ([Dialect::engine_table_modules]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngineTableModules {
-    /// All of them, as in SQLite.
-    All,
-    /// None. The dialect has its own functions in FROM.
-    None,
 }
 
 /// The order in which the foreign keys that reference a row apply to it. A
