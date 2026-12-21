@@ -687,6 +687,14 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_update_from_returning(
+        &self,
+        _binds_with_target: bool,
+        _binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_truncate(
         &self,
         _schema: &Schema,
