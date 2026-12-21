@@ -515,15 +515,16 @@ fn bench_foreign_key_updated_parent(c: &mut Criterion) {
 
 /// The cost of the row locks on a commit that takes none: a transaction
 /// deletes 100 rows of a table without a foreign key and commits, while the
-/// store has row locks on the rows of another table. The time must not grow
-/// with the number of row locks.
+/// store has row locks on the rows of another table. Both cases have the same
+/// rows, so that only the row locks differ. The time must not grow with the
+/// number of row locks.
 #[turso_macros::codspeed_criterion_benchmark]
 fn bench_commit_next_to_row_locks(c: &mut Criterion) {
     let mut group = c.benchmark_group("mvcc-commit-next-to-row-locks");
     group.sample_size(10);
     group.throughput(Throughput::Elements(FK_ROWS_PER_TXN as u64));
 
-    for row_locks in [0, 100_000] {
+    for row_locks in [0, PlainDeleter::PARENTS] {
         group.bench_function(format!("row_locks={row_locks}"), |b| {
             measure_on_fresh_state(
                 b,
@@ -679,8 +680,12 @@ struct PlainDeleter {
 }
 
 impl PlainDeleter {
+    /// The rows of `parent`, and of `child`, in the store.
+    const PARENTS: usize = 100_000;
+
+    /// `row_locks` is zero or [`Self::PARENTS`].
     fn new(row_locks: usize) -> Self {
-        let db = ForeignKeyDb::new(row_locks.max(1) as i64);
+        let db = ForeignKeyDb::new(Self::PARENTS as i64);
         db.conn
             .execute(format!(
                 "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < {}) \
@@ -690,12 +695,11 @@ impl PlainDeleter {
             .unwrap();
         let old_snapshot = db.connect(false);
         db.begin_with_snapshot(&old_snapshot);
-        if row_locks > 0 {
-            // The foreign key check of each child row locks its parent row.
-            db.connect(true)
-                .execute("INSERT INTO child SELECT id, id, NULL FROM parent")
-                .unwrap();
-        }
+        // The foreign key check of each child row locks its parent row. With
+        // foreign keys off, the same child rows take no lock.
+        db.connect(row_locks > 0)
+            .execute("INSERT INTO child SELECT id, id, NULL FROM parent")
+            .unwrap();
         let locked_rows = db.db.get_mv_store().as_ref().unwrap().debug_gc_snapshot();
         assert_eq!(locked_rows.locked_rows, row_locks);
 
