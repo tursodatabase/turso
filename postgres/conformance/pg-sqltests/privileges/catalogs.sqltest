@@ -34,20 +34,22 @@ expect {
 test role-cannot-read-the-engine-catalog-tables {
     CREATE ROLE gs_catalog_reader;
     SET ROLE gs_catalog_reader;
-    SELECT * FROM pg_catalog.__turso_internal_authid;
+    SELECT * FROM pg_catalog.__turso_internal_auth_members;
 }
 @sqlstate 42501
 expect error {
-    permission denied for table __turso_internal_authid
+    permission denied for table __turso_internal_auth_members
 }
 
 @skip-if postgres "PostgreSQL has no __turso_internal_* tables"
 test superuser-reads-the-engine-catalog-tables {
     CREATE ROLE gs_catalog_listed;
-    SELECT rolname FROM pg_catalog.__turso_internal_authid WHERE rolname = 'gs_catalog_listed';
+    CREATE ROLE gs_catalog_listed_member;
+    GRANT gs_catalog_listed TO gs_catalog_listed_member;
+    SELECT count(*) FROM pg_catalog.__turso_internal_auth_members;
 }
 expect {
-    gs_catalog_listed
+    1
 }
 
 @skip-if postgres "PostgreSQL keeps its oid counter in the control file, not in a sequence"
@@ -59,4 +61,17 @@ test role-cannot-take-an-oid-from-the-oid-counter {
 @sqlstate 42501
 expect error {
     permission denied for sequence __turso_internal_oids
+}
+
+# A table of a schema of the user's can have the name of a catalog. It is
+# not the catalog, so statements write it.
+test table-with-the-name-of-a-catalog-in-public-is-written {
+    CREATE TABLE public.pg_authid (a int);
+    INSERT INTO public.pg_authid VALUES (1), (2);
+    UPDATE public.pg_authid SET a = a + 10 WHERE a = 1;
+    DELETE FROM public.pg_authid WHERE a = 2;
+    SELECT a FROM public.pg_authid;
+}
+expect {
+    11
 }

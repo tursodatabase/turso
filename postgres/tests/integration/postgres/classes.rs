@@ -31,10 +31,11 @@ fn class_rows(conn: &Arc<Connection>) -> Vec<(i64, String, i64, String, i64)> {
                 text(&row[1]),
                 row[2].as_int().unwrap(),
                 letter(&row[3]),
-                // The bootstrap superuser has oid 10 and engine role 0.
+                // The bootstrap superuser has oid 10 and engine role 0. The
+                // engine role of a created role is its oid.
                 match row[4].as_int().unwrap() {
                     10 => 0,
-                    oid => oid - 16384,
+                    oid => oid,
                 },
             )
         })
@@ -1600,7 +1601,7 @@ fn assert_builtin_class_rows(pg: &turso_pg::PgConnection) {
             .as_int()
             .unwrap()
     };
-    assert_eq!(count("true"), 58);
+    assert_eq!(count("true"), 59);
     // Each row is a relation that regclass finds.
     assert_eq!(count("oid::regclass::text = oid::text"), 0);
     assert_eq!(count("relname IN ('pg_type', 'pg_foreign_table')"), 2);

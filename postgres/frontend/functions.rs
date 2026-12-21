@@ -3534,7 +3534,7 @@ mod tests {
     fn role_name_of_a_role_that_is_not_in_the_catalog_is_an_error() {
         let with_alice = RoleCatalog::new(
             &[vec![
-                Value::from_i64(1),
+                Value::from_i64(16385),
                 Value::build_text("alice"),
                 Value::from_i64(0),
                 Value::from_i64(1),

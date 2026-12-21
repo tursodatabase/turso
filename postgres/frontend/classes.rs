@@ -964,8 +964,8 @@ pub(crate) fn owned_sequences(
 /// it, and the predefined roles `pg_read_all_data` and `pg_write_all_data`
 /// give their privileges on every relation, whatever its list says. A table
 /// without a class row is one of the engine's own, such as
-/// `__turso_internal_authid`, and only a superuser uses it, because nothing
-/// says who else may.
+/// `__turso_internal_auth_members`, and only a superuser uses it, because
+/// nothing says who else may.
 pub(crate) fn role_has_relation_privilege(
     schema: &Schema,
     namespace: NamespaceId,
@@ -974,7 +974,14 @@ pub(crate) fn role_has_relation_privilege(
     privilege: ast::Privilege,
 ) -> bool {
     if is_stored_catalog_table(namespace, name) {
-        return privilege == ast::Privilege::Select;
+        // PostgreSQL lets no role but a superuser write a catalog, whatever
+        // its list and `pg_write_all_data` say. A role reads a catalog
+        // when its list gives SELECT to PUBLIC, or through
+        // `pg_read_all_data`.
+        return privilege == ast::Privilege::Select
+            && (public_reads_catalog(name)
+                || privileges_on_all_relations(schema_roles(schema), role)
+                    .contains(Privileges::SELECT));
     }
     let Some(class) =
         class_catalog(schema).and_then(|catalog| catalog.get_by_name(namespace, name))
@@ -990,6 +997,29 @@ pub(crate) fn role_has_relation_privilege(
         return roles.has_privileges_of(role, class.relowner);
     };
     !wanted.is_empty() && acl.grants(&roles.oids_of_roles_used_by(role), wanted)
+}
+
+/// Whether PUBLIC has SELECT on the catalog `name` of `pg_catalog`, as the
+/// `relacl` of its built-in row of `pg_class` says. `pg_authid` is one that
+/// PUBLIC does not read, because it holds the passwords.
+fn public_reads_catalog(name: &str) -> bool {
+    turso_pg_catalog::PG_CLASS
+        .iter()
+        .find(|class| {
+            class.relnamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE
+                && class.relname.eq_ignore_ascii_case(name)
+        })
+        .and_then(|class| class.relacl)
+        .and_then(|items| {
+            // The owner of each catalog is the bootstrap superuser, the
+            // one role that a built-in list names.
+            Acl::parse_display(&format!("{{{}}}", items.join(",")), &|name| {
+                (name == turso_pg_parser::translator::BOOTSTRAP_SUPERUSER_NAME)
+                    .then_some(crate::catalog::SUPERUSER_OID)
+            })
+        })
+        // A list gives the privileges of PUBLIC to each role.
+        .is_some_and(|acl| acl.grants(&[], Privileges::SELECT))
 }
 
 /// [`turso_core::Dialect::role_has_column_privilege`] for the PostgreSQL
@@ -1435,7 +1465,7 @@ impl Catalog for PostgresCatalog {
     ) -> turso_core::Result<()> {
         match statement {
             AccessStatement::CreateRole { name, options } => {
-                crate::roles::translate_create_role(program, ctx.schema, name, options)
+                crate::roles::translate_create_role(program, ctx, name, options)
             }
             AccessStatement::DropRole { if_exists, roles } => crate::roles::translate_drop_role(
                 program,

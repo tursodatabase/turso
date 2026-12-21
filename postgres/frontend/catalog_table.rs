@@ -59,11 +59,11 @@ use turso_ext::{
 };
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex,
-    PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
-    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
-    PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgAuthid, PgClass,
+    PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger,
+    PgForeignDataWrapper, PgIndex, PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl,
+    PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt,
+    PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -89,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 27]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -135,12 +135,12 @@ static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
         Catalog::of::<PgDepend>(),
         // No statement writes it yet. GRANT ... ON PARAMETER, which tursopg
         // does not have, writes it in PostgreSQL.
-        // FIXME(pg-search-path): The name alone decides that a relation is
-        // this catalog (is_catalog_table_name). A write to a table of the
-        // user's with this name, such as public.pg_parameter_acl, is thus
-        // refused, and the name without a schema is the catalog also when
-        // the search path has public before pg_catalog. A lookup of the name
-        // in pg_class, through the schemas of the search path, would
+        // FIXME(pg-search-path): The name alone decides that a relation
+        // without a schema is this catalog (is_catalog_table_name), also
+        // when the search path has public before pg_catalog. A table of
+        // the user's with this name is then read and written only with
+        // its schema, such as public.pg_parameter_acl. A lookup of the
+        // name in pg_class, through the schemas of the search path, would
         // replace it.
         // FIXME(pg-catalog): paracl has the type text, because tursopg has
         // no aclitem type. PostgreSQL has aclitem[]. A row of pg_type for
@@ -218,12 +218,8 @@ static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
         // would replace it.
         Catalog::of::<PgEventTrigger>(),
         // No statement writes it yet: CREATE STATISTICS is refused.
-        // FIXME(pg-search-path): The name alone decides that a relation is
-        // this catalog (is_catalog_table_name). A write to a table of the
-        // user's with this name, such as public.pg_statistic_ext, is thus
-        // refused. A check of the schema that the statement names, or a
-        // lookup of the name in pg_class through the schemas of the search
-        // path, would replace it.
+        // FIXME(pg-search-path): The name alone decides that a relation
+        // without a schema is this catalog, as for pg_parameter_acl above.
         // FIXME(pg-catalog): stxexprs has the type text, because tursopg has
         // no pg_node_tree type. A row of pg_type for pg_node_tree would
         // replace it.
@@ -239,14 +235,8 @@ static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
         // each operand of a comparison, replace this.
         Catalog::of::<PgTrigger>(),
         // No statement writes it yet: CREATE USER MAPPING is not supported.
-        // FIXME(pg-search-path): the name alone makes a relation this
-        // catalog. PostgreSQL finds a relation through the schema that the
-        // statement names, or else through search_path. A write of a user
-        // table public.pg_user_mapping is thus refused as a write of the
-        // catalog, and the name without a schema is the catalog also when
-        // search_path has public before pg_catalog. A lookup of the name
-        // in pg_class by the schemas of search_path would replace the
-        // list of names of is_catalog_table_name.
+        // FIXME(pg-search-path): The name alone decides that a relation
+        // without a schema is this catalog, as for pg_parameter_acl above.
         Catalog::of::<PgUserMapping>(),
         // No statement writes it yet. pg_dump reads it to find the
         // functions of a transform.
@@ -264,6 +254,11 @@ static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
         // @>, <@ and && thus refuse lomacl, and its attndims is 0. A row of
         // pg_type for aclitem would replace it.
         Catalog::of::<PgLargeobjectMetadata>(),
+        // CREATE ROLE and DROP ROLE write it, and the load of the schema
+        // state reads the roles.
+        // FIXME(pg-search-path): The name alone decides that a relation
+        // without a schema is this catalog, as for pg_parameter_acl above.
+        Catalog::of::<PgAuthid>(),
     ]
 });
 

@@ -39,10 +39,11 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum,
-    PgEventTrigger, PgForeignDataWrapper, PgIndex, PgInitPrivs, PgLargeobjectMetadata, PgNamespace,
-    PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence,
-    PgStatisticExt, PgSubscription, PgTrigger, PgType, PgUserMapping,
+    CatalogTable, PgAttrdef, PgAuthid, PgClass, PgConstraint, PgDefaultAcl, PgDepend,
+    PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex, PgInitPrivs,
+    PgLargeobjectMetadata, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
+    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
+    PgTrigger, PgType, PgUserMapping,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1839,7 +1840,7 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
-            // pg_class, pg_constraint, pg_default_acl, pg_depend,
+            // pg_authid, pg_class, pg_constraint, pg_default_acl, pg_depend,
             // pg_description, pg_enum, pg_event_trigger,
             // pg_foreign_data_wrapper, pg_foreign_server, pg_index,
             // pg_init_privs, pg_largeobject_metadata, pg_namespace,
@@ -1847,6 +1848,7 @@ macro_rules! builtin_catalogs {
             // pg_publication_namespace, pg_publication_rel, pg_sequence,
             // pg_statistic_ext, pg_subscription, pg_transform, pg_trigger,
             // pg_type and pg_user_mapping.
+            (PgAuthid::OID as i64, PgAuthid::NAME, RelationKind::Table, true),
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -2935,11 +2937,11 @@ pub(crate) fn element_type_oid(schema: &Schema, ty: &turso_core::dialect::TypeRe
 }
 
 pub(crate) const SUPERUSER_OID: i64 = 10;
-const USER_ROLE_OID_START: i64 = 16384;
 
 /// Returns the PostgreSQL OID of a role. The built-in superuser has the OID
 /// of the PostgreSQL bootstrap superuser, a predefined role has its own
 /// oid, and `public` has OID 0, as in PostgreSQL's access control lists.
+/// The id of a stored role is the oid of its row of `pg_authid`.
 pub(crate) fn role_oid(id: RoleId) -> i64 {
     match id {
         RoleId::SUPERUSER => SUPERUSER_OID,
@@ -2950,7 +2952,7 @@ pub(crate) fn role_oid(id: RoleId) -> i64 {
                 "a role with a negative id must be a predefined role, got {}",
                 id.get()
             );
-            USER_ROLE_OID_START + id.get()
+            id.get()
         }),
     }
 }
@@ -2960,7 +2962,7 @@ pub(crate) fn role_id_from_oid(oid: i64) -> Option<RoleId> {
     match oid {
         SUPERUSER_OID => Some(RoleId::SUPERUSER),
         0 => Some(RoleId::PUBLIC),
-        oid if oid > USER_ROLE_OID_START => Some(RoleId::from_stored(oid - USER_ROLE_OID_START)),
+        oid if oid >= crate::oids::FIRST_NORMAL_OBJECT_ID => Some(RoleId::from_stored(oid)),
         oid => predefined_role_by_oid(oid),
     }
 }
@@ -3124,9 +3126,10 @@ impl SnapshotRows for PgAuthMembersTable {
             .iter()
             .map(|membership| {
                 vec![
-                    // Membership oids start where PostgreSQL's own objects
-                    // end, as role oids do.
-                    Value::from_i64(USER_ROLE_OID_START + membership.id),
+                    // The oid of a membership is its id after the oids of
+                    // PostgreSQL's own objects. It does not come from the
+                    // oid counter, so another object can have the same oid.
+                    Value::from_i64(crate::oids::FIRST_NORMAL_OBJECT_ID + membership.id),
                     Value::from_i64(role_oid(membership.role)),
                     Value::from_i64(role_oid(membership.member)),
                     Value::from_i64(role_oid(membership.grantor)),

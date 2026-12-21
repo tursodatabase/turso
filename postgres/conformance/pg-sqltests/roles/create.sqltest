@@ -11,6 +11,65 @@ expect {
     postgres
 }
 
+# pg_authid has the roles that pg_roles lists.
+test pg-authid-has-the-columns-of-postgresql {
+    SELECT * FROM pg_authid WHERE oid = 10;
+}
+expect {
+    10|postgres|t|t|t|t|t|t|t|-1||
+}
+
+test pg-authid-has-the-row-of-a-created-role {
+    CREATE ROLE cr_authid_row NOINHERIT;
+    SELECT a.rolname, a.rolsuper, a.rolinherit, a.rolcreaterole, a.rolcreatedb, a.rolcanlogin,
+           a.rolreplication, a.rolbypassrls, a.rolconnlimit, a.rolpassword, a.rolvaliduntil,
+           a.oid = r.oid
+    FROM pg_authid a JOIN pg_roles r ON r.rolname = a.rolname
+    WHERE a.rolname = 'cr_authid_row';
+}
+expect {
+    cr_authid_row|f|f|f|f|f|f|f|-1|||t
+}
+
+test pg-authid-and-pg-roles-have-the-same-roles {
+    CREATE ROLE cr_same_roles;
+    SELECT (SELECT count(*) FROM pg_authid) = (SELECT count(*) FROM pg_roles),
+           (SELECT count(*) FROM pg_authid a JOIN pg_roles r ON r.oid = a.oid)
+               = (SELECT count(*) FROM pg_roles);
+}
+expect {
+    t|t
+}
+
+# pg_authid holds the passwords in PostgreSQL, so PUBLIC has no SELECT on it.
+test pg-authid-is-not-read-by-public {
+    CREATE ROLE cr_authid_reader;
+    SET ROLE cr_authid_reader;
+    SELECT count(*) FROM pg_authid;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table pg_authid
+}
+
+test pg-roles-is-read-by-every-role {
+    CREATE ROLE cr_roles_reader;
+    SET ROLE cr_roles_reader;
+    SELECT rolname FROM pg_roles WHERE rolname = 'cr_roles_reader';
+}
+expect {
+    cr_roles_reader
+}
+
+test dropped-role-leaves-pg-authid {
+    CREATE ROLE cr_authid_dropped;
+    DROP ROLE cr_authid_dropped;
+    SELECT count(*) FROM pg_authid WHERE rolname = 'cr_authid_dropped';
+}
+expect {
+    0
+}
+
 test pg-roles-does-not-list-public {
     SELECT count(*) FROM pg_roles WHERE rolname = 'public';
 }

@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn a_row_reads_back_as_the_policy_that_was_written() {
         let expr = parse_condition("\"x\" = '{\"expr\":1}' OR \"x\" IN (1, 2)").unwrap();
-        let roles = [RoleId::SUPERUSER, RoleId::from_stored(3)];
+        let roles = [RoleId::SUPERUSER, RoleId::from_stored(16385)];
         let oids: Vec<String> = roles
             .iter()
             .map(|role| role_oid(*role).to_string())
