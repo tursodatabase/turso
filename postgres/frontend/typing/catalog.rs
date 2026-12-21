@@ -121,15 +121,15 @@ pub(crate) struct TypeRow {
 /// The pg_proc columns that the typer reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcRow {
-    pub(super) oid: Oid,
-    pub(super) proname: Cow<'static, str>,
-    pub(super) pronamespace: Oid,
-    pub(super) provariadic: Oid,
+    pub(crate) oid: Oid,
+    pub(crate) proname: Cow<'static, str>,
+    pub(crate) pronamespace: Oid,
+    pub(crate) provariadic: Oid,
     pub(crate) prokind: char,
-    pub(super) proleakproof: bool,
-    pub(super) proisstrict: bool,
+    pub(crate) proleakproof: bool,
+    pub(crate) proisstrict: bool,
     pub(crate) proretset: bool,
-    pub(super) provolatile: char,
+    pub(crate) provolatile: char,
     pub(crate) pronargdefaults: usize,
     pub(crate) prorettype: Oid,
     /// The types of the input arguments. `pronargs` is its length.
@@ -140,7 +140,7 @@ pub(crate) struct ProcRow {
     pub(crate) proargmodes: Option<Cow<'static, [char]>>,
     /// The name of each argument of `proallargtypes`, or of `proargtypes`
     /// when that is None. An argument with no name has the empty name.
-    pub(crate) proargnames: Option<Cow<'static, [&'static str]>>,
+    pub(crate) proargnames: Option<Vec<Cow<'static, str>>>,
     /// The default expressions of the last `pronargdefaults` arguments, as
     /// SQL text with a comma between two of them (the form of
     /// `pg_get_expr(proargdefaults, 0)`).
@@ -160,7 +160,7 @@ pub(crate) struct OperatorRow {
     pub(super) oprresult: Oid,
     pub(super) oprcom: Oid,
     pub(super) oprnegate: Oid,
-    pub(super) oprcode: Oid,
+    pub(crate) oprcode: Oid,
 }
 
 /// A pg_cast row.

@@ -18,7 +18,7 @@ use crate::functions::mbutils::{
     get_database_encoding, pg_char_to_encoding, pg_encoding_to_char, pg_valid_encoding, PG_LATIN1,
     PG_LATIN2, PG_LATIN9, PG_WIN1250,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![to_ascii_encname, to_ascii_enc, to_ascii_default];
 

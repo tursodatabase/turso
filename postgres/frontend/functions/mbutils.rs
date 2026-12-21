@@ -32,7 +32,7 @@ use crate::functions::error::{
     ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_UNDEFINED_FUNCTION,
 };
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) use encnames::*;
 use wchar::pg_wchar_table;

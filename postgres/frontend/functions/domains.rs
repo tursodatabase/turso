@@ -19,7 +19,7 @@ use crate::functions::lsyscache::{
     TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![domain_in];
 

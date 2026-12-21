@@ -43,18 +43,18 @@ use crate::functions::PgFunction;
 
 // The oids of pg_type rows that ports name (`catalog/pg_type_d.h`).
 pub(crate) const BOOLOID: Oid = 16;
-const BYTEAOID: Oid = 17;
+pub(crate) const BYTEAOID: Oid = 17;
 pub(crate) const NAMEOID: Oid = 19;
 pub(crate) const INT8OID: Oid = 20;
-pub(super) const INT2OID: Oid = 21;
+pub(crate) const INT2OID: Oid = 21;
 pub(crate) const INT2VECTOROID: Oid = 22;
 pub(crate) const INT4OID: Oid = 23;
 pub(crate) const TEXTOID: Oid = 25;
-pub(super) const OIDOID: Oid = 26;
+pub(crate) const OIDOID: Oid = 26;
 pub(crate) const OIDVECTOROID: Oid = 30;
 pub(super) const JSONOID: Oid = 114;
 pub(super) const FLOAT4OID: Oid = 700;
-pub(super) const FLOAT8OID: Oid = 701;
+pub(crate) const FLOAT8OID: Oid = 701;
 pub(crate) const UNKNOWNOID: Oid = 705;
 pub(crate) const TEXTARRAYOID: Oid = 1009;
 const BPCHAROID: Oid = 1042;
@@ -68,6 +68,10 @@ pub(crate) const TIMETZOID: Oid = 1266;
 pub(crate) const BITOID: Oid = 1560;
 const VARBITOID: Oid = 1562;
 pub(crate) const NUMERICOID: Oid = 1700;
+pub(crate) const REGCLASSOID: Oid = 2205;
+pub(crate) const REGTYPEOID: Oid = 2206;
+pub(crate) const REGPROCOID: Oid = 24;
+pub(crate) const REGPROCEDUREOID: Oid = 2202;
 pub(crate) const RECORDOID: Oid = 2249;
 pub(crate) const CSTRINGOID: Oid = 2275;
 pub(crate) const ANYOID: Oid = 2276;
@@ -642,7 +646,11 @@ pub(crate) fn is_preferred_type(
 
 /// `IsBinaryCoercible` of `parse_coerce.c`: whether a value of the type
 /// `srctype` is a value of the type `targettype` with no conversion.
-fn is_binary_coercible(session: &dyn TypeLookup, srctype: Oid, targettype: Oid) -> Result<bool> {
+pub(crate) fn is_binary_coercible(
+    session: &dyn TypeLookup,
+    srctype: Oid,
+    targettype: Oid,
+) -> Result<bool> {
     if srctype == targettype {
         return Ok(true);
     }
@@ -818,7 +826,7 @@ pub(super) fn get_type_io_data(
 
 /// `getTypeInputInfo`: the input function of the type `type_id` and the
 /// second argument of that function.
-pub(super) fn get_type_input_info(session: &dyn TypeLookup, type_id: Oid) -> Result<(Oid, Oid)> {
+pub(crate) fn get_type_input_info(session: &dyn TypeLookup, type_id: Oid) -> Result<(Oid, Oid)> {
     let row = existing_type_row(session, type_id)?;
     // Every type is defined and has an input function: tursopg has no
     // shell types (CREATE TYPE with a name only).
@@ -841,7 +849,7 @@ pub(crate) fn get_type_io_param(row: &TypeRow) -> Oid {
 }
 
 /// `get_typlen`: `pg_type.typlen`, or 0 for a type that does not exist.
-fn get_typlen(session: &dyn TypeLookup, typid: Oid) -> Result<i16> {
+pub(crate) fn get_typlen(session: &dyn TypeLookup, typid: Oid) -> Result<i16> {
     Ok(type_row(session, typid)?.map_or(0, |row| row.typlen))
 }
 

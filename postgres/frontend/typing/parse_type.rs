@@ -28,7 +28,7 @@ const F_BIT_IN: Oid = 1564;
 impl TyperState {
     /// The type and collation of a column declared as `ty` with `collation`.
     /// Example: `n varchar(10) COLLATE "C"` has type varchar, typmod 14 and collation C.
-    pub(super) fn type_of_declaration(
+    pub(crate) fn type_of_declaration(
         &self,
         ty: &ast::Type,
         collation: Option<&ast::Name>,
@@ -64,7 +64,7 @@ impl TyperState {
     /// [TyperState::type_of_declaration] reads it back with only pg_catalog on the search path.
     /// Fails for a pseudo-type.
     /// Example: `CREATE TABLE t AS SELECT 1.5::numeric(5,2) AS x` declares `x numeric(5,2)`.
-    pub(super) fn declaration_of_type(
+    pub(crate) fn declaration_of_type(
         &self,
         column: &str,
         ty: ValueType,
@@ -139,7 +139,7 @@ impl TyperState {
     }
 
     /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
-    fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
+    pub(crate) fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
         if get_typtype(self, typid)? == TYPTYPE_PSEUDO {
             return Err(Report::new(
                 errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
@@ -210,7 +210,7 @@ impl TyperState {
 
     /// The schema of the type that the unqualified `name` finds, or None. A stored
     /// definition names this schema, so it reads the same type with no search path.
-    pub(super) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
+    pub(crate) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
         let typoid = typename_get_typid(&*self.catalog, &self.path, name)?;
         if !oid_is_valid(typoid) {
             return Ok(None);
@@ -225,7 +225,7 @@ impl TyperState {
 
     /// The type of an SQL function parameter that CREATE FUNCTION declares as `type_name`.
     /// Its errors do not quote the name, unlike `typenameType`.
-    pub(super) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
+    pub(crate) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
         match self.lookup_type_name(type_name)? {
             Some((tup, _)) if !tup.typisdefined => Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -235,7 +235,10 @@ impl TyperState {
                 ),
             )
             .into()),
-            Some((tup, _)) => Ok(tup.oid),
+            Some((tup, _)) => {
+                self.refuse_row_type_of_user_relation(&tup)?;
+                Ok(tup.oid)
+            }
             None => Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type {} does not exist", type_name_to_string(type_name)),
@@ -269,7 +272,28 @@ impl TyperState {
             )
             .into());
         }
+        self.refuse_row_type_of_user_relation(&tup)?;
         Ok((tup, typmod))
+    }
+
+    /// Fails when `tup` is the row type of a user table, or an array of one.
+    fn refuse_row_type_of_user_relation(&self, tup: &TypeRow) -> Result<()> {
+        let element = match get_element_type(self, tup.oid)? {
+            INVALID_OID => None,
+            element => Some(existing_type_row(self, element)?),
+        };
+        let row_type = element.as_ref().unwrap_or(tup);
+        if row_type.typrelid < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
+            // Not a row type, or a built-in table, which is never dropped.
+            return Ok(());
+        }
+        // FIXME(pg-depend): Workaround for the missing pg_depend. Without it, DROP TABLE
+        // cannot refuse while a stored definition names the row type, so all uses are refused.
+        Err(Report::unsupported(format!(
+            "the row type of the relation \"{}\" is not supported",
+            row_type.typname
+        ))
+        .into())
     }
 
     /// Port of `LookupTypeNameExtended` for a name with no `%TYPE`. None for an unknown name.
@@ -287,7 +311,7 @@ impl TyperState {
 
     /// The lookup part of `parseTypeString`. With `soft`, a missing type or schema is the
     /// inner `Err`. The outer `Err` is an error that PostgreSQL always raises.
-    pub(super) fn parse_type_string_lookup(
+    pub(crate) fn parse_type_string_lookup(
         &self,
         type_name: &ast::Type,
         soft: bool,
@@ -359,6 +383,7 @@ impl TyperState {
             None => return Ok(-1),
             Some(TypeSize::MaxSize(first)) => vec![first],
             Some(TypeSize::TypeSize(first, second)) => vec![first, second],
+            Some(TypeSize::Modifiers(modifiers)) => modifiers.iter().map(|m| &**m).collect(),
         };
         if !typ.typisdefined {
             return Err(Report::new(
@@ -457,7 +482,10 @@ fn type_name_to_string(type_name: &ast::Type) -> String {
 
 /// The text of a string constant. The AST holds it quoted, with quotes doubled.
 fn unquote_string(text: &str) -> String {
-    unquote(text).expect("the AST keeps the quotes of a string constant")
+    text.strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .expect("the AST keeps the quotes of a string constant")
+        .replace("''", "'")
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE};
 use crate::functions::pqformat::pq_getmsgbyte;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     charin, charout, charrecv, charsend, chareq, charne, charlt, charle, chargt, charge, chartoi4,

@@ -21,7 +21,7 @@ use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_FEATURE_NOT_SUPPORTED};
 use crate::functions::pqformat::pq_getmsgtext;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     cstring_in,

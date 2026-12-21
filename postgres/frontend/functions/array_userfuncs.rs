@@ -41,7 +41,7 @@ use crate::functions::lsyscache::{
     lookup_type_cache, FmgrInfo, ARRAY_GT_OP, ARRAY_LT_OP, BTORDER_PROC,
     BT_GREATER_STRATEGY_NUMBER, INT4OID,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     array_append,

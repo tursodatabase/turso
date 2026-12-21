@@ -29,7 +29,7 @@ use crate::functions::error::{
     ERRCODE_SUBSTRING_ERROR,
 };
 use crate::functions::pqformat::Message;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     bit_in,

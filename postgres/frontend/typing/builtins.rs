@@ -6,8 +6,7 @@ use std::sync::LazyLock;
 
 use turso_pg_catalog::{
     PgAggregate, PgAmop, PgCast, PgCollation, PgNamespace, PgOpclass, PgOperator, PgProc, PgRange,
-    PgType, PG_AMOP, PG_AMPROC, PG_CAST, PG_COLLATION, PG_NAMESPACE, PG_OPCLASS, PG_OPERATOR,
-    PG_PROC, PG_RANGE, PG_TYPE,
+    PgType, PG_AMOP, PG_AMPROC, PG_CAST, PG_COLLATION, PG_NAMESPACE, PG_OPERATOR, PG_PROC, PG_TYPE,
 };
 
 use crate::typing::catalog::{
@@ -134,10 +133,12 @@ impl Catalog for Builtins {
     }
 }
 
-fn type_row(row: &'static PgType) -> TypeRow {
+/// The typer's row of the pg_type row `row`, which is a built-in row or a row
+/// that a statement stored.
+pub(crate) fn type_row<S: Clone + Into<Cow<'static, str>>>(row: &PgType<S>) -> TypeRow {
     TypeRow {
         oid: row.oid,
-        typname: Cow::Borrowed(row.typname),
+        typname: row.typname.clone().into(),
         typnamespace: row.typnamespace,
         typlen: row.typlen,
         typbyval: row.typbyval,
@@ -183,7 +184,9 @@ fn proc_row(row: &'static PgProc) -> ProcRow {
         proargtypes: Cow::Borrowed(row.proargtypes),
         proallargtypes: row.proallargtypes.map(Cow::Borrowed),
         proargmodes: row.proargmodes.map(Cow::Borrowed),
-        proargnames: row.proargnames.map(Cow::Borrowed),
+        proargnames: row
+            .proargnames
+            .map(|names| names.iter().copied().map(Cow::Borrowed).collect()),
         proargdefaults: row.proargdefaults.map(Cow::Borrowed),
     }
 }

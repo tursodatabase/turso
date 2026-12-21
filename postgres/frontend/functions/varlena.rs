@@ -52,7 +52,7 @@ use crate::functions::pg_locale::{
 };
 use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::timestamp::downcase_truncate_identifier;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 use bytea::*;
 use format::*;
@@ -166,6 +166,9 @@ pub(super) const PORTS: &[Port] = ports![
     unicode_normalize_func,
     unicode_is_normalized,
     unistr,
+    ; set:
+    text_to_table,
+    text_to_table_null,
 ];
 
 /// PostgreSQL's `MaxAllocSize`: the most bytes that one value can have.
@@ -1703,7 +1706,7 @@ mod tests {
             .iter()
             .find(|row| row.prosrc == symbol && row.proretset)
             .unwrap();
-        let port = crate::functions::set_implementation(row.oid).unwrap();
+        let port = crate::functions::tests::set_port(row.oid);
         let session = FixedSession::default();
         let site = Site::with_collation(collation);
         let rows: turso_core::Result<Vec<Vec<Value>>> =

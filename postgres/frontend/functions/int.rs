@@ -17,7 +17,7 @@ use crate::functions::error::{
 };
 use crate::functions::numutils::{pg_lltoa, pg_strtoint16, pg_strtoint32};
 use crate::functions::pqformat::pq_copymsgbytes;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 pub(super) const PORTS: &[Port] = ports![
     int2in,
@@ -105,6 +105,9 @@ pub(super) const PORTS: &[Port] = ports![
     int2not,
     int2shl,
     int2shr,
+    ; set:
+    generate_series_int4,
+    generate_series_step_int4,
 ];
 
 fn int2in(call: &Call<'_>) -> Result<Value> {

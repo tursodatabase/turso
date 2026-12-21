@@ -75,7 +75,7 @@ mod tests {
     use crate::functions::pg_locale::{C_COLLATION_OID, DEFAULT_COLLATION_OID};
     use crate::typing::builtins::Builtins;
     use crate::typing::catalog::Catalog;
-    use turso_pg_catalog::PG_CATALOG_NAMESPACE;
+    use turso_pg_catalog::{PG_CATALOG_NAMESPACE, PG_OPCLASS};
 
     #[test]
     fn type_oids_name_the_types_of_the_catalog() {
@@ -120,10 +120,13 @@ mod tests {
     #[test]
     fn access_method_oids_name_btree_and_hash() {
         let int4_family = |method| {
-            Builtins
-                .opclasses_of_method(method)
-                .into_iter()
-                .find(|opclass| opclass.opcdefault && opclass.opcintype == INT4OID)
+            PG_OPCLASS
+                .iter()
+                .find(|opclass| {
+                    opclass.opcmethod == method
+                        && opclass.opcdefault
+                        && opclass.opcintype == INT4OID
+                })
                 .expect("a default operator class of int4")
                 .opcfamily
         };

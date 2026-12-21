@@ -57,7 +57,7 @@ use crate::functions::lsyscache::{
 };
 use crate::functions::session::Session;
 use crate::functions::varlena::NAMEDATALEN;
-use crate::functions::{ports, row_ports, set_ports, Port, ResultColumn, RowPort, Rows, SetPort};
+use crate::functions::{ports, Port, ResultColumn, Rows};
 
 pub(super) const PORTS: &[Port] = ports![
     json_object_field,
@@ -85,9 +85,7 @@ pub(super) const PORTS: &[Port] = ports![
     jsonb_set_lax,
     jsonb_delete_path,
     jsonb_insert,
-];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![
+    ; set:
     jsonb_object_keys,
     json_object_keys,
     json_each,
@@ -100,6 +98,9 @@ pub(super) const SET_PORTS: &[SetPort] = set_ports![
     json_array_elements_text,
     json_to_recordset,
     jsonb_to_recordset,
+    ; row:
+    json_to_record,
+    jsonb_to_record,
 ];
 
 /// `jsonb_object_keys(jsonb)`: one row for each key of the outermost

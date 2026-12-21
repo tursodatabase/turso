@@ -27,7 +27,7 @@ use crate::functions::error::{
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::session::{EnumType, Session};
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     enum_in,

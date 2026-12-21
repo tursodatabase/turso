@@ -46,7 +46,7 @@ use crate::functions::timestamp::{
     adjust_timestamp_for_typmod, get_interval, interval2itm, timestamp2tm, timestamp2tm_zone,
     timestamp_not_finite, tm2timestamp,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 use dch::{datetime_to_char_body, do_to_timestamp, FmtTm, TmToChar};
 use num::{int_to_roman, num_from_char, num_to_char, NUM_MAX_ITEM_SIZ};

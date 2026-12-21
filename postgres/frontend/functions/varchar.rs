@@ -32,7 +32,7 @@ use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::varlena::{
     palloc, pg_mbcharcliplen, pg_mbcliplen, text_length, varstr_cmp, varstr_eq, NAMEDATALEN,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     bpcharin,

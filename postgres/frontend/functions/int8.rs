@@ -14,7 +14,7 @@ use crate::functions::error::{
 };
 use crate::functions::numutils::{pg_lltoa, pg_strtoint64};
 use crate::functions::pqformat::pq_copymsgbytes;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 pub(super) const PORTS: &[Port] = ports![
     int8in,
@@ -101,6 +101,9 @@ pub(super) const PORTS: &[Port] = ports![
     ftoi8,
     i8tooid,
     oidtoi8,
+    ; set:
+    generate_series_int8,
+    generate_series_step_int8,
 ];
 
 fn int8in(call: &Call<'_>) -> Result<Value> {

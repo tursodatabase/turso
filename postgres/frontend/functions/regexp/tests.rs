@@ -120,8 +120,7 @@ fn eq_error_hint(symbol: &str, args: &[Value], code: &str, message: &str, hint: 
 fn set(symbol: &str, args: &[Value]) -> Result<Vec<Value>> {
     let row = row_of(symbol);
     assert_eq!(row.pronargs as usize, args.len(), "arguments of {symbol}");
-    let port = crate::functions::set_implementation(row.oid)
-        .unwrap_or_else(|| panic!("no port of {symbol}"));
+    let port = crate::functions::tests::set_port(row.oid);
     let site = Site::with_collation(COLLATION.get());
     let session = FixedSession::default();
     port(&Call::new(&site, &session, args))?

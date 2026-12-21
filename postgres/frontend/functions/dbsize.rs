@@ -19,7 +19,7 @@ use crate::functions::numeric::{
     numeric_mul_opt_error, numeric_out_internal, numeric_sub_opt_error,
 };
 use crate::functions::numutils::isspace;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![pg_size_pretty, pg_size_pretty_numeric, pg_size_bytes];
 

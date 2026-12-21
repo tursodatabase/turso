@@ -5,7 +5,7 @@
 //! [Environment].
 
 mod builtins;
-mod catalog;
+pub(crate) mod catalog;
 mod coerce;
 mod collate;
 mod env;
@@ -27,7 +27,7 @@ mod typcache;
 mod typer;
 
 pub(crate) use self::{
-    builtins::Builtins,
+    builtins::{type_row, Builtins},
     catalog::{AggregateRow, Catalog, Oid, ProcRow, TypeRow},
     coerce::CoercionContext,
     env::Environment,

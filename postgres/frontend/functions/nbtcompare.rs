@@ -22,7 +22,7 @@ use turso_core::{Result, Value};
 
 use crate::functions::call::Call;
 use crate::functions::datum;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     btboolcmp, btint2cmp, btint4cmp, btint8cmp, btint48cmp, btint84cmp, btint24cmp, btint42cmp,

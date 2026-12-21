@@ -393,7 +393,11 @@ impl TyperState {
     }
 
     /// Port of `resolve_aggregate_transtype`.
-    fn resolve_aggregate_transtype(&self, aggfuncid: Oid, input_types: &[Oid]) -> Result<Oid> {
+    pub(crate) fn resolve_aggregate_transtype(
+        &self,
+        aggfuncid: Oid,
+        input_types: &[Oid],
+    ) -> Result<Oid> {
         let aggform = self.catalog.aggregate(aggfuncid).ok_or_else(|| {
             Report::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
         })?;

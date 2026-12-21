@@ -27,7 +27,7 @@ use crate::functions::hashfn::{
     hash_bytes, hash_bytes_extended, hash_bytes_uint32, hash_bytes_uint32_extended, hash_datum,
     hash_extended_datum,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     hashchar,

@@ -22,7 +22,7 @@ use crate::functions::hashfn::{hash_any, hash_any_extended};
 use crate::functions::mac::{get_macaddr, macaddr};
 use crate::functions::numutils::isspace;
 use crate::functions::pqformat::Message;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     macaddr8_in,

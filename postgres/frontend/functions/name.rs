@@ -27,7 +27,7 @@ use crate::functions::error::{Report, ERRCODE_NAME_TOO_LONG};
 use crate::functions::pg_locale::C_COLLATION_OID;
 use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::varlena::{pg_mbcliplen, varstr_cmp, varstr_eq, NAMEDATALEN};
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     namein,

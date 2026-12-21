@@ -11,7 +11,7 @@ use crate::functions::error::{
     ereport, Report, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
     ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![binary_encode, binary_decode];
 

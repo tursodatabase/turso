@@ -43,7 +43,7 @@ use crate::functions::oid::{oidrecv, oidsend};
 use crate::functions::quote::{quote_all_identifiers, quote_identifier};
 use crate::functions::session::{RangeVar, Session};
 use crate::functions::varlena::split_identifier_string;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     regclassin,
@@ -370,7 +370,7 @@ fn regprocedureout(call: &Call<'_>) -> Result<Value> {
 /// argument types, such as `abs(integer)`, with the schema when the search
 /// path does not find the function; the number for an oid that no function
 /// has.
-fn format_procedure(session: &dyn Session, procedure_oid: Oid) -> Result<String> {
+pub(crate) fn format_procedure(session: &dyn Session, procedure_oid: Oid) -> Result<String> {
     let Some(proname) = session.get_func_name(procedure_oid)? else {
         return Ok(procedure_oid.to_string());
     };

@@ -12,7 +12,7 @@ use crate::functions::datum;
 use crate::functions::lsyscache::{
     format_type_extended, FORMAT_TYPE_ALLOW_INVALID, FORMAT_TYPE_TYPEMOD_GIVEN,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![format_type, oidvectortypes];
 

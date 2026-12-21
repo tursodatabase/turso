@@ -68,7 +68,7 @@ use crate::functions::jsonfuncs::{
 use crate::functions::numeric::numeric_in_internal;
 use crate::functions::pqformat::{pq_getmsgbyte, pq_getmsgtext};
 use crate::functions::varlena::enlarge_string_info;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 use jsonb_util::{
     convert_open_array, convert_open_object, jsonb_iterator_init, jsonb_iterator_next, jsonb_str,
     jsonb_value_to_jsonb, numeric_text, push_jsonb_value, with_numeric_datum, JbvType,

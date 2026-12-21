@@ -17,7 +17,7 @@ use crate::functions::jsonb::jsonb_util::{
     jsonb_hash_scalar_value, jsonb_hash_scalar_value_extended, jsonb_iterator_init,
     jsonb_iterator_next, JsonbContainer, JsonbIteratorToken, JsonbValue, JB_FARRAY, JB_FOBJECT,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     jsonb_exists,

@@ -7,9 +7,9 @@
 
 use turso_ast::typed::{BooleanTest, SqlValueFunction};
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, Datum, Expr, FunctionId, InSubqueryColumnTest,
-    Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed, UnaryOperator, Unresolved,
-    ValueType,
+    self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
+    InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
+    UnaryOperator, Unresolved, ValueType,
 };
 use turso_pg_catalog::errcodes;
 
@@ -581,7 +581,10 @@ impl ParseState<'_> {
         // Constant items go into one array and one ScalarArrayOpExpr. An item that reads a
         // column is compared alone, so the planner can use an index for it.
         // Example: `x IN (1, 2, y)` becomes `x = ANY (ARRAY[1, 2]) OR x = y`.
-        let has_var: Vec<bool> = rexprs.iter().map(contain_vars_of_level).collect();
+        let has_var: Vec<bool> = rexprs
+            .iter()
+            .map(|rexpr| contain_vars_of_level(self.cx, rexpr))
+            .collect();
         let nonvars = has_var.iter().filter(|has_var| !**has_var).count();
 
         let mut result: Option<Expr> = None;
@@ -1200,17 +1203,24 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid, CollationId
     (operator, function, left, right, result.0, input_collation)
 }
 
-/// Port of `contain_vars_of_level(node, 0)`.
-// FIXME(pg-typer-hooks): hand-codes the search for a Var of this query. The typer cannot tell
-// an outer column or an uncorrelated subquery from a column of this query, so each counts.
-// A column node that has its query level replaces this. Only the form of an IN list changes.
-fn contain_vars_of_level(expr: &Expr) -> bool {
-    if matches!(expr, Expr::Column { .. } | Expr::SubqueryResult { .. }) {
-        return true;
+/// Port of `contain_vars_of_level(node, 0)`: whether `expr` reads a column of its own query.
+/// A subquery reads it when the subquery or a subquery in it does.
+fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { table, .. } if cx.column_level(*table) == 0 => return true,
+        Expr::SubqueryResult { subquery_id, .. }
+            if cx
+                .subquery_outer_tables(*subquery_id)
+                .into_iter()
+                .any(|table| cx.column_level(table) == 0) =>
+        {
+            return true;
+        }
+        _ => {}
     }
     let mut found = false;
     for_each_child(expr, &mut |child| {
-        found = found || contain_vars_of_level(child)
+        found = found || contain_vars_of_level(cx, child)
     });
     found
 }
