@@ -259,9 +259,13 @@ async fn foreign_key_orphans_scenario(num_workers: usize, rounds: usize) {
                 }
                 match result {
                     Ok(_) => false,
-                    Err(turso::Error::Error(message))
-                        if message == "Row lock conflict" || message == "Write-write conflict" =>
+                    Err(turso::Error::BusySnapshot(message))
+                        if message.starts_with("Row lock conflict") =>
                     {
+                        let _ = conn.execute("ROLLBACK", ()).await;
+                        true
+                    }
+                    Err(turso::Error::Error(message)) if message == "Write-write conflict" => {
                         let _ = conn.execute("ROLLBACK", ()).await;
                         true
                     }

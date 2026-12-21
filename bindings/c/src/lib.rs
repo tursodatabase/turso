@@ -108,6 +108,7 @@ pub const SQLITE_DONE: ffi::c_int = 101; /* sqlite3_step() has finished executin
 
 /* extended error-codes */
 pub const SQLITE_ABORT_ROLLBACK: ffi::c_int = SQLITE_ABORT | (2 << 8);
+pub const SQLITE_BUSY_SNAPSHOT: ffi::c_int = SQLITE_BUSY | (2 << 8);
 
 pub const SQLITE_STATE_OPEN: u8 = 0x76;
 pub const SQLITE_STATE_SICK: u8 = 0xba;
@@ -3805,6 +3806,10 @@ fn limbo_err_code(err: &LimboError) -> i32 {
         // SQLite reports its "SQL statements in progress" rejections as
         // error-class SQLITE_BUSY (vdbe.c, OP_AutoCommit / OP_Savepoint).
         LimboError::StatementsInProgress(_) => SQLITE_BUSY,
+        // The row that the statement must lock was removed by a transaction
+        // that the snapshot of this one does not have, or that is still open.
+        // SQLite reports a snapshot that is too old for a write this way.
+        LimboError::RowLockConflict => SQLITE_BUSY_SNAPSHOT,
         LimboError::SchemaUpdated | LimboError::SchemaConflict => SQLITE_SCHEMA,
         _ => SQLITE_ERROR,
     }
@@ -3824,18 +3829,22 @@ unsafe fn set_db_err(db: &mut sqlite3Inner, err: LimboError) -> i32 {
     set_db_err_msg(db, limbo_err_code(&err), &format!("{err}"))
 }
 
+/// Store `code` and its message on the database handle. Returns the code
+/// that the API call reports: the primary result code, or the extended one
+/// after sqlite3_extended_result_codes turned them on.
 unsafe fn set_db_err_msg(db: &mut sqlite3Inner, code: i32, err_msg: &str) -> i32 {
     db.p_err = Some(CString::new(err_msg).unwrap());
     db.err_code = code;
-    code
+    code & db.err_mask
 }
 
 /// Store an error code with no message of its own, so sqlite3_errmsg
-/// reports the standard text for `code`.
+/// reports the standard text for `code`. Returns the code that the API call
+/// reports, as [set_db_err_msg] does.
 fn set_db_err_code(db: &mut sqlite3Inner, code: i32) -> i32 {
     db.p_err = None;
     db.err_code = code;
-    code
+    code & db.err_mask
 }
 
 #[cfg(test)]
@@ -4058,6 +4067,77 @@ mod tests {
         );
         assert_eq!(sqlite3_step(stmt), SQLITE_BUSY);
         (writer, blocked, stmt)
+    }
+
+    /// A statement that cannot lock the parent row of its child row fails
+    /// with SQLITE_BUSY and the extended code SQLITE_BUSY_SNAPSHOT, and its
+    /// transaction stays open, as SQLite does for a snapshot that is too old
+    /// for a write.
+    #[test]
+    fn test_row_lock_conflict_is_busy_snapshot() {
+        unsafe {
+            let dir = tempfile::tempdir().unwrap();
+            let path = CString::new(dir.path().join("locks.db").to_str().unwrap()).unwrap();
+            let exec = |db: *mut sqlite3, sql: &CStr| {
+                sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            let mut parent_deleter = ptr::null_mut();
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut parent_deleter), SQLITE_OK);
+            assert_eq!(
+                exec(
+                    parent_deleter,
+                    c"PRAGMA journal_mode = mvcc;
+                      CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                      CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id REFERENCES parent(id));
+                      INSERT INTO parent VALUES (1), (2);"
+                ),
+                SQLITE_OK
+            );
+            let mut child_writer = ptr::null_mut();
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut child_writer), SQLITE_OK);
+            // The SELECT takes the snapshot of the transaction.
+            assert_eq!(
+                exec(
+                    child_writer,
+                    c"PRAGMA foreign_keys = ON; BEGIN CONCURRENT; SELECT count(*) FROM parent;"
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                exec(parent_deleter, c"DELETE FROM parent WHERE id = 2"),
+                SQLITE_OK
+            );
+
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    child_writer,
+                    c"INSERT INTO child VALUES (20, 2)".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_BUSY);
+            assert_eq!(sqlite3_errcode(child_writer), SQLITE_BUSY);
+            assert_eq!(sqlite3_extended_errcode(child_writer), SQLITE_BUSY_SNAPSHOT);
+            let msg = CStr::from_ptr(sqlite3_errmsg(child_writer))
+                .to_str()
+                .unwrap();
+            assert_eq!(msg, "Row lock conflict");
+            assert_eq!(sqlite3_get_autocommit(child_writer), 0);
+
+            // With extended result codes on, the step reports the extended code.
+            sqlite3_reset(stmt);
+            assert_eq!(sqlite3_extended_result_codes(child_writer, 1), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_BUSY_SNAPSHOT);
+
+            sqlite3_finalize(stmt);
+            assert_eq!(exec(child_writer, c"ROLLBACK"), SQLITE_OK);
+            assert_eq!(sqlite3_close(child_writer), SQLITE_OK);
+            assert_eq!(sqlite3_close(parent_deleter), SQLITE_OK);
+        }
     }
 
     #[test]

@@ -768,6 +768,9 @@ impl From<LimboError> for TursoError {
             LimboError::CommitDependencyAborted => TursoError::BusySnapshot(
                 "Commit dependency aborted, rollback and retry the whole transaction".to_string(),
             ),
+            LimboError::RowLockConflict => TursoError::BusySnapshot(
+                "Row lock conflict, rollback and retry the transaction".to_string(),
+            ),
             LimboError::CompletionError(turso_core::CompletionError::IOError(kind, op)) => {
                 TursoError::IoError(kind, op)
             }
@@ -1938,6 +1941,21 @@ mod tests {
                 c::turso_status_code_t::TURSO_BUSY_SNAPSHOT
             ));
             assert!(error.to_string().contains("Commit dependency aborted"));
+        }
+    }
+
+    #[test]
+    fn row_lock_conflict_requires_transaction_retry() {
+        for error in [
+            TursoError::from(LimboError::RowLockConflict),
+            TursoError::from(Box::new(LimboError::RowLockConflict)),
+        ] {
+            assert!(matches!(error, TursoError::BusySnapshot(_)), "{error:?}");
+            assert!(matches!(
+                error.to_capi_code(),
+                c::turso_status_code_t::TURSO_BUSY_SNAPSHOT
+            ));
+            assert!(error.to_string().contains("Row lock conflict"));
         }
     }
 
