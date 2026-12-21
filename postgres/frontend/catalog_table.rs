@@ -60,9 +60,9 @@ use turso_ext::{
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace,
-    PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence,
-    PgSubscription, PgType, RowObject, RowSink,
+    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgIndex, PgInitPrivs,
+    PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel,
+    PgSequence, PgSubscription, PgType, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -88,7 +88,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 19]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 20]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -206,6 +206,16 @@ static CATALOG_TABLES: LazyLock<[Catalog; 19]> = LazyLock::new(|| {
         // has no aclitem type. PostgreSQL has aclitem[]. A row of pg_type
         // for aclitem would replace it.
         Catalog::of::<PgDefaultAcl>(),
+        // No statement writes it yet: CREATE EVENT TRIGGER is not supported.
+        // FIXME(pg-catalog): A comparison of an oid column of this catalog
+        // (oid, evtowner, evtfoid) with a value of regrole, regproc or
+        // another reg* type that is not regclass or regtype fails with
+        // "operator does not exist: oid = numeric", because tursopg gives
+        // such a value the type numeric. PostgreSQL casts the value to oid
+        // with the implicit cast of pg_cast and compares with oideq. An
+        // expression tree that carries the reg* type and a lookup in pg_cast
+        // would replace it.
+        Catalog::of::<PgEventTrigger>(),
     ]
 });
 
