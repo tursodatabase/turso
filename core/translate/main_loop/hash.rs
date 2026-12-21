@@ -325,7 +325,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 translate_expr(
                     planner.program,
                     Some(planner.table_references),
-                    key_use.build_key,
+                    &key_use.build_key,
                     build_key_start_reg + idx,
                     &planner.t_ctx.resolver,
                 )?;
@@ -379,7 +379,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                             .get_type_def(&column.ty_str, build_table.table.is_strict())
                             .is_none()
                         {
-                            maybe_apply_affinity(column.ty(), payload_reg + i, planner.program);
+                            maybe_apply_affinity(column, payload_reg + i, planner.program);
                         }
                     }
                     _ => planner.program.emit_column_or_rowid(
@@ -661,7 +661,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             translate_expr(
                 self.program,
                 Some(self.table_references),
-                key_use.probe_key,
+                &key_use.probe_key,
                 probe_key_start_reg + idx,
                 &self.t_ctx.resolver,
             )?;
@@ -757,7 +757,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
     }
 
     /// Install `HashCtx` and cache any payload-backed expressions for later reads.
-    fn install_context(&mut self, state: ProbeSetupState) -> Result<()> {
+    fn install_context(&mut self, state: ProbeSetupState, key_uses: &[HashUse<'_>]) -> Result<()> {
         let ProbeSetupState {
             build_table_cursor_id,
             payload_info,
@@ -855,6 +855,26 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             });
         }
 
+        // The build row's keys equal the probe row's. When equal keys do not prove the term
+        // ([HashUse::exact]), test the term here, before the other join conditions and before the
+        // rows count as matched.
+        for (join_key, _) in self
+            .hash_join_op
+            .join_keys
+            .iter()
+            .zip(key_uses)
+            .filter(|(_, key_use)| !key_use.exact)
+        {
+            super::conditions::emit_where_term(
+                self.program,
+                self.table_references,
+                &self.predicates[join_key.where_clause_idx],
+                hash_next_label,
+                true,
+                &self.t_ctx.resolver,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -869,7 +889,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             .collect::<Result<Vec<_>>>()?;
         let prepared = self.prepare_build(&key_uses)?;
         let state = self.emit_probe(prepared, &key_uses)?;
-        self.install_context(state)
+        self.install_context(state, &key_uses)
     }
 }
 

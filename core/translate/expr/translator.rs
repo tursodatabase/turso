@@ -99,7 +99,12 @@ pub fn resolve_expr(
     // translation of some functions depends on where they are called, such as
     // `union_value()` on the column it writes.
     let reusable = expr.is_constant(resolver)
-        && !walk::expr_contains_function(expr, &resolver.catalog, |_| true)?;
+        && !walk::expr_contains_function(
+            expr,
+            &resolver.catalog,
+            |_| true,
+            |typed| typed.function().is_some(),
+        )?;
     if reusable {
         if let Some(reg) = program.reusable_constant_register(expr) {
             return Ok(reg);
@@ -192,7 +197,17 @@ fn translate_expr_by_kind(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    resolver.typing.assert_no_untyped_nodes(expr);
     match expr {
+        // The typer wrote the node, and the dialect provides its functions.
+        ast::Expr::Typed(typed) => typed::translate_typed_node(
+            program,
+            referenced_tables,
+            expr,
+            typed,
+            target_register,
+            resolver,
+        ),
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -291,6 +306,9 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Unresolved(_) => {
+            unreachable!("name binding replaces each unresolved node")
+        }
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
         }
@@ -331,7 +349,7 @@ fn translate_expr_by_kind(
                 else {
                     unreachable!("an aggregate of an enclosing query is a function call");
                 };
-                crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
+                crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str());
             };
             program.emit_insn(Insn::Copy {
                 src_reg: cached,
@@ -396,7 +414,7 @@ fn translate_subquery_result_expr(
         unreachable!("translate_subquery_result_expr expects Expr::SubqueryResult");
     };
     match query_type {
-        SubqueryType::Exists { result_reg } => {
+        SubqueryType::Exists { result_reg } | SubqueryType::Array { result_reg } => {
             program.emit_insn(Insn::Copy {
                 src_reg: *result_reg,
                 dst_reg: target_register,
@@ -407,6 +425,7 @@ fn translate_subquery_result_expr(
         SubqueryType::In {
             cursor_id,
             affinity_str,
+            tests: _tests,
         } => {
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
@@ -1041,6 +1060,7 @@ fn translate_array_element(
     dest: usize,
     inner: bool,
 ) -> Result<usize> {
+    assert_engine_arrays(resolver);
     let subscript = subscript_of_type(referenced_tables, resolver, &args[0]);
     let array_reg = program.alloc_register();
     match args[0].as_ref() {
@@ -1089,6 +1109,7 @@ fn translate_make_array(
     dest: usize,
     elements_are_arrays: bool,
 ) -> Result<usize> {
+    assert_engine_arrays(resolver);
     let start_reg = program.alloc_registers(args.len());
     for (i, arg) in args.iter().enumerate() {
         translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
@@ -1357,7 +1378,7 @@ fn translate_function_call_expr(
         );
     }
     let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
     };
     let collation = if func.needs_collation() {
         first_collation(
@@ -1392,14 +1413,22 @@ fn translate_function_call_expr(
         // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
         // with no AggInfo (expr.c).
         func if func.is_aggregate() && filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str())
         }
         func if func.is_aggregate() => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         Func::Agg(_) => unreachable!("is_aggregate() is true for every built-in aggregate"),
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         Func::External(_) | Func::Dialect(_) => {
             let argument_types: Vec<String> = match &func_ctx.func {
@@ -1531,6 +1560,7 @@ fn translate_function_call_expr(
                     false,
                 ),
                 ScalarFunc::ArraySetElement => {
+                    assert_engine_arrays(resolver);
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
                                 [array_reg <- 0, index_reg <- 1, value_reg <- 2],
                                 Insn::ArraySetElement { array_reg, index_reg, value_reg, dest: target_register })
@@ -2062,8 +2092,8 @@ fn translate_function_call_expr(
                 | ScalarFunc::BooleanToInt
                 | ScalarFunc::IntToBoolean
                 | ScalarFunc::EnumInvalidLabel
-                | ScalarFunc::NumericFit
-                | ScalarFunc::ArrayLength
+                | ScalarFunc::NumericFit => translate_call(program),
+                ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayLower
                 | ScalarFunc::ArrayUpper
                 | ScalarFunc::ArrayAppend
@@ -2077,7 +2107,10 @@ fn translate_function_call_expr(
                 | ScalarFunc::ArrayToString
                 | ScalarFunc::ArrayOverlap
                 | ScalarFunc::ArrayContainsAll
-                | ScalarFunc::Cardinality => translate_call(program),
+                | ScalarFunc::Cardinality => {
+                    assert_engine_arrays(resolver);
+                    translate_call(program)
+                }
                 ScalarFunc::Record => {
                     // A record is stored as an array of the values of its
                     // fields. The names of the fields are in its type.
@@ -2304,7 +2337,7 @@ fn translate_function_call_star_expr(
     let func_type = resolver.resolve_function(name.as_str(), args_count)?;
 
     if func_type.is_none() {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
     }
 
     let func = func_type.unwrap();
@@ -2312,13 +2345,21 @@ fn translate_function_call_star_expr(
     // Check if this function supports the (*) syntax by verifying it can be called with 0 args
     let args = match &func {
         Func::Agg(_) if filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str())
         }
         Func::Agg(_) => {
-            crate::bail_parse_error!("misuse of window function {}(*)", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}(*)",
+                name.as_str()
+            )
         }
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         // For functions that need star expansion (json_object, jsonb_object),
         // expand the * to all columns from the referenced tables as key-value pairs
@@ -2409,7 +2450,7 @@ fn translate_id_expr(
     // As in SQLite, only a double-quoted name may be read as a string, so in a
     // custom type's `ENCODE value * f` an unknown `f` is an error, not 'f'.
     if !resolver.dqs_dml.is_enabled() || !id.quoted_with('"') {
-        crate::bail_parse_error!("no such column: {}", id.as_str());
+        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
     }
     // DQS enabled: treat double-quoted identifiers as string literals (SQLite compatibility)
     program.emit_insn(Insn::String8 {
@@ -2710,7 +2751,7 @@ fn translate_column_expr(
                         .get_type_def(&column.ty_str, table.is_strict())
                         .is_some())
                 {
-                    maybe_apply_affinity(column.ty(), target_register, program);
+                    maybe_apply_affinity(column, target_register, program);
                 }
             }
             Ok(target_register)
@@ -2736,7 +2777,7 @@ fn translate_column_expr(
                         default: None,
                     });
                     if let Some(col) = from_clause_subquery.columns.get(*column) {
-                        maybe_apply_affinity(col.ty(), target_register, program);
+                        maybe_apply_affinity(col, target_register, program);
                     }
                     return Ok(target_register);
                 }
@@ -2775,7 +2816,7 @@ fn translate_column_expr(
                                 default: None,
                             });
                             if let Some(col) = from_clause_subquery.columns.get(*column) {
-                                maybe_apply_affinity(col.ty(), target_register, program);
+                                maybe_apply_affinity(col, target_register, program);
                             }
                             return Ok(target_register);
                         }
@@ -2872,10 +2913,10 @@ fn translate_rowid_expr(
         return Ok(target_register);
     }
     let Table::BTree(btree) = table else {
-        crate::bail_parse_error!("no such column: rowid");
+        crate::bail_error!(UndefinedColumn, "no such column: rowid");
     };
     if !btree.has_rowid {
-        crate::bail_parse_error!("no such column: rowid");
+        crate::bail_error!(UndefinedColumn, "no such column: rowid");
     }
 
     if is_from_outer_query_scope {
@@ -3336,6 +3377,16 @@ fn translate_parameter_expr(
     let ast::Expr::Parameter(parameter) = expr else {
         unreachable!("translate_parameter_expr expects Expr::Parameter");
     };
+    emit_parameter(program, parameter, target_register)?;
+    Ok(target_register)
+}
+
+/// Loads the value of `parameter` into `target_register`.
+pub(super) fn emit_parameter(
+    program: &mut ProgramBuilder,
+    parameter: &ast::Parameter,
+    target_register: usize,
+) -> Result<()> {
     match &parameter.kind {
         ast::ParameterKind::CallerColumn { .. } => {
             // The caller gives the value, so the statement does not bind it.
@@ -3359,7 +3410,7 @@ fn translate_parameter_expr(
             });
         }
     }
-    Ok(target_register)
+    Ok(())
 }
 
 #[inline(never)]

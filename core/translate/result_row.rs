@@ -1,8 +1,10 @@
 use crate::turso_assert_eq;
 use crate::{
+    function::{AccumulatorFunc, AggFunc},
+    translate::collate::CollationSeq,
     vdbe::{
         builder::ProgramBuilder,
-        insn::{to_u32, IdxInsertFlags, InsertFlags, Insn},
+        insn::{to_u32, AggStepData, IdxInsertFlags, InsertFlags, Insn},
         BranchOffset,
     },
     Result,
@@ -515,6 +517,22 @@ pub(super) fn emit_columns_to_destination(
                 src_reg: start_reg,
                 dst_reg: *result_reg_start,
                 extra_amount: num_regs - 1,
+            });
+        }
+        QueryDestination::ArraySubqueryResult {
+            result_reg,
+            aggregate,
+        } => {
+            turso_assert_eq!(num_columns, 1, "an ARRAY subquery has one column");
+            program.emit_insn(Insn::AggStep {
+                data: Box::new(AggStepData {
+                    acc_reg: *result_reg,
+                    col: start_reg,
+                    delimiter: 0,
+                    func: AccumulatorFunc::Agg(AggFunc::Dialect(aggregate.clone())),
+                    collation: CollationSeq::BINARY,
+                    minmax_keeps_best_reg: None,
+                }),
             });
         }
         QueryDestination::RowSet { rowset_reg } => {

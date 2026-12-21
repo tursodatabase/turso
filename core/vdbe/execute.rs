@@ -59,8 +59,8 @@ use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
-    record_column_type, registers_to_ref_values, DeferredSeekState, EndStatement, OpHashBuildState,
-    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
+    OpHashBuildState, OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -867,7 +867,7 @@ pub(super) fn op_compare(
             (start_reg_a..start_reg_a + count + 1).map(|idx| state.registers[idx].get_value());
         let b_range =
             (start_reg_b..start_reg_b + count + 1).map(|idx| state.registers[idx].get_value());
-        let cmp = compare_immutable(a_range, b_range, key_info);
+        let cmp = compare_immutable(a_range, b_range, key_info)?;
 
         state.last_compare = Some(cmp);
         state.pc += 1;
@@ -1176,7 +1176,11 @@ fn op_comparison_slow(
                 // expression translation only uses it with Eq/Ne, RANGE
                 // boundary tests use it with relational operators so that
                 // NULL peer groups compare consistently.
-                let order = collation.compare(lhs_value.as_value_ref(), rhs_value.as_value_ref());
+                let (lhs, rhs) = (lhs_value.as_value_ref(), rhs_value.as_value_ref());
+                let order = match collation {
+                    CollationSeq::Dialect(ordering) => ordering.compare(lhs, rhs)?,
+                    _ => collation.compare(lhs, rhs),
+                };
                 comparison_matches_order(op, order)
             } else {
                 jump_if_null
@@ -1190,10 +1194,11 @@ fn op_comparison_slow(
     // converted values are only compared, and the registers keep their values:
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
-    let converts_operands = !matches!(
-        collation,
-        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
-    );
+    let converts_operands = match collation {
+        CollationSeq::Type(ordering) => !ordering.compares_operands_unconverted(),
+        CollationSeq::Text(_) => true,
+        CollationSeq::Dialect(_) => false,
+    };
     let (new_lhs, new_rhs) = if converts_operands {
         (
             affinity.convert_for_compare(lhs_value),
@@ -1554,7 +1559,7 @@ pub(super) fn op_vopen(
     };
     let slot = state
         .cursors
-        .get_mut(*cursor_id)
+        .get(*cursor_id)
         .unwrap_or_else(|| panic!("cursor id {} out of bounds", *cursor_id));
     // A correlated subquery runs VOpen again for each outer row. The VFilter
     // after VOpen starts a new scan, so an open cursor is kept with its
@@ -1566,7 +1571,7 @@ pub(super) fn op_vopen(
         ),
         _ => {
             let cursor = virtual_table.open(connection.clone())?;
-            slot.replace(Cursor::Virtual(cursor));
+            state.cursors[*cursor_id].replace(Cursor::Virtual(cursor));
         }
     }
     state.pc += 1;
@@ -5963,7 +5968,10 @@ pub(super) fn op_savepoint(
             match release_result {
                 SavepointResult::NotFound => {
                     mark_unlikely();
-                    return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                    return Err(LimboError::UndefinedSavepoint {
+                        name: name.to_string(),
+                    }
+                    .into());
                 }
                 SavepointResult::Release => {
                     let _ = conn.release_named_savepoint_frame(name);
@@ -6004,7 +6012,10 @@ pub(super) fn op_savepoint(
 
             let Some(deferred_fk_snapshot) = deferred_fk_snapshot else {
                 mark_unlikely();
-                return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                return Err(LimboError::UndefinedSavepoint {
+                    name: name.to_string(),
+                }
+                .into());
             };
             let frame_info = conn.rollback_named_savepoint_frame(name);
             mirror_named_savepoint_to_active_non_main_databases(
@@ -6592,14 +6603,19 @@ pub(super) fn op_real(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Real { value, dest }, insn);
-    state.registers.set_float(
-        *dest,
-        Double::non_nan(*value).expect("f64 passed to op_real should be a valid Double"),
-    );
+    let value = Double::non_nan(*value).unwrap_or_else(|| {
+        // Only a dialect whose floats have NaN can have a NaN constant.
+        turso_assert!(
+            connection.dialect_ref().nan_is_a_value(),
+            "f64 passed to op_real should be a valid Double"
+        );
+        Double::new(*value)
+    });
+    state.registers.set_float(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -7811,6 +7827,9 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.try_reserve_exact(1)?;
             payload.push(Value::Blob(crate::alloc::vec![]));
         }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
+        }
         AggFunc::External(_) => {
             mark_unlikely();
             return Err(LimboError::InternalError(
@@ -8135,6 +8154,9 @@ fn update_agg_payload(
             }
             acc.exec_group_concat(arg)?;
             *count = count.checked_add(1).or_overflow()?;
+        }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -8613,6 +8635,9 @@ fn finalize_agg_payload(
                     ordered_set_percentile_cont(values, fraction)
                 }
             }
+        }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -9641,6 +9666,9 @@ fn inverse_agg_payload(
             // frames, so reaching this arm is a planner regression.
             unreachable!("planner should reject moving-start frame over non-invertible {func}");
         }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
+        }
         AggFunc::External(_) => {
             unreachable!("planner rejects moving-start frames over external aggregates");
         }
@@ -9858,10 +9886,45 @@ pub(super) fn op_agg_step(
             AggFunc::Min | AggFunc::Max => {
                 return op_agg_step_min_max(state, data, connection, matches!(agg, AggFunc::Max));
             }
+            AggFunc::Dialect(aggregate) => {
+                return op_agg_step_dialect(state, data, aggregate, connection);
+            }
             _ => {}
         }
     }
     op_agg_step_slow(state, data, connection)
+}
+
+/// AggStep for a dialect aggregate. The aggregate creates the group's state at the first row and
+/// adds each row to it.
+#[inline(never)]
+fn op_agg_step_dialect(
+    state: &mut ProgramState,
+    data: &AggStepData,
+    aggregate: &crate::dialect::DialectAggregate,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    let context = crate::dialect::CallContext {
+        site: &aggregate.site,
+        connection,
+    };
+    // Take the state out of its register while the function reads the arguments.
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(data.acc_reg),
+        Register::Value(Value::Null),
+    );
+    let mut group = match accumulator {
+        Register::Aggregate(AggContext::Dialect(group)) => group,
+        Register::Value(Value::Null) => {
+            crate::dialect::DialectAggregateState(aggregate.func.start(&context)?)
+        }
+        other => unreachable!("{other:?} is not a dialect aggregate's state"),
+    };
+    let args = &state.registers[data.col..data.col + aggregate.site.arguments.len()];
+    group.0.step(&context, args)?;
+    *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::Dialect(group));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// The fast path of AggStep for MIN (`is_max` false) and MAX (`is_max`
@@ -10112,7 +10175,7 @@ pub(super) fn op_agg_final(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (acc_reg, dest_reg, func, collation) = match insn {
@@ -10135,6 +10198,32 @@ pub(super) fn op_agg_final(
     }
     let func = func.expect_agg();
 
+    if let AggFunc::Dialect(aggregate) = func {
+        crate::turso_assert_eq!(
+            acc_reg,
+            dest_reg,
+            "a dialect aggregate's state gives its value once"
+        );
+        let context = crate::dialect::CallContext {
+            site: &aggregate.site,
+            connection,
+        };
+        let accumulator = std::mem::replace(
+            &mut *state.registers.write(acc_reg),
+            Register::Value(Value::Null),
+        );
+        let value = match accumulator {
+            Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
+            // A group with no rows has the initial state.
+            Register::Value(Value::Null) => aggregate.func.start(&context)?.finish(&context)?,
+            other => unreachable!("{other:?} is not a dialect aggregate's state"),
+        };
+        value.check_length_limit()?;
+        state.registers.set_value(dest_reg, value);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+
     if let AggFunc::External(ext_func) = func {
         let value = return_if_io!(state, {
             let result = ext_func.finalize_aggregate(&mut state.registers.write(acc_reg));
@@ -10150,7 +10239,7 @@ pub(super) fn op_agg_final(
     match &mut *accumulator {
         Register::Aggregate(agg) => {
             let value = match agg {
-                AggContext::External(_) | AggContext::Native(_) => {
+                AggContext::External(_) | AggContext::Native(_) | AggContext::Dialect(_) => {
                     unreachable!("external aggregates are finalized above")
                 }
                 AggContext::Builtin(payload) => match func {
@@ -10490,8 +10579,8 @@ pub(super) fn op_sorter_compare(
         && compare_immutable(
             previous_sorter_values,
             current_sorter_values,
-            &cursor.index_key_info,
-        )
+            cursor.key_info(),
+        )?
         .is_eq();
     if is_equal {
         state.pc += 1;
@@ -13356,7 +13445,7 @@ pub(super) fn op_idx_insert(
                 }
 
                 let conflict =
-                    compare_immutable(existing_key, inserted_key_vals, &index_info.key_info)
+                    compare_immutable(existing_key, inserted_key_vals, &index_info.key_info)?
                         == std::cmp::Ordering::Equal;
                 if conflict {
                     if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
@@ -14826,8 +14915,8 @@ pub(super) fn op_sequence_compute_next(
 
     let seq = connection
         .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
-        .ok_or_else(|| {
-            crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+        .ok_or_else(|| crate::LimboError::UndefinedSequence {
+            name: seq_name.to_string(),
         })?;
 
     let was_empty = state.registers[*was_empty_reg]
@@ -14975,8 +15064,8 @@ pub(super) fn op_sequence_track_allocation(
     if let Some(mv_store) = connection.mv_store_for_db(*db) {
         let seq = connection
             .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
-            .ok_or_else(|| {
-                crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+            .ok_or_else(|| crate::LimboError::UndefinedSequence {
+                name: seq_name.to_string(),
             })?;
         let current_watermark =
             crate::mvcc::database::first_unsafe_sequence_watermark(&seq, value, true);
@@ -18043,6 +18132,12 @@ pub(super) fn op_alter_column(
     let conn = connection.clone();
 
     let dialect = conn.dialect();
+    // The statement checked the definition with the connection's search path, so use it here too.
+    let search_order: Vec<_> = conn
+        .search_order()
+        .into_iter()
+        .map(|qualifier| qualifier.target)
+        .collect();
     let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
@@ -18054,12 +18149,23 @@ pub(super) fn op_alter_column(
             .clone();
         // RENAME COLUMN keeps the column and changes only its name. Its
         // definition is only the new name, which is not the definition of a
-        // column.
+        // column. A typed dialect refuses a column with no type.
         let new_column = (!*rename).then(|| {
             table
                 .btree()
                 .expect("only btree tables can be altered")
-                .column_for_alter(*column_index, definition, schema, &*dialect)
+                .column_for_alter(
+                    *column_index,
+                    definition,
+                    schema,
+                    &*dialect,
+                    crate::schema::ColumnTyping {
+                        typer: conn.dialect().typer(Some(schema)),
+                        search_order: &search_order,
+                        // The statement already checked USAGE for its role.
+                        usage_role: &crate::UsageRole::none(),
+                    },
+                )
         });
         (old_column_name, table.is_strict(), new_column)
     });
@@ -18521,6 +18627,164 @@ pub(super) fn op_if_neg(
         }
     }
 
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_call(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectCall {
+            call,
+            start_reg,
+            dest,
+        },
+        insn
+    );
+    let args = &state.registers[*start_reg..*start_reg + call.site.arguments.len()];
+    if call.strict
+        && args
+            .iter()
+            .any(|arg| matches!(arg, Register::Value(Value::Null)))
+    {
+        state.registers.set_null(*dest);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    let context = crate::dialect::CallContext {
+        site: &call.site,
+        connection,
+    };
+    let value = call.func.call(&context, args)?;
+    value.check_length_limit()?;
+    state.registers.set_value(*dest, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_open(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayOpen {
+            array,
+            array_reg,
+            loop_reg,
+        },
+        insn
+    );
+    let context = crate::dialect::CallContext {
+        site: &array.site,
+        connection,
+    };
+    let elements = array
+        .ops
+        .elements(&context, state.registers[*array_reg].get_value())?;
+    state.dialect_array_loops.insert(
+        *loop_reg,
+        DialectArrayLoop {
+            elements: elements.into_iter(),
+            kept: Vec::new(),
+        },
+    );
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_next(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayNext {
+            loop_reg,
+            dest,
+            target_pc_when_done,
+        },
+        insn
+    );
+    let array_loop = state
+        .dialect_array_loops
+        .get_mut(loop_reg)
+        .expect("DialectArrayOpen starts the loop");
+    match array_loop.elements.next() {
+        Some(element) => {
+            state.registers.set_value(*dest, element);
+            state.pc += 1;
+        }
+        None => state.pc = target_pc_when_done.as_offset_int(),
+    }
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_push(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayPush {
+            loop_reg,
+            value_reg,
+        },
+        insn
+    );
+    let value = state.registers[*value_reg].get_value().clone();
+    state
+        .dialect_array_loops
+        .get_mut(loop_reg)
+        .expect("DialectArrayOpen starts the loop")
+        .kept
+        .push(value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_close(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayClose {
+            array,
+            loop_reg,
+            source_reg,
+            dest,
+        },
+        insn
+    );
+    let array_loop = state
+        .dialect_array_loops
+        .remove(loop_reg)
+        .expect("DialectArrayOpen starts the loop");
+    let context = crate::dialect::CallContext {
+        site: &array.site,
+        connection,
+    };
+    let value = array.ops.with_elements(
+        &context,
+        state.registers[*source_reg].get_value(),
+        array_loop.kept,
+    )?;
+    value.check_length_limit()?;
+    state.registers.set_value(*dest, value);
+    state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 

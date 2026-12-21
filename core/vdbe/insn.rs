@@ -2666,6 +2666,45 @@ pub enum Insn {
         version: crate::CdcVersion,
         cdc_mode: String,
     },
+
+    /// Calls typed dialect code on the registers from `start_reg`, one for each argument, and
+    /// writes the result to `dest`. A strict call with a NULL argument writes NULL without calling
+    /// the code.
+    DialectCall {
+        call: Arc<crate::dialect::DialectCall>,
+        start_reg: usize,
+        dest: usize,
+    },
+
+    /// Starts a loop over the elements of the non-NULL array in `array_reg`, using the dialect's
+    /// code. `loop_reg` names the loop.
+    DialectArrayOpen {
+        array: Arc<crate::dialect::DialectArray>,
+        array_reg: usize,
+        loop_reg: usize,
+    },
+
+    /// Writes the next element of loop `loop_reg` to `dest`, or jumps to `target_pc_when_done`.
+    DialectArrayNext {
+        loop_reg: usize,
+        dest: usize,
+        target_pc_when_done: BranchOffset,
+    },
+
+    /// Adds `value_reg` as the next element of the array that loop `loop_reg` builds.
+    DialectArrayPush {
+        loop_reg: usize,
+        value_reg: usize,
+    },
+
+    /// Ends loop `loop_reg`. The dialect's code builds an array from the added elements, with the
+    /// dimensions of the array in `source_reg`, and writes it to `dest`.
+    DialectArrayClose {
+        array: Arc<crate::dialect::DialectArray>,
+        loop_reg: usize,
+        source_reg: usize,
+        dest: usize,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2924,6 +2963,11 @@ impl InsnVariants {
             InsnVariants::VacuumInto => execute::op_vacuum_into,
             InsnVariants::Vacuum => execute::op_vacuum,
             InsnVariants::InitCdcVersion => execute::op_init_cdc_version,
+            InsnVariants::DialectCall => execute::op_dialect_call,
+            InsnVariants::DialectArrayOpen => execute::op_dialect_array_open,
+            InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
+            InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
+            InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
         }
     }
 }

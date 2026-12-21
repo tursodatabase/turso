@@ -42,7 +42,7 @@ use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_upd
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     error::SQLITE_CONSTRAINT_NOTNULL,
     schema::{Index, Table},
     translate::{
@@ -217,12 +217,20 @@ pub(super) fn resolve_upsert_target(
     // A subquery is bound only for its errors. No index key or index WHERE
     // has one, so a target with a subquery matches no index.
     let target_query = QueryBindContext::default();
-    let scope = BindScope {
-        query: Some(&target_query),
-        ..*scope
-    };
+    let key_count = target.targets.len();
     let mut bound = Vec::new();
-    for expr in target_exprs {
+    for (position, expr) in target_exprs.enumerate() {
+        // A target is an index key, and the WHERE is a partial index's WHERE.
+        let place = if position < key_count {
+            crate::dialect::ExprClauseKind::IndexKey
+        } else {
+            crate::dialect::ExprClauseKind::Condition { clause: "WHERE" }
+        };
+        let scope = BindScope {
+            query: Some(&target_query),
+            completion: crate::translate::expr::FinishMode::Place(place),
+            ..*scope
+        };
         let mut expr = expr.clone();
         bind_names_and_subqueries(
             &mut expr,
@@ -425,6 +433,7 @@ pub(super) fn bind_do_update(
         clause: SubqueryOrigin::DmlSet,
         query: Some(&query),
         pseudo_tables: &pseudo_tables,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for set in sets.iter_mut() {
@@ -438,12 +447,20 @@ pub(super) fn bind_do_update(
                 connection,
             )
         })?;
+        resolver.typing.assign_set_values(set, &tables)?;
     }
+    // SQLite binds the WHERE after the SET values.
+    let where_scope = BindScope {
+        completion: crate::translate::expr::FinishMode::Place(
+            crate::dialect::ExprClauseKind::Condition { clause: "WHERE" },
+        ),
+        ..set_scope.in_clause(SubqueryOrigin::DmlWhere)
+    };
     if let Some(pred) = where_clause {
         bind_names_and_subqueries(
             pred,
             Some(&mut tables),
-            &set_scope.in_clause(SubqueryOrigin::DmlWhere),
+            &where_scope,
             resolver,
             binder,
             connection,
@@ -1780,7 +1797,7 @@ fn collect_set_clauses_for_upsert(
                 }
                 None => match rowid_name_column_index(table, &ident) {
                     Some(idx) => idx,
-                    None => bail_parse_error!("no such column: {}", cn),
+                    None => bail_error!(UndefinedColumn, "no such column: {}", cn),
                 },
             };
             if let Some(existing) = out.iter_mut().find(|(i, _)| *i == idx) {

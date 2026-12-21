@@ -17,7 +17,7 @@ use crate::ast::{self, TableInternalId};
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     dialect::{AccessStatement, CmdContext},
     function::Func,
     namespace::{NamespaceId, NamespaceRef},
@@ -28,8 +28,9 @@ use crate::{
     translate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
-            bind_self_reference, translate_expr_no_constant_opt, validate_function_tail, walk_expr,
-            walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
+            bind_policy_subquery_value, bind_self_reference, translate_expr_no_constant_opt,
+            validate_function_tail, walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference,
+            WalkControl,
         },
         expression_index::single_table_column_usage,
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
@@ -506,18 +507,8 @@ fn bind_policy_expr(
 ) -> Result<ast::Expr> {
     let mut expr = expr.clone();
     resolver.catalog.without_usage_checks(|| {
-        walk_expr_mut(&mut expr, &mut |node| {
-            let ast::Expr::Subquery(select) = node else {
-                return Ok(WalkControl::Continue);
-            };
-            let value =
-                single_value_of_mut(select).expect("CREATE POLICY stores only scalar SELECTs");
-            *value = bind_policy_expr(value, table, resolver)?;
-            if reads_a_column(value)? {
-                *node = parenthesized(value.clone());
-            }
-            Ok(WalkControl::SkipChildren)
-        })?;
+        let mut typed_selects = Vec::new();
+        bind_scalar_selects(&mut expr, table, resolver, &mut typed_selects)?;
         bind_self_reference(
             &mut expr,
             &table.table,
@@ -525,9 +516,81 @@ fn bind_policy_expr(
             table.namespace,
             SelfReference::RowSecurityPolicy,
             resolver,
-        )
+        )?;
+        restore_scalar_subqueries(&mut expr, typed_selects, 0)
     })?;
     Ok(expr)
+}
+
+/// Binds each `(SELECT value)` in `expr`, part of a policy condition of `table`. In a typed
+/// dialect, a typed [ast::Typed::ExecParam] placeholder replaces each subquery until
+/// [restore_scalar_subqueries] puts it back.
+fn bind_scalar_selects(
+    expr: &mut ast::Expr,
+    table: &JoinedTable,
+    resolver: &Resolver,
+    typed_selects: &mut Vec<ast::Expr>,
+) -> Result<()> {
+    walk_expr_mut(expr, &mut |node| {
+        let ast::Expr::Subquery(select) = node else {
+            return Ok(WalkControl::Continue);
+        };
+        let value = single_value_of_mut(select).expect("CREATE POLICY stores only scalar SELECTs");
+        let first_nested = typed_selects.len();
+        bind_scalar_selects(value, table, resolver, typed_selects)?;
+        let value_type = bind_policy_subquery_value(
+            value,
+            &table.table,
+            table.internal_id,
+            table.namespace,
+            resolver,
+        )?;
+        if reads_a_column(value)? {
+            // The placeholders stay until the surrounding expression is bound.
+            *node = parenthesized(value.clone());
+            return Ok(WalkControl::SkipChildren);
+        }
+        let nested = typed_selects.split_off(first_nested);
+        restore_scalar_subqueries(value, nested, first_nested)?;
+        if let Some(value_type) = value_type {
+            let stand_in = ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
+                register: typed_selects.len(),
+                ty: value_type.ty,
+                collation: value_type.collation,
+            }));
+            typed_selects.push(std::mem::replace(node, stand_in));
+        }
+        Ok(WalkControl::SkipChildren)
+    })?;
+    Ok(())
+}
+
+/// Puts each subquery of `typed_selects` back in place of its placeholders in `expr`.
+/// The placeholder of subquery `i` has register `first + i`. The typer can copy an operand,
+/// so a subquery can have more than one placeholder.
+fn restore_scalar_subqueries(
+    expr: &mut ast::Expr,
+    typed_selects: Vec<ast::Expr>,
+    first: usize,
+) -> Result<()> {
+    if typed_selects.is_empty() {
+        return Ok(());
+    }
+    walk_expr_mut(expr, &mut |node| {
+        let ast::Expr::Typed(typed) = node else {
+            return Ok(WalkControl::Continue);
+        };
+        let ast::Typed::ExecParam { register, .. } = &**typed else {
+            return Ok(WalkControl::Continue);
+        };
+        let select = register
+            .checked_sub(first)
+            .and_then(|position| typed_selects.get(position))
+            .expect("a bound policy condition has no register of the statement");
+        *node = select.clone();
+        Ok(WalkControl::SkipChildren)
+    })?;
+    Ok(())
 }
 
 /// Replaces each `(SELECT <expr>)` of a policy condition by the register that
@@ -546,15 +609,24 @@ fn compute_scalar_selects_once(
         };
         let value = single_value_of_mut(select).expect("bound policy scalar SELECT");
         compute_scalar_selects_once(value, program, resolver)?;
+        let value_type = resolver.typing.bound_value_type(value, None, || None)?;
         let register = program.alloc_register();
         resolver.catalog.without_usage_checks(|| {
             program.emit_once_per_statement(|program| {
                 super::expr::translate_expr(program, None, value, register, resolver)
             })
         })?;
-        *expr = ast::Expr::Register {
-            register,
-            custom_type: None,
+        // In a typed dialect, a typed node keeps the value's type.
+        *expr = match value_type {
+            Some(value_type) => ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
+                register,
+                ty: value_type.ty,
+                collation: value_type.collation,
+            })),
+            None => ast::Expr::Register {
+                register,
+                custom_type: None,
+            },
         };
         Ok(WalkControl::SkipChildren)
     })?;
@@ -785,7 +857,8 @@ fn row_security_table(
         None if schema.get_table(namespace.id, &table_name).is_some() => {
             bail_parse_error!("\"{table_name}\" is not a table")
         }
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
         ),
@@ -870,7 +943,7 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::Parameter(_) => {
-                bail_parse_error!("there is no parameter $1")
+                return Err(LimboError::UndefinedParameter(1));
             }
             ast::Expr::FunctionCall {
                 name,
@@ -926,7 +999,11 @@ fn prepare_policy_expr(
 /// Column `name` of `table` as a policy stores it: unqualified and quoted.
 fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
-        bail_parse_error!("column \"{}\" does not exist", name.as_str());
+        bail_error!(
+            UndefinedColumn,
+            "column \"{}\" does not exist",
+            name.as_str()
+        );
     };
     if column.is_virtual_generated() {
         bail_parse_error!("policies cannot use generated column \"{}\"", name.as_str());
@@ -941,12 +1018,18 @@ fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
 /// scalar functions, as in PostgreSQL.
 fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
     match resolver.resolve_function(name, arg_count)? {
-        None => bail_parse_error!("function {name} does not exist"),
+        None => bail_error!(UndefinedFunction, "function {name} does not exist"),
         Some(func) if func.is_aggregate() => {
-            bail_parse_error!("aggregate functions are not allowed in policy expressions")
+            bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in policy expressions"
+            )
         }
         Some(Func::Window(_)) => {
-            bail_parse_error!("window functions are not allowed in policy expressions")
+            bail_error!(
+                MisusedWindowFunction,
+                "window functions are not allowed in policy expressions"
+            )
         }
         Some(_) => Ok(()),
     }

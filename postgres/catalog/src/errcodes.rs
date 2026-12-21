@@ -96,6 +96,7 @@ pub const ERRCODE_NAME_TOO_LONG: &str = "42622";
 pub const ERRCODE_RESERVED_NAME: &str = "42939";
 pub const ERRCODE_DATATYPE_MISMATCH: &str = "42804";
 pub const ERRCODE_INDETERMINATE_DATATYPE: &str = "42P18";
+pub const ERRCODE_COLLATION_MISMATCH: &str = "42P21";
 pub const ERRCODE_INDETERMINATE_COLLATION: &str = "42P22";
 pub const ERRCODE_WRONG_OBJECT_TYPE: &str = "42809";
 pub const ERRCODE_GENERATED_ALWAYS: &str = "428C9";
@@ -113,6 +114,7 @@ pub const ERRCODE_DUPLICATE_TABLE: &str = "42P07";
 pub const ERRCODE_DUPLICATE_OBJECT: &str = "42710";
 pub const ERRCODE_AMBIGUOUS_COLUMN: &str = "42702";
 pub const ERRCODE_AMBIGUOUS_FUNCTION: &str = "42725";
+pub const ERRCODE_AMBIGUOUS_PARAMETER: &str = "42P08";
 pub const ERRCODE_INVALID_COLUMN_REFERENCE: &str = "42P10";
 pub const ERRCODE_INVALID_FUNCTION_DEFINITION: &str = "42P13";
 pub const ERRCODE_INVALID_SCHEMA_DEFINITION: &str = "42P15";
@@ -126,6 +128,7 @@ pub const ERRCODE_OUT_OF_MEMORY: &str = "53200";
 // Class 54 - Program Limit Exceeded
 pub const ERRCODE_PROGRAM_LIMIT_EXCEEDED: &str = "54000";
 pub const ERRCODE_STATEMENT_TOO_COMPLEX: &str = "54001";
+pub const ERRCODE_TOO_MANY_COLUMNS: &str = "54011";
 pub const ERRCODE_TOO_MANY_ARGUMENTS: &str = "54023";
 
 // Class 55 - Object Not In Prerequisite State
