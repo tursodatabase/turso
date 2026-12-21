@@ -131,6 +131,9 @@ indexes of the catalogs.
 privileges that `initdb` granted on its relations, functions and schemas. The
 rows come from the running binary, as the built-in rows of `pg_description` do.
 No statement writes the catalog.
+`pg_parameter_acl` is a stored table with no rows: `GRANT ... ON PARAMETER`,
+which writes it in PostgreSQL, is not supported. `pg_class` lists it as a shared
+catalog. `paracl` has the type `text`, where PostgreSQL has `aclitem[]`.
 `pg_index` is a stored table with one row for each index. It also shows the
 rows of the indexes of PostgreSQL's system catalogs, which come from the
 running binary. `indkey` and `indoption` hold the columns of the index and
