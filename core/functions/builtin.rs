@@ -384,10 +384,7 @@ pub(crate) fn resolve_builtin_function_name(
         "lpad" => Ok(Some(Func::Scalar(ScalarFunc::Lpad))),
         "rpad" => Ok(Some(Func::Scalar(ScalarFunc::Rpad))),
         // Built-in type support functions
-        "boolean_to_int" => Ok(Some(Func::Scalar(ScalarFunc::BooleanToInt))),
-        "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
         "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
-        "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
         // Array construction / element access (desugared from syntax)
         "array" => Ok(Some(Func::Scalar(ScalarFunc::Array))),
         "array_element" => Ok(Some(Func::Scalar(ScalarFunc::ArrayElement))),
@@ -1043,18 +1040,6 @@ pub fn call_builtin_scalar(
             };
             exec_rpad(args[0].get_value(), args[1].get_value(), fill)
         }
-        ScalarFunc::BooleanToInt => {
-            check_arg_count(args, 1)?;
-            exec_boolean_to_int(args[0].get_value())
-        }
-        ScalarFunc::IntToBoolean => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                Value::Numeric(Numeric::Integer(0)) => Value::build_text("false".to_string()),
-                _ => Value::build_text("true".to_string()),
-            })
-        }
         ScalarFunc::EnumInvalidLabel => {
             check_arg_count(args, 2)?;
             Err(LimboError::InvalidEnumLabel(Box::new(
@@ -1063,14 +1048,6 @@ pub fn call_builtin_scalar(
                     label: args[0].get_value().to_string(),
                 },
             )))
-        }
-        ScalarFunc::NumericFit => {
-            check_arg_count(args, 3)?;
-            exec_numeric_fit(
-                args[0].get_value(),
-                args[1].get_value(),
-                args[2].get_value(),
-            )
         }
         ScalarFunc::ArrayAppend => {
             check_arg_count(args, 2)?;
@@ -1171,40 +1148,6 @@ pub fn call_builtin_scalar(
             "{func} should be desugared to a dedicated instruction, not Function"
         ))),
     }
-}
-
-/// The stored form of a boolean: 1 or 0 for an integer or a text that is a
-/// boolean, and an error for another value.
-fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
-    Ok(match value {
-        Value::Null => Value::Null,
-        Value::Numeric(Numeric::Integer(i)) => match *i {
-            0 => Value::from_i64(0),
-            1 => Value::from_i64(1),
-            _ => {
-                return Err(LimboError::Constraint(format!(
-                    "invalid input for type boolean: \"{i}\""
-                )));
-            }
-        },
-        Value::Text(t) => {
-            let v = &t.value;
-            match v.to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "on" | "1" => Value::from_i64(1),
-                "false" | "f" | "no" | "off" | "0" => Value::from_i64(0),
-                _ => {
-                    return Err(LimboError::Constraint(format!(
-                        "invalid input for type boolean: \"{v}\""
-                    )));
-                }
-            }
-        }
-        other => {
-            return Err(LimboError::Constraint(format!(
-                "invalid input for type boolean: \"{other}\""
-            )));
-        }
-    })
 }
 
 /// The stored numeric `value` rounded to `scale`, or an error when it has

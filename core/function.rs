@@ -1101,11 +1101,7 @@ pub enum ScalarFunc {
     Lpad,
     Rpad,
     // Built-in type support functions
-    BooleanToInt,
-    IntToBoolean,
     EnumInvalidLabel,
-    // Numeric type functions
-    NumericFit,
     // Array construction / element access (desugared from ARRAY[…] and expr[n] syntax)
     Array,
     ArrayElement,
@@ -1229,10 +1225,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::Rpad => true,
             #[cfg(feature = "test_helper")]
             ScalarFunc::TestNondetCounter => false,
-            ScalarFunc::BooleanToInt
-            | ScalarFunc::IntToBoolean
-            | ScalarFunc::EnumInvalidLabel
-            | ScalarFunc::NumericFit => true,
+            ScalarFunc::EnumInvalidLabel => true,
             ScalarFunc::Array
             | ScalarFunc::ArrayElement
             | ScalarFunc::ArraySetElement
@@ -1315,7 +1308,6 @@ impl ScalarFunc {
             | Self::SequenceWatermark
             | Self::Gcd
             | Self::Lcm
-            | Self::BooleanToInt
             | Self::ArrayLength
             | Self::Cardinality
             | Self::ArrayLower
@@ -1364,7 +1356,6 @@ impl ScalarFunc {
             | Self::Lpad
             | Self::Rpad
             | Self::EnumInvalidLabel
-            | Self::IntToBoolean
             | Self::ArrayToString
             | Self::TestUintEncode
             | Self::StatGet
@@ -1373,7 +1364,6 @@ impl ScalarFunc {
             | Self::ZeroBlob
             | Self::Unhex
             | Self::SetByte
-            | Self::NumericFit
             | Self::StatInit
             | Self::StatPush => ResultType::Declared(ReturnType::Blob),
             Self::Array
@@ -1479,10 +1469,7 @@ impl ScalarFunc {
             | Self::Repeat
             | Self::Lpad
             | Self::Rpad
-            | Self::BooleanToInt
-            | Self::IntToBoolean
             | Self::EnumInvalidLabel
-            | Self::NumericFit
             | Self::ArrayElement
             | Self::ArrayLength
             | Self::Cardinality
@@ -1605,10 +1592,7 @@ impl Display for ScalarFunc {
             Self::Repeat => "repeat",
             Self::Lpad => "lpad",
             Self::Rpad => "rpad",
-            Self::BooleanToInt => "boolean_to_int",
-            Self::IntToBoolean => "int_to_boolean",
             Self::EnumInvalidLabel => "enum_invalid_label",
-            Self::NumericFit => "numeric_fit",
             Self::Array => "array",
             Self::ArrayElement => "array_element",
             Self::ArraySetElement => "array_set_element",
@@ -1771,9 +1755,7 @@ impl ScalarFunc {
             // Test functions for custom types
             Self::TestUintEncode | Self::StringReverse => &[1],
             // Built-in type functions
-            Self::BooleanToInt | Self::IntToBoolean => &[1],
             Self::EnumInvalidLabel => &[2],
-            Self::NumericFit => &[3],
             // Array construction / element access
             Self::Array => &[-1], // variable arity
             Self::ArrayElement => &[2],

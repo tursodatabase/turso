@@ -2089,10 +2089,7 @@ fn translate_function_call_expr(
                 | ScalarFunc::Repeat
                 | ScalarFunc::Lpad
                 | ScalarFunc::Rpad
-                | ScalarFunc::BooleanToInt
-                | ScalarFunc::IntToBoolean
-                | ScalarFunc::EnumInvalidLabel
-                | ScalarFunc::NumericFit => translate_call(program),
+                | ScalarFunc::EnumInvalidLabel => translate_call(program),
                 ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayLower
                 | ScalarFunc::ArrayUpper
