@@ -64,6 +64,7 @@ Then a row lock of the foreign key check must make one of the two transactions f
 
 The `ForeignKeyCheck` workload runs `PRAGMA foreign_key_check` or a query that looks up the parent row of each child row.
 The `ChildRowsHaveParents` property fails the run if either finds a child row without a parent row.
+A check in a transaction can read the writes of a transaction that is committing, so its result counts only when its own transaction commits.
 The output counts the foreign key checks and the operations that failed with `RowLockConflict`.
 
 ## FTS in WAL and MVCC

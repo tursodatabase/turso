@@ -639,7 +639,7 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             Box::new(SnapshotStabilityProperty::new()),
             Box::new(RolledBackInsertsNotVisible::new()),
             Box::new(ScanConsistencyProperty),
-            Box::new(ChildRowsHaveParents),
+            Box::new(ChildRowsHaveParents::default()),
         ];
 
         let mut extra_schema = fts_sim_schema();

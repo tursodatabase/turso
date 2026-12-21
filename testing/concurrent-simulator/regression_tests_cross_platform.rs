@@ -605,7 +605,7 @@ fn test_mvcc_foreign_key_writes_leave_no_orphan_child_rows() {
         (10, Box::new(CommitWorkload)),
         (3, Box::new(RollbackWorkload)),
     ];
-    let properties: Vec<Box<dyn Property>> = vec![Box::new(ChildRowsHaveParents)];
+    let properties: Vec<Box<dyn Property>> = vec![Box::new(ChildRowsHaveParents::default())];
     let opts = WhopperOpts::fast()
         .with_seed(2)
         .with_max_steps(20_000)

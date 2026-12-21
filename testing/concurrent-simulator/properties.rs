@@ -430,39 +430,80 @@ impl Property for ScanConsistencyProperty {
     }
 }
 
-/// Check that [`Operation::CheckForeignKeys`] finds no child row without a parent row. The
-/// check runs in a transaction or in its own statement, and each sees a consistent view of
-/// committed transactions and its own writes, so a foreign key can never be broken in it.
-pub struct ChildRowsHaveParents;
+/// Check that [`Operation::CheckForeignKeys`] finds no child row without a parent row.
+///
+/// A check sees a consistent view of committed transactions and of its own writes, so a
+/// foreign key is never broken in it. But a check can also read the writes of a transaction
+/// that is committing. Such a read is valid only if the reader commits: the commit of the
+/// reader fails when the other transaction fails. So the rows that a check found count when
+/// its transaction commits. A check that is its own statement has committed when it returns.
+#[derive(Default)]
+pub struct ChildRowsHaveParents {
+    /// The first check of each open transaction that found a child row without a parent row.
+    failed_checks: HashMap<u64, String>,
+}
 
 impl Property for ChildRowsHaveParents {
     fn finish_op(
         &mut self,
         step: usize,
         fiber_id: usize,
-        _txn_id: Option<u64>,
+        txn_id: Option<u64>,
         _start_exec_id: u64,
         _end_exec_id: u64,
         op: &Operation,
         result: &OpResult,
     ) -> anyhow::Result<()> {
-        if !matches!(op, Operation::CheckForeignKeys { .. }) {
-            return Ok(());
-        }
-        let rows = match result {
-            Ok(rows) => rows,
-            Err(err @ (LimboError::ParseError(_) | LimboError::InvalidArgument(_))) => {
+        match (op, result) {
+            (Operation::CheckForeignKeys { .. }, Ok(rows)) if !rows.is_empty() => {
+                let failure = format!(
+                    "step {step} fiber {fiber_id}: {:?} found child rows without a parent row: {rows:?}",
+                    op.sql()
+                );
+                match txn_id {
+                    Some(txn_id) => {
+                        self.failed_checks.entry(txn_id).or_insert(failure);
+                    }
+                    None => bail!(failure),
+                }
+            }
+            (
+                Operation::CheckForeignKeys { .. },
+                Err(err @ (LimboError::ParseError(_) | LimboError::InvalidArgument(_))),
+            ) => {
                 bail!("step {step} fiber {fiber_id}: the foreign key check was rejected: {err}")
             }
-            // The driver handles failed operations. There are no rows to examine.
-            Err(_) => return Ok(()),
-        };
-        if !rows.is_empty() {
-            bail!(
-                "step {step} fiber {fiber_id}: {:?} found child rows without a parent row: {rows:?}",
-                op.sql()
-            );
+            (Operation::Commit, Ok(_)) => {
+                if let Some(failure) = txn_id.and_then(|txn_id| self.failed_checks.remove(&txn_id))
+                {
+                    bail!("{failure}; its transaction committed at step {step}");
+                }
+            }
+            (Operation::Rollback, Ok(_)) => {
+                if let Some(txn_id) = txn_id {
+                    self.failed_checks.remove(&txn_id);
+                }
+            }
+            // A failed COMMIT can leave the transaction open, so its checks stay. The
+            // driver handles the other failed operations.
+            _ => {}
         }
+        Ok(())
+    }
+
+    fn abort_fiber(&mut self, _fiber_id: usize, txn_id: Option<u64>) -> anyhow::Result<()> {
+        if let Some(txn_id) = txn_id {
+            self.failed_checks.remove(&txn_id);
+        }
+        Ok(())
+    }
+
+    fn on_restart(
+        &mut self,
+        _persisted_sequences: &HashMap<String, PersistedSequenceState>,
+    ) -> anyhow::Result<()> {
+        // A restart closes every connection, so no transaction is left to commit.
+        self.failed_checks.clear();
         Ok(())
     }
 }
@@ -2298,6 +2339,88 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("row count difference Some(1)"));
         assert!(error.to_string().contains("7:2/1"));
+    }
+
+    const ORPHAN_CHECK: Operation = Operation::CheckForeignKeys {
+        check: crate::operations::ForeignKeyCheck::ParentLookup,
+    };
+
+    fn orphan_rows() -> OpResult {
+        Ok(vec![vec![Value::from_i64(20)]])
+    }
+
+    #[test]
+    fn orphan_that_a_statement_of_its_own_found_fails_at_once() {
+        let mut property = ChildRowsHaveParents::default();
+
+        let error = property
+            .finish_op(4, 2, None, 8, 9, &ORPHAN_CHECK, &orphan_rows())
+            .unwrap_err();
+        assert!(error.to_string().contains("without a parent row"));
+    }
+
+    #[test]
+    fn orphan_that_a_transaction_found_fails_when_the_transaction_commits() {
+        let mut property = ChildRowsHaveParents::default();
+        property
+            .finish_op(4, 2, Some(7), 8, 9, &ORPHAN_CHECK, &orphan_rows())
+            .unwrap();
+        // A failed COMMIT that leaves the transaction open decides nothing.
+        property
+            .finish_op(
+                5,
+                2,
+                Some(7),
+                10,
+                11,
+                &Operation::Commit,
+                &Err(LimboError::Busy),
+            )
+            .unwrap();
+
+        let error = property
+            .finish_op(6, 2, Some(7), 12, 13, &Operation::Commit, &Ok(vec![]))
+            .unwrap_err();
+        assert!(error.to_string().contains("step 4 fiber 2"));
+        assert!(error.to_string().contains("committed at step 6"));
+    }
+
+    #[test]
+    fn orphan_that_a_transaction_found_passes_when_the_transaction_does_not_commit() {
+        let mut property = ChildRowsHaveParents::default();
+        // Transaction 7 fails to commit, transaction 8 rolls back, and the fiber of
+        // transaction 9 is aborted. Transaction 10 found no orphan and commits.
+        for txn_id in [7, 8, 9] {
+            property
+                .finish_op(4, 2, Some(txn_id), 8, 9, &ORPHAN_CHECK, &orphan_rows())
+                .unwrap();
+        }
+        let dependency_aborted = Err(LimboError::CommitDependencyAborted);
+        property
+            .finish_op(
+                5,
+                2,
+                Some(7),
+                10,
+                11,
+                &Operation::Commit,
+                &dependency_aborted,
+            )
+            .unwrap();
+        property
+            .finish_op(5, 3, Some(8), 10, 11, &Operation::Rollback, &Ok(vec![]))
+            .unwrap();
+        property.abort_fiber(4, Some(9)).unwrap();
+        property
+            .finish_op(6, 5, Some(10), 12, 13, &Operation::Commit, &Ok(vec![]))
+            .unwrap();
+
+        // A transaction that the property forgot does not fail a later commit.
+        for txn_id in [8, 9] {
+            property
+                .finish_op(7, 2, Some(txn_id), 14, 15, &Operation::Commit, &Ok(vec![]))
+                .unwrap();
+        }
     }
 
     fn test_output_path(label: &str) -> PathBuf {
