@@ -719,6 +719,78 @@ fn child_insert_does_not_fail_while_a_parent_update_that_keeps_the_key_is_open()
 }
 
 #[test]
+fn child_insert_conflicts_only_when_later_writes_of_the_parent_removed_it() {
+    const RENAME: &str = "UPDATE parent SET name = name || '!' WHERE id = 2";
+    const DELETE: &str = "DELETE FROM parent WHERE id = 2";
+    const INSERT: &str = "INSERT INTO parent VALUES (2, 'b', 'again')";
+    // The statements that another connection runs after the child writer took
+    // its snapshot, and whether one of their transactions removed parent 2.
+    let cases: [(&[&str], bool); 8] = [
+        (&[RENAME, RENAME, RENAME], false),
+        (&[RENAME, DELETE], true),
+        (&[DELETE, INSERT], true),
+        (&[DELETE, INSERT, RENAME], true),
+        (&["BEGIN CONCURRENT", RENAME, RENAME, "COMMIT"], false),
+        (
+            &["BEGIN CONCURRENT", RENAME, RENAME, DELETE, "COMMIT"],
+            true,
+        ),
+        (&["BEGIN CONCURRENT", DELETE, INSERT, "COMMIT"], false),
+        (
+            &["BEGIN CONCURRENT", DELETE, INSERT, "COMMIT", RENAME],
+            false,
+        ),
+    ];
+    for (parent_writes, removed) in cases {
+        let db = parents_and_children("");
+        let child_writer = begin(&db);
+        let parent_writer = connect(&db);
+        for statement in parent_writes {
+            parent_writer.execute(statement).unwrap();
+        }
+
+        let inserted = child_writer.execute("INSERT INTO child VALUES (20, 2, NULL)");
+        if removed {
+            assert!(
+                matches!(inserted, Err(LimboError::RowLockConflict)),
+                "{parent_writes:?}: expected RowLockConflict, got {inserted:?}"
+            );
+        } else {
+            inserted.unwrap_or_else(|err| panic!("{parent_writes:?}: {err}"));
+            child_writer
+                .execute("COMMIT")
+                .unwrap_or_else(|err| panic!("{parent_writes:?}: {err}"));
+        }
+        assert_eq!(orphans(&db), Vec::<i64>::new(), "{parent_writes:?}");
+    }
+}
+
+#[test]
+fn transaction_that_has_the_lock_does_not_fail_at_a_later_child_insert() {
+    let db = parents_and_children("");
+    let child_writer = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+    child_writer
+        .execute("INSERT INTO child VALUES (21, 1, NULL)")
+        .unwrap();
+    let parent_deleter = begin(&db);
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+
+    // The child writer has the lock on parent 2 already, so the commits
+    // decide: the first one wins.
+    child_writer
+        .execute("INSERT INTO child VALUES (22, 2, NULL)")
+        .unwrap();
+    child_writer.execute("COMMIT").unwrap();
+    assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
 fn transaction_without_foreign_keys_does_not_conflict_with_a_row_lock() {
     let db = parents_and_children("");
     let parent_deleter = connect(&db);

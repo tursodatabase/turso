@@ -216,7 +216,7 @@ When a concurrent transaction commits, the database performs these steps:
    - It deleted a row that this transaction locked, or changed the key of that row, or
    - It holds a lock on a row that this transaction deleted, or whose key this transaction changed.
 
-   A check also runs when a transaction locks a row for the first time. The statement fails at once with a row lock conflict when another transaction deleted the row or changed its key, and that transaction is still open or committed after this transaction's begin timestamp. Only the statement is rolled back, and the transaction stays open.
+   A check also runs when a transaction locks a row for the first time. The statement fails at once with a row lock conflict when another transaction deleted the row or changed its key, and that transaction is still open or committed after this transaction's begin timestamp. Only the statement is rolled back, and the transaction stays open. A transaction that has the lock on the row already runs no check until it commits.
 
 4. **Commit or abort**: If no conflicts are detected, the transaction commits successfully. All row versions in the write set have their begin timestamps updated to the transaction's commit timestamp, making them visible to future transactions. If a conflict is detected, the commit fails with a write-write conflict or a row lock conflict error. The database rolls the transaction back, and the application must retry it.
 

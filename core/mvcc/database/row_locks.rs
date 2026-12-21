@@ -18,7 +18,8 @@
 //! - A transaction cannot lock a row that another transaction removed, when
 //!   that transaction is still open or committed after the snapshot of the
 //!   locker. The statement that takes the lock fails at once, as a write to a
-//!   row that another open transaction wrote does.
+//!   row that another open transaction wrote does. A transaction that has the
+//!   lock already does not fail here: the next rule decides.
 //! - A transaction that removes a row does not fail at once when another open
 //!   transaction has a lock on the row. Their commits decide. A transaction
 //!   fails when the other one has a commit timestamp that is after its
@@ -108,7 +109,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// deleted the row or changed its key, and that transaction is still open
     /// or committed after the snapshot of `tx_id`. The row must be visible to
     /// `tx_id`. Commit checks the lock again, because a transaction can remove
-    /// the row after `tx_id` locked it.
+    /// the row after `tx_id` locked it. So a lock that `tx_id` has already
+    /// needs no check here.
     pub(in crate::mvcc) fn lock_row(&self, tx_id: TxID, id: RowID) -> Result<()> {
         let tx = self
             .txs
@@ -117,10 +119,31 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let tx = tx.value();
         turso_assert_eq!(tx.state, TransactionState::Active);
         // A statement that writes many child rows of one parent locks the same
-        // row again and again. Commit checks the held lock again, so a repeat
-        // needs no check now.
-        if tx.row_locks.lock().last().is_some_and(|held| held.id == id) {
-            return Ok(());
+        // row again and again. The last lock answers that without a lookup.
+        let held_locks = {
+            let held = tx.row_locks.lock();
+            if held.last().is_some_and(|held| held.id == id) {
+                return Ok(());
+            }
+            held.len()
+        };
+        // The transaction can have the lock from an earlier statement. Only a
+        // transaction with a lock other than its last one needs the lookup.
+        let mut found_entry = if held_locks > 1 {
+            self.row_locks.get(&id)
+        } else {
+            None
+        };
+        if let Some(map_entry) = &found_entry {
+            if map_entry
+                .value()
+                .holders
+                .lock()
+                .uncommitted
+                .contains(&tx_id)
+            {
+                return Ok(());
+            }
         }
         if let Some(versions) = self.version_chain_of(&id) {
             let versions = versions.read();
@@ -146,14 +169,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map_err(TryReserveError::from)?;
         // Retry if garbage collection removed the entry while we waited for its lock.
         loop {
-            let map_entry = self.get_or_create_row_lock_entry(id.clone())?;
+            let map_entry = match found_entry.take() {
+                Some(map_entry) => map_entry,
+                None => self.get_or_create_row_lock_entry(id.clone())?,
+            };
             let entry = map_entry.value().clone();
             let mut holders = entry.holders.lock();
             if map_entry.is_removed() {
                 continue;
-            }
-            if holders.uncommitted.contains(&tx_id) {
-                return Ok(());
             }
             holders
                 .uncommitted
@@ -254,16 +277,26 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         versions: &[RowVersion],
         end_ts: Option<u64>,
     ) -> bool {
-        versions.iter().any(|version| {
-            let Some(end) = version.end() else {
-                return false;
-            };
-            let writer_wins = match end {
-                TxTimestampOrID::Timestamp(commit_ts) => commit_ts > tx.begin_ts,
-                TxTimestampOrID::TxID(writer_id) if writer_id == tx.tx_id => false,
-                TxTimestampOrID::TxID(writer_id) => self.other_tx_wins(tx, writer_id, end_ts),
-            };
-            writer_wins && chain_write_of(versions, end) == ChainWrite::Remove
+        // The marker of the last writer that the walk saw leave a version. A
+        // writer puts its new version after the version that it ends, so a
+        // walk from the newest version finds the new version first.
+        let mut last_replacer = None;
+        versions.iter().rev().any(|version| {
+            let begin = version.begin();
+            let end = version.end();
+            let removed = end.is_some_and(|end| {
+                let writer_wins = match end {
+                    TxTimestampOrID::Timestamp(commit_ts) => commit_ts > tx.begin_ts,
+                    TxTimestampOrID::TxID(writer_id) if writer_id == tx.tx_id => false,
+                    TxTimestampOrID::TxID(writer_id) => self.other_tx_wins(tx, writer_id, end_ts),
+                };
+                writer_wins
+                    && chain_write_of_with_hint(versions, end, last_replacer) == ChainWrite::Remove
+            });
+            if begin.is_some() && begin != end {
+                last_replacer = begin;
+            }
+            removed
         })
     }
 
@@ -421,6 +454,23 @@ impl GcSample {
 impl RowLockHolders {
     fn is_empty(&self) -> bool {
         self.uncommitted.is_empty() && self.committed_ts.is_none()
+    }
+}
+
+/// The same as [`chain_write_of`], for a caller that walks the chain.
+/// `last_replacer` is the marker of a writer that the caller saw leave a
+/// version in `versions`. When it is `writer`, the answer needs no scan of the
+/// chain. The result does not depend on the order of the chain.
+#[spec(ensures: |out| *out == chain_write_of(versions, writer))]
+fn chain_write_of_with_hint(
+    versions: &[RowVersion],
+    writer: TxTimestampOrID,
+    last_replacer: Option<TxTimestampOrID>,
+) -> ChainWrite {
+    if last_replacer == Some(writer) {
+        ChainWrite::Replace
+    } else {
+        chain_write_of(versions, writer)
     }
 }
 
