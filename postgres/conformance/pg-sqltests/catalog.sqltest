@@ -1770,6 +1770,26 @@ test pg-statistic-ext-dump-discovery-is-empty {
 }
 expect {}
 
+test pg-statistic-ext-has-the-columns-of-postgres {
+    SELECT a.attname, t.typname, a.attnotnull FROM pg_attribute a
+    JOIN pg_type t ON a.atttypid = t.oid
+    WHERE a.attrelid = 'pg_catalog.pg_statistic_ext'::regclass
+      AND a.attnum > 0 AND a.attname <> 'stxexprs'
+    ORDER BY a.attnum;
+    SELECT stxkeys, stxkind, stxexprs FROM pg_catalog.pg_statistic_ext;
+    SELECT stxname FROM pg_statistic_ext;
+}
+expect {
+    oid|oid|t
+    stxrelid|oid|t
+    stxname|name|t
+    stxnamespace|oid|t
+    stxowner|oid|t
+    stxkeys|int2vector|t
+    stxstattarget|int2|f
+    stxkind|_char|t
+}
+
 test pg-trigger-parent-discovery-is-empty {
     SET search_path TO '';
     SELECT t.tgrelid, t.tgname, t.tgenabled, t.oid,
@@ -3329,6 +3349,22 @@ test pg-description-rejects-ddl {
 @sqlstate 42501
 expect error {
     permission denied: "pg_description" is a system catalog
+}
+
+test pg-statistic-ext-rejects-drop {
+    DROP TABLE pg_catalog.pg_statistic_ext;
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_statistic_ext" is a system catalog
+}
+
+test pg-statistic-ext-rejects-rename {
+    ALTER TABLE pg_catalog.pg_statistic_ext RENAME TO renamed_statistic_ext;
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_statistic_ext" is a system catalog
 }
 
 test system-catalog-rejects-policies {

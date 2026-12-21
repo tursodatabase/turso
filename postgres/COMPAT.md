@@ -288,7 +288,10 @@ in the frontend.
 A literal next to a numeric that the engine stores as a double, and that a double does not keep exactly (`n = '9007199254740993'`), fails with 0A000, where PostgreSQL compares all the digits of a numeric. Still different from PostgreSQL: a literal next to an integer that has no registered type, such as an integer written in the statement or the result of a function, is checked
 against the range of bigint, a literal that is NaN, an infinity or a numeric past the range
 of a double next to a numeric is compared as text, `x IS DISTINCT FROM y` does not choose an operator unless an operand is a string literal, and `-'1'` is -1 where PostgreSQL fails with 42725.
-`pg_statistic_ext` exposes the hidden system column
+`pg_statistic_ext` is a stored table with the columns and the indexes of
+PostgreSQL 18. No statement writes it, because `CREATE STATISTICS` is not
+supported, so it has no rows. `stxexprs` has the type `text`, where
+PostgreSQL has `pg_node_tree`. It exposes the hidden system column
 `tableoid` for pg_dump discovery. `pg_trigger` exposes `tgparentid` for
 parent-trigger lookup and hidden `tableoid` during dump discovery.
 `pg_rewrite` also exposes hidden `tableoid` for rule discovery, and `pg_policy`

@@ -8256,6 +8256,7 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_tablespace"
             | "pg_init_privs"
             | "pg_parameter_acl"
+            | "pg_statistic_ext"
             | "pg_cast"
             | "pg_transform"
             | "pg_language"

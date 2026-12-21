@@ -41,7 +41,7 @@ use turso_pg_catalog::errcodes::{
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum,
     PgEventTrigger, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
-    PgPublicationNamespace, PgPublicationRel, PgSequence, PgSubscription, PgType,
+    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription, PgType,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1842,7 +1842,8 @@ macro_rules! builtin_catalogs {
             // pg_description, pg_enum, pg_event_trigger, pg_foreign_server,
             // pg_index, pg_init_privs, pg_namespace, pg_parameter_acl,
             // pg_policy, pg_publication, pg_publication_namespace,
-            // pg_publication_rel, pg_sequence, pg_subscription and pg_type.
+            // pg_publication_rel, pg_sequence, pg_statistic_ext, pg_subscription
+            // and pg_type.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1863,11 +1864,11 @@ macro_rules! builtin_catalogs {
             (PgSubscription::OID as i64, PgSubscription::NAME, RelationKind::Table, true),
             (PgDefaultAcl::OID as i64, PgDefaultAcl::NAME, RelationKind::Table, false),
             (PgEventTrigger::OID as i64, PgEventTrigger::NAME, RelationKind::Table, false),
+            (PgStatisticExt::OID as i64, PgStatisticExt::NAME, RelationKind::Table, false),
             // register_catalog_modules registers these, which have no rows
             // and the number of columns of PostgreSQL.
             (3079, "pg_extension", RelationKind::Table, false),
             (2620, "pg_trigger", RelationKind::Table, false),
-            (3381, "pg_statistic_ext", RelationKind::Table, false),
             (2611, "pg_inherits", RelationKind::Table, false),
             (3118, "pg_foreign_table", RelationKind::Table, false),
             (3350, "pg_partitioned_table", RelationKind::Table, false),
@@ -4032,11 +4033,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
         "pg_trigger",
         VTabKind::TableValuedFunction,
         EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled \"char\", tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
-    );
-    options = options.native_module(
-        "pg_statistic_ext",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_statistic_ext (oid INTEGER, stxrelid INTEGER, stxname name, stxnamespace INTEGER, stxowner INTEGER, stxstattarget INTEGER, stxkeys TEXT, stxkind TEXT, stxexprs TEXT, tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_inherits",
@@ -6552,7 +6548,6 @@ mod tests {
             "pg_extension",
             "pg_policies",
             "pg_trigger",
-            "pg_statistic_ext",
             "pg_inherits",
             "pg_rewrite",
             "pg_foreign_table",
