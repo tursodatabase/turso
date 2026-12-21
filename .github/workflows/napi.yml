@@ -71,12 +71,13 @@ jobs:
           - host: blacksmith-4vcpu-ubuntu-2404
             target: x86_64-unknown-linux-musl
             artifact: db-bindings-x86_64-unknown-linux-musl
-
+            # The install action targets stable, but the build uses rust-toolchain.toml.
+            setup: rustup target add x86_64-unknown-linux-musl
             build: yarn workspace @tursodatabase/database napi-build --target x86_64-unknown-linux-musl -x
           - host: blacksmith-8vcpu-ubuntu-2404-arm
             target: aarch64-unknown-linux-musl
             artifact: db-bindings-aarch64-unknown-linux-musl
-
+            setup: rustup target add aarch64-unknown-linux-musl
             build: yarn workspace @tursodatabase/database napi-build --target aarch64-unknown-linux-musl -x
           - host: blacksmith-4vcpu-ubuntu-2404
             target: wasm32-wasip1-threads
