@@ -135,7 +135,7 @@ fn create_objects(pg: &PgConnection) {
     }
 }
 
-const OBJECT_DEPENDENCIES: [&str; 34] = [
+const OBJECT_DEPENDENCIES: [&str; 36] = [
     "child -> schema public (n)",
     "child_amount_check -> child.amount (a)",
     "child_amount_check -> child.amount (n)",
@@ -144,6 +144,7 @@ const OBJECT_DEPENDENCIES: [&str; 34] = [
     "child_code -> child.amount (a)",
     "child_code -> child.parent_id (a)",
     "child_code -> child_code (i)",
+    "child_id_not_null -> child.id (a)",
     "child_id_seq -> child.id (a)",
     "child_id_seq -> schema public (n)",
     "child_note -> child (a)",
@@ -164,6 +165,7 @@ const OBJECT_DEPENDENCIES: [&str; 34] = [
     "parent -> schema public (n)",
     "parent_code_key -> parent.code (a)",
     "parent_code_key -> parent_code_key (i)",
+    "parent_id_not_null -> parent.id (a)",
     "parent_pkey -> parent.id (a)",
     "parent_pkey -> parent_pkey (i)",
     "type _child -> type child (i)",
@@ -211,6 +213,7 @@ fn a_dropped_column_takes_the_rows_that_name_it(db: TempDatabase) {
     let without_columns = dependencies_without(|row| {
         [
             "child_note ",
+            "child_id_not_null ",
             "child_id_seq ",
             "default of child.id ",
             "child_ticket_check ",

@@ -450,7 +450,12 @@ impl PostgreSQLTranslator {
                 Some(Node::ColumnDef(col)) => {
                     for constraint in &col.constraints {
                         if let Some(Node::Constraint(c)) = &constraint.node {
-                            if !c.conname.is_empty() {
+                            if c.conname.is_empty() {
+                                continue;
+                            }
+                            if c.contype == ConstrType::ConstrNotnull as i32 {
+                                names.not_null.insert(c.conname.clone());
+                            } else {
                                 names.used.insert(c.conname.clone());
                             }
                         }
@@ -589,6 +594,7 @@ impl PostgreSQLTranslator {
                                 Some(columns.join("_")),
                                 "fkey",
                                 &mut names.used,
+                                &names.not_null,
                             ));
                             table_constraints.push(self.pg_fk_to_table_constraint(&fk, &columns));
                         }
@@ -792,6 +798,7 @@ impl PostgreSQLTranslator {
         let mut is_primary_key = false;
         let mut pk_conname: Option<ast::Name> = None;
         let mut is_not_null = col_def.is_not_null || is_serial;
+        let mut not_null_conname: Option<&str> = None;
         let mut is_unique = false;
         let mut unique_conname: Option<ast::Name> = None;
         let mut default_expr: Option<ast::Expr> = None;
@@ -819,8 +826,8 @@ impl PostgreSQLTranslator {
                     }
                 }
                 ConstrType::ConstrNotnull => {
-                    reject_named_not_null(constraint)?;
                     is_not_null = true;
+                    record_not_null_name(&mut not_null_conname, constraint)?;
                 }
                 ConstrType::ConstrUnique => {
                     is_unique = true;
@@ -863,6 +870,7 @@ impl PostgreSQLTranslator {
                         Some(name.clone()),
                         "fkey",
                         &mut names.used,
+                        &names.not_null,
                     ));
                     foreign_keys.push(fk);
                 }
@@ -965,10 +973,11 @@ impl PostgreSQLTranslator {
             });
         }
 
-        // PostgreSQL makes each PRIMARY KEY column NOT NULL.
+        // PostgreSQL makes each PRIMARY KEY column NOT NULL. The PostgreSQL
+        // catalog reads the name of the constraint from here.
         if is_not_null || is_primary_key || table_pk_columns.contains(&name) {
             constraints.push(ast::NamedColumnConstraint {
-                name: None,
+                name: not_null_conname.map(exact_name),
                 constraint: ast::ColumnConstraint::NotNull {
                     nullable: false,
                     conflict_clause: None,
@@ -1626,6 +1635,10 @@ impl PostgreSQLTranslator {
     /// other constraints of the statement, and from the names of the
     /// constraints of the schema. PostgreSQL's ChooseConstraintName looks in
     /// pg_constraint only, so the name can be the name of a relation.
+    /// PostgreSQL makes the NOT NULL constraints after the CHECK constraints
+    /// and before the foreign keys. So the default name of a foreign key
+    /// avoids `not_null_names`, the names that the statement gives to NOT NULL
+    /// constraints, and the default name of a CHECK does not.
     fn new_table_constraint_name(
         &self,
         relation: &pg_query::protobuf::RangeVar,
@@ -1633,12 +1646,14 @@ impl PostgreSQLTranslator {
         columns: Option<String>,
         label: &str,
         used_names: &mut std::collections::HashSet<String>,
+        not_null_names: &std::collections::HashSet<String>,
     ) -> String {
         if !constraint.conname.is_empty() {
             return constraint.conname.clone();
         }
         let name = self.default_constraint_name(relation, columns.as_deref(), label, |name, _| {
-            !used_names.insert(name.to_string())
+            (label == "fkey" && not_null_names.contains(name))
+                || !used_names.insert(name.to_string())
         });
         self.chosen_constraint_names
             .borrow_mut()
@@ -1661,6 +1676,7 @@ impl PostgreSQLTranslator {
             check_constraint_column(constraint),
             "check",
             &mut names.checks,
+            &names.not_null,
         );
         names.checks.insert(name.clone());
         names.used.insert(name.clone());
@@ -1881,6 +1897,8 @@ impl PostgreSQLTranslator {
 
         let mut constraints = Vec::new();
         constraints.extend(column_collation(col_def)?);
+        let mut not_null_conname: Option<&str> = None;
+        let mut has_not_null = false;
         for constraint_node in &col_def.constraints {
             let Some(Node::Constraint(constraint)) = &constraint_node.node else {
                 return Err(ParseError::internal_error(
@@ -1891,8 +1909,11 @@ impl PostgreSQLTranslator {
             let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
             let constraint_ast = match contype {
                 ConstrType::ConstrNotnull => {
-                    reject_named_not_null(constraint)?;
-                    Some(ast::ColumnConstraint::NotNull {
+                    record_not_null_name(&mut not_null_conname, constraint)?;
+                    // A column has one NOT NULL constraint.
+                    let first = !has_not_null;
+                    has_not_null = true;
+                    first.then_some(ast::ColumnConstraint::NotNull {
                         nullable: false,
                         conflict_clause: None,
                     })
@@ -1929,6 +1950,13 @@ impl PostgreSQLTranslator {
                     name: None,
                     constraint: c,
                 });
+            }
+        }
+        // The PostgreSQL catalog reads the name of the NOT NULL constraint
+        // from the definition.
+        for constraint in &mut constraints {
+            if matches!(constraint.constraint, ast::ColumnConstraint::NotNull { .. }) {
+                constraint.name = not_null_conname.map(exact_name);
             }
         }
 
@@ -6846,10 +6874,13 @@ fn validate_column_qualifiers(
 /// The constraint names of a CREATE TABLE, for the names of unnamed constraints.
 #[derive(Default)]
 struct ConstraintNames {
-    /// The names that the statement gives and the names chosen so far.
+    /// The names that the statement gives to the constraints that are not
+    /// NOT NULL, and the names chosen so far.
     used: std::collections::HashSet<String>,
     /// The names of the CHECK constraints so far.
     checks: std::collections::HashSet<String>,
+    /// The names that the statement gives to NOT NULL constraints.
+    not_null: std::collections::HashSet<String>,
 }
 
 /// Refuses `name`, the name of a new column, when it is a system column name.
@@ -7540,17 +7571,6 @@ pub fn available_object_name<E>(
         name = make_object_name(table, columns, &format!("{label}{number}"));
     }
     Ok(name)
-}
-
-/// Refuses a named NOT NULL constraint, as in `CONSTRAINT nn NOT NULL`.
-// FIXME(pg-constraint-names): the schema keeps no name for a NOT NULL constraint.
-// A stored name replaces this refusal.
-fn reject_named_not_null(constraint: &pg_query::protobuf::Constraint) -> Result<(), ParseError> {
-    if constraint.conname.is_empty() {
-        return Ok(());
-    }
-    Err(ParseError::not_supported("a name for a NOT NULL constraint")
-        .with_hint("Remove the CONSTRAINT clause; PostgreSQL then names the constraint <table>_<column>_not_null."))
 }
 
 /// PostgreSQL's makeObjectName: `<table>_<columns>_<label>`, omitting the
@@ -9196,6 +9216,27 @@ fn reject_constraint_attributes(
     if constraint.pk_with_period || constraint.fk_with_period {
         return Err(ParseError::not_supported("PERIOD in a key"));
     }
+    Ok(())
+}
+
+/// Sets `name` to the name of `constraint`, a NOT NULL constraint of a
+/// column, when it has one. `name` is the name that an earlier NOT NULL of
+/// the column has. As in PostgreSQL, a column cannot have two NOT NULL
+/// constraints with different names.
+fn record_not_null_name<'a>(
+    name: &mut Option<&'a str>,
+    constraint: &'a pg_query::protobuf::Constraint,
+) -> Result<(), ParseError> {
+    if constraint.conname.is_empty() {
+        return Ok(());
+    }
+    if let Some(earlier) = name.filter(|earlier| *earlier != constraint.conname) {
+        return Err(ParseError::internal_error(format!(
+            "conflicting not-null constraint names \"{earlier}\" and \"{}\"",
+            constraint.conname
+        )));
+    }
+    *name = Some(&constraint.conname);
     Ok(())
 }
 

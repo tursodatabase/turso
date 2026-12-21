@@ -3284,8 +3284,9 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
                 .push(constraint.table_oid);
         }
     }
-    // Domain and NOT NULL constraints have no stored pg_constraint row, so their names
-    // come from the types and tables. Without the frontend state, there are no domains.
+    // The constraint catalog holds only the constraints of tables, so the names of
+    // the constraints of domains come from the types. Without the frontend state,
+    // there are no domains.
     if let Some(state) = crate::schema_state::schema_state(schema) {
         for (domain, constraints) in state.types.domains_with_constraints() {
             if i64::from(domain.typnamespace) != namespace_oid {
@@ -3295,20 +3296,6 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
             for constraint in constraints {
                 names.entry(constraint.name.clone()).or_default();
             }
-        }
-    }
-    let Some(classes) = crate::classes::class_catalog(schema) else {
-        return names;
-    };
-    for table in schema.tables(namespace) {
-        let Table::BTree(btree) = table.as_ref() else {
-            continue;
-        };
-        let Some(table_class) = classes.get_by_name(namespace, &table.legacy_name()) else {
-            continue;
-        };
-        for name in crate::constraints::not_null_constraint_names(btree) {
-            names.entry(name).or_default().push(table_class.oid);
         }
     }
     names

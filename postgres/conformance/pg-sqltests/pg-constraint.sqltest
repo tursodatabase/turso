@@ -1,8 +1,8 @@
 # pg_constraint is a stored catalog. A statement that makes a table, adds a
 # constraint, drops a column or drops a table writes its rows.
 #
-# PostgreSQL 18 has a row with contype 'n' for each NOT NULL constraint. Turso
-# has no such rows (see postgres/COMPAT.md), so the queries leave them out.
+# A row with contype 'n' is a NOT NULL constraint. pg-constraint-not-null.sqltest
+# has the tests of these rows, so the queries here leave them out.
 
 @database :memory:
 

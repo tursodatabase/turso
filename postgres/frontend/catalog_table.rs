@@ -26,9 +26,6 @@
 //! `pg_depend`, has no key. A statement cannot delete or replace a built-in
 //! row of such a catalog, and every query reads all its rows.
 //!
-//! A catalog can also have derived rows ([`Catalog::derived`]), made from the
-//! schema on each read. They come before the stored rows.
-//!
 //! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
 //! pinned object cannot, and neither can a built-in row whose oid is that of
 //! another object in another release of PostgreSQL. A tombstone therefore
@@ -123,10 +120,7 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         Catalog::of::<PgAttrdef>(),
         // The statements that create and drop a table, add a constraint or
         // drop a column write it, and the load of the schema state reads it.
-        Catalog {
-            derived: Some(crate::constraints::derived_rows),
-            ..Catalog::of::<PgConstraint>()
-        },
+        Catalog::of::<PgConstraint>(),
         // The statements that create and drop a table, an index, a
         // constraint, a column default, a view or an owned sequence write
         // it, and the load of the schema state reads the owner of each
@@ -214,12 +208,7 @@ pub(crate) struct Catalog {
     /// Whether a stored row belongs to a relation that the schema does not have
     /// yet. The overlay hides such rows. None when a catalog has none.
     unpublished: Option<fn(&Schema, &[Value]) -> bool>,
-    /// None when the catalog has no derived rows.
-    derived: Option<DerivedRows>,
 }
-
-/// Makes the rows that are not in the stored table, from the connection's schema.
-type DerivedRows = fn(&Connection) -> Vec<Vec<Value>>;
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
@@ -282,7 +271,6 @@ impl Catalog {
             create_sql,
             select_sql,
             unpublished: None,
-            derived: None,
         };
         // A tombstone names a built-in row by its key, so a catalog without
         // a key has none.
@@ -574,7 +562,6 @@ impl VirtualTable for CatalogVTab {
             tombstones: None,
             statements: (0..self.0.select_sql.len()).map(|_| None).collect(),
             active: None,
-            derived: Vec::new().into_iter().enumerate(),
             filter: Filter::Idle,
             current: Current::Done,
             row: Vec::new(),
@@ -633,9 +620,6 @@ impl VirtualTable for CatalogVTab {
     }
 }
 
-/// The rowid of the first derived row. Derived rowids go down from it.
-const DERIVED_ROWID_START: i64 = -(1 << 48);
-
 /// The step that `filter` of a [`CatalogCursor`] is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -655,8 +639,6 @@ enum Current {
     Builtin(usize),
     /// The stored row with this rowid.
     Stored(i64),
-    /// Index into the catalog's derived rows.
-    Derived(usize),
     /// After the last row.
     Done,
 }
@@ -686,9 +668,9 @@ impl RowSink for ValueRow<'_> {
     }
 }
 
-/// A cursor over a catalog: built-in rows without a tombstone, then derived rows,
-/// then stored rows. So unordered queries list NOT NULL constraints first, as
-/// PostgreSQL does.
+/// A cursor over the rows of a catalog: first the matching built-in rows
+/// without a tombstone, then the matching stored rows. It reads one row at a
+/// time.
 struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
@@ -708,8 +690,6 @@ struct CatalogCursor {
     /// The position in `statements` of the statement of the filter, while
     /// the cursor reads the stored rows.
     active: Option<usize>,
-    /// Derived rows not read yet, with their index.
-    derived: std::iter::Enumerate<std::vec::IntoIter<Vec<Value>>>,
     /// The step of `filter` that continues when VDBE calls it again after
     /// it returned IO.
     filter: Filter,
@@ -772,7 +752,6 @@ impl VirtualTableCursor for CatalogCursor {
         match self.current {
             Current::Builtin(index) => index as i64 + 1,
             Current::Stored(rowid) => -rowid,
-            Current::Derived(index) => DERIVED_ROWID_START - index as i64,
             Current::Done => 0,
         }
     }
@@ -795,19 +774,6 @@ impl CatalogCursor {
         self.builtin = self.catalog.rows.key_range(prefix);
         self.active = None;
         self.deleted.clear();
-        let mut derived = self
-            .catalog
-            .derived
-            .map_or_else(Vec::new, |derived| derived(&self.conn));
-        // Derived rows have integer keys, like stored rows.
-        let key = self.catalog.key();
-        derived.retain(|row| {
-            prefix
-                .iter()
-                .zip(key)
-                .all(|(value, &column)| row[column].as_int() == Some(*value))
-        });
-        self.derived = derived.into_iter().enumerate();
         // Most filters return no built-in row that a statement can delete,
         // and those do not read the tombstones. A database that the
         // frontend never opened writable has no table, and no tombstones.
@@ -896,11 +862,6 @@ impl CatalogCursor {
             self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
 
             self.current = Current::Builtin(index);
-            return Ok(IOResult::Done(true));
-        }
-        if let Some((index, row)) = self.derived.next() {
-            self.row = row;
-            self.current = Current::Derived(index);
             return Ok(IOResult::Done(true));
         }
         let Some(position) = self.active else {

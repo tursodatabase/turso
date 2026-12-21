@@ -515,6 +515,9 @@ pub struct AddColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The new column as the statement defines it, with the names of its
+    /// constraints.
+    pub definition: &'a ast::ColumnDefinition,
     pub statement: &'a str,
 }
 

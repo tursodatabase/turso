@@ -124,7 +124,7 @@ Note also that MVCC autoincrement does **not** un-burn rolled-back rowids — a 
 
 ### NOT NULL
 
-The PostgreSQL catalogs report `INTEGER PRIMARY KEY` columns as non-nullable, along with explicitly declared `NOT NULL` columns, so `pg_dump` preserves those constraints.
+The PostgreSQL catalogs report `INTEGER PRIMARY KEY` columns as non-nullable, along with explicitly declared `NOT NULL` columns, so `pg_dump` preserves those constraints. As in PostgreSQL 18, `pg_constraint` has a row with `contype` `n` for each column that is `NOT NULL`: a column with `NOT NULL`, a column of a primary key, a serial column and an identity column. The constraint has the name `<table>_<column>_not_null`, or the name that `CONSTRAINT name NOT NULL` gives it. If the schema already uses the default name, a number is added to it, as in `t_a_not_null1`.
 
 Prevents the column from containing NULL values. Any INSERT or UPDATE that would set the column to NULL raises a constraint error.
 

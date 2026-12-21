@@ -218,14 +218,15 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     assert_eq!(t_namespace, 2200, "public is namespace 2200");
     assert_eq!(t_kind, "r");
     assert_eq!(t_owner, 0, "owned by the bootstrap superuser");
-    // The constraint of each index takes the oid after the index.
-    assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16387);
-    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16389);
+    // The NOT NULL constraint of id takes the oid after the table and its
+    // types. The constraint of each index takes the oid after the index.
+    assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16388);
+    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16390);
 
     pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
     assert_eq!(
         class_row(&conn, "t_name").unwrap(),
-        (16391, "t_name".to_string(), 2200, "i".to_string(), 0)
+        (16392, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
 
     pg.execute("CREATE SEQUENCE s").unwrap();
@@ -755,15 +756,16 @@ fn the_owner_of_a_sequence_is_the_same_after_a_reopen(db: TempDatabase) {
         ]
     );
     // The table u and the sequences u_id_seq and free have the row of
-    // their schema, the identity sequence the row of its owner, and the row
-    // type of u and its array type the rows of what they are a part of.
+    // their schema, the identity sequence the row of its owner, the NOT NULL
+    // constraint of u.id the row of its column, and the row type of u and
+    // its array type the rows of what they are a part of.
     let stored = db
         .connect_limbo()
         .prepare_engine_schema_statement("SELECT count(*) FROM pg_depend")
         .unwrap()
         .run_collect_rows()
         .unwrap();
-    assert_eq!(stored, vec![vec![Value::from_i64(6)]]);
+    assert_eq!(stored, vec![vec![Value::from_i64(7)]]);
 }
 
 #[turso_macros::test(mvcc)]
@@ -1896,6 +1898,7 @@ fn constraints_keep_their_rows_and_oids_across_a_reopen() {
     assert_eq!(
         names(&before),
         [
+            "p_id_not_null",
             "p_pkey",
             "p_u_key",
             "t_b_check",
@@ -1918,7 +1921,13 @@ fn constraints_keep_their_rows_and_oids_across_a_reopen() {
     conn.execute("ALTER TABLE t2 DROP COLUMN a").unwrap();
     assert_eq!(
         names(&constraints(&conn)),
-        ["p_pkey", "p_u_key", "t_b_check", "t_b_fkey"]
+        [
+            "p_id_not_null",
+            "p_pkey",
+            "p_u_key",
+            "t_b_check",
+            "t_b_fkey"
+        ]
     );
     conn.inner().set_foreign_keys_enabled(true);
     let error = conn.execute("INSERT INTO t2 VALUES (7)").unwrap_err();
@@ -1943,13 +1952,11 @@ fn relations_constraints_and_policies_take_their_oids_from_one_counter(db: TempD
     let oids = oids_of(
         &conn,
         "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
-         UNION ALL SELECT oid FROM pg_constraint \
-         WHERE conrelid = 't'::regclass AND contype <> 'n' \
+         UNION ALL SELECT oid FROM pg_constraint WHERE conrelid = 't'::regclass \
          UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
     );
-    // t takes three oids: its own, its array type's and its row type's. The NOT NULL row of
-    // t.id is not stored and takes no counter oid.
-    assert_eq!(oids, [16384, 16387, 16388, 16389, 16390]);
+    // t takes three oids: its own, its array type's and its row type's.
+    assert_eq!(oids, [16384, 16387, 16388, 16389, 16390, 16391]);
     assert_eq!(
         oids_of(
             &conn,
