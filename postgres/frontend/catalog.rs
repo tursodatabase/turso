@@ -1844,7 +1844,8 @@ macro_rules! builtin_catalogs {
             // pg_index, pg_init_privs, pg_namespace, pg_parameter_acl,
             // pg_policy, pg_publication, pg_publication_namespace,
             // pg_publication_rel, pg_sequence, pg_statistic_ext,
-            // pg_subscription, pg_trigger, pg_type and pg_user_mapping.
+            // pg_subscription, pg_transform, pg_trigger, pg_type and
+            // pg_user_mapping.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1868,6 +1869,12 @@ macro_rules! builtin_catalogs {
             (PgStatisticExt::OID as i64, PgStatisticExt::NAME, RelationKind::Table, false),
             (PgTrigger::OID as i64, PgTrigger::NAME, RelationKind::Table, false),
             (PgUserMapping::OID as i64, PgUserMapping::NAME, RelationKind::Table, false),
+            (
+                turso_pg_catalog::PgTransform::OID as i64,
+                turso_pg_catalog::PgTransform::NAME,
+                RelationKind::Table,
+                false,
+            ),
             // register_catalog_modules registers these, which have no rows
             // and the number of columns of PostgreSQL.
             (3079, "pg_extension", RelationKind::Table, false),
@@ -1877,7 +1884,6 @@ macro_rules! builtin_catalogs {
             (3456, "pg_collation", RelationKind::Table, false),
             (12099, "pg_seclabels", RelationKind::View, false),
             (1213, "pg_tablespace", RelationKind::Table, true),
-            (3576, "pg_transform", RelationKind::Table, false),
             (2616, "pg_opclass", RelationKind::Table, false),
             (2753, "pg_opfamily", RelationKind::Table, false),
             (3601, "pg_ts_parser", RelationKind::Table, false),
@@ -4085,18 +4091,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
                 tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),
-        },
-    );
-
-    options = options.native_module(
-        "pg_transform",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable {
-            create_sql: "CREATE TABLE pg_transform (
-                oid INTEGER, trftype INTEGER, trflang INTEGER, trffromsql INTEGER,
-                trftosql INTEGER, tableoid INTEGER HIDDEN
-            )"
-            .to_string(),
         },
     );
 
