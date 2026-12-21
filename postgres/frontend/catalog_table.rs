@@ -147,6 +147,13 @@ pub(crate) fn overlay_columns(name: &str) -> Option<Vec<Column>> {
     Some(typed_columns(&typed_schema(catalog.name(), true)))
 }
 
+/// The `pg_class` oid and the name of each catalog of [`CATALOG_TABLES`].
+pub(crate) fn catalog_tables() -> impl Iterator<Item = (i64, &'static str)> {
+    CATALOG_TABLES
+        .iter()
+        .map(|catalog| (catalog.table_oid, catalog.name()))
+}
+
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
 pub(crate) fn is_catalog_table(name: &str) -> bool {
     CATALOG_TABLES

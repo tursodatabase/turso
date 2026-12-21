@@ -37,10 +37,7 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDatabase, PgDepend, PgDescription, PgEnum,
-    PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, PgType,
-};
+use turso_pg_catalog::{CatalogTable, PgClass, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -1611,20 +1608,8 @@ pub(crate) static BUILTIN_CATALOGS: LazyLock<Vec<(i64, &'static str, RelationKin
         let mut catalogs = SNAPSHOT_CATALOGS.to_vec();
         // catalog_table registers the virtual tables of these.
         catalogs.extend(
-            [
-                (PgAttrdef::OID, PgAttrdef::NAME),
-                (PgConstraint::OID, PgConstraint::NAME),
-                (PgDepend::OID, PgDepend::NAME),
-                (PgDescription::OID, PgDescription::NAME),
-                (PgEnum::OID, PgEnum::NAME),
-                (PgIndex::OID, PgIndex::NAME),
-                (PgInitPrivs::OID, PgInitPrivs::NAME),
-                (PgNamespace::OID, PgNamespace::NAME),
-                (PgPolicy::OID, PgPolicy::NAME),
-                (PgSequence::OID, PgSequence::NAME),
-                (PgType::OID, PgType::NAME),
-            ]
-            .map(|(oid, name)| (i64::from(oid), name, RelationKind::Table, false)),
+            crate::catalog_table::catalog_tables()
+                .map(|(oid, name)| (oid, name, RelationKind::Table, false)),
         );
         catalogs.extend(builtin_row_catalogs().map(|catalog| {
             let shared =
