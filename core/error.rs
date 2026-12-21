@@ -141,14 +141,6 @@ pub struct DialectError {
     pub hint: Option<String>,
 }
 
-/// A text that is not a label of an enum type. `type_name` is the name of
-/// the type without quotes.
-#[derive(Debug, Clone)]
-pub struct InvalidEnumLabel {
-    pub type_name: String,
-    pub label: String,
-}
-
 /// A DROP that was refused because other objects depend on what it drops.
 #[derive(Debug, Clone)]
 pub struct DependentObjects {
@@ -323,9 +315,6 @@ pub enum LimboError {
     ParseFloatError(#[from] std::num::ParseFloatError),
     #[error("Parse error: {0}")]
     InvalidDate(String),
-    /// A date or time field is out of range, such as `2024-02-30`.
-    #[error("Parse error: {0}")]
-    DatetimeFieldOverflow(String),
     #[error("Parse error: {0}")]
     InvalidTime(String),
     #[error("Modifier parsing error: {0}")]
@@ -365,17 +354,11 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
-    /// A text that is not a label of an enum type.
-    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
-    InvalidEnumLabel(Box<InvalidEnumLabel>),
     /// A number does not fit its type, such as a numeric with too many digits.
     #[error("{0}")]
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
-    /// An array has a bound that does not fit its 32-bit subscripts.
-    #[error("array {which} bound is too large: {bound}")]
-    ArrayBoundTooLarge { which: &'static str, bound: i64 },
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]
@@ -860,7 +843,6 @@ impl LimboError {
             | Self::ParseIntError(..)
             | Self::ParseFloatError(..)
             | Self::InvalidDate(..)
-            | Self::DatetimeFieldOverflow(..)
             | Self::InvalidTime(..)
             | Self::InvalidModifier(..)
             | Self::InvalidArgument(..)
@@ -876,10 +858,8 @@ impl LimboError {
             | Self::IntegerOverflow
             | Self::DivisionByZero
             | Self::InvalidTextRepresentation(..)
-            | Self::InvalidEnumLabel(..)
             | Self::NumberOutOfRange(..)
             | Self::TooBig
-            | Self::ArrayBoundTooLarge { .. }
             | Self::TableLocked
             | Self::ReadOnly
             | Self::Busy

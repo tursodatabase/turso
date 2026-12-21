@@ -1468,17 +1468,13 @@ fn translate_function_call_expr(
                 }
                 ScalarFunc::Char
                 | ScalarFunc::Printf
-                | ScalarFunc::GetByte
-                | ScalarFunc::SetByte
                 | ScalarFunc::TestUintEncode
                 | ScalarFunc::StringReverse
                 | ScalarFunc::Gcd
                 | ScalarFunc::Lcm
                 | ScalarFunc::Repeat
                 | ScalarFunc::Lpad
-                | ScalarFunc::Rpad
-                | ScalarFunc::BooleanToInt
-                | ScalarFunc::IntToBoolean => translate_call(program),
+                | ScalarFunc::Rpad => translate_call(program),
                 ScalarFunc::NextVal | ScalarFunc::SetVal => translate_sequence_function(
                     program,
                     args,

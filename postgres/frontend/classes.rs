@@ -1400,10 +1400,6 @@ impl Catalog for PostgresCatalog {
         Ok(())
     }
 
-    fn provides_enum_label_ids(&self) -> bool {
-        true
-    }
-
     fn emit_access(
         &self,
         program: &mut ProgramBuilder,

@@ -1017,8 +1017,6 @@ pub enum ScalarFunc {
     JulianDay,
     Hex,
     Unhex,
-    GetByte,
-    SetByte,
     ZeroBlob,
     LastInsertRowid,
     Replace,
@@ -1055,9 +1053,6 @@ pub enum ScalarFunc {
     Repeat,
     Lpad,
     Rpad,
-    // Built-in type support functions
-    BooleanToInt,
-    IntToBoolean,
     // Sequence functions
     NextVal,
     CurrVal,
@@ -1120,8 +1115,6 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::JulianDay => false,
             ScalarFunc::Hex => true,
             ScalarFunc::Unhex => true,
-            ScalarFunc::GetByte => true,
-            ScalarFunc::SetByte => true,
             ScalarFunc::ZeroBlob => true,
             ScalarFunc::LastInsertRowid => false,
             ScalarFunc::Replace => true,
@@ -1152,7 +1145,6 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::Rpad => true,
             #[cfg(feature = "test_helper")]
             ScalarFunc::TestNondetCounter => false,
-            ScalarFunc::BooleanToInt | ScalarFunc::IntToBoolean => true,
             ScalarFunc::NextVal
             | ScalarFunc::CurrVal
             | ScalarFunc::CurrValOfComputedName
@@ -1195,13 +1187,11 @@ impl ScalarFunc {
             | Self::Sign
             | Self::Subtype
             | Self::Unicode
-            | Self::GetByte
             | Self::ConnTxnId
             | Self::IsAutocommit
             | Self::SequenceWatermark
             | Self::Gcd
             | Self::Lcm
-            | Self::BooleanToInt
             | Self::NextVal
             | Self::CurrVal
             | Self::CurrValOfComputedName
@@ -1241,13 +1231,11 @@ impl ScalarFunc {
             | Self::Repeat
             | Self::Lpad
             | Self::Rpad
-            | Self::IntToBoolean
             | Self::TestUintEncode
             | Self::StatGet => ResultType::Declared(ReturnType::Text),
             Self::RandomBlob
             | Self::ZeroBlob
             | Self::Unhex
-            | Self::SetByte
             | Self::StatInit
             | Self::StatPush => ResultType::Declared(ReturnType::Blob),
         }
@@ -1315,8 +1303,6 @@ impl Display for ScalarFunc {
             Self::UnixEpoch => "unixepoch",
             Self::Hex => "hex",
             Self::Unhex => "unhex",
-            Self::GetByte => "get_byte",
-            Self::SetByte => "set_byte",
             Self::ZeroBlob => "zeroblob",
             Self::LastInsertRowid => "last_insert_rowid",
             Self::Replace => "replace",
@@ -1349,8 +1335,6 @@ impl Display for ScalarFunc {
             Self::Repeat => "repeat",
             Self::Lpad => "lpad",
             Self::Rpad => "rpad",
-            Self::BooleanToInt => "boolean_to_int",
-            Self::IntToBoolean => "int_to_boolean",
             Self::NextVal => "nextval",
             Self::CurrVal | Self::CurrValOfComputedName => "currval",
             Self::SetVal => "setval",
@@ -1442,10 +1426,9 @@ impl ScalarFunc {
             | Self::Nullif
             | Self::IfNull
             | Self::Likelihood
-            | Self::GetByte
             | Self::TimeDiff => &[2],
             // 3-arg
-            Self::Replace | Self::SetByte => &[3],
+            Self::Replace => &[3],
             // Multi-arity (one row per valid arity)
             Self::Like => &[2, 3],
             Self::Trim | Self::LTrim | Self::RTrim | Self::Round | Self::Unhex => &[1, 2],
@@ -1483,8 +1466,6 @@ impl ScalarFunc {
             Self::Gcd | Self::Lcm | Self::Repeat => &[2],
             Self::Lpad | Self::Rpad => &[2, 3],
             Self::TestUintEncode | Self::StringReverse => &[1],
-            // Built-in type functions
-            Self::BooleanToInt | Self::IntToBoolean => &[1],
             // Sequence functions
             Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],
@@ -1783,10 +1764,9 @@ pub enum ResultType {
     /// is not converted first and gives a real: `abs('3')` is 3.0.
     AbsOfTheFirstArgument,
     /// A number that is a real when an argument is a real, or when the first
-    /// argument is a text or blob (`round(t, 2)` of a text column `t`). SQLite
-    /// always returns a real, but PostgreSQL computes these exactly for an
-    /// exact argument (`round(0.25, 1)` and `mod(10, 4)`), so otherwise the
-    /// kind of number is not known.
+    /// argument is a text or blob (`round(t, 2)` of a text column `t`).
+    /// Otherwise the kind of number is not known. SQLite always returns a
+    /// real for these functions, so this rule says less than SQLite does.
     RealForARealArgument,
     /// A blob for a blob first argument, else text: `substr`.
     TextOrBlobLikeTheFirstArgument,

@@ -48,14 +48,6 @@ pub trait Catalog: Send + Sync {
         Err(statement.not_supported())
     }
 
-    /// Whether this catalog stores the labels of enum types and gives their
-    /// ids, as PostgreSQL gives each label the oid of its `pg_enum` row. When
-    /// it does, a label in a statement has no id, and the statement calls
-    /// [`Catalog::emit_enum_labels`] while it runs.
-    fn provides_enum_label_ids(&self) -> bool {
-        false
-    }
-
     /// Steps that read this catalog's own tables while a schema is loaded.
     /// The loader runs them after its own steps, at open and at reload.
     ///

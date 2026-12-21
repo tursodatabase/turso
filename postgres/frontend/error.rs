@@ -239,13 +239,6 @@ impl From<&LimboError> for ErrorReport {
             report.detail = Some(refusal.dependents.join("\n"));
             report.hint = Some(DROP_CASCADE_HINT.into());
         }
-        if let LimboError::InvalidEnumLabel(invalid) = error {
-            report.message = format!(
-                "invalid input value for enum {}: \"{}\"",
-                turso_pg_parser::quote_identifier(&invalid.type_name),
-                invalid.label
-            );
-        }
         // A qualifier that core calls a database is a schema in PostgreSQL.
         if let LimboError::UndefinedDatabase { name } = error {
             report.message = format!("schema \"{name}\" does not exist");
@@ -474,9 +467,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::ForeignKeyConstraint(_) => ERRCODE_FOREIGN_KEY_VIOLATION,
         // FIXME(pg-engine-errors): SQLSTATE chosen from the text. A typed boolean input error
         // replaces this.
-        LimboError::Constraint(msg) if msg.starts_with("invalid input for type boolean") => {
-            ERRCODE_INVALID_TEXT_REPRESENTATION
-        }
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
         // FIXME(pg-engine-errors): the next five variants get a SQLSTATE from their text. Typed
@@ -504,18 +494,16 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         // FIXME(pg-engine-errors): every planning error gets 42000. A typed error replaces this.
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
-        LimboError::InvalidTextRepresentation(_)
-        | LimboError::InvalidEnumLabel(_)
-        | LimboError::MalformedJson => ERRCODE_INVALID_TEXT_REPRESENTATION,
+        LimboError::InvalidTextRepresentation(_) | LimboError::MalformedJson => {
+            ERRCODE_INVALID_TEXT_REPRESENTATION
+        }
         LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
             ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
         }
         LimboError::TooBig => ERRCODE_STRING_DATA_RIGHT_TRUNCATION,
-        LimboError::ArrayBoundTooLarge { .. } => ERRCODE_PROGRAM_LIMIT_EXCEEDED,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => ERRCODE_INVALID_DATETIME_FORMAT,
-        LimboError::DatetimeFieldOverflow(_) => ERRCODE_DATETIME_FIELD_OVERFLOW,
         LimboError::InvalidArgument(_)
         | LimboError::ConversionError(_)
         | LimboError::InvalidFormatter(_) => ERRCODE_DATA_EXCEPTION,

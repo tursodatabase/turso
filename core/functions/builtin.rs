@@ -302,8 +302,6 @@ pub(crate) fn resolve_builtin_function_name(
         "julianday" => Ok(Some(Func::Scalar(ScalarFunc::JulianDay))),
         "hex" => Ok(Some(Func::Scalar(ScalarFunc::Hex))),
         "unhex" => Ok(Some(Func::Scalar(ScalarFunc::Unhex))),
-        "get_byte" => Ok(Some(Func::Scalar(ScalarFunc::GetByte))),
-        "set_byte" => Ok(Some(Func::Scalar(ScalarFunc::SetByte))),
         "zeroblob" => Ok(Some(Func::Scalar(ScalarFunc::ZeroBlob))),
         "soundex" => Ok(Some(Func::Scalar(ScalarFunc::Soundex))),
         "table_columns_json_array" => Ok(Some(Func::Scalar(ScalarFunc::TableColumnsJsonArray))),
@@ -375,9 +373,6 @@ pub(crate) fn resolve_builtin_function_name(
         "repeat" => Ok(Some(Func::Scalar(ScalarFunc::Repeat))),
         "lpad" => Ok(Some(Func::Scalar(ScalarFunc::Lpad))),
         "rpad" => Ok(Some(Func::Scalar(ScalarFunc::Rpad))),
-        // Built-in type support functions
-        "boolean_to_int" => Ok(Some(Func::Scalar(ScalarFunc::BooleanToInt))),
-        "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
         // Sequence functions
         "nextval" => Ok(Some(Func::Scalar(ScalarFunc::NextVal))),
         "currval" => Ok(Some(Func::Scalar(ScalarFunc::CurrVal))),
@@ -590,10 +585,6 @@ pub fn call_builtin_scalar(
                 .get_value()
                 .exec_unhex(ignored_chars.map(|x| x.get_value())))
         }
-        ScalarFunc::GetByte => args[0].get_value().exec_get_byte(args[1].get_value()),
-        ScalarFunc::SetByte => args[0]
-            .get_value()
-            .exec_set_byte(args[1].get_value(), args[2].get_value()),
         ScalarFunc::Random => Ok(Value::from_i64(context.io.generate_random_number())),
         #[cfg(feature = "test_helper")]
         ScalarFunc::TestNondetCounter => Ok(Value::from_i64(
@@ -999,53 +990,7 @@ pub fn call_builtin_scalar(
             };
             exec_rpad(args[0].get_value(), args[1].get_value(), fill)
         }
-        ScalarFunc::BooleanToInt => {
-            check_arg_count(args, 1)?;
-            exec_boolean_to_int(args[0].get_value())
-        }
-        ScalarFunc::IntToBoolean => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                Value::Numeric(Numeric::Integer(0)) => Value::build_text("false".to_string()),
-                _ => Value::build_text("true".to_string()),
-            })
-        }
     }
-}
-
-/// The stored form of a boolean: 1 or 0 for an integer or a text that is a
-/// boolean, and an error for another value.
-fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
-    Ok(match value {
-        Value::Null => Value::Null,
-        Value::Numeric(Numeric::Integer(i)) => match *i {
-            0 => Value::from_i64(0),
-            1 => Value::from_i64(1),
-            _ => {
-                return Err(LimboError::Constraint(format!(
-                    "invalid input for type boolean: \"{i}\""
-                )));
-            }
-        },
-        Value::Text(t) => {
-            let v = &t.value;
-            match v.to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "on" | "1" => Value::from_i64(1),
-                "false" | "f" | "no" | "off" | "0" => Value::from_i64(0),
-                _ => {
-                    return Err(LimboError::Constraint(format!(
-                        "invalid input for type boolean: \"{v}\""
-                    )));
-                }
-            }
-        }
-        other => {
-            return Err(LimboError::Constraint(format!(
-                "invalid input for type boolean: \"{other}\""
-            )));
-        }
-    })
 }
 
 /// LIKE with an operand that is not TEXT: both are converted to TEXT first.
