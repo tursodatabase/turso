@@ -467,8 +467,8 @@ impl Dialect for PostgresDialect {
     ) -> Option<String> {
         // The translator gives a column no name only when this chain ends in
         // a scalar subquery with a `*` target (`ColumnName::OfStarSubquery`).
-        // It writes a subscript as a call of array_element or array_slice on
-        // the array.
+        // `expr` is bound, so the typer replaced each cast, COLLATE, CASE,
+        // parenthesis and subscript with a typed node.
         let name_from =
             |expr: &ast::Expr| self.result_column_name_from_subquery(expr, first_column_name);
         match expr {
@@ -494,18 +494,6 @@ impl Dialect for PostgresDialect {
                 query_type: ast::SubqueryType::RowValue { .. },
                 ..
             } => first_column_name(*subquery_id),
-            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => name_from(expr),
-            ast::Expr::Case {
-                else_expr: Some(else_expr),
-                ..
-            } => name_from(else_expr),
-            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => name_from(&exprs[0]),
-            ast::Expr::FunctionCall { name, args, .. }
-                if name.as_str().eq_ignore_ascii_case("array_element")
-                    || name.as_str().eq_ignore_ascii_case("array_slice") =>
-            {
-                name_from(args.first()?)
-            }
             _ => None,
         }
     }
