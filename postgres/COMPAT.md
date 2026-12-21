@@ -107,12 +107,12 @@ always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `tableoid`. The stored table has the name, the columns and the indexes of
 PostgreSQL's `pg_class`, and it holds the rows of the user relations. A read
 adds built-in rows from the running binary. The binary has the 415 rows of a
-new PostgreSQL 18 database, and a read shows the 54 rows of the relations
+new PostgreSQL 18 database, and a read shows the 56 rows of the relations
 that tursopg serves: the implemented catalogs and views, and the catalogs
 that are present but always empty. The other rows are hidden: the indexes of
 the catalogs, the relations of `pg_toast` and `information_schema`, and the
 catalogs and views that tursopg does not have, such as `pg_stat_activity`.
-`pg_publication` and `pg_subscription` are hidden too, because they lack
+`pg_subscription` is hidden too, because it lacks
 columns of PostgreSQL. DDL updates the stored rows in the same
 transaction, and schema loading rejects missing or orphaned user identities.
 `relnatts`, `relchecks` and `relhasindex` are stored: ADD COLUMN, DROP COLUMN
@@ -134,6 +134,8 @@ No statement writes the catalog.
 `pg_parameter_acl` is a stored table with no rows: `GRANT ... ON PARAMETER`,
 which writes it in PostgreSQL, is not supported. `pg_class` lists it as a shared
 catalog. `paracl` has the type `text`, where PostgreSQL has `aclitem[]`.
+`pg_publication` is a stored table with no rows and the columns of PostgreSQL 18:
+`CREATE PUBLICATION`, which writes it in PostgreSQL, is not supported.
 `pg_index` is a stored table with one row for each index. It also shows the
 rows of the indexes of PostgreSQL's system catalogs, which come from the
 running binary. `indkey` and `indoption` hold the columns of the index and

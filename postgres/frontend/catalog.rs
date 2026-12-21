@@ -40,7 +40,7 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex,
-    PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgSequence, PgType,
+    PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgSequence, PgType,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1839,7 +1839,7 @@ macro_rules! builtin_catalogs {
             // catalog_table registers the virtual tables for pg_attrdef,
             // pg_class, pg_constraint, pg_depend, pg_description, pg_enum,
             // pg_index, pg_init_privs, pg_namespace, pg_parameter_acl,
-            // pg_policy, pg_sequence and pg_type.
+            // pg_policy, pg_publication, pg_sequence and pg_type.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1853,9 +1853,10 @@ macro_rules! builtin_catalogs {
             (PgParameterAcl::OID as i64, PgParameterAcl::NAME, RelationKind::Table, true),
             (PgPolicy::OID as i64, PgPolicy::NAME, RelationKind::Table, false),
             (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
+            (PgPublication::OID as i64, PgPublication::NAME, RelationKind::Table, false),
             // register_catalog_modules registers these, which have no rows
-            // and the number of columns of PostgreSQL. pg_publication and
-            // pg_subscription are not here: they lack columns of PostgreSQL.
+            // and the number of columns of PostgreSQL. pg_subscription is
+            // not here: it lacks columns of PostgreSQL.
             (3079, "pg_extension", RelationKind::Table, false),
             (2620, "pg_trigger", RelationKind::Table, false),
             (3381, "pg_statistic_ext", RelationKind::Table, false),
@@ -4057,11 +4058,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             )"
             .to_string(),
         },
-    );
-    options = options.native_module(
-        "pg_publication",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication (oid INTEGER, pubname name, pubowner INTEGER, puballtables INTEGER, pubinsert INTEGER, pubupdate INTEGER, pubdelete INTEGER, pubtruncate INTEGER, pubviaroot INTEGER, pubgencols \"char\", tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_publication_namespace",
@@ -6580,7 +6576,6 @@ mod tests {
             "pg_foreign_table",
             "pg_partitioned_table",
             "pg_collation",
-            "pg_publication",
             "pg_publication_namespace",
             "pg_publication_rel",
         ];

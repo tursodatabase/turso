@@ -1870,6 +1870,27 @@ test pg-collation-has-the-locale-column-of-postgresql-18 {
 }
 expect {}
 
+test pg-publication-has-the-columns-of-postgresql {
+    SET search_path TO '';
+    SELECT oid, pubname, pubgencols, tableoid FROM pg_catalog.pg_publication;
+    SELECT attname, atttypid::pg_catalog.regtype, attnotnull
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = 'pg_catalog.pg_publication'::pg_catalog.regclass AND attnum > 0
+    ORDER BY attnum;
+}
+expect {
+    oid|oid|t
+    pubname|name|t
+    pubowner|oid|t
+    puballtables|boolean|t
+    pubinsert|boolean|t
+    pubupdate|boolean|t
+    pubdelete|boolean|t
+    pubtruncate|boolean|t
+    pubviaroot|boolean|t
+    pubgencols|"char"|t
+}
+
 test pg-publication-rel-tableoid-is-selectable {
     SET search_path TO '';
     SELECT tableoid, oid, prpubid, prrelid,
