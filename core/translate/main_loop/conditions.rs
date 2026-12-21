@@ -133,6 +133,13 @@ pub(super) fn place_terms<'a>(
 /// order of emission, where a term that reads its result is evaluated. A
 /// subquery that the non-outer terms do not read runs in its first possible
 /// loop, so that the result list and other expressions can read it.
+///
+/// The unmatched-rows pass of a RIGHT or FULL JOIN enters the row body at the
+/// right table's loop and skips the loops before it. A subquery that the ON
+/// term of a later join reads must run with that term, so that the pass runs
+/// it again with the left tables set to NULL. Thus, in such a query, the terms
+/// of both passes place the subquery, and a subquery in a seek key runs in the
+/// loop just before the seek.
 fn place_correlated_subquery(
     subquery: &NonFromClauseSubquery,
     predicates: &[WhereTerm],
@@ -148,13 +155,21 @@ fn place_correlated_subquery(
         return Ok(None);
     }
     let first_loop = subquery.get_eval_at(join_order, Some(table_references))?;
+    let has_right_or_full_join = table_references.has_right_or_full_join();
     let mut read_by_non_outer_term = false;
     let mut places = Vec::new();
-    for term in predicates.iter().filter(|term| {
-        !term.consumed && expr_references_subquery_id(&term.expr, subquery.internal_id)
-    }) {
+    for term in predicates
+        .iter()
+        .filter(|term| expr_references_subquery_id(&term.expr, subquery.internal_id))
+    {
         let from_outer_join = term.origin.is_outer_join();
-        read_by_non_outer_term |= !from_outer_join;
+        // A consumed term is not evaluated. If it became a seek key, the
+        // access method of its table reads the subquery (see below).
+        if term.consumed {
+            read_by_non_outer_term |= has_right_or_full_join;
+            continue;
+        }
+        read_by_non_outer_term |= has_right_or_full_join || !from_outer_join;
         if let Ok(EvalAt::Loop(join_index)) = determine_where_to_eval_term(
             term,
             join_order,
@@ -168,13 +183,54 @@ fn place_correlated_subquery(
             });
         }
     }
-    if let (false, EvalAt::Loop(join_index)) = (read_by_non_outer_term, first_loop) {
+    if let (true, EvalAt::Loop(first_join_index)) = (has_right_or_full_join, first_loop) {
+        // The access method reads the subquery when the loop of its table
+        // starts, so the subquery runs in the loop just before.
+        if let Some(seek_loop) = join_order.iter().position(|member| {
+            operation_reads_subquery(
+                &table_references.joined_tables()[member.original_idx].op,
+                subquery,
+            )
+        }) {
+            places.push(SubqueryLoop {
+                join_index: seek_loop.saturating_sub(1).max(first_join_index),
+                from_outer_join: false,
+            });
+        }
+    }
+    if let (true, EvalAt::Loop(join_index)) = (
+        !read_by_non_outer_term || (has_right_or_full_join && places.is_empty()),
+        first_loop,
+    ) {
+        // A consumed term that is not a seek key, such as a term that is
+        // always true, reads nothing. Its subquery runs in its first loop.
         places.push(SubqueryLoop {
             join_index,
             from_outer_join: false,
         });
     }
     Ok(places.into_iter().min_by_key(SubqueryLoop::emit_order))
+}
+
+/// Whether the access method `operation` reads the result of `subquery` when
+/// the loop of its table starts, for example in a seek key.
+fn operation_reads_subquery(operation: &Operation, subquery: &NonFromClauseSubquery) -> bool {
+    let reads_expr = |expr: &Expr| expr_references_subquery_id(expr, subquery.internal_id);
+    let reads_source = |source: &InSeekSource| match source {
+        InSeekSource::LiteralList { values, .. } => values.iter().any(reads_expr),
+        // An IN search stores only the result cursor of its subquery.
+        InSeekSource::Subquery { cursor_id } => matches!(
+            &subquery.query_type,
+            SubqueryType::In { cursor_id: subquery_cursor, .. } if subquery_cursor == cursor_id
+        ),
+    };
+    operation
+        .loop_start_inputs()
+        .into_iter()
+        .any(|input| match input {
+            LoopStartInput::Expr(expr) => reads_expr(expr),
+            LoopStartInput::InSource(source) => reads_source(source),
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

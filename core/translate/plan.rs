@@ -3514,6 +3514,11 @@ impl Operation {
 
     /// The values that this access method reads when the loop of its table
     /// starts, for example the keys of a seek.
+    pub(super) fn loop_start_inputs(&self) -> Vec<LoopStartInput<&ast::Expr, &InSeekSource>> {
+        loop_start_inputs!(self, &SeekDef)
+    }
+
+    /// The values of [Operation::loop_start_inputs], in a form that can change them.
     pub(super) fn loop_start_inputs_mut(
         &mut self,
     ) -> Vec<LoopStartInput<&mut ast::Expr, &mut InSeekSource>> {

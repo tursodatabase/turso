@@ -1,0 +1,214 @@
+@database :memory:
+
+# The loop for the unmatched rows of a RIGHT or FULL JOIN enters the row body
+# with the tables on the left set to NULL. A subquery in the ON clause of a
+# later LEFT JOIN that reads such a table must run again for these rows.
+
+test right-join-later-on-in-subquery-left-table-empty {
+    CREATE TABLE l1(x);
+    CREATE TABLE r1(x);
+    CREATE TABLE n1(x);
+    INSERT INTO r1 VALUES (1);
+    INSERT INTO n1 VALUES (1);
+    SELECT * FROM l1 RIGHT JOIN r1 ON 0 LEFT JOIN n1 ON 1 IN (SELECT l1.x FROM n1 AS b);
+}
+expect {
+    |1|
+}
+
+test right-join-later-on-exists-subquery {
+    CREATE TABLE l2(x);
+    CREATE TABLE r2(x);
+    CREATE TABLE n2(x);
+    INSERT INTO l2 VALUES (2);
+    INSERT INTO r2 VALUES (1);
+    INSERT INTO n2 VALUES (1);
+    SELECT * FROM l2 RIGHT JOIN r2 ON 0 LEFT JOIN n2 ON EXISTS (SELECT 1 FROM n2 AS b WHERE l2.x IS NULL);
+}
+expect {
+    |1|1
+}
+
+test right-join-later-on-exists-subquery-left-table-empty {
+    CREATE TABLE l3(x);
+    CREATE TABLE r3(x);
+    CREATE TABLE n3(x);
+    INSERT INTO r3 VALUES (1);
+    INSERT INTO n3 VALUES (1);
+    SELECT * FROM l3 RIGHT JOIN r3 ON 0 LEFT JOIN n3 ON EXISTS (SELECT 1 FROM n3 AS b WHERE l3.x IS NULL);
+}
+expect {
+    |1|1
+}
+
+test full-join-later-on-scalar-subquery {
+    CREATE TABLE l4(x);
+    CREATE TABLE r4(x);
+    CREATE TABLE n4(x);
+    INSERT INTO l4 VALUES (2);
+    INSERT INTO r4 VALUES (1);
+    INSERT INTO n4 VALUES (1);
+    SELECT * FROM l4 FULL JOIN r4 ON 0 LEFT JOIN n4 ON (SELECT l4.x) IS NULL
+    ORDER BY 1, 2;
+}
+expect {
+    |1|1
+    2||
+}
+
+test right-join-subquery-in-on-clause-two-joins-later {
+    CREATE TABLE l5(x);
+    CREATE TABLE r5(x);
+    CREATE TABLE m5(x);
+    CREATE TABLE n5(x);
+    INSERT INTO l5 VALUES (2);
+    INSERT INTO r5 VALUES (1);
+    INSERT INTO m5 VALUES (1);
+    INSERT INTO n5 VALUES (1);
+    SELECT * FROM l5 RIGHT JOIN r5 ON 0 LEFT JOIN m5 ON 1
+    LEFT JOIN n5 ON EXISTS (SELECT 1 FROM n5 AS b WHERE l5.x IS NULL);
+}
+expect {
+    |1|1|1
+}
+
+# The second RIGHT JOIN sets r6 to NULL too, so the subquery that reads r6
+# must run again in its unmatched-rows loop.
+test second-right-join-later-on-subquery-reads-first-right-table {
+    CREATE TABLE l6(x);
+    CREATE TABLE r6(x);
+    CREATE TABLE s6(x);
+    CREATE TABLE n6(x);
+    INSERT INTO l6 VALUES (2);
+    INSERT INTO r6 VALUES (1);
+    INSERT INTO s6 VALUES (5);
+    INSERT INTO n6 VALUES (1);
+    SELECT * FROM l6 RIGHT JOIN r6 ON 0 RIGHT JOIN s6 ON 0
+    LEFT JOIN n6 ON EXISTS (SELECT 1 FROM n6 AS b WHERE r6.x IS NULL);
+}
+expect {
+    ||5|1
+}
+
+# Without a RIGHT JOIN the subquery can run in the loop of the table it reads.
+test left-join-on-subquery-reads-earlier-table {
+    CREATE TABLE l7(x);
+    CREATE TABLE n7(x);
+    INSERT INTO l7 VALUES (1), (2);
+    INSERT INTO n7 VALUES (1);
+    SELECT * FROM l7 LEFT JOIN n7 ON EXISTS (SELECT 1 FROM n7 AS b WHERE b.x = l7.x)
+    ORDER BY 1;
+}
+expect {
+    1|1
+    2|
+}
+
+# A later ON term can become the seek key of its table. The subquery must then
+# run in the row body before the seek, so that the unmatched-rows loop runs it
+# again. Here the seek uses an automatic index.
+test right-join-later-on-subquery-in-automatic-index-seek-key {
+    CREATE TABLE l8(x);
+    CREATE TABLE r8(x);
+    CREATE TABLE n8(x);
+    INSERT INTO l8 VALUES (2);
+    INSERT INTO r8 VALUES (1);
+    INSERT INTO n8 VALUES (1);
+    SELECT * FROM l8 RIGHT JOIN r8 ON 0 LEFT JOIN n8 ON n8.x = (SELECT coalesce(l8.x, 1));
+}
+expect {
+    |1|1
+}
+
+test right-join-later-on-subquery-in-index-seek-key {
+    CREATE TABLE l9(x);
+    CREATE TABLE r9(x);
+    CREATE TABLE n9(x);
+    CREATE INDEX n9x ON n9(x);
+    INSERT INTO l9 VALUES (2);
+    INSERT INTO r9 VALUES (1);
+    INSERT INTO n9 VALUES (1);
+    SELECT * FROM l9 RIGHT JOIN r9 ON 0 LEFT JOIN n9 ON n9.x = (SELECT 1 WHERE l9.x IS NULL);
+}
+expect {
+    |1|1
+}
+
+test right-join-later-on-subquery-in-rowid-seek-key {
+    CREATE TABLE l10(x);
+    CREATE TABLE r10(x);
+    CREATE TABLE n10(x);
+    INSERT INTO l10 VALUES (2);
+    INSERT INTO r10 VALUES (1);
+    INSERT INTO n10 VALUES (1);
+    SELECT * FROM l10 RIGHT JOIN r10 ON 0 LEFT JOIN n10 ON n10.rowid = (SELECT coalesce(l10.x, 1));
+}
+expect {
+    |1|1
+}
+
+test right-join-later-on-subquery-in-multi-index-or-seek-key {
+    CREATE TABLE l20(x);
+    CREATE TABLE r20(x);
+    CREATE TABLE n20(a, b);
+    CREATE INDEX n20a ON n20(a);
+    CREATE INDEX n20b ON n20(b);
+    INSERT INTO l20 VALUES (2);
+    INSERT INTO r20 VALUES (1);
+    INSERT INTO n20 VALUES (1, 9), (9, 2);
+    SELECT * FROM l20 RIGHT JOIN r20 ON 0
+    LEFT JOIN n20 ON n20.a = (SELECT coalesce(l20.x, 1)) OR n20.b = (SELECT coalesce(l20.x, 1) + 1)
+    ORDER BY 3;
+}
+expect {
+    |1|1|9
+    |1|9|2
+}
+
+test right-join-later-inner-join-subquery-in-seek-key {
+    CREATE TABLE l11(x);
+    CREATE TABLE r11(x);
+    CREATE TABLE n11(x);
+    INSERT INTO l11 VALUES (2);
+    INSERT INTO r11 VALUES (1), (2), (3);
+    INSERT INTO n11 VALUES (1), (2);
+    SELECT * FROM l11 RIGHT JOIN r11 ON l11.x = r11.x
+    JOIN n11 ON n11.x = coalesce((SELECT l11.x), 1)
+    ORDER BY 1, 2;
+}
+expect {
+    |1|1
+    |3|1
+    2|2|2
+}
+
+test right-join-where-subquery-in-seek-key {
+    CREATE TABLE l12(x);
+    CREATE TABLE r12(x);
+    CREATE TABLE n12(x);
+    INSERT INTO l12 VALUES (2);
+    INSERT INTO r12 VALUES (1), (2), (3);
+    INSERT INTO n12 VALUES (1), (2);
+    SELECT * FROM l12 RIGHT JOIN r12 ON l12.x = r12.x, n12
+    WHERE n12.x = (SELECT coalesce(l12.x, 1))
+    ORDER BY 1, 2;
+}
+expect {
+    |1|1
+    |3|1
+    2|2|2
+}
+
+# A term that is always true is consumed but is no seek key.
+test right-join-later-on-always-true-term-with-subquery {
+    CREATE TABLE l13(x);
+    CREATE TABLE r13(x);
+    CREATE TABLE n13(x);
+    INSERT INTO l13 VALUES (2);
+    INSERT INTO r13 VALUES (1);
+    INSERT INTO n13 VALUES (1);
+    SELECT * FROM l13 RIGHT JOIN r13 ON 0 LEFT JOIN n13 ON 1 OR (SELECT l13.x);
+}
+expect {
+    |1|1
+}
