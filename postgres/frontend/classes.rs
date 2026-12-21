@@ -1455,7 +1455,8 @@ impl Catalog for PostgresCatalog {
     }
 }
 
-/// Fails with 42P16 when a new column has a pseudo-type, as `CheckAttributeType` does.
+/// Fails with 42P16 when a new column has a pseudo-type, as `CheckAttributeType` does, and
+/// with 0A000 when tursopg cannot read or write values of its type.
 fn check_column_types<'a>(
     schema: &Schema,
     columns: impl IntoIterator<Item = &'a turso_core::schema::Column>,

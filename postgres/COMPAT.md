@@ -335,10 +335,12 @@ schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
 that none has. A primary key of one smallint, integer or bigint column is the
 rowid of its table and has no index of its own. A column has the built-in
 type of PostgreSQL that CREATE TABLE gives it, with its type modifier, such as
-`varchar(n)`, `numeric(p,s)`, `timestamp(p)` or `bit(n)`. A type whose input
-function tursopg does not have, such as xml, tsvector, tsquery, jsonpath and
-the range types, can be the type of a column, but a value of it fails with
-0A000. A name of no type fails with 42704.
+`varchar(n)`, `numeric(p,s)`, `timestamp(p)` or `bit(n)`. CREATE TABLE,
+CREATE TABLE AS, ADD COLUMN and CREATE DOMAIN refuse with 0A000 a type whose
+input or output function tursopg does not have, such as xml, tsvector, tsquery,
+jsonpath, the range and multirange types and the row types of the catalog
+tables, and an array of such a type, because a column of it could hold only
+NULL. PostgreSQL accepts these columns. A name of no type fails with 42704.
 
 The INPUT functions of float4 and float8 read text for
 casts, typed parameters, literal checks, `pg_input_is_valid` and
@@ -418,11 +420,11 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | Multiranges | ❌ Not supported | |
 | NULLs in Array | ✅ Supported | `ARRAY[1, NULL, 3]` round-trips |
 | Phrase search | ❌ Not supported | A value of tsvector or tsquery fails with 0A000; no full-text search |
-| Range types | ❌ Not supported | A column can have a range type, but a value of it, and the operators and functions of ranges, fail with 0A000 |
+| Range types | ❌ Not supported | A column of a range type, a value of it, and the operators and functions of ranges fail with 0A000 |
 | smallserial type | ✅ Supported | serial2/serial4/serial8 aliases too; serial implies NOT NULL + implicit sequence, not PRIMARY KEY |
 | Type modifier support | 🟡 Partial | varchar(n) and char(n) lengths enforced (22001 "value too long for type character varying(n)"), char(n) padded with spaces; numeric(p,s) scale applied; a cast to varchar(n), char(n) and numeric(p,s) cuts, pads or rounds as PostgreSQL does; a modifier on a type that takes none (`int4(3)`, `text(5)`, `date(2)`, `"char"(2)`), in a column, a cast or `CREATE DOMAIN`, fails with 42601 as in PostgreSQL, which `typmodin` of `pg_type` decides; an array such as `text(3)[]` is decided by the row of its array (`_text`), and the message names `text[]`; the modifier of another type, such as `timestamp(0)`, `interval(3)` or `bit(8)`, is applied as in PostgreSQL; a modifier on an enum or a domain fails with 42601, as in PostgreSQL |
 | UUIDv7 | 🟡 Partial | `uuidv7()` works; no conformance test covers it yet |
-| XML data type | ❌ Not supported | A column can have the type xml, but an xml value and the XML functions fail with 0A000 |
+| XML data type | ❌ Not supported | A column of type xml, an xml value and the XML functions fail with 0A000 |
 
 ## Indexing & Constraints
 
@@ -535,7 +537,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | Distributed checkpointing | ❌ Not supported | |
 | Foreign keys marked as NOT VALID | ❌ Not supported | NOT VALID rejected on every constraint; so are MATCH FULL/PARTIAL and ON DELETE SET NULL/DEFAULT (columns) |
 | Frozen page map | ❌ Not supported | |
-| Full text search | ❌ Not supported | A value of tsvector or tsquery fails with 0A000 |
+| Full text search | ❌ Not supported | A column or a value of tsvector or tsquery fails with 0A000 |
 | Hash aggregation can use disk | ❌ Not supported | |
 | Hashing support for DISTINCT/UNION/INTERSECT/EXCEPT | ❌ Not supported | |
 | Hashing support for FULL OUTER JOIN, LEFT OUTER JOIN and RIGHT OUTER JOIN | ❌ Not supported | |

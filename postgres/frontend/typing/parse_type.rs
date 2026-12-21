@@ -8,8 +8,9 @@ use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    existing_type_row, format_type_be, get_array_type, get_element_type, get_typtype, BITOID,
-    INT8OID, NUMERICOID, TYPTYPE_PSEUDO, UNKNOWNOID,
+    existing_type_row, format_type_be, get_array_type, get_element_type, get_multirange_range,
+    get_range_subtype, get_typtype, BITOID, INT8OID, NUMERICOID, TYPTYPE_DOMAIN,
+    TYPTYPE_MULTIRANGE, TYPTYPE_PSEUDO, TYPTYPE_RANGE, UNKNOWNOID,
 };
 use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::{pg_strtoint64, INVALID_OID};
@@ -139,6 +140,7 @@ impl TyperState {
     }
 
     /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
+    /// Also refuses a type that tursopg cannot read or write, see [Self::check_type_is_ported].
     pub(crate) fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
         if get_typtype(self, typid)? == TYPTYPE_PSEUDO {
             return Err(Report::new(
@@ -149,6 +151,49 @@ impl TyperState {
                 ),
             )
             .into());
+        }
+        self.check_type_is_ported(typid, |name| {
+            format!("column \"{column}\" has unsupported type {name}")
+        })
+    }
+
+    /// Fails with 0A000 and the message `message(type name)` when tursopg has no port of the
+    /// input or output function of `typid`, or of a type that `typid` holds: the element type
+    /// of an array, the base type of a domain, the subtype of a range or the range of a
+    /// multirange.
+    /// Example: `CREATE TABLE t (a xml[])` fails, because xml_in has no port.
+    // FIXME(pg-ports): PostgreSQL has no such rule. This is a tursopg convenience that fails
+    // closed: a column of such a type could hold only NULL or an empty array, and the first
+    // other value would fail with "function xml_in is not supported". The check makes the
+    // error come at CREATE TABLE instead. Remove this check when every input and output
+    // function in pg_type has a port.
+    pub(crate) fn check_type_is_ported(
+        &self,
+        typid: Oid,
+        message: impl FnOnce(String) -> String,
+    ) -> Result<()> {
+        let mut inner = typid;
+        while oid_is_valid(inner) {
+            let row = existing_type_row(self, inner)?;
+            for (function, verb) in [(row.typinput, "reads"), (row.typoutput, "writes")] {
+                if self.env.has_implementation(function) {
+                    continue;
+                }
+                let procform = self.proc_row(function)?;
+                return Err(Report::unsupported(message(format_type_be(self, typid)?))
+                    .detail(format!(
+                        "The function {}, which {verb} values of type {}, is not supported.",
+                        procform.proname,
+                        format_type_be(self, inner)?
+                    ))
+                    .into());
+            }
+            inner = match row.typtype {
+                TYPTYPE_DOMAIN => row.typbasetype,
+                TYPTYPE_RANGE => get_range_subtype(self, inner)?,
+                TYPTYPE_MULTIRANGE => get_multirange_range(self, inner)?,
+                _ => get_element_type(self, inner)?,
+            };
         }
         Ok(())
     }

@@ -1335,6 +1335,12 @@ fn emit_create_domain(
             None,
         ));
     }
+    state
+        .typer()
+        .typer()
+        .check_type_is_ported(base_oid, |name| {
+            format!("domain \"{domain_name}\" has unsupported base type {name}")
+        })?;
     if collate {
         // FIXME(pg-domains): PostgreSQL accepts `CREATE DOMAIN d AS text COLLATE "C"`. This
         // frontend fails with 0A000, because the domain's typcollation, which the typer reads,

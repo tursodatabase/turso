@@ -3,16 +3,15 @@
 # the order of a row type. So no search on an index exists for the term, and
 # the statement reads each row and runs the operator of the term.
 # PostgreSQL 18 gave every expected result.
+# tursopg refuses the column, because it has no port of record_in, the input
+# function of pg_am.
 
 @database :memory:
 
-setup t {
+@compat-gap "type:pg_am"
+test a-term-with-an-operator-of-the-btree-family-of-arrays {
     CREATE TABLE t (id int, ams pg_am[]);
     INSERT INTO t VALUES (1, '{}'), (2, NULL);
-}
-
-@setup t
-test a-term-with-an-operator-of-the-btree-family-of-arrays {
     SELECT 'eq', id FROM t WHERE ams = ams;
     SELECT 'eq to a constant', id FROM t WHERE ams = '{}';
     SELECT 'a constant eq', id FROM t WHERE '{}' = ams;
@@ -31,9 +30,15 @@ expect {
     in|1
     eq of an expression|1
 }
+@sqlstate 0A000
+expect @tursopg error {
+    column "ams" has unsupported type pg_am\[\]
+}
 
-@setup t
+@compat-gap "type:pg_am"
 test a-term-with-an-operator-that-is-in-no-btree-family {
+    CREATE TABLE t (id int, ams pg_am[]);
+    INSERT INTO t VALUES (1, '{}'), (2, NULL);
     SELECT 'overlap', id FROM t WHERE ams && ams;
     SELECT 'contains', id FROM t WHERE ams @> ams;
     SELECT 'ne', id FROM t WHERE ams <> ams;
@@ -44,13 +49,23 @@ expect {
     not distinct|1
     not distinct|2
 }
+@sqlstate 0A000
+expect @tursopg error {
+    column "ams" has unsupported type pg_am\[\]
+}
 
-@setup t
+@compat-gap "type:pg_am"
 test a-join-term {
+    CREATE TABLE t (id int, ams pg_am[]);
+    INSERT INTO t VALUES (1, '{}'), (2, NULL);
     SELECT x.id, y.id FROM t x JOIN t y ON x.ams = y.ams;
     SELECT count(*) FROM t x JOIN t y ON x.ams && y.ams;
 }
 expect {
     1|1
     0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "ams" has unsupported type pg_am\[\]
 }
