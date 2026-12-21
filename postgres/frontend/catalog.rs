@@ -2825,11 +2825,32 @@ fn simple_attribute_row(
         Value::from_i64(0),
         Value::from_i64(0),
         Value::Null,
-        Value::Null,
+        // pg_dump compares attacl with the row of the column in
+        // pg_init_privs, and writes a REVOKE when they differ.
+        builtin_column_acl(oid, position).map_or(Value::Null, Value::build_text),
         Value::Null,
         Value::Null,
         Value::Null,
     ]
+}
+
+/// The `attacl` that PostgreSQL gives the column at `position` of the
+/// built-in catalog `oid` at initdb, as text. None for a column without one.
+fn builtin_column_acl(oid: i64, position: usize) -> Option<String> {
+    let key = (oid, PG_CLASS_OID, position as i64 + 1);
+    let privs = &turso_pg_catalog::PG_INIT_PRIVS;
+    let found = privs
+        .binary_search_by_key(&key, |row| {
+            (
+                i64::from(row.objoid),
+                i64::from(row.classoid),
+                i64::from(row.objsubid),
+            )
+        })
+        .ok()?;
+    let mut acl = String::new();
+    turso_pg_catalog::push_array(privs[found].initprivs, &mut acl);
+    Some(acl)
 }
 
 /// The type modifier of a column, which is -1 when the type has none.

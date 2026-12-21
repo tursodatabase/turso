@@ -3616,6 +3616,8 @@ expect {
 # and a row in pg_class. No statement writes it, so it has no rows. The
 # test leaves out subskiplsn, which is pg_lsn in PostgreSQL and text in the
 # stored table.
+# pg_dump compares attacl of each column with its row in pg_init_privs:
+# each column but subconninfo has the privilege that initdb gives PUBLIC.
 test pg-subscription-has-the-columns-of-postgres {
     SELECT oid, subname, subfailover FROM pg_subscription;
     SELECT count(*) FROM pg_catalog.pg_subscription WHERE subfailover;
@@ -3625,6 +3627,13 @@ test pg-subscription-has-the-columns-of-postgres {
       AND a.attname <> 'subskiplsn'
     ORDER BY a.attnum;
     SELECT oid, relkind, relisshared FROM pg_class WHERE relname = 'pg_subscription';
+    SELECT count(a.attacl), count(*) FROM pg_attribute a
+    LEFT JOIN pg_init_privs p ON p.objoid = a.attrelid
+      AND p.classoid = 'pg_class'::regclass AND p.objsubid = a.attnum
+    WHERE a.attrelid = 'pg_catalog.pg_subscription'::regclass AND a.attnum > 0
+      AND a.attacl::text IS NOT DISTINCT FROM p.initprivs::text;
+    SELECT attacl FROM pg_attribute
+    WHERE attrelid = 'pg_catalog.pg_subscription'::regclass AND attname = 'subname';
 }
 expect {
     0
@@ -3646,6 +3655,8 @@ expect {
     17|subpublications|text[]|t
     18|suborigin|text|f
     6100|r|t
+    17|18
+    {=r/postgres}
 }
 
 # A "char" column of a catalog that has a stored table compares with a
