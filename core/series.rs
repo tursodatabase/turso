@@ -1,3 +1,4 @@
+use crate::numeric::{str_to_i64, Numeric};
 use crate::sync::Arc;
 
 use turso_ext::{
@@ -18,6 +19,15 @@ macro_rules! extract_arg_integer {
         $args.get($idx).and_then(|v| v.to_integer())
     };
 }
+
+// Bits of `idx_num` for the constraints on the value column. They are the bits that
+// SQLite's series.c uses.
+const VALUE_EQ: i32 = 0x0080;
+const VALUE_GE: i32 = 0x0100;
+const VALUE_GT: i32 = 0x0200;
+const VALUE_LE: i32 = 0x1000;
+const VALUE_LT: i32 = 0x2000;
+const VALUE_BOUND_MASK: i32 = VALUE_GE | VALUE_GT | VALUE_LE | VALUE_LT;
 
 /// A virtual table that generates a sequence of integers
 #[derive(Debug, VTabModuleDerive, Default)]
@@ -50,6 +60,8 @@ impl VTable for GenerateSeriesTable {
         Ok(GenerateSeriesCursor {
             start: 0,
             stop: 0,
+            start_arg: 0,
+            stop_arg: 0,
             step: 0,
             current: 0,
         })
@@ -59,15 +71,16 @@ impl VTable for GenerateSeriesTable {
         constraints: &[ConstraintInfo],
         _order_by: &[OrderByInfo],
     ) -> Result<IndexInfo, ResultCode> {
+        const VALUE_COLUMN_INDEX: u32 = 0;
         const START_COLUMN_INDEX: u32 = 1;
         const STEP_COLUMN_INDEX: u32 = 3;
 
-        // The bits of `idx_num` are used to indicate which arguments are available to the filter method:
-        // - Bit 0 set -> 'start' is available
-        // - Bit 1 set -> 'stop' is available
-        // - Bit 2 set -> 'step' is available
+        // The bits of `idx_num` tell the filter method which arguments it gets, in this order.
+        // They are the bits that SQLite's series.c uses.
         let mut idx_num = 0;
-        let mut positions = [None; 4]; // maps column index to constraint position
+        // The constraint position of each argument: start, stop, step, then the lower
+        // and the upper bound of the value column.
+        let mut positions = [None; 5];
         let mut start_exists = false;
         let mut usable = true;
 
@@ -81,7 +94,38 @@ impl VTable for GenerateSeriesTable {
                 } else if c.op == ConstraintOp::Eq {
                     let bit = 1 << (c.column_index - 1);
                     idx_num |= bit;
-                    positions[c.column_index as usize] = Some(i);
+                    positions[c.column_index as usize - 1] = Some(i);
+                }
+            } else if c.column_index == VALUE_COLUMN_INDEX && c.usable {
+                // Like SQLite, use one lower and one upper bound, and prefer `=`.
+                if idx_num & VALUE_EQ != 0 {
+                    continue;
+                }
+                match c.op {
+                    ConstraintOp::Eq => {
+                        idx_num = (idx_num & !VALUE_BOUND_MASK) | VALUE_EQ;
+                        positions[3] = Some(i);
+                        positions[4] = None;
+                    }
+                    ConstraintOp::Ge | ConstraintOp::Gt => {
+                        let bit = if c.op == ConstraintOp::Ge {
+                            VALUE_GE
+                        } else {
+                            VALUE_GT
+                        };
+                        idx_num = (idx_num & !(VALUE_GE | VALUE_GT)) | bit;
+                        positions[3] = Some(i);
+                    }
+                    ConstraintOp::Le | ConstraintOp::Lt => {
+                        let bit = if c.op == ConstraintOp::Le {
+                            VALUE_LE
+                        } else {
+                            VALUE_LT
+                        };
+                        idx_num = (idx_num & !(VALUE_LE | VALUE_LT)) | bit;
+                        positions[4] = Some(i);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -93,32 +137,22 @@ impl VTable for GenerateSeriesTable {
             return Err(ResultCode::ConstraintViolation);
         }
 
-        // Assign argv indexes contiguously
-        let mut argv_idx = 1;
-        let mut argv_indexes = [None; 4];
-
-        for (i, pos) in positions.iter().enumerate() {
-            if pos.is_some() {
-                argv_indexes[i] = Some(argv_idx);
-                argv_idx += 1;
-            }
+        let mut constraint_usages = vec![
+            ConstraintUsage {
+                argv_index: None,
+                omit: false,
+            };
+            constraints.len()
+        ];
+        for (argv_index, &pos) in (1..).zip(positions.iter().flatten()) {
+            // The bounds of the value column only make the scan shorter, so the
+            // WHERE clause still tests them.
+            let is_value_bound = constraints[pos].column_index == VALUE_COLUMN_INDEX;
+            constraint_usages[pos] = ConstraintUsage {
+                argv_index: Some(argv_index),
+                omit: !is_value_bound,
+            };
         }
-
-        let constraint_usages = constraints
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                let argv_index = positions.get(c.column_index as usize).and_then(|&pos| {
-                    pos.filter(|&i| i == idx)
-                        .and_then(|_| argv_indexes[c.column_index as usize])
-                });
-
-                ConstraintUsage {
-                    argv_index,
-                    omit: argv_index.is_some(),
-                }
-            })
-            .collect();
 
         Ok(IndexInfo {
             idx_num,
@@ -132,8 +166,16 @@ impl VTable for GenerateSeriesTable {
 /// The cursor for iterating over the generated sequence
 #[derive(Debug)]
 struct GenerateSeriesCursor {
+    /// The first value of the scan.
     start: i64,
+    /// The last value that the scan can return.
     stop: i64,
+    /// The start argument. The scan can begin later than it, because of the bounds on
+    /// the value column.
+    start_arg: i64,
+    /// The stop argument. The scan can end earlier than it, because of the bounds on
+    /// the value column.
+    stop_arg: i64,
     step: i64,
     current: i64,
 }
@@ -172,6 +214,7 @@ impl VTabCursor for GenerateSeriesCursor {
         let mut start: Option<i64> = None;
         let mut stop: Option<i64> = None;
         let mut step = 1;
+        let mut value_bounds = ValueBounds::all();
         // SQLite default for stop when it is omitted
         const DEFAULT_STOP_OMITTED: Option<i64> = Some(u32::MAX as i64);
 
@@ -193,7 +236,14 @@ impl VTabCursor for GenerateSeriesCursor {
                     .get(arg_idx)
                     .map(|v| v.to_integer().unwrap_or(1))
                     .unwrap_or(1);
+                arg_idx += 1;
             }
+            // Like SQLite, an upper bound on the value column replaces the default stop
+            // when there is no stop and no step argument.
+            if idx_num & 6 == 0 && idx_num & (VALUE_EQ | VALUE_LE | VALUE_LT) != 0 {
+                stop = Some(i64::MAX);
+            }
+            value_bounds = value_bounds_from_args(&args[arg_idx.min(args.len())..], idx_num);
         }
 
         if start.is_none() {
@@ -211,6 +261,14 @@ impl VTabCursor for GenerateSeriesCursor {
         self.start = start.unwrap();
         self.step = step;
         self.stop = stop.unwrap();
+        self.start_arg = self.start;
+        self.stop_arg = self.stop;
+        // Scan only the values that can match the bounds on the value column.
+        // Without this, `generate_series(3) WHERE value < 6` reads every value up to
+        // the default stop.
+        if !self.restrict_to(value_bounds) {
+            return ResultCode::EOF;
+        }
 
         // Set initial value based on range validity
         // For invalid input SQLite returns an empty series
@@ -263,8 +321,8 @@ impl VTabCursor for GenerateSeriesCursor {
     fn column(&self, idx: u32) -> Result<Value, Self::Error> {
         Ok(match idx {
             0 => Value::from_integer(self.current),
-            1 => Value::from_integer(self.start),
-            2 => Value::from_integer(self.stop),
+            1 => Value::from_integer(self.start_arg),
+            2 => Value::from_integer(self.stop_arg),
             3 => Value::from_integer(self.step),
             _ => Value::null(),
         })
@@ -274,6 +332,129 @@ impl VTabCursor for GenerateSeriesCursor {
         // SQLite uses each generated value as its rowid. Thus, a value keeps
         // the same identity across scans that use different arguments.
         self.current
+    }
+}
+
+impl GenerateSeriesCursor {
+    /// Moves `start` to the first series value inside `bounds`, and `stop` to the
+    /// last value inside `bounds` that the scan can reach. Returns false when no
+    /// series value is inside `bounds`.
+    fn restrict_to(&mut self, bounds: ValueBounds) -> bool {
+        let Some((min, max)) = bounds.as_i64() else {
+            return false;
+        };
+        let start = i128::from(self.start);
+        let step = i128::from(self.step);
+        if self.step > 0 {
+            if start < i128::from(min) {
+                let steps = (i128::from(min) - start + step - 1) / step;
+                let Ok(new_start) = i64::try_from(start + steps * step) else {
+                    return false;
+                };
+                self.start = new_start;
+            }
+            self.stop = self.stop.min(max);
+        } else {
+            if start > i128::from(max) {
+                let steps = (start - i128::from(max) - step - 1) / -step;
+                let Ok(new_start) = i64::try_from(start + steps * step) else {
+                    return false;
+                };
+                self.start = new_start;
+            }
+            self.stop = self.stop.max(min);
+        }
+        true
+    }
+}
+
+/// The range of integers that can satisfy the constraints on the value column.
+/// The bounds are inclusive. When `min > max`, no integer satisfies them.
+#[derive(Debug, Clone, Copy)]
+struct ValueBounds {
+    min: i128,
+    max: i128,
+}
+
+impl ValueBounds {
+    fn all() -> Self {
+        Self {
+            min: i128::from(i64::MIN),
+            max: i128::from(i64::MAX),
+        }
+    }
+
+    /// Returns the bounds as 64-bit integers, or `None` when no 64-bit integer is
+    /// inside them.
+    fn as_i64(self) -> Option<(i64, i64)> {
+        let min = self.min.max(i128::from(i64::MIN));
+        let max = self.max.min(i128::from(i64::MAX));
+        if min > max {
+            return None;
+        }
+        Some((i64::try_from(min).ok()?, i64::try_from(max).ok()?))
+    }
+}
+
+/// Reads the bounds on the value column that `best_index` selected. `args` holds
+/// the arguments that follow start, stop and step.
+fn value_bounds_from_args(args: &[Value], idx_num: i32) -> ValueBounds {
+    let mut bounds = ValueBounds::all();
+    let mut args = args.iter();
+    if idx_num & (VALUE_EQ | VALUE_GE | VALUE_GT) != 0 {
+        if let Some((floor, ceil)) = args.next().and_then(integer_floor_and_ceil) {
+            bounds.min = if idx_num & VALUE_GT != 0 {
+                floor.saturating_add(1)
+            } else {
+                ceil
+            };
+            if idx_num & VALUE_EQ != 0 {
+                bounds.max = floor;
+            }
+        }
+    }
+    if idx_num & (VALUE_LE | VALUE_LT) != 0 {
+        if let Some((floor, ceil)) = args.next().and_then(integer_floor_and_ceil) {
+            bounds.max = if idx_num & VALUE_LT != 0 {
+                ceil.saturating_sub(1)
+            } else {
+                floor
+            };
+        }
+    }
+    bounds
+}
+
+/// Returns the largest integer that is not more than `value`, and the smallest
+/// integer that is not less than `value`. Like SQLite's series.c, use the number
+/// that text holds, and read other text and blobs as integers, so that 'abc' is 0.
+/// Returns `None` for a NaN. Then the scan does not use the bound.
+fn integer_floor_and_ceil(value: &Value) -> Option<(i128, i128)> {
+    let integer = |i: i64| Some((i128::from(i), i128::from(i)));
+    let float = |f: f64| {
+        if f.is_nan() {
+            return None;
+        }
+        // `as` saturates. A float that is out of the range of i128 is also out of
+        // the range of i64, so the result is still correct.
+        Some((f.floor() as i128, f.ceil() as i128))
+    };
+    match value.value_type() {
+        ValueType::Integer => integer(value.to_integer()?),
+        ValueType::Float => float(value.to_float()?),
+        ValueType::Text => {
+            let text = value.to_text()?;
+            match crate::util::checked_cast_text_to_numeric(text, true) {
+                Ok(crate::Value::Numeric(Numeric::Integer(i))) => integer(i),
+                Ok(crate::Value::Numeric(Numeric::Float(f))) => float(f64::from(f)),
+                _ => integer(str_to_i64(text).unwrap_or(0)),
+            }
+        }
+        ValueType::Blob => {
+            let blob = value.to_blob()?;
+            integer(str_to_i64(String::from_utf8_lossy(&blob)).unwrap_or(0))
+        }
+        _ => None,
     }
 }
 
