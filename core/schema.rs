@@ -6978,9 +6978,15 @@ impl BTreeTable {
     }
 
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.
-    /// Does not touch the column itself.
+    /// Does not touch the column itself. Call it before `columns_mut`, whose
+    /// drop finds the key columns of a WITHOUT ROWID table by these names.
     pub(crate) fn rename_column_in_keys(&mut self, old_name: &str, new_name: &str) {
         let rules = self.name.rules();
+        for (name, _) in &mut self.primary_key_columns {
+            if crate::schema::ident::same(rules, &*name, old_name) {
+                *name = new_name.to_string();
+            }
+        }
         for key in self.unique_sets.iter_mut().flat_map(|set| &mut set.columns) {
             if crate::schema::ident::same(rules, &key.name, old_name) {
                 key.name = new_name.to_string();
@@ -7542,6 +7548,23 @@ impl BTreeTable {
             .iter()
             .position(|&offset| offset == physical)?;
         self.columns.get(logical)
+    }
+
+    /// The stored columns, in the order of the record. The record of a WITHOUT
+    /// ROWID table starts with the primary key columns.
+    pub(crate) fn stored_columns_in_record_order(&self) -> Result<Vec<&Column>> {
+        let mut columns: Vec<(usize, &Column)> = self
+            .logical_to_physical_map
+            .iter()
+            .copied()
+            .zip(&self.columns)
+            .filter(|(_, column)| !column.is_virtual_generated())
+            .try_collect()?;
+        columns.sort_unstable_by_key(|(offset, _)| *offset);
+        Ok(columns
+            .into_iter()
+            .map(|(_, column)| column)
+            .try_collect()?)
     }
 
     fn build_logical_to_physical_map(

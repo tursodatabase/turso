@@ -1724,6 +1724,21 @@ pub(super) fn translate_alter_table(
                     namespace,
                     resolver,
                 )?;
+                // The rows of a WITHOUT ROWID table are sorted by the primary key,
+                // with the collation of each column (see
+                // BTreeCursor::without_rowid_index_info), and ALTER COLUMN does not
+                // sort them again. Thus a primary key column must keep its values
+                // and its collation.
+                let old_column = &original_btree.columns()[column_index];
+                if !altered_table.has_rowid
+                    && old_column.primary_key()
+                    && (rewrites_physical_layout || old_column.collation() != column.collation())
+                {
+                    return Err(LimboError::ParseError(format!(
+                        "cannot ALTER COLUMN \"{}\": rebuilding the PRIMARY KEY of a WITHOUT ROWID table is not supported",
+                        old_column.name
+                    )));
+                }
             }
 
             let indexes_to_rewrite = if let Some(altered_table) = &altered_table {
@@ -2417,9 +2432,6 @@ fn emit_loop_over_table_rows(
         db: database_id,
     });
 
-    // This loop does not use `ProgramBuilder::cursor_loop`, because that loop
-    // ends at a row with a NULL rowid. A row of a WITHOUT ROWID table has no
-    // rowid.
     let skip_label = program.allocate_label();
     let loop_start = program.allocate_label();
     program.emit_insn(Insn::Rewind {
@@ -3018,7 +3030,11 @@ fn emit_rewrite_table_rows(
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
     let table_name = rewritten_table.name.key();
-    let affinity_str = non_virtual_affinity_str(rewritten_table);
+    let affinity_str: CompactString = rewritten_table
+        .stored_columns_in_record_order()?
+        .iter()
+        .map(|column| column.affinity().aff_mask())
+        .collect();
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
 
     program.emit_insn(Insn::OpenWrite {
@@ -3098,6 +3114,45 @@ fn emit_rewrite_table_rows(
             index_name: None,
             affinity_str: Some(affinity_str.clone()),
         });
+
+        if !rewritten_table.has_rowid {
+            // The Insert replaces the row only when its key stays the same. With
+            // another key, it adds a row that the loop can visit again. ALTER
+            // COLUMN refuses a change of a key column, but a key that is stored
+            // with another type than its column changes when it gets the
+            // affinity of its column. MakeRecord applied the affinities to the
+            // registers, which start with the key columns.
+            let key_len = rewritten_table.primary_key_columns.len();
+            let key_changed = program.allocate_label();
+            let key_kept = program.allocate_label();
+            program.emit_insn(Insn::IdxGT {
+                cursor_id,
+                start_reg: base_dest_reg,
+                num_regs: key_len,
+                target_pc: key_changed,
+            });
+            program.emit_insn(Insn::IdxLT {
+                cursor_id,
+                start_reg: base_dest_reg,
+                num_regs: key_len,
+                target_pc: key_changed,
+            });
+            program.emit_insn(Insn::Goto {
+                target_pc: key_kept,
+            });
+            program.preassign_label_to_next_insn(key_changed);
+            program.emit_insn(Insn::Halt {
+                constraint_info: None,
+                err_code: 1,
+                description: format!(
+                    "cannot rewrite the rows of {table_name}: the conversion changes the PRIMARY KEY of a row"
+                )
+                .into(),
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
+                description_reg: None,
+            });
+            program.preassign_label_to_next_insn(key_kept);
+        }
 
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
@@ -3188,15 +3243,6 @@ fn emit_strict_column_conversion(
         ),
     });
     Ok(())
-}
-
-fn non_virtual_affinity_str(table: &BTreeTable) -> CompactString {
-    table
-        .columns()
-        .iter()
-        .filter(|col| !col.is_virtual_generated())
-        .map(|col| col.affinity().aff_mask())
-        .collect()
 }
 
 #[expect(clippy::too_many_arguments)]

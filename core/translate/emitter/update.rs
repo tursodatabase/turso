@@ -1954,7 +1954,7 @@ fn emit_update_insns<'a>(
             let record_reg = program.alloc_register();
             emit_make_record(
                 program,
-                target_table.table.columns().iter(),
+                table.stored_columns_in_record_order()?,
                 start,
                 record_reg,
             );
