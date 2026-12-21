@@ -1,8 +1,6 @@
 //! The `TimeZone` setting of a session.
 
-use std::sync::Arc;
-
-use turso_core::{Connection, LimboError};
+use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
 
 use crate::error::sqlstate_error;

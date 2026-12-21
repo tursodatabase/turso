@@ -23,6 +23,14 @@ impl Error {
     pub(crate) fn into_core_error(self) -> LimboError {
         self.0.source
     }
+
+    /// The error of a statement that hit its timeout (`LimboError::Interrupt`), as PostgreSQL
+    /// words it. A cancel gets the message of [`ErrorReport::from`].
+    pub(crate) fn statement_timeout() -> Self {
+        let mut error = Self::from(LimboError::Interrupt);
+        error.0.report.message = "canceling statement due to statement timeout".into();
+        error
+    }
 }
 
 impl std::ops::Deref for Error {
@@ -83,6 +91,21 @@ pub(crate) fn not_supported(what: impl std::fmt::Display) -> LimboError {
 
 /// Like `sqlstate_error`, with the HINT `hint`: how to get the same result in
 /// a way that tursopg supports.
+/// An error with PostgreSQL's DETAIL and HINT.
+pub(crate) fn dialect_error(
+    code: &'static str,
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
+) -> LimboError {
+    LimboError::Dialect(Box::new(DialectError {
+        code,
+        message,
+        detail,
+        hint,
+    }))
+}
+
 pub(crate) fn sqlstate_error_with_hint(
     sqlstate: &'static str,
     message: impl Into<String>,
@@ -140,7 +163,10 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
             detail: None,
             hint,
         })),
-        other => LimboError::ParseError(other.to_string()),
+        // pg_query itself failed, for example on a protobuf. That is not a PostgreSQL error.
+        error @ turso_pg_parser::ParseError::PgQuery(_) => {
+            sqlstate_error(ERRCODE_INTERNAL_ERROR, error.to_string(), None)
+        }
     }
 }
 
@@ -168,6 +194,8 @@ pub struct ErrorReport {
 
 impl From<&LimboError> for ErrorReport {
     fn from(error: &LimboError) -> Self {
+        // FIXME(pg-engine-errors): unhandled variants send core's text. Typed errors that
+        // the dialect words replace this, variant by variant.
         let mut report = Self {
             sqlstate: sqlstate(error),
             message: error.to_string(),
@@ -186,18 +214,13 @@ impl From<&LimboError> for ErrorReport {
                 if let Some(ForeignKeyViolation::ReferencedParent {
                     child_table,
                     restrict,
+                    ..
                 }) = &violation.foreign_key
                 {
-                    report.report_referenced_parent(
-                        violation,
-                        table,
-                        child_table,
-                        child_columns,
-                        *restrict,
-                    );
+                    report.report_referenced_parent(violation, table, child_table, *restrict);
                 } else {
                     report.table_name = Some(table.to_string());
-                    report.constraint_name = constraint_name(violation, table);
+                    report.constraint_name = constraint_name(violation);
 
                     if violation.kind == ConstraintKind::NotNull {
                         report.column_name = violation.column_names.first().cloned();
@@ -230,6 +253,10 @@ impl From<&LimboError> for ErrorReport {
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
+        }
+        if let LimboError::Interrupt = error {
+            // A cancel request. A timeout gets `Error::statement_timeout` instead.
+            report.message = "canceling statement due to user request".into();
         }
         if let LimboError::Dialect(error) = error {
             report.detail.clone_from(&error.detail);
@@ -281,8 +308,16 @@ fn constraint_detail(violation: &ConstraintViolation) -> Option<String> {
         return None;
     }
     if violation.row_values {
-        Some(format!("Failing row contains ({values})."))
-    } else if !violation.values.is_empty() {
+        let values = violation
+            .values
+            .iter()
+            .map(|value| clip_row_value(format_value(value)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("Failing row contains ({values})."));
+    }
+    let values = format_values(&violation.values);
+    if !violation.values.is_empty() {
         let columns = violation.column_names.join(", ");
 
         if let Some(ForeignKeyViolation::MissingParent { parent_table }) = &violation.foreign_key {
@@ -315,7 +350,7 @@ impl ErrorReport {
         let constraint = violation
             .constraint_name
             .clone()
-            .unwrap_or_else(|| default_fk_constraint_name(child, child_columns));
+            .expect("the translator names each foreign key");
 
         let (setting, referenced) = if restrict {
             ("RESTRICT setting of ", "referenced")
@@ -340,8 +375,43 @@ impl ErrorReport {
     }
 }
 
-pub(crate) fn default_fk_constraint_name(table: &str, columns: &[String]) -> String {
-    format!("{table}_{}_fkey", columns.join("_"))
+/// The pg_constraint name of the constraint that `violation` breaks.
+fn constraint_name(violation: &ConstraintViolation) -> Option<String> {
+    match violation.kind {
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Check => Some(
+            violation
+                .constraint_name
+                .clone()
+                .expect("a violated constraint of a PostgreSQL table has a name"),
+        ),
+        ConstraintKind::ForeignKey => Some(
+            violation
+                .constraint_name
+                .clone()
+                .expect("the translator names each foreign key"),
+        ),
+        ConstraintKind::NotNull
+        | ConstraintKind::Trigger
+        | ConstraintKind::Datatype
+        | ConstraintKind::Other => None,
+    }
+}
+
+/// The most bytes of one value that "Failing row contains" shows, as in PostgreSQL.
+const ROW_VALUE_MAX_LEN: usize = 64;
+
+/// `text` clipped to [ROW_VALUE_MAX_LEN] bytes on a character boundary, plus "...".
+fn clip_row_value(mut text: String) -> String {
+    if text.len() <= ROW_VALUE_MAX_LEN {
+        return text;
+    }
+    let mut end = ROW_VALUE_MAX_LEN;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...");
+    text
 }
 
 fn format_values(values: &[Value]) -> String {
@@ -402,11 +472,16 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             }
         },
         LimboError::ForeignKeyConstraint(_) => ERRCODE_FOREIGN_KEY_VIOLATION,
+        // FIXME(pg-engine-errors): SQLSTATE chosen from the text. A typed boolean input error
+        // replaces this.
         LimboError::Constraint(msg) if msg.starts_with("invalid input for type boolean") => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
         }
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
+        // FIXME(pg-engine-errors): the next five variants get a SQLSTATE from their text. Typed
+        // `Refusal` variants or `DialectChecks` methods at each site in core replace these
+        // functions.
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
         LimboError::UndefinedTable(_) | LimboError::UndefinedSequence { .. } => {
             ERRCODE_UNDEFINED_TABLE
@@ -426,6 +501,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::MisusedWindowFunction(_) => ERRCODE_WINDOWING_ERROR,
         LimboError::InvalidColumnReference(_) => ERRCODE_INVALID_COLUMN_REFERENCE,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
+        // FIXME(pg-engine-errors): every planning error gets 42000. A typed error replaces this.
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
         LimboError::InvalidTextRepresentation(_)
@@ -435,13 +511,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
         }
         LimboError::TooBig => ERRCODE_STRING_DATA_RIGHT_TRUNCATION,
-        LimboError::ArrayBoundTooLarge { .. }
-        | LimboError::ArrayTooManyDimensions { .. }
-        | LimboError::ArraySizeTooLarge => ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-        LimboError::ArrayShape(_) => ERRCODE_ARRAY_SUBSCRIPT_ERROR,
-        LimboError::ArrayOperand(_) => ERRCODE_DATA_EXCEPTION,
-        LimboError::ArrayDimensionsUnsupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
-        LimboError::MalformedArrayLiteral(_) => ERRCODE_INVALID_TEXT_REPRESENTATION,
+        LimboError::ArrayBoundTooLarge { .. } => ERRCODE_PROGRAM_LIMIT_EXCEEDED,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => ERRCODE_INVALID_DATETIME_FORMAT,
@@ -452,7 +522,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::ParseIntError(_) | LimboError::ParseFloatError(_) => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
         }
-        LimboError::NullValue | LimboError::ArrayNullInput => ERRCODE_NULL_VALUE_NOT_ALLOWED,
+        LimboError::NullValue => ERRCODE_NULL_VALUE_NOT_ALLOWED,
         LimboError::InvalidColumnType
         | LimboError::InvalidBlobSize(_)
         | LimboError::DatatypeMismatch => ERRCODE_DATATYPE_MISMATCH,
@@ -487,22 +557,15 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
             ERRCODE_WRONG_OBJECT_TYPE
         }
+        // FIXME(pg-engine-errors): unnamed variants get XX000. One arm per variant, with no
+        // default, replaces this.
         _ => ERRCODE_INTERNAL_ERROR,
     }
 }
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
-        ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
-        ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot rename value ")
-        || msg.starts_with("cannot index an expression of enum type ")
-        || msg.contains(" cannot be a key: the elements of an array of an enum type")
-        || msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED
-        || is_refused_trigger_assignment(msg)
-    {
+    if msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
@@ -537,6 +600,8 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     } else if msg.contains("query_only mode") {
         ERRCODE_READ_ONLY_SQL_TRANSACTION
     } else {
+        // FIXME(pg-engine-errors): no rule matched. When core raises typed errors, this gets
+        // 0A000.
         ERRCODE_SYNTAX_ERROR
     }
 }
@@ -552,7 +617,11 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
         || (msg.starts_with("START value (") && msg.contains(") cannot be "))
 }
 
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed
+// `Refusal::MissingNamespace { name }` replaces this.
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from a Halt's text. A Halt that raises the
+// dialect's error replaces this.
 fn sql_error_sqlstate(msg: &str) -> &'static str {
     if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
         || msg.contains("more than one row returned by a subquery used as an expression")
@@ -561,12 +630,15 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
     } else if msg == "NOT NULL constraint failed" {
         ERRCODE_NOT_NULL_VIOLATION
     } else {
+        // FIXME(pg-engine-errors): no rule matched, so 42000 with core's text.
         ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
     }
 }
 
 /// The SQLSTATE of a RAISE. The translator and the types of the engine check
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the RAISE text. Carrying the typed error
+// replaces this.
 fn raise_sqlstate(msg: &str) -> &'static str {
     if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -575,6 +647,8 @@ fn raise_sqlstate(msg: &str) -> &'static str {
     }
 }
 
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed `Refusal` for a
+// missing savepoint replaces this.
 fn permission_denied_message(denial: &PermissionDenied) -> String {
     match (&denial.reason, &denial.object) {
         (Reason::Owner, object) => return format!("must be owner of {}", object_name(object)),
