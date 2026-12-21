@@ -3884,3 +3884,25 @@ expect {
     textlike_support
     f|t
 }
+
+# pg_event_trigger has a stored table, so pg_class and pg_attribute list it
+# with the oid and the column types of PostgreSQL.
+test pg-event-trigger-is-a-stored-catalog {
+    SELECT 'pg_event_trigger'::regclass::oid;
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_event_trigger'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+    SELECT count(*) FROM pg_event_trigger WHERE evtowner = 10 AND evtenabled = 'O';
+}
+expect {
+    3466
+    oid|oid|t
+    evtname|name|t
+    evtevent|name|t
+    evtowner|oid|t
+    evtfoid|oid|t
+    evtenabled|"char"|t
+    evttags|text[]|f
+    0
+}
