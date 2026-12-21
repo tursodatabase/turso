@@ -28,6 +28,32 @@ expect {
     b|TEXT[][]
 }
 
+test any-number-of-brackets-is-part-of-a-type-name {
+    CREATE TABLE t(a INT[][][][][][][][][]);
+    INSERT INTO t VALUES (1);
+    SELECT a, typeof(a) FROM t;
+    SELECT type FROM pragma_table_info('t');
+}
+expect {
+    1|integer
+    INT[][][][][][][][][]
+}
+
+test a-name-in-brackets-is-part-of-a-type-name {
+    CREATE TABLE t(a INT [x y]);
+    SELECT type FROM pragma_table_info('t');
+}
+expect {
+    INT [x y]
+}
+
+test brackets-after-a-type-size-are-a-syntax-error {
+    CREATE TABLE t(a INT(5)[]);
+}
+expect error {
+    near "\[\]": syntax error
+}
+
 test drop-column-keeps-every-bracket-of-a-type-name {
     CREATE TABLE t(a TEXT[][], b);
     ALTER TABLE t DROP COLUMN b;

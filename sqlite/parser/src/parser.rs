@@ -16,7 +16,6 @@ use turso_ast::{
     SelectDistinctness, SelectTable, Set, SortOrder, SortedColumn, Stmt, TableConstraint,
     TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type, TypeSize,
     UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
-    MAX_ARRAY_DIMENSIONS,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -855,36 +854,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_nm(&mut self) -> Result<Name> {
-        if let Some(tok) = self.peek()? {
-            if tok.token_type == TK_LBRACKET {
-                // Bracket-quoted identifier: [name] or [multi word name]
-                return self.parse_bracket_quoted_name();
-            }
-        }
         let tok = eat_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
         Ok(Name::from_bytes(tok.as_bytes()))
-    }
-
-    /// After `peek()` returned `TK_LBRACKET`, report whether the brackets are
-    /// empty (`[]`). Empty brackets are an array-type suffix, not a
-    /// bracket-quoted identifier. `peek()` leaves the lexer offset right after
-    /// the peeked token, so the next raw byte decides.
-    fn peeked_empty_brackets(&self) -> bool {
-        self.lexer.input.get(self.lexer.offset) == Some(&b']')
-    }
-
-    /// Parse a bracket-quoted identifier like `[name]` or `[ multi word name]`.
-    fn parse_bracket_quoted_name(&mut self) -> Result<Name> {
-        eat_assert!(self, TK_LBRACKET);
-        let start = self.lexer.offset;
-        let end = self
-            .bracket_quoted_name_end(start)
-            .ok_or(Error::ParseUnexpectedEOF)?;
-        let raw = &self.lexer.input[start..end - 1];
-        let name = String::from_utf8_lossy(raw).into_owned();
-        // Advance lexer past the closing `]`
-        self.lexer.offset = end;
-        Ok(Name::bracketed(name))
     }
 
     fn parse_transopt(&mut self) -> Result<Option<Name>> {
@@ -895,7 +866,7 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_TRANSACTION);
                     match self.peek()? {
                         Some(tok) => match tok.token_type {
-                            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
+                            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => {
                                 Ok(Some(self.parse_nm()?))
                             }
                             _ => Ok(None),
@@ -1295,11 +1266,7 @@ impl<'a> Parser<'a> {
                 token_text,
                 offset,
                 expected_display: TokenType::format_expected_tokens(&[
-                    TK_ID,
-                    TK_STRING,
-                    TK_INDEXED,
-                    TK_JOIN_KW,
-                    TK_LBRACKET,
+                    TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW,
                 ]),
             });
         }
@@ -1341,9 +1308,6 @@ impl<'a> Parser<'a> {
                 TK_ID | TK_STRING => {
                     eat_assert!(self, TK_ID, TK_STRING);
                 }
-                TK_LBRACKET if !self.peeked_empty_brackets() => {
-                    self.parse_bracket_quoted_name()?;
-                }
                 _ => break,
             }
             end = self.offset();
@@ -1374,24 +1338,11 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Check for array suffix(es) [], [][], etc.
-        let mut array_dimensions = 0u32;
-        while self.peek()?.is_some_and(|t| t.token_type == TK_LBRACKET) {
-            eat_assert!(self, TK_LBRACKET);
-            eat_expect!(self, TK_RBRACKET);
-            array_dimensions += 1;
-        }
-        if array_dimensions > MAX_ARRAY_DIMENSIONS {
-            return Err(Error::Custom(format!(
-                "array type {type_name} has {array_dimensions} dimensions, but arrays have at most {MAX_ARRAY_DIMENSIONS}"
-            )));
-        }
-
         Ok(Some(Type {
             namespace: None,
             name: type_name,
             size,
-            array_dimensions,
+            array_dimensions: 0,
         }))
     }
 
@@ -1741,7 +1692,6 @@ impl<'a> Parser<'a> {
             TK_MINUS,
             TK_EXISTS,
             TK_CASE,
-            TK_LBRACKET,
             TK_DEFAULT,
         );
 
@@ -1815,7 +1765,6 @@ impl<'a> Parser<'a> {
             TK_EXISTS => self.parse_exists_expr(),
             TK_CASE => self.parse_case_expr(),
             TK_RAISE => self.parse_raise_expr(),
-            TK_LBRACKET => self.parse_bracket_quoted_name_expr(),
             tt => self.parse_name_or_function_call_expr(tt == TK_STRING),
         }
     }
@@ -1965,31 +1914,6 @@ impl<'a> Parser<'a> {
         Ok(Box::new(Expr::Raise(resolve, expr)))
     }
 
-    #[inline(never)]
-    fn parse_bracket_quoted_name_expr(&mut self) -> Result<Box<Expr>> {
-        // Bracket-quoted identifier: [name] or [multi word name],
-        // optionally qualified: [tbl].[col] or [db].[tbl].[col]
-        let name = self.parse_bracket_quoted_name()?;
-        let second_name = if self.peek()?.is_some_and(|t| t.token_type == TK_DOT) {
-            eat_assert!(self, TK_DOT);
-            Some(self.parse_nm()?)
-        } else {
-            None
-        };
-        let third_name =
-            if second_name.is_some() && self.peek()?.is_some_and(|t| t.token_type == TK_DOT) {
-                eat_assert!(self, TK_DOT);
-                Some(self.parse_nm()?)
-            } else {
-                None
-            };
-        match (second_name, third_name) {
-            (Some(second), Some(third)) => Ok(Box::new(Expr::DoublyQualified(name, second, third))),
-            (Some(second), None) => Ok(Box::new(Expr::Qualified(name, second))),
-            _ => Ok(Box::new(Expr::Id(name))),
-        }
-    }
-
     /// Parses a name, a qualified name, a string literal, or a function call.
     /// `can_be_lit_str` is true when the first token is a string.
     #[inline(never)]
@@ -2117,7 +2041,7 @@ impl<'a> Parser<'a> {
             match tok.token_type.fallback_id_if_ok() {
                 TK_LP | TK_CAST | TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_NULL
                 | TK_BLOB | TK_FLOAT | TK_INTEGER | TK_VARIABLE | TK_CTIME_KW | TK_NOT
-                | TK_BITNOT | TK_PLUS | TK_MINUS | TK_EXISTS | TK_CASE | TK_LBRACKET => {}
+                | TK_BITNOT | TK_PLUS | TK_MINUS | TK_EXISTS | TK_CASE => {}
                 _ => break,
             }
 
@@ -2476,9 +2400,6 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
 
-        if self.peek()?.is_some_and(|t| t.token_type == TK_LBRACKET) {
-            return Ok(Some(self.parse_bracket_quoted_name()?));
-        }
         let tok = eat_expect!(self, TK_ID, TK_STRING);
         Ok(Some(Name::from_bytes(tok.as_bytes())))
     }
@@ -2627,7 +2548,7 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_AS);
                     Ok(Some(As::As(self.parse_nm()?)))
                 }
-                TK_STRING | TK_ID | TK_LBRACKET => Ok(Some(As::Elided(self.parse_nm()?))),
+                TK_STRING | TK_ID => Ok(Some(As::Elided(self.parse_nm()?))),
                 _ => Ok(None),
             },
         }
@@ -2901,22 +2822,13 @@ impl<'a> Parser<'a> {
     /// so that the large [SelectTable] values are not in this frame while a
     /// nested query is parsed.
     fn parse_select_table(&mut self) -> Result<Box<SelectTable>> {
-        let tok = peek_expect!(
-            self,
-            TK_ID,
-            TK_STRING,
-            TK_INDEXED,
-            TK_JOIN_KW,
-            TK_LP,
-            TK_LBRACKET,
-            TK_LATERAL
-        );
+        let tok = peek_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW, TK_LP, TK_LATERAL);
 
         // The results of the nested parsers go to the functions that make the
         // tables before they are unwrapped, so that this frame holds one copy.
         match tok.token_type.fallback_id_if_ok() {
             TK_LATERAL => self.parse_lateral_subquery_table(),
-            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => self.parse_named_table(),
+            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => self.parse_named_table(),
             TK_LP => {
                 eat_assert!(self, TK_LP);
                 match self.peek_no_eof()?.token_type {
@@ -3067,12 +2979,8 @@ impl<'a> Parser<'a> {
             }
             tt => {
                 // dot STAR case
-                if (tt == TK_ID
-                    || tt == TK_STRING
-                    || tt == TK_INDEXED
-                    || tt == TK_JOIN_KW
-                    || tt == TK_LBRACKET)
-                    && self.peeked_name_is_followed_by_dot_star(tt)
+                if (tt == TK_ID || tt == TK_STRING || tt == TK_INDEXED || tt == TK_JOIN_KW)
+                    && self.peeked_name_is_followed_by_dot_star()
                 {
                     if let Ok(res) = self.mark(|p| -> Result<ResultColumn> {
                         let name = p.parse_nm()?;
@@ -3107,34 +3015,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Whether `.` and `*` follow the name that the peeked token `peeked`
-    /// starts, as in `t.*` or `[t].*`. The parser stays where it is.
-    /// [Self::parse_select_column] tries `name.*` only when this is true,
-    /// because a try that fails builds a parse error, and the error
-    /// allocates its message.
-    fn peeked_name_is_followed_by_dot_star(&mut self, peeked: TokenType) -> bool {
-        let start_offset = self.lexer.offset;
-        if peeked == TK_LBRACKET {
-            let Some(end) = self.bracket_quoted_name_end(start_offset) else {
-                return false;
-            };
-            self.lexer.offset = end;
-        }
-        // The parse of the expression reports a lexer error after the name,
-        // as it did before this check.
-        let followed = self
-            .peeked_token_is_followed_by(&[TK_DOT, TK_STAR])
-            .unwrap_or(false);
-        self.lexer.offset = start_offset;
-        followed
-    }
-
-    /// The offset after the `]` that ends the bracket-quoted name whose text
-    /// starts at `start`, after its `[`. The name ends at the first `]`. None
-    /// when no `]` follows.
-    fn bracket_quoted_name_end(&self, start: usize) -> Option<usize> {
-        let end = self.lexer.input[start..].iter().position(|&b| b == b']')?;
-        Some(start + end + 1)
+    /// Whether `.` and `*` follow the peeked name, as in `t.*` or `[t].*`.
+    /// The parser stays where it is. [Self::parse_select_column] tries
+    /// `name.*` only when this is true, because a try that fails builds a
+    /// parse error, and the error allocates its message.
+    fn peeked_name_is_followed_by_dot_star(&mut self) -> bool {
+        // The parse of the expression reports a lexer error after the name.
+        self.peeked_token_is_followed_by(&[TK_DOT, TK_STAR])
+            .unwrap_or(false)
     }
 
     /// Whether the tokens after the peeked token are `token_types`, in this
@@ -3828,9 +3716,7 @@ impl<'a> Parser<'a> {
         eat_assert!(self, TK_ANALYZE);
         let name = match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                    Some(self.parse_fullname(false)?)
-                }
+                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => Some(self.parse_fullname(false)?),
                 _ => None,
             },
             _ => None,
@@ -3881,7 +3767,7 @@ impl<'a> Parser<'a> {
                     tok.as_bytes(),
                 )))))
             }
-            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
+            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => {
                 Ok(Box::new(Expr::Name(self.parse_nm()?)))
             }
             // SQLite's pragma value grammar does not accept NULL
@@ -3939,7 +3825,7 @@ impl<'a> Parser<'a> {
 
         let name = match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => Some(self.parse_nm()?),
+                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => Some(self.parse_nm()?),
                 _ => None,
             },
             _ => None,
@@ -3985,7 +3871,6 @@ impl<'a> Parser<'a> {
             TK_MINUS,
             TK_ID,
             TK_INDEXED,
-            TK_LBRACKET,
         );
 
         match tok.token_type {
@@ -4479,9 +4364,7 @@ impl<'a> Parser<'a> {
                         eat_assert!(self, TK_COLUMNKW);
                         Some(self.parse_nm()?)
                     }
-                    TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                        Some(self.parse_nm()?)
-                    }
+                    TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => Some(self.parse_nm()?),
                     _ => None,
                 };
 
@@ -4605,15 +4488,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set(&mut self) -> Result<Set> {
-        let tok = peek_expect!(
-            self,
-            TK_LP,
-            TK_ID,
-            TK_STRING,
-            TK_JOIN_KW,
-            TK_INDEXED,
-            TK_LBRACKET
-        );
+        let tok = peek_expect!(self, TK_LP, TK_ID, TK_STRING, TK_JOIN_KW, TK_INDEXED,);
 
         match tok.token_type {
             TK_LP => {
@@ -5188,7 +5063,7 @@ impl<'a> Parser<'a> {
         eat_assert!(self, TK_REINDEX);
         match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_JOIN_KW | TK_INDEXED | TK_LBRACKET => Ok(Stmt::Reindex {
+                TK_ID | TK_STRING | TK_JOIN_KW | TK_INDEXED => Ok(Stmt::Reindex {
                     name: Some(self.parse_reindex_fullname()?),
                 }),
                 _ => Ok(Stmt::Reindex { name: None }),

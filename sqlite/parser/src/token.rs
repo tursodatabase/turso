@@ -182,8 +182,6 @@ pub enum TokenType {
     TK_ILLEGAL = 185,
     TK_CONCURRENT = 186,
     TK_OPTIMIZE = 187,
-    TK_LBRACKET = 189,
-    TK_RBRACKET = 190,
     // None token
     TK_NONE = 255,
 }
@@ -351,8 +349,6 @@ impl TokenType {
             TokenType::TK_SEMI => Some(";"),
             TokenType::TK_SLASH => Some("/"),
             TokenType::TK_STAR => Some("*"),
-            TokenType::TK_LBRACKET => Some("["),
-            TokenType::TK_RBRACKET => Some("]"),
             _ => None,
         }
     }
@@ -551,8 +547,6 @@ impl Display for TokenType {
             TK_WITHIN => "TK_WITHIN",
             TK_LATERAL => "TK_LATERAL",
             TK_ILLEGAL => "TK_ILLEGAL",
-            TK_LBRACKET => "TK_LBRACKET",
-            TK_RBRACKET => "TK_RBRACKET",
             // None
             TK_NONE => "TK_NONE",
         };

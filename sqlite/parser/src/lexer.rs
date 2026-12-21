@@ -265,8 +265,7 @@ impl<'a> Iterator for Lexer<'a> {
                 b'\'' | b'"' | b'`' => Some(self.mark(|l| l.eat_lit_or_id())),
                 b'.' => Some(self.mark(|l| l.eat_dot_or_frac(false))),
                 b'0'..=b'9' => Some(self.mark(|l| l.eat_number())),
-                b'[' => Some(Ok(self.eat_one_token(TokenType::TK_LBRACKET))),
-                b']' => Some(Ok(self.eat_one_token(TokenType::TK_RBRACKET))),
+                b'[' => Some(self.mark(|l| l.eat_bracket_id())),
                 b'?' | b'$' | b'@' | b':' => Some(self.mark(|l| l.eat_var())),
                 b'#' => {
                     let start = self.offset;
@@ -651,6 +650,26 @@ impl<'a> Lexer<'a> {
         }
 
         Ok(Token::new(&self.input[start..self.offset], tt))
+    }
+
+    /// A name in brackets, as in `[my col]`. Like SQLite, the name ends at the
+    /// first `]`, and it has no escape for `]`.
+    fn eat_bracket_id(&mut self) -> Result<Token<'a>> {
+        let start = self.offset;
+        self.eat_and_assert(|b| b == b'[');
+        if !self.eat_past(b']') {
+            cold();
+            let token_text = String::from_utf8_lossy(&self.input[start..self.offset]).to_string();
+            return Err(Error::UnterminatedBracket {
+                span: (start, self.offset - start).into(),
+                token_text,
+                offset: start,
+            });
+        }
+        Ok(Token::new(
+            &self.input[start..self.offset],
+            TokenType::TK_ID,
+        ))
     }
 
     fn eat_dot_or_frac(&mut self, has_digit_prefix: bool) -> Result<Token<'a>> {
@@ -1069,8 +1088,12 @@ mod tests {
                 b"0x1A3F_5678e9".as_slice(),
                 Token::new(b"0x1A3F_5678e9", TokenType::TK_INTEGER),
             ),
-            (b"[".as_slice(), Token::new(b"[", TokenType::TK_LBRACKET)),
-            (b"]".as_slice(), Token::new(b"]", TokenType::TK_RBRACKET)),
+            (b"[a b]".as_slice(), Token::new(b"[a b]", TokenType::TK_ID)),
+            (b"[]".as_slice(), Token::new(b"[]", TokenType::TK_ID)),
+            (
+                b"[a\"b]".as_slice(),
+                Token::new(b"[a\"b]", TokenType::TK_ID),
+            ),
             (
                 b"?123".as_slice(),
                 Token::new(b"?123", TokenType::TK_VARIABLE),
@@ -1460,12 +1483,11 @@ mod tests {
             ),
             // Like SQLite, the name is greedy: "::" after a name is a part of it.
             (
-                b"a[$lo::hi]".as_slice(),
+                b"($lo::hi)".as_slice(),
                 vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
+                    Token::new(b"(", TokenType::TK_LP),
                     Token::new(b"$lo::hi", TokenType::TK_VARIABLE),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
+                    Token::new(b")", TokenType::TK_RP),
                 ],
             ),
             (

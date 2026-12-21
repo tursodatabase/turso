@@ -2557,11 +2557,8 @@ fn sql_key_ranges(sql: &str, keys: &mut Vec<std::ops::Range<usize>>) {
                 value(false)
             }
             (State::PragmaName { .. }, TokenType::TK_EQ | TokenType::TK_LP) => State::None,
-            // `schema.name` and `[name]`.
-            (
-                state @ State::PragmaName { .. },
-                TokenType::TK_DOT | TokenType::TK_LBRACKET | TokenType::TK_RBRACKET,
-            ) => state,
+            // `schema.name`.
+            (state @ State::PragmaName { .. }, TokenType::TK_DOT) => state,
             (State::PragmaName { .. }, _) => State::PragmaName {
                 // The pragma name can be quoted, in any letter case.
                 hexkey: token_type != TokenType::TK_ILLEGAL

@@ -2923,14 +2923,7 @@ mod typing {
             _usage_role: &turso_core::UsageRole,
         ) -> Result<ValueType> {
             *self.search_order.lock().unwrap() = search_order.to_vec();
-            let element = named_type(&ty.name);
-            let named = match (element, ty.array_dimensions) {
-                (_, 0) => element,
-                (Some(INT), _) => Some(INT_ARRAY),
-                (Some(TEXT), _) => Some(TEXT_ARRAY),
-                _ => None,
-            };
-            named
+            named_type(&ty.name)
                 .map(plain)
                 .ok_or_else(|| type_error(format!("type \"{}\" does not exist", ty.name)))
         }
@@ -2940,15 +2933,15 @@ mod typing {
             column: &str,
             ty: ValueType,
         ) -> Result<turso_core::dialect::DeclaredType> {
-            let (name, array_dimensions) = match ty.ty.id {
-                INT => ("integer", 0),
-                TEXT => ("text", 0),
-                BOOL => ("boolean", 0),
-                VARCHAR => ("varchar", 0),
-                PAIR => ("pair", 0),
-                ABS => ("absint", 0),
-                INT_ARRAY => ("integer", 1),
-                TEXT_ARRAY => ("text", 1),
+            let name = match ty.ty.id {
+                INT => "integer",
+                TEXT => "text",
+                BOOL => "boolean",
+                VARCHAR => "varchar",
+                PAIR => "pair",
+                ABS => "absint",
+                INT_ARRAY => "intarray",
+                TEXT_ARRAY => "textarray",
                 other => {
                     return Err(dialect_error(
                         "42P16",
@@ -2961,7 +2954,7 @@ mod typing {
                     namespace: None,
                     name: name.to_string(),
                     size: None,
-                    array_dimensions,
+                    array_dimensions: 0,
                 },
                 collation: None,
             })
@@ -7690,8 +7683,7 @@ fn typer_runs_keys_of_expressions_with_the_engine_order_of_their_type() {
 #[test]
 fn typer_decides_the_types_of_columns() {
     let (_dialect, _db, conn) = typed_tables_db("typer_decides_the_types_of_columns.db");
-    conn.execute("CREATE TABLE k (a INTEGER[], p PAIR)")
-        .unwrap();
+    conn.execute("CREATE TABLE k (a INTARRAY, p PAIR)").unwrap();
     conn.execute("INSERT INTO k VALUES (arr(1, 2), pair(3, 4))")
         .unwrap();
     assert_eq!(

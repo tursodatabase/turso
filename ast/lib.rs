@@ -1540,14 +1540,6 @@ impl Name {
             quote: None,
         }
     }
-    /// Create a name parsed from a bracket-quoted identifier (`[name]`),
-    /// remembering the bracket quoting so the name renders back as written.
-    pub fn bracketed(s: String) -> Self {
-        Self {
-            value: NameText::from(s),
-            quote: Some('['),
-        }
-    }
     /// Parse name from the string (e.g. handle quoting and handle escaped quotes)
     pub fn from_string(s: impl AsRef<str>) -> Self {
         let s = s.as_ref();
