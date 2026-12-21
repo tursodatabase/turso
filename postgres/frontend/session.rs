@@ -2396,19 +2396,27 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
     schemas
 }
 
+/// Refuses a statement that writes a catalog table or view, as PostgreSQL
+/// does. A table of the same name in a schema of the user's is not a
+/// catalog table.
 fn reject_catalog_dml(stmt: &ast::Stmt) -> Result<()> {
-    let table_name = match stmt {
-        ast::Stmt::Insert { tbl_name, .. } => Some(tbl_name.name.as_str()),
-        ast::Stmt::Delete { tbl_name, .. } => Some(tbl_name.name.as_str()),
-        ast::Stmt::Update(update) => Some(update.tbl_name.name.as_str()),
+    let tbl_name = match stmt {
+        ast::Stmt::Insert { tbl_name, .. } => Some(tbl_name),
+        ast::Stmt::Delete { tbl_name, .. } => Some(tbl_name),
+        ast::Stmt::Update(update) => Some(&update.tbl_name),
         _ => None,
     };
 
-    let Some(table_name) = table_name else {
+    let Some(tbl_name) = tbl_name else {
         return Ok(());
     };
+    let table_name = tbl_name.name.as_str();
+    let is_in_catalog_schema = tbl_name
+        .namespace
+        .as_ref()
+        .is_none_or(|schema| schema.as_str() == "main");
 
-    if !catalog::is_catalog_table_name(table_name) {
+    if !is_in_catalog_schema || !catalog::is_catalog_table_name(table_name) {
         return Ok(());
     }
 

@@ -62,3 +62,16 @@ test role-cannot-take-an-oid-from-the-oid-counter {
 expect error {
     permission denied for sequence __turso_internal_oids
 }
+
+# A table of a schema of the user's can have the name of a catalog. It is
+# not the catalog, so statements write it.
+test table-with-the-name-of-a-catalog-in-public-is-written {
+    CREATE TABLE public.pg_authid (a int);
+    INSERT INTO public.pg_authid VALUES (1), (2);
+    UPDATE public.pg_authid SET a = a + 10 WHERE a = 1;
+    DELETE FROM public.pg_authid WHERE a = 2;
+    SELECT a FROM public.pg_authid;
+}
+expect {
+    11
+}
