@@ -1144,13 +1144,8 @@ pub fn sqlite_column_type_check(
         }
         return Ok(());
     };
-    // As in SQLite, the `[]` of `INTEGER[]` is part of the type name.
-    let type_name = &format!(
-        "{}{}",
-        column_declared_type(&col_type.name),
-        "[]".repeat(col_type.array_dimensions as usize)
-    );
-    if !col_type.is_array() && is_builtin_strict_type(&col_type.name) {
+    let type_name = column_declared_type(&col_type.name);
+    if is_builtin_strict_type(&col_type.name) {
         return Ok(());
     }
 

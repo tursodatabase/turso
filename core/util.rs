@@ -993,11 +993,9 @@ pub(crate) fn type_from_name(type_name: &str) -> (Type, bool) {
 
 /// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and `` `INTEGER` ``
 /// here, and removed only `[INTEGER]` brackets. Existing databases depend on that.
-/// An array type such as `INTEGER[]` is never a rowid alias.
 pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
-    !written_type.is_array()
-        && (written_type.name.eq_ignore_ascii_case("INTEGER")
-            || written_type.name.eq_ignore_ascii_case("[INTEGER]"))
+    written_type.name.eq_ignore_ascii_case("INTEGER")
+        || written_type.name.eq_ignore_ascii_case("[INTEGER]")
 }
 
 #[derive(Debug, Default, PartialEq)]
