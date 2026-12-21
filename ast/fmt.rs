@@ -737,145 +737,6 @@ impl WriteSql for Stmt {
                 }
                 Ok(())
             }
-            Self::CreateType {
-                if_not_exists,
-                type_name,
-                body,
-            } => {
-                s.keyword("CREATE")?;
-                s.keyword("TYPE")?;
-                if *if_not_exists {
-                    s.keyword("IF")?;
-                    s.keyword("NOT")?;
-                    s.keyword("EXISTS")?;
-                }
-                s.text(type_name)?;
-                match body {
-                    CreateTypeBody::Struct(fields) => {
-                        s.keyword("AS")?;
-                        s.text("STRUCT")?;
-                        write_type_fields(fields, s, context)?;
-                    }
-                    CreateTypeBody::Union(fields) => {
-                        s.keyword("AS")?;
-                        s.text("UNION")?;
-                        write_type_fields(fields, s, context)?;
-                    }
-                    CreateTypeBody::Enum { labels, identity } => {
-                        s.keyword("AS")?;
-                        s.text("ENUM")?;
-                        s.punct("(")?;
-                        for (i, label) in labels.iter().enumerate() {
-                            if i > 0 {
-                                s.punct(",")?;
-                            }
-                            s.text(&Name::exact(label.label.clone()).as_literal())?;
-                            if let Some(id) = label.id {
-                                s.punct("=")?;
-                                s.text(&id.to_string())?;
-                            }
-                        }
-                        s.punct(")")?;
-                        if let Some(identity) = identity {
-                            s.text("IDENTITY")?;
-                            s.text(&identity.to_string())?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Self::CreateDomain {
-                if_not_exists,
-                domain_name,
-                base_type,
-                default,
-                not_null,
-                constraints,
-            } => {
-                s.keyword("CREATE")?;
-                s.text("DOMAIN")?;
-                if *if_not_exists {
-                    s.keyword("IF")?;
-                    s.keyword("NOT")?;
-                    s.keyword("EXISTS")?;
-                }
-                s.text(domain_name)?;
-                s.keyword("AS")?;
-                s.text(base_type)?;
-                if let Some(ref def) = default {
-                    s.keyword("DEFAULT")?;
-                    def.write_sql(s, context)?;
-                }
-                if *not_null {
-                    s.keyword("NOT")?;
-                    s.keyword("NULL")?;
-                }
-                for c in constraints {
-                    if let Some(ref name) = c.name {
-                        s.keyword("CONSTRAINT")?;
-                        s.text(name)?;
-                    }
-                    s.keyword("CHECK")?;
-                    s.punct("(")?;
-                    c.check.write_sql(s, context)?;
-                    s.punct(")")?;
-                }
-                Ok(())
-            }
-            Self::AlterType { type_name, body } => {
-                s.keyword("ALTER")?;
-                s.keyword("TYPE")?;
-                s.text(type_name)?;
-                let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
-                match body {
-                    AlterTypeBody::AddValue {
-                        label,
-                        if_not_exists,
-                        position,
-                    } => {
-                        s.keyword("ADD")?;
-                        s.text("VALUE")?;
-                        if *if_not_exists {
-                            s.keyword("IF")?;
-                            s.keyword("NOT")?;
-                            s.keyword("EXISTS")?;
-                        }
-                        s.text(&quote(label))?;
-                        match position {
-                            Some(EnumPosition::Before(other)) => {
-                                s.keyword("BEFORE")?;
-                                s.text(&quote(other))?;
-                            }
-                            Some(EnumPosition::After(other)) => {
-                                s.keyword("AFTER")?;
-                                s.text(&quote(other))?;
-                            }
-                            None => {}
-                        }
-                    }
-                    AlterTypeBody::RenameValue { from, to } => {
-                        s.keyword("RENAME")?;
-                        s.text("VALUE")?;
-                        s.text(&quote(from))?;
-                        s.keyword("TO")?;
-                        s.text(&quote(to))?;
-                    }
-                }
-                Ok(())
-            }
-            Self::DropType {
-                if_exists,
-                type_name,
-            } => {
-                s.keyword("DROP")?;
-                s.keyword("TYPE")?;
-                if *if_exists {
-                    s.keyword("IF")?;
-                    s.keyword("EXISTS")?;
-                }
-                s.text(type_name)?;
-                Ok(())
-            }
             Self::CreateSequence {
                 if_not_exists,
                 seq_name,
@@ -976,19 +837,6 @@ impl WriteSql for Stmt {
                 policy_name.write_sql(s, context)?;
                 s.keyword("ON")?;
                 tbl_name.write_sql(s, context)
-            }
-            Self::DropDomain {
-                if_exists,
-                domain_name,
-            } => {
-                s.keyword("DROP")?;
-                s.text("DOMAIN")?;
-                if *if_exists {
-                    s.keyword("IF")?;
-                    s.keyword("EXISTS")?;
-                }
-                s.text(domain_name)?;
-                Ok(())
             }
         }
     }
@@ -1228,11 +1076,6 @@ impl WriteSql for Expr {
                 s.punct(".")?;
                 qualified.write_sql(s, context)
             }
-            Self::FieldAccess { base, field, .. } => {
-                base.write_sql(s, context)?;
-                s.punct(".")?;
-                field.write_sql(s, context)
-            }
             Self::Raise(rt, err) => {
                 s.keyword("RAISE")?;
                 s.punct("(")?;
@@ -1268,12 +1111,6 @@ impl WriteSql for Expr {
                 s.text("ARRAY")?;
                 s.punct("[")?;
                 comma(elements, s, context)?;
-                s.punct("]")
-            }
-            Self::Subscript { base, index } => {
-                base.write_sql(s, context)?;
-                s.punct("[")?;
-                index.write_sql(s, context)?;
                 s.punct("]")
             }
         }
@@ -1340,8 +1177,6 @@ impl WriteSql for Operator {
             Self::Or => s.keyword("OR"),
             Self::RightShift => s.punct(">>"),
             Self::Subtract => s.punct("-"),
-            Self::ArrayContains => s.punct("@>"),
-            Self::ArrayOverlap => s.punct("&&"),
         }
     }
 }
@@ -2823,23 +2658,6 @@ impl WriteSql for FrameExclude {
             Self::Ties => s.keyword("TIES"),
         }
     }
-}
-
-/// Emit a parenthesized, comma-separated list of `name Type` pairs.
-fn write_type_fields<C: ToSqlContext>(
-    fields: &[TypeField],
-    s: &mut SqlWriter<'_>,
-    context: &C,
-) -> fmt::Result {
-    s.punct("(")?;
-    for (i, field) in fields.iter().enumerate() {
-        if i > 0 {
-            s.punct(",")?;
-        }
-        field.name.write_sql(s, context)?;
-        field.field_type.write_sql(s, context)?;
-    }
-    s.punct(")")
 }
 
 fn comma<I, C: ToSqlContext>(items: I, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result

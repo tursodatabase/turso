@@ -29,7 +29,6 @@ pub fn schema_builder(
 fn builtin_catalog(
     mut builder: SchemaBuilder,
     rules: &'static dyn IdentRules,
-    enable_custom_types: bool,
 ) -> crate::Result<SchemaBuilder> {
     let pragma_tables = pragma_tables()?;
     #[cfg(feature = "json")]
@@ -56,9 +55,6 @@ fn builtin_catalog(
         builder = builder
             .internal_vtab(crate::dbpage::DbPageTable::new())?
             .internal_vtab(crate::btree_dump::BtreeDumpTable::new())?;
-    }
-    if enable_custom_types {
-        builder = builder.internal_vtab(crate::turso_types_vtab::TursoTypesTable::new())?;
     }
     Ok(builder)
 }

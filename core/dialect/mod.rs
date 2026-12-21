@@ -23,7 +23,6 @@ pub mod catalog;
 pub mod checks;
 pub mod funcs;
 pub mod typer;
-mod typing;
 
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
@@ -53,7 +52,6 @@ pub use typer::{
     FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
     ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
 };
-pub use typing::{DialectTyping, FunctionInfo, Untyped};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
@@ -204,7 +202,6 @@ impl dyn Dialect {
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
             .foreign_key_order(self.foreign_key_order())
-            .foreign_key_comparison_lookup(self.foreign_key_comparison_lookup())
             .build())
     }
 }
@@ -341,37 +338,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// always resolve with SQLite semantics instead.
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>>;
 
-    /// Whether `func` is stable: while one statement runs, every call of
-    /// `func` with the same arguments returns the same value, and a call has
-    /// no side effects. The value can differ from one statement to the next.
-    /// Examples are a function that returns the time at which the statement
-    /// started and a function that reads a session setting.
-    ///
-    /// A function that is not stable is volatile: two calls in one statement
-    /// can return different values, as for a random number or a clock that
-    /// is read at each call.
-    ///
-    /// The engine asks only about a function that is not deterministic. It
-    /// can compute a stable call once and use the value in several places,
-    /// or compute the call several times where one value is expected.
-    fn is_stable_function(&self, func: &Func) -> bool;
-
-    /// Whether `word` is a keyword of the dialect that stands for a value
-    /// in an expression. The value is fixed while a statement runs and can
-    /// be different in the next statement. The engine gets the value when
-    /// the statement runs: it calls [Dialect::exec_scalar_function] with
-    /// the word as the name and no arguments. A keyword literal with a
-    /// word that the dialect does not know is an error in an expression.
-    fn is_value_keyword(&self, word: &str) -> bool;
-
-    /// Whether `expr` is a constant that cannot fail: it reads no row,
-    /// gives the same value each time, and raises no error. The engine
-    /// asks about an expression that it cannot decide itself, such as a
-    /// cast of a literal, where the dialect knows which text the type
-    /// accepts. The engine can leave such an expression out of a statement
-    /// when nothing reads its value.
-    fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool;
-
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
     ///
@@ -384,49 +350,6 @@ pub trait Dialect: Send + Sync + 'static {
         func: &ScalarFunc,
         args: &[Register],
     ) -> Result<Value>;
-
-    /// Execute a dialect scalar function at runtime.
-    ///
-    /// Receives the connection — unlike extension functions — because
-    /// catalog functions (e.g. `pg_get_tabledef`) need to inspect the
-    /// schema. Only reached through [`Func::Dialect`],
-    /// so a dialect that never resolves to that variant returns a
-    /// "no such function" error.
-    fn exec_scalar_function(&self, conn: &Connection, name: &str, args: &[Value]) -> Result<Value>;
-
-    /// The SQL function that a call of `name` with `argument_count`
-    /// arguments calls. A dialect uses it for functions that users define
-    /// with an SQL expression. Consulted for a name that
-    /// [`Dialect::resolve_function`] does not resolve, before extension
-    /// functions. `argument_types` gives the types of the arguments once
-    /// they are bound, and is None before that.
-    fn resolve_sql_function(
-        &self,
-        scope: &FunctionScope<'_>,
-        name: &str,
-        argument_count: usize,
-        argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
-    ) -> Result<SqlFunctionLookup>;
-
-    /// Whether this dialect needs the custom-type machinery (ENCODE,
-    /// affinity metadata) regardless of the experimental database flag.
-    /// A dialect whose type system leans on custom types (e.g. PostgreSQL)
-    /// returns true so its databases never open with the machinery off.
-    fn requires_custom_types(&self) -> bool;
-
-    /// Whether a column of a virtual table that declares a registered type
-    /// holds values of that type, as the columns of PostgreSQL's catalogs do.
-    fn virtual_columns_have_declared_types(&self) -> bool;
-
-    /// Whether a comparison of a `timestamp` with a `timestamptz` is allowed.
-    ///
-    /// FIXME(pg-catalog): HACK. This stands in for pg_operator's comparison
-    /// operators of the two types and for pg_cast's implicit cast of timestamp
-    /// to timestamptz. It is correct ONLY while both types store the same
-    /// number and the session time zone is always UTC. Delete it with the
-    /// pg_operator and pg_cast lookup. The SQLite frontend has no such cast,
-    /// so the comparison is an error there.
-    fn compares_timestamp_with_timestamptz(&self) -> bool;
 
     /// Whether `t.c` reads only the nearest query that has a table named `t`.
     ///
@@ -450,13 +373,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `a, b JOIN c ON ...` sees `a`. In PostgreSQL JOIN binds tighter than a
     /// comma: the condition only sees `b` and `c`.
     fn join_condition_reads_only_tables_since_comma(&self) -> bool;
-
-    /// Whether a qualified name such as `x.y`, where no table in scope is
-    /// named `x`, is reported as a missing table instead of a missing column.
-    ///
-    /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
-    /// a missing FROM-clause entry for `x`, which is an undefined table.
-    fn unknown_qualifier_is_missing_table(&self) -> bool;
 
     /// Whether RETURNING names the row that the statement wrote by the table
     /// name of the target, instead of through the FROM entry of the target.
@@ -550,10 +466,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// The decisions of the dialect to accept or refuse a statement. A
     /// dialect that implements [DialectChecks] itself returns `self`.
     fn checks(&self) -> &dyn DialectChecks;
-
-    /// How the dialect types expressions. A dialect that implements
-    /// [DialectTyping] itself returns `self`.
-    fn typing(&self) -> &dyn DialectTyping;
 
     /// Returns the dialect's typer, or None in SQLite.
     /// - `schema`: where the typer finds user types and functions. None for a definition that is
@@ -725,13 +637,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// the table has pending trigger events.
     fn table_removal_runs_foreign_key_actions(&self) -> bool;
 
-    /// How a foreign key compares a value of a child key column with a value
-    /// of the parent key column that it references, when the two columns
-    /// have different types (see [ForeignKeyComparisonLookup]). The schema
-    /// keeps the lookup and calls it when it resolves a foreign key. SQLite
-    /// compares the stored values of every key.
-    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup;
-
     /// Which UPDATE checks a child key that it assigns without changing it
     /// (see [UnchangedChildKeyCheck]).
     fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
@@ -851,13 +756,6 @@ pub trait Dialect: Send + Sync + 'static {
     ///   havingQual), so `SELECT 1 FROM t HAVING true` returns one row.
     fn having_makes_query_grouped(&self) -> bool;
 
-    /// Whether each ORDER BY term of a SELECT DISTINCT must be a result
-    /// column.
-    ///
-    /// PostgreSQL raises SQLSTATE 42P10 (parse_clause.c,
-    /// transformDistinctClause). SQLite sorts by any expression.
-    fn distinct_order_by_must_be_result_column(&self) -> bool;
-
     /// Whether integer division by zero raises an error.
     ///
     /// PostgreSQL raises SQLSTATE 22012. SQLite returns NULL.
@@ -870,12 +768,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `SELECT abs(-9223372036854775808) FROM t` returns no rows when t is empty.
     /// PostgreSQL evaluates constants when it plans the statement and raises the error.
     fn evaluates_failing_constants_when_reached(&self) -> bool;
-
-    /// FIXME(pg-catalog): This hand-codes prorettype of the pg_proc entries mod(smallint, smallint), mod(integer, integer) and mod(bigint, bigint), which return their argument type. A lookup in a pg_proc table replaces this.
-    /// Whether `mod` of two integers returns an integer.
-    ///
-    /// PostgreSQL returns an integer. SQLite always returns a REAL.
-    fn mod_of_integers_is_integer(&self) -> bool;
 
     /// Whether `sum()` and `avg()` count their infinite inputs apart from
     /// the total of the finite ones.
@@ -902,26 +794,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// existing row. SQLite raises an error unless the table is empty.
     fn add_column_computes_default_for_existing_rows(&self) -> bool;
 
-    /// Whether `CREATE INDEX` accepts qualified column names such as `t.a`
-    /// in its indexed terms.
-    ///
-    /// PostgreSQL accepts them. SQLite raises an error.
-    fn allows_qualified_columns_in_index_terms(&self) -> bool;
-
-    /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date and json to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
-    /// Whether a CAST from a custom type that reads text and has an ENCODE
-    /// (such as date, timestamp or json) is refused when its target does
-    /// not read text.
-    ///
-    /// PostgreSQL has no cast from these types to numbers, booleans or bytea:
-    /// `date '2020-01-01'::int` fails. SQLite reads the text as a number, so
-    /// it gives 2020, which is a wrong answer. A number stored into or cast
-    /// to one of these types is read as its text, so `20200101::date` gives
-    /// 2020-01-01 where PostgreSQL refuses it: tursopg binds a parameter sent
-    /// without a type as a number when its text is one, and refusing numbers
-    /// would refuse such parameters too.
-    fn text_input_types_refuse_other_kinds(&self) -> bool;
-
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
@@ -946,60 +818,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `a`.
     fn fires_triggers_in_name_order(&self) -> bool;
 
-    /// Whether CREATE TABLE AS declares a column of a registered type that
-    /// keeps its stored value, such as a float, with the name of the type, as
-    /// PostgreSQL keeps the type of each result column. If not, it declares
-    /// the affinity of the expression, as SQLite does.
-    fn ctas_declares_registered_types(&self) -> bool;
-    /// Appends a blob element of an array to the array's text, as in
-    /// `{"X'6162'"}`.
-    ///
-    /// PostgreSQL writes a bytea element as quoted hex: `{"\\x6162"}`.
-    fn write_array_blob_element(&self, out: &mut String, blob: &[u8]);
-
-    /// The name of the function that runs `a @> b` when neither operand is
-    /// an array, or None when the array function runs it too.
-    ///
-    /// PostgreSQL's `@>` also compares jsonb values: the frontend gives a
-    /// function that it registers. SQLite has no `@>`, and Turso's `@>`
-    /// compares arrays.
-    ///
-    /// FIXME(pg-catalog): This hand-codes the pg_operator entry `jsonb @> jsonb`, whose function is jsonb_contains, beside the entry `anyarray @> anyarray`, whose function is arraycontains. A lookup in pg_operator by the types of the operands replaces this.
-    fn json_contains_function(&self) -> Option<&'static str>;
-
-    /// The type of the expression `expr`. The answer is final: the dialect
-    /// has no type to fall back on, and types the sub-expressions of `expr`
-    /// itself through `typer`. `expr` has no parentheses, unary plus or
-    /// COLLATE around it.
-    fn type_of(&self, expr: &ast::Expr, typer: &ExprTyper<'_, '_>) -> ExprType;
-
-    /// Chooses the operator `op` for operands of the given types: one type
-    /// for a prefix operator, two for the others. `op` is an arithmetic, bit
-    /// or comparison operator, `||`, `~~` (LIKE), `@>` or `&&`. An error refuses the
-    /// operator. `operands` gives
-    /// the types, and is only called by a dialect that needs them.
-    fn choose_operator(
-        &self,
-        op: &str,
-        operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice>;
-
-    /// The type that the inputs of a construct that gives one value or one
-    /// column from several, have in common, which each input is cast to.
-    /// `construct` is the name of the construct as a dialect words it in an
-    /// error: `CASE`, `COALESCE`, `GREATEST`, `LEAST`, `UNION`, `INTERSECT` or
-    /// `EXCEPT`. `inputs` gives the types of the inputs, and is only called by
-    /// a dialect that needs them. The inputs are in the order of the construct,
-    /// but for a CASE, whose ELSE result comes first and then the THEN results,
-    /// as PostgreSQL lists them. A NULL input has no type. An error refuses
-    /// the inputs, as PostgreSQL does when they have no type in common. `None`
-    /// leaves the type to the engine.
-    fn choose_common_type(
-        &self,
-        construct: &str,
-        inputs: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<ast::Type>>;
-
     /// Whether core compares the types of the two sides of each comparison in
     /// a CHECK constraint of a STRICT table when it creates the table, and
     /// refuses a mismatch such as a text column against an integer. A dialect
@@ -1008,57 +826,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// operators that have no row, and cast the operands that have one.
     fn core_checks_check_constraint_types(&self) -> bool;
 
-    /// Chooses how the call of function `name` runs, from the types of its
-    /// arguments, and then of the sort terms of its WITHIN GROUP. `windowed`
-    /// is true for a call with an OVER clause. `args` gives the types, and is
-    /// only called by a dialect that needs them. An error refuses the call. A
-    /// function that the dialect does not choose runs as the engine runs it,
-    /// whatever the arguments are.
-    fn choose_function(
-        &self,
-        name: &str,
-        windowed: bool,
-        args: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<FunctionChoice>;
-
-    /// Whether the dialect chooses the calls of a function of this name
-    /// ([Dialect::choose_function]), although the engine has none. A call of
-    /// the name is not refused as an unknown function, for any number of
-    /// arguments: the choice refuses a call that no function takes, or gives
-    /// the function that runs it.
-    fn chooses_function_named(&self, name: &str) -> bool;
-
-    /// Chooses the `=` of `x IN (a, b, ...)` for the values that read no
-    /// column, when the dialect picks one type for `x` and all of them at
-    /// once. `operands` gives the types of `x` and then of each value, and is
-    /// only called by a dialect that needs them. `None` compares each value
-    /// with `x` alone through [Dialect::choose_operator], as SQLite does, and
-    /// so is a value that reads a column.
-    fn choose_list_operator(
-        &self,
-        op: &str,
-        operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>>;
-
-    /// The error for an operator that no function runs for operands of these
-    /// types, such as `date * 2`. `operand_types` has one name for a prefix
-    /// operator and two for the others.
-    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError;
-
     /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
     /// constraint that names the dropped column.
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey;
-
-    /// Decides a cast of `operand` to the type `target`, as written. `source`
-    /// gives the type of the operand, and is only called by a dialect that
-    /// needs it.
-    fn apply_cast(
-        &self,
-        operand: &ast::Expr,
-        source: &dyn Fn() -> CastSource,
-        target: &TypeRef,
-        context: CastContext,
-    ) -> Result<CastDecision>;
 
     /// Whether a statement converts the new values of a row to the types of
     /// their columns before it checks NOT NULL.
@@ -1081,15 +851,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck;
-}
-
-/// The message of the default [Dialect::undefined_operator_error].
-pub fn undefined_operator_message(op: &str, operand_types: &[String]) -> String {
-    match operand_types {
-        [operand] => format!("operator does not exist: {op} {operand}"),
-        [left, right] => format!("operator does not exist: {left} {op} {right}"),
-        _ => unreachable!("an operator has one or two operands"),
-    }
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result
@@ -1144,184 +905,6 @@ pub struct OperatorFunction {
 }
 
 pub use crate::translate::alter::literal_default_value;
-pub use crate::translate::expr::expr_type::{
-    array_valued_type, cast_type, column_type_refs, field_type, first_and_third_arguments,
-    iif_values, is_domain, same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
-};
-
-/// What a dialect decided for the call of a function.
-#[derive(Debug, Clone)]
-pub enum FunctionChoice {
-    /// The engine's own rules run the call. SQLite always gives this.
-    ///
-    /// FIXME(pg-proc-only): The PostgreSQL frontend must not give this. It runs
-    /// a SQLite function on the stored form of the arguments. Every call of the
-    /// PostgreSQL frontend is resolved through pg_proc and runs the function of
-    /// the `prosrc` of its row. It is to be removed from that frontend.
-    LeftToTheEngine,
-    /// The call runs with the changes of the choice.
-    Chosen(ChosenFunction),
-}
-
-/// How a dialect changes the call of a function: the function that runs, and
-/// the type each argument is cast to before the call.
-#[derive(Debug, Clone)]
-pub struct ChosenFunction {
-    /// The function that runs in place of the one that was written, with the
-    /// same arguments. `None` keeps the function.
-    pub function: Option<String>,
-    /// For each argument in order, the type it is cast to, or `None` to leave
-    /// it. Arguments after the last entry are left.
-    pub cast_args: Vec<Option<ast::Type>>,
-    /// The type the call is cast to, which gives the result the type of the
-    /// function that runs. The engine does not ask the dialect about the
-    /// call that it has cast.
-    pub cast_result: Option<ast::Type>,
-}
-
-/// What is known about the type of an operand.
-#[derive(Debug, Clone)]
-pub enum OperandType {
-    /// A string literal, with its text. Its type comes from where it is used.
-    StringLiteral(String),
-    /// A parameter. Its type comes from where it is used.
-    Untyped,
-    /// A type registered in the schema, such as `smallint`, `date` or `uuid`.
-    /// The name is exactly the type of the value.
-    Registered(ast::Type),
-    /// An enum type registered in the schema. A domain over an enum is the enum.
-    Enum(ast::Type),
-    /// FIXME(registered-types): The engine's own storage type of a value that has no registered type. One engine type stands for several types that the dialect tells apart: see [EngineType]. Once those types are registered, they are `Registered`, and this variant and the workarounds in `postgres/frontend/operators.rs` go away.
-    Engine {
-        ty: EngineType,
-        array_dimensions: u32,
-    },
-    /// A record, such as the row of a table.
-    Record,
-    /// The literal NULL. Its type comes from where it is used.
-    Null,
-    /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
-    /// A value that nothing declares a type for: a subquery, or a value
-    /// read from a column of a table that is not STRICT.
-    Unnamed,
-}
-
-/// The types that the engine stores without registering them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngineType {
-    /// An integer column, an integer expression or a boolean when the schema
-    /// registers no type for conditions. A dialect with a 32-bit and a 64-bit
-    /// integer cannot tell them apart: `count(*)` is the same type as an
-    /// integer column.
-    Integer,
-    /// A real number. A dialect with a single and a double precision cannot
-    /// tell them apart.
-    Real,
-    /// A decimal number written in the statement, such as `0.5`.
-    Decimal,
-    /// A number that may be an integer or a real.
-    Number,
-    /// Text. It is also the type of a value that a cast to a registered type
-    /// such as uuid or json gives.
-    Text,
-    Blob,
-}
-
-impl EngineType {
-    /// The SQL name that a CAST to this type uses.
-    pub fn sql_name(self) -> &'static str {
-        match self {
-            Self::Integer => "INTEGER",
-            Self::Real => "REAL",
-            Self::Decimal | Self::Number => "NUMERIC",
-            Self::Text => "TEXT",
-            Self::Blob => "BLOB",
-        }
-    }
-}
-
-/// Where a cast is written, from the narrowest to the widest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CastContext {
-    Implicit,
-    Assignment,
-    Explicit,
-}
-
-/// What is known about the type of a cast operand.
-#[derive(Debug, Clone)]
-pub enum CastSource {
-    /// A string literal or a parameter. Its type comes from where it is used.
-    Untyped,
-    /// A value of a known type, and the type the dialect assigns to it when
-    /// the dialect typed the expression of the value.
-    Typed(TypeRef, Option<ast::DialectType>),
-    /// A value that nothing declares a type for, such as NULL.
-    Unnamed,
-}
-
-/// A type in a cast: the type of the operand, or the target.
-#[derive(Debug, Clone)]
-pub struct TypeRef {
-    pub identity: TypeIdentity,
-    /// 0 for a type that is not an array.
-    pub array_dimensions: u32,
-    /// The modifiers of the type as they are written or declared, such as the
-    /// 3 of `varchar(3)` or the 10 and 2 of `numeric(10, 2)`. Core does not
-    /// interpret them. Empty for a type without modifiers, and for the type of
-    /// an expression.
-    pub modifiers: Vec<ast::Expr>,
-}
-
-/// How core knows a type.
-#[derive(Debug, Clone)]
-pub enum TypeIdentity {
-    /// A type of the schema's type registry. Every name and alias of the type
-    /// gives this one definition.
-    Registered(Arc<TypeDef>),
-    /// A type that is not registered, by the name it is written with, such
-    /// as `INTEGER`. The same name can stand for different types in a column,
-    /// in a CAST and as the type of an expression.
-    Name(String),
-}
-
-impl TypeRef {
-    /// The name of the type: the one it is registered with, or the one it is
-    /// written with.
-    pub fn name(&self) -> &str {
-        match &self.identity {
-            TypeIdentity::Registered(type_def) => type_def.stored_name(),
-            TypeIdentity::Name(name) => name,
-        }
-    }
-
-    /// The enum type that this type names. None for any other type, and for
-    /// an array of an enum.
-    pub fn enum_type(&self) -> Option<&TypeDef> {
-        match &self.identity {
-            TypeIdentity::Registered(type_def)
-                if self.array_dimensions == 0
-                    && !type_def.is_builtin
-                    && type_def.enum_values().is_some() =>
-            {
-                Some(type_def)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// What `Dialect::apply_cast` decides about a cast.
-#[derive(Debug, Clone)]
-pub enum CastDecision {
-    /// The dialect decided the cast. The engine casts this operand, which
-    /// may be the operand of the cast wrapped in a conversion, to the target.
-    /// The engine makes no check of the source type, but a target of a
-    /// custom type still runs its ENCODE.
-    Applied(ast::Expr),
-    /// The dialect leaves the cast to the rules of the engine.
-    EngineRules,
-}
 
 /// A clause of a SELECT whose names `Dialect::clause_scope` describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1407,25 +990,6 @@ pub enum UnchangedChildKeyCheck {
     RowsOfThisTransaction,
 }
 
-/// Decides how a foreign key compares a value of a child key column with a
-/// value of the parent key column that it references, from the types of the
-/// two columns. The schema calls it when it resolves a foreign key, for two
-/// columns of STRICT tables whose declared types differ.
-pub type ForeignKeyComparisonLookup = fn(
-    schema: &crate::schema::Schema,
-    child: &KeyColumnTypes,
-    parent: &KeyColumnTypes,
-) -> ForeignKeyComparison;
-
-/// The types of a key column of a foreign key (see [column_type_refs]).
-#[derive(Debug)]
-pub struct KeyColumnTypes {
-    /// The declared type, which can be a domain.
-    pub declared: TypeRef,
-    /// The type of the values: the declared type without its domains.
-    pub without_domains: TypeRef,
-}
-
 /// How a foreign key compares a value of a child key column with a value of
 /// the parent key column that it references (see
 /// [ForeignKeyComparisonLookup]). The two values compare with the collation
@@ -1447,28 +1011,6 @@ pub enum ForeignKeyComparison {
     /// Cast the child value to `to` before the comparison. Only a typed dialect returns this.
     /// A search of child rows then cannot use an index on the child key.
     CastChildToType { to: ast::Type },
-}
-
-/// The scalar functions that convert a key value of a foreign key between the
-/// stored forms of the types of its child and parent key columns (see
-/// [ForeignKeyComparison::Converted]). Each function takes one stored value of
-/// one type and gives the stored value of the other type that is equal to it,
-/// or NULL when no value of the other type is equal to it. NULL gives NULL,
-/// because NULL is equal to no value. A function fails when its argument is
-/// not a stored value of its type. A dialect gives the functions themselves,
-/// so SQL cannot call them by name.
-///
-/// Both types must read their stored values unchanged (see
-/// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
-/// ON DELETE or ON UPDATE action gets the stored key values as parameters of
-/// these types. An action fails with an error when a type of one of its
-/// parameters does not.
-#[derive(Debug, Clone)]
-pub struct ForeignKeyConversion {
-    /// From the type of the child key column to that of the parent key column.
-    pub to_parent: crate::function::Func,
-    /// From the type of the parent key column to that of the child key column.
-    pub to_child: crate::function::Func,
 }
 
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
@@ -1628,35 +1170,6 @@ pub fn identity_table_sql_marker(
     format!("{IDENTITY_TABLE_SQL_MARKER} {} */ ", columns.join(" "))
 }
 
-/// Splits the identity comment off the start of `sql`, returning the column
-/// positions and kinds it lists and the rest of the text.
-pub fn split_identity_table_sql_marker(
-    sql: &str,
-) -> crate::Result<(Vec<(usize, IdentityKind)>, &str)> {
-    let Some(marked) = sql.strip_prefix(IDENTITY_TABLE_SQL_MARKER) else {
-        return Ok((Vec::new(), sql));
-    };
-    let corrupt =
-        || crate::LimboError::Corrupt(format!("malformed identity marker in table SQL: {sql}"));
-    let (list, rest) = marked.split_once(" */ ").ok_or_else(corrupt)?;
-    let columns = list
-        .split_whitespace()
-        .map(|entry| {
-            let (position, kind) = entry.split_once(':').ok_or_else(corrupt)?;
-            let kind = match kind {
-                "always" => IdentityKind::Always,
-                "default" => IdentityKind::ByDefault,
-                _ => return Err(corrupt()),
-            };
-            Ok((position.parse::<usize>().map_err(|_| corrupt())?, kind))
-        })
-        .collect::<crate::Result<Vec<_>>>()?;
-    if columns.is_empty() {
-        return Err(corrupt());
-    }
-    Ok((columns, rest))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1666,34 +1179,10 @@ mod tests {
         let marker =
             identity_table_sql_marker([(0, IdentityKind::Always), (2, IdentityKind::ByDefault)]);
         assert_eq!(marker, "/* turso_identity 0:always 2:default */ ");
-
-        let sql = format!("{marker}CREATE TABLE t (a, b, c)");
-        let (columns, rest) = split_identity_table_sql_marker(&sql).unwrap();
-        assert_eq!(
-            columns,
-            [(0, IdentityKind::Always), (2, IdentityKind::ByDefault)]
-        );
-        assert_eq!(rest, "CREATE TABLE t (a, b, c)");
     }
 
     #[test]
     fn identity_marker_is_absent_without_identity_columns() {
         assert_eq!(identity_table_sql_marker([]), "");
-        let (columns, rest) = split_identity_table_sql_marker("CREATE TABLE t (a)").unwrap();
-        assert!(columns.is_empty());
-        assert_eq!(rest, "CREATE TABLE t (a)");
-    }
-
-    #[test]
-    fn malformed_identity_marker_is_corruption() {
-        for sql in [
-            "/* turso_identity */ CREATE TABLE t (a)",
-            "/* turso_identity 0 */ CREATE TABLE t (a)",
-            "/* turso_identity 0:sometimes */ CREATE TABLE t (a)",
-            "/* turso_identity x:always */ CREATE TABLE t (a)",
-            "/* turso_identity 0:always CREATE TABLE t (a)",
-        ] {
-            assert!(split_identity_table_sql_marker(sql).is_err(), "{sql}");
-        }
     }
 }

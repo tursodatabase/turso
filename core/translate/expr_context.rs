@@ -10,7 +10,6 @@ use super::{
     catalog::CatalogContext,
     collate::{column_collation, expr_collation, sort_key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
-    expr::expr_type::TypeEnv,
     plan::TableReferences,
 };
 
@@ -31,10 +30,6 @@ pub(crate) trait ExprProperties<
     fn register_collation(&self, register: usize) -> Option<TextCollation>;
     /// The affinity of result column `column` of a subquery.
     fn subquery_affinity(&self, query: SubqueryId, column: usize) -> Option<Affinity>;
-    /// The comparison affinity of a CAST to `ty` when `ty` is a registered
-    /// type, which is that of a column of the type. None when `ty` is not
-    /// registered, or when the context has no schema to look it up in.
-    fn cast_affinity(&self, ty: &crate::ast::Type) -> Option<Affinity>;
 }
 
 #[derive(Clone, Copy)]
@@ -72,7 +67,6 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     pub(super) fn over_schema_table(
         table: &'a BTreeTable,
         resolver: &'a Resolver<'schema>,
-        refuse_timestamp_with_timestamptz: bool,
     ) -> Self {
         Self {
             tables: TableMetadata::new(None),
@@ -82,18 +76,6 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
                 refuse_timestamp_with_timestamptz,
             }),
         }
-    }
-
-    /// Whether this expression may compare a timestamp with a timestamptz.
-    pub(super) fn compares_timestamp_with_timestamptz(&self) -> bool {
-        !self
-            .schema_table
-            .is_some_and(|schema| schema.refuse_timestamp_with_timestamptz)
-            && self
-                .resolver
-                .catalog
-                .dialect
-                .compares_timestamp_with_timestamptz()
     }
 
     pub(crate) fn expr_collation(&self, expr: &Expr) -> Result<CollationSeq> {
@@ -118,20 +100,6 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         self.resolver
             .typing
             .bound_value_type(expr, self.tables.tables, || self.resolver.self_table())
-    }
-
-    /// What `type_of` needs to know the type of an expression here, such as
-    /// the custom type of a column.
-    pub(super) fn type_env(&self) -> TypeEnv<'_> {
-        if let Some(schema) = &self.schema_table {
-            return TypeEnv::over_table(
-                schema.table,
-                self.resolver.schema(),
-                self.resolver.catalog.symbol_table,
-                self.resolver.catalog.dialect.as_ref(),
-            );
-        }
-        TypeEnv::new(self.tables.tables, self.resolver)
     }
 
     pub(super) fn catalog(&self) -> &'a CatalogContext<'schema> {
@@ -309,9 +277,5 @@ impl ExprProperties for TableMetadata<'_> {
 
     fn subquery_affinity(&self, query: TableInternalId, _column: usize) -> Option<Affinity> {
         self.tables?.scalar_subquery_affinity(query)
-    }
-
-    fn cast_affinity(&self, _ty: &crate::ast::Type) -> Option<Affinity> {
-        None
     }
 }

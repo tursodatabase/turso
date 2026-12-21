@@ -1127,7 +1127,6 @@ fn rewrite_trigger_expr_for_when_clause(
     expr: &mut ast::Expr,
     table: &BTreeTable,
     rows: &FiringRow,
-    column_types: &[Option<Box<ast::Type>>],
 ) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
         rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, false)?;
@@ -1141,7 +1140,6 @@ fn rewrite_expressions_in_select_for_when_clause(
     select: &mut ast::Select,
     table: &BTreeTable,
     rows: &FiringRow,
-    column_types: &[Option<Box<ast::Type>>],
 ) -> Result<()> {
     rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
         rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, true)
@@ -1152,13 +1150,8 @@ fn rewrite_trigger_expr_single_for_when_clause(
     expr: &mut ast::Expr,
     table: &BTreeTable,
     rows: &FiringRow,
-    column_types: &[Option<Box<ast::Type>>],
     allow_non_trigger_qualified: bool,
 ) -> Result<()> {
-    let decoded_column = |register: usize, column: usize| Expr::Register {
-        register,
-        custom_type: column_types[column].clone(),
-    };
     match expr {
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
@@ -1200,7 +1193,6 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     Some((_, col_def)) if row == TriggerRow::New && col_def.is_rowid_alias() => {
                         Expr::register(rowid_register)
                     }
-                    Some((idx, _)) => decoded_column(registers[idx], idx),
                     None => Expr::register(rowid_register),
                 };
                 return Ok(());

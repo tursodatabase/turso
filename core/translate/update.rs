@@ -12,7 +12,6 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
-use crate::translate::planner::ROWID_STRS;
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
@@ -549,17 +548,6 @@ fn prepare_update_plan(
     mark_shared_cte_materialization_requirements(&mut read_scope_tables, &mut select_subqueries);
     non_from_clause_subqueries = select_subqueries.split_off(update_subqueries_start);
 
-    let set_value_sources = if table.btree().is_some_and(|btree| btree.is_strict) {
-        set_value_sources(
-            columns.len(),
-            &read_scope_tables,
-            set_clauses.iter().map(|c| (c.column_index, &*c.expr)),
-            resolver,
-        )
-    } else {
-        Vec::new()
-    };
-
     // read_scope_tables was only used for visibility in SET clause expressions, so reconstruct
     // target_table and from_tables here.
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
@@ -589,7 +577,6 @@ fn prepare_update_plan(
         from_tables,
         or_conflict,
         set_clauses,
-        set_value_sources,
         where_clause,
         returning: (!result_columns.is_empty()).then_some(result_columns),
         contains_constant_false_condition: false,
@@ -911,7 +898,6 @@ fn build_update_from_select(
             alias: Some(compact_str::format_compact!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
-            values_type: None,
             value_type: None,
             name_source: NameSource::Expression,
         });

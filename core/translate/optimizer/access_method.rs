@@ -295,7 +295,6 @@ impl AccessMethodSearch<'_, '_> {
             available_indexes,
             analyze_stats,
             params,
-            resolver,
             ..
         } = *planning_context;
         let keeps_right_rows = rhs_table
@@ -453,7 +452,6 @@ impl AccessMethodSearch<'_, '_> {
                             &rhs_constraints.constraints,
                             order_target,
                             0,
-                            resolver,
                         )
                     };
                     let forwards = consumption(IterationDirection::Forwards);
@@ -2312,7 +2310,6 @@ impl AccessMethodSearch<'_, '_> {
                 &usable_constraint_refs,
                 &rhs_constraints.constraints,
                 maybe_order_target,
-                planning_context.resolver,
                 base_row_count,
                 params,
             );
@@ -2500,14 +2497,12 @@ fn materialized_subquery_ephemeral_index(
 ///
 /// The returned bonus is the estimated sorter work avoided by getting rows in
 /// the right order directly from the temporary index.
-#[expect(clippy::too_many_arguments)]
 fn materialized_subquery_order_properties(
     rhs_table: &JoinedTable,
     index: &Arc<Index>,
     constraint_refs: &[RangeConstraintRef],
     constraints: &[Constraint],
     maybe_order_target: Option<&OrderTarget>,
-    resolver: &Resolver,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
 ) -> (IterationDirection, bool, Cost) {
@@ -2525,7 +2520,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();
@@ -2537,7 +2531,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();

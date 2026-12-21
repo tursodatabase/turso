@@ -108,9 +108,6 @@ pub(super) fn translate_in_list(
         let lhs_reg = translate_in_lhs_for_element(
             program,
             referenced_tables,
-            lhs,
-            lhs_reg,
-            lhs_arity,
             expr,
             resolver,
         )?;
@@ -589,11 +586,6 @@ fn translate_leaf_condition_expr(
                 "DoublyQualified/Id/Qualified should have been rewritten to Column during binding"
             );
         }
-        ast::Expr::FieldAccess { .. } => {
-            crate::bail_parse_error!(
-                "struct/union field access cannot be used as a bare boolean condition in WHERE"
-            );
-        }
         ast::Expr::Exists(_) => {
             crate::bail_parse_error!("EXISTS in WHERE clause is not supported");
         }
@@ -703,11 +695,9 @@ fn translate_leaf_condition_expr(
             unreachable!("name binding replaces each unresolved node")
         }
         ast::Expr::Literal(_)
-        | ast::Expr::TypedConst { .. }
         | ast::Expr::Typed(_)
         | ast::Expr::Cast { .. }
         | ast::Expr::FunctionCall { .. }
-        | ast::Expr::TypedCall { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Column { .. }

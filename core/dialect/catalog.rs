@@ -59,23 +59,6 @@ pub trait Catalog: Send + Sync {
         false
     }
 
-    /// Emits the bytecode that stores what `change` does to the labels of the
-    /// enum type `type_name`, in the transaction of the statement. It returns
-    /// the registers that hold the ids of the labels that `change` creates,
-    /// in the order of the labels. No id is ever given twice in one database.
-    fn emit_enum_labels(
-        &self,
-        program: &mut ProgramBuilder,
-        ctx: &CmdContext<'_>,
-        type_name: &str,
-        change: EnumLabelChange<'_>,
-    ) -> Result<Vec<usize>> {
-        let _ = (program, ctx, type_name, change);
-        Err(LimboError::InternalError(
-            "this catalog does not store the labels of enum types".to_string(),
-        ))
-    }
-
     /// Steps that read this catalog's own tables while a schema is loaded.
     /// The loader runs them after its own steps, at open and at reload.
     ///
@@ -254,11 +237,6 @@ pub enum CatalogCmd<'a> {
     CreateTrigger(CreateTrigger<'a>),
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
-    CreateType(CreateType<'a>),
-    /// `ALTER TYPE` of an enum type stores the type again with its new
-    /// labels. The labels themselves are not dropped.
-    ReplaceType(CreateType<'a>),
-    DropType(DropType<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
     CreateFunction(CreateFunction<'a>),
@@ -563,41 +541,6 @@ pub struct DropTrigger<'a> {
 pub struct CreateVirtualTable<'a> {
     pub name: &'a str,
     pub sql: &'a str,
-}
-
-/// A new custom type or domain of the main database. `sql` is the
-/// statement that creates it, as the engine stores it.
-#[derive(Debug, Clone, Copy)]
-pub struct CreateType<'a> {
-    pub name: &'a str,
-    pub sql: &'a TypeText,
-    pub domain: Option<DomainDefinition<'a>>,
-}
-
-/// Properties of a domain that a catalog stores apart from its SQL.
-#[derive(Debug, Clone, Copy)]
-pub struct DomainDefinition<'a> {
-    pub base: &'a str,
-    pub not_null: bool,
-    pub default: Option<&'a ast::Expr>,
-}
-
-/// What a statement does to the labels of an enum type.
-#[derive(Debug, Clone, Copy)]
-pub enum EnumLabelChange<'a> {
-    /// `CREATE TYPE`: these labels, in this order.
-    Create { labels: &'a [&'a str] },
-    /// `ALTER TYPE ... ADD VALUE`: `label` at `position` of the labels that
-    /// the type has afterwards, counting from 0.
-    Add { label: &'a str, position: usize },
-    /// `ALTER TYPE ... RENAME VALUE`.
-    Rename { from: &'a str, to: &'a str },
-}
-
-/// A custom type or domain that the statement drops.
-#[derive(Debug, Clone, Copy)]
-pub struct DropType<'a> {
-    pub name: &'a str,
 }
 
 /// A new namespace of the main database. The catalog stores the namespace

@@ -16,8 +16,6 @@ use crate::translate::expr::{
 };
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
 use crate::translate::planner::ROWID_STRS;
-use crate::translate::schema::type_def_uses_type;
-use crate::type_ordering::TypeOrdering;
 use crate::types::IOResultOr;
 use crate::types::StrictType;
 use crate::types::{Conversion, UserType};
@@ -213,8 +211,6 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
-pub mod type_key;
-pub mod type_registry;
 pub mod view;
 
 pub(crate) use foreign_key_columns::typed_key_column_comparison;
@@ -964,25 +960,8 @@ impl TypeDef {
                 return p.ty.as_deref().unwrap_or_else(|| self.base());
             }
         }
-        self.base()
-    }
-
-    /// The non-value params (user-provided at column declaration time).
-    pub(crate) fn user_params(&self) -> impl Iterator<Item = &crate::ast::TypeParam> {
-        self.params()
-            .iter()
-            .filter(|p| !p.name.eq_ignore_ascii_case("value"))
-    }
-
-    /// Returns the original SQL used to create this type or domain.
-    pub fn to_sql(&self) -> &str {
-        &self.sql
     }
 }
-
-/// A view the loader met, before it is built: its namespace,
-/// its SQL text and its root page.
-type StoredView = (NamespaceId, String, i64);
 
 /// The indexes and views that [`Schema::handle_schema_row`] met in the schema
 /// rows. They are built after all rows are read, by
@@ -1301,13 +1280,6 @@ pub struct Schema {
     /// integrity_check needs to know about these pages to avoid false positives about "page never used".
     pub dropped_root_pages: HashSet<i64>,
 
-    /// Custom type registry, loaded from sqlite_turso_types
-    type_registry: type_registry::TypeRegistry,
-
-    /// Whether the database was opened with custom types enabled. Without
-    /// them, a schema that uses custom types is refused when it is loaded.
-    custom_types_enabled: bool,
-
     /// Whether the schema rows may hold the objects of namespaces
     /// under their mangled names, as the dialect of the database says.
     supports_namespaces: bool,
@@ -1332,10 +1304,6 @@ pub struct Schema {
     /// as the dialect of the database says.
     foreign_key_order: ForeignKeyOrder,
 
-    /// Decides how a foreign key compares the values of two key columns, as
-    /// the dialect of the database says.
-    foreign_key_comparison_lookup: ForeignKeyComparisonLookup,
-
     /// The dialect of the database. [crate::Database] sets it on each schema that it creates.
     /// The schema reads only the typer of its typed columns from it ([Schema::typer]).
     dialect: Option<SchemaDialect>,
@@ -1353,11 +1321,6 @@ pub struct Schema {
     /// inside. None when the dialect loads nothing. Copies of the schema
     /// share it.
     pub dialect_schema: Option<Arc<dyn std::any::Any + Send + Sync>>,
-
-    /// The ranks of the enum types of the database. Every schema of one
-    /// database shares them, so an order that an index was made with stays
-    /// right when a schema is replaced.
-    enum_ranks: Arc<crate::type_ordering::EnumRanks>,
 }
 
 /// What kind of relation a schema object is, for the relations that
@@ -1464,27 +1427,17 @@ impl SchemaBuilder {
                 schema_version: 0,
                 analyze_stats: AnalyzeStats::default(),
                 dropped_root_pages: HashSet::default(),
-                type_registry: type_registry::TypeRegistry::default(),
-                custom_types_enabled: false,
                 supports_namespaces: false,
                 default_namespaces: &[],
                 ident_rules: SqliteIdentRules::get(),
                 namespace_names_loaded: true,
                 last_table_schema_order: 0,
                 foreign_key_order: ForeignKeyOrder::NewestFirst,
-                foreign_key_comparison_lookup: |_, _, _| ForeignKeyComparison::StoredValues,
                 dialect: None,
                 pending_views: None,
                 dialect_schema: None,
-                enum_ranks: Arc::default(),
             },
         })
-    }
-
-    /// Whether the schema loads the types made by CREATE TYPE.
-    fn custom_types(mut self, enabled: bool) -> Self {
-        self.schema.custom_types_enabled = enabled;
-        self
     }
 
     /// The rules that say when two names in the schema are the same name.
@@ -1600,37 +1553,6 @@ impl SchemaBuilder {
     }
 }
 
-/// What kind of number a type's values are in a RANGE frame, which decides
-/// the offsets a frame over them may have, as PostgreSQL's `in_range`
-/// functions do. The same kind says which frames a value of the type may be
-/// the offset of. Only number types take an offset: in PostgreSQL date, time
-/// and timestamp take an interval, which Turso does not have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeOffsets {
-    /// Not a number: `RANGE BETWEEN 1 PRECEDING` over a date is an error, and
-    /// so is a date offset.
-    None,
-    /// An integer type, such as smallint or bigint. It takes integer offsets.
-    Integer,
-    /// numeric. It takes integer and numeric offsets.
-    Numeric,
-}
-
-impl RangeOffsets {
-    /// Whether a frame over values of this kind may have an offset of kind
-    /// `offset`.
-    pub(crate) fn takes(self, offset: RangeOffsets) -> bool {
-        matches!(
-            (self, offset),
-            (RangeOffsets::Integer, RangeOffsets::Integer)
-                | (
-                    RangeOffsets::Numeric,
-                    RangeOffsets::Integer | RangeOffsets::Numeric
-                )
-        )
-    }
-}
-
 impl Schema {
     /// The key of the table that `name` names. It borrows `name` when `name`
     /// is already a key, which is the usual case, so that a lookup does not
@@ -1652,19 +1574,7 @@ impl Schema {
     pub fn new() -> Self {
         SchemaBuilder::new()
             .expect("failed to allocate an empty schema")
-            .custom_types(true)
             .build()
-    }
-
-    /// The ranks of the enum types of the database.
-    pub(crate) fn enum_ranks(&self) -> &Arc<crate::type_ordering::EnumRanks> {
-        &self.enum_ranks
-    }
-
-    /// Makes the schema share `enum_ranks` with the other schemas of its
-    /// database.
-    pub(crate) fn set_enum_ranks(&mut self, enum_ranks: Arc<crate::type_ordering::EnumRanks>) {
-        self.enum_ranks = enum_ranks;
     }
 
     /// Sets the dialect of the database that the schema belongs to.
@@ -3578,15 +3488,12 @@ impl Schema {
 
     /// Update [Schema] by scanning the first root page (sqlite_schema)
     /// Returns IOResultOr<()> to allow async operation with external IO loop
-    /// With `load_custom_types`, the types stored in the types table are
-    /// loaded too.
     pub(crate) fn make_from_btree(
         &mut self,
         state: &mut MakeFromBtreeState,
         pager: &Arc<Pager>,
         syms: &SymbolTable,
         dialect: &Arc<dyn crate::dialect::Dialect>,
-        load_custom_types: bool,
     ) -> IOResultOr<()> {
         let result = self.make_from_btree_internal(state, pager, syms, dialect, load_custom_types);
         if result.is_err() {
@@ -3606,7 +3513,6 @@ impl Schema {
         pager: &Arc<Pager>,
         syms: &SymbolTable,
         dialect: &Arc<dyn crate::dialect::Dialect>,
-        load_custom_types: bool,
     ) -> IOResultOr<()> {
         loop {
             tracing::debug!("make_from_btree: state.phase={:?}", state.phase);
@@ -3858,17 +3764,6 @@ impl Schema {
                     return Ok(IOResult::Done(()));
                 }
             }
-        }
-    }
-
-    /// The CREATE TYPE statement stored in a row of the types table,
-    /// which is (name TEXT PRIMARY KEY, sql TEXT).
-    pub(crate) fn type_sql_from_record(record: &ImmutableRecordRef) -> Result<String> {
-        match record.get_value_opt(1) {
-            Some(ValueRef::Text(sql)) => Ok(sql.as_str().to_string()),
-            _ => Err(LimboError::Corrupt(format!(
-                "{TURSO_TYPES_TABLE_NAME} contains a row without CREATE TYPE sql"
-            ))),
         }
     }
 
@@ -4374,7 +4269,6 @@ impl Schema {
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
-        type_sqls: &[String],
         unbuilt: UnbuiltViewsAndIndexes,
         mvcc_enabled: bool,
     ) -> Result<()> {
@@ -4408,15 +4302,6 @@ impl Schema {
             )?;
             return self.bind_schema_expressions(dialect, syms, None);
         }
-        self.populate_views(&**dialect, views)?;
-        self.populate_indices(
-            &**dialect,
-            syms,
-            from_sql_indexes,
-            automatic_indices,
-            mvcc_enabled,
-        )?;
-        self.bind_schema_expressions(dialect, syms, None)
     }
 
     /// Changes the B-tree table `table_name` and its indexes with `change`,
@@ -5191,7 +5076,6 @@ impl Schema {
                     table_name,
                 )?;
             }
-            // Types are stored in sqlite_turso_types, not sqlite_schema
             _ => {}
         };
 
@@ -5539,7 +5423,6 @@ impl Schema {
                                 .key_collation(typer, crate::dialect::KeyRequirement::Order)?
                         },
                     },
-                    child_collation: None,
                     comparison_affinity: Affinity::Blob,
                     comparison: typed_key_column_comparison(
                         typer,
@@ -5560,7 +5443,6 @@ impl Schema {
                             parent_column.collation()
                         },
                     },
-                    child_collation: Some(child_column.collation()),
                     comparison_affinity: crate::translate::expr::do_comparison_affinity(
                         parent_column.affinity(),
                         child_column.affinity(),
@@ -5816,12 +5698,6 @@ where
     Ok((order.len() == nodes.len()).then_some(order))
 }
 
-/// Type and domain names are stored as written, so `"my domain"` keeps its
-/// quotes, while a column's declared type is dequoted like SQLite does.
-pub(crate) fn type_registry_key(type_name: &str) -> String {
-    crate::util::dequote(type_name).to_lowercase()
-}
-
 impl TryClone for UniqueSet {
     type Error = TryReserveError;
 
@@ -5925,8 +5801,6 @@ impl TryClone for FromClauseSubquery {
             name: self.name.clone(),
             plan: self.plan.clone(),
             columns: self.columns.try_clone()?,
-            column_types: self.column_types.clone(),
-            dialect_column_types: self.dialect_column_types.clone(),
             renamed_columns: self.renamed_columns.clone(),
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
@@ -5944,7 +5818,6 @@ impl TryClone for RecursiveCteInput {
         Ok(Self {
             name: self.name.clone(),
             columns: self.columns.try_clone()?,
-            column_types: self.column_types.clone(),
             renamed_columns: self.renamed_columns.clone(),
             rules: self.rules,
         })
@@ -6020,14 +5893,10 @@ impl TryClone for Schema {
             namespace_names_loaded: self.namespace_names_loaded,
             last_table_schema_order: self.last_table_schema_order,
             foreign_key_order: self.foreign_key_order,
-            foreign_key_comparison_lookup: self.foreign_key_comparison_lookup,
             dialect: self.dialect.clone(),
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
-            type_registry: self.type_registry.try_clone()?,
-            custom_types_enabled: self.custom_types_enabled,
-            enum_ranks: Arc::clone(&self.enum_ranks),
         })
     }
 }
@@ -6153,15 +6022,6 @@ impl ColumnLayout {
             });
         }
         Self::from_offsets(&btree.columns, btree.logical_to_physical_map.try_clone()?)
-    }
-
-    /// The layout of `columns` stored in the order of a rowid table.
-    pub(crate) fn from_columns(
-        rules: &dyn IdentRules,
-        columns: &[Column],
-    ) -> Result<Self, TryReserveError> {
-        let offsets = BTreeTable::try_build_logical_to_physical_map(rules, columns, &[], true)?;
-        Self::from_offsets(columns, offsets)
     }
 
     /// The layout of `columns` when column `i` is at record offset `offsets[i]`.
@@ -6489,10 +6349,6 @@ pub struct CheckConstraint {
     /// Column name if this is a column-level CHECK constraint (defined inline with the column).
     /// None if this is a table-level CHECK constraint.
     pub column: Option<String>,
-    /// The stored name of the domain that the constraint comes from, when
-    /// the schema copied it from the type of `column`. None for a constraint
-    /// that the definition of the table has.
-    pub domain: Option<String>,
     /// `expr` bound.
     pub(crate) bound: Bound<ast::Expr>,
 }
@@ -6523,7 +6379,6 @@ impl CheckConstraint {
             expr: expr.clone(),
             source: source.map(|s| s.to_string()),
             column: column.map(|s| s.to_string()),
-            domain: None,
             bound: None,
         }
     }
@@ -6805,146 +6660,6 @@ impl BTreeTable {
         ColumnsMut { table: self }
     }
 
-    /// Create a table reference for TypeCheck where custom type columns have
-    /// their `ty_str` replaced with the base type name.
-    /// This ensures TypeCheck validates the encoded value against the
-    /// correct base type (e.g., BLOB) rather than accepting any STRICT type via the wildcard arm.
-    /// `only_columns`, when given, limits the check to these columns: the
-    /// other columns get ANY. As in [Self::input_type_check_table_ref], this
-    /// applies only to a table with custom types.
-    pub(crate) fn type_check_table_ref(
-        table: &Arc<BTreeTable>,
-        schema: &Schema,
-        only_columns: Option<&ColumnMask>,
-    ) -> Arc<BTreeTable> {
-        let has_custom = table
-            .columns
-            .iter()
-            .any(|c| schema.column_has_custom_type(c, table.is_strict));
-        if !has_custom {
-            return Arc::clone(table);
-        }
-        let mut modified = (**table).clone();
-        for (i, col) in modified.columns.iter_mut().enumerate() {
-            if only_columns.is_some_and(|only| !only.get(i)) {
-                col.ty_str = "ANY".to_string();
-                col.override_affinity(Affinity::Blob);
-            } else if col.is_array() {
-                // Arrays are stored as record-format blobs.
-                col.ty_str = "BLOB".to_string();
-                col.override_affinity(Affinity::Blob);
-            } else if let Ok(Some(resolved)) = schema.resolve_type(&col.ty_str, table.is_strict) {
-                col.ty_str = resolved.primitive.to_uppercase();
-                col.override_affinity(Affinity::None);
-            }
-        }
-        Arc::new(modified)
-    }
-
-    /// Create a table ref for pre-encode TypeCheck that validates user input
-    /// against the type's declared `value` input type (or base if not declared).
-    /// For UPDATE, `only_columns` limits which columns are checked — non-SET
-    /// columns hold encoded values and must be skipped (set to ANY).
-    pub(crate) fn input_type_check_table_ref(
-        table: &Arc<BTreeTable>,
-        schema: &Schema,
-        only_columns: Option<&ColumnMask>,
-    ) -> Result<Arc<BTreeTable>> {
-        let has_custom = table
-            .columns
-            .iter()
-            .any(|c| schema.column_has_custom_type(c, table.is_strict));
-        if !has_custom {
-            return Ok(Arc::clone(table));
-        }
-        let mut modified = (**table).clone();
-        for (i, col) in modified.columns.iter_mut().enumerate() {
-            if let Some(only) = only_columns {
-                if !only.get(i) {
-                    col.ty_str = "ANY".to_string();
-                    col.override_affinity(Affinity::Blob);
-                    continue;
-                }
-            }
-            if col.is_array() {
-                // Pre-encode: user input can be text ('[1,2]') or blob (ARRAY[]),
-                // so accept ANY here; the encoder handles conversion.
-                col.ty_str = "ANY".to_string();
-                col.override_affinity(Affinity::Blob);
-            } else if let Some(resolved) = schema.resolve_type(&col.ty_str, table.is_strict)? {
-                col.ty_str = schema.plain_input_type(&resolved)?.name().to_string();
-            }
-        }
-        Ok(Arc::new(modified))
-    }
-
-    /// Fails when a column or a key of a UNIQUE or PRIMARY KEY constraint has a
-    /// COLLATE and the column's type takes none (see [key_collation]).
-    pub(crate) fn check_collates_are_allowed(&self, schema: &Schema) -> Result<()> {
-        for column in &self.columns {
-            let ty = column_type(column, self.is_strict, schema);
-            key_collation(column.text_collation(), &ty, schema)?;
-        }
-        for key in self.unique_sets.iter().flat_map(|set| &set.columns) {
-            if let Some((_, column)) = self.get_column(&key.name) {
-                let ty = column_type(column, self.is_strict, schema);
-                key_collation(key.collation, &ty, schema)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Fails when a column of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
-    /// table is lossy. See [Schema::check_column_can_be_key].
-    pub(crate) fn check_keys_are_not_lossy(&self, schema: &Schema) -> Result<()> {
-        for column in &self.columns {
-            if self.is_key_column(column) {
-                schema.check_column_can_be_key(column, self.is_strict)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Fails when a STORED generated column has an array, STRUCT, or UNION type or reads a
-    /// column that has one.
-    pub(crate) fn check_stored_columns_have_no_composite_types(
-        &self,
-        schema: &Schema,
-    ) -> Result<()> {
-        let graph = self.column_graph()?;
-        for (idx, column) in self.columns.iter().enumerate() {
-            if !column.is_stored_generated() {
-                continue;
-            }
-            let uses_custom_type = std::iter::once(idx)
-                .chain(graph.dependencies[idx].iter())
-                .any(|i| schema.column_has_composite_type(&self.columns[i], self.is_strict));
-            if uses_custom_type {
-                bail_parse_error!(
-                    "stored generated columns cannot use array, STRUCT, or UNION types"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether `column` is part of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
-    /// table.
-    pub(crate) fn is_key_column(&self, column: &Column) -> bool {
-        let name = column.name.as_str();
-        let unique_columns = self
-            .unique_sets
-            .iter()
-            .flat_map(|set| set.columns.iter().map(|key| key.name.as_str()));
-        let foreign_columns = self
-            .foreign_keys
-            .iter()
-            .flat_map(|fk| fk.child_columns.iter().map(String::as_str));
-        unique_columns
-            .chain(foreign_columns)
-            .any(|key| crate::schema::ident::same(self.name.rules(), key, name))
-    }
-
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.
     /// Does not touch the column itself.
     pub(crate) fn rename_column_in_keys(&mut self, old_name: &str, new_name: &str) {
@@ -6970,68 +6685,6 @@ impl BTreeTable {
         }
     }
 
-    /// What the schema does to a table when it loads it: fills in its custom
-    /// types and applies the constraints of its domains. `schema` is the
-    /// schema of the table's own database.
-    pub(crate) fn resolve_types_and_domains(&mut self, schema: &Schema) -> Result<()> {
-        self.resolve_custom_types(schema)?;
-        self.propagate_domain_constraints(schema)
-    }
-
-    /// Fill in what custom type columns get from their type:
-    /// - SQLite's name-based type/affinity rules use the BASE type instead of
-    ///   the custom type name (e.g. "doubled" contains "DOUB" which would
-    ///   incorrectly map to REAL instead of INTEGER).
-    /// - Keys on the column use the order of its type, when it has one.
-    pub(crate) fn resolve_custom_types(&mut self, schema: &Schema) -> Result<()> {
-        if !self.is_strict {
-            return Ok(());
-        }
-        for col in &mut self.columns {
-            col.resolve_custom_type(schema)?;
-        }
-        Ok(())
-    }
-
-    /// Propagate domain NOT NULL and CHECK constraints to table columns.
-    /// The table must not have the constraints of its domains yet.
-    fn propagate_domain_constraints(&mut self, schema: &Schema) -> Result<()> {
-        for column_index in 0..self.columns.len() {
-            self.propagate_domain_constraints_of_column(schema, column_index)?;
-        }
-        Ok(())
-    }
-
-    /// Propagate domain NOT NULL and CHECK constraints to the column at
-    /// `column_index`. If the type of the column resolves to a domain, this:
-    /// - Sets the column's NOT NULL flag if any domain in the chain has NOT NULL
-    /// - Adds domain CHECK constraints (with `value` rewritten to the column name)
-    ///   to the table's check_constraints list
-    pub(crate) fn propagate_domain_constraints_of_column(
-        &mut self,
-        schema: &Schema,
-        column_index: usize,
-    ) -> Result<()> {
-        if !self.is_strict {
-            return Ok(());
-        }
-        let col = &mut self.columns[column_index];
-        let (not_null, checks) = schema.column_domain_constraints(col)?;
-        if not_null {
-            col.set_notnull(true);
-        }
-        self.check_constraints.try_extend(checks)?;
-        Ok(())
-    }
-
-    /// The CHECK constraints that the definition of the table has: all of
-    /// them except the ones that the schema copied from a domain.
-    pub fn own_check_constraints(&self) -> impl Iterator<Item = &CheckConstraint> {
-        self.check_constraints
-            .iter()
-            .filter(|check| check.domain.is_none())
-    }
-
     /// Builds the column that `ALTER COLUMN` puts at `column_index`. A table-level
     /// PRIMARY KEY stays in the stored CREATE TABLE, so a column it names stays part of
     /// the key, and the new type decides whether the column is a rowid alias.
@@ -7039,23 +6692,13 @@ impl BTreeTable {
         &self,
         column_index: usize,
         definition: &ColumnDefinition,
-        schema: &Schema,
-        dialect: &(impl crate::dialect::Dialect + ?Sized),
         typing: ColumnTyping<'_>,
     ) -> Result<Column> {
-        let can_be_rowid_alias = definition
-            .col_type
-            .as_ref()
-            .is_some_and(|ty| dialect.typing().can_be_rowid_alias(ty));
         let mut column = Column::from_definition(
             definition,
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, self.is_strict),
-            can_be_rowid_alias,
             typing,
         )?;
-        if self.is_strict {
-            column.resolve_custom_type(schema)?;
-        }
         if self.columns()[column_index].primary_key()
             && self.primary_key_placement != Some(ConstraintPlacement::Column)
         {
@@ -7173,7 +6816,6 @@ impl BTreeTable {
         root_page: i64,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
-        dialect: &(impl crate::dialect::Dialect + ?Sized),
         typing: ColumnTyping<'_>,
     ) -> Result<BTreeTable> {
         // CREATE TABLE refused a stored table whose foreign key columns do
@@ -7185,7 +6827,6 @@ impl BTreeTable {
             supports_namespaces,
             rules,
             ForeignKeyColumnCountCheck::WhenParsed,
-            dialect,
             typing,
         )
     }
@@ -7953,13 +7594,6 @@ pub struct FromClauseSubquery {
     pub(crate) plan: Box<Plan>,
     /// The columns of the derived table.
     pub columns: Vec<Column>,
-    /// The type of each column, computed once when the subquery is planned.
-    /// Computing it on each reference would walk every nested subquery again,
-    /// which takes exponential time in the nesting depth.
-    pub(crate) column_types: Vec<ExprType>,
-    /// The type the dialect assigns to each column, computed once when the
-    /// subquery is planned, for the same reason as `column_types`.
-    pub(crate) dialect_column_types: Vec<Option<crate::ast::DialectType>>,
     /// The columns whose name is not the name that the query gave them. It
     /// is empty for a parenthesized join, whose `parenthesized_join_columns`
     /// keep the names.
@@ -8076,9 +7710,6 @@ impl ParenthesizedJoinColumnSource {
 pub struct RecursiveCteInput {
     pub name: String,
     pub columns: Vec<Column>,
-    /// The type of each column: the type the CTE's first SELECT gives it, as in
-    /// PostgreSQL.
-    pub(crate) column_types: Vec<ExprType>,
     /// The columns whose name is not the name that the query gave them.
     pub(crate) renamed_columns: Vec<RenamedColumn>,
     /// The rules that compare the names of the columns.
@@ -8230,7 +7861,6 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 /// a foreign key may name the mangled name of a table of one.
 /// `fk_column_count_check` says when a foreign key whose column lists differ
 /// in length is refused.
-#[expect(clippy::too_many_arguments)]
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
@@ -8238,7 +7868,6 @@ pub fn create_table(
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
-    dialect: &(impl crate::dialect::Dialect + ?Sized),
     typing: ColumnTyping<'_>,
 ) -> Result<BTreeTable> {
     trace!("Creating table {}", tbl_name);
@@ -8378,7 +8007,6 @@ pub fn create_table(
                     _ => std::vec::Vec::new(),
                 };
 
-                let mut typename_exactly_integer = false;
                 let ty = match col_type {
                     Some(written_type) => {
                         typename_exactly_integer =
@@ -9112,15 +8740,6 @@ impl ResolvedFkRef {
         self.columns.iter().map(|column| &column.parent)
     }
 
-    /// Whether a search of child rows converts the parent key to the stored
-    /// form of the child key columns (see
-    /// [ForeignKeyColumn::key_to_child_form]).
-    pub(crate) fn converts_key_to_child_form(&self) -> bool {
-        self.columns
-            .iter()
-            .any(|column| column.key_to_child_form().is_some())
-    }
-
     /// Returns if any referenced parent column can change when these column positions are updated.
     pub(crate) fn parent_key_may_change(
         &self,
@@ -9217,14 +8836,6 @@ pub struct Column {
     /// collation of its expression. None means BINARY. Kept apart from
     /// `info` because a custom collation does not fit in its bits.
     collation: Option<TextCollation>,
-    /// The order of the column's type, when it has one (numeric, arrays).
-    /// Keys on the column use it instead of `collation`. Set from the schema's
-    /// types by `BTreeTable::resolve_custom_types`, never stored in the SQL.
-    type_ordering: Option<TypeOrdering>,
-    /// The affinity of the values a custom-type column reads as, which
-    /// comparisons use. `affinity()` is that of the stored form. None for a
-    /// column without a custom type or array type, which compares by `affinity()`.
-    value_affinity: Option<Affinity>,
     explicit_notnull: bool,
     /// ON CONFLICT clause for NOT NULL constraint on this column.
     pub notnull_conflict_clause: Option<ResolveType>,
@@ -9438,8 +9049,6 @@ impl Column {
             identity: None,
             info,
             collation: col,
-            type_ordering: None,
-            value_affinity: None,
             explicit_notnull: coldef.flags.contains(ColDefFlags::ExplicitNotNull),
             notnull_conflict_clause: coldef.notnull_conflict_clause,
             value_type: None,
@@ -9463,7 +9072,6 @@ impl Column {
     pub fn from_definition(
         value: &ColumnDefinition,
         flags: FromDefinitionFlags,
-        can_be_rowid_alias: bool,
         typing: ColumnTyping<'_>,
     ) -> Result<Self> {
         let name = value.col_name.as_str();
@@ -9540,7 +9148,6 @@ impl Column {
             Some(_) => type_from_name(&ty_str).0,
             None => Type::Null,
         };
-
         let ty_params: std::vec::Vec<Box<crate::ast::Expr>> = match &value.col_type {
             Some(ast::Type {
                 size: Some(ast::TypeSize::MaxSize(ref expr)),
@@ -9945,13 +9552,6 @@ impl Column {
     pub fn set_hidden(&mut self, v: bool) {
         self.info.set_hidden(v)
     }
-    /// Whether the column stores core's own array format (a record blob from ArrayEncode).
-    /// False for a typed column: its dialect type says whether it is an array.
-    /// For the `[]` of the declared type, use [Self::array_dimensions].
-    #[inline]
-    pub fn is_array(&self) -> bool {
-        self.info.is_array() && self.value_type.is_none()
-    }
     /// The number of `[]` in the declared type: 0 for a scalar, 2 for `int[][]`.
     #[inline]
     pub fn array_dimensions(&self) -> u32 {
@@ -9972,13 +9572,6 @@ impl Column {
                 self.ty_str
             ))
         })
-    }
-    /// Whether both columns declare the same type: name, type parameters
-    /// (`varchar(10)` is not `varchar(3)`) and array dimensions.
-    pub(crate) fn has_same_declared_type(&self, other: &Column) -> bool {
-        self.ty_str.eq_ignore_ascii_case(&other.ty_str)
-            && self.ty_params == other.ty_params
-            && self.array_dimensions() == other.array_dimensions()
     }
 }
 
@@ -10525,57 +10118,6 @@ impl Index {
 mod tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
-
-    #[derive(Debug)]
-    struct EncodedWithoutOrder;
-
-    impl crate::types::Type for EncodedWithoutOrder {
-        fn name(&self) -> &str {
-            "encoded_without_order"
-        }
-
-        fn params(&self) -> std::vec::Vec<ast::TypeParam> {
-            std::vec![ast::TypeParam {
-                name: "value".to_string(),
-                ty: Some("any".to_string()),
-            }]
-        }
-
-        fn base(&self) -> &str {
-            "text"
-        }
-
-        fn order(&self) -> crate::types::Order {
-            crate::types::Order::Unordered
-        }
-    }
-
-    #[test]
-    fn a_type_that_computes_with_stored_values_is_sorted_only_if_it_says_so() {
-        let type_def = TypeDef::builtin(&EncodedWithoutOrder).unwrap();
-        assert!(!type_def.is_sortable());
-    }
-
-    #[test]
-    #[should_panic(expected = "kinds of type price were read before they were worked out")]
-    fn reading_the_kind_of_a_type_not_yet_worked_out_panics() {
-        let body = ast::CreateTypeBody::Enum {
-            labels: std::vec![ast::EnumLabel {
-                label: "cheap".to_string(),
-                id: Some(1),
-            }],
-            identity: Some(1),
-        };
-        let price = TypeDef::from_create_type(
-            &crate::type_ordering::EnumRanks::default(),
-            crate::type_ordering::RankSource::Loaded,
-            "price",
-            &body,
-            String::new(),
-        )
-        .unwrap();
-        price.stored_type();
-    }
 
     #[test]
     fn persisted_materialized_views_are_loaded_in_dependency_order() {
@@ -11375,7 +10917,6 @@ mod tests {
                 col.set_notnull(enabled);
                 col.set_unique(enabled);
                 col.set_hidden(enabled);
-                col.set_ty(if enabled { Type::Real } else { Type::Null });
                 col.set_collation(enabled.then_some(TextCollation::NoCase));
                 col.set_array_dimensions(if enabled { 7 } else { 0 });
                 assert_eq!(col.affinity(), affinity);
@@ -11502,11 +11043,6 @@ mod column_info {
         }
 
         #[inline]
-        pub(super) fn is_array(&self) -> bool {
-            (self.0 & ARRAY_DIM_MASK) != 0
-        }
-
-        #[inline]
         pub(super) fn array_dimensions(&self) -> u32 {
             (self.0 & ARRAY_DIM_MASK) >> ARRAY_DIM_SHIFT
         }
@@ -11525,11 +11061,6 @@ mod column_info {
         pub(super) fn ty(&self) -> Type {
             let v = ((self.0 & TYPE_MASK) >> TYPE_SHIFT) as u8;
             Type::from_bits(v)
-        }
-
-        #[inline]
-        pub(super) fn set_ty(&mut self, ty: Type) {
-            self.0 = (self.0 & !TYPE_MASK) | (((ty as u32) << TYPE_SHIFT) & TYPE_MASK);
         }
 
         #[inline]

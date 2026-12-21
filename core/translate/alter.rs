@@ -31,7 +31,6 @@ use crate::{
     },
     storage::pager::CreateBTreeFlags,
     translate::{
-        collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
             bind_generated_column, bind_self_reference, emit_stored_column, expr_type::column_type,
@@ -309,38 +308,6 @@ fn emit_halt_if_table_has_rows(
         });
         Ok(())
     })
-}
-
-/// Existing rows read the DEFAULT of a column added with a custom type as the
-/// type stores it, so when the table has rows, encode the default once here
-/// and discard it: a default the type can't store fails the ALTER instead of
-/// every later read.
-fn emit_add_column_custom_type_default_check(
-    program: &mut ProgramBuilder,
-    original_btree: &Arc<BTreeTable>,
-    database_id: usize,
-    column: &Column,
-    resolver: &Resolver,
-) -> Result<()> {
-    // Without a DEFAULT existing rows read NULL, which no type encodes; a
-    // plain type's DEFAULT is checked by default_type_mismatch.
-    let custom_type = resolver
-        .schema()
-        .resolve_type(&column.ty_str, original_btree.is_strict)?;
-    if let (Some(default_expr), Some(_)) = (column.bound_default(), custom_type) {
-        emit_if_table_has_rows(program, original_btree, database_id, |program| {
-            let default_reg = program.alloc_register();
-            crate::translate::expr::emit_encoded_default(
-                program,
-                column,
-                default_expr,
-                &original_btree.name.key(),
-                crate::translate::expr::DefaultTarget::Register(default_reg),
-                resolver,
-            )
-        })?;
-    }
-    Ok(())
 }
 
 /// Emits `body` so that it runs only when the table has at least one row.
@@ -1025,11 +992,6 @@ pub(super) fn translate_alter_table(
                 }
             }
             let constraints = col_def.constraints.clone();
-            let rowid_alias_dialect = connection.dialect();
-            let can_be_rowid_alias = col_def
-                .col_type
-                .as_ref()
-                .is_some_and(|ty| rowid_alias_dialect.typing().can_be_rowid_alias(ty));
             let typing = crate::schema::ColumnTyping {
                 typer: resolver.catalog.typer_if_any(),
                 search_order: resolver.catalog.search_order(),
@@ -1039,7 +1001,6 @@ pub(super) fn translate_alter_table(
                 &col_def,
                 FromDefinitionFlags::empty()
                     .with(FromDefinitionFlags::InStrictTable, btree.is_strict),
-                can_be_rowid_alias,
                 typing,
             )?;
 
@@ -1059,28 +1020,7 @@ pub(super) fn translate_alter_table(
 
             check_column_type(&col_def, table_name, btree.is_strict, &resolver.catalog)?;
             column.bind_default(resolver)?;
-            crate::translate::schema::check_default_type(&column, resolver)?;
             let default_type_mismatch = btree.is_strict && strict_default_type_mismatch(&column)?;
-            if btree.is_strict {
-                column.resolve_custom_type(resolver.schema())?;
-                let ty = column_type(&column, true, resolver.schema());
-                key_collation(column.text_collation(), &ty, resolver.schema())?;
-            }
-
-            // If a column has no explicit DEFAULT but its custom type defines
-            // one, propagate the type-level DEFAULT to the column so that
-            // existing rows get the type default instead of NULL.
-            if column.default.is_none() {
-                if let Ok(Some(resolved)) = resolver
-                    .schema()
-                    .resolve_type(&column.ty_str, btree.is_strict)
-                {
-                    if let Some(type_default) = resolved.default_expr() {
-                        column.default = Some(Box::new(type_default.clone()));
-                        column.bind_default(resolver)?;
-                    }
-                }
-            }
 
             // TODO: All quoted ids will be quoted with `[]`, we should store some info from the parsed AST
             btree.columns_mut().push(column.clone());
@@ -1124,31 +1064,7 @@ pub(super) fn translate_alter_table(
                     ));
                 }
             }
-            let new_column = btree
-                .columns()
-                .last()
-                .expect("ADD COLUMN appended a column");
-            if btree.is_key_column(new_column) {
-                resolver
-                    .schema()
-                    .check_column_can_be_key(new_column, btree.is_strict)?;
-            }
-
-            // Propagate domain CHECK and NOT NULL constraints to the newly
-            // added column. Without this, columns typed with a domain would
-            // silently skip domain-level enforcement after ALTER TABLE.
-            // The other columns already have the constraints of their
-            // domains.
-            let new_column_index = btree.columns().len() - 1;
-            resolver.with_schema(database_id, |schema| {
-                btree.propagate_domain_constraints_of_column(schema, new_column_index)
-            })?;
-            // Refresh local `column` from btree so that domain NOT NULL is
-            // visible to the empty-table check below.
-            column = btree.columns().last().unwrap().clone();
-
             if is_stored {
-                btree.check_stored_columns_have_no_composite_types(resolver.schema())?;
                 emit_halt_if_table_has_rows(
                     program,
                     &original_btree,
@@ -1239,15 +1155,6 @@ pub(super) fn translate_alter_table(
                         &original_btree,
                         database_id,
                         "type mismatch on DEFAULT",
-                    )?;
-                }
-                if btree.is_strict && !computes_default_for_existing_rows {
-                    emit_add_column_custom_type_default_check(
-                        program,
-                        &original_btree,
-                        database_id,
-                        &column,
-                        resolver,
                     )?;
                 }
             }
@@ -1561,7 +1468,6 @@ pub(super) fn translate_alter_table(
                             &definition,
                             table_name,
                             btree.is_strict,
-                            &resolver.catalog,
                         )?;
                         let typing = crate::schema::ColumnTyping {
                             typer: resolver.catalog.typer_if_any(),
@@ -1682,9 +1588,6 @@ pub(super) fn translate_alter_table(
                     &definition.constraints,
                     resolver.catalog.dialect.supports_namespaces(),
                 )?;
-                let column = &table.columns()[column_index];
-                let ty = column_type(column, table.is_strict, resolver.schema());
-                key_collation(column.text_collation(), &ty, resolver.schema())?;
                 table.prepare_generated_columns()?;
                 table.bind_expressions(namespace, resolver)?;
                 // Bind the new CHECK constraints now, so that their errors come
@@ -1701,20 +1604,6 @@ pub(super) fn translate_alter_table(
             };
 
             if let Some(altered_table) = &altered_table {
-                let column = &altered_table.columns()[column_index];
-                let is_index_column =
-                    table_indexes
-                        .iter()
-                        .flat_map(|index| &index.columns)
-                        .any(|index_column| {
-                            index_column.expression().is_none()
-                                && index_column.pos_in_table == column_index
-                        });
-                if is_index_column || altered_table.is_key_column(column) {
-                    resolver
-                        .schema()
-                        .check_column_can_be_key(column, altered_table.is_strict)?;
-                }
                 reject_change_of_indexed_column_order(
                     &original_btree,
                     altered_table,
@@ -2153,7 +2042,6 @@ fn translate_add_constraint(
                         .core_checks_check_constraint_types()),
                 "ADD CHECK does not compare the types in a CHECK of a STRICT table"
             );
-            schema::check_check_constraint_type(expr, &bound_expr, &btree, &resolver.catalog)?;
             let mut check =
                 CheckConstraint::new(constraint.name.as_ref(), expr, source.as_deref(), None);
             // The constraint is not in the schema yet, so the check of the
@@ -2261,8 +2149,6 @@ fn emit_unique_index_of_added_set(
         let Some((position, column)) = table.get_column(&key.name) else {
             crate::bail_error!(UndefinedColumn, "no such column: {}", key.name);
         };
-        let ty = column_type(column, table.is_strict, schema);
-        key_collation(key.collation, &ty, schema)?;
         // The automatic index is an index like the index of CREATE INDEX, so it
         // accepts the same columns.
         check_index_key_column(
@@ -2387,15 +2273,6 @@ fn bind_column_checks(
     table.check_constraints.try_extend(checks)?;
     table.bind_expressions(namespace, resolver)?;
     Ok(table.check_constraints)
-}
-
-/// How ADD COLUMN checks a new virtual column of a STRICT table against the
-/// rows already in the table.
-enum VirtualColumnCheck {
-    /// The value must have this kind, as in a STRICT column of a plain type.
-    Kind(crate::types::ValueType),
-    /// The value must store as the column's custom or array type does.
-    Store,
 }
 
 /// Emits a loop over the rows of `table`. For each row, the loop reads the
@@ -2528,24 +2405,6 @@ fn emit_check_of_row(
         skip_row_label,
         &table_references,
     )
-}
-
-/// Whether the dialect's cast on assignment changes the DEFAULT of `column`
-/// when a row stores it.
-fn dialect_converts_default(column: &Column, resolver: &Resolver) -> Result<bool> {
-    let Some(default) = column.bound_default() else {
-        return Ok(false);
-    };
-    let source = || {
-        crate::translate::expr::expr_type::cast_source_of(
-            default,
-            &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-            resolver.schema(),
-        )
-    };
-    let converted =
-        crate::translate::emitter::new_values::assignment_cast(default, &source, column, resolver)?;
-    Ok(converted.is_some_and(|converted| converted != *default))
 }
 
 /// Translates `ALTER TABLE name OWNER TO role`, and the same for the other
@@ -2706,7 +2565,6 @@ fn reject_change_of_indexed_column_order(
     resolver: &Resolver,
 ) -> Result<()> {
     let schema = resolver.schema();
-    let syms = resolver.catalog.symbol_table;
     let dialect = resolver.catalog.dialect.as_ref();
     let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
@@ -2722,12 +2580,6 @@ fn reject_change_of_indexed_column_order(
                 // order, unless the index names its own COLLATE, which a
                 // type with its own order does not accept.
                 match index_column.explicit_collation {
-                    Some(_) if new_column.type_ordering().is_some() => {
-                        return Err(LimboError::ParseError(format!(
-                            "cannot ALTER COLUMN \"{column_name}\": index {} names a COLLATE for it, and the new type has its own order",
-                            index.name.as_str()
-                        )));
-                    }
                     Some(_) => false,
                     None => {
                         index_column.collation
@@ -2751,16 +2603,6 @@ fn reject_change_of_indexed_column_order(
                 )?;
                 check_typed_index_key(index_column, Some(&key), rewritten_table, resolver)?;
                 false
-            } else if index_column.pos_in_table == EXPR_INDEX_SENTINEL {
-                // An index expression sorts in the order of its type, which
-                // the column's new type can change, as for `x * 2`. The bound
-                // expression names columns by position, which ALTER COLUMN
-                // does not change.
-                let expr = index
-                    .bound_key_expr(pos)
-                    .expect("expression index column must have an expression");
-                expression_type_ordering(expr, original_table, schema, syms, dialect)
-                    != expression_type_ordering(expr, rewritten_table, schema, syms, dialect)
             } else {
                 false
             };
@@ -3079,9 +2921,6 @@ fn emit_rewrite_table_rows(
                 emit_strict_column_conversion(
                     program,
                     resolver,
-                    column_index,
-                    value_source,
-                    &original_btree,
                     rewritten_table,
                     base_dest_reg,
                     layout,
@@ -3126,38 +2965,12 @@ fn emit_rewrite_table_rows(
 fn emit_strict_column_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    column_index: usize,
-    value_source: crate::dialect::CastSource,
-    original_table: &BTreeTable,
     rewritten_table: &BTreeTable,
     start_reg: usize,
     layout: &ColumnLayout,
 ) -> Result<()> {
-    let mut column_mask = ColumnMask::default();
-    column_mask.set(column_index)?;
     let rewritten_table = Arc::new(rewritten_table.clone());
 
-    // An array converted to a column that is not an array becomes its text,
-    // such as `{1,2}`. A column added by ADD COLUMN is not in the original table.
-    let original_column = original_table
-        .columns()
-        .get(column_index)
-        .filter(|column| column.is_array());
-    if let Some(column) = original_column {
-        if !rewritten_table.columns()[column_index].is_array() {
-            program.emit_insn(Insn::ArrayDecode {
-                reg: layout.to_register(start_reg, column_index),
-                element_output: crate::translate::expr::expr_type::column_type(
-                    column,
-                    original_table.is_strict,
-                    resolver.schema(),
-                )
-                .element_output(resolver.schema()),
-            });
-        }
-    }
-    let mut sources = vec![crate::dialect::CastSource::Unnamed; rewritten_table.columns().len()];
-    sources[column_index] = value_source;
     crate::translate::emitter::new_values::emit_input_conversion(
         program,
         resolver,

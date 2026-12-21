@@ -14,12 +14,10 @@
 use std::sync::Arc;
 
 use crate::ast::{self, TableInternalId};
-use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
     bail_error, bail_parse_error,
     dialect::{AccessStatement, CmdContext},
-    function::Func,
     namespace::{NamespaceId, NamespaceRef},
     schema::{BTreeTable, Column, Schema, Table},
     security::permission::{Action, Object, PermissionDenied},
@@ -945,50 +943,6 @@ fn prepare_policy_expr(
             ast::Expr::Parameter(_) => {
                 return Err(LimboError::UndefinedParameter(1));
             }
-            ast::Expr::FunctionCall {
-                name,
-                args,
-                distinctness,
-                order_by,
-                within_group,
-                filter_over,
-                schema_expr: _schema_expr,
-            } => {
-                let clauses =
-                    AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-                // The policy keeps a call of an SQL function: a statement
-                // that applies the policy inlines it with the function's
-                // definition at that time.
-                let inlines = resolver
-                    .catalog
-                    .inline_function_call(
-                        name.as_str(),
-                        args,
-                        clauses,
-                        0,
-                        WrittenCall::ByStatement,
-                    )?
-                    .is_some();
-                if !inlines {
-                    check_policy_function(name.as_str(), args.len(), resolver)?;
-                    // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
-                    // CREATE POLICY succeeds and every later statement on the table fails.
-                    validate_function_tail(
-                        name.as_str(),
-                        args.len(),
-                        filter_over,
-                        !order_by.is_empty(),
-                        &resolver.catalog,
-                    )?;
-                }
-            }
-            ast::Expr::FunctionCallStar {
-                name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => {
-                check_policy_function(name.as_str(), 0, resolver)?;
-            }
             _ => {}
         }
         Ok(WalkControl::Continue)
@@ -1012,27 +966,6 @@ fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
         "\"{}\"",
         name.as_str().replace('"', "\"\"")
     ))))
-}
-
-/// A policy condition is checked on one row at a time, so it can only call
-/// scalar functions, as in PostgreSQL.
-fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
-    match resolver.resolve_function(name, arg_count)? {
-        None => bail_error!(UndefinedFunction, "function {name} does not exist"),
-        Some(func) if func.is_aggregate() => {
-            bail_error!(
-                MisusedAggregate,
-                "aggregate functions are not allowed in policy expressions"
-            )
-        }
-        Some(Func::Window(_)) => {
-            bail_error!(
-                MisusedWindowFunction,
-                "window functions are not allowed in policy expressions"
-            )
-        }
-        Some(_) => Ok(()),
-    }
 }
 
 /// Replaces each `(SELECT <expr>)` without FROM or any other clause by
@@ -1274,7 +1207,6 @@ mod tests {
             &attached_databases,
             &qualifiers,
             &syms,
-            true,
             DoubleQuotedDml::Enabled,
             Arc::new(RowSecurityInSchemasWithState),
             None,

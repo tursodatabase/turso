@@ -24,7 +24,6 @@ use crate::translate::{
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
 };
-use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
 use crate::vdbe::insn::{to_u32, ClearBtreeCount, ConstraintInfo, Cookie};
@@ -251,7 +250,6 @@ pub(super) fn translate_create_index(
         )?;
         bound_terms.push(expr);
     }
-    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
     // As in PostgreSQL's DefineIndex, the WHERE clause is checked first, and
     // both are checked only when all the names are bound.
     let predicate = bound_where_clause
@@ -275,7 +273,6 @@ pub(super) fn translate_create_index(
             &columns,
             Some(&resolver.catalog),
             schema,
-            resolver.catalog.symbol_table,
             resolver.catalog.dialect.as_ref(),
         )
     })?;
@@ -462,72 +459,14 @@ pub(crate) fn check_typed_index_key(
     Ok(())
 }
 
-/// Fails when the table column `column`, named `name`, cannot be a column of an
-/// index key. These columns cannot be key columns:
-/// - a column of a type that the dialect does not index (see
-///   [check_index_key_column_type])
-/// - a STRUCT or UNION column
-/// - a column of a type that has no order
-/// - a column that `Schema::check_column_can_be_key` refuses
-///
-/// CREATE INDEX and ALTER TABLE ADD CONSTRAINT UNIQUE call this function, so
-/// that they accept the same columns. `mvcc`: as in [check_index_key_column_type].
-pub(super) fn check_index_key_column(
-    column: &Column,
-    name: &str,
-    table: &BTreeTable,
-    resolver: &Resolver,
-    mvcc: bool,
-) -> crate::Result<()> {
-    // This check comes first, so that a type that the dialect does not index
-    // gets the error of the dialect, not the order error below.
-    check_index_key_column_type(column, table, resolver, mvcc)?;
-    if column.value_type().is_some() {
-        // The checks below are for SQLite types.
-        return Ok(());
-    }
-    let schema = resolver.schema();
-    if let Some(type_def) = schema.get_type_def(&column.ty_str, table.is_strict) {
-        if type_def.is_struct() || type_def.is_union() {
-            bail_parse_error!("cannot create index on STRUCT/UNION column '{}'", name);
-        }
-        if column.type_ordering().is_none() && !schema.type_is_sortable(type_def) {
-            bail_parse_error!(
-                "cannot create index on column '{}' of type '{}': type has no order",
-                name,
-                type_def.display_name()
-            );
-        }
-    }
-    schema.check_column_can_be_key(column, table.is_strict)
-}
-
 /// Fails when the dialect does not index values of the type of the table
 /// column `column`, or when the index cannot keep keys in the type's order.
 /// - `mvcc`: the database is in MVCC journal mode.
 pub(super) fn check_index_key_column_type(
     column: &Column,
-    table: &BTreeTable,
     resolver: &Resolver,
     mvcc: bool,
 ) -> crate::Result<()> {
-    if column.value_type().is_none() {
-        // Only SQLite tables have untyped columns, and a typed dialect cannot index them.
-        resolver
-            .typing
-            .assert_no_typer("a typed statement makes index keys only on typed columns");
-        // A column without a declared type holds values of any type.
-        let Some((column_type, base_type)) =
-            column_type_refs(column, table.is_strict, resolver.schema())
-        else {
-            return Ok(());
-        };
-        return resolver
-            .catalog
-            .dialect
-            .checks()
-            .check_index_key_type(&column_type, &base_type);
-    }
     // A typed key orders with its type's default btree comparison function
     // ([crate::dialect::DialectTyper::key_order]). A type without one, like xml, cannot be a key.
     let order = column.key_collation(
@@ -1200,7 +1139,6 @@ pub(crate) fn resolve_sorted_columns(
     table: &BTreeTable,
     cols: &[SortedColumn],
     schema: &Schema,
-    syms: &SymbolTable,
     dialect: &dyn Dialect,
 ) -> crate::Result<crate::alloc::Vec<IndexColumn>> {
     resolve_sorted_columns_with_catalog(table, cols, None, schema, syms, dialect)
@@ -1224,7 +1162,6 @@ fn resolve_sorted_columns_with_catalog(
     cols: &[SortedColumn],
     resolver: Option<&CatalogContext>,
     schema: &Schema,
-    syms: &SymbolTable,
     dialect: &dyn Dialect,
 ) -> crate::Result<crate::alloc::Vec<IndexColumn>> {
     let mut resolved =
@@ -1239,7 +1176,6 @@ fn resolve_sorted_columns_with_catalog(
         let unwrapped_expr = unwrap_parens(base_expr)?;
         let table_column = resolve_index_column(unwrapped_expr, table);
         let index_column = if let Some((pos, column_name, column)) = table_column {
-            let ty = column_type(column, table.is_strict, schema);
             let collation = match column.value_type() {
                 Some(_) => column.key_collation(
                     dialect.typer(Some(schema)),
@@ -1252,17 +1188,6 @@ fn resolve_sorted_columns_with_catalog(
                 GeneratedType::Virtual { expr, .. } => Some(expr.clone()),
                 GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
             };
-            if resolver.is_some() && expr.is_some() {
-                if let ExprType::Custom { type_def, .. } = &ty {
-                    if schema.type_is_enum(type_def) {
-                        crate::bail_parse_error!(
-                            "cannot index the virtual column {} of enum type {}: the index would sort its ids as integers, not in the order of the enum",
-                            column_name,
-                            type_def.display_name()
-                        );
-                    }
-                }
-            }
             IndexColumn {
                 name: column_name,
                 order,
@@ -1334,31 +1259,6 @@ fn without_table_qualifiers(expr: &Expr) -> crate::Result<Box<Expr>> {
         },
     )?;
     Ok(expr)
-}
-
-/// The order of the type of an index expression over `table`'s columns, such
-/// as numeric's order for `n * 2` when n is numeric. The columns of `expr` are
-/// bound to [TableInternalId::SELF_TABLE].
-pub(super) fn expression_type_ordering(
-    expr: &Expr,
-    table: &BTreeTable,
-    schema: &Schema,
-    syms: &SymbolTable,
-    dialect: &dyn Dialect,
-) -> Option<TypeOrdering> {
-    type_ordering(&expression_type(expr, table, schema, syms, dialect), schema)
-}
-
-/// The type of `expr`, an expression over `table`'s columns such as an
-/// index expression or a CHECK constraint.
-pub(super) fn expression_type(
-    expr: &Expr,
-    table: &BTreeTable,
-    schema: &Schema,
-    syms: &SymbolTable,
-    dialect: &dyn Dialect,
-) -> ExprType {
-    type_of(expr, &TypeEnv::over_table(table, schema, syms, dialect))
 }
 
 /// Extracts collation sequence from an expression if it is a Collate expression.

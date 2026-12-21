@@ -3900,7 +3900,6 @@ enum BuildLocalSchemaViewState {
     ReadRecord { rowid: i64 },
     Advance,
     MergeMvccDelta,
-    StartTypesScan,
     Done,
 }
 
@@ -3908,8 +3907,6 @@ pub struct BuildLocalSchemaViewStateMachine<
     Clock: LogicalClock,
     A: ConcurrentAllocator = TursoAllocator,
 > {
-    pager: Arc<Pager>,
-    /// Cursor over the B-tree of the table being scanned.
     cursor: BTreeCursor,
     /// The table being scanned: sqlite_schema, then the types table.
     table_id: MVTableId,
@@ -3919,8 +3916,6 @@ pub struct BuildLocalSchemaViewStateMachine<
     state: BuildLocalSchemaViewState,
     /// Rows of the table being scanned, by rowid.
     rows: HashMap<i64, ImmutableRecordRef<'static>>,
-    /// The sqlite_schema rows, once that scan is done.
-    schema_rows: Option<HashMap<i64, ImmutableRecordRef<'static>>>,
     finalized: bool,
 }
 
@@ -3937,7 +3932,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
             SQLITE_SCHEMA_COLUMN_COUNT,
         );
         Self {
-            pager,
             cursor,
             table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
             mvstore,
@@ -3945,7 +3939,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
             snapshot_ts,
             state: BuildLocalSchemaViewState::Rewind,
             rows: HashMap::default(),
-            schema_rows: None,
             finalized: false,
         }
     }
@@ -4093,17 +4086,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
             }
             BuildLocalSchemaViewState::Done => {
                 self.finalized = true;
-                let schema_rows = self
-                    .schema_rows
-                    .as_ref()
-                    .expect("sqlite_schema is scanned before the types table");
-                // The scan after sqlite_schema, if any, was of the types table.
-                let mut type_rows: std::vec::Vec<_> = self.rows.iter().collect();
-                type_rows.sort_unstable_by_key(|(rowid, _)| **rowid);
-                let type_sqls = type_rows
-                    .into_iter()
-                    .map(|(_, record)| Schema::type_sql_from_record(record))
-                    .collect::<Result<std::vec::Vec<_>>>()?;
                 let tvfs = MvStore::<Clock, A>::capture_table_valued_functions(
                     &self.connection.schema.read(),
                 );

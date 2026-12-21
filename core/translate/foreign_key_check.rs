@@ -212,7 +212,6 @@ pub(super) fn emit_check_of_child(
                     table,
                     &fk_columns[0],
                     columns.to_column_reg(item.child_pos[0]),
-                    violation,
                 )?;
                 let key_reg = program.alloc_register();
                 program.emit_insn(Insn::Copy {

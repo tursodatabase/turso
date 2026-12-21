@@ -999,7 +999,6 @@ impl Connection {
     fn make_temp_database_opts(&self) -> DatabaseOpts {
         DatabaseOpts::new()
             .with_views(self.db.experimental_views_enabled())
-            .with_custom_types(self.db.experimental_custom_types_enabled())
             .with_index_method(self.db.experimental_index_method_enabled())
             .with_vacuum(self.db.experimental_vacuum_enabled())
             .with_without_rowid(self.db.experimental_without_rowid_enabled())
@@ -3127,7 +3126,6 @@ impl Connection {
             match schema.populate_types_views_then_indices(
                 &self.dialect(),
                 &syms,
-                &[],
                 unbuilt,
                 false,
             ) {
@@ -3220,10 +3218,6 @@ impl Connection {
 
     pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.db.experimental_index_method_enabled()
-    }
-
-    pub(crate) fn experimental_custom_types_enabled(&self) -> bool {
-        self.db.experimental_custom_types_enabled()
     }
 
     pub(crate) fn experimental_attach_enabled(&self) -> bool {
@@ -5752,18 +5746,6 @@ impl SymbolTable {
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
         self.function_named(name)
-            .filter(|func| func.func.matches_arg_count(arg_count))
-            .cloned()
-    }
-
-    /// The function registered under `id` that takes `arg_count` arguments.
-    pub(crate) fn resolve_function_id(
-        &self,
-        id: ast::FunctionId,
-        arg_count: usize,
-    ) -> Option<Arc<function::ExternalFunc>> {
-        self.functions_by_id
-            .get(&id)
             .filter(|func| func.func.matches_arg_count(arg_count))
             .cloned()
     }

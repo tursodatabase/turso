@@ -46,7 +46,6 @@ use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
 use crate::ast::TableInternalId;
 
 use super::emitter::OperationMode;
-use super::expr::expr_type::{query_column_type, type_ordering, ExprType};
 use super::expr::{skip_parens_and_collate, unwrap_parens};
 
 /// Infer the affinity of a subquery result column from its expression.
@@ -143,11 +142,6 @@ pub struct ResultSetColumn {
     pub(crate) written_name: Option<CompactString>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub(crate) contains_aggregates: bool,
-    /// The type of this column of a VALUES list, when it is the schema's type
-    /// for conditions, a registered type or an array. `expr` is only a
-    /// placeholder in a VALUES list. It is boxed because few columns have
-    /// it, and a prepared program keeps its result columns.
-    pub(crate) values_type: Option<Box<ExprType>>,
     /// The column's type in a typed dialect, once the result list is complete. In a set
     /// operation, the common type of all arms.
     pub(crate) value_type: Option<ast::ValueType>,
@@ -687,35 +681,6 @@ impl Plan {
             Plan::RecursiveCte(plan) => Some(&plan.query_destination),
             Plan::Delete(_) | Plan::Update(_) => None,
         }
-    }
-
-    /// Casts column `column` of the result of a SELECT plan to `type_name`:
-    /// in each SELECT of a compound SELECT, and in each row of a VALUES list.
-    pub(super) fn cast_select_result_column(
-        &mut self,
-        column: usize,
-        type_name: &ast::Type,
-    ) -> Result<()> {
-        match self {
-            Plan::Select(select) => select.cast_result_column(column, type_name),
-            Plan::CompoundSelect {
-                left, right_most, ..
-            } => {
-                for (select, _) in left {
-                    select.cast_result_column(column, type_name);
-                }
-                right_most.cast_result_column(column, type_name);
-            }
-            Plan::RecursiveCte(_) => {
-                crate::bail_parse_error!(
-                    "a cast of the result of a recursive query in IN is not supported"
-                );
-            }
-            Plan::Delete(_) | Plan::Update(_) => {
-                panic!("cast_select_result_column called on a non-SELECT plan")
-            }
-        }
-        Ok(())
     }
 
     /// Returns a mutable reference to the query destination for Select/CompoundSelect plans.
@@ -1392,21 +1357,6 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
-    /// Casts column `column` of the result to `type_name`.
-    pub(super) fn cast_result_column(&mut self, column: usize, type_name: &ast::Type) {
-        let cast = |expr: &mut Expr| {
-            let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
-            *expr = Expr::Cast {
-                expr: Box::new(value),
-                type_name: Some(type_name.clone()),
-            };
-        };
-        cast(&mut self.result_columns[column].expr);
-        for row in &mut self.values {
-            cast(&mut row[column]);
-        }
-    }
-
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.
@@ -1417,25 +1367,6 @@ impl SelectPlan {
             .is_empty()
             .then(|| &self.result_columns[column].expr);
         values.chain(result_column)
-    }
-
-    /// Replaces the expressions that [Self::column_exprs] gives for `column`
-    /// with `exprs`, which has one expression for each of them, in order.
-    pub(super) fn set_column_exprs(&mut self, column: usize, exprs: Vec<ast::Expr>) {
-        if self.values.is_empty() {
-            let [expr] = <[ast::Expr; 1]>::try_from(exprs)
-                .unwrap_or_else(|_| panic!("a result column has one expression"));
-            self.result_columns[column].expr = expr;
-            return;
-        }
-        assert_eq!(
-            exprs.len(),
-            self.values.len(),
-            "one expression for each row"
-        );
-        for (row, expr) in self.values.iter_mut().zip(exprs) {
-            *row[column] = expr;
-        }
     }
 
     pub(super) fn joined_tables(&self) -> &[JoinedTable] {
@@ -1607,10 +1538,6 @@ pub(crate) struct UpdatePlan {
     pub(super) or_conflict: Option<ResolveType>,
     /// SET clause assignments
     pub(super) set_clauses: Vec<UpdateSetClause>,
-    /// For a STRICT target table, the source of each SET value, indexed by
-    /// column. It is found before UPDATE ... FROM moves the SET values into
-    /// its write-set SELECT.
-    pub(super) set_value_sources: Vec<crate::dialect::CastSource>,
     pub(super) where_clause: Vec<WhereTerm>,
     /// Optional RETURNING clause.
     pub(super) returning: Option<Vec<ResultSetColumn>>,
@@ -3665,8 +3592,6 @@ pub(super) fn query_output_columns(
         }
         column.set_array_dimensions(dimensions);
         column.set_collation(Some(text_collation));
-        column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
-        column_types.try_push(result_type)?;
     }
     Ok((columns, column_types))
 }
@@ -3681,7 +3606,6 @@ fn typed_query_output_columns(
     names: OutputColumnNames,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
     let mut columns = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
-    let mut column_types = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
     for (column_index, (result_column, value_type)) in result_columns.iter().zip(types).enumerate()
     {
         let name = explicit_columns
@@ -3710,8 +3634,6 @@ fn typed_query_output_columns(
         );
         column.set_value_type(*value_type);
         columns.try_push(column)?;
-        // SQLite rules must not read a type from a typed column.
-        column_types.try_push(ExprType::Unknown)?;
     }
     Ok((columns, column_types))
 }
@@ -3919,13 +3841,10 @@ impl JoinedTable {
         let (columns, column_types, renamed_columns) =
             subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
-        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
             plan: Box::new(plan),
             columns,
-            column_types,
-            dialect_column_types,
             renamed_columns,
             parenthesized_join_columns: None,
             result_columns_start_reg: None,
@@ -3976,7 +3895,6 @@ impl JoinedTable {
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
         // Multi-reference CTEs are also detected at emission time via reference counting,
         // and they may be materialized regardless of explicit keyword usage.
-        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let cte = cte_id.map(|id| crate::schema::FromClauseSubqueryCteMetadata {
             id,
             shared_materialization: false,
@@ -3990,8 +3908,6 @@ impl JoinedTable {
                 name: identifier,
                 plan: Box::new(plan),
                 columns,
-                column_types,
-                dialect_column_types,
                 renamed_columns,
                 parenthesized_join_columns: None,
                 result_columns_start_reg: None,
@@ -4051,7 +3967,6 @@ impl JoinedTable {
         let table = Table::RecursiveCteInput(Arc::new(RecursiveCteInput {
             name: identifier.clone(),
             columns,
-            column_types,
             renamed_columns,
             rules: resolver.schema().ident_rules(),
         }));
@@ -4426,51 +4341,6 @@ impl JoinedTable {
     pub(super) fn column_is_used(&self, index: usize) -> bool {
         self.col_used_mask.get(index)
     }
-}
-
-/// The type the dialect assigns to each output column of `plan`. A column of
-/// a compound SELECT or a VALUES list has a type when every SELECT and row
-/// gives it the same one. cast_compound_columns and cast_values_columns
-/// convert them to their common type before this runs.
-pub(super) fn query_dialect_column_types(
-    plan: &Plan,
-    resolver: &Resolver,
-) -> Result<alloc::Vec<Option<ast::DialectType>>> {
-    let arms: Vec<&SelectPlan> = match plan {
-        Plan::Select(select) => vec![select],
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .iter()
-            .map(|(select, _)| select)
-            .chain([right_most.as_ref()])
-            .collect(),
-        // FIXME(pg-catalog): the columns of a recursive CTE get no type,
-        // because PostgreSQL types them from the non-recursive term and
-        // checks the recursive term against it.
-        Plan::RecursiveCte(_) => {
-            return Ok(std::iter::repeat_n(None, naming_select(plan).0.len())
-                .try_collect::<alloc::Vec<_>>()?);
-        }
-        Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("DELETE/UPDATE plans cannot define query output columns")
-        }
-    };
-    Ok((0..naming_select(plan).0.len())
-        .map(|column| {
-            let mut types = arms.iter().flat_map(|select| {
-                select.column_exprs(column).map(|expr| {
-                    crate::translate::expr::expr_dialect_type(
-                        expr,
-                        Some(&select.table_references),
-                        resolver,
-                    )
-                })
-            });
-            let first = types.next()??;
-            types.all(|ty| ty == Some(first)).then_some(first)
-        })
-        .try_collect::<alloc::Vec<_>>()?)
 }
 
 /// A definition of a rowid/index search.

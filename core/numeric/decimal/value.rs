@@ -218,32 +218,6 @@ impl Decimal {
         }
     }
 
-    pub(super) fn from_f64(value: f64) -> crate::Result<Self> {
-        value.to_string().parse()
-    }
-
-    pub(super) fn from_i64(value: i64) -> Self {
-        let mut rest = value.unsigned_abs();
-        let mut digits = Vec::new();
-        while rest > 0 {
-            digits.push((rest % NBASE as u64) as i16);
-            rest /= NBASE as u64;
-        }
-        digits.reverse();
-        let mut decimal = Self {
-            sign: if value < 0 {
-                Sign::Negative
-            } else {
-                Sign::Positive
-            },
-            weight: digits.len() as i32 - 1,
-            dscale: 0,
-            digits,
-        };
-        decimal.strip();
-        decimal
-    }
-
     /// Compares the absolute values of two finite numbers.
     pub(super) fn cmp_abs(&self, other: &Self) -> Ordering {
         match (self.digits.is_empty(), other.digits.is_empty()) {
@@ -788,24 +762,6 @@ mod tests {
                     "{left} {right}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn integers_become_decimals() {
-        for value in [
-            0,
-            1,
-            -1,
-            9999,
-            10000,
-            -10000,
-            123_456_789,
-            i64::MAX,
-            i64::MIN,
-        ] {
-            assert_eq!(Decimal::from_i64(value).to_string(), value.to_string());
-            assert_eq!(Decimal::from_i64(value), decimal(&value.to_string()));
         }
     }
 

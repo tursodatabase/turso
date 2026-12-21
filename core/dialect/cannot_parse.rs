@@ -49,47 +49,12 @@ impl Dialect for DialectThatCannotParse {
         // A trigger comes from SQL, which this dialect cannot parse.
         Err(asked_to_parse(&trigger.sql))
     }
-
-    fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
-        |_, _, _| super::ForeignKeyComparison::StoredValues
-    }
-
     fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
         super::UnchangedChildKeyCheck::Always
     }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &crate::dialect::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
-    ) -> crate::Result<crate::dialect::SqlFunctionLookup> {
-        Ok(crate::dialect::SqlFunctionLookup::None)
-    }
-
-    fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &crate::ast::Expr,
-        typer: &crate::dialect::ExprTyper,
-    ) -> crate::dialect::ExprType {
-        crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
     }
 
     fn name(&self) -> &'static str {
@@ -117,10 +82,6 @@ impl Dialect for DialectThatCannotParse {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
-        self
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
         self
     }
 
@@ -189,29 +150,6 @@ impl Dialect for DialectThatCannotParse {
         call_builtin_scalar(context, func, args)
     }
 
-    fn exec_scalar_function(
-        &self,
-        _conn: &Connection,
-        name: &str,
-        _args: &[Value],
-    ) -> Result<Value> {
-        Err(LimboError::UndefinedFunction(format!(
-            "no such function: {name}"
-        )))
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        false
-    }
-
-    fn virtual_columns_have_declared_types(&self) -> bool {
-        false
-    }
-
-    fn compares_timestamp_with_timestamptz(&self) -> bool {
-        false
-    }
-
     fn qualified_column_uses_nearest_table_only(&self) -> bool {
         false
     }
@@ -221,10 +159,6 @@ impl Dialect for DialectThatCannotParse {
     }
 
     fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        false
-    }
-
-    fn unknown_qualifier_is_missing_table(&self) -> bool {
         false
     }
 
@@ -436,10 +370,6 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn mod_of_integers_is_integer(&self) -> bool {
-        false
-    }
-
     fn sum_counts_infinite_inputs(&self) -> bool {
         false
     }
@@ -452,14 +382,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn allows_qualified_columns_in_index_terms(&self) -> bool {
-        false
-    }
-
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
@@ -468,77 +390,12 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn ctas_declares_registered_types(&self) -> bool {
-        false
-    }
-
-    fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
-        out.push_str("\"X'");
-        crate::vdbe::value::push_hex_upper(out, blob);
-        out.push_str("'\"");
-    }
-
-    fn json_contains_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn choose_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice> {
-        Ok(OperatorChoice::LeftToTheEngine)
-    }
-
-    fn choose_common_type(
-        &self,
-        _construct: &str,
-        _inputs: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<ast::Type>> {
-        Ok(None)
-    }
-
     fn core_checks_check_constraint_types(&self) -> bool {
         true
     }
 
-    fn choose_function(
-        &self,
-        _name: &str,
-        _windowed: bool,
-        _args: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<FunctionChoice> {
-        Ok(FunctionChoice::LeftToTheEngine)
-    }
-
-    fn chooses_function_named(&self, _name: &str) -> bool {
-        false
-    }
-
-    fn choose_list_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>> {
-        Ok(None)
-    }
-
-    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
-        LimboError::ParseError(undefined_operator_message(op, operand_types))
-    }
-
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::Refuse
-    }
-
-    fn apply_cast(
-        &self,
-        _operand: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _target: &TypeRef,
-        _context: CastContext,
-    ) -> Result<CastDecision> {
-        Ok(CastDecision::EngineRules)
     }
 
     fn converts_values_before_not_null(&self) -> bool {
@@ -547,48 +404,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
         ForeignKeyColumnCountCheck::WhenParsed
-    }
-}
-
-/// This dialect parses no statement, so it types no expression.
-impl DialectTyping for DialectThatCannotParse {
-    fn type_expr(
-        &self,
-        _expr: &mut crate::ast::Expr,
-        _context: &dyn crate::ast::TypingContext,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
-        unreachable!("DialectThatCannotParse writes no typed calls")
-    }
-
-    fn untyped(&self, _part: crate::dialect::Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
-        None
-    }
-
-    fn can_be_rowid_alias(&self, _ty: &crate::ast::Type) -> bool {
-        false
-    }
-
-    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
-        unreachable!("DialectThatCannotParse assigns no dialect types")
-    }
-
-    fn coerce(
-        &self,
-        _expr: &crate::ast::Expr,
-        _from: crate::ast::DialectType,
-        _to: crate::ast::DialectType,
-        _context: crate::dialect::CastContext,
-        _engine: &dyn crate::ast::TypingContext,
-    ) -> Option<crate::ast::Expr> {
-        unreachable!("DialectThatCannotParse assigns no dialect types")
     }
 }
 
@@ -601,37 +416,6 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_capture_data_changes(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_type(
-        &self,
-        _column: &str,
-        _type_def: &TypeDef,
-        _array_dimensions: u32,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_domain_base_type(&self, _type_def: &TypeDef) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_ctas_column_type(&self, _column: &str, _type_name: Option<&str>) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-        _cast_target: &TypeRef,
-    ) -> Result<()> {
         Ok(())
     }
 

@@ -581,7 +581,6 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
             child_tbl,
             &fk_ref.columns[0],
             child_key.to_column_reg(child_positions[0]),
-            missing,
         )?;
         let tmpi = program.alloc_register();
         program.emit_insn(Insn::Copy {

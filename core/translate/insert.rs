@@ -5,7 +5,6 @@ use crate::ast::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
-use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -13,7 +12,6 @@ use crate::translate::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
-use crate::translate::sequence::sequence_called_by;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
 use crate::{
@@ -507,11 +505,6 @@ pub(super) fn bind_insert_statement(
         Vec::new()
     };
     let columns = InsertColumns::bind(&table, targets, rowid, resolver)?;
-    let value_sources = if table.is_strict() {
-        columns.sources(&table, &value_sources, resolver)
-    } else {
-        Vec::new()
-    };
     let upserts = if upsert_actions.is_empty() {
         turso_assert!(
             do_updates.is_empty()
@@ -530,7 +523,6 @@ pub(super) fn bind_insert_statement(
         }))
     };
     Ok(BoundInsert {
-        value_sources,
         table_name: tbl_name.name,
         columns,
         on_conflict,
@@ -548,7 +540,6 @@ pub(super) fn bind_insert_statement(
 pub(super) struct BoundInsert {
     table_name: ast::Name,
     columns: InsertColumns,
-    value_sources: Vec<crate::dialect::CastSource>,
     on_conflict: Option<ResolveType>,
     source: InsertSource,
     #[allow(clippy::vec_box)]
@@ -582,7 +573,6 @@ pub(super) fn compile_insert(
     connection: &Arc<Connection>,
 ) -> Result<()> {
     let BoundInsert {
-        value_sources,
         table_name,
         columns,
         on_conflict,
@@ -830,15 +820,6 @@ pub(super) fn compile_insert(
             insertion.first_col_register(),
             &ctx.table.column_layout()?,
             StatementValues::of_insert(program),
-            &value_sources,
-        )?;
-        emit_stored_values(
-            program,
-            resolver,
-            ctx.table,
-            insertion.first_col_register(),
-            &ctx.table.column_layout()?,
-            StatementValues::of_insert(program),
         )?;
         let new_registers =
             emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
@@ -961,30 +942,9 @@ pub(super) fn compile_insert(
             insertion.first_col_register(),
             &ctx.table.column_layout()?,
             StatementValues::of_insert(program),
-            &value_sources,
         )?;
     }
     if let Some(type_check_table) = &maybe_type_check_table {
-        if !program.flags.writes_stored_values() {
-            // Encode values for columns with custom types.
-            emit_custom_type_encode(program, resolver, &insertion, &ctx.table.name.key())?;
-            if let BoundRowid::Alias {
-                column_index,
-                resolved_type: Some(ty),
-                ..
-            } = &columns.rowid
-            {
-                super::expr::emit_store_value(
-                    program,
-                    ty,
-                    insertion.key_register(),
-                    super::expr::Coerce::WithArgs(&table.columns()[*column_index].ty_params),
-                    resolver,
-                )?;
-            }
-        }
-
-        // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
         // We don't check generated columns in this initial pass because their dependencies could
         // still be REPLACEd.
         program.emit_insn(Insn::TypeCheck {
@@ -1384,9 +1344,6 @@ fn emit_row_for_before_triggers(
         })
         .collect();
     if insertion.has_generated_columns() {
-        // emit_stored_values made the given values stored values, so the
-        // generated columns are computed in the stored form too, as in UPDATE
-        // and ON CONFLICT DO UPDATE.
         let dml_ctx = DmlColumnContext::from_column_reg_mapping(
             insertion
                 .col_mappings
@@ -1394,7 +1351,6 @@ fn emit_row_for_before_triggers(
                 .map(|mapping| mapping.column)
                 .zip(new_registers.iter().copied()),
             None,
-            DmlRowForm::Stored,
         );
         compute_generated_columns(
             program,
@@ -1752,7 +1708,6 @@ fn translate_rows_and_open_tables(
             select_result_start_reg,
             resolver,
             &ctx.temp_table_ctx,
-            ctx.table.is_strict,
             assigned_columns,
         )?;
     } else {
@@ -2106,14 +2061,6 @@ fn emit_notnulls(
                     // statement gives does.
                     crate::translate::expr::emit_encoded_default(
                         program,
-                        column_mapping.column,
-                        default_expr,
-                        &ctx.table.name.key(),
-                        crate::translate::expr::DefaultTarget::Row {
-                            table: ctx.table,
-                            start_reg: insertion.first_col_register(),
-                            column_index,
-                        },
                         resolver,
                     )?;
                 } else {
@@ -2476,7 +2423,6 @@ fn resolve_defaults_in_row(
     columns: &[ast::Name],
     resolver: &Resolver,
 ) -> Result<()> {
-    let is_strict = table.is_strict();
     for (i, expr) in row.iter_mut().enumerate() {
         if !matches!(expr.as_ref(), Expr::Default) {
             continue;
@@ -2490,62 +2436,6 @@ fn resolve_defaults_in_row(
             None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
         };
     }
-    Ok(())
-}
-
-/// Writes the names in `default`, a DEFAULT as written, so that binding it
-/// with the row of the statement does not check USAGE on the namespaces of
-/// the objects it names: a call of an SQL function becomes the body of the
-/// function, and a call of a sequence names it by the name it is stored under
-/// and is marked as the call of a column default, which needs no USAGE.
-/// PostgreSQL keeps the objects that a DEFAULT names, so a statement that
-/// writes the DEFAULT needs no USAGE on their namespaces.
-fn name_objects_of_definition(default: &mut Expr, resolver: &Resolver) -> Result<()> {
-    walk_expr_mut(default, &mut |expr| {
-        if let Some((namespace, sequence)) = sequence_called_by(expr, resolver) {
-            let stored_name = resolver.mangle_name(namespace, &sequence);
-            let text = resolver
-                .schema()
-                .ident_rules()
-                .text_of_names(&[&stored_name]);
-            if let Expr::FunctionCall {
-                args, schema_expr, ..
-            } = expr
-            {
-                args[0] = Box::new(Expr::Literal(ast::Literal::String(format!(
-                    "'{}'",
-                    text.replace('\'', "''")
-                ))));
-                *schema_expr = ast::SchemaExprCall(Some(ast::SchemaExprKind::ColumnDefault));
-            }
-            return Ok(WalkControl::Continue);
-        }
-        let Expr::FunctionCall {
-            name,
-            distinctness,
-            args,
-            order_by,
-            within_group,
-            filter_over,
-            ..
-        } = &*expr
-        else {
-            return Ok(WalkControl::Continue);
-        };
-        let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-        let inlined = resolver.catalog.inline_function_call(
-            name.as_str(),
-            args,
-            clauses,
-            0,
-            WrittenCall::InDefinition,
-        )?;
-        if let Some(inlined) = inlined {
-            *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
-            return Ok(WalkControl::SkipChildren);
-        }
-        Ok(WalkControl::Continue)
-    })?;
     Ok(())
 }
 
@@ -2599,7 +2489,6 @@ fn written_default_expr(column: &Column, is_strict: bool, resolver: &Resolver) -
 /// column, else the one of its type or domain. None when it has neither.
 fn bound_column_default<'a>(
     column: &'a Column,
-    is_strict: bool,
     resolver: &Resolver,
 ) -> Result<Option<Cow<'a, Expr>>> {
     if let Some(default) = column.bound_default() {
@@ -2644,8 +2533,6 @@ fn bind_insert_values(
     match body {
         InsertBody::DefaultValues => {
             // Generate default values for the table.
-            // Check column-level default first, then type-level default.
-            let is_strict = table.is_strict();
             values = table
                 .columns()
                 .iter()
@@ -3085,33 +2972,6 @@ impl InsertColumns {
             rowid,
         })
     }
-
-    fn sources(
-        &self,
-        table: &Table,
-        values: &[crate::dialect::CastSource],
-        resolver: &Resolver,
-    ) -> Vec<crate::dialect::CastSource> {
-        let env = crate::translate::expr::expr_type::TypeEnv::new(None, resolver);
-        self.record
-            .iter()
-            .zip(table.columns())
-            .map(|(input, column)| match input.value_index {
-                Some(index) => values
-                    .get(index)
-                    .cloned()
-                    .unwrap_or(crate::dialect::CastSource::Unnamed),
-                None => {
-                    let default = column.bound_default().or(input.type_default.as_deref());
-                    crate::translate::expr::expr_type::cast_source_of(
-                        default.unwrap_or(&Expr::Literal(ast::Literal::Null)),
-                        &env,
-                        resolver.schema(),
-                    )
-                }
-            })
-            .collect()
-    }
 }
 
 /// A value can name an implicit rowid, which has no schema column.
@@ -3243,11 +3103,9 @@ enum BoundRowid {
     Generated,
     Explicit(usize),
     Alias {
-        // The schema column carries the declared type and its parameters.
         column_index: usize,
         value_index: Option<usize>,
         generate_if_null: bool,
-        resolved_type: Option<Box<schema::ResolvedType>>,
     },
 }
 
@@ -3330,7 +3188,6 @@ fn translate_rows_multiple<'short, 'long: 'short>(
     yield_reg: usize,
     resolver: &Resolver,
     temp_table_ctx: &Option<TempTableCtx>,
-    is_strict: bool,
     assigned_columns: &ColumnMask,
 ) -> Result<()> {
     if let Some(ref temp_table_ctx) = temp_table_ctx {
@@ -3368,7 +3225,6 @@ fn translate_rows_multiple<'short, 'long: 'short>(
         insertion,
         translate_value_fn,
         resolver,
-        is_strict,
         assigned_columns,
     )
 }
@@ -3378,7 +3234,6 @@ fn translate_rows_single(
     value: &[Box<Expr>],
     insertion: &Insertion,
     resolver: &Resolver,
-    is_strict: bool,
     assigned_columns: &ColumnMask,
 ) -> Result<()> {
     let translate_value_fn =
@@ -3400,7 +3255,6 @@ fn translate_rows_single(
         insertion,
         translate_value_fn,
         resolver,
-        is_strict,
         assigned_columns,
     )
 }
@@ -3415,7 +3269,6 @@ fn translate_rows_base<'short, 'long: 'short>(
     insertion: &'short Insertion<'long>,
     mut translate_value_fn: impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
-    is_strict: bool,
     assigned_columns: &ColumnMask,
 ) -> Result<()> {
     translate_key(
@@ -3446,7 +3299,6 @@ fn translate_rows_base<'short, 'long: 'short>(
             col.type_default,
             &mut translate_value_fn,
             resolver,
-            is_strict,
             default_load,
         )?;
     }
@@ -3460,7 +3312,6 @@ fn translate_key(
     insertion: &Insertion,
     mut translate_value_fn: impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
-    is_strict: bool,
 ) -> Result<()> {
     match &insertion.key {
         InsertionKey::RowidAlias(rowid_alias_column) => translate_column(
@@ -3471,7 +3322,6 @@ fn translate_key(
             rowid_alias_column.type_default,
             &mut translate_value_fn,
             resolver,
-            is_strict,
             DefaultLoad::IntoColumnRegister,
         ),
         InsertionKey::LiteralRowid {
@@ -3485,7 +3335,6 @@ fn translate_key(
             None,
             &mut translate_value_fn,
             resolver,
-            is_strict,
             DefaultLoad::IntoColumnRegister,
         ),
         InsertionKey::Autogenerated { .. } => Ok(()), // will be populated later
@@ -3513,7 +3362,6 @@ fn translate_column(
     type_default: Option<&Expr>,
     translate_value_fn: &mut impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
-    is_strict: bool,
     default_load: DefaultLoad,
 ) -> Result<()> {
     if let Some(value_index) = value_index {
@@ -3533,7 +3381,6 @@ fn translate_column(
             column_register,
             type_default,
             resolver,
-            is_strict,
             default_load,
         )?;
     }
@@ -3547,14 +3394,8 @@ fn translate_column_default(
     column_register: usize,
     type_default: Option<&Expr>,
     resolver: &Resolver,
-    is_strict: bool,
     default_load: DefaultLoad,
 ) -> Result<()> {
-    let resolved = resolver
-        .schema()
-        .resolve_type(&column.ty_str, is_strict)
-        .ok()
-        .flatten();
     let default_expr = column.bound_default().or(type_default);
     let Some(default_expr) = default_expr else {
         program.emit_insn(Insn::Null {
@@ -4113,15 +3954,6 @@ fn translate_virtual_table_insert(
             *select_result_start_reg,
             resolver,
             temp_table_ctx,
-            false,
-            &assigned_columns,
-        )?,
-        None => translate_rows_single(
-            program,
-            values,
-            &insertion,
-            resolver,
-            false,
             &assigned_columns,
         )?,
     }
@@ -4906,41 +4738,5 @@ fn emit_parent_side_fk_decrement_on_insert(
 
         program.preassign_label_to_next_insn(skip_fk);
     }
-    Ok(())
-}
-
-/// Emit encode expressions for columns with custom types.
-/// For each column that has a custom type with an encode expression,
-/// evaluates the expression with `value` bound to the column register.
-/// Generated columns are skipped: their registers are not computed yet, and
-/// `compute_generated_columns` encodes them when it computes them.
-fn emit_custom_type_encode(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    insertion: &Insertion,
-    table_name: &str,
-) -> Result<()> {
-    let columns: Vec<_> = insertion
-        .col_mappings
-        .iter()
-        .map(|m| m.column.clone())
-        .collect();
-    let layout = ColumnLayout::from_columns(resolver.schema().ident_rules(), &columns)?;
-    let stored_columns = ColumnMask::try_from_iter(
-        columns
-            .iter()
-            .enumerate()
-            .filter(|(_, column)| !column.is_generated())
-            .map(|(i, _)| i),
-    )?;
-    crate::translate::expr::emit_custom_type_encode_columns(
-        program,
-        resolver,
-        &columns,
-        insertion.first_col_register(),
-        Some(&stored_columns),
-        table_name,
-        &layout,
-    )?;
     Ok(())
 }

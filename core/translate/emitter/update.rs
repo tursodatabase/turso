@@ -114,7 +114,6 @@ pub(super) fn emit_program_for_update(
         connection,
         &mut update_loop.write_phase_tables,
         &plan.set_clauses,
-        &update_loop.set_value_sources,
         plan.or_conflict,
         plan.cdc_update_alter_statement.as_deref(),
         &plan.indexes_to_update,
@@ -152,7 +151,6 @@ struct UpdateLoop<'a> {
     all_index_cursors: Vec<(Arc<Index>, usize)>,
     update_subqueries: Vec<NonFromClauseSubquery>,
     returning_buffer: Option<ReturningBufferCtx>,
-    set_value_sources: Vec<crate::dialect::CastSource>,
     after_main_loop_label: BranchOffset,
 }
 
@@ -175,7 +173,6 @@ fn open_update_loop<'a>(
         write_phase_tables,
         temp_cursor_id,
         returning_buffer,
-        set_value_sources,
     } = prepare_update_write_phase(program, resolver, plan)?;
     let uses_write_set = temp_cursor_id.is_some();
 
@@ -416,7 +413,6 @@ fn open_update_loop<'a>(
         all_index_cursors,
         update_subqueries,
         returning_buffer,
-        set_value_sources,
         after_main_loop_label,
     }))
 }
@@ -475,9 +471,6 @@ struct UpdateWritePhase {
     /// The cursor of the write set, if the UPDATE has one.
     temp_cursor_id: Option<usize>,
     returning_buffer: Option<ReturningBufferCtx>,
-    /// The cast sources of the SET values. It is empty if the target table is
-    /// not STRICT.
-    set_value_sources: Vec<crate::dialect::CastSource>,
 }
 
 /// Makes the tables that the write phase of an UPDATE reads, for
@@ -511,7 +504,6 @@ fn prepare_update_write_phase(
     };
 
     let write_set_plan = plan.write_set_plan.take();
-    let set_value_sources = std::mem::take(&mut plan.set_value_sources);
     let temp_cursor_id = match write_set_plan.as_ref() {
         Some(plan) => {
             let QueryDestination::EphemeralTable { cursor_id, .. } = &plan.select.query_destination
@@ -591,7 +583,6 @@ fn prepare_update_write_phase(
         write_phase_tables,
         temp_cursor_id,
         returning_buffer,
-        set_value_sources,
     })
 }
 
@@ -846,52 +837,6 @@ fn emit_update_column_values<'a>(
                             &t_ctx.resolver,
                         )?;
                     }
-
-                    program.emit_null(target_reg, None);
-                } else {
-                    // Columns with custom type encode must not have their
-                    // SET expressions hoisted as constants. See the doc
-                    // comment on NoConstantOptReason::CustomTypeEncode.
-                    let has_custom_encode = t_ctx
-                        .resolver
-                        .schema()
-                        .resolve_type_unchecked(&table_column.ty_str)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|r| r.has_encode_or_coerce());
-                    program.with_target_union_type(
-                        t_ctx.resolver.schema(),
-                        &table_column.ty_str,
-                        |program| {
-                            if has_custom_encode {
-                                translate_expr_no_constant_opt(
-                                    program,
-                                    Some(table_references),
-                                    expr,
-                                    target_reg,
-                                    &t_ctx.resolver,
-                                    NoConstantOptReason::CustomTypeEncode,
-                                )
-                            } else if columns_modified_by_triggers.get(idx) {
-                                translate_expr_no_constant_opt(
-                                    program,
-                                    Some(table_references),
-                                    expr,
-                                    target_reg,
-                                    &t_ctx.resolver,
-                                    NoConstantOptReason::TriggerAssignment,
-                                )
-                            } else {
-                                translate_expr(
-                                    program,
-                                    Some(table_references),
-                                    expr,
-                                    target_reg,
-                                    &t_ctx.resolver,
-                                )
-                            }
-                        },
-                    )?;
                     if table_column.notnull() && !skip_notnull_checks {
                         emit_notnull_constraint_check(
                             program,
@@ -1017,8 +962,6 @@ fn notnull_conflict_resolution(
 /// The checks run in passes, as in INSERT: first the columns the SET clauses
 /// change, because OR REPLACE puts a column's DEFAULT in place of a NULL there,
 /// then the generated columns, once they are computed again from those values.
-/// When a SET column has a custom type, the virtual columns are checked after
-/// ENCODE instead, once they are computed from the encoded row.
 /// `include_column` picks the columns of the pass.
 fn emit_deferred_notnull_checks<'a>(
     program: &mut ProgramBuilder,
@@ -1051,26 +994,6 @@ fn emit_deferred_notnull_checks<'a>(
     Ok(())
 }
 
-/// The source of the new value of each column of a table with `column_count`
-/// columns. `set_values` gives the column index and the expression of each
-/// SET item, and `table_references` has the tables the expressions read.
-pub(in crate::translate) fn set_value_sources<'e>(
-    column_count: usize,
-    table_references: &TableReferences,
-    set_values: impl Iterator<Item = (usize, &'e ast::Expr)>,
-    resolver: &Resolver,
-) -> Vec<crate::dialect::CastSource> {
-    let env = crate::translate::expr::expr_type::TypeEnv::new(Some(table_references), resolver);
-    let mut sources = vec![crate::dialect::CastSource::Unnamed; column_count];
-    for (column_index, expr) in set_values {
-        if let Some(source) = sources.get_mut(column_index) {
-            *source =
-                crate::translate::expr::expr_type::cast_source_of(expr, &env, resolver.schema());
-        }
-    }
-    sources
-}
-
 #[instrument(skip_all, level = Level::DEBUG)]
 #[expect(clippy::too_many_arguments)]
 /// Emits the instructions for the UPDATE loop.
@@ -1087,7 +1010,6 @@ fn emit_update_insns<'a>(
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
     set_clauses: &[UpdateSetClause],
-    set_value_sources: &[crate::dialect::CastSource],
     statement_or_conflict: Option<ResolveType>,
     cdc_update_alter_statement: Option<&str>,
     indexes_to_update: &[Arc<Index>],
@@ -1209,19 +1131,6 @@ fn emit_update_insns<'a>(
         .iter()
         .map(|set_clause| set_clause.column_index)
         .try_collect()?;
-    // The SET values hold the user's values and get ENCODEd, unless the
-    // statement writes stored values, as an ON UPDATE CASCADE action does.
-    let set_user_value_columns = if program.flags.writes_stored_values() {
-        ColumnMask::default()
-    } else {
-        updated_column_indices.clone()
-    };
-    // A column that a BEFORE trigger sets in NEW also gets ENCODEd after the
-    // triggers, because the trigger writes a value that is not encoded. If the
-    // trigger does not set the column, the register keeps the stored value.
-    // ENCODE keeps a stored value as it is, as `UPDATE t SET c = c` needs.
-    let mut user_value_columns = set_user_value_columns.clone();
-    user_value_columns.union_with(columns_modified_by_triggers)?;
     // The columns that the row changes: the SET columns, and the columns that
     // BEFORE triggers set.
     let mut changed_columns = updated_column_indices;
@@ -1599,7 +1508,6 @@ fn emit_update_insns<'a>(
     // the end of the function.
     {
         let columns = target_table.table.columns();
-        let is_strict = target_table.table.is_strict();
         // One entry for each column and one for the rowid.
         t_ctx
             .resolver
@@ -1622,18 +1530,6 @@ fn emit_update_insns<'a>(
     let update_affects_virtual_columns = affected_columns.count() > changed_columns.count();
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
     if let Table::BTree(ref btree) = target_table.table {
-        // With BEFORE triggers, the SET values were converted from their
-        // sources before the triggers ran, and an assignment of a trigger
-        // converts the value that it sets. A second conversion from the
-        // source would read a converted value as a value of the source type:
-        // a date that the first conversion made from a text would be read as
-        // a text. So here the values have no known source, and this only
-        // checks their types.
-        let sources = if has_before_triggers {
-            &[][..]
-        } else {
-            set_value_sources
-        };
         emit_input_conversion(
             program,
             &t_ctx.resolver,
@@ -1707,12 +1603,6 @@ fn emit_update_insns<'a>(
             )?;
         }
     }
-
-    // When a SET column has a custom type, the generated columns are computed again
-    // after ENCODE, below, and their NOT NULL checks wait for these values.
-    let computes_generated_columns_after_encode = target_table.table.btree().is_some_and(|btree| {
-        btree.is_strict && sets_custom_type_column(&btree, &user_value_columns, &t_ctx.resolver)
-    });
 
     // The generated columns were computed again above, from the values the
     // deferred checks may have replaced with a DEFAULT.
@@ -1798,38 +1688,6 @@ fn emit_update_insns<'a>(
     // This ensures that if a constraint fails, indexes remain consistent.
     if let Some(btree_table) = target_table.table.btree() {
         if btree_table.is_strict {
-            // Encode updated columns (the others are already encoded)
-            crate::translate::expr::emit_custom_type_encode_columns(
-                program,
-                &t_ctx.resolver,
-                btree_table.columns(),
-                start,
-                Some(&user_value_columns),
-                &table_name,
-                &layout,
-            )?;
-
-            // The generated columns were computed from the SET values before ENCODE. When a
-            // SET column has a custom type, a read of the row can give other values, so
-            // compute them again from the encoded row, as a read of the row gives them.
-            if computes_generated_columns_after_encode {
-                let dml_ctx = DmlColumnContext::layout(
-                    btree_table.columns(),
-                    start,
-                    effective_rowid_reg,
-                    layout.clone(),
-                    DmlRowForm::Stored,
-                );
-                compute_generated_columns(
-                    program,
-                    &btree_table.columns_topo_sort()?,
-                    &dml_ctx,
-                    &t_ctx.resolver,
-                    &btree_table,
-                )?;
-            }
-
-            // Post-encode TypeCheck: validate encoded values match storage type.
             program.emit_insn(Insn::TypeCheck {
                 start_reg: start,
                 count: btree_table.columns().len(),
@@ -1841,18 +1699,6 @@ fn emit_update_insns<'a>(
                     None,
                 ),
             });
-
-            if computes_generated_columns_after_encode {
-                emit_deferred_notnull_checks(
-                    program,
-                    table_references,
-                    &target_table,
-                    &column_ctx,
-                    skip_row_label,
-                    t_ctx,
-                    Column::is_generated,
-                )?;
-            }
         }
 
         // Rows that row-level security does not let the role write fail
@@ -1990,7 +1836,6 @@ fn emit_update_insns<'a>(
             let cdc_before_reg = if t_ctx.cdc_cursor_id.is_some() {
                 emit_cdc_full_record(
                     program,
-                    &t_ctx.resolver,
                     target_table.table.columns(),
                     target_table_cursor_id,
                     cdc_rowid_before_reg.expect("cdc_rowid_before_reg must be set"),

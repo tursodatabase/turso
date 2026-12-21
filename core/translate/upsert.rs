@@ -42,7 +42,6 @@ use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_upd
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
-    bail_error, bail_parse_error,
     error::SQLITE_CONSTRAINT_NOTNULL,
     schema::{Index, Table},
     translate::{
@@ -732,7 +731,6 @@ pub(super) fn emit_upsert(
                         reg: r,
                         target_pc: None,
                     });
-                    crate::translate::expr::emit_coerce_rowid(program, col, r, resolver)?;
                     new_rowid_reg = Some(r);
                 }
             }
@@ -741,15 +739,6 @@ pub(super) fn emit_upsert(
     )?;
 
     if let Some(bt) = table.btree() {
-        let sources = match bt.is_strict {
-            true => crate::translate::emitter::update::set_value_sources(
-                bt.columns().len(),
-                &do_update.tables,
-                set_pairs.iter().map(|(col_idx, expr)| (*col_idx, &**expr)),
-                resolver,
-            ),
-            false => Vec::new(),
-        };
         emit_input_conversion(
             program,
             resolver,
@@ -757,7 +746,6 @@ pub(super) fn emit_upsert(
             new_start,
             &layout,
             StatementValues::of_insert(program),
-            &sources,
         )?;
     }
     let updated_positions: ColumnMask = set_pairs
@@ -799,7 +787,6 @@ pub(super) fn emit_upsert(
                 new_start,
                 new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
                 &layout,
-                DmlRowForm::Stored,
                 resolver,
             )?;
             emit_generated_column_type_check(program, resolver, btree_table, new_start)?;
@@ -935,7 +922,6 @@ pub(super) fn emit_upsert(
         new_start,
         new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
         &layout,
-        DmlRowForm::UserFacing,
         resolver,
     )?;
     // When the row changes a column that has a custom type, the generated columns
@@ -950,56 +936,12 @@ pub(super) fn emit_upsert(
 
     if let Some(bt) = table.btree() {
         if bt.is_strict {
-            // Encode ALL columns. Both non-SET columns (decoded from disk above)
-            // and SET columns (user-facing values from expressions) need encoding
-            // before being written to disk.
-            crate::translate::expr::emit_custom_type_encode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                new_start,
-                None,
-                &bt.name.key(),
-                &layout,
-            )?;
-
-            // The generated columns were computed from the SET values. When a SET column
-            // has a custom type, a read of the row can give other values, so compute
-            // them again from the encoded row, as a read of the row gives them.
-            if computes_generated_columns_after_encode {
-                let dml_ctx = DmlColumnContext::layout(
-                    bt.columns(),
-                    new_start,
-                    new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                    layout.clone(),
-                    DmlRowForm::Stored,
-                );
-                compute_generated_columns(
-                    program,
-                    &bt.columns_topo_sort()?,
-                    &dml_ctx,
-                    resolver,
-                    &bt,
-                )?;
-            }
-
-            // Post-encode TypeCheck: validate encoded values match storage type.
             program.emit_insn(Insn::TypeCheck {
                 start_reg: new_start,
                 count: bt.columns().len(),
                 check_generated: true,
                 table_reference: BTreeTable::type_check_table_ref(&bt, resolver.schema(), None),
             });
-
-            if computes_generated_columns_after_encode {
-                emit_generated_column_notnull_checks(
-                    program,
-                    ctx,
-                    new_start,
-                    &layout,
-                    Column::is_generated,
-                );
-            }
         }
 
         // Rows that row-level security does not let the role write fail
@@ -1377,7 +1319,6 @@ pub(super) fn emit_upsert(
         let cdc_before_rec = if ctx.cdc_table.is_some() {
             emit_cdc_full_record(
                 program,
-                resolver,
                 table.columns(),
                 ctx.cursor_id,
                 ctx.conflict_rowid_reg,
@@ -1440,7 +1381,6 @@ pub(super) fn emit_upsert(
         let cdc_before_rec = if ctx.cdc_table.is_some() {
             emit_cdc_full_record(
                 program,
-                resolver,
                 table.columns(),
                 ctx.cursor_id,
                 ctx.conflict_rowid_reg,
@@ -1625,7 +1565,6 @@ fn with_rows_in_registers(
     emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let mut resolver = resolver.fork_with_expr_cache();
-    let is_strict = table.btree().is_some_and(|btree| btree.is_strict);
     resolver.enable_expr_to_reg_cache();
     for &RowInRegisters {
         table: table_id,
@@ -1713,7 +1652,6 @@ fn compute_new_row_generated_columns(
     new_start: usize,
     rowid_reg: usize,
     layout: &ColumnLayout,
-    form: DmlRowForm,
     resolver: &Resolver,
 ) -> crate::Result<()> {
     if !ctx.table.has_generated_columns() {
@@ -1740,7 +1678,6 @@ fn emit_generated_column_notnull_checks(
     ctx: &InsertEmitCtx,
     new_start: usize,
     layout: &ColumnLayout,
-    include_column: impl Fn(&Column) -> bool,
 ) {
     for (idx, column) in ctx.table.columns().iter().enumerate() {
         if !column.is_generated() || !column.notnull() || !include_column(column) {

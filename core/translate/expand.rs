@@ -37,11 +37,8 @@ use crate::ast::{
     TableInternalId, With,
 };
 use crate::security::permission::Object;
-use crate::translate::collate::check_comparable_results;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::check_column_has_type;
-use crate::translate::expr::expr_type::ExprType;
-use crate::translate::expr_context::ExprContext;
 use crate::translate::insert::expr_contains_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
@@ -1779,8 +1776,6 @@ fn add_join_group_table(
             name: identifier,
             plan: Box::new(subplan),
             columns,
-            column_types,
-            dialect_column_types,
             // The source columns of the join keep the names.
             renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
@@ -1806,7 +1801,6 @@ fn parenthesized_join_output_columns(
     resolver: &Resolver,
 ) -> Result<(
     crate::alloc::Vec<Column>,
-    crate::alloc::Vec<ExprType>,
     crate::alloc::Vec<ParenthesizedJoinColumn>,
 )> {
     let Plan::Select(select_plan) = plan else {
@@ -1972,7 +1966,6 @@ fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetC
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
-        values_type: None,
         value_type: None,
         name_source: NameSource::Expression,
     }

@@ -25,7 +25,6 @@ use crate::types::IOResultOr;
 use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
 use crate::{turso_assert, turso_assert_ne, turso_debug_assert, Double};
 pub(crate) mod affinity;
-pub(crate) mod array;
 pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
@@ -2662,7 +2661,6 @@ pub struct PreparedProgram {
     /// What `Statement::get_column_type_info` reports for each result column.
     /// None when no types were worked out for the statement.
     pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
-    result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub(crate) table_references: TableReferences,
     pub sql: String,
     /// The statement is ANALYZE, so its completion refreshes the in-memory

@@ -38,7 +38,6 @@ use crate::schema::{
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
-use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
@@ -223,8 +222,6 @@ pub struct RegisterColumn {
     pub(super) affinity: Affinity,
     /// None for the rowid, which has no collation.
     pub collation: Option<TextCollation>,
-    /// The column's declared type, such as `integer[]` or `numeric(10, 2)`.
-    pub(super) column_type: ExprType,
 }
 
 impl RegisterColumn {
@@ -234,7 +231,6 @@ impl RegisterColumn {
         Self {
             affinity: column.affinity(),
             collation: crate::translate::collate::column_collation(column),
-            column_type: column_type(column, is_strict, schema),
         }
     }
 
@@ -249,7 +245,6 @@ impl RegisterColumn {
                 Affinity::None
             },
             collation: crate::translate::collate::column_collation(column),
-            column_type: column_type(column, is_strict, schema),
         }
     }
 
@@ -257,7 +252,6 @@ impl RegisterColumn {
         Self {
             affinity: Affinity::Integer,
             collation: None,
-            column_type: ExprType::Builtin(BuiltinType::Integer),
         }
     }
 }
@@ -347,48 +341,6 @@ impl PlannedSubqueries {
             })
         })
     }
-
-    /// The entry `subquery_id` of the map that `map` selects, from the layer
-    /// of this resolver or the nearest parent layer that has it.
-    fn find<T>(
-        &self,
-        map: impl Fn(&SubqueryLayer) -> &RefCell<HashMap<TableInternalId, Rc<T>>>,
-        subquery_id: TableInternalId,
-    ) -> Option<Rc<T>> {
-        let mut layer = match self.layer.get() {
-            Some(layer) => layer.as_ref(),
-            None => self.parent.as_deref()?,
-        };
-        loop {
-            if let Some(entry) = map(layer).borrow().get(&subquery_id) {
-                return Some(entry.clone());
-            }
-            layer = layer.parent.as_deref()?;
-        }
-    }
-}
-
-/// What the outer query knows about the result columns of a subquery that
-/// gives one row, such as `(SELECT e FROM u)` or `(SELECT x, y FROM v)`.
-pub(super) struct RowValueSubquery {
-    pub(super) columns: Vec<RowValueSubqueryColumn>,
-}
-
-#[derive(Clone)]
-pub(super) struct RowValueSubqueryColumn {
-    /// Lets comparisons follow SQLite's affinity rules, as in
-    /// `(SELECT text_col FROM ...) > some_numeric_expr`.
-    pub(super) affinity: Affinity,
-    /// The column's type, which decides custom-type operators: in
-    /// `d - (SELECT e FROM u)` with `e` a date, the result is a number of days.
-    pub(super) expr_type: ExprType,
-}
-
-impl RowValueSubquery {
-    /// The result column at `index`.
-    pub(super) fn column(&self, index: usize) -> Option<&RowValueSubqueryColumn> {
-        self.columns.get(index)
-    }
 }
 
 #[derive(Clone)]
@@ -433,21 +385,6 @@ impl SelfTableScope {
             .as_ref()
             .and_then(|affinities| affinities.get(column).copied())
     }
-
-    fn column_type_str(&self, column: usize) -> Option<String> {
-        match &self.context {
-            SelfTableContext::ForDML { table, .. } => {
-                table.columns().get(column).map(|c| c.ty_str.clone())
-            }
-            SelfTableContext::ForSelect {
-                table_ref_id,
-                referenced_tables,
-            } => referenced_tables
-                .find_table_by_internal_id(*table_ref_id)
-                .and_then(|(_, table_ref)| table_ref.columns().get(column))
-                .map(|c| c.ty_str.clone()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -462,7 +399,6 @@ impl Resolver<'static> {
             Box::leak(Box::new(RwLock::new(DatabaseCatalog::new()))),
             Box::leak(Box::new(crate::Qualifiers::default())),
             Box::leak(Box::new(SymbolTable::new())),
-            true,
             DoubleQuotedDml::Enabled,
             Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
@@ -496,7 +432,6 @@ impl<'a> Resolver<'a> {
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
-        enable_custom_types: bool,
         dqs_dml: DoubleQuotedDml,
         dialect: Arc<dyn crate::dialect::Dialect>,
         search_path: Option<&[String]>,
@@ -510,7 +445,6 @@ impl<'a> Resolver<'a> {
             attached_databases,
             qualifiers,
             symbol_table,
-            enable_custom_types,
             dialect,
             search_path,
         );
@@ -687,10 +621,6 @@ impl<'a> Resolver<'a> {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
     }
 
-    pub(super) fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
-        self.catalog.require_custom_types(feature)
-    }
-
     pub(super) fn with_self_table_context<T>(
         &self,
         program: &mut ProgramBuilder,
@@ -745,13 +675,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    pub(super) fn self_table_column_type_str(&self, column: usize) -> Option<String> {
-        self.self_table_scope
-            .borrow()
-            .as_ref()
-            .and_then(|scope| scope.column_type_str(column))
-    }
-
     /// A new trigger factory for the statement that this resolver compiles.
     /// A body compiles with a fork of this resolver (see
     /// [Self::fork_for_trigger_body]), so the statements of the body get their
@@ -799,14 +722,6 @@ impl<'a> Resolver<'a> {
         arg_count: usize,
     ) -> Result<Option<Func>, LimboError> {
         self.catalog.resolve_function(func_name, arg_count)
-    }
-
-    pub(super) fn resolve_function_id(
-        &self,
-        function: ast::FunctionId,
-        arg_count: usize,
-    ) -> Result<Func, LimboError> {
-        self.catalog.resolve_function_id(function, arg_count)
     }
 
     pub(crate) fn enable_expr_to_reg_cache(&mut self) {
@@ -1567,7 +1482,6 @@ pub(super) fn emit_make_record<'a>(
 /// CDC mode does not capture before images.
 pub(super) fn emit_cdc_full_record(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
     columns: &[Column],
     table_cursor_id: usize,
     rowid_reg: usize,

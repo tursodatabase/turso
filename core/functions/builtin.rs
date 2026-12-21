@@ -15,12 +15,6 @@ use crate::numeric::Numeric;
 use crate::stats::StatAccum;
 use crate::translate::roles;
 use crate::types::AsValueRef;
-use crate::vdbe::array::{
-    compute_array_length_at_dim, compute_array_lower_at_dim, compute_array_upper_at_dim,
-    compute_cardinality, exec_array_append, exec_array_cat, exec_array_contains,
-    exec_array_contains_all, exec_array_overlap, exec_array_position, exec_array_prepend,
-    exec_array_remove, exec_array_slice, exec_array_to_string, exec_string_to_array,
-};
 use crate::vdbe::value::{sqlite_bytes_prefix, SqliteUtf8Chars};
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
@@ -197,7 +191,6 @@ pub(crate) fn resolve_builtin_function_name(
             }
             Ok(Some(Func::Scalar(ScalarFunc::TimeDiff)))
         }
-        "array_agg" => Ok(Some(Func::Agg(AggFunc::ArrayAgg))),
         #[cfg(feature = "json")]
         "jsonb_group_array" => Ok(Some(Func::Agg(AggFunc::JsonbGroupArray))),
         #[cfg(feature = "json")]
@@ -388,34 +381,6 @@ pub(crate) fn resolve_builtin_function_name(
         "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
         "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
         "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
-        // Array construction / element access (desugared from syntax)
-        "array" => Ok(Some(Func::Scalar(ScalarFunc::Array))),
-        "array_element" => Ok(Some(Func::Scalar(ScalarFunc::ArrayElement))),
-        "array_set_element" => Ok(Some(Func::Scalar(ScalarFunc::ArraySetElement))),
-        // Array functions
-        "array_length" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLength))),
-        "cardinality" => Ok(Some(Func::Scalar(ScalarFunc::Cardinality))),
-        "array_lower" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLower))),
-        "array_upper" => Ok(Some(Func::Scalar(ScalarFunc::ArrayUpper))),
-        "array_append" => Ok(Some(Func::Scalar(ScalarFunc::ArrayAppend))),
-        "array_prepend" => Ok(Some(Func::Scalar(ScalarFunc::ArrayPrepend))),
-        "array_cat" => Ok(Some(Func::Scalar(ScalarFunc::ArrayCat))),
-        "array_remove" => Ok(Some(Func::Scalar(ScalarFunc::ArrayRemove))),
-        "array_contains" => Ok(Some(Func::Scalar(ScalarFunc::ArrayContains))),
-        "array_position" => Ok(Some(Func::Scalar(ScalarFunc::ArrayPosition))),
-        "array_slice" => Ok(Some(Func::Scalar(ScalarFunc::ArraySlice))),
-        "string_to_array" => Ok(Some(Func::Scalar(ScalarFunc::StringToArray))),
-        "array_to_string" => Ok(Some(Func::Scalar(ScalarFunc::ArrayToString))),
-        "array_overlap" | "array_overlaps" => Ok(Some(Func::Scalar(ScalarFunc::ArrayOverlap))),
-        "array_contains_all" => Ok(Some(Func::Scalar(ScalarFunc::ArrayContainsAll))),
-        // Record construction (written by the binder for the row of a table)
-        "record" => Ok(Some(Func::Scalar(ScalarFunc::Record))),
-        // Struct/Union functions
-        "struct_pack" => Ok(Some(Func::Scalar(ScalarFunc::StructPack))),
-        "struct_extract" => Ok(Some(Func::Scalar(ScalarFunc::StructExtractFunc))),
-        "union_value" => Ok(Some(Func::Scalar(ScalarFunc::UnionValueFunc))),
-        "union_tag" => Ok(Some(Func::Scalar(ScalarFunc::UnionTagFunc))),
-        "union_extract" => Ok(Some(Func::Scalar(ScalarFunc::UnionExtractFunc))),
         // Sequence functions
         "nextval" => Ok(Some(Func::Scalar(ScalarFunc::NextVal))),
         "currval" => Ok(Some(Func::Scalar(ScalarFunc::CurrVal))),
@@ -434,12 +399,6 @@ pub fn call_builtin_scalar(
 ) -> crate::Result<Value> {
     let connection = context.connection;
     match func {
-        ScalarFunc::Array
-        | ScalarFunc::ArrayElement
-        | ScalarFunc::ArraySetElement
-        | ScalarFunc::Record => {
-            unreachable!("desugared to dedicated instructions, not Function")
-        }
         ScalarFunc::Coalesce | ScalarFunc::IfNull | ScalarFunc::Iif => {
             unreachable!("{func} is compiled to jumps, not Function")
         }
@@ -1072,104 +1031,6 @@ pub fn call_builtin_scalar(
                 args[2].get_value(),
             )
         }
-        ScalarFunc::ArrayAppend => {
-            check_arg_count(args, 2)?;
-            exec_array_append(args[0].get_value(), args[1].get_value())
-        }
-        ScalarFunc::ArrayPrepend => {
-            check_arg_count(args, 2)?;
-            exec_array_prepend(args[1].get_value(), args[0].get_value())
-        }
-        ScalarFunc::ArrayCat => {
-            check_arg_count(args, 2)?;
-            exec_array_cat(args[0].get_value(), args[1].get_value())
-        }
-        ScalarFunc::ArrayRemove => {
-            check_arg_count(args, 2)?;
-            exec_array_remove(args[0].get_value(), args[1].get_value())
-        }
-        ScalarFunc::ArrayContains => {
-            check_arg_count(args, 2)?;
-            Ok(exec_array_contains(
-                args[0].get_value(),
-                args[1].get_value(),
-            ))
-        }
-        ScalarFunc::ArrayPosition => {
-            check_arg_count(args, 2)?;
-            exec_array_position(args[0].get_value(), args[1].get_value())
-        }
-        ScalarFunc::ArrayLength => {
-            let dim = if args.len() >= 2 {
-                args[1].get_value().as_int().unwrap_or(0)
-            } else {
-                1
-            };
-            Ok(
-                match compute_array_length_at_dim(args[0].get_value(), dim) {
-                    Some(count) => Value::from_i64(count),
-                    None => Value::Null,
-                },
-            )
-        }
-        ScalarFunc::Cardinality => {
-            check_arg_count(args, 1)?;
-            Ok(compute_cardinality(args[0].get_value()).map_or(Value::Null, Value::from_i64))
-        }
-        ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
-            check_arg_count(args, 2)?;
-            let dim = args[1].get_value().as_int().unwrap_or(0);
-            let bound = match func {
-                ScalarFunc::ArrayLower => compute_array_lower_at_dim(args[0].get_value(), dim),
-                _ => compute_array_upper_at_dim(args[0].get_value(), dim),
-            };
-            Ok(bound.map_or(Value::Null, Value::from_i64))
-        }
-        ScalarFunc::ArraySlice => {
-            let bounds: Vec<(&Value, &Value)> = args[1..]
-                .chunks_exact(2)
-                .map(|bound| (bound[0].get_value(), bound[1].get_value()))
-                .collect();
-            exec_array_slice(args[0].get_value(), &bounds)
-        }
-        ScalarFunc::StringToArray => {
-            let null_str = if args.len() >= 3 {
-                Some(args[2].get_value())
-            } else {
-                None
-            };
-            exec_string_to_array(args[0].get_value(), args[1].get_value(), null_str)
-        }
-        ScalarFunc::ArrayToString => {
-            let null_str = if args.len() >= 3 {
-                Some(args[2].get_value())
-            } else {
-                None
-            };
-            Ok(exec_array_to_string(
-                args[0].get_value(),
-                args[1].get_value(),
-                null_str,
-            ))
-        }
-        ScalarFunc::ArrayOverlap => {
-            check_arg_count(args, 2)?;
-            Ok(exec_array_overlap(args[0].get_value(), args[1].get_value()))
-        }
-        ScalarFunc::ArrayContainsAll => {
-            check_arg_count(args, 2)?;
-            Ok(exec_array_contains_all(
-                args[0].get_value(),
-                args[1].get_value(),
-            ))
-        }
-        ScalarFunc::StructPack
-        | ScalarFunc::StructExtractFunc
-        | ScalarFunc::UnionValueFunc
-        | ScalarFunc::UnionTagFunc
-        | ScalarFunc::UnionExtractFunc => Err(LimboError::InternalError(format!(
-            "{func} should be desugared to a dedicated instruction, not Function"
-        ))),
     }
 }
 

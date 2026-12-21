@@ -921,22 +921,6 @@ fn exprs_match(
                 table: tbl_2,
             },
         ) => table_of(*tbl_1, self_table) == *tbl_2 && db1 == db2,
-        (
-            Expr::FieldAccess {
-                base: base1,
-                field: field1,
-                resolved: resolved1,
-            },
-            Expr::FieldAccess {
-                base: base2,
-                field: field2,
-                resolved: resolved2,
-            },
-        ) => {
-            field1 == field2
-                && resolved1 == resolved2
-                && exprs_match(base1, base2, operands_can_swap, self_table)
-        }
         (Expr::Raise(type1, message1), Expr::Raise(type2, message2)) => {
             type1 == type2 && options_match(message1, message2)
         }
@@ -1928,7 +1912,6 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
             ..
         } => visit_select(select, visitor)?,
         ast::Stmt::AlterTable(_)
-        | ast::Stmt::AlterType { .. }
         | ast::Stmt::Analyze { .. }
         | ast::Stmt::Begin { .. }
         | ast::Stmt::Commit { .. }
@@ -1938,14 +1921,10 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
         | ast::Stmt::CreateView { .. }
         | ast::Stmt::CreateMaterializedView { .. }
         | ast::Stmt::CreateVirtualTable(_)
-        | ast::Stmt::CreateType { .. }
-        | ast::Stmt::CreateDomain { .. }
         | ast::Stmt::DropIndex { .. }
         | ast::Stmt::DropTable { .. }
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropView { .. }
-        | ast::Stmt::DropType { .. }
-        | ast::Stmt::DropDomain { .. }
         | ast::Stmt::Reindex { .. }
         | ast::Stmt::Release { .. }
         | ast::Stmt::Rollback { .. }
@@ -2057,7 +2036,6 @@ mod visit_mut {
                 ..
             } => visit_select_mut(select, visitor)?,
             ast::Stmt::AlterTable(_)
-            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::Begin { .. }
             | ast::Stmt::Commit { .. }
@@ -2067,14 +2045,10 @@ mod visit_mut {
             | ast::Stmt::CreateView { .. }
             | ast::Stmt::CreateMaterializedView { .. }
             | ast::Stmt::CreateVirtualTable(_)
-            | ast::Stmt::CreateType { .. }
-            | ast::Stmt::CreateDomain { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
             | ast::Stmt::DropTrigger { .. }
             | ast::Stmt::DropView { .. }
-            | ast::Stmt::DropType { .. }
-            | ast::Stmt::DropDomain { .. }
             | ast::Stmt::Reindex { .. }
             | ast::Stmt::Release { .. }
             | ast::Stmt::Rollback { .. }
@@ -3272,11 +3246,6 @@ pub mod tests {
                     op: ast::LikeOperator::Like,
                     rhs: one(),
                     escape: None,
-                },
-                Expr::FieldAccess {
-                    base: b(col(1)),
-                    field: Name::exact("f".to_string()),
-                    resolved: ast::FieldAccessResolution::StructField { field_index: 0 },
                 },
             ]
         };

@@ -34,15 +34,6 @@ use std::ops::Deref;
 use std::task::{Poll, Waker};
 
 pub(crate) mod array_text;
-mod custom_type;
-mod enum_type;
-
-pub use custom_type::{
-    Conversion, ConversionFn, Order, Subscript, TextInput, TextOutput, TextOutputFn, Type, UserType,
-};
-pub use enum_type::{
-    alter_enum_values, enum_identity_of, resolve_enum_values, AlteredEnum, EnumValue, NewLabelId,
-};
 
 /// SQLite by default uses 2000 as maximum numbers in a row.
 /// It controlld by the constant called SQLITE_MAX_COLUMN
@@ -586,12 +577,6 @@ impl From<Text> for String {
         value.value.into_owned()
     }
 }
-
-// Note: Struct and union values are serialized directly in VDBE instructions
-// (MakeArray for structs, op_union_pack for unions) using the SQLite record format for structs
-// and [tag_name_len: 1 byte][tag_name: N bytes][record] for unions.
-// No intermediate StructValue/UnionValue types are needed — blobs are
-// constructed from registers and extracted directly into registers.
 
 /// Owned bytes stored by [`Value::Blob`].
 ///

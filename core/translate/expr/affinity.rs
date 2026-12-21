@@ -62,9 +62,6 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             database: _database,
             table: _table,
         } => Affinity::Integer,
-        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
-            crate::translate::expr::panic_sqlite_rule_on_typed_node("affinity rules", expr.into())
-        }
         ast::Expr::Parameter(ast::Parameter {
             kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
             ..
@@ -119,10 +116,8 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::Case { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Exists(_)
-        | ast::Expr::FieldAccess { .. }
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
-        | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }
@@ -179,7 +174,6 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         // TK_FUNCTION.
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
-        | ast::Expr::TypedCall { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parameter(_) => StorageClassMask::all(),
@@ -219,7 +213,6 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         | ast::Expr::Register { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Exists(_)
-        | ast::Expr::FieldAccess { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }

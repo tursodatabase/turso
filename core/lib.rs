@@ -41,7 +41,6 @@ pub mod security;
 pub mod skiplist;
 pub mod state_machine;
 pub mod storage;
-pub mod type_ordering;
 pub mod types;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub mod vdbe;
@@ -98,8 +97,6 @@ pub mod vtab;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub use function::MathFunc;
 pub use function::{Deterministic, ExternalFunc, Func, ScalarFunc};
-/// The ENCODE of the built-in date and time types, also used by the PostgreSQL
-/// frontend to check input in `pg_input_is_valid`.
 /// The printf engine backing the SQL printf()/format() functions, also used
 /// by the C API's sqlite3_mprintf/sqlite3_snprintf so both share one
 /// formatting implementation.
@@ -119,10 +116,6 @@ use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
 pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
-pub use translate::collate::{
-    GENERATION_EXPRESSION_NOT_IMMUTABLE, INDEX_EXPRESSION_NOT_IMMUTABLE,
-    INDEX_PREDICATE_NOT_IMMUTABLE,
-};
 pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
 
@@ -233,7 +226,6 @@ pub use util::{
     database_path_from_uri, rewrite_select_expressions, single_value_of, walk_schema_expressions,
     IOExt, SchemaExprOwner,
 };
-pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
@@ -249,8 +241,6 @@ pub use vtab::{InternalVirtualTable, InternalVirtualTableCursor, VirtualTable};
 
 /// Database index for the main database (always 0 in SQLite).
 pub const MAIN_DB_ID: usize = 0;
-
-mod turso_types_vtab;
 
 /// Database index for the temp database (always 1 in SQLite).
 pub const TEMP_DB_ID: usize = 1;

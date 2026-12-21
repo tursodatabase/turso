@@ -44,32 +44,6 @@ pub enum ArrayTextError {
     DimensionTooLong,
 }
 
-impl ArrayTextError {
-    /// The error that a statement gives for the text `text`.
-    pub fn into_error(self, text: &str) -> LimboError {
-        match self {
-            Self::Malformed => LimboError::MalformedArrayLiteral(text.to_string()),
-            Self::TooManyDimensions => LimboError::ArrayTooManyDimensions {
-                dimensions: MAX_DIMENSIONS + 1,
-                maximum: MAX_DIMENSIONS,
-            },
-            Self::UpperBoundBelowLower => {
-                LimboError::ArrayShape("upper bound cannot be less than lower bound".to_string())
-            }
-            Self::UpperBoundTooLarge => LimboError::ArrayBoundTooLarge {
-                which: "upper",
-                bound: i64::from(i32::MAX),
-            },
-            Self::DimensionTooLong => LimboError::ArraySizeTooLarge,
-        }
-    }
-}
-
-/// [parse_text_array_of_texts_value] that says why a text is refused.
-pub fn read_text_array_of_texts(text: &str) -> std::result::Result<ArrayValue, ArrayTextError> {
-    read_text_array_as(text, UnquotedElements::Texts)
-}
-
 /// How an unquoted element other than NULL is read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnquotedElements {
@@ -310,75 +284,6 @@ fn skip_whitespace(chars: &mut Chars<'_>) {
     while chars.next_if(|(_, c)| is_array_space(*c)).is_some() {}
 }
 
-/// Serialize a record-format array blob to PostgreSQL text representation.
-/// Uses `{...}` delimiters and PG quoting rules:
-/// - NULL elements → uppercase `NULL` (unquoted)
-/// - Text elements → double-quoted if they contain special chars, unquoted otherwise
-/// - Numeric elements → unquoted
-/// - Blob elements → as `dialect` writes them
-/// - Other elements → as `element_output` writes them, when there is one
-pub(crate) fn serialize_array_from_blob(
-    blob: &[u8],
-    dialect: &dyn Dialect,
-    element_output: Option<TextOutput>,
-) -> Result<String> {
-    let view = ArrayView::parse(blob)?;
-    let mut result = String::new();
-    let shape = ArrayValue::decode(blob)?.shape()?;
-    if shape.iter().any(|(lower, _)| *lower != DEFAULT_LOWER_BOUND) {
-        for (lower, length) in shape {
-            let _ = write!(result, "[{lower}:{}]", i64::from(lower) + length as i64 - 1);
-        }
-        result.push('=');
-    }
-    write_braces(&mut result, &view, dialect, element_output.as_ref())?;
-    Ok(result)
-}
-
-fn write_braces(
-    result: &mut String,
-    view: &ArrayView<'_>,
-    dialect: &dyn Dialect,
-    element_output: Option<&TextOutput>,
-) -> Result<()> {
-    result.push('{');
-    let mut first = true;
-    for vref in view.elements() {
-        let vref = vref?;
-        if !first {
-            result.push(',');
-        }
-        first = false;
-        match (view.dimensions(), vref) {
-            (2.., crate::ValueRef::Null) => result.push_str("NULL"),
-            (2.., inner) => write_braces(
-                result,
-                &ArrayView::parse(inner_array(&inner)?)?,
-                dialect,
-                element_output,
-            )?,
-            (_, vref) => write_value_ref_pg(result, &vref, dialect, element_output)?,
-        }
-    }
-    result.push('}');
-    Ok(())
-}
-
-/// The PostgreSQL text of the array `array`, as `array_out` writes it, with
-/// each element written by `element_output` when there is one. None when
-/// `array` is not an array.
-pub fn array_text(
-    array: &Value,
-    dialect: &dyn Dialect,
-    element_output: Option<TextOutput>,
-) -> Option<Result<String>> {
-    match array {
-        Value::Blob(blob) if blob.is_empty() => Some(Ok("{}".to_string())),
-        Value::Blob(blob) => Some(serialize_array_from_blob(blob, dialect, element_output)),
-        _ => None,
-    }
-}
-
 /// Formats texts as an array literal in the same format, such as
 /// `{a,"b c"}`.
 pub fn text_array_literal<'a>(elements: impl IntoIterator<Item = &'a str>) -> String {
@@ -391,40 +296,6 @@ pub fn text_array_literal<'a>(elements: impl IntoIterator<Item = &'a str>) -> St
     }
     result.push('}');
     result
-}
-
-fn write_value_ref_pg(
-    result: &mut String,
-    val: &crate::ValueRef<'_>,
-    dialect: &dyn Dialect,
-    element_output: Option<&TextOutput>,
-) -> Result<()> {
-    if let (Some(output), false) = (element_output, matches!(val, crate::ValueRef::Null)) {
-        let text = output.write(&Value::try_from(*val)?)?;
-        write_pg_text_element(result, &text);
-        return Ok(());
-    }
-    match val {
-        crate::ValueRef::Null => result.push_str("NULL"),
-        crate::ValueRef::Numeric(Numeric::Integer(n)) => {
-            let _ = write!(result, "{n}");
-        }
-        crate::ValueRef::Numeric(Numeric::Float(f)) => {
-            let fval: f64 = (*f).into();
-            // Normalize -0.0 to 0.0 for display
-            let fval = if fval == 0.0 { 0.0 } else { fval };
-            if fval.fract() == 0.0 && fval.is_finite() {
-                let _ = write!(result, "{fval:.1}");
-            } else {
-                let _ = write!(result, "{fval}");
-            }
-        }
-        crate::ValueRef::Text(t) => {
-            write_pg_text_element(result, t.as_str());
-        }
-        crate::ValueRef::Blob(b) => dialect.write_array_blob_element(result, b),
-    }
-    Ok(())
 }
 
 /// Write a text element in PG array format.
@@ -528,28 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn serialize_writes_the_bounds_of_every_dimension() {
-        for text in [
-            "{{1,2},{3,4}}",
-            "[1:2][0:1]={{1,2},{3,4}}",
-            "[0:1][1:1]={{1},{2}}",
-            "{{{1},{2}},{{3},{4}}}",
-        ] {
-            let Some(Value::Blob(blob)) = parse_text_array_value(text).map(|a| a.encode().unwrap())
-            else {
-                panic!("{text}");
-            };
-            let written = serialize_array_from_blob(
-                &blob,
-                &crate::dialect::cannot_parse::DialectThatCannotParse,
-                None,
-            )
-            .unwrap();
-            assert_eq!(written, text);
-        }
-    }
-
-    #[test]
     fn parse_reads_an_array_of_empty_arrays_as_empty() {
         for text in ["{{}}", "{{},{}}", "{ { } , { } }"] {
             let array = parse_text_array_value(text).unwrap();
@@ -626,26 +475,6 @@ mod tests {
         assert!(parse_text_array("{-1e309}").is_none());
     }
 
-    fn bounded_blob(lower_bound: i32, elements: &[Value]) -> Vec<u8> {
-        match encode_array(lower_bound, elements).unwrap() {
-            Value::Blob(blob) => blob.to_vec(),
-            other => panic!("expected a blob, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn serialize_prints_the_bounds_of_an_array_that_does_not_start_at_one() {
-        let elements = [Value::from_i64(1), Value::from_i64(2)];
-        let dialect = crate::dialect::cannot_parse::DialectThatCannotParse;
-        for (lower_bound, expected) in [(1, "{1,2}"), (0, "[0:1]={1,2}"), (-3, "[-3:-2]={1,2}")] {
-            let blob = bounded_blob(lower_bound, &elements);
-            assert_eq!(
-                serialize_array_from_blob(&blob, &dialect, None).unwrap(),
-                expected
-            );
-        }
-    }
-
     #[test]
     fn parse_reads_the_bounds_of_an_array_text() {
         for (text, lower_bound, count) in [
@@ -692,57 +521,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_serialize_array_from_blob() {
-        let arr = encode_array(
-            DEFAULT_LOWER_BOUND,
-            &[
-                Value::from_i64(1),
-                Value::build_text("hello"),
-                Value::Null,
-                Value::Blob(crate::alloc::vec![b'a', b'b']),
-            ],
-        )
-        .unwrap();
-        let Value::Blob(blob) = &arr else {
-            panic!("Expected Blob");
-        };
-        let text = serialize_array_from_blob(
-            blob,
-            &crate::dialect::cannot_parse::DialectThatCannotParse,
-            None,
-        )
-        .unwrap();
-        assert_eq!(text, r#"{1,hello,NULL,"X'6162'"}"#);
-    }
-
-    #[test]
-    fn serialize_writes_elements_with_the_output_of_their_type() {
-        fn yes_no(value: &Value) -> Result<String> {
-            Ok(if value.exec_if(false, false) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string())
-        }
-        let arr = encode_array(
-            DEFAULT_LOWER_BOUND,
-            &[Value::from_i64(1), Value::Null, Value::from_i64(0)],
-        )
-        .unwrap();
-        let Value::Blob(blob) = &arr else {
-            panic!("Expected Blob");
-        };
-        let dialect = crate::dialect::cannot_parse::DialectThatCannotParse;
-        let text = serialize_array_from_blob(
-            blob,
-            &dialect,
-            Some(crate::types::TextOutput::from_fn(yes_no)),
-        )
-        .unwrap();
-        assert_eq!(text, "{yes,NULL,no}");
-    }
     #[test]
     fn a_text_of_more_than_six_dimensions_is_refused_as_such() {
         let nested = |levels: usize| format!("{}1{}", "{".repeat(levels), "}".repeat(levels));

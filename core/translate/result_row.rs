@@ -596,35 +596,3 @@ pub(super) fn emit_offset(
         decrement_by: 1,
     });
 }
-
-/// How each result column is shown to the client when it is an array: arrays are stored as record
-/// blobs, and ResultRow writes them as text with the OUTPUT of the element type. A column that is not
-/// an array has None. The SELECTs of a compound query give one type to each column together, so a
-/// column is an array when any of them says so, as a NULL in one of them does not.
-pub(super) fn array_decode_for_results(
-    branches: &[&[ResultSetColumn]],
-    table_references: &TableReferences,
-    resolver: &Resolver,
-) -> Vec<Option<Option<crate::types::TextOutput>>> {
-    let env = TypeEnv::new(Some(table_references), resolver);
-    let width = branches.first().map_or(0, |columns| columns.len());
-    let decode_of = |column: usize| {
-        branches.iter().find_map(|columns| {
-            let rc = columns.get(column)?;
-            let ty = rc
-                .values_type
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| type_of(&rc.expr, &env));
-            ty.is_array().then(|| ty.element_output(resolver.schema()))
-        })
-    };
-    // Most results have no array column. They get an empty list, which needs
-    // no allocation.
-    let Some(first_array) = (0..width).find(|&column| decode_of(column).is_some()) else {
-        return Vec::new();
-    };
-    let mut decode = vec![None; first_array];
-    decode.extend((first_array..width).map(decode_of));
-    decode
-}

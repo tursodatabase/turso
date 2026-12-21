@@ -223,7 +223,6 @@ impl SortableIndexKey {
             metadata,
         };
         key.reject_fallible_comparator()?;
-        key.check_stored()?;
         Ok(key)
     }
 
@@ -239,20 +238,6 @@ impl SortableIndexKey {
                     return Err(crate::translate::collate::no_native_comparison_error());
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn check_stored(&self) -> Result<()> {
-        let key_info = &self.metadata.key_info;
-        if !key_info
-            .iter()
-            .any(|info| matches!(info.collation, CollationSeq::Type(_)))
-        {
-            return Ok(());
-        }
-        for (info, value) in key_info.iter().zip(self.key.iter()?) {
-            info.collation.check_stored(value?)?;
         }
         Ok(())
     }
@@ -4611,17 +4596,6 @@ pub enum RecoverLogicalLogState {
         cookie: u32,
         stmt: Option<Box<crate::Statement>>,
         schema_rows: HashMap<i64, ImmutableRecord>,
-    },
-    /// Reading the CREATE TYPE statements already in the types table, so that
-    /// schemas rebuilt during replay give indexes their columns' type orders.
-    QueryTypes {
-        reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
-        persistent_tx_ts_max: u64,
-        cookie: u32,
-        schema_rows: HashMap<i64, ImmutableRecord>,
-        stmt: Option<Box<crate::Statement>>,
-        type_sqls: BTreeMap<i64, String>,
     },
     Replay {
         ctx: Box<RecoverCtx>,
@@ -9891,58 +9865,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     else {
                         unreachable!("state is QuerySchema");
                     };
-                    // Types created after the last checkpoint have their rows
-                    // only in the log; replay reads them from there.
-                    let types_table_in_btree = connection.experimental_custom_types_enabled()
-                        && connection
-                            .schema
-                            .read()
-                            .get_btree_table(
-                                NamespaceId::ROOT,
-                                crate::schema::TURSO_TYPES_TABLE_NAME,
-                            )
-                            .is_some_and(|table| table.root_page > 0);
-                    let stmt = if types_table_in_btree {
-                        Some(Box::new(connection.prepare_engine_metadata_read(
-                            &format!(
-                                "SELECT rowid, sql FROM {}",
-                                crate::schema::TURSO_TYPES_TABLE_NAME
-                            ),
-                        )?))
-                    } else {
-                        None
-                    };
-                    *st = RecoverLogicalLogState::QueryTypes {
-                        reader,
-                        preserved_tvfs,
-                        persistent_tx_ts_max,
-                        cookie,
-                        schema_rows,
-                        stmt,
-                        type_sqls: BTreeMap::new(),
-                    };
-                }
-                RecoverLogicalLogState::QueryTypes {
-                    stmt, type_sqls, ..
-                } => {
-                    if let Some(stmt) = stmt {
-                        return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
-                            type_sqls.insert(row.get::<i64>(0)?, row.get::<&str>(1)?.to_string());
-                            Ok(())
-                        }));
-                    }
-                    let RecoverLogicalLogState::QueryTypes {
-                        reader,
-                        preserved_tvfs,
-                        persistent_tx_ts_max,
-                        cookie,
-                        schema_rows,
-                        type_sqls,
-                        ..
-                    } = std::mem::take(st)
-                    else {
-                        unreachable!("state is QueryTypes");
-                    };
                     let current_schema = connection.schema.read().clone();
                     *st = RecoverLogicalLogState::Replay {
                         ctx: Box::new(RecoverCtx {
@@ -10067,7 +9989,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let replay_cutoff_ts = ctx.replay_cutoff_ts;
         let cookie = ctx.cookie;
         let mut schema_rows = std::mem::take(&mut ctx.schema_rows);
-        let mut type_sqls = std::mem::take(&mut ctx.type_sqls);
         let mut dropped_root_pages = std::mem::take(&mut ctx.dropped_root_pages);
         let mut current_schema = ctx.current_schema.clone();
         let mut index_infos = std::mem::take(&mut ctx.index_infos);
@@ -10202,9 +10123,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
                     _ => {}
                 }
-            }
-            if type_sqls_after.is_some() && schema_rows_after.is_none() {
-                schema_rows_after = Some(schema_rows.clone());
             }
             // schema_rows_after is Some if the frame changes the schema
             let schema_rows_after = schema_rows_after;
@@ -10634,9 +10552,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let schema_after = schema_after
                     .expect("schema_after must exist when frame_changes_schema is true");
                 schema_rows = schema_rows_after;
-                if let Some(type_sqls_after) = type_sqls_after {
-                    type_sqls = type_sqls_after;
-                }
                 install_schema(schema_after.clone());
                 current_schema = schema_after;
                 // The frame may have decoded DROP INDEX entries using the
@@ -10648,7 +10563,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         ctx.max_commit_ts_seen = max_commit_ts_seen;
         ctx.schema_rows = schema_rows;
-        ctx.type_sqls = type_sqls;
         ctx.dropped_root_pages = dropped_root_pages;
         ctx.current_schema = current_schema;
         ctx.index_infos = index_infos;
@@ -10712,7 +10626,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         fresh.populate_types_views_then_indices(
             &connection.dialect(),
             &syms,
-            type_sqls,
             unbuilt,
             mv_store.is_some(),
         )?;

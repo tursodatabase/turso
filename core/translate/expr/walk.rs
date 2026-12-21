@@ -116,11 +116,6 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
-                            ast::Expr::TypedCall { args, .. } => {
-                                for arg in args.$iter().rev() {
-                                    stack.push(WalkItem::Expr(arg));
-                                }
-                            }
                             ast::Expr::Typed(typed) => {
                                 let first = stack.len();
                                 $typed_children(typed, &mut |child| {
@@ -199,7 +194,6 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
                             | ast::Expr::Literal(_)
-                            | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
@@ -207,9 +201,6 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Register { .. }
                             | ast::Expr::AggregateOfEnclosingQuery { .. }
                             | ast::Expr::Default => {}
-                            ast::Expr::FieldAccess { base, .. } => {
-                                stack.push(WalkItem::Expr(base));
-                            }
                         }
                     }
                     WalkItem::FrameBound(bound) => match bound {
@@ -381,11 +372,6 @@ pub(super) fn for_each_child_mut(
                 over_clause(over, visit)?;
             }
         }
-        ast::Expr::TypedCall { args, .. } => {
-            for arg in args.iter_mut() {
-                visit(arg)?;
-            }
-        }
         ast::Expr::Typed(typed) => typed.for_each_child_mut(&mut |child| visit(child))?,
         ast::Expr::Unresolved(unresolved) => {
             unresolved.for_each_child_mut(&mut |child| visit(child))?
@@ -446,7 +432,6 @@ pub(super) fn for_each_child_mut(
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Literal(_)
-        | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
@@ -519,7 +504,6 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> bool {
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        can_fail |= runs_custom_type_function(expr, env);
         if let ast::Expr::Typed(typed) = expr {
             can_fail |= typed_node_can_fail(typed, env.typer());
         }
@@ -693,7 +677,6 @@ pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<boo
 pub(crate) fn is_volatile_function(func: &Func, dialect: &dyn crate::dialect::Dialect) -> bool {
     is_nondeterministic_scalar_like_function(func)
         && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
-        && !dialect.is_stable_function(func)
 }
 
 fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
@@ -754,12 +737,6 @@ pub(crate) fn expr_contains_function(
                 }
                 None
             }
-            ast::Expr::TypedCall {
-                function,
-                args,
-                result: _result,
-                comparison: _comparison,
-            } => Some(catalog.resolve_function_id(*function, args.len())?),
             _ => None,
         };
 

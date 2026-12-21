@@ -138,10 +138,6 @@ pub fn translate(
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
-    program.flags.set_reads_stored_values(matches!(
-        origin,
-        crate::statement::StatementOrigin::InternalHelper
-    ));
     program
         .flags
         .set_writes_stored_values(connection.writes_stored_values());
@@ -444,7 +440,6 @@ fn new_resolver<'a>(
         connection.attached_databases(),
         qualifiers,
         syms,
-        connection.experimental_custom_types_enabled(),
         connection.get_dqs_dml().into(),
         if is_engine_statement {
             connection.dialect().get_internal_dialect()
@@ -609,7 +604,6 @@ fn analyze_statement(
     let is_write = matches!(
         *stmt,
         ast::Stmt::AlterTable { .. }
-            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::CreateIndex { .. }
             | ast::Stmt::CreateTable { .. }
@@ -617,8 +611,6 @@ fn analyze_statement(
             | ast::Stmt::CreateView { .. }
             | ast::Stmt::CreateMaterializedView { .. }
             | ast::Stmt::CreateVirtualTable(..)
-            | ast::Stmt::CreateType { .. }
-            | ast::Stmt::CreateDomain { .. }
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
@@ -628,8 +620,6 @@ fn analyze_statement(
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
             | ast::Stmt::DropTrigger { .. }
-            | ast::Stmt::DropType { .. }
-            | ast::Stmt::DropDomain { .. }
             | ast::Stmt::DropView { .. }
             | ast::Stmt::Optimize { .. }
             | ast::Stmt::Update { .. }
@@ -745,34 +735,6 @@ fn translate_statement(
             resolver
                 .typing
                 .assert_no_untyped_result_columns(&program.result_columns);
-            if !program.flags.reads_stored_values() {
-                // Only a compound SELECT has branches.
-                program.result_array_decode = if program.result_column_branches.is_empty() {
-                    result_row::array_decode_for_results(
-                        &[program.result_columns.as_slice()],
-                        &program.table_references,
-                        resolver,
-                    )
-                } else {
-                    let branches: Vec<&[plan::ResultSetColumn]> = program
-                        .result_column_branches
-                        .iter()
-                        .map(Vec::as_slice)
-                        .collect();
-                    result_row::array_decode_for_results(
-                        &branches,
-                        &program.table_references,
-                        resolver,
-                    )
-                };
-            }
-            if connection.experimental_custom_types_enabled() {
-                program.result_column_types = Some(result_column_types::result_column_types(
-                    &program.result_columns,
-                    &program.table_references,
-                    resolver,
-                ));
-            }
         }
     }
 
@@ -1250,7 +1212,6 @@ fn translate_other_statement(
 fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
     match stmt {
         ast::Stmt::AlterTable(_) => "alter_table",
-        ast::Stmt::AlterType { .. } => "alter_type",
         ast::Stmt::Analyze { .. } => "analyze",
         ast::Stmt::Attach { .. } => "attach",
         ast::Stmt::Begin { .. } => "begin",
@@ -1261,8 +1222,6 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateView { .. } => "create_view",
         ast::Stmt::CreateMaterializedView { .. } => "create_materialized_view",
         ast::Stmt::CreateVirtualTable(_) => "create_virtual_table",
-        ast::Stmt::CreateType { .. } => "create_type",
-        ast::Stmt::CreateDomain { .. } => "create_domain",
         ast::Stmt::CreateRole { .. } => "create_role",
         ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
@@ -1272,8 +1231,6 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",
         ast::Stmt::DropTable { .. } => "drop_table",
-        ast::Stmt::DropType { .. } => "drop_type",
-        ast::Stmt::DropDomain { .. } => "drop_domain",
         ast::Stmt::DropTrigger { .. } => "drop_trigger",
         ast::Stmt::DropView { .. } => "drop_view",
         ast::Stmt::Insert { .. } => "insert",

@@ -214,7 +214,6 @@ pub(super) fn vacuum_target_opts_from_source(source_db: &Database) -> DatabaseOp
     DatabaseOpts::new()
         .with_views(source_db.experimental_views_enabled())
         .with_index_method(source_db.experimental_index_method_enabled())
-        .with_custom_types(source_db.experimental_custom_types_enabled())
         .with_encryption(source_db.experimental_encryption_enabled())
         .with_autovacuum(source_db.experimental_autovacuum_enabled())
         .with_attach(source_db.experimental_attach_enabled())
@@ -449,20 +448,6 @@ pub(super) fn mirror_symbols(source: &Connection, target: &Connection) {
     extend_symbol_map(&mut target_syms.index_methods, &source_syms.index_methods);
 }
 
-/// Capture non-builtin custom type definitions from the source schema.
-pub(super) fn capture_custom_types(
-    source: &Connection,
-    db_id: usize,
-) -> Vec<(String, Arc<TypeDef>)> {
-    source.with_schema(db_id, |schema| {
-        schema
-            .type_registry()
-            .user_types()
-            .map(|(name, td)| (name.clone(), td.clone()))
-            .collect()
-    })
-}
-
 /// Configuration for building a compacted vacuum target database.
 /// Callers must mirror source symbols (functions, vtab modules, index methods)
 /// directly into the target connection before starting the state machine.
@@ -474,8 +459,6 @@ pub(super) struct VacuumTargetBuildConfig {
     pub(super) source_db_id: usize,
     /// Database header metadata to write before committing the target database.
     pub(super) header_meta: VacuumDbHeaderMeta,
-    /// Pre-captured source custom type definitions for STRICT table replay.
-    pub(super) source_custom_types: Vec<(String, Arc<TypeDef>)>,
     /// Whether the target database should be placed in MVCC journal mode.
     pub(super) target_mvcc_enabled: bool,
     /// Auto-vacuum mode to use while rebuilding the target image.
@@ -612,17 +595,6 @@ pub(super) fn vacuum_target_build_step(
 
         match current_phase {
             VacuumTargetBuildPhase::Init => {
-                // Mirror source custom type definitions into the target schema
-                // so that STRICT tables with custom type columns can resolve
-                // those types during CREATE TABLE replay.
-                if !config.source_custom_types.is_empty() {
-                    state.target_conn.with_schema_mut(|target_schema| {
-                        for (name, td) in &config.source_custom_types {
-                            target_schema.add_user_type(name.clone(), td.clone());
-                        }
-                    })?;
-                }
-
                 // Auto-vacuum must be installed before MVCC bootstrap creates
                 // internal tables, otherwise full auto-vacuum can reserve page
                 // 2 as a ptrmap page after MVCC has already used it as a root.
@@ -1939,14 +1911,12 @@ fn vacuum_in_place_step(
                     open_vacuum_temp_db(connection, &source_db, page_size, reserved_space)?;
 
                 mirror_symbols(connection, &new_temp_db.conn);
-                let source_custom_types = capture_custom_types(connection, db);
 
                 let config = VacuumTargetBuildConfig {
                     source_conn: connection.clone(),
                     escaped_schema_name: "main".to_string(),
                     source_db_id: db,
                     header_meta,
-                    source_custom_types,
                     target_mvcc_enabled: false,
                     target_auto_vacuum_mode: source_pager.get_auto_vacuum_mode(),
                     copy_mvcc_metadata_table: source_db.mvcc_enabled(),

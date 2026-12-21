@@ -500,7 +500,6 @@ impl StatementTypingState {
     pub(super) fn resolve_call(
         &self,
         call: &mut Expr,
-        shape: CallSyntax,
         tables: Option<&TableReferences>,
     ) -> Result<CallResolution> {
         self.typer
@@ -703,7 +702,6 @@ impl StatementTypingState {
             // the type of the value, as [ast::Typed::Param] does.
             Expr::Register {
                 register: _register,
-                custom_type: _custom_type,
             } => Err(crate::dialect::typer::typer_gap_error(
                 "an argument that the statement computed before",
             )),

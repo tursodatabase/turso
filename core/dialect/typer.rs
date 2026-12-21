@@ -229,7 +229,6 @@ pub trait StatementTyper {
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
-        shape: CallSyntax,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
 

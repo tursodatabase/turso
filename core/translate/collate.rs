@@ -7,28 +7,16 @@ use crate::dialect::{
 use compact_str::CompactString;
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
-use smallvec::SmallVec;
 
 use crate::{
     function::ExternalCollation,
-    function::ResultType,
-    schema::{Schema, TypeDef},
     sync::{Arc, LazyLock, RwLock, Weak},
     translate::{
         catalog::CatalogContext,
         emitter::Resolver,
-        expr::{
-            common_type_input, expr_dialect_type,
-            expr_type::{
-                first_and_third_arguments, iif_values, query_column_type, same_type_def, type_of,
-                type_ordering, ExprType,
-            },
-            row_value_component_expr, row_value_len, typing_context,
-        },
         expr_context::{ExprContext, ExprProperties},
         plan::{Plan, SelectPlan, TableReferences},
     },
-    type_ordering::TypeOrdering,
     types::ValueRef,
     LimboError, Numeric, Result,
 };
@@ -40,10 +28,6 @@ pub enum CollationSeq {
     /// text, blobs; numbers compare numerically, blobs byte by byte, and two
     /// texts with the text collation.
     Text(TextCollation),
-    /// The order of a custom type, such as numeric's order by value. It
-    /// decides how every pair of values compares. A comparison gets it when an
-    /// operand's type has an order.
-    Type(TypeOrdering),
     /// Compares two non-NULL keys with the typed dialect's comparison function.
     /// The call can fail, so use [Self::try_compare].
     Dialect(Arc<DialectOrdering>),
@@ -113,7 +97,6 @@ impl CollationSeq {
     pub fn name(&self) -> String {
         match self {
             Self::Text(collation) => collation.name(),
-            Self::Type(ordering) => ordering.name().to_string(),
             Self::Dialect(ordering) => {
                 let function = ordering.order.compare;
                 let function = function.expect("a dialect order has a comparison function");
@@ -129,7 +112,6 @@ impl CollationSeq {
     #[inline(always)]
     pub fn compare(&self, lhs: ValueRef, rhs: ValueRef) -> Ordering {
         match (self, lhs, rhs) {
-            (Self::Type(ordering), _, _) => ordering.compare(lhs, rhs),
             (Self::Text(collation), ValueRef::Text(lhs), ValueRef::Text(rhs)) => {
                 collation.compare_strings(lhs.as_str(), rhs.as_str())
             }
@@ -181,7 +163,6 @@ impl CollationSeq {
     /// land in the same bucket.
     pub(crate) fn hash_value(&self, value: ValueRef, hasher: &mut impl Hasher) {
         let collation = match self {
-            Self::Type(ordering) => return ordering.hash(value, hasher),
             Self::Text(collation) => collation,
             Self::Dialect(_) => {
                 unreachable!("a hash table never has a dialect key: see CollationSeq::can_hash")
@@ -494,10 +475,6 @@ fn comparison_collation_across_queries(
     )? {
         return Ok(collation);
     }
-    check_comparable_exprs(lhs, lhs_context, rhs, rhs_context)?;
-    if let Some(ordering) = common_type_ordering([(lhs, lhs_context), (rhs, rhs_context)])? {
-        return Ok(CollationSeq::Type(ordering));
-    }
     text_comparison_collation(lhs, lhs_context, rhs, rhs_context)
 }
 
@@ -546,24 +523,6 @@ pub(super) fn in_subquery_collation(
     )? {
         return Ok(collation);
     }
-    let types = [
-        type_of(lhs, &lhs_context.type_env()),
-        query_column_type(query, column, resolver),
-    ];
-    check_comparable(
-        &types[0],
-        &types[1],
-        resolver.schema(),
-        resolver.catalog.dialect.as_ref(),
-        resolver
-            .catalog
-            .dialect
-            .compares_timestamp_with_timestamptz(),
-    )?;
-    let has_collate = has_collate_operator(lhs) || has_collate_operator(rhs);
-    if let Some(ordering) = common_ordering(&types, resolver.schema(), has_collate)? {
-        return Ok(CollationSeq::Type(ordering));
-    }
     text_comparison_collation(lhs, &lhs_context, rhs, &rhs_context)
 }
 
@@ -581,13 +540,6 @@ pub(super) fn in_list_collation(
         .map(|expr| (expr, context));
     if let Some(collation) = engine_order_of_typed_keys(keys, KeyRequirement::Equality)? {
         return Ok(collation);
-    }
-    check_in_list_comparable(lhs, rhs, context)?;
-    let operands = std::iter::once(lhs)
-        .chain(rhs.iter().map(|item| item.as_ref()))
-        .map(|expr| (expr, context));
-    if let Some(ordering) = common_type_ordering(operands)? {
-        return Ok(CollationSeq::Type(ordering));
     }
     expr_text_collation(lhs, context, context.catalog()).map(CollationSeq::Text)
 }
@@ -615,9 +567,6 @@ fn key_collation_for(
 ) -> Result<CollationSeq> {
     if let Some(ty) = context.dialect_type(expr)? {
         return dialect_key_collation(context.catalog().typer(), ty, need);
-    }
-    if let Some(ordering) = common_type_ordering([(expr, context)])? {
-        return Ok(CollationSeq::Type(ordering));
     }
     expr_text_collation(expr, context, context.catalog()).map(CollationSeq::Text)
 }
@@ -648,18 +597,6 @@ pub(crate) fn first_collation<'a, 'c, 's: 'c>(
     if let Some(collation) = engine_order_of_typed_keys(exprs.clone(), KeyRequirement::Equality)? {
         return Ok(collation);
     }
-    if let Some((_, context)) = exprs.clone().into_iter().next() {
-        check_comparable_types(
-            context.catalog().dialect.as_ref(),
-            exprs
-                .clone()
-                .into_iter()
-                .map(|(expr, context)| (type_of(expr, &context.type_env()), context.schema())),
-        )?;
-    }
-    if let Some(ordering) = common_type_ordering(exprs.clone())? {
-        return Ok(CollationSeq::Type(ordering));
-    }
     first_text_collation(exprs).map(CollationSeq::Text)
 }
 
@@ -679,15 +616,6 @@ pub(super) fn compound_column_collation(
     let values = compound_column_exprs(arms, column, resolver);
     if let Some(collation) = engine_order_of_typed_keys(values.clone(), KeyRequirement::Equality)? {
         return Ok(collation);
-    }
-    check_comparable_types(
-        resolver.catalog.dialect.as_ref(),
-        values
-            .clone()
-            .map(|(expr, context)| (type_of(expr, &context.type_env()), context.schema())),
-    )?;
-    if let Some(ordering) = common_type_ordering(values)? {
-        return Ok(CollationSeq::Type(ordering));
     }
     first_text_collation(compound_result_column_exprs(arms, column, resolver))
         .map(CollationSeq::Text)
@@ -1125,20 +1053,6 @@ pub(super) fn unify_values_columns(
         result_column.value_type = Some(common);
     }
     Ok(())
-}
-
-/// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,
-/// where `arms` are its SELECTs. The COLLATE applies to the column of every
-/// SELECT, so it is an error when any of them has a type that takes none, as
-/// in a comparison.
-pub(super) fn compound_order_by_collation(
-    arms: &[&SelectPlan],
-    column: usize,
-    explicit_collation: TextCollation,
-    resolver: &Resolver,
-) -> Result<CollationSeq> {
-    common_ordering_of(compound_column_exprs(arms, column, resolver), true)?;
-    Ok(CollationSeq::Text(explicit_collation))
 }
 
 /// Column `column` of every SELECT in `arms`, every row of a VALUES list
@@ -1649,46 +1563,6 @@ pub const INDEX_PREDICATE_NOT_IMMUTABLE: &str =
 /// each statement that binds one does the check. CREATE INDEX calls it for
 /// its expressions after it binds the names of all of them, because PostgreSQL
 /// reports an unknown name in one of them first.
-pub(super) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
-    expr: &Expr,
-    table: &crate::schema::BTreeTable,
-    kind: crate::translate::expr::SelfReference,
-    resolver: &Resolver,
-) -> Result<()> {
-    use crate::translate::expr::SelfReference;
-    let message = match kind {
-        SelfReference::GeneratedColumn => GENERATION_EXPRESSION_NOT_IMMUTABLE,
-        SelfReference::IndexExpression => INDEX_EXPRESSION_NOT_IMMUTABLE,
-        SelfReference::PartialIndexWhere => INDEX_PREDICATE_NOT_IMMUTABLE,
-        SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
-    };
-    if !resolver
-        .catalog
-        .dialect
-        .compares_timestamp_with_timestamptz()
-    {
-        return Ok(());
-    }
-    // The comparisons of `expr` are checked as the translator checks them
-    // (CASE operands, row values, BETWEEN, IN), once with the comparison of a
-    // timestamp with a timestamptz refused and once as the dialect allows it.
-    // It is the mixed comparison that is refused when the first fails and
-    // the second passes. Other errors are the translator's to report.
-    let refusing = ExprContext::over_schema_table(table, resolver, true);
-    let allowing = ExprContext::over_schema_table(table, resolver, false);
-    crate::translate::expr::walk_expr(expr, &mut |e: &Expr| {
-        if check_expr_collation(e, &refusing).is_err() && check_expr_collation(e, &allowing).is_ok()
-        {
-            return Err(LimboError::ParseError(message.to_string()));
-        }
-        Ok(crate::translate::expr::WalkControl::Continue)
-    })?;
-    Ok(())
-}
-
-/// Calls the dialect's check that `expr`, a schema expression of kind `kind`, is immutable.
-/// CREATE INDEX calls this after it binds all its expressions, because PostgreSQL reports an
-/// unknown column first: `CREATE INDEX ON t ((random() + a)) WHERE nosuch > 0`.
 pub(super) fn check_schema_expr_is_immutable(
     expr: &Expr,
     kind: crate::translate::expr::SelfReference,
@@ -1701,156 +1575,6 @@ pub(super) fn check_schema_expr_is_immutable(
         .check_schema_expression_is_immutable(kind, &|| {
             crate::translate::expr::expr_is_nondeterministic(expr, resolver)
         })
-}
-
-/// [check_comparable] for the types of `lhs` and `rhs`.
-fn check_comparable_exprs(
-    lhs: &Expr,
-    lhs_context: &ExprContext<'_, '_>,
-    rhs: &Expr,
-    rhs_context: &ExprContext<'_, '_>,
-) -> Result<()> {
-    check_comparable(
-        &type_of(lhs, &lhs_context.type_env()),
-        &type_of(rhs, &rhs_context.type_env()),
-        lhs_context.schema(),
-        lhs_context.catalog().dialect.as_ref(),
-        lhs_context.compares_timestamp_with_timestamptz(),
-    )
-}
-
-/// [check_comparable] for `lhs` compared with each item of `x IN (items)`.
-fn check_in_list_comparable(
-    lhs: &Expr,
-    items: &[Box<Expr>],
-    context: &ExprContext<'_, '_>,
-) -> Result<()> {
-    let env = context.type_env();
-    let lhs_type = type_of(lhs, &env);
-    items.iter().try_for_each(|item| {
-        check_comparable(
-            &lhs_type,
-            &type_of(item, &env),
-            context.schema(),
-            context.catalog().dialect.as_ref(),
-            context.compares_timestamp_with_timestamptz(),
-        )
-    })
-}
-
-/// [check_comparable] for every pair of `exprs`, which are compared with each
-/// other (`min`, `nullif`) or are the possible results of one expression
-/// (CASE, `coalesce`), so they have one type.
-pub(super) fn check_comparable_results<'a>(
-    exprs: impl Iterator<Item = &'a Expr>,
-    context: &ExprContext<'_, '_>,
-) -> Result<()> {
-    let env = context.type_env();
-    check_comparable_types(
-        context.catalog().dialect.as_ref(),
-        exprs.map(|expr| (type_of(expr, &env), context.schema())),
-    )
-}
-
-/// [check_comparable] for every pair of the values of `args`, the arguments
-/// of a function or operator that compares or combines array elements: the
-/// value of an array argument is its element. Arguments that are not values,
-/// such as the index of `array_set_element(a, 1, x)`, have built-in types,
-/// which compare with any type.
-fn check_comparable_array_values<'a>(
-    args: impl Iterator<Item = &'a Expr>,
-    context: &ExprContext<'_, '_>,
-) -> Result<()> {
-    let env = context.type_env();
-    check_comparable_types(
-        context.catalog().dialect.as_ref(),
-        args.map(|arg| {
-            let value_type = match type_of(arg, &env) {
-                ExprType::Array { element, .. } => *element,
-                ty => ty,
-            };
-            (value_type, context.schema())
-        }),
-    )
-}
-
-/// [check_comparable] for every pair of `types`. This is the one place that
-/// checks the types a result is made of: [first_collation] calls it for the
-/// column of a compound SELECT or recursive CTE, and the check of an
-/// expression calls it for the arms of a CASE and the arguments of a function
-/// that returns one of them.
-fn check_comparable_types<'s>(
-    dialect: &dyn Dialect,
-    types: impl Iterator<Item = (ExprType, &'s Schema)>,
-) -> Result<()> {
-    // Different custom types are few, so keep one type of each name.
-    let mut seen: SmallVec<[ExprType; 2]> = SmallVec::new();
-    for (ty, schema) in types {
-        // An array is checked against arrays through its element type.
-        let Some(type_def) = custom_type_of(&ty) else {
-            continue;
-        };
-        let is_new = seen.iter().all(|other| {
-            std::mem::discriminant(other) != std::mem::discriminant(&ty)
-                || custom_type_of(other).is_none_or(|other| !same_type_def(other, type_def))
-        });
-        if !is_new {
-            continue;
-        }
-        for other in &seen {
-            check_comparable(other, &ty, schema, dialect, false)?;
-        }
-        seen.push(ty);
-    }
-    Ok(())
-}
-
-/// The custom type of `ty`, or of the elements of an array of it.
-fn custom_type_of(ty: &ExprType) -> Option<&Arc<TypeDef>> {
-    match ty {
-        ExprType::Custom { type_def, .. } => Some(type_def),
-        ExprType::Array { element, .. } => custom_type_of(element),
-        _ => None,
-    }
-}
-
-fn cannot_compare(a: &ExprType, b: &ExprType) -> LimboError {
-    LimboError::ParseError(format!("cannot compare type {a} with type {b}"))
-}
-
-/// The order a value brings to a comparison with other values.
-#[derive(Clone)]
-enum OperandOrder {
-    /// The value's type has no order.
-    None,
-    Type(TypeOrdering),
-    /// An array whose element type nothing declares, such as `ARRAY[x]` over a
-    /// column without a type. It compares with the order of the other values'
-    /// array type, or as an array of numbers when there is none.
-    ArrayOfUnknownElements,
-}
-
-/// The order a value of type `ty` brings to a comparison. `has_collate` says
-/// whether a COLLATE applies to the compared values; it is an error when `ty`
-/// takes none.
-fn operand_order(ty: &ExprType, schema: &Schema, has_collate: bool) -> Result<OperandOrder> {
-    if has_collate {
-        check_type_accepts_collate(ty, schema)?;
-    }
-    if ty.is_array_of_unknown_elements() {
-        return Ok(OperandOrder::ArrayOfUnknownElements);
-    }
-    Ok(match type_ordering(ty, schema) {
-        // The values compare in the type's order, which no COLLATE changes, so
-        // a COLLATE here would be ignored.
-        Some(_) if has_collate => {
-            return Err(LimboError::ParseError(format!(
-                "collations are not supported by type {ty}"
-            )))
-        }
-        Some(ordering) => OperandOrder::Type(ordering),
-        None => OperandOrder::None,
-    })
 }
 
 /// The collation of one expression, or None when it has none (SQLite's
@@ -1992,7 +1716,6 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::IsNull(expr)
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),
-        Expr::FieldAccess { base, .. } => f(base),
         Expr::Typed(_) | Expr::Unresolved(_) => {
             crate::translate::expr::panic_sqlite_rule_on_typed_node("collation rules", expr.into())
         }
@@ -2022,10 +1745,6 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         Expr::Parenthesized(exprs) | Expr::Array { elements: exprs } => {
             exprs.iter().for_each(|expr| f(expr))
         }
-        Expr::Subscript { base, index } => {
-            f(base);
-            f(index);
-        }
         Expr::Raise(_, message) => {
             if let Some(message) = message {
                 f(message);
@@ -2040,7 +1759,6 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::FunctionCallStar { .. }
         | Expr::Id(_)
         | Expr::Literal(_)
-        | Expr::TypedConst { .. }
         | Expr::Name(_)
         | Expr::Qualified(..)
         | Expr::Subquery(_)

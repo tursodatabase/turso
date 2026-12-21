@@ -90,8 +90,6 @@ pub struct SchemaLoad {
     /// Indexes and materialized views of the schema rows. They are built
     /// after the types are loaded, and None after that.
     unbuilt: Option<UnbuiltViewsAndIndexes>,
-    /// The CREATE TYPE statements of the custom types table.
-    type_sqls: Vec<String>,
 }
 
 impl SchemaLoad {
@@ -99,7 +97,6 @@ impl SchemaLoad {
         Self {
             schema,
             unbuilt: Some(UnbuiltViewsAndIndexes::default()),
-            type_sqls: Vec::new(),
         }
     }
 
@@ -256,7 +253,6 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
     }
     if reads_schema_rows {
         steps.push(Box::new(Sequences::new(conn.clone(), preserved_sequences)));
-        steps.push(Box::new(CustomTypes::new(conn.clone())));
         steps.push(Box::new(ViewsAndIndexes::new(conn.clone())));
     }
     // The views of the schema rows wait for the names of the namespaces,
@@ -518,7 +514,6 @@ impl LoadStep for Sequences {
 /// Reads the CREATE TYPE statements from the custom types table.
 pub(crate) struct CustomTypes {
     conn: Arc<Connection>,
-    queried: bool,
 }
 
 impl CustomTypes {

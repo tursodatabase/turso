@@ -116,10 +116,6 @@ pub(super) fn emit_in_values_loop_start(
 #[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_key(
     program: &mut ProgramBuilder,
-    table_references: &TableReferences,
-    resolver: &Resolver<'_>,
-    index: Option<&Arc<Index>>,
-    source: &InSeekSource,
     source_cursor_id: CursorID,
     next_value: BranchOffset,
     seek_reg: usize,
@@ -135,19 +131,6 @@ pub(super) fn emit_in_seek_key(
         reg: seek_reg,
         target_pc: next_value,
     });
-    if let (Some(index), InSeekSource::Subquery { .. }) = (index, source) {
-        encode_seek_keys_for_custom_types(
-            program,
-            table_references,
-            index,
-            seek_reg,
-            [None],
-            key_pos,
-            None,
-            resolver,
-        )?;
-    }
-    Ok(())
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.

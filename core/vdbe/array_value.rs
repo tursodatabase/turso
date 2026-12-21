@@ -93,31 +93,6 @@ pub(crate) fn inner_array<'a>(element: &crate::ValueRef<'a>) -> Result<&'a [u8]>
 }
 
 impl ArrayValue {
-    /// This array with the lower bound 1 in every dimension.
-    pub(super) fn with_default_lower_bounds(mut self) -> Result<ArrayValue> {
-        self.lower_bound = DEFAULT_LOWER_BOUND;
-        if self.dimensions > 1 {
-            for element in &mut self.elements {
-                if let Value::Blob(blob) = element {
-                    *element = ArrayValue::decode(blob)?
-                        .with_default_lower_bounds()?
-                        .encode()?;
-                }
-            }
-        }
-        Ok(self)
-    }
-
-    /// The lower bound and the length of each dimension, outermost first. The inner dimensions are
-    /// read from the first element, as all elements have the same shape.
-    pub(crate) fn shape(&self) -> Result<Vec<(i32, usize)>> {
-        let mut shape = vec![(self.lower_bound, self.elements.len())];
-        if let (2.., Some(Value::Blob(first))) = (self.dimensions, self.elements.first()) {
-            shape.extend(ArrayValue::decode(first)?.shape()?);
-        }
-        Ok(shape)
-    }
-
     /// The elements that are not arrays, in the order the array is written.
     pub fn leaves(&self) -> Result<Vec<Value>> {
         let mut leaves = Vec::with_capacity(self.elements.len());
@@ -129,37 +104,6 @@ impl ArrayValue {
         }
         Ok(leaves)
     }
-
-    /// This array with its leaves replaced, in order, by `leaves`, which has as many.
-    pub(super) fn with_leaves(
-        &self,
-        leaves: &mut impl Iterator<Item = Value>,
-    ) -> Result<ArrayValue> {
-        let mut elements = Vec::with_capacity(self.elements.len());
-        for element in &self.elements {
-            elements.push(match (self.dimensions, element) {
-                (2.., Value::Blob(blob)) => {
-                    ArrayValue::decode(blob)?.with_leaves(leaves)?.encode()?
-                }
-                _ => leaves.next().ok_or_else(|| {
-                    LimboError::InternalError("an array was given too few leaves".into())
-                })?,
-            });
-        }
-        Ok(ArrayValue {
-            dimensions: self.dimensions,
-            lower_bound: self.lower_bound,
-            elements,
-        })
-    }
-}
-
-/// Stores `elements` as an array of one dimension whose first element has subscript `lower_bound`.
-pub(crate) fn encode_array<'a>(
-    lower_bound: i32,
-    elements: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
-) -> Result<Value> {
-    encode_array_of(1, lower_bound, elements)
 }
 
 /// Stores `elements` as an array of `dimensions` dimensions whose first element has subscript
@@ -218,11 +162,6 @@ fn check_header_size(header_size: u64, record_len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Whether `blob` has a frame, which a blob of one dimension with the default lower bound does not.
-pub(super) fn is_framed(blob: &[u8]) -> bool {
-    read_varint(blob).is_ok_and(|(first, _)| first >= FRAME_MARK)
-}
-
 /// A stored array, read in place.
 #[derive(Clone)]
 pub struct ArrayView<'a> {
@@ -277,15 +216,6 @@ impl<'a> ArrayView<'a> {
     pub(crate) fn elements(&self) -> ValueIterator<'a> {
         self.elements.clone()
     }
-
-    pub(super) fn position_of(&self, subscript: i64) -> Option<usize> {
-        position_of(self.lower_bound, subscript)
-    }
-}
-
-/// The index of the element with `subscript`, or None before the first element.
-pub(super) fn position_of(lower_bound: i32, subscript: i64) -> Option<usize> {
-    usize::try_from(subscript.checked_sub(i64::from(lower_bound))?).ok()
 }
 
 #[cfg(test)]
@@ -479,14 +409,6 @@ mod tests {
                 assert_eq!(ArrayValue::decode(&encoded(&array)).unwrap(), array);
             }
         }
-    }
-
-    #[test]
-    fn array_of_more_than_one_dimension_has_a_frame_also_with_the_default_lower_bound() {
-        let framed = encoded(&nested(2, DEFAULT_LOWER_BOUND));
-        assert!(is_framed(&framed));
-        assert_eq!(ArrayView::parse(&framed).unwrap().dimensions(), 2);
-        assert!(!is_framed(&encoded(&nested(1, DEFAULT_LOWER_BOUND))));
     }
 
     #[test]

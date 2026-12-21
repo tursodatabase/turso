@@ -16,7 +16,6 @@ use crate::translate::bind::BindContext;
 use crate::translate::collate::{compound_order_by_collation, CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
-use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
     bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name, expr_is_volatile,
     expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope,
@@ -843,9 +842,6 @@ fn bind_expanded_select(
     ) && !offset_counts_distinct_on_groups;
     let exists_query = ExistsQuery {
         offset: limit.as_ref().is_some_and(|l| l.offset.is_some()),
-        limit_not_positive_constant: limit
-            .as_ref()
-            .is_some_and(|l| limit_is_not_positive_constant(&l.expr, resolver)),
         having: group_by.as_ref().is_some_and(|g| g.having.is_some()),
         // Binding finds the aggregates and the windows.
         aggregates_or_windows: None,
@@ -1706,7 +1702,6 @@ fn bind_result_columns(
                     name_source: NameSource::of(&expr, Some(&plan.table_references)),
                     expr: *expr,
                     contains_aggregates,
-                    values_type: None,
                     value_type: None,
                 };
                 resolver
@@ -1969,7 +1964,6 @@ fn bind_values(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
             value_type: None,
             name_source: NameSource::Expression,
         });
@@ -1996,25 +1990,6 @@ fn bind_values(
             &mut result_columns,
             &table_references,
         )?;
-        if crate::translate::plan::result_value_types(&result_columns).is_none() {
-            // The values of a column are one result, so they have one type.
-            crate::translate::collate::cast_values_columns(
-                &mut values,
-                &table_references,
-                resolver,
-            )?;
-            let context =
-                crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
-            for column in 0..len {
-                crate::translate::collate::check_comparable_results(
-                    values
-                        .iter()
-                        .filter_map(|row| row.get(column))
-                        .map(|v| v.as_ref()),
-                    &context,
-                )?;
-            }
-        }
     }
 
     let mut plan = SelectPlan {
@@ -2047,28 +2022,6 @@ fn bind_values(
     }
 
     Ok(Box::new(plan))
-}
-
-/// Records the type of each column of a VALUES list in its result column,
-/// which holds only a placeholder. A step that casts the rows afterwards
-/// calls it again.
-pub(super) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
-    if crate::translate::plan::result_value_types(&plan.result_columns).is_some() {
-        return;
-    }
-    resolver
-        .typing
-        .assert_no_untyped_result_columns(&plan.result_columns);
-    for column in 0..plan.result_columns.len() {
-        let ty = select_column_type(plan, column, resolver);
-        let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
-        let is_registered = matches!(
-            ty,
-            crate::translate::expr::expr_type::ExprType::Custom { .. }
-        );
-        plan.result_columns[column].values_type =
-            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
-    }
 }
 
 pub(super) fn first_aggregate_without_over_clause<'a>(

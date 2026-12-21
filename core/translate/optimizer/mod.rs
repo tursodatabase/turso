@@ -435,7 +435,6 @@ fn try_match_index_method_pattern(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_type: None,
                     value_type: None,
                     name_source: NameSource::Expression,
                 });
@@ -2083,7 +2082,6 @@ pub(super) fn write_set_plan(
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
-        values_type: None,
         value_type: None,
         name_source: NameSource::Expression,
     });
@@ -2670,7 +2668,6 @@ fn where_term_rejects_null_row(
     expr: &ast::Expr,
     table_id: ast::TableInternalId,
     table_references: Option<&TableReferences>,
-    typing: &dyn DialectTyping,
     typer: Option<&dyn DialectTyper>,
 ) -> bool {
     use ast::Operator::*;
@@ -2718,12 +2715,6 @@ fn where_term_rejects_null_row(
         ast::Expr::Unresolved(_) => {
             unreachable!("name binding replaces each unresolved node")
         }
-        ast::Expr::TypedCall {
-            function,
-            args,
-            result: _result,
-            comparison: _comparison,
-        } => typing.function(*function).strict && args.iter().any(|arg| rejects(arg)),
 
         // Both arms must reject on their own: `x OR y` can be TRUE through
         // the other arm, and under a NOT so can `x AND y`. (Top-level WHERE
@@ -2992,7 +2983,6 @@ fn find_table_access_plan(
                             &term.expr,
                             table_id,
                             Some(table_references),
-                            resolver.catalog.dialect.typing(),
                             resolver.catalog.typer_if_any(),
                         )
                 });
@@ -3023,7 +3013,6 @@ fn find_table_access_plan(
                     &term.expr,
                     table_id,
                     Some(table_references),
-                    resolver.catalog.dialect.typing(),
                     resolver.catalog.typer_if_any(),
                 )
         });
@@ -4485,7 +4474,6 @@ impl Optimizable for ast::Expr {
             Expr::Exists(..) => false,
             Expr::FunctionCall { .. } => false,
             Expr::FunctionCallStar { .. } => false,
-            Expr::TypedCall { .. } => false,
             Expr::Typed(typed) => {
                 matches!(typed.as_ref(), ast::Typed::Const { value, .. } if !value.is_null())
             }
@@ -4541,7 +4529,6 @@ impl Optimizable for ast::Expr {
             Expr::Qualified(..) => {
                 panic!("Do not call is_nonnull before Qualified has been rewritten as Column")
             }
-            Expr::FieldAccess { .. } => false, // struct/union field extraction can return NULL
             Expr::Raise(..) => false,
             Expr::Subquery(..) => false,
             Expr::Unary(_, expr) => {
@@ -4636,18 +4623,6 @@ impl Optimizable for ast::Expr {
                 constant
             }
             Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
-            // Like the date and time functions above, a stable function
-            // returns the same value for the whole statement.
-            Expr::TypedCall { function, args, .. } => {
-                resolver
-                    .catalog
-                    .dialect
-                    .typing()
-                    .function(*function)
-                    .volatility
-                    != FunctionVolatility::Volatile
-                    && args.iter().all(|arg| arg.is_constant(resolver))
-            }
             // A merged USING column reads table columns, so its value changes from row to row.
             Expr::MergedColumn(_) => false,
             Expr::Id(_) => true,
@@ -4698,7 +4673,6 @@ impl Optimizable for ast::Expr {
             // FIXME(pg-const-fold): PostgreSQL folds constant expressions of
             // immutable functions before planning (eval_const_expressions).
             // Typed calls are not folded.
-            Self::TypedConst { .. } | Self::TypedCall { .. } => Ok(None),
             Self::Typed(_) => Ok(None),
             Self::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
             Self::Literal(lit) => match lit {
@@ -5247,7 +5221,6 @@ fn range_seek_key(
 mod tests {
     use super::{where_term_rejects_null_row, Optimizable};
     use crate::ast::{self, Expr, FunctionTail, Name, TableInternalId};
-    use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::translate::emitter::{DoubleQuotedDml, Resolver};
     use crate::{schema::Schema, DatabaseCatalog, RwLock, SymbolTable};
     use rustc_hash::FxHashMap as HashMap;
@@ -5267,7 +5240,6 @@ mod tests {
             attached_databases,
             namespaces,
             syms,
-            true,
             DoubleQuotedDml::Enabled,
             crate::sync::Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
@@ -5419,7 +5391,6 @@ mod tests {
             &expr,
             target_table,
             None,
-            &DialectThatCannotParse,
             None
         ));
     }
@@ -5506,14 +5477,6 @@ mod tests {
             &not_in_empty,
             table,
             None,
-            &DialectThatCannotParse,
-            None
-        ));
-        assert!(where_term_rejects_null_row(
-            &in_value,
-            table,
-            None,
-            &DialectThatCannotParse,
             None
         ));
     }
@@ -5725,7 +5688,6 @@ mod tests {
             &both_arms_on_table,
             table,
             None,
-            &DialectThatCannotParse,
             None
         ));
 
@@ -5740,7 +5702,6 @@ mod tests {
             &one_arm_on_other_table,
             table,
             None,
-            &DialectThatCannotParse,
             None
         ));
     }

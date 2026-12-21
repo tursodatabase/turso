@@ -1049,9 +1049,6 @@ impl ArenaSortableRecord {
                 Some(Err(e)) => return Err(e),
                 None => crate::bail_corrupt_error!("Not enough columns in record"),
             };
-            if let Some(key) = index_key_info.get(key_index) {
-                key.collation.check_stored(value)?;
-            }
             // SAFETY: value borrows from payload which is in the arena and outlives this struct.
             let value: ValueRef<'static> = unsafe { std::mem::transmute(value) };
             key_values.push(value);

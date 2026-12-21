@@ -41,7 +41,6 @@ use crate::{LimboError, Numeric, Result, Value};
 mod metadata;
 
 mod affinity;
-mod arrays;
 mod binary;
 mod binding;
 pub use binding::SelfReference;
@@ -59,7 +58,6 @@ mod condition;
 mod custom_type_operators;
 mod custom_types;
 mod emission;
-pub(crate) mod expr_type;
 pub(crate) mod functions;
 mod translator;
 mod typed;
@@ -70,8 +68,6 @@ mod walk;
 #[allow(unused_imports)]
 use affinity::*;
 #[allow(unused_imports)]
-use arrays::*;
-#[allow(unused_imports)]
 use binary::*;
 #[allow(unused_imports)]
 use binding::*;
@@ -80,13 +76,7 @@ use columns::*;
 #[allow(unused_imports)]
 use condition::*;
 #[allow(unused_imports)]
-use custom_type_operators::*;
-#[allow(unused_imports)]
-use custom_types::*;
-#[allow(unused_imports)]
 use emission::*;
-#[allow(unused_imports)]
-use expr_type::*;
 #[allow(unused_imports)]
 use functions::*;
 #[allow(unused_imports)]
@@ -116,7 +106,6 @@ pub(crate) use binding::{
     check_typed_sql_function_body, DefaultBind, FinishMode,
 };
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
-pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub(in crate::translate) use comparison::KeyUse;
 pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs};
@@ -143,7 +132,6 @@ pub(crate) use emission::{
     seed_returning_row_image_in_cache,
 };
 pub use metadata::ConditionMetadata;
-pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
@@ -156,10 +144,6 @@ pub(crate) use utils::{
     as_typed_any_of_list, as_typed_operator, column_reference_name, in_list_operands,
 };
 pub use vectors::expr_vector_size;
-pub(crate) use walk::{
-    expr_contains_function, expression_can_fail_on_input, is_volatile_function,
-    typed_node_volatility,
-};
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,

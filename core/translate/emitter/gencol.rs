@@ -31,7 +31,6 @@ pub(in crate::translate) fn emit_row_from_cursor(
     let dml_ctx = DmlColumnContext::from_column_reg_mapping(
         columns.iter().zip(column_regs.iter().copied()),
         None,
-        DmlRowForm::Stored,
     );
     compute_virtual_columns(
         program,
@@ -155,69 +154,5 @@ fn emit_generated_columns(
             program.emit_column_affinity(target_reg, column.affinity());
         }
         Ok(())
-    })
-}
-
-/// Turns the value of a virtual generated column's expression in `reg` into
-/// the value storing it in the column would store, by running the column
-/// type's ENCODE and COERCE. Every other column is read in that form and
-/// DECODE turns it into the value a query sees, so a virtual column is read
-/// the same way: `y cents AS (w)` with w = 300 reads 300. Only a STRICT
-/// table has custom types; elsewhere a type name such as NUMERIC is just an
-/// affinity.
-pub(in crate::translate) fn emit_virtual_column_store(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    column: &Column,
-    reg: usize,
-    table: &BTreeTable,
-    source: crate::dialect::CastSource,
-) -> Result<()> {
-    if !table.is_strict {
-        return Ok(());
-    }
-    emit_generated_column_assignment_cast(program, resolver, column, reg, table, source)?;
-    emit_custom_type_encode_columns(
-        program,
-        resolver,
-        std::slice::from_ref(column),
-        reg,
-        None,
-        &table.name.key(),
-        &ColumnLayout::Identity { column_count: 1 },
-    )
-}
-
-/// Converts the value of a generated column's expression in `reg` to the type
-/// of the column, as the dialect does a cast on assignment.
-fn emit_generated_column_assignment_cast(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    column: &Column,
-    reg: usize,
-    table: &BTreeTable,
-    source: crate::dialect::CastSource,
-) -> Result<()> {
-    if !table.is_strict {
-        return Ok(());
-    }
-    super::new_values::emit_assignment_cast(program, resolver, column, reg, &|| source.clone())
-}
-
-/// Whether the statement sets a column that has a custom type or is an array. Its ENCODE,
-/// COERCE, and DECODE can make a read of the written row give another value than the SET
-/// value: COERCE changes 2.5 into 2.50 in a numeric(10,2) column. UPDATE and UPSERT compute
-/// the generated columns from the SET values before ENCODE, so these can then differ from
-/// the values that a read of the row gives.
-pub(in crate::translate) fn sets_custom_type_column(
-    table: &BTreeTable,
-    set_columns: &ColumnMask,
-    resolver: &Resolver,
-) -> bool {
-    table.columns().iter().enumerate().any(|(idx, column)| {
-        set_columns.get(idx)
-            && resolver
-                .schema()
-                .column_has_custom_type(column, table.is_strict)
     })
 }

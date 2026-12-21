@@ -22,7 +22,6 @@ use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::expr_type::column_custom_type_names;
 use crate::translate::expr::BindScope;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::select::translate_select;
@@ -50,9 +49,6 @@ pub struct TriggerBodyBuilder<'a> {
     trigger: &'a Trigger,
     /// The table of the trigger.
     table: &'a Arc<BTreeTable>,
-    /// The custom type of each column of the table. NEW and OLD parameters
-    /// hold decoded values, so they say which custom type they hold.
-    column_types: Vec<Option<Box<ast::Type>>>,
     inputs: BodyInputs,
     /// The columns of NEW that the body assigns.
     assigned_new_columns: ColumnMask,
@@ -142,11 +138,6 @@ impl<'a> TriggerBodyBuilder<'a> {
             connection: &settings.connection,
             trigger,
             table,
-            column_types: column_custom_type_names(
-                table.columns(),
-                table.is_strict,
-                resolver.schema(),
-            ),
             inputs: BodyInputs::new(
                 table,
                 TriggerRow::New.exists_for(&trigger.event),
@@ -500,7 +491,6 @@ fn parameter_from_index(
             let collation = column_collation(column).map(|collation| collation.name());
             Expr::Parameter(ast::Parameter::for_column(
                 parameter_index,
-                custom_type.cloned(),
                 collation.as_deref(),
                 column.is_rowid_alias(),
             ))

@@ -201,35 +201,6 @@ pub struct ColumnTypeInfo {
     pub dialect_type: Option<crate::ast::DialectType>,
 }
 
-/// Classification of a result column's declared type.
-///
-/// Returned as part of [`ColumnTypeInfo`]. `#[non_exhaustive]` so that new
-/// kinds (e.g. for future enum or table-row types) can be added without a
-/// breaking change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ColumnTypeKind {
-    /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
-    /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
-    Builtin,
-    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
-    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
-    /// primitive (see `base_type`) and an encode pipeline.
-    Custom,
-    /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
-    /// Shares an underlying primitive with its base type but adds CHECK
-    /// constraints; values are otherwise identical to the base.
-    Domain,
-    /// A composite type defined with `CREATE TYPE name AS STRUCT(...)`.
-    /// Values are stored as BLOBs containing the packed record; the
-    /// declared name carries the field schema.
-    Struct,
-    /// A tagged union defined with `CREATE TYPE name AS UNION(...)`.
-    /// Values are stored as BLOBs containing a tag and a payload; the
-    /// declared name carries the variant schema.
-    Union,
-}
-
 /// The table column that a result column reads.
 ///
 /// Returned by [`Statement::get_column_origin`].

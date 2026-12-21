@@ -484,67 +484,6 @@ pub(super) fn translate_row_value(
     Ok(())
 }
 
-/// The number of components [row_value_component_expr] splits `expr` into.
-/// As in SQLite's `sqlite3ExprVectorSize`, only `(a, b)` and a planned row
-/// subquery have more than one; every other expression is one value.
-pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
-    Ok(match unwrap_parens(expr)? {
-        Expr::Parenthesized(exprs) => exprs.len(),
-        Expr::SubqueryResult { query_type, .. } => match query_type {
-            ast::SubqueryType::RowValue { num_regs, .. } => *num_regs,
-            ast::SubqueryType::Exists { .. }
-            | ast::SubqueryType::In { .. }
-            | ast::SubqueryType::Array { .. } => 1,
-        },
-        // Its width is known once it is planned, when the expression holding
-        // it is checked again.
-        Expr::Subquery(_) => 1,
-        Expr::Between { .. }
-        | Expr::Binary(..)
-        | Expr::Case { .. }
-        | Expr::Cast { .. }
-        | Expr::Collate(..)
-        | Expr::Column { .. }
-        | Expr::Default
-        | Expr::DoublyQualified(..)
-        | Expr::Exists(_)
-        | Expr::FieldAccess { .. }
-        | Expr::FunctionCall { .. }
-        | Expr::FunctionCallStar { .. }
-        | Expr::TypedCall { .. }
-        | Expr::Id(_)
-        | Expr::InList { .. }
-        | Expr::InSelect { .. }
-        | Expr::InTable { .. }
-        | Expr::IsNull(_)
-        | Expr::Like { .. }
-        | Expr::Literal(_)
-        | Expr::TypedConst { .. }
-        | Expr::MergedColumn(_)
-        | Expr::Name(_)
-        | Expr::NotNull(_)
-        | Expr::Qualified(..)
-        | Expr::Raise(..)
-        | Expr::Register { .. }
-        | Expr::AggregateOfEnclosingQuery { .. }
-        | Expr::RowId { .. }
-        | Expr::Unary(..)
-        | Expr::Parameter(_) => 1,
-        // A typed row value has one component per field. Every other typed node is one value.
-        Expr::Typed(typed) => match typed.as_ref() {
-            ast::Typed::Row { args, .. } => args.len(),
-            _ => 1,
-        },
-        Expr::Unresolved(unresolved) => match unresolved.as_ref() {
-            ast::Unresolved::Row(args) => args.len(),
-            _ => 1,
-        },
-        Expr::Array { .. } | Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
-    })
-}
-
 #[expect(clippy::too_many_arguments)]
 fn emit_binary_insn(
     program: &mut ProgramBuilder,
@@ -893,50 +832,4 @@ fn comparison_insn(
         },
         other => unreachable!("{other:?} is not a comparison operator"),
     }
-}
-
-/// The function that runs `lhs @> rhs` or `lhs && rhs`. When neither operand
-/// of `@>` is an array, the function of the dialect runs it, if the dialect
-/// has one: PostgreSQL's `@>` also compares jsonb values. The types of the
-/// operands are known only here, not when the statement is parsed.
-///
-/// FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray @> anyarray` and `jsonb @> jsonb` from whether an operand is an array, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
-fn containment_func(
-    op: &ast::Operator,
-    lhs_expr: &Expr,
-    rhs_expr: &Expr,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Result<Func> {
-    if matches!(op, ast::Operator::ArrayContains)
-        && !is_array(lhs_expr, referenced_tables, resolver)
-        && !is_array(rhs_expr, referenced_tables, resolver)
-    {
-        if let Some(name) = resolver.catalog.dialect.json_contains_function() {
-            let func = resolver.resolve_function(name, 2)?;
-            return Ok(func.unwrap_or_else(|| {
-                panic!("the dialect gives {name}() for @>, but no function has that name")
-            }));
-        }
-    }
-    resolver.require_custom_types("Array features")?;
-    Ok(Func::Scalar(match op {
-        ast::Operator::ArrayContains => ScalarFunc::ArrayContainsAll,
-        ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
-        _ => unreachable!("only @> and && run an array function"),
-    }))
-}
-
-pub(super) fn is_null_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Literal(ast::Literal::Null))
-}
-
-/// Whether `expr` is an array, or a value of a type whose values are arrays,
-/// such as int2vector.
-fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: &Resolver) -> bool {
-    array_valued_type(
-        type_of(expr, &TypeEnv::new(referenced_tables, resolver)),
-        resolver.schema(),
-    )
-    .is_array()
 }

@@ -74,22 +74,17 @@ pub(super) fn bind_names_in_stored_expressions(
         | ast::Stmt::CreateIndex { .. }
         | ast::Stmt::CreateTrigger { .. }
         | ast::Stmt::CreateVirtualTable(_)
-        | ast::Stmt::CreateType { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::DropRole { .. }
         | ast::Stmt::CreateFunction { .. }
         | ast::Stmt::DropFunction { .. }
         | ast::Stmt::Grant(_)
-        | ast::Stmt::CreateDomain { .. }
         | ast::Stmt::Delete { .. }
         | ast::Stmt::Detach { .. }
         | ast::Stmt::DropIndex { .. }
         | ast::Stmt::DropTable { .. }
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropView { .. }
-        | ast::Stmt::AlterType { .. }
-        | ast::Stmt::DropType { .. }
-        | ast::Stmt::DropDomain { .. }
         | ast::Stmt::Insert { .. }
         | ast::Stmt::Pragma { .. }
         | ast::Stmt::Reindex { .. }

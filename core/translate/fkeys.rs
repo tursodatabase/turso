@@ -5,7 +5,6 @@ use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::alloc::StatementAllocationSite;
-use crate::function::Func;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
     delete::{
@@ -13,7 +12,6 @@ use crate::translate::emitter::{
     },
     emit_columns_and_dependencies, ForkShared,
 };
-use crate::translate::expr::expr_type::column_custom_type_of;
 use crate::translate::expr::{
     emit_constraint_values_output, emit_stored_column, translate_expr,
     translate_expr_no_constant_opt, BindScope, NoConstantOptReason,
@@ -1009,7 +1007,6 @@ fn emit_fk_self_ref_old_key_check(
             table_btree,
             &fk_ref.columns[0],
             child_reg,
-            skip,
         )?;
         let tmp = program.alloc_register();
         program.emit_insn(Insn::Copy {
@@ -1474,7 +1471,6 @@ pub(super) fn emit_fk_child_new_key_check(
                 child_tbl,
                 column,
                 new_reg(column.child_pos),
-                self_mismatch,
             )?;
             let parent_reg = new_reg(column.parent.pos);
             program.emit_insn(Insn::Ne {
@@ -1511,7 +1507,6 @@ pub(super) fn emit_fk_child_new_key_check(
             child_tbl,
             &fk_ref.columns[0],
             new_reg(fk_ref.columns[0].child_pos),
-            violation,
         )?;
         let tmp = program.alloc_register();
         program.emit_insn(Insn::Copy {
@@ -1969,7 +1964,6 @@ fn generate_fk_action_stmt(
     action: RefAct,
     parent_change: FkActionParentChange,
     db_name: Option<&str>,
-    schema: &Schema,
 ) -> Result<(Box<ast::Stmt>, &'static str)> {
     let child_cols = &fk_ref.fk.child_columns;
     let tbl_name = qualified_table_name(&fk_ref.child_table.name.key(), db_name);
@@ -2108,7 +2102,6 @@ fn action_old_key_parameter(
     // its parameter names none.
     let collation = match column.child_search_collation() {
         CollationSeq::Text(collation) => Some(collation.name()),
-        CollationSeq::Type(_) => None,
         CollationSeq::Dialect(_) => {
             unreachable!("a typed key compares with a typed parameter")
         }
@@ -2116,7 +2109,6 @@ fn action_old_key_parameter(
 
     Ok(ast::Parameter::for_column(
         fk_param(i + 1),
-        custom_type,
         collation.as_deref(),
         column.parent.is_rowid,
     ))
@@ -2143,10 +2135,6 @@ fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
     let child_key = Expr::Id(Name::from_string(child_col));
 
     match &column.comparison {
-        ForeignKeyComparison::CastChild { to } => Expr::Cast {
-            expr: Box::new(child_key),
-            type_name: Some(cast_type(to)),
-        },
         ForeignKeyComparison::CastChildToType { to } => Expr::Cast {
             expr: Box::new(child_key),
             type_name: Some(to.clone()),
@@ -2161,41 +2149,6 @@ fn fk_param(index: usize) -> std::num::NonZeroU32 {
         .ok()
         .and_then(std::num::NonZeroU32::new)
         .expect("fk parameter index must fit into NonZeroU32")
-}
-
-/// The custom type of the key column at `pos` of `table`, as a CAST names
-/// it, or None for a column without one. An action parameter of this type
-/// holds a stored key value.
-fn action_parameter_type(
-    table: &BTreeTable,
-    pos: usize,
-    schema: &Schema,
-) -> Result<Option<ast::Type>> {
-    let column = &table.columns()[pos];
-
-    let Some(custom_type) = column_custom_type_of(column, table.is_strict, schema) else {
-        return Ok(None);
-    };
-
-    // The action gives the parameter a stored key value, and a parameter
-    // holds a value as its type reads it. Only a STRUCT or UNION reads its
-    // stored values changed. Neither frontend lets such a type be a key, but
-    // a dialect with custom types can reference a column of one that has no
-    // unique index, so this is an error and not an assertion.
-    let reads_stored_values_unchanged = schema
-        .resolve_type(&column.ty_str, table.is_strict)?
-        .is_some_and(|resolved| resolved.reads_stored_values_unchanged());
-
-    if !reads_stored_values_unchanged {
-        return Err(LimboError::InternalError(format!(
-            "foreign key action cannot pass the key of {}.{} as a value of type {}, which does not read its stored values unchanged",
-            table.name.as_str(),
-            column.name,
-            column.ty_str
-        )));
-    }
-
-    Ok(Some(custom_type.type_name()))
 }
 
 /// The name of the child table's namespace, to qualify the child table of
@@ -2736,7 +2689,6 @@ where
     let ncols = fk_ref.columns.len();
     let skip_check = program.allocate_label();
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
-    let parent_key_start = parent_key_in_child_form(program, fk_ref, parent_key_start, skip_check);
 
     if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
@@ -2756,38 +2708,6 @@ where
 
     program.preassign_label_to_next_insn(skip_check);
     Ok(())
-}
-
-/// The parent key of `fk_ref` in the registers from `parent_key_start`, as a
-/// search of child rows compares it: those registers when no key column
-/// converts the key (see [ForeignKeyColumn::key_to_child_form]), or a copy
-/// whose converted columns hold values of the child types. Jumps to
-/// `no_match` when no child key is equal to the parent key.
-fn parent_key_in_child_form(
-    program: &mut ProgramBuilder,
-    fk_ref: &ResolvedFkRef,
-    parent_key_start: usize,
-    no_match: BranchOffset,
-) -> usize {
-    if !fk_ref.converts_key_to_child_form() {
-        return parent_key_start;
-    }
-
-    let ncols = fk_ref.columns.len();
-    let key = program.alloc_registers(ncols);
-    program.emit_insn(Insn::Copy {
-        src_reg: parent_key_start,
-        dst_reg: key,
-        extra_amount: ncols - 1,
-    });
-
-    for (i, column) in fk_ref.columns.iter().enumerate() {
-        if let Some(func) = column.key_to_child_form() {
-            emit_conversion_call(program, func, key + i, key + i, no_match);
-        }
-    }
-
-    key
 }
 
 /// Whether the parent's stored key is also the child's stored key, so ON UPDATE
@@ -2827,19 +2747,12 @@ pub(super) fn emit_child_key_in_parent_form(
     child_table: &BTreeTable,
     columns: &[ForeignKeyColumn],
     start: usize,
-    no_match: BranchOffset,
 ) -> Result<()> {
     for (i, column) in columns.iter().enumerate() {
         let reg = start + i;
 
         match &column.comparison {
             ForeignKeyComparison::StoredValues => {}
-            ForeignKeyComparison::Converted(conversion) => {
-                emit_conversion_call(program, &conversion.to_parent, reg, reg, no_match);
-            }
-            ForeignKeyComparison::CastChild { to } => {
-                emit_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
-            }
             ForeignKeyComparison::CastChildToType { to } => {
                 emit_typed_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
             }
@@ -2860,20 +2773,9 @@ pub(super) fn emit_child_value_in_parent_form(
     child_table: &BTreeTable,
     column: &ForeignKeyColumn,
     src: usize,
-    no_match: BranchOffset,
 ) -> Result<usize> {
     match &column.comparison {
         ForeignKeyComparison::StoredValues => Ok(src),
-        ForeignKeyComparison::Converted(conversion) => {
-            let dest = program.alloc_register();
-            emit_conversion_call(program, &conversion.to_parent, src, dest, no_match);
-            Ok(dest)
-        }
-        ForeignKeyComparison::CastChild { to } => {
-            let dest = program.alloc_register();
-            emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
-            Ok(dest)
-        }
         ForeignKeyComparison::CastChildToType { to } => {
             let dest = program.alloc_register();
             emit_typed_child_value_cast(program, resolver, child_table, column, to, src, dest)?;

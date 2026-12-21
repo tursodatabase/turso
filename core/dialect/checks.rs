@@ -50,42 +50,6 @@ pub trait DialectChecks {
         calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Refuses the registered type `type_def` as the base type of a domain.
-    fn check_domain_base_type(&self, type_def: &TypeDef) -> Result<()>;
-
-    /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
-    /// before the table is created. `type_name` is the custom type of the
-    /// column, or `None` when its type is not known at that point.
-    ///
-    /// The new table types its columns with SQLite declared types, so a column
-    /// of a custom type would become a plain column that compares and accepts
-    /// values differently. SQLite has no custom types and accepts every
-    /// column. PostgreSQL refuses the statement, which PostgreSQL itself
-    /// executes with the type kept.
-    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()>;
-
-    /// Called when a string literal that nothing read is compared with a value
-    /// of a registered type that is stored as a blob and converts no operand.
-    /// The engine compares the literal as written, which is text, and a blob
-    /// is never equal to text, so the comparison is false for every row. A
-    /// dialect may refuse it. A string literal in a statement is read by
-    /// [super::Dialect::choose_operator] before this, so this is reached only
-    /// for an expression that is compiled without that step.
-    fn check_string_literal_comparison(&self, type_name: &str) -> Result<()>;
-
-    /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `cast_target` is the type that the
-    /// DEFAULT is cast to: `column_type`, or the type it is based on when it
-    /// is a domain. An error names `column_type`. `source` gives the type of
-    /// the DEFAULT.
-    fn check_column_default(
-        &self,
-        column_name: &str,
-        source: &dyn Fn() -> CastSource,
-        column_type: &TypeRef,
-        cast_target: &TypeRef,
-    ) -> Result<()>;
-
     /// Refuses a foreign key of a new table whose target cannot be its
     /// parent key. `problem` finds what is wrong with the table or columns
     /// that the foreign key references, or None when nothing is. It looks

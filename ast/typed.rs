@@ -160,24 +160,6 @@ pub enum SqlValueFunction {
 // The types that core and the dialect's typer pass to each other.
 // The hook traits are in `core/dialect/typer.rs`.
 
-/// The syntax of a call besides its name and arguments. It limits which functions match.
-/// Example: `f(*)` can only be an aggregate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallSyntax {
-    /// `f(*)`.
-    pub star: bool,
-    /// `f(DISTINCT ...)`.
-    pub distinct: bool,
-    /// `f(... ORDER BY ...)`.
-    pub ordered: bool,
-    /// `f(...) WITHIN GROUP (ORDER BY ...)`.
-    pub within_group: bool,
-    /// `f(...) FILTER (WHERE ...)`.
-    pub filter: bool,
-    /// `f(...) OVER ...`.
-    pub over: bool,
-}
-
 /// The result of `StatementTyper::resolve_call`: the function that a call means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallResolution {

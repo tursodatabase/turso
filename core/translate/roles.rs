@@ -101,12 +101,6 @@ pub(super) fn check_statement_privileges(
                 Object::Sequence(seq_name.name.as_str().to_string()),
             )
         }
-        ast::Stmt::CreateType { type_name, .. } => {
-            return check_create_type_in_schema(resolver, type_name)
-        }
-        ast::Stmt::CreateDomain { domain_name, .. } => {
-            return check_create_type_in_schema(resolver, domain_name)
-        }
         // The dialect decides who may grant or revoke on each relation, from
         // the privileges it stores, and who may grant or revoke role
         // membership, after it looks up the roles so that a role that does
@@ -229,15 +223,6 @@ pub(super) fn check_statement_privileges(
             Action::Drop,
             Object::Trigger(trigger_name.name.as_str().to_string()),
         ),
-        ast::Stmt::AlterType { type_name, .. } => {
-            PermissionDenied::owner(Action::Alter, Object::Type(type_name.to_string()))
-        }
-        ast::Stmt::DropType { type_name, .. } => {
-            PermissionDenied::owner(Action::Drop, Object::Type(type_name.to_string()))
-        }
-        ast::Stmt::DropDomain { domain_name, .. } => {
-            PermissionDenied::owner(Action::Drop, Object::Type(domain_name.to_string()))
-        }
         ast::Stmt::DropSequence { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()
@@ -964,28 +949,6 @@ fn check_role_may_create_in_schema(
         return Ok(());
     };
     check_role_may_create_in(resolver, role, namespace)
-}
-
-/// [`check_create_in_schema`] for a type or a domain, whose name is the key
-/// of the type, with its namespace. A role with CREATE on the schema is
-/// still refused: a type keeps no owner, so only a superuser could alter or
-/// drop it, and PostgreSQL lets its owner do that.
-fn check_create_type_in_schema(resolver: &Resolver, type_name: &str) -> Result<()> {
-    if !resolver.role_is_not_superuser {
-        return Ok(());
-    }
-    let namespace = match TypeKey::parse(type_name).namespace() {
-        Some(id) => NamespaceRef {
-            database_id: MAIN_DB_ID,
-            id,
-        },
-        None => NamespaceRef::root_of(MAIN_DB_ID),
-    };
-    check_role_may_create_in(resolver, resolver.row_security_role, namespace)?;
-    Err(LimboError::NotSupported(
-        "creating a type or a domain as a role that is not a superuser is not supported"
-            .to_string(),
-    ))
 }
 
 /// Fails unless `role` has CREATE on `namespace`, from the privileges that

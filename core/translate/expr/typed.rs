@@ -28,16 +28,12 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
         | ast::Expr::Parameter(_)
-        | ast::Expr::FieldAccess { .. }
         | ast::Expr::Array { .. }
         | ast::Expr::InTable { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Raise(..)
         | ast::Expr::Default
-        | ast::Expr::Subscript { .. }
-        | ast::Expr::TypedConst { .. }
-        | ast::Expr::TypedCall { .. }
         // Name binding and the planner replace these before code generation.
         | ast::Expr::Id(_)
         | ast::Expr::Name(_)
