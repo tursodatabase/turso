@@ -1544,6 +1544,10 @@ fn coalesce_frame_runs(mut pairs: Vec<(PageRef, u64)>) -> Vec<(u64, Vec<PageRef>
 /// temp WAL (temp-WAL-only invariant). Returns the pre-allocated
 /// per-page `PageRef`s in logical page-id order plus the aggregate
 /// completion covering every run.
+#[turso_macros::spec(ensures: |out| out.as_ref().map_or(true, |(pages, _)| {
+    pages.len() == (batch_end - batch_start) as usize
+        && pages.iter().zip(batch_start..).all(|(p, id)| p.get().id() == id as usize)
+}))]
 fn start_temp_batch_reads(
     temp_pager: &Pager,
     batch_start: u32,

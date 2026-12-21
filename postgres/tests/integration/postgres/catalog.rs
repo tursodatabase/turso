@@ -328,7 +328,7 @@ fn catalogs_report_the_same_objects_after_open_and_after_the_schema_is_read_agai
     assert_eq!(after_open, after_reading_again);
 }
 
-/// Every user table needs a row in the classes table. A file where one is
+/// Every user table needs a row in the stored table of pg_class. A file where one is
 /// missing is corrupt: open must fail, and so must a reload.
 #[test]
 fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_read_again() {
@@ -336,14 +336,12 @@ fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_rea
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE docs (id int)").unwrap();
     conn.inner()
-        .prepare_engine_schema_statement(
-            "DELETE FROM __turso_internal_classes WHERE relname = 'docs'",
-        )
+        .prepare_engine_schema_statement("DELETE FROM pg_class WHERE relname = 'docs'")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
     let expected = format!(
-        "relation \"docs\" of namespace {} has no row in __turso_internal_classes",
+        "relation \"docs\" of namespace {} has no row in pg_class",
         public_namespace(&conn)
     );
 
@@ -675,7 +673,9 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
         .map(|row| row[0].to_string())
         .collect();
     assert!(stored.iter().any(|name| name == "pg_namespace"));
-    assert!(stored.iter().any(|name| name == "__turso_internal_classes"));
+    assert!(stored
+        .iter()
+        .any(|name| name == "__turso_internal_column_acls"));
     for name in stored.iter().filter(|name| !name.starts_with("__turso_ns")) {
         let result = conn.execute(format!("SELECT count(*) FROM pg_catalog.{name}"));
         if name.starts_with("pg_") {

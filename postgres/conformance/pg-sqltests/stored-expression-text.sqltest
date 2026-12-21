@@ -344,8 +344,6 @@ expect {
     (1 < 2)|(1 < 2)
 }
 
-# tursopg reads the names of the columns only from a table of a user.
-@compat-gap "function:pg_get_expr"
 test pg-get-expr-names-the-columns-of-a-catalog {
     CREATE TABLE t (id int, name text);
     CREATE INDEX ti ON t (lower(name));
@@ -353,10 +351,6 @@ test pg-get-expr-names-the-columns-of-a-catalog {
 }
 expect {
     lower(relname)
-}
-@sqlstate 0A000
-expect @tursopg error {
-    pg_get_expr with a relation that is not a table of a user is not supported
 }
 
 test pg-get-expr-fails-for-a-relation-with-fewer-columns {

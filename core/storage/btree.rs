@@ -1243,6 +1243,8 @@ impl<'a> HeaderColumns<'a> {
     /// `header` must be exactly the header bytes (so a varint can never stray into
     /// the body) and `hpos0` the offset of the first serial type, i.e. the width of
     /// the header-size varint.
+    #[spec(requires: read_varint(header)
+        .is_ok_and(|(size, width)| size == header.len() as u64 && width == hpos0))]
     fn new(header: &'a [u8], hpos0: usize, payload_size: usize) -> Self {
         Self {
             header,
@@ -6318,6 +6320,8 @@ impl BTreeCursor {
     ///
     /// Idempotent and IO-reentrant: the array lives on the cursor and grows append-only,
     /// so on a yield the operation restarts and this resumes where it left off.
+    #[turso_macros::spec(ensures: |out| !matches!(out, Ok(IOResult::Done(())))
+        || self.blob_cache().overflow_pages.len() > upto)]
     fn ensure_overflow_cached(&mut self, upto: usize) -> IOResultOr<()> {
         loop {
             let last = {
@@ -6362,6 +6366,15 @@ impl BTreeCursor {
     /// begins there, yielding at most `remaining` bytes. Pure arithmetic over the
     /// cached cell layout; the caller fetches the page and copies. Requires
     /// `ensure_payload_layout` to have populated the layout tier.
+    #[turso_macros::spec(ensures: |out| match *out {
+        BlobSpan::Local { page_off, take } => {
+            take <= remaining
+                && page_off + take <= self.blob_cache().local_off + self.blob_cache().local_len
+        }
+        BlobSpan::Overflow { within, take, .. } => {
+            take <= remaining && within + take <= self.blob_cache().per
+        }
+    })]
     fn blob_span(&self, pos: usize, remaining: usize) -> BlobSpan {
         // Overflow spans divide by `per` (bytes per overflow page); it is `usable - 4`,
         // established > 0 by ensure_payload_layout. Assert it so the invariant is explicit.
@@ -9241,6 +9254,7 @@ impl PartialOrd for IntegrityCheckCellRange {
 /// divider in the parent stores the cell's real size after its child pointer. Padding the cell
 /// whenever it is headed for a leaf keeps balancing working with one size; the cell's own length
 /// prefix keeps readers from ever looking at the padding.
+#[spec(ensures: buf.len() >= cell_start + MINIMUM_CELL_SIZE)]
 fn ensure_min_cell_size(buf: &mut crate::alloc::Vec<u8>, cell_start: usize) {
     const ZEROS: [u8; MINIMUM_CELL_SIZE] = [0; MINIMUM_CELL_SIZE];
     let padding = (cell_start + MINIMUM_CELL_SIZE).saturating_sub(buf.len());
@@ -11302,6 +11316,7 @@ pub(super) fn payload_overflow_threshold_max(page_type: PageType, usable_space: 
 ///
 /// The remaining bytes are stored on overflow pages in both cases.
 #[inline]
+#[spec(ensures: |out| *out <= payload_overflow_threshold_max(_page_type, usable_space))]
 pub(super) fn payload_overflow_threshold_min(_page_type: PageType, usable_space: usize) -> usize {
     // Same formula for all page types
     ((usable_space - 12) * 32 / 255) - 23

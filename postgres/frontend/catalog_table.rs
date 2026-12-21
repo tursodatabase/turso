@@ -59,7 +59,7 @@ use turso_ext::{
 };
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
     PgType, RowObject, RowSink,
 };
@@ -87,8 +87,17 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 12]> = LazyLock::new(|| {
     [
+        // The statements that create, rename and drop a relation, those
+        // that change its owner, its privileges or its row-level security,
+        // and those that change the columns or the constraints of a table
+        // write it, and the load of the schema state reads it.
+        Catalog {
+            hides_builtin_row: Some(crate::classes::hides_builtin_row),
+            hides_stored_row: Some(crate::classes::hides_stored_row),
+            ..Catalog::of::<PgClass>()
+        },
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
         Catalog::of::<PgNamespace>(),
@@ -97,7 +106,7 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         Catalog::of::<PgDescription>(),
         // Written by CREATE TYPE, CREATE DOMAIN, DROP TYPE and table DDL.
         Catalog {
-            unpublished: Some(crate::user_types::is_type_of_unpublished_relation),
+            hides_stored_row: Some(crate::user_types::is_type_of_unpublished_relation),
             ..Catalog::of::<PgType>()
         },
         // Written by CREATE TYPE ... AS ENUM and DROP TYPE.
@@ -212,9 +221,14 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
-    /// Whether a stored row belongs to a relation that the schema does not have
-    /// yet. The overlay hides such rows. None when a catalog has none.
-    unpublished: Option<fn(&Schema, &[Value]) -> bool>,
+    /// Whether a statement does not see a built-in row, for a catalog with
+    /// built-in rows of objects that tursopg does not have. The function
+    /// gets the schema of the connection and the values of the row.
+    hides_builtin_row: Option<fn(&Schema, &[Value]) -> bool>,
+    /// Whether a statement does not see a stored row, for a catalog with
+    /// stored rows that a statement must not see. The function gets the
+    /// schema of the connection and the values of the row.
+    hides_stored_row: Option<fn(&Schema, &[Value]) -> bool>,
 }
 
 impl Catalog {
@@ -277,7 +291,8 @@ impl Catalog {
             deletable: Vec::new(),
             create_sql,
             select_sql,
-            unpublished: None,
+            hides_builtin_row: None,
+            hides_stored_row: None,
         };
         // A tombstone names a built-in row by its key, so a catalog without
         // a key has none.
@@ -864,12 +879,17 @@ impl CatalogCursor {
     /// the read of the stored row.
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
-        if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
+        while let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             self.row.clear();
             self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
-
             self.current = Current::Builtin(index);
-            return Ok(IOResult::Done(true));
+            let hidden = self
+                .catalog
+                .hides_builtin_row
+                .is_some_and(|hides| hides(&self.conn.current_schema(), &self.row));
+            if !hidden {
+                return Ok(IOResult::Done(true));
+            }
         }
         let Some(position) = self.active else {
             self.current = Current::Done;
@@ -893,9 +913,11 @@ impl CatalogCursor {
                                 self.catalog.name()
                             ))
                         })?;
-                    if self.catalog.unpublished.is_some_and(|unpublished| {
-                        unpublished(&self.conn.current_schema(), &values)
-                    }) {
+                    let hidden = self
+                        .catalog
+                        .hides_stored_row
+                        .is_some_and(|hides| hides(&self.conn.current_schema(), &values));
+                    if hidden {
                         continue;
                     }
                     self.row = values;

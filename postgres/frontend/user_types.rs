@@ -938,7 +938,8 @@ fn has_row_type(kind: RelationKind) -> bool {
 }
 
 /// Writes the row type of a new relation and its array type, as
-/// `heap_create_with_catalog` does. Writes nothing when the kind has no row type.
+/// `heap_create_with_catalog` does, and returns the register of the oid of the
+/// row type. Writes nothing and returns None when the kind has no row type.
 pub(crate) fn emit_new_row_type(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -947,9 +948,9 @@ pub(crate) fn emit_new_row_type(
     name: &str,
     owner: RoleId,
     relation_oid_reg: usize,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<Option<usize>> {
     if !has_row_type(kind) {
-        return Ok(());
+        return Ok(None);
     }
     let state = schema_state(ctx.schema).ok_or_else(|| {
         sqlstate_error(
@@ -999,7 +1000,7 @@ pub(crate) fn emit_new_row_type(
         },
         vec![relation_oid_reg, array_oid_reg, type_oid_reg],
     );
-    Ok(())
+    Ok(Some(type_oid_reg))
 }
 
 /// Deletes a relation's row type and its array type, if it has one.
@@ -1149,7 +1150,7 @@ pub(crate) fn is_type_of_unpublished_relation(schema: &Schema, row: &[Value]) ->
 }
 
 /// See [`TypeCatalog::row_type_of`].
-pub(crate) fn row_type_of(schema: &Schema, relation: i64) -> Option<&StoredType> {
+fn row_type_of(schema: &Schema, relation: i64) -> Option<&StoredType> {
     let relation = Oid::try_from(relation).ok()?;
     schema_state(schema)?.types.row_type_of(relation)
 }
