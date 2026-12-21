@@ -79,6 +79,27 @@ fn first_mvcc_open_recovers_after_power_loss_during_database_sync() -> anyhow::R
 }
 
 #[test]
+fn first_mvcc_open_returns_error_when_first_page_sync_fails() -> anyhow::Result<()> {
+    for failure in [
+        SyncFailure::Returned,
+        SyncFailure::Completion,
+        SyncFailure::Deferred,
+    ] {
+        let name = format!("first-mvcc-sync-failure-{failure:?}.db");
+        let io = Arc::new(UnreliableIo::new());
+        io.fail_next_sync_with_pending_writes(&name, failure);
+        let result = Database::open(
+            io.clone(),
+            &name,
+            turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_mvcc(true)),
+        );
+        assert!(result.is_err(), "{failure:?}: open returned {result:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn first_mvcc_open_recovers_an_interrupted_file_from_before_the_fix() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("legacy.db");

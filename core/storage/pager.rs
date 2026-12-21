@@ -2020,6 +2020,7 @@ enum AllocatePage1State {
     /// WAL can never exist next to an empty (0-byte on disk) database file.
     Syncing {
         page: PageRef,
+        completion: Completion,
     },
     Done,
 }
@@ -6102,7 +6103,7 @@ impl Pager {
                 *self.allocate_page1_state.write() = AllocatePage1State::Writing { page: page1 };
                 io_yield_one!(c);
             }
-            AllocatePage1State::Writing { page } | AllocatePage1State::Syncing { page } => {
+            AllocatePage1State::Writing { page } | AllocatePage1State::Syncing { page, .. } => {
                 self.finish_initial_page_write(page)
             }
             AllocatePage1State::Done => unreachable!("cannot try to allocate page 1 again"),
@@ -6138,30 +6139,60 @@ impl Pager {
     /// Sync and publish the first page after its physical write completes.
     pub(crate) fn finish_initial_page_write(&self, page: PageRef) -> IOResultOr<PageRef> {
         turso_assert!(page.is_loaded(), "page should be loaded");
-        if self.wal.is_some()
-            && !matches!(
-                *self.allocate_page1_state.read(),
-                AllocatePage1State::Syncing { .. }
-            )
-        {
+        if self.wal.is_some() {
             // Fsync page 1 to the main database file before any commit
             // can fsync frames into the WAL. This keeps the invariant
-            // "a WAL exists ⇒ the database file has at least one page"
-            // that SQLite guarantees (`PRAGMA journal_mode=WAL` on a
+            // that a WAL exists only if the database file has at least
+            // one page, which SQLite guarantees (`PRAGMA journal_mode=WAL` on a
             // fresh database commits page 1 through a rollback journal
             // first). SQLite relies on it: `pagerOpenWalIfPresent()`
             // deletes any WAL found next to a zero-page database, so a
             // pre-first-checkpoint crash image with a 0-byte main file
             // would lose all its committed data if SQLite opened it.
-            let c = sqlite3_ondisk::begin_sync(
-                self.db_file.as_ref(),
-                self.syncing.clone(),
-                self.get_sync_type(),
-            )?;
-            *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
-            io_yield_one!(c);
+            let syncing = self.allocate_page1_state.read().clone();
+            match syncing {
+                AllocatePage1State::Syncing {
+                    page: sync_page,
+                    completion,
+                } if Arc::ptr_eq(&sync_page, &page) => {
+                    if !completion.finished() {
+                        io_yield_one!(completion);
+                    }
+                    if let Some(err) = completion.get_error() {
+                        self.discard_initial_page1(&page);
+                        return Err(err.into());
+                    }
+                }
+                _ => {
+                    let c = match sqlite3_ondisk::begin_sync(
+                        self.db_file.as_ref(),
+                        self.syncing.clone(),
+                        self.get_sync_type(),
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            self.discard_initial_page1(&page);
+                            return Err(err.into());
+                        }
+                    };
+                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing {
+                        page: page.clone(),
+                        completion: c.clone(),
+                    };
+                    io_yield_one!(c);
+                }
+            }
         }
         self.finish_allocate_page1(page)
+    }
+
+    /// Drop the not-yet-published first page after its write or fsync failed,
+    /// so a retry prepares and syncs it again and a read transaction does not
+    /// find it dirty. The page was never inserted into the page cache.
+    fn discard_initial_page1(&self, page: &PageRef) {
+        self.dirty_pages.write().remove(page.get().id() as u32);
+        *self.allocate_page1_state.write() = AllocatePage1State::Start;
+        page.unpin();
     }
 
     /// Final step of [Pager::allocate_page1]: page 1 is written (and, for
@@ -6508,6 +6539,14 @@ impl Pager {
             }
             self.discard_uncommitted_pages();
         } else {
+            if !self.db_initialized() {
+                // The only dirty page of an uninitialized database is the
+                // first page prepared for allocation or a journal-mode
+                // switch. Its write or fsync failed, so drop it with the
+                // allocation state; a retry prepares and syncs it again.
+                self.dirty_pages.write().remove(1);
+                *self.allocate_page1_state.write() = AllocatePage1State::Start;
+            }
             turso_assert!(
                 self.dirty_pages.read().is_empty(),
                 "dirty pages should be empty for read txn"
