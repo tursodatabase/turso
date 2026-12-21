@@ -1878,14 +1878,12 @@ fn constraints_keep_their_rows_and_oids_across_a_reopen() {
         .unwrap();
     conn.execute("ALTER TABLE t DROP COLUMN x").unwrap();
     conn.execute("ALTER TABLE t RENAME TO t2").unwrap();
-    // NOT NULL constraint rows are not stored, and their oids do not come from the counter.
     let constraints = |conn: &turso_pg::PgConnection| {
         conn.inner()
             .prepare(
                 "SELECT oid, conname, contype, conrelid, conindid, confrelid, conkey::text, \
                  confkey::text, pg_get_constraintdef(oid) FROM pg_constraint \
-                 WHERE conrelid IN ('p'::regclass, 't2'::regclass) AND contype <> 'n' \
-                 ORDER BY oid",
+                 WHERE conrelid IN ('p'::regclass, 't2'::regclass) ORDER BY oid",
             )
             .unwrap()
             .run_collect_rows()
