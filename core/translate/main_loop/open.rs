@@ -76,7 +76,7 @@ impl OpenLoop {
             subqueries,
             table_references,
             &t_ctx.resolver,
-        );
+        )?;
         for (join_index, join) in join_order.iter().enumerate() {
             let joined_table_index = join.original_idx;
             let table = &table_references.joined_tables()[joined_table_index];

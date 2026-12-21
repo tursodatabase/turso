@@ -34,6 +34,10 @@ pub(super) struct TermPlacements<'a> {
     /// One [TermPlacement] for each term of `predicates`. The list keeps the
     /// term of a query with one term, such as a lookup by key, inline.
     terms: smallvec::SmallVec<[TermPlacement; 1]>,
+    /// One entry for each subquery of the query: the loop and pass that
+    /// evaluate a correlated subquery, or `None` when the loops do not
+    /// evaluate it. See [place_correlated_subquery].
+    subquery_loops: smallvec::SmallVec<[Option<SubqueryLoop>; 1]>,
     /// Whether a table has an index method that can evaluate a term (see
     /// [crate::translate::optimizer::plan_index_method_predicate]). It is
     /// found when the first term is emitted: a term that a seek uses is not
@@ -53,6 +57,22 @@ struct TermPlacement {
     eval_at: Option<EvalAt>,
 }
 
+/// The place in the loops where a correlated subquery is evaluated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SubqueryLoop {
+    join_index: usize,
+    /// Whether the pass of the outer-join ON terms evaluates the subquery.
+    /// At each loop, that pass comes before the pass of the other terms.
+    from_outer_join: bool,
+}
+
+impl SubqueryLoop {
+    /// The order in which the loops and passes are emitted.
+    fn emit_order(&self) -> (usize, bool) {
+        (self.join_index, !self.from_outer_join)
+    }
+}
+
 /// Place each term of `predicates`, as [WhereTerm::should_eval_at_loop] does
 /// at each loop. A term that reads no subquery has the same place at each
 /// loop, so each loop reads it from the result.
@@ -62,7 +82,7 @@ pub(super) fn place_terms<'a>(
     subqueries: &[NonFromClauseSubquery],
     table_references: &'a TableReferences,
     resolver: &Resolver,
-) -> TermPlacements<'a> {
+) -> Result<TermPlacements<'a>> {
     let terms = predicates
         .iter()
         .map(|term| {
@@ -85,13 +105,76 @@ pub(super) fn place_terms<'a>(
             }
         })
         .collect();
-    TermPlacements {
+    let subquery_loops = subqueries
+        .iter()
+        .map(|subquery| {
+            place_correlated_subquery(
+                subquery,
+                predicates,
+                join_order,
+                subqueries,
+                table_references,
+                resolver,
+            )
+        })
+        .collect::<Result<_>>()?;
+    Ok(TermPlacements {
         table_references,
         join_order,
         predicates,
         terms,
+        subquery_loops,
         any_index_method: std::cell::OnceCell::new(),
+    })
+}
+
+/// Find the loop and pass that evaluate `subquery`, or `None` if it is not
+/// correlated or not evaluated in the loops. It is the first place, in the
+/// order of emission, where a term that reads its result is evaluated. A
+/// subquery that the non-outer terms do not read runs in its first possible
+/// loop, so that the result list and other expressions can read it.
+fn place_correlated_subquery(
+    subquery: &NonFromClauseSubquery,
+    predicates: &[WhereTerm],
+    join_order: &[JoinOrderMember],
+    subqueries: &[NonFromClauseSubquery],
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<Option<SubqueryLoop>> {
+    if subquery.has_been_evaluated()
+        || !subquery.correlated
+        || !matches!(subquery.eval_phase, SubqueryEvalPhase::BeforeLoop)
+    {
+        return Ok(None);
     }
+    let first_loop = subquery.get_eval_at(join_order, Some(table_references))?;
+    let mut read_by_non_outer_term = false;
+    let mut places = Vec::new();
+    for term in predicates.iter().filter(|term| {
+        !term.consumed && expr_references_subquery_id(&term.expr, subquery.internal_id)
+    }) {
+        let from_outer_join = term.origin.is_outer_join();
+        read_by_non_outer_term |= !from_outer_join;
+        if let Ok(EvalAt::Loop(join_index)) = determine_where_to_eval_term(
+            term,
+            join_order,
+            subqueries,
+            Some(table_references),
+            resolver,
+        ) {
+            places.push(SubqueryLoop {
+                join_index,
+                from_outer_join,
+            });
+        }
+    }
+    if let (false, EvalAt::Loop(join_index)) = (read_by_non_outer_term, first_loop) {
+        places.push(SubqueryLoop {
+            join_index,
+            from_outer_join: false,
+        });
+    }
+    Ok(places.into_iter().min_by_key(SubqueryLoop::emit_order))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,58 +387,28 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         self.emit_conditions(SubqueryRefFilter::WithoutSubqueryRefs)
     }
 
-    /// Materialize correlated subqueries that become valid at this loop depth.
-    ///
-    /// A RIGHT JOIN can move a WHERE condition past the subquery's first possible
-    /// loop. The subquery must move with the condition so its input cursors are valid.
+    /// Materialize the correlated subqueries that [place_terms] put at this
+    /// loop and pass.
     fn emit_correlated_subqueries(&mut self) -> Result<()> {
         let placements = self.placements;
         let resolver = &self.t_ctx.resolver;
-        let mut subqueries_to_emit = Vec::new();
-        for (subquery_index, subquery) in self.subqueries.iter().enumerate() {
-            if subquery.has_been_evaluated()
-                || !subquery.correlated
-                || !matches!(subquery.eval_phase, SubqueryEvalPhase::BeforeLoop)
-            {
-                continue;
-            }
-
-            let mut conditions = placements
-                .predicates
-                .iter()
-                .filter(|condition| {
-                    !condition.consumed
-                        && condition.origin.is_outer_join() == self.from_outer_join
-                        && expr_references_subquery_id(&condition.expr, subquery.internal_id)
-                })
-                .peekable();
-            if conditions.peek().is_some() {
-                if conditions.any(|condition| {
-                    condition.should_eval_at_loop(
-                        self.join_index,
-                        placements.join_order,
-                        self.subqueries,
-                        Some(placements.table_references),
-                        resolver,
-                    )
-                }) {
-                    subqueries_to_emit.push(subquery_index);
-                }
-                continue;
-            }
-
-            // The non-outer pass also emits correlated subqueries used outside
-            // predicates, such as a subquery in the result list.
-            if !self.from_outer_join
-                && subquery.get_eval_at(placements.join_order, Some(placements.table_references))?
-                    == EvalAt::Loop(self.join_index)
-            {
-                subqueries_to_emit.push(subquery_index);
-            }
-        }
-
+        let here = Some(SubqueryLoop {
+            join_index: self.join_index,
+            from_outer_join: self.from_outer_join,
+        });
+        let subqueries_to_emit: Vec<usize> = placements
+            .subquery_loops
+            .iter()
+            .enumerate()
+            .filter(|(_, subquery_loop)| **subquery_loop == here)
+            .map(|(subquery_index, _)| subquery_index)
+            .collect();
         for subquery_index in subqueries_to_emit {
             let subquery = &mut self.subqueries[subquery_index];
+            turso_assert!(
+                !subquery.has_been_evaluated(),
+                "place_terms gives each correlated subquery one loop"
+            );
             let subquery_plan = subquery.consume_plan(EvalAt::Loop(self.join_index));
             let subroutine = emit_non_from_clause_subquery(
                 self.program,
