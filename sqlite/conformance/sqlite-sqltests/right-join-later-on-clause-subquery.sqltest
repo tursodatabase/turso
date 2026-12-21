@@ -212,3 +212,30 @@ test right-join-later-on-always-true-term-with-subquery {
 expect {
     |1|1
 }
+
+# In a query with GROUP BY, a subquery in the result columns runs once for
+# each row, so the unmatched rows must run it again.
+test right-join-group-by-result-column-subquery {
+    CREATE TABLE l14(x);
+    CREATE TABLE r14(x);
+    INSERT INTO l14 VALUES (1);
+    INSERT INTO r14 VALUES (1), (2);
+    SELECT r14.x, (SELECT l14.x) FROM l14 RIGHT JOIN r14 ON l14.x = r14.x GROUP BY r14.x;
+}
+expect {
+    1|1
+    2|
+}
+
+test full-join-group-by-result-column-in-subquery-left-table-empty {
+    CREATE TABLE l15(x);
+    CREATE TABLE r15(x);
+    CREATE TABLE n15(x);
+    INSERT INTO r15 VALUES (1), (2);
+    INSERT INTO n15 VALUES (1);
+    SELECT r15.x, 1 IN (SELECT l15.x FROM n15), count(*) FROM l15 FULL JOIN r15 ON l15.x = r15.x GROUP BY r15.x;
+}
+expect {
+    1||1
+    2||1
+}

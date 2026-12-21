@@ -132,7 +132,10 @@ pub(super) fn place_terms<'a>(
 /// correlated or not evaluated in the loops. It is the first place, in the
 /// order of emission, where a term that reads its result is evaluated. A
 /// subquery that the non-outer terms do not read runs in its first possible
-/// loop, so that the result list and other expressions can read it.
+/// loop, so that the result list and other expressions can read it. In a
+/// query with a RIGHT or FULL JOIN, only the terms place the subquery:
+/// [crate::translate::subquery::assign_select_subquery_eval_phases] moves the
+/// other subqueries that run once per row to the row body.
 ///
 /// The unmatched-rows pass of a RIGHT or FULL JOIN enters the row body at the
 /// right table's loop and skips the loops before it. A subquery that the ON
@@ -202,8 +205,13 @@ fn place_correlated_subquery(
         !read_by_non_outer_term || (has_right_or_full_join && places.is_empty()),
         first_loop,
     ) {
-        // A consumed term that is not a seek key, such as a term that is
-        // always true, reads nothing. Its subquery runs in its first loop.
+        // In such a query, assign_select_subquery_eval_phases gave a subquery
+        // that no term reads a phase in the row body. A consumed term that is
+        // not a seek key, such as a term that is always true, reads nothing.
+        turso_assert!(
+            !has_right_or_full_join || read_by_non_outer_term,
+            "a correlated subquery that no term reads runs in the row body of a RIGHT or FULL JOIN"
+        );
         places.push(SubqueryLoop {
             join_index,
             from_outer_join: false,
