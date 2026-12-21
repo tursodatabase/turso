@@ -276,8 +276,12 @@ impl<'a> Iterator for Lexer<'a> {
                         Some(self.mark(|l| l.eat_var()))
                     }
                 }
-                b'?' | b'$' => Some(self.mark(|l| l.eat_var())),
-                b'#' => {
+                // SQLite reserves # followed by a digit for internal register references.
+                b'#' if self
+                    .input
+                    .get(self.offset + 1)
+                    .is_some_and(u8::is_ascii_digit) =>
+                {
                     let start = self.offset;
                     self.eat(); // consume '#'
                     self.eat_while(is_identifier_continue);
@@ -286,6 +290,7 @@ impl<'a> Iterator for Lexer<'a> {
                         TokenType::TK_ILLEGAL,
                     )))
                 }
+                b'?' | b'$' | b'#' => Some(self.mark(|l| l.eat_var())),
                 b':' => {
                     // `:name` is a named parameter, and so is `:::name` (the
                     // name may start with a "::" pair, as in SQLite). Any other
@@ -851,11 +856,11 @@ impl<'a> Lexer<'a> {
     }
 
     /// Lex a parameter marker: `?` or `?NNN`, or a named parameter that
-    /// starts with `$`, `@` or `:`.
+    /// starts with `$`, `@`, `:` or `#`.
     fn eat_var(&mut self) -> Result<Token<'a>> {
         let start = self.offset;
         let tok = self.eat().unwrap();
-        debug_assert!(tok == b'?' || tok == b'$' || tok == b'@' || tok == b':');
+        debug_assert!(matches!(tok, b'?' | b'$' | b'@' | b':' | b'#'));
 
         match tok {
             b'?' => {
@@ -871,7 +876,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Lex the name of a named parameter. `start` is the offset of the
-    /// prefix byte (`$`, `@` or `:`), which the caller has already eaten.
+    /// prefix byte (`$`, `@`, `:` or `#`), which the caller has already eaten.
     fn eat_named_var(&mut self, start: usize) -> Result<Token<'a>> {
         // Same rule as SQLite's tokenizer (sqlite3GetToken, CC_VARALPHA):
         // the name is identifier bytes, and a "::" pair anywhere in it —
@@ -1239,6 +1244,7 @@ mod tests {
         let bad_inputs: Vec<&[u8]> = vec![
             b"$",
             b"$::",
+            b"#",
             b"@",
             b"::::a",
             b"$(",
