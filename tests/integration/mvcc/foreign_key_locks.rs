@@ -1178,6 +1178,73 @@ fn passive_checkpoint_between_the_commits_keeps_the_conflict() {
 }
 
 #[test]
+fn check_that_reads_a_parent_delete_that_fails_on_a_lock_fails_too() {
+    for check_in_transaction in [true, false] {
+        let db = parents_and_children("");
+        let parent_deleter = begin(&db);
+        connect(&db)
+            .execute("INSERT INTO child VALUES (20, 2, NULL)")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        // The DELETE gets its commit timestamp and stops before its checks.
+        parent_deleter.set_yield_injector(Some(FixedYieldInjector::new([
+            CommitYieldPoint::CommitValidation.point(),
+        ])));
+        let mut delete_commit = parent_deleter.prepare("COMMIT").unwrap();
+        assert!(matches!(delete_commit.step().unwrap(), StepResult::Yield));
+
+        // A check that begins now reads the DELETE before it is committed, so
+        // it finds child 20 without a parent row.
+        let checker = connect(&db);
+        if check_in_transaction {
+            checker.execute("BEGIN CONCURRENT").unwrap();
+        }
+        let mut check = checker
+            .prepare("SELECT id FROM child WHERE parent_id NOT IN (SELECT id FROM parent)")
+            .unwrap();
+        let mut found = Vec::new();
+        let stopped_at = loop {
+            match check.step().unwrap() {
+                StepResult::Row => {
+                    let row = check.row().unwrap();
+                    found.push(row.get_values().next().unwrap().as_int().unwrap());
+                }
+                other => break other,
+            }
+        };
+        assert_eq!(
+            found,
+            vec![20],
+            "check in transaction: {check_in_transaction}"
+        );
+
+        // The DELETE fails on the row lock of child 20, so the check read
+        // rows that were never committed.
+        assert_row_lock_conflict(step_until_done(&mut delete_commit));
+        drop(delete_commit);
+        parent_deleter.set_yield_injector(None);
+
+        // The transaction of the check cannot commit. A check that is its own
+        // statement waited for the DELETE before it could end.
+        let check_end = if check_in_transaction {
+            assert!(matches!(stopped_at, StepResult::Done));
+            drop(check);
+            checker.execute("COMMIT")
+        } else {
+            assert!(matches!(stopped_at, StepResult::Yield | StepResult::IO));
+            step_until_done(&mut check)
+        };
+        assert!(
+            matches!(check_end, Err(LimboError::CommitDependencyAborted)),
+            "check in transaction: {check_in_transaction}: {check_end:?}"
+        );
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
+}
+
+#[test]
 fn lock_of_a_committed_child_insert_stays_after_the_child_row_is_deleted() {
     let db = parents_and_children("");
     let parent_deleter = begin(&db);
@@ -1205,77 +1272,97 @@ fn lock_of_a_committed_child_insert_stays_after_the_child_row_is_deleted() {
     assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 0);
 }
 
-/// How [`commit_with_more_locks_than_one_step_moves`] ends the COMMIT.
+/// How [`commit_with_more_locks_than_one_step_moves_keeps_all_of_them`] ends
+/// the COMMIT.
 #[derive(Clone, Copy, Debug)]
 enum CommitEnd {
     Finish,
-    /// The statement is dropped after the transaction is committed, while
-    /// some of its locks still have its transaction id.
+    /// The statement is dropped at the first step that stops after the
+    /// transaction is committed.
     Drop,
 }
 
 #[test]
 fn commit_with_more_locks_than_one_step_moves_keeps_all_of_them() {
-    // COMMIT moves `MVCC_COMMIT_BATCH_SIZE` (1,024) locks to the commit
-    // timestamp in one step, the last ones first.
-    const LOCKS: i64 = 1_500;
+    // One step of COMMIT rewrites `MVCC_COMMIT_BATCH_SIZE` (1,024) rows, or it
+    // moves that many locks to the commit timestamp, the last ones first. It
+    // moves the locks after it has rewritten all rows.
+    //
+    // The number of child rows, and whether a child row also references its
+    // parent row by `code`, which takes a second lock.
+    let cases = [
+        // More rows than one step rewrites, so a dropped COMMIT stops before
+        // it moved a lock.
+        (1_500, false),
+        // Fewer rows than one step rewrites, and 1,200 locks, so a dropped
+        // COMMIT stops after it moved the last 1,024 locks.
+        (600, true),
+    ];
     const FIRST_PARENT: i64 = 3;
-    const LAST_PARENT: i64 = FIRST_PARENT + LOCKS - 1;
-    for commit_end in [CommitEnd::Finish, CommitEnd::Drop] {
-        let db = parents_and_children("");
-        let setup = connect(&db);
-        setup.execute("BEGIN CONCURRENT").unwrap();
-        for parent in FIRST_PARENT..=LAST_PARENT {
-            setup
-                .execute(format!(
-                    "INSERT INTO parent VALUES ({parent}, 'code {parent}', NULL)"
-                ))
-                .unwrap();
-        }
-        setup.execute("COMMIT").unwrap();
-
-        let deleter_of_first = begin(&db);
-        let deleter_of_last = begin(&db);
-        let child_writer = begin(&db);
-        for parent in FIRST_PARENT..=LAST_PARENT {
-            child_writer
-                .execute(format!(
-                    "INSERT INTO child VALUES ({}, {parent}, NULL)",
-                    parent + 100_000
-                ))
-                .unwrap();
-        }
-        let child_tx = child_writer.get_mv_tx().unwrap().0;
-        let mut commit = child_writer.prepare("COMMIT").unwrap();
-        match commit_end {
-            CommitEnd::Finish => step_until_done(&mut commit).unwrap(),
-            CommitEnd::Drop => {
-                step_commit_until_state(&mut commit, &db.get_mvcc_store(), child_tx, |state| {
-                    matches!(state, TransactionState::Committed(_))
-                });
+    for (children, references_code) in cases {
+        for commit_end in [CommitEnd::Finish, CommitEnd::Drop] {
+            let case = format!("{children} child rows, {commit_end:?}");
+            let last_parent = FIRST_PARENT + children - 1;
+            let db = parents_and_children("");
+            let setup = connect(&db);
+            setup.execute("BEGIN CONCURRENT").unwrap();
+            for parent in FIRST_PARENT..=last_parent {
+                setup
+                    .execute(format!(
+                        "INSERT INTO parent VALUES ({parent}, 'code {parent}', NULL)"
+                    ))
+                    .unwrap();
             }
-        }
-        drop(commit);
+            setup.execute("COMMIT").unwrap();
 
-        for (deleter, parent) in [
-            (deleter_of_first, FIRST_PARENT),
-            (deleter_of_last, LAST_PARENT),
-        ] {
-            deleter
-                .execute(format!("DELETE FROM parent WHERE id = {parent}"))
-                .unwrap();
-            let commit = deleter.execute("COMMIT");
-            assert!(
-                matches!(commit, Err(LimboError::RowLockConflict)),
-                "{commit_end:?}: the delete of parent {parent} must fail, got {commit:?}"
+            let deleter_of_first = begin(&db);
+            let deleter_of_last = begin(&db);
+            let child_writer = begin(&db);
+            for parent in FIRST_PARENT..=last_parent {
+                let parent_code = if references_code {
+                    format!("'code {parent}'")
+                } else {
+                    "NULL".to_string()
+                };
+                child_writer
+                    .execute(format!(
+                        "INSERT INTO child VALUES ({}, {parent}, {parent_code})",
+                        parent + 100_000
+                    ))
+                    .unwrap();
+            }
+            let child_tx = child_writer.get_mv_tx().unwrap().0;
+            let mut commit = child_writer.prepare("COMMIT").unwrap();
+            match commit_end {
+                CommitEnd::Finish => step_until_done(&mut commit).unwrap(),
+                CommitEnd::Drop => {
+                    step_commit_until_state(&mut commit, &db.get_mvcc_store(), child_tx, |state| {
+                        matches!(state, TransactionState::Committed(_))
+                    });
+                }
+            }
+            drop(commit);
+
+            for (deleter, parent) in [
+                (deleter_of_first, FIRST_PARENT),
+                (deleter_of_last, last_parent),
+            ] {
+                deleter
+                    .execute(format!("DELETE FROM parent WHERE id = {parent}"))
+                    .unwrap();
+                let commit = deleter.execute("COMMIT");
+                assert!(
+                    matches!(commit, Err(LimboError::RowLockConflict)),
+                    "{case}: the delete of parent {parent} must fail, got {commit:?}"
+                );
+            }
+            assert_eq!(orphans(&db), Vec::<i64>::new(), "{case}");
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM child WHERE id > 100000"),
+                children,
+                "{case}"
             );
         }
-        assert_eq!(orphans(&db), Vec::<i64>::new(), "{commit_end:?}");
-        assert_eq!(
-            count(&db, "SELECT count(*) FROM child WHERE id > 100000"),
-            LOCKS,
-            "{commit_end:?}"
-        );
     }
 }
 
