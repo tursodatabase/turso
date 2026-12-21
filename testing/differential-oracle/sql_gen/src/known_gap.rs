@@ -533,10 +533,12 @@ pub enum KnownGap {
     /// of a STRICT column (`OP_TypeCheck`) or the conversion of a new INTEGER
     /// PRIMARY KEY value (`OP_MustBeInt`) either. So when one of them fails
     /// after the statement wrote a row, SQLite keeps that row. The check of
-    /// an immediate foreign key counts and hides the gap, so the scripts
-    /// below use deferred keys. Turso opens a statement journal for foreign
-    /// keys, RETURNING and DO UPDATE, and undoes the row. With `PRAGMA
-    /// foreign_keys=ON; CREATE TABLE p (id INTEGER PRIMARY KEY);`:
+    /// an immediate foreign key counts and hides the gap, except for the
+    /// CASCADE and SET NULL actions of a key (see
+    /// [`KnownGap::KeyActionMissesCountedChildInSqlite`]), so the
+    /// scripts below use deferred keys. Turso opens a statement journal for
+    /// foreign keys, RETURNING and DO UPDATE, and undoes the row. With
+    /// `PRAGMA foreign_keys=ON; CREATE TABLE p (id INTEGER PRIMARY KEY);`:
     ///
     /// - A later row: `CREATE TABLE t (b INTEGER, c INTEGER REFERENCES p
     ///   DEFERRABLE INITIALLY DEFERRED) STRICT; BEGIN; INSERT INTO t VALUES
@@ -591,6 +593,34 @@ pub enum KnownGap {
     /// ... SELECT now; a generator for one must keep the same rule. Delete
     /// the gap when the bundled SQLite is 3.55 or later.
     DatatypeErrorKeepsEarlierRowsInBundledSqlite,
+    /// #14053: SQLite up to 3.54, and Turso, which copies 3.54. A CASCADE or
+    /// SET NULL action, ON DELETE or ON UPDATE, finds the child rows with
+    /// `child_col = OLD.parent_col`, where OLD has no affinity. The count of
+    /// violations at the end of the statement compares `parent_col =
+    /// child_col` with the affinities of both columns combined, which is
+    /// numeric when either column has a numeric affinity (INTEGER, REAL or
+    /// NUMERIC). When the parent column has a numeric affinity and the
+    /// child column does not, the action can leave a child row that the
+    /// count finds, so the statement fails in both engines. SQLite opens no
+    /// statement journal for these actions, so in an open transaction it
+    /// keeps the writes of the failed statement, and Turso undoes them.
+    /// `CREATE TABLE p (a INTEGER UNIQUE); CREATE TABLE c (x TEXT REFERENCES
+    /// p(a) ON DELETE CASCADE); INSERT INTO p VALUES (2); INSERT INTO c
+    /// VALUES (' 2'); PRAGMA foreign_keys=ON; BEGIN; DELETE FROM p;` fails
+    /// in both engines, and then `p` has no row in SQLite 3.50.2 and 3.54,
+    /// and keeps `2` in Turso. A parent key that is the rowid does not show
+    /// it, because `OLD.rowid` has INTEGER affinity. SQLite 3.55 (check-in
+    /// feb6d3a3016d) compares with the affinity of the parent column in the
+    /// count and in every action, so the action deletes the child row and
+    /// the DELETE passes; #14053 is to copy that rule in Turso.
+    ///
+    /// Avoided by giving each child column of a key with a CASCADE or SET
+    /// NULL action the type of its parent column, when the parent key is not
+    /// the rowid, the parent column has a numeric affinity and the child
+    /// column does not. A key of `FkShape::CrossType` keeps its child types,
+    /// and its CASCADE and SET NULL actions become NO ACTION instead. Delete
+    /// the gap when #14053 is fixed and the fuzzer's SQLite is 3.55 or later.
+    KeyActionMissesCountedChildInSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
     /// SQLite accepts any order. For example, after `CREATE TABLE p (a, b,
@@ -665,6 +695,7 @@ impl KnownGap {
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
             | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
             | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
+            | KnownGap::KeyActionMissesCountedChildInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt
@@ -713,6 +744,7 @@ impl KnownGap {
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
             | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
             | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
+            | KnownGap::KeyActionMissesCountedChildInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,

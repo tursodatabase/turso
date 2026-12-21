@@ -1396,6 +1396,56 @@ fn no_self_reference_to_a_non_rowid_key_has_other_child_types_while_the_gap_is_a
 }
 
 #[test]
+fn no_cascade_or_set_null_key_has_a_non_numeric_child_of_a_numeric_parent_while_the_gap_is_avoided()
+{
+    // `amount` is a numeric key that is not the rowid.
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "parent",
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new("amount", DataType::Integer).unique(),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::KeyActionMissesCountedChildInSqlite;
+    let mismatched = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.create_table_config.foreign_key_probability = 1.0;
+        policy.foreign_key_config.column_constraint_probability = 1.0;
+        policy.foreign_key_config.self_reference_probability = 0.0;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_table);
+        let finds_by_old_key = |action: Option<FkAction>| {
+            matches!(action, Some(FkAction::Cascade | FkAction::SetNull))
+        };
+        let mismatched = created_tables(&statements)
+            .flat_map(|create| &create.columns)
+            .filter(|column| {
+                column.references.as_ref().is_some_and(|references| {
+                    references.parent_table == "parent"
+                        && references.parent_columns == ["amount"]
+                        && (finds_by_old_key(references.on_delete)
+                            || finds_by_old_key(references.on_update))
+                }) && matches!(
+                    column.data_type,
+                    DataType::Text | DataType::Blob | DataType::Any
+                )
+            })
+            .count();
+        (mismatched, count)
+    };
+    let (mismatched_keys, count) = mismatched(AvoidedGaps::all());
+    assert_eq!(mismatched_keys, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(mismatched(all_but_gap).0 > 0);
+}
+
+#[test]
 fn no_foreign_key_references_a_repeated_column_while_the_gap_is_avoided() {
     // The only key of `p` is a unique index that lists `c` twice.
     let schema = SchemaBuilder::new()

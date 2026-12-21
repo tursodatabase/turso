@@ -395,7 +395,12 @@ pub(super) fn generate_foreign_key<C: Capabilities>(
 /// `options`, which then hold the declared actions. While the policy avoids
 /// [`KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite`],
 /// a key to the table's own key, unless that key is the rowid, has child
-/// columns of the parent types.
+/// columns of the parent types. While it avoids
+/// [`KnownGap::KeyActionMissesCountedChildInSqlite`], a key with a
+/// CASCADE or SET NULL action, unless its parent key is the rowid, gives a
+/// child column the parent type when only the parent type has a numeric
+/// affinity. A key of `FkShape::CrossType` keeps its child types, and its
+/// CASCADE and SET NULL actions become NO ACTION instead.
 pub(super) fn declare_foreign_key<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -412,6 +417,12 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
         || options.on_update == Some(FkAction::SetDefault);
     let own_key_gap = KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite;
     let keeps_parent_types = policy.avoids(own_key_gap) && table.owns(parent) && !parent.is_rowid();
+    let action_gap = KnownGap::KeyActionMissesCountedChildInSqlite;
+    let keeps_numeric_parent_types = policy.avoids(action_gap)
+        && !parent.is_rowid()
+        && (finds_children_by_old_key(options.on_delete)
+            || finds_children_by_old_key(options.on_update));
+    let mut drops_old_key_actions = false;
     let mut child_columns = Vec::with_capacity(parent.columns.len());
     for (parent_column, parent_type) in &parent.columns {
         let (data_type, type_name) = if options.cross_type {
@@ -435,6 +446,17 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
         let data_type = if keeps_parent_types && data_type != *parent_type {
             ctx.record_avoided_gap(own_key_gap);
             *parent_type
+        } else if keeps_numeric_parent_types
+            && has_numeric_affinity(*parent_type)
+            && !has_numeric_affinity(data_type)
+        {
+            ctx.record_avoided_gap(action_gap);
+            if options.cross_type {
+                drops_old_key_actions = true;
+                data_type
+            } else {
+                *parent_type
+            }
         } else {
             data_type
         };
@@ -465,6 +487,13 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
             references: None,
         });
         child_columns.push(name);
+    }
+    if drops_old_key_actions {
+        for action in [&mut options.on_delete, &mut options.on_update] {
+            if finds_children_by_old_key(*action) {
+                *action = Some(FkAction::NoAction);
+            }
+        }
     }
 
     let parent_columns = if parent.is_primary_key
@@ -798,6 +827,33 @@ fn changes_children(action: Option<FkAction>) -> bool {
     match action {
         Some(FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault) => true,
         Some(FkAction::NoAction | FkAction::Restrict) | None => false,
+    }
+}
+
+/// Whether SQLite opens no statement journal for a foreign key action and
+/// finds the child rows of the action by the old parent key (see
+/// [`KnownGap::KeyActionMissesCountedChildInSqlite`]): CASCADE and
+/// SET NULL. SET DEFAULT counts as a check that can end the statement.
+fn finds_children_by_old_key(action: Option<FkAction>) -> bool {
+    match action {
+        Some(FkAction::Cascade | FkAction::SetNull) => true,
+        Some(FkAction::SetDefault | FkAction::NoAction | FkAction::Restrict) | None => false,
+    }
+}
+
+/// Whether SQLite gives a column declared with the type name of `data_type`
+/// a numeric affinity (INTEGER, REAL or NUMERIC), by its rules for type
+/// names: a name with INT, REAL, FLOA or DOUB, or one with no CHAR, CLOB,
+/// TEXT or BLOB, such as NULL or BOOLEAN. A column with no type name has no
+/// affinity.
+fn has_numeric_affinity(data_type: DataType) -> bool {
+    match data_type {
+        DataType::Integer
+        | DataType::Real
+        | DataType::Numeric
+        | DataType::Null
+        | DataType::Boolean => true,
+        DataType::Text | DataType::Blob | DataType::Any => false,
     }
 }
 
@@ -2260,5 +2316,62 @@ mod tests {
             let immediate = schema(strict, key, false);
             assert!(parent_inserts(&immediate, AvoidedGaps::all()) > 0, "{key}");
         }
+    }
+
+    #[test]
+    fn cross_type_keys_keep_their_types_and_drop_cascade_while_the_action_gap_is_avoided() {
+        // `amount` is a numeric key that is not the rowid. Every drawn action
+        // is CASCADE, and only `FkShape::CrossType` gives a child another
+        // type.
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "parent",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("amount", DataType::Integer).unique(),
+                ],
+            ))
+            .build();
+        let mut policy = Policy::default().with_foreign_keys();
+        policy.create_table_config.foreign_key_probability = 1.0;
+        let config = &mut policy.foreign_key_config;
+        config.column_constraint_probability = 1.0;
+        config.self_reference_probability = 0.0;
+        config.cross_type_probability = 0.0;
+        config.omit_action_probability = 0.0;
+        config.restrict_cascade_pair_probability = 0.0;
+        config.action_weights = crate::policy::FkActionWeights {
+            no_action: 0,
+            restrict: 0,
+            set_null: 0,
+            set_default: 0,
+            cascade: 1,
+        };
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+        let (mut text_children, mut cascading_text_children) = (0, 0);
+        for seed in 0..300 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Ok(Stmt::CreateTable(create)) = generate_create_table(&generator, &mut ctx) else {
+                continue;
+            };
+            for column in &create.columns {
+                let Some(references) = &column.references else {
+                    continue;
+                };
+                if references.parent_table == "parent"
+                    && references.parent_columns == ["amount"]
+                    && column.data_type == DataType::Text
+                {
+                    text_children += 1;
+                    if references.on_delete == Some(FkAction::Cascade)
+                        || references.on_update == Some(FkAction::Cascade)
+                    {
+                        cascading_text_children += 1;
+                    }
+                }
+            }
+        }
+        assert!(text_children > 0);
+        assert_eq!(cascading_text_children, 0);
     }
 }
