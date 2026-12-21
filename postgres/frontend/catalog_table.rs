@@ -61,7 +61,8 @@ use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy,
-    PgPublication, PgPublicationNamespace, PgSequence, PgType, RowObject, RowSink,
+    PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgType, RowObject,
+    RowSink,
 };
 
 use crate::casts::CastType;
@@ -87,7 +88,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 15]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 16]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -163,6 +164,8 @@ static CATALOG_TABLES: LazyLock<[Catalog; 15]> = LazyLock::new(|| {
         // pg_operator for anynonarray || text, which casts the operand to
         // text with its output function, replaces this.
         Catalog::of::<PgPublicationNamespace>(),
+        // No statement writes it yet: CREATE PUBLICATION is not supported.
+        Catalog::of::<PgPublicationRel>(),
     ]
 });
 
