@@ -908,6 +908,25 @@ fn renaming_a_column_updates_the_foreign_keys_of_that_table_only(db: TempDatabas
     assert!(conn.execute("INSERT INTO app.c VALUES (2)").is_err());
 }
 
+/// A later ALTER TABLE of the child table stores the child's text again. That text names the
+/// new column, so the next open finds the column that the foreign key references.
+#[test]
+fn renaming_a_referenced_column_survives_an_alter_of_the_child() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (a int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (x int REFERENCES p (a))")
+        .unwrap();
+    conn.execute("ALTER TABLE p RENAME COLUMN a TO b").unwrap();
+    conn.execute("ALTER TABLE c ADD COLUMN y int").unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (1, 0)").unwrap();
+}
+
 #[turso_macros::test]
 fn renaming_a_table_updates_the_foreign_keys_of_other_schemas(db: TempDatabase) {
     let conn = db.connect_postgres();

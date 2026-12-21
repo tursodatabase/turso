@@ -17339,6 +17339,12 @@ pub(super) fn op_alter_column(
     };
 
     let dialect = conn.dialect();
+    let stored_table_name = crate::namespace::mangle_name(*namespace, &normalized_table_name);
+    let stored_rename = crate::dialect::TableChange::RenameColumn {
+        table: &stored_table_name,
+        from: &old_column_name,
+        to: &new_name,
+    };
     conn.with_database_schema_mut(*db, |schema| -> Result<()> {
         schema.alter_table(
             *namespace,
@@ -17370,17 +17376,7 @@ pub(super) fn op_alter_column(
                 }
                 match &new_column {
                     None => {
-                        btree.rewrite_dialect_sql(
-                            dialect.as_ref(),
-                            &crate::dialect::TableChange::RenameColumn {
-                                table: &crate::namespace::mangle_name(
-                                    *namespace,
-                                    &normalized_table_name,
-                                ),
-                                from: &old_column_name,
-                                to: &new_name,
-                            },
-                        )?;
+                        btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
                         btree.columns_mut()[*column_index]
                             .name
                             .clone_from(&new_name);
@@ -17566,6 +17562,11 @@ pub(super) fn op_alter_column(
                             pc.clone_from(&new_name);
                         }
                     }
+                }
+                // The schema row of the child names the new column, so its text in memory
+                // does too.
+                if *rename {
+                    child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
                 }
             }
         }
