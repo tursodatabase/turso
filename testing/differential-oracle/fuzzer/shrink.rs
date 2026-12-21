@@ -384,7 +384,6 @@ fn expr_children(e: &mut Expr) -> Vec<&mut Expr> {
         }
         Expr::Parenthesized(exprs) => exprs.iter_mut().map(|a| &mut **a).collect(),
         Expr::Raise(_, Some(expr)) => vec![expr],
-        Expr::Array { elements } => elements.iter_mut().map(|a| &mut **a).collect(),
         _ => vec![],
     }
 }

@@ -1026,9 +1026,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
                 f(escape);
             }
         }
-        Expr::Parenthesized(exprs) | Expr::Array { elements: exprs } => {
-            exprs.iter().for_each(|expr| f(expr))
-        }
+        Expr::Parenthesized(exprs) => exprs.iter().for_each(|expr| f(expr)),
         Expr::Raise(_, message) => {
             if let Some(message) = message {
                 f(message);

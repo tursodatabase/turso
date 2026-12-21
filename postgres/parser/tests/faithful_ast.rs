@@ -349,9 +349,7 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
             "<>",
             true,
             id("a"),
-            Expr::Array {
-                elements: vec![Box::new(num("1")), Box::new(num("2"))]
-            }
+            unresolved(Unresolved::Array(vec![num("1"), num("2")]))
         )
     );
     assert_eq!(
@@ -836,24 +834,16 @@ fn a_row_constructor_is_a_row_of_any_length() {
 fn arrays_subscripts_and_slices_are_their_nodes() {
     assert_eq!(
         expr("ARRAY[1, a]"),
-        Expr::Array {
-            elements: vec![Box::new(num("1")), Box::new(id("a"))],
-        }
+        unresolved(Unresolved::Array(vec![num("1"), id("a")]))
     );
-    assert_eq!(expr("ARRAY[]"), Expr::Array { elements: vec![] });
+    assert_eq!(expr("ARRAY[]"), unresolved(Unresolved::Array(vec![])));
     // The typer reads the inner brackets as arrays too.
     assert_eq!(
         expr("ARRAY[[1], [2]]"),
-        Expr::Array {
-            elements: vec![
-                Box::new(Expr::Array {
-                    elements: vec![Box::new(num("1"))]
-                }),
-                Box::new(Expr::Array {
-                    elements: vec![Box::new(num("2"))]
-                }),
-            ],
-        }
+        unresolved(Unresolved::Array(vec![
+            unresolved(Unresolved::Array(vec![num("1")])),
+            unresolved(Unresolved::Array(vec![num("2")])),
+        ]))
     );
     let item = |upper: Expr| ast::SubscriptIndex {
         lower: None,
@@ -908,9 +898,7 @@ fn arrays_subscripts_and_slices_are_their_nodes() {
     assert_eq!(
         expr("(ARRAY[1, 2])[1]"),
         subscript(
-            Expr::Array {
-                elements: vec![Box::new(num("1")), Box::new(num("2"))],
-            },
+            unresolved(Unresolved::Array(vec![num("1"), num("2")])),
             vec![item(num("1"))]
         )
     );

@@ -589,7 +589,6 @@ fn validate_check_types_in_expr(
         | ast::Expr::Like { .. }
         | ast::Expr::InSelect { .. }
         | ast::Expr::InTable { .. }
-        | ast::Expr::Array { .. }
         | ast::Expr::MergedColumn(_) => {}
         // Leaves, and subqueries, which a CHECK constraint cannot contain
         ast::Expr::Id(_)

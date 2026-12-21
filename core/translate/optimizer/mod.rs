@@ -4524,9 +4524,6 @@ impl Optimizable for ast::Expr {
             Expr::Register { .. } => false, // Register values can be null
             Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => false,
-            Expr::Array { .. } => {
-                unreachable!("only a typed dialect writes Array, and its typer replaces it")
-            }
         }
     }
     /// Returns true if the expression is a constant i.e. does not depend on columns and can be evaluated only once during the execution
@@ -4646,9 +4643,6 @@ impl Optimizable for ast::Expr {
             Expr::Parameter(_) => true,
             Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => true,
-            Expr::Array { .. } => {
-                unreachable!("only a typed dialect writes Array, and its typer replaces it")
-            }
         }
     }
     /// Returns true if the expression is a constant expression that, when evaluated as a condition, is always true or false

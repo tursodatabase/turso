@@ -155,9 +155,6 @@ impl ParseState<'_> {
                 self.transform_type_cast(*expr, &type_name)
             }
             Expr::Collate(arg, collname) => self.transform_collate_clause(*arg, &collname),
-            Expr::Array { elements } => {
-                self.transform_array_expr(elements, INVALID_OID, INVALID_OID, -1)
-            }
             other => {
                 let name: &'static str = (&other).into();
                 Err(Report::unsupported(format!("the expression {name} is not supported")).into())
@@ -214,6 +211,9 @@ impl ParseState<'_> {
                 start,
                 end,
             } => self.transform_a_expr_between(&lhs, not, true, &start, &end),
+            Unresolved::Array(elements) => {
+                self.transform_array_expr(elements, INVALID_OID, INVALID_OID, -1)
+            }
             Unresolved::Row(args) => {
                 if args.len() > MAX_TUPLE_ATTRIBUTE_NUMBER {
                     return Err(Report::new(
@@ -821,11 +821,9 @@ impl ParseState<'_> {
 
     /// Port of `transformArrayExpr`. With `array_type`, the array is cast to that type, and
     /// each element is cast to `element_type`. A nested `ARRAY[]` gets the same types.
-    // The AST holds the elements of an array in this form.
-    #[allow(clippy::vec_box)]
     fn transform_array_expr(
         &mut self,
-        elements: Vec<Box<Expr>>,
+        elements: Vec<Expr>,
         array_type: Oid,
         element_type: Oid,
         typmod: i32,
@@ -833,9 +831,9 @@ impl ParseState<'_> {
         let (mut array_type, mut element_type) = (array_type, element_type);
         let mut multidims = false;
         let mut newelems = Vec::with_capacity(elements.len());
-        for e in elements {
-            let newe = match *e {
-                Expr::Array { elements } => {
+        for mut e in elements {
+            let newe = match take_array_elements(&mut e) {
+                Some(elements) => {
                     let newe =
                         self.transform_array_expr(elements, array_type, element_type, typmod)?;
                     assert!(
@@ -845,7 +843,8 @@ impl ParseState<'_> {
                     multidims = true;
                     newe
                 }
-                newe => {
+                None => {
+                    let newe = e;
                     // int2vector and oidvector are arrays that are used as scalars.
                     if !multidims {
                         let newetype = self.expr_type(&newe)?;
@@ -989,12 +988,12 @@ impl ParseState<'_> {
     }
 
     /// Port of `transformTypeCast`. `arg` is typed, or is an `ARRAY[]` with typed elements.
-    fn transform_type_cast(&mut self, arg: Expr, type_name: &ast::Type) -> Result<Expr> {
+    fn transform_type_cast(&mut self, mut arg: Expr, type_name: &ast::Type) -> Result<Expr> {
         let (target_type, target_typmod) = self.typename_type_id_and_mod(type_name)?;
         // A cast `ARRAY[]` takes the cast's element type, not the common type. Needed for
         // untyped constants and for an empty array: `ARRAY['1']::int4[]`, `ARRAY[]::int4[]`.
-        let expr = match arg {
-            Expr::Array { elements } => {
+        let expr = match take_array_elements(&mut arg) {
+            Some(elements) => {
                 let (target_base_type, target_base_typmod) =
                     get_base_type_and_typmod(self, target_type, target_typmod)?;
                 let element_type = get_element_type(self, target_base_type)?;
@@ -1009,7 +1008,7 @@ impl ParseState<'_> {
                     self.transform_array_expr(elements, INVALID_OID, INVALID_OID, -1)?
                 }
             }
-            arg => arg,
+            None => arg,
         };
         let input_type = self.expr_type(&expr)?;
         match self.coerce_to_target_type(
@@ -1277,5 +1276,17 @@ fn can_drop_arm(expr: &Expr) -> bool {
             can_drop_arm(arg)
         }
         _ => false,
+    }
+}
+
+/// Takes the elements out of `ARRAY[...]` and leaves an empty array. `None` for another
+/// expression, which stays as it is.
+fn take_array_elements(expr: &mut Expr) -> Option<Vec<Expr>> {
+    match expr {
+        Expr::Unresolved(node) => match &mut **node {
+            Unresolved::Array(elements) => Some(std::mem::take(elements)),
+            _ => None,
+        },
+        _ => None,
     }
 }

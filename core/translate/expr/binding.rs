@@ -1133,7 +1133,7 @@ fn bind_and_type(
             }
         }
     } else if let (WalkControl::Continue, Expr::Cast { expr: arg, .. }) = (&control, &mut *expr) {
-        if let Expr::Array { elements } = &mut **arg {
+        if let Some(elements) = array_literal_elements(arg) {
             // PostgreSQL types `ARRAY[]::int4[]` with the cast's type, so the typer types the
             // array with the cast and only the elements are bound here.
             bind_array_elements(binding, elements, scope, resolver, typing)?;
@@ -1522,20 +1522,30 @@ fn read_columns_of_argument(
 /// cast's type. A nested ARRAY stays untyped too. Example: `ARRAY[[1], [2]]::int8[]`.
 fn bind_array_elements(
     binding: &mut NameBinding<'_, '_, '_>,
-    elements: &mut [Box<Expr>],
+    elements: &mut [Expr],
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
     typing: &StatementTypingState,
 ) -> Result<()> {
     for element in elements {
-        match &mut **element {
-            Expr::Array { elements } => {
-                bind_array_elements(binding, elements, scope, resolver, typing)?
-            }
-            element => bind_and_type(binding, element, scope, resolver, typing)?,
+        if let Some(elements) = array_literal_elements(element) {
+            bind_array_elements(binding, elements, scope, resolver, typing)?
+        } else {
+            bind_and_type(binding, element, scope, resolver, typing)?
         }
     }
     Ok(())
+}
+
+/// The elements of `ARRAY[...]`, or `None` for another expression.
+fn array_literal_elements(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
+    match expr {
+        Expr::Unresolved(node) => match &mut **node {
+            ast::Unresolved::Array(elements) => Some(elements),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Binds and types a function call: the arguments first, then the typer chooses the function from

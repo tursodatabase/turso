@@ -821,9 +821,6 @@ fn translate_leaf_condition_expr(
         ast::Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
-        ast::Expr::Array { .. } => {
-            unreachable!("only a typed dialect writes Array, and its typer replaces it")
-        }
     }
     Ok(())
 }

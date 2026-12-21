@@ -723,11 +723,6 @@ pub enum Expr {
     },
     /// `DEFAULT` keyword in INSERT VALUES
     Default,
-    /// `ARRAY[expr, ...]` array literal
-    Array {
-        /// elements of the array
-        elements: Vec<Box<Expr>>,
-    },
     /// Syntax that a typed dialect resolves from types. Binding replaces it with [Expr::Typed].
     /// Example: PostgreSQL's `a + b` chooses its operator from the types of `a` and `b`.
     Unresolved(Box<Unresolved>),

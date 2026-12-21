@@ -1101,12 +1101,6 @@ impl WriteSql for Expr {
                 }
             },
             Self::Default => s.keyword("DEFAULT"),
-            Self::Array { elements } => {
-                s.text("ARRAY")?;
-                s.punct("[")?;
-                comma(elements, s, context)?;
-                s.punct("]")
-            }
         }
     }
 }
@@ -2758,6 +2752,12 @@ impl WriteSql for crate::Unresolved {
                 s.punct("(")?;
                 comma(args, s, context)?;
                 s.punct(")")
+            }
+            Unresolved::Array(elements) => {
+                s.text("ARRAY")?;
+                s.punct("[")?;
+                comma(elements, s, context)?;
+                s.punct("]")
             }
             Unresolved::BitString(text) => {
                 let (prefix, digits) = text.split_at(text.len().min(1));

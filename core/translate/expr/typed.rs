@@ -28,7 +28,6 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
         | ast::Expr::Parameter(_)
-        | ast::Expr::Array { .. }
         | ast::Expr::InTable { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parenthesized(_)

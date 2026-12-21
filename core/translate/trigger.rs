@@ -452,8 +452,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Unary(..)
                 | ast::Expr::Parameter(..)
                 | ast::Expr::SubqueryResult { .. }
-                | ast::Expr::Default
-                | ast::Expr::Array { .. } => {}
+                | ast::Expr::Default => {}
             }
             Ok(WalkControl::Continue)
         })?;

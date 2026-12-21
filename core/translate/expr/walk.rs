@@ -184,11 +184,6 @@ macro_rules! define_walk_expr {
                             ast::Expr::Unary(_, expr) => {
                                 stack.push(WalkItem::Expr(expr));
                             }
-                            ast::Expr::Array { elements } => {
-                                for element in elements.$iter().rev() {
-                                    stack.push(WalkItem::Expr(element));
-                                }
-                            }
                             ast::Expr::Id(_)
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
@@ -421,11 +416,6 @@ pub(super) fn for_each_child_mut(
         ast::Expr::Raise(_, expr) => {
             if let Some(raise_expr) = expr {
                 visit(raise_expr)?;
-            }
-        }
-        ast::Expr::Array { elements } => {
-            for element in elements.iter_mut() {
-                visit(element)?;
             }
         }
         ast::Expr::Id(_)

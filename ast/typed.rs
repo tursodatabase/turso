@@ -378,6 +378,8 @@ pub enum Unresolved {
     },
     /// `ROW(args)` or `(a, b)`.
     Row(Vec<Expr>),
+    /// `ARRAY[a, b]`. In `ARRAY[[1, 2], [3, 4]]` each inner array is an element.
+    Array(Vec<Expr>),
     /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`.
     BitString(String),
     /// `CURRENT_DATE` and the other keyword functions.
@@ -1371,7 +1373,8 @@ impl Unresolved {
             Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg),
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
-            | Unresolved::Row(args) => args.iter().for_each(visit),
+            | Unresolved::Row(args)
+            | Unresolved::Array(args) => args.iter().for_each(visit),
             Unresolved::BetweenSymmetric {
                 lhs, start, end, ..
             } => {
@@ -1416,7 +1419,8 @@ impl Unresolved {
             Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
-            | Unresolved::Row(args) => {
+            | Unresolved::Row(args)
+            | Unresolved::Array(args) => {
                 for arg in args {
                     visit(arg)?;
                 }
@@ -1474,7 +1478,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 13, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 14, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1544,6 +1548,7 @@ mod tests {
                 3,
             ),
             (Unresolved::Row(vec![m(1), m(2)]), 2),
+            (Unresolved::Array(vec![m(1), m(2)]), 2),
             (Unresolved::BitString("b0101".into()), 0),
             (
                 Unresolved::SqlValueFunction {
@@ -1588,6 +1593,7 @@ mod tests {
             Unresolved::MinMax { .. } => "MinMax",
             Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
             Unresolved::Row(_) => "Row",
+            Unresolved::Array(_) => "Array",
             Unresolved::BitString(_) => "BitString",
             Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
             Unresolved::Subscript { .. } => "Subscript",

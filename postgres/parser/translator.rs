@@ -3897,9 +3897,9 @@ impl PostgreSQLTranslator {
         let elements = array_expr
             .elements
             .iter()
-            .map(|element| self.translate_expr(element).map(Box::new))
+            .map(|element| self.translate_expr(element))
             .collect::<Result<_, _>>()?;
-        Ok(ast::Expr::Array { elements })
+        Ok(unresolved(ast::Unresolved::Array(elements)))
     }
 
     /// Translates subscripts and slices: `a[1]`, `a[1:2]`, `a[1][2]`.

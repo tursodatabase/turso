@@ -175,8 +175,5 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             SubqueryType::RowValue { num_regs, .. } => *num_regs,
         },
         Expr::Default => 1,
-        Expr::Array { .. } => {
-            unreachable!("only a typed dialect writes Array, and its typer replaces it")
-        }
     })
 }
