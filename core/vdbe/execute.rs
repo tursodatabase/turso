@@ -4665,6 +4665,7 @@ fn begin_mvcc_tx(
                 expected_schema_generation,
                 checkpoint_read_guard,
                 connection.portable_logical_changes_enabled(),
+                connection.foreign_keys_off_epoch(),
             ),
         TransactionMode::Write => mv_store.begin_exclusive_tx_with_checkpoint_read_guard(
             pager.clone(),
@@ -15191,6 +15192,7 @@ pub(super) fn op_sequence_begin_inner_tx(
         None,
         CheckpointReadLockState::NotHeld,
         conn.portable_logical_changes_enabled(),
+        conn.foreign_keys_off_epoch(),
     )?;
     conn.set_mv_tx_for_db(
         *db,

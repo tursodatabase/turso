@@ -202,6 +202,8 @@ The same applies when only one of the two uses `BEGIN CONCURRENT`, and to `ON DE
 
 No transaction waits for another one. So a transaction that deletes a parent row can fail again and again while other transactions insert child rows of that row and commit.
 
+Row locks apply only to connections that enforce foreign keys. A transaction that ran with `PRAGMA foreign_keys = OFF` takes no row lock, and it does not conflict with the row locks of other transactions. So it can delete a parent row while another transaction inserts a child row of it. The child row then has no parent row, as when the delete runs after the insert.
+
 If a statement fails with a write-write conflict, the transaction is rolled back. Do not run the next statements. Each one would run and commit as a separate transaction, without the statements before it. Retry the whole transaction.
 
 If a statement other than `COMMIT` fails with a row lock conflict, only that statement is rolled back, and the transaction stays open. Roll the transaction back, or roll back to a savepoint, and retry. If `COMMIT` fails with a row lock conflict, the transaction is rolled back.

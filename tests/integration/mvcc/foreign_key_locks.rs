@@ -717,3 +717,66 @@ fn child_insert_does_not_fail_while_a_parent_update_that_keeps_the_key_is_open()
     parent_updater.execute("COMMIT").unwrap();
     assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 1);
 }
+
+#[test]
+fn transaction_without_foreign_keys_does_not_conflict_with_a_row_lock() {
+    let db = parents_and_children("");
+    let parent_deleter = connect(&db);
+    parent_deleter.set_foreign_keys_enabled(false);
+    parent_deleter.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(snapshot_parents(&parent_deleter), 2);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    parent_deleter.execute("COMMIT").unwrap();
+
+    // The connection of the DELETE enforces no foreign key, so child 20 has
+    // no parent, as when the DELETE runs after the INSERT.
+    assert_eq!(orphans(&db), vec![20]);
+}
+
+#[test]
+fn foreign_keys_that_were_on_in_a_transaction_keep_its_row_lock_check() {
+    for foreign_keys_at_begin in [true, false] {
+        let db = parents_and_children("");
+        let parent_deleter = connect(&db);
+        parent_deleter.set_foreign_keys_enabled(foreign_keys_at_begin);
+        parent_deleter.execute("BEGIN CONCURRENT").unwrap();
+        assert_eq!(snapshot_parents(&parent_deleter), 2);
+        connect(&db)
+            .execute("INSERT INTO child VALUES (20, 2, NULL)")
+            .unwrap();
+
+        // The DELETE runs with foreign keys on. Its check does not see child
+        // 20, so only the row lock of child 20 can stop it.
+        parent_deleter.set_foreign_keys_enabled(true);
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        parent_deleter.set_foreign_keys_enabled(false);
+
+        assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+        assert_eq!(
+            orphans(&db),
+            Vec::<i64>::new(),
+            "foreign keys at begin: {foreign_keys_at_begin}"
+        );
+    }
+}
+
+/// Reads the parent rows in the open transaction of `conn`, which takes its
+/// snapshot if it has none. Returns their number.
+fn snapshot_parents(conn: &Arc<Connection>) -> i64 {
+    let mut stmt = conn.prepare("SELECT count(*) FROM parent").unwrap();
+    let mut parents = None;
+    stmt.run_with_row_callback(|row| {
+        parents = row.get_values().next().unwrap().as_int();
+        Ok(())
+    })
+    .unwrap();
+    parents.unwrap()
+}

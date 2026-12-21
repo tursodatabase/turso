@@ -1353,6 +1353,11 @@ pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
+    /// [`Connection::foreign_keys_off_epoch`] of the connection when this
+    /// transaction began: `Some` if foreign keys were off. The commit compares
+    /// it with the value at that time. When the two are equal, no statement of
+    /// the transaction enforced foreign keys.
+    foreign_keys_off_epoch: Option<u64>,
     /// The write counter and the abort flag. The cursors of the transaction keep a clone.
     shared: Arc<TxSharedState>,
 }
@@ -1388,6 +1393,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         header: DatabaseHeader,
         read_mark: WalPos,
         portable_logical_changes: bool,
+        foreign_keys_off_epoch: Option<u64>,
     ) -> Transaction<A> {
         Transaction {
             state: TransactionState::Active.into(),
@@ -1395,6 +1401,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             begin_ts,
             read_mark,
             portable_logical_changes,
+            foreign_keys_off_epoch,
             write_set: Mutex::new(WriteSet::new()),
             row_locks: Mutex::new(Vec::new()),
             header: RwLock::new(header),
@@ -3708,10 +3715,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
 
+                // A transaction that ran with foreign keys off the whole time
+                // enforces no foreign key, so a row lock of a foreign key
+                // check does not stop its writes.
+                let ran_without_foreign_keys = tx.foreign_keys_off_epoch.is_some()
+                    && tx.foreign_keys_off_epoch == self.connection.foreign_keys_off_epoch();
                 // Another transaction adds its lock to the map before it gets its
                 // commit timestamp. So this check finds every lock that can win
                 // over this transaction.
-                let check_row_locks = !mvcc_store.row_locks.is_empty();
+                let check_row_locks = !ran_without_foreign_keys && !mvcc_store.row_locks.is_empty();
                 for (id, chain) in tx.write_set.lock().iter() {
                     if id.row_id.is_int_key() {
                         self.check_rowid_for_conflicts(id, *end_ts, tx, mvcc_store)?;
@@ -6771,6 +6783,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         checkpoint_read_guard: CheckpointReadLockState,
     ) -> Result<TxID> {
         let portable_logical_changes = connection.portable_logical_changes_enabled();
+        let foreign_keys_off_epoch = connection.foreign_keys_off_epoch();
         turso_assert!(
             maybe_existing_tx_id.is_none() || !checkpoint_read_guard.is_held(),
             "checkpoint read guard is only passed for fresh MVCC begins"
@@ -6844,7 +6857,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .read()
                     .expect("global_header initialized above");
                 self.insert_new_tx(tx_id, ts, || {
-                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+                    Transaction::new(
+                        tx_id,
+                        ts,
+                        header,
+                        read_mark,
+                        portable_logical_changes,
+                        foreign_keys_off_epoch,
+                    )
                 });
             });
             if schema_stale {
@@ -6999,6 +7019,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             expected_schema_generation,
             CheckpointReadLockState::NotHeld,
             false,
+            None,
         )
     }
 
@@ -7012,12 +7033,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// MVCC transaction owns the checkpoint guard. On error, this helper
     /// releases the guard, but the caller still owns any pager read mark it
     /// opened.
+    ///
+    /// `foreign_keys_off_epoch` is [`Connection::foreign_keys_off_epoch`] of
+    /// the connection of the transaction, or `None` when the caller has no
+    /// connection. With `None`, the commit checks the row locks.
     pub(crate) fn begin_tx_with_schema_generation_and_checkpoint_read_guard(
         &self,
         pager: Arc<Pager>,
         expected_schema_generation: Option<u64>,
         checkpoint_read_guard: CheckpointReadLockState,
         portable_logical_changes: bool,
+        foreign_keys_off_epoch: Option<u64>,
     ) -> Result<TxID> {
         turso_assert!(
             !checkpoint_read_guard.is_held() || !self.experimental_mvcc_passive_checkpoint,
@@ -7083,7 +7109,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 return;
             }
             self.insert_new_tx(tx_id, ts, || {
-                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+                Transaction::new(
+                    tx_id,
+                    ts,
+                    header,
+                    read_mark,
+                    portable_logical_changes,
+                    foreign_keys_off_epoch,
+                )
             });
         });
         if schema_stale || schema_change_unpublished {

@@ -667,6 +667,9 @@ pub struct Connection {
     is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
+    /// The number of times that the value of `fk_pragma` changed. See
+    /// [`Self::foreign_keys_off_epoch`].
+    fk_pragma_changes: AtomicU64,
     /// What the statements that this connection prepares remove together
     /// with their targets.
     removal_scope: RwLock<Option<RemovalScope>>,
@@ -924,6 +927,7 @@ impl Connection {
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
             fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
+            fk_pragma_changes: AtomicU64::new(0),
             removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
@@ -1923,6 +1927,18 @@ impl Connection {
 
     pub fn foreign_keys_enabled(&self) -> bool {
         self.fk_pragma.get()
+    }
+
+    /// `None` when foreign keys are on. When they are off, a value that
+    /// changes each time that the setting changes. So two equal `Some` values
+    /// mean that foreign keys were off for the whole time between the two
+    /// calls. An MVCC transaction calls it when it begins and when it commits,
+    /// to know that none of its statements enforced foreign keys.
+    pub(crate) fn foreign_keys_off_epoch(&self) -> Option<u64> {
+        // `store_setting` changes the flag first and the count second. So a
+        // call between the two gives `None`, or a count that no earlier call
+        // gave with the flag off.
+        (!self.foreign_keys_enabled()).then(|| self.fk_pragma_changes.load(Ordering::Acquire))
     }
 
     /// Sets what the statements prepared from now on remove together with
@@ -4003,6 +4019,9 @@ impl Connection {
     /// Returns whether the value changed.
     fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
         let changed = self.compiled_flag(setting).0.swap(value, Ordering::AcqRel) != value;
+        if setting == CompiledSetting::ForeignKeys && changed {
+            self.fk_pragma_changes.fetch_add(1, Ordering::AcqRel);
+        }
         if setting == CompiledSetting::DeferForeignKeys && !value {
             // Like SQLite, turning the pragma off also drops every counted
             // foreign key violation.
