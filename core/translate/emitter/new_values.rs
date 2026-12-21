@@ -97,9 +97,8 @@ pub(in crate::translate) fn emit_input_conversion(
         return Ok(());
     }
     let affinities = table
-        .columns()
-        .iter()
-        .filter(|column| !column.is_virtual_generated())
+        .columns_in_record_order()?
+        .into_iter()
         .map(|column| column.affinity());
     // Typed columns have no affinity. The typer already converted their values.
     if affinities
