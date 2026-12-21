@@ -35,8 +35,8 @@ use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
@@ -1206,6 +1206,41 @@ impl DialectChecks for PostgresDialect {
             domain,
             condition_type,
         )
+    }
+
+    fn check_row_count_column(
+        &self,
+        clauses: &[&str],
+        column: &mut dyn FnMut(usize) -> Result<turso_core::dialect::RowCountColumn>,
+    ) -> Result<()> {
+        // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), and `clauses` has
+        // the LIMIT first. Only a clause that PostgreSQL accepts can give 0A000, so that
+        // error waits until every clause is checked.
+        let mut enclosing_column_in = None;
+        for i in (0..clauses.len()).rev() {
+            match column(i)? {
+                turso_core::dialect::RowCountColumn::OfQuery => {
+                    return Err(sqlstate_error(
+                        ERRCODE_INVALID_COLUMN_REFERENCE,
+                        format!("argument of {} must not contain variables", clauses[i]),
+                        None,
+                    ))
+                }
+                turso_core::dialect::RowCountColumn::OfEnclosingQuery => {
+                    enclosing_column_in = enclosing_column_in.or(Some(clauses[i]));
+                }
+            }
+        }
+        match enclosing_column_in {
+            // FIXME(pg-correlated-limit): PostgreSQL's LIMIT and OFFSET can read an outer
+            // column and are computed per outer row. Core binds them with no tables, once.
+            Some(clause) => Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!("a column of an enclosing query in {clause} is not supported"),
+                None,
+            )),
+            None => Ok(()),
+        }
     }
 
     /// PostgreSQL makes an index with the default btree operator class of the

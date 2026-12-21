@@ -138,6 +138,20 @@ pub trait DialectChecks {
         condition_type: &TypeRef,
     ) -> Result<()>;
 
+    /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
+    /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
+    /// name there.
+    /// - `clauses`: the names of the clauses that name an unknown column, in the order of
+    ///   the query.
+    /// - `column`: binds the expression of `clauses[i]` in the query's scope and says whose
+    ///   column it names. It returns the error of the bind when the expression names a
+    ///   hidden rowid or no declared column.
+    fn check_row_count_column(
+        &self,
+        clauses: &[&str],
+        column: &mut dyn FnMut(usize) -> Result<RowCountColumn>,
+    ) -> Result<()>;
+
     /// Fails when an index key cannot have a column of the type `column_type`.
     /// `base_type` is the type of the values of the column: `column_type`
     /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
@@ -208,4 +222,13 @@ pub trait DialectChecks {
 
     /// Checks a CREATE TABLE column with an array type (`INTEGER[]`). SQLite refuses it.
     fn check_array_column_type(&self) -> Result<()>;
+}
+
+/// Which query owns the column that a LIMIT or OFFSET names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCountColumn {
+    /// The query that has the LIMIT or OFFSET.
+    OfQuery,
+    /// Only an enclosing query.
+    OfEnclosingQuery,
 }
