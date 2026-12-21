@@ -141,3 +141,11 @@ expect {
     1|2
     3|4|1
 }
+
+@cross-check-integrity
+test bracket-function-names {
+    SELECT [upper]('a'), [count](*) FROM (SELECT 1);
+}
+expect {
+    A|1
+}
