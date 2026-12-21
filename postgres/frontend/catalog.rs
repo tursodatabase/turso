@@ -42,7 +42,7 @@ use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum,
     PgEventTrigger, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
     PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
-    PgTrigger, PgType,
+    PgTrigger, PgType, PgUserMapping,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1844,7 +1844,7 @@ macro_rules! builtin_catalogs {
             // pg_index, pg_init_privs, pg_namespace, pg_parameter_acl,
             // pg_policy, pg_publication, pg_publication_namespace,
             // pg_publication_rel, pg_sequence, pg_statistic_ext,
-            // pg_subscription, pg_trigger and pg_type.
+            // pg_subscription, pg_trigger, pg_type and pg_user_mapping.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1867,6 +1867,7 @@ macro_rules! builtin_catalogs {
             (PgEventTrigger::OID as i64, PgEventTrigger::NAME, RelationKind::Table, false),
             (PgStatisticExt::OID as i64, PgStatisticExt::NAME, RelationKind::Table, false),
             (PgTrigger::OID as i64, PgTrigger::NAME, RelationKind::Table, false),
+            (PgUserMapping::OID as i64, PgUserMapping::NAME, RelationKind::Table, false),
             // register_catalog_modules registers these, which have no rows
             // and the number of columns of PostgreSQL.
             (3079, "pg_extension", RelationKind::Table, false),

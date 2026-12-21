@@ -8269,6 +8269,7 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_ts_config"
             | "pg_foreign_data_wrapper"
             | "pg_foreign_server"
+            | "pg_user_mapping"
             | "pg_default_acl"
             | "pg_conversion"
             | "pg_range"

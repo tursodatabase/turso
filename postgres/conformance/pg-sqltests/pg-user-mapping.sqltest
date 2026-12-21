@@ -1,0 +1,46 @@
+# pg_user_mapping, the catalog of the user mappings of foreign servers.
+
+@database :memory:
+
+# No statement writes the catalog, and it has no built-in rows.
+test pg-user-mapping-is-empty {
+    SET search_path TO '';
+    SELECT oid, umuser, umserver, umoptions, tableoid FROM pg_user_mapping;
+    SELECT * FROM pg_catalog.pg_user_mapping;
+    SELECT count(*) FROM pg_catalog.pg_user_mapping WHERE umuser = 10 AND umserver = 1;
+}
+expect {
+    0
+}
+
+test pg-user-mapping-has-its-row-of-pg-class {
+    SELECT c.oid, c.relname, n.nspname, c.relkind, c.relisshared, c.relnatts
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.oid = 'pg_catalog.pg_user_mapping'::regclass;
+}
+expect {
+    1418|pg_user_mapping|pg_catalog|r|f|4
+}
+
+test pg-user-mapping-has-the-columns-of-postgresql {
+    SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
+    FROM pg_attribute
+    WHERE attrelid = 'pg_catalog.pg_user_mapping'::regclass AND attnum > 0
+    ORDER BY attnum;
+}
+expect {
+    1|oid|oid|t
+    2|umuser|oid|t
+    3|umserver|oid|t
+    4|umoptions|text[]|f
+}
+
+test pg-user-mapping-is-read-only {
+    CREATE ROLE writer_of_pg_user_mapping_is_read_only_role;
+    SET ROLE writer_of_pg_user_mapping_is_read_only_role;
+    DELETE FROM pg_catalog.pg_user_mapping;
+}
+@sqlstate 42501
+expect error {permission denied for table pg_user_mapping}
+@sqlstate 42501
+expect @tursopg error {cannot delete from pg_catalog table "pg_user_mapping"}
