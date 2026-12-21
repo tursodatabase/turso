@@ -8,9 +8,9 @@
 
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
-use crate::{FunctionTypeUse, ParseError};
+use crate::ParseError;
 use pg_query::protobuf::{
-    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode, TypeName,
+    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
     VariableSetKind,
 };
 use pg_query::NodeEnum;
@@ -42,7 +42,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     for (position, parameter) in parameters.iter().enumerate() {
         check_parameter_name(parameter, &parameters[..position])?;
     }
-    let result_type = check_result_type(stmt, &parameters, &parameter_types, is_sql)?;
+    check_result_type(stmt, &parameters)?;
     let returns_set = stmt.return_type.as_ref().is_some_and(|t| t.setof);
     if options.contains_key("rows") && !returns_set {
         return Err(ParseError::sqlstate(
@@ -84,11 +84,11 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     if let Some(statements) = &body_statements {
         check_body_statements(statements)?;
     }
-    for (parameter, class) in parameters.iter().zip(&parameter_types) {
-        check_parameter_features(parameter, class)?;
+    for parameter in &parameters {
+        check_parameter_features(parameter)?;
     }
-    if let Some(class) = &result_type {
-        check_result_features(stmt, class)?;
+    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
+        return Err(ParseError::not_supported("RETURNS SETOF"));
     }
     check_option_features(&stmt.options, !parameters.is_empty())
 }
@@ -204,54 +204,22 @@ fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParamet
         .collect()
 }
 
-/// The class of a parameter's type, or PostgreSQL's error for a type that a
-/// parameter cannot have.
-fn check_parameter_type(
-    parameter: &FunctionParameter,
-    is_sql: bool,
-) -> Result<TypeClass, ParseError> {
-    let type_name = parameter
-        .arg_type
-        .as_ref()
-        .ok_or_else(|| ParseError::internal_error("function parameter without a type"))?;
-    match classify_type(type_name)? {
-        TypeClass::Pseudo(name) if is_sql => Err(ParseError::sqlstate(
-            ERRCODE_INVALID_FUNCTION_DEFINITION,
-            format!("SQL functions cannot have arguments of type {name}"),
-        )),
-        TypeClass::NotBuiltIn { schema, name } => Err(ParseError::UnresolvedFunctionType {
-            schema,
-            name,
-            full_name: type_name_text(type_name)?,
-            is_array: !type_name.array_bounds.is_empty(),
-            used_as: FunctionTypeUse::Parameter,
-        }),
-        class => Ok(class),
-    }
-}
-
-/// The class of the result type, or PostgreSQL's error for a function
-/// without a result type or with a type that a result cannot have. A
-/// function with OUT parameters can leave out its result type.
+/// Rejects a function with no RETURNS clause and no OUT parameter, as PostgreSQL does.
+/// Example: `CREATE FUNCTION f() LANGUAGE sql AS 'SELECT 1'` fails with 42P13.
 fn check_result_type(
     stmt: &CreateFunctionStmt,
     parameters: &[&FunctionParameter],
-    parameter_types: &[TypeClass],
-    is_sql: bool,
-) -> Result<Option<TypeClass>, ParseError> {
-    let invalid =
-        |message: String| ParseError::sqlstate(ERRCODE_INVALID_FUNCTION_DEFINITION, message);
-    let Some(type_name) = &stmt.return_type else {
-        if parameters
-            .iter()
-            .any(|parameter| is_output(parameter.mode()))
-        {
-            return Ok(None);
-        }
-        return Err(invalid(
+) -> Result<(), ParseError> {
+    let has_output_parameter = parameters
+        .iter()
+        .any(|parameter| is_output(parameter.mode()));
+    if stmt.return_type.is_none() && !has_output_parameter {
+        return Err(ParseError::sqlstate(
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
             "function result type must be specified".to_string(),
         ));
     }
+    Ok(())
 }
 
 fn is_output(mode: FunctionParameterMode) -> bool {
@@ -383,10 +351,7 @@ fn check_parameter_name(
     Ok(())
 }
 
-fn check_parameter_features(
-    parameter: &FunctionParameter,
-    class: &TypeClass,
-) -> Result<(), ParseError> {
+fn check_parameter_features(parameter: &FunctionParameter) -> Result<(), ParseError> {
     match parameter.mode() {
         FunctionParameterMode::FuncParamOut => {
             return Err(ParseError::not_supported("an OUT parameter"))
@@ -409,40 +374,7 @@ fn check_parameter_features(
             "a function parameter with a DEFAULT",
         ));
     }
-    match class {
-        TypeClass::Base => Ok(()),
-        TypeClass::Polymorphic(name) => Err(ParseError::not_supported(format!(
-            "a function parameter of polymorphic type {name}"
-        ))),
-        TypeClass::Array(name) => Err(ParseError::not_supported(format!(
-            "a function parameter of array type {name}"
-        ))),
-        TypeClass::ColumnType => Err(ParseError::not_supported(
-            "%TYPE in a function parameter type",
-        )),
-        TypeClass::Pseudo(_) | TypeClass::NotBuiltIn { .. } => {
-            unreachable!("{class:?} is rejected with the error of PostgreSQL")
-        }
-    }
-}
-
-fn check_result_features(stmt: &CreateFunctionStmt, class: &TypeClass) -> Result<(), ParseError> {
-    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
-        return Err(ParseError::not_supported("RETURNS SETOF"));
-    }
-    match class {
-        TypeClass::Base => Ok(()),
-        TypeClass::Pseudo(name) => Err(ParseError::not_supported(format!("RETURNS {name}"))),
-        TypeClass::Array(name) => Err(ParseError::not_supported(format!(
-            "a function result of array type {name}"
-        ))),
-        TypeClass::ColumnType => Err(ParseError::not_supported("%TYPE in a function result type")),
-        // A polymorphic result needs a polymorphic parameter, which is
-        // rejected first.
-        TypeClass::Polymorphic(_) | TypeClass::NotBuiltIn { .. } => {
-            unreachable!("{class:?} is rejected before the function's result")
-        }
-    }
+    Ok(())
 }
 
 /// Rejects the first option that tursopg does not support, in the order of

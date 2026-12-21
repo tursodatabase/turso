@@ -75,6 +75,8 @@ pub(crate) fn try_extract_copy_to_stdout(
             "COPY cannot name another database",
         ));
     }
+    // FIXME(pg-copy): COPY TO STDOUT writes only the text format with default options, and
+    // refuses others with 0A000. A port of CopyTo's CSV and binary writers replaces this.
     let mut format_seen = false;
     for option in &copy.options {
         let Some(Node::DefElem(option)) = &option.node else {
