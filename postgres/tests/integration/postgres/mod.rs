@@ -26,6 +26,7 @@ mod row_security;
 mod schema_privileges;
 mod schema_types;
 mod sequence;
+mod special_date_strings;
 mod sql_functions;
 mod table;
 mod type_aliases;

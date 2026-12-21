@@ -189,10 +189,16 @@ pub struct Statement {
     /// Whether [`Statement::interrupt`] stopped the statement. A timeout also stops it, and
     /// PostgreSQL gives each cause its own message.
     canceled: bool,
+    /// [turso_core::Statement::statement_times_at_compile], until the first run starts. None for
+    /// a statement that was prepared in a transaction block.
+    first_run_times: Option<turso_core::dialect::StatementTimes>,
 }
 
 impl Statement {
     pub(crate) fn new(inner: turso_core::Statement) -> Self {
+        let first_run_times = inner
+            .statement_times_at_compile()
+            .filter(|_| inner.get_connection().get_auto_commit());
         Self {
             result_kind: StatementResultKind::Command,
             inner,
@@ -205,6 +211,7 @@ impl Statement {
             post_run: None,
             marks_query_start: false,
             canceled: false,
+            first_run_times,
         }
     }
 
@@ -314,6 +321,25 @@ impl Statement {
         self.executed_tag
     }
 
+    /// Fails with 0A000 when the statement has a constant such as `'now'::timestamptz` whose
+    /// value is not the one it gets in the transaction that starts at `transaction`. The client
+    /// prepared the statement in that transaction, with `PREPARE` or a Parse message.
+    // FIXME(pg-plancache): PostgreSQL analyzes the query at PREPARE or Parse, and keeps the
+    // constant of that transaction until a change of the schema makes it analyze the query
+    // again. tursopg keeps the text and prepares it again at EXECUTE, so it refuses the constant
+    // in a later transaction. Keeping the prepared statement replaces this.
+    pub fn check_constants_read_in(&self, transaction: turso_core::WallClockInstant) -> Result<()> {
+        match self.inner.statement_times_at_compile() {
+            Some(times) if times.transaction != transaction => {
+                Err(crate::environment::unsupported(
+                    "a prepared statement whose constant depends on the time of the transaction, such as 'now', is not supported in a later transaction",
+                )
+                .into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Enforce PostgreSQL's aborted-transaction rules before running the
     /// statement. While the block is aborted, only COMMIT, ROLLBACK, and
     /// ROLLBACK TO SAVEPOINT may run; COMMIT and ROLLBACK end the block
@@ -406,6 +432,7 @@ impl Statement {
             Ok(Some(result)) => return self.finish_step(Ok(result), was_in_tx, waker),
             Err(error) => return self.finish_step(Err(error), was_in_tx, waker),
         }
+        self.start_first_run();
         let result = match &mut self.deferred {
             Some(exec) => exec.step(&mut self.inner, waker),
             None => match waker {
@@ -417,6 +444,18 @@ impl Statement {
             crate::catalog::name_violated_key(self.inner.get_connection(), error).into()
         });
         self.finish_step(result, was_in_tx, waker)
+    }
+
+    /// Gives the first run the time that `'now'` became, if the statement was prepared and runs
+    /// in autocommit. The prepare and the first run are then one transaction, as Parse and
+    /// Execute before Sync are in PostgreSQL: `SELECT 'now'::timestamptz = now()` is true.
+    /// A later run is a new transaction. The constant keeps its value, and now() changes.
+    fn start_first_run(&mut self) {
+        if let Some(times) = self.first_run_times.take() {
+            if self.inner.get_connection().get_auto_commit() {
+                self.inner.set_statement_times(times);
+            }
+        }
     }
 
     /// Runs the query of the EXECUTE arguments, if the statement has one and this run has
