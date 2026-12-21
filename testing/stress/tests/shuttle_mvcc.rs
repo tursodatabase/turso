@@ -242,10 +242,20 @@ async fn foreign_key_orphans_scenario(num_workers: usize, rounds: usize) {
                     "UPDATE parent SET code = '{code}x' WHERE id = {parent}"
                 )]
             };
+            // The two workers of a pair take turns: both take their snapshot
+            // before the other workers write, only one of them does, or none
+            // does. A worker that does not takes it at its first statement.
+            let early_snapshot = match (round + worker / 2) % 4 {
+                0 => true,
+                1 => worker % 2 == 0,
+                2 => worker % 2 == 1,
+                _ => false,
+            };
             handles.push(turso_stress::future::spawn(async move {
                 conn.execute("BEGIN CONCURRENT", ()).await.unwrap();
-                // Take the snapshot before the other workers write.
-                query_i64(&conn, "SELECT count(*) FROM parent").await;
+                if early_snapshot {
+                    query_i64(&conn, "SELECT count(*) FROM parent").await;
+                }
                 barrier.wait();
                 let mut result = Ok(0);
                 for sql in &statements {
