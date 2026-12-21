@@ -8,9 +8,7 @@ use crate::mvcc::database::{
     RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
-use crate::mvcc::sqlite_schema_row::{
-    types_table_root_page, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
-};
+use crate::mvcc::sqlite_schema_row::{SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -3903,18 +3901,18 @@ enum BuildLocalSchemaViewState {
     Done,
 }
 
-pub struct BuildLocalSchemaViewStateMachine<
+struct BuildLocalSchemaViewStateMachine<
     Clock: LogicalClock,
     A: ConcurrentAllocator = TursoAllocator,
 > {
     cursor: BTreeCursor,
-    /// The table being scanned: sqlite_schema, then the types table.
+    /// The table id of sqlite_schema.
     table_id: MVTableId,
     mvstore: Arc<MvStore<Clock, A>>,
     connection: Arc<Connection>,
     snapshot_ts: u64,
     state: BuildLocalSchemaViewState,
-    /// Rows of the table being scanned, by rowid.
+    /// sqlite_schema rows, by rowid.
     rows: HashMap<i64, ImmutableRecordRef<'static>>,
     finalized: bool,
 }
@@ -3926,11 +3924,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
         connection: Arc<Connection>,
         snapshot_ts: u64,
     ) -> Self {
-        let cursor = BTreeCursor::new_table(
-            pager.clone(),
-            SQLITE_SCHEMA_ROOT_PAGE,
-            SQLITE_SCHEMA_COLUMN_COUNT,
-        );
+        let cursor =
+            BTreeCursor::new_table(pager, SQLITE_SCHEMA_ROOT_PAGE, SQLITE_SCHEMA_COLUMN_COUNT);
         Self {
             cursor,
             table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
@@ -4050,38 +4045,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
             },
             BuildLocalSchemaViewState::MergeMvccDelta => {
                 self.merge_mvcc_delta();
-                self.state = if self.schema_rows.is_none() {
-                    BuildLocalSchemaViewState::StartTypesScan
-                } else {
-                    BuildLocalSchemaViewState::Done
-                };
-                Ok(TransitionResult::Continue)
-            }
-            BuildLocalSchemaViewState::StartTypesScan => {
-                let schema_rows = std::mem::take(&mut self.rows);
-                let types_table_root_page = if self.connection.experimental_custom_types_enabled() {
-                    types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                } else {
-                    None
-                };
-                self.schema_rows = Some(schema_rows);
-                let Some(root_page) = types_table_root_page else {
-                    self.state = BuildLocalSchemaViewState::Done;
-                    return Ok(TransitionResult::Continue);
-                };
-                self.table_id = self
-                    .mvstore
-                    .try_get_table_id_from_root_page_at(root_page, self.snapshot_ts)
-                    .expect("types table in the snapshot's sqlite_schema must have a table id");
-                // A types table that no checkpoint has written yet has no B-tree.
-                let btree_root_page = self.mvstore.resolve_root_page(root_page);
-                if btree_root_page > 0 {
-                    // The types table has two columns: name and sql.
-                    self.cursor = BTreeCursor::new_table(self.pager.clone(), btree_root_page, 2);
-                    self.state = BuildLocalSchemaViewState::Rewind;
-                } else {
-                    self.state = BuildLocalSchemaViewState::MergeMvccDelta;
-                }
+                self.state = BuildLocalSchemaViewState::Done;
                 Ok(TransitionResult::Continue)
             }
             BuildLocalSchemaViewState::Done => {
@@ -4101,10 +4065,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                 };
                 let schema = self.mvstore.build_schema_from_rows(
                     &self.connection,
-                    schema_rows
+                    self.rows
                         .iter()
                         .map(|(rowid, record)| (*rowid, record.get_payload())),
-                    &type_sqls,
+                    // FIXME(pg-catalog): this uses the connection's dialect state, not the
+                    // snapshot's. Scanning the dialect's state tables at the snapshot fixes it.
+                    &[],
                     schema_cookie,
                     &tvfs,
                 )?;

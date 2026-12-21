@@ -1043,7 +1043,7 @@ impl ArenaSortableRecord {
 
         let mut key_values = bumpalo::collections::Vec::new_in(arena);
         key_values.try_reserve(key_len)?;
-        for key_index in 0..key_len {
+        for _ in 0..key_len {
             let value = match payload_iter.next() {
                 Some(Ok(v)) => v,
                 Some(Err(e)) => return Err(e),

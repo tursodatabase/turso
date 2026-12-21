@@ -5,7 +5,7 @@ use std::sync::{atomic::Ordering, Arc};
 use crate::connection::extend_symbol_map;
 use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
-use crate::schema::{BTreeTable, Schema, SequencesByNamespace, TypeDef};
+use crate::schema::{BTreeTable, Schema, SequencesByNamespace};
 use crate::security::roles::SessionRole;
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
 use crate::storage::sqlite3_ondisk::{
@@ -573,7 +573,7 @@ enum VacuumTargetBuildPhase {
 /// page_size, reserved bytes, source feature flags, and schema-replay symbols.
 ///
 /// It:
-/// 1. Mirrors source symbols and custom types to the target
+/// 1. Mirrors source symbols to the target
 /// 2. Queries sqlite_schema for all schema objects including rootpage, ordered by rowid
 /// 3. Creates storage-backed tables (rootpage != 0) in the target, excluding
 ///    sqlite_sequence (auto-created when AUTOINCREMENT tables are created)
@@ -619,8 +619,8 @@ pub(super) fn vacuum_target_build_step(
                 state.target_conn.set_check_constraints_ignored(true);
                 state.target_conn.wal_auto_actions_disable();
                 // The source rows are read as stored values (the SELECT is an
-                // internal helper statement), so they are written without
-                // ENCODE. SQLite's VACUUM copies the records unchanged too.
+                // internal helper statement), so they are written without the
+                // input conversion. SQLite's VACUUM copies the records unchanged too.
                 state.target_conn.set_writes_stored_values(true);
 
                 // Wrap all operations in a single write transaction so helper

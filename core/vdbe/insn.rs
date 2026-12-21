@@ -329,6 +329,17 @@ pub struct SequenceComputeNextData {
     pub(crate) out_value_reg: usize,
 }
 
+/// Data for DropColumn instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct DropColumnData {
+    pub db: usize,
+    pub(crate) namespace: NamespaceId,
+    pub table: String,
+    pub(crate) column_index: usize,
+    /// The dialect's stored text without the column ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
+}
+
 /// Data for AddColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AddColumnData {
@@ -338,6 +349,8 @@ pub struct AddColumnData {
     pub column: Column,
     pub(crate) check_constraints: Vec<CheckConstraint>,
     pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
+    /// The dialect's stored text with the column ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for AddConstraint instruction (boxed to keep Insn small).
@@ -354,6 +367,9 @@ pub struct AddConstraintData {
     /// The automatic index of an added UNIQUE constraint, without its root
     /// page, and the register that has the root page.
     pub(crate) automatic_index: Option<(Arc<Index>, usize)>,
+    /// The dialect's stored text with the constraint
+    /// ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
@@ -405,8 +421,7 @@ pub struct AggStepData {
     pub(crate) acc_reg: usize,
     pub col: usize,
     /// The register of the second argument of the aggregate: the delimiter of group_concat, the
-    /// value of a JSON object, the fraction of a percentile, or for array_agg a register that
-    /// holds 1 when the argument is an array (0 or no register: it is not).
+    /// value of a JSON object, or the fraction of a percentile.
     pub(crate) delimiter: usize,
     pub func: AccumulatorFunc,
     /// The collation MIN, MAX, mode and percentile compare the argument with.
@@ -510,7 +525,7 @@ pub struct ConstraintInfo {
     /// Whether `violation_regs` hold the whole row, which PostgreSQL shows
     /// as "Failing row contains", and not the key of `column_names`. The
     /// names of the columns of the row are not kept: only the translation
-    /// reads them, see `emit_constraint_values_output`.
+    /// reads them, see `emit_typed_constraint_values_output`.
     pub(crate) row_values: bool,
     /// The side of the foreign key, for a foreign key constraint. It is
     /// boxed, because few constraints are foreign keys, and inline it makes
@@ -519,7 +534,10 @@ pub struct ConstraintInfo {
 }
 
 impl ConstraintInfo {
+    /// The violation names the table by its mangled name, so that a dialect with
+    /// namespaces can find it.
     pub(crate) fn primary_key<'a>(
+        namespace: crate::namespace::NamespaceId,
         table: &str,
         name: Option<String>,
         cols: impl IntoIterator<Item = &'a str>,
@@ -529,7 +547,7 @@ impl ConstraintInfo {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
             index_name: None,
-            table_name: Name::exact_str(table),
+            table_name: Name::exact_str(&crate::namespace::mangle_name(namespace, table)),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
@@ -537,7 +555,9 @@ impl ConstraintInfo {
         }
     }
 
+    /// As [Self::primary_key].
     pub(crate) fn unique_index(
+        namespace: crate::namespace::NamespaceId,
         table: &BTreeTable,
         index: &Index,
         regs: impl IntoIterator<Item = usize>,
@@ -551,7 +571,10 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.as_str().to_string()),
-            table_name: Name::exact_str(&table.name.rules().key(table.name.as_str())),
+            table_name: Name::exact_str(&crate::namespace::mangle_name(
+                namespace,
+                &table.name.rules().key(table.name.as_str()),
+            )),
             column_names: index
                 .columns
                 .iter()
@@ -1905,11 +1928,12 @@ pub enum Insn {
     /// schema of database `db`, after the statement wrote the same change to
     /// the dialect's own tables. `value_regs` name the registers whose
     /// values `apply` gets, such as the id a created relation was stored
-    /// under.
+    /// under. `bound_expressions` says whether stored expressions are bound again.
     CatalogApply {
         db: usize,
         apply: Arc<dyn crate::dialect::CatalogApply>,
         value_regs: Vec<usize>,
+        bound_expressions: crate::dialect::BoundExpressions,
     },
 
     /// Close a cursor.
@@ -2151,10 +2175,7 @@ pub enum Insn {
         data: Box<RenameTableData>,
     },
     DropColumn {
-        db: usize,
-        namespace: NamespaceId,
-        table: String,
-        column_index: usize,
+        data: Box<DropColumnData>,
     },
     AddColumn {
         data: Box<AddColumnData>,

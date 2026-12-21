@@ -53,7 +53,7 @@ use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram, TypeText,
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
@@ -146,8 +146,8 @@ impl OpenedBTree {
 
 use super::{
     insn::{
-        AddSequenceData, AggStepData, ArrayEncodeData, ArrayEncodeTarget, ClearBtreeCount, Cookie,
-        IntegrityCkData, IvmSumKind, RegisterOrLiteral, SorterOpenData,
+        AddSequenceData, AggStepData, ClearBtreeCount, Cookie, IntegrityCkData, IvmSumKind,
+        RegisterOrLiteral, SorterOpenData,
     },
     CommitState,
 };
@@ -156,9 +156,9 @@ use crate::sync::RwLock;
 
 use super::sorter::Sorter;
 use crate::vdbe::vacuum::{
-    capture_custom_types, mirror_symbols, reject_unsupported_vacuum_auto_vacuum_mode,
-    vacuum_target_build_step, vacuum_target_opts_from_source, VacuumDbHeaderMeta,
-    VacuumTargetBuildConfig, VacuumTargetBuildContext,
+    mirror_symbols, reject_unsupported_vacuum_auto_vacuum_mode, vacuum_target_build_step,
+    vacuum_target_opts_from_source, VacuumDbHeaderMeta, VacuumTargetBuildConfig,
+    VacuumTargetBuildContext,
 };
 
 #[cfg(feature = "json")]
@@ -178,10 +178,7 @@ use super::{Program, ProgramState, Register};
 use crate::connection::resolve_ext_path;
 use crate::security::roles::SessionRole;
 use crate::vdbe::builder::CursorTypeExt;
-use crate::{
-    bail_constraint_error, must_be_btree_cursor, ConstraintKind, ConstraintViolation, MvStore,
-    Pager, Result,
-};
+use crate::{must_be_btree_cursor, ConstraintKind, ConstraintViolation, MvStore, Pager, Result};
 
 type MvccCheckpointStateMachine = CheckpointStateMachine<MvccClock, DynAllocator>;
 
@@ -1153,8 +1150,7 @@ fn op_comparison_slow(
     if matches!((lhs_value, rhs_value), (Value::Text(_), Value::Text(_)))
         && texts_keep_their_values(lhs_value, rhs_value, flags)
     {
-        let order =
-            collation.compare_operands(lhs_value.as_value_ref(), rhs_value.as_value_ref())?;
+        let order = collation.try_compare(lhs_value.as_value_ref(), rhs_value.as_value_ref())?;
         take_jump_if!(comparison_matches_order(op, order));
     }
 
@@ -1559,7 +1555,8 @@ pub(super) fn op_vopen(
             "the slot of cursor id {cursor_id} belongs to one virtual table in a program"
         ),
         _ => {
-            let cursor = virtual_table.open(connection.clone())?;
+            let cursor =
+                virtual_table.open(connection.clone(), || state.times_of_statement(connection))?;
             state.cursors[*cursor_id].replace(Cursor::Virtual(Box::new(cursor)));
         }
     }
@@ -2706,85 +2703,6 @@ pub(super) fn op_type_check(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub(super) fn op_convert_to_type(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        ConvertToType {
-            reg,
-            storage_class,
-            description
-        },
-        insn
-    );
-    let reg = &mut *state.registers.write(*reg);
-    if !matches!(reg.get_value(), Value::Null) {
-        if let Err(actual) = convert_to_strict_type(reg, *storage_class) {
-            return Err(
-                datatype_violation(format!("cannot store {actual} value {description}")).into(),
-            );
-        }
-    }
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-pub(super) fn op_type_conversion(
-    program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        TypeConversion {
-            function,
-            reg,
-            params_reg,
-            param_count,
-            description: _
-        },
-        insn
-    );
-    let value = state.registers[*reg].get_value();
-    if !matches!(value, Value::Null) {
-        let params: SmallVec<[Value; 2]> = state.registers[*params_reg..*params_reg + *param_count]
-            .iter()
-            .map(|param| param.get_value().clone())
-            .collect();
-        let converted = function(value, &params).map_err(|error| {
-            if program.trigger.is_some() {
-                raised_in_trigger(error)
-            } else {
-                error
-            }
-        })?;
-        state.registers.set_value(*reg, converted);
-    }
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// A type conversion raises a range or format error as RAISE(ABORT) does
-/// outside a trigger: a plain error. Inside a trigger RAISE(ABORT) is a
-/// trigger constraint error, so `error` becomes one.
-fn raised_in_trigger(error: LimboError) -> LimboError {
-    let LimboError::Raise(action, raised) = error else {
-        return error;
-    };
-    let raised = match *raised {
-        LimboError::SqlError(message) => LimboError::ConstraintViolation(Box::new(
-            ConstraintViolation::new(ConstraintKind::Trigger, message),
-        )),
-        other => other,
-    };
-    LimboError::Raise(action, Box::new(raised))
-}
-
 pub(super) fn op_is_type(
     program: &Program,
     state: &mut ProgramState,
@@ -2826,160 +2744,6 @@ pub(super) fn op_is_type(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Parse an array input (JSON text or record blob), validate/coerce each element
-/// against the declared element type using STRICT type-checking logic, then
-/// serialize to a native record-format BLOB for storage.
-pub(super) fn op_array_encode(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(ArrayEncode { data }, insn);
-    let ArrayEncodeData {
-        reg,
-        element_type,
-        element_kind,
-        target,
-    } = data.as_ref();
-
-    let val = state.registers[*reg].get_value();
-    if matches!(val, Value::Null) {
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-
-    // Fast path: blob input to a one-dimensional ANY array — validate it is a
-    // well-formed record before accepting. This avoids the redundant
-    // extract→reserialize when MakeArray output feeds directly into ArrayEncode
-    // with ANY affinity, but rejects raw blobs (e.g. zeroblob, X'DEADBEEF') that
-    // would crash on read.
-    if let Value::Blob(b) = val {
-        if *element_kind == StrictType::Any && !is_framed(b) {
-            // Validate blob is a well-formed record using streaming iterator
-            // (no Vec<Value> allocation). Rejects empty blobs and invalid records.
-            let valid = !b.is_empty()
-                && ArrayView::parse(b)
-                    .map(|view| view.elements().all(|r| r.is_ok()))
-                    .unwrap_or(false);
-            if !valid {
-                return crate::error::cold_return(Err(
-                    non_array_value_error(element_type, target).into()
-                ));
-            }
-            state.pc += 1;
-            return Ok(InsnFunctionStepResult::Step);
-        }
-    }
-
-    // Extract elements from either blob (MakeArray) or text (JSON literal)
-    let raw_array = match val {
-        Value::Blob(b) => ArrayValue::decode(b).ok(),
-        Value::Text(text) => match read_text_array_of_texts(text.as_str()) {
-            Ok(array) => Some(array),
-            Err(error) => {
-                return crate::error::cold_return(Err(error.into_error(text.as_str()).into()));
-            }
-        },
-        _ => None,
-    };
-    let Some(raw_array) = raw_array else {
-        return crate::error::cold_return(Err(non_array_value_error(element_type, target).into()));
-    };
-
-    const MAX_ARRAY_ELEMENTS: usize = 100_000;
-    if raw_array.elements.len() > MAX_ARRAY_ELEMENTS {
-        bail_constraint_error!(
-            "array exceeds maximum element count ({MAX_ARRAY_ELEMENTS}) for {target}"
-        );
-    }
-
-    let coerced_elements = convert_array_elements(raw_array.elements, raw_array.dimensions, data)?;
-
-    // Serialize coerced elements as a native record-format BLOB
-    state.registers.set_value(
-        *reg,
-        encode_array_of(
-            raw_array.dimensions,
-            raw_array.lower_bound,
-            &coerced_elements,
-        )?,
-    );
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// The error for a value that is not an array, going to `target`.
-fn non_array_value_error(element_type: &str, target: &ArrayEncodeTarget) -> LimboError {
-    let message = match target {
-        ArrayEncodeTarget::Column {
-            table_name,
-            col_name,
-        } => {
-            format!("cannot store non-array value in {element_type} column {table_name}.{col_name}")
-        }
-        ArrayEncodeTarget::Cast => "cannot cast a non-array value to an array".to_string(),
-        ArrayEncodeTarget::IndexKey => {
-            "cannot use a non-array value as an array index key".to_string()
-        }
-    };
-    datatype_violation(message)
-}
-
-/// Converts the elements of an array with `dimensions` levels: in INTEGER[][]
-/// every element of the outer array must be an array, and every element of
-/// those is converted as a STRICT INTEGER column converts a value. NULL is
-/// allowed at every level, as STRICT allows NULL in a column.
-fn convert_array_elements(
-    elements: Vec<Value>,
-    dimensions: u32,
-    data: &ArrayEncodeData,
-) -> Result<Vec<Value>> {
-    let ArrayEncodeData {
-        element_type,
-        element_kind,
-        target,
-        ..
-    } = data;
-    let not_an_array = || non_array_value_error(element_type, target);
-    let mut converted = Vec::with_capacity(elements.len());
-    for element in elements {
-        let value = match (dimensions, element) {
-            (0, _) => {
-                return Err(LimboError::InternalError(format!(
-                    "array for {target} has no dimensions"
-                )))
-            }
-            (_, Value::Null) => Value::Null,
-            (2.., Value::Blob(sub_array)) => {
-                let sub_array = ArrayValue::decode(&sub_array).map_err(|_| not_an_array())?;
-                let sub_elements =
-                    convert_array_elements(sub_array.elements, dimensions - 1, data)?;
-                encode_array_of(sub_array.dimensions, sub_array.lower_bound, &sub_elements)?
-            }
-            (2.., Value::Numeric(_) | Value::Text(_)) => return Err(not_an_array()),
-            (1, element @ (Value::Numeric(_) | Value::Text(_) | Value::Blob(_))) => {
-                let mut reg = Register::Value(element);
-                match *element_kind {
-                    StrictType::Stores(storage_class) => {
-                        if let Err(value_type) = convert_to_strict_type(&mut reg, storage_class) {
-                            return Err(datatype_violation(format!(
-                                "cannot store {value_type} value in {element_type}"
-                            )));
-                        }
-                    }
-                    StrictType::Any => {}
-                }
-                reg.get_value().clone()
-            }
-        };
-        converted.push(value);
-    }
-    Ok(converted)
-}
-
 /// Converts the non-NULL value in `reg` as a STRICT column storing
 /// `storage_class` does: applies that column's affinity, so '5' becomes 5 for
 /// INTEGER and 5 becomes 5.0 for REAL. Returns the value's kind when it still
@@ -3007,494 +2771,6 @@ fn datatype_violation(message: String) -> LimboError {
         ConstraintKind::Datatype,
         message,
     )))
-}
-
-/// Convert a native record-format array BLOB to PG text representation for display.
-pub(super) fn op_array_decode(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        ArrayDecode {
-            reg,
-            element_output
-        },
-        insn
-    );
-
-    decode_array_register(state, *reg, element_output, connection)?;
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Replaces the array record blob in register `reg` with its text. A value that is not a blob
-/// stays as it is.
-fn decode_array_register(
-    state: &mut ProgramState,
-    reg: usize,
-    element_output: &Option<crate::types::TextOutput>,
-    connection: &Arc<Connection>,
-) -> Result<()> {
-    let text = match state.registers[reg].get_value() {
-        Value::Blob(b) if b.is_empty() => "{}".to_string(),
-        Value::Blob(b) => {
-            serialize_array_from_blob(b, connection.dialect().as_ref(), element_output.clone())?
-        }
-        _ => return Ok(()),
-    };
-    state.registers.set_text(reg, Text::new(text))?;
-    Ok(())
-}
-
-pub(super) fn op_value_output(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(ValueOutput { reg, output }, insn);
-
-    let val = state.registers[*reg].get_value();
-    if !matches!(val, Value::Null) {
-        let text = output.write(val)?;
-        state.registers.set_text(*reg, Text::new(text))?;
-    }
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Access element at index from a record-format array BLOB.
-pub(super) fn op_array_element(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        ArrayElement {
-            array_reg,
-            index_reg,
-            dest,
-            inner,
-            subscript: type_subscript,
-        },
-        insn
-    );
-
-    let arr_val = state.registers[*array_reg].get_value();
-    if matches!(arr_val, Value::Null) {
-        state.registers.set_null(*dest);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-
-    let Value::Numeric(Numeric::Integer(subscript)) = state.registers[*index_reg].get_value()
-    else {
-        state.registers.set_null(*dest);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    };
-
-    let result = match arr_val {
-        Value::Blob(blob) => match ArrayView::parse(blob) {
-            Ok(view) if view.dimensions() > 1 && !*inner => Value::Null,
-            Ok(view) if view.dimensions() == 1 && *inner => Value::Null,
-            Ok(view) => match view.position_of(*subscript) {
-                Some(position) => view
-                    .elements()
-                    .nth(position)
-                    .transpose()?
-                    .map(|vref| vref.to_owned())
-                    .transpose()?
-                    .unwrap_or(Value::Null),
-                None => Value::Null,
-            },
-            Err(_) => Value::Null,
-        },
-        Value::Text(text) => (*type_subscript)
-            .and_then(|element_of| element_of(text.as_str(), *subscript))
-            .map_or(Value::Null, Value::build_text),
-        _ => Value::Null,
-    };
-
-    state.registers.set_value(*dest, result);
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Get the number of leaves of an array, whatever its dimensions.
-pub(super) fn op_array_leaf_count(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(ArrayLeafCount { reg, dest }, insn);
-
-    match state.registers[*reg].get_value() {
-        Value::Blob(blob) => {
-            let count = leaf_count(blob)?;
-            state.registers.set_int(*dest, count as i64);
-        }
-        _ => state.registers.set_null(*dest),
-    }
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Get the leaf of an array that is number `index_reg`, counted from 1.
-pub(super) fn op_array_leaf(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        ArrayLeaf {
-            reg,
-            index_reg,
-            dest
-        },
-        insn
-    );
-
-    let leaf = match (
-        state.registers[*reg].get_value(),
-        state.registers[*index_reg].get_value(),
-    ) {
-        (Value::Blob(blob), Value::Numeric(Numeric::Integer(index))) => usize::try_from(*index - 1)
-            .ok()
-            .map(|index| leaf_at(blob, index))
-            .transpose()?
-            .flatten(),
-        _ => None,
-    };
-    state
-        .registers
-        .set_value(*dest, leaf.unwrap_or(Value::Null));
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Give an array the leaves in another array, in order.
-pub(super) fn op_array_set_leaves(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(ArraySetLeaves { reg, leaves_reg }, insn);
-
-    let (Value::Blob(blob), Value::Blob(leaves)) = (
-        state.registers[*reg].get_value(),
-        state.registers[*leaves_reg].get_value(),
-    ) else {
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    };
-    let leaves = ArrayValue::decode(leaves)?;
-    let array = ArrayValue::decode(blob)?.with_leaves(&mut leaves.elements.into_iter())?;
-    state.registers.set_value(*reg, array.encode()?);
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Get the number of elements in a record-format array BLOB.
-pub(super) fn op_array_length(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(ArrayLength { reg, dest }, insn);
-
-    let val = state.registers[*reg].get_value();
-    match compute_array_length(val) {
-        Some(count) => state.registers.set_int(*dest, count),
-        None => state.registers.set_null(*dest),
-    };
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Create an array from contiguous registers as a record-format BLOB.
-pub(super) fn op_make_array(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        MakeArray {
-            start_reg,
-            count,
-            elements_are_arrays,
-            dest
-        },
-        insn
-    );
-
-    let end = start_reg
-        .checked_add(*count)
-        .ok_or_else(|| LimboError::InternalError("MakeArray: register range overflow".into()))?;
-    if end > state.registers.len() {
-        return Err(LimboError::InternalError(format!(
-            "MakeArray: register range {}..{} exceeds register file size {}",
-            start_reg,
-            end,
-            state.registers.len()
-        ))
-        .into());
-    }
-    state.registers.set_value(
-        *dest,
-        make_array_from_registers(&state.registers, *start_reg, *count, *elements_are_arrays)?,
-    );
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Extract a field from a struct blob by field index.
-#[inline]
-pub(super) fn op_struct_field(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        StructField {
-            src_reg,
-            field_index,
-            dest,
-        },
-        insn
-    );
-
-    state
-        .registers
-        .decode_blob_column(*src_reg, 0, *field_index, *dest)?;
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Pack a tag name and a value into a union blob.
-/// Format: [tag_name_len: 1 byte][tag_name: N bytes][record-format value]
-/// The tag name is embedded directly in the instruction as a String.
-pub(super) fn op_union_pack(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        UnionPack {
-            tag_index,
-            value_reg,
-            dest,
-        },
-        insn
-    );
-
-    let record =
-        ImmutableRecord::from_registers(std::slice::from_ref(&state.registers[*value_reg]), 1)?;
-    let record_bytes = record.into_payload();
-
-    // Format: [tag_index: 1 byte][record bytes]
-    let mut blob = <crate::ValueBlob as TursoVecExt<u8>>::with_capacity(1 + record_bytes.len());
-    blob.push(*tag_index);
-    blob.extend_from_slice(&record_bytes);
-    state.registers.set_value(*dest, Value::Blob(blob));
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Extract the tag name from a union blob as text.
-/// Format: [tag_index: 1 byte][record-format value]
-/// Looks up tag_index in tag_names to return the variant name.
-pub(super) fn op_union_tag(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        UnionTag {
-            src_reg,
-            dest,
-            tag_names
-        },
-        insn
-    );
-
-    let val = state.registers[*src_reg].get_value();
-    let tag_name = match val {
-        Value::Blob(blob) if !blob.is_empty() => {
-            let tag_index = blob[0] as usize;
-            debug_assert!(
-                tag_index < tag_names.len(),
-                "union tag index {tag_index} out of range (len={})",
-                tag_names.len()
-            );
-            tag_names.get(tag_index)
-        }
-        _ => None,
-    };
-
-    // A register that holds text keeps its buffer: copy the name into it,
-    // without first copying the name into a String that is then freed.
-    match (tag_name, &mut *state.registers.write(*dest)) {
-        (Some(name), Register::Value(Value::Text(existing))) => {
-            existing.do_extend(&name.as_str())?
-        }
-        (Some(name), register) => register.set_text(Text::new(name.clone()))?,
-        (None, register) => register.set_null(),
-    }
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Extract the value from a union blob if the tag name matches.
-pub(super) fn op_union_extract(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        UnionExtract {
-            src_reg,
-            expected_tag,
-            dest,
-        },
-        insn
-    );
-
-    // First pass: check tag index and compute record slice bounds (immutable borrow only)
-    let record_range = match state.registers[*src_reg].get_value() {
-        Value::Null => {
-            state.registers.set_null(*dest);
-            state.pc += 1;
-            return Ok(InsnFunctionStepResult::Step);
-        }
-        Value::Blob(blob) if !blob.is_empty() => {
-            if blob[0] == *expected_tag && blob.len() > 1 {
-                Some(1..blob.len())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    // Decode the record after its tag, using the register file's NaN rule.
-    match record_range {
-        Some(range) => {
-            state
-                .registers
-                .decode_blob_column(*src_reg, range.start, 0, *dest)?;
-        }
-        None => state.registers.set_null(*dest),
-    };
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Concatenate/append/prepend arrays. Runtime dispatch based on operand types.
-pub(super) fn op_array_concat(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        ArrayConcat {
-            lhs,
-            rhs,
-            dest,
-            mode
-        },
-        insn
-    );
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Set element at index in a record-format array BLOB.
-pub(super) fn op_array_set_element(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        ArraySetElement {
-            array_reg,
-            index_reg,
-            value_reg,
-            dest,
-        },
-        insn
-    );
-
-    let arr_val = state.registers[*array_reg].get_value();
-    if matches!(arr_val, Value::Null) {
-        state.registers.set_null(*dest);
-        state.pc += 1;
-    }
-
-    let Value::Numeric(Numeric::Integer(subscript)) = state.registers[*index_reg].get_value()
-    else {
-        state.registers.set_value(*dest, arr_val.clone());
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    };
-
-    let new_val = state.registers[*value_reg].get_value().clone();
-
-    let Value::Blob(blob) = arr_val else {
-        return Err(
-            LimboError::InternalError("ArraySetElement: expected blob array".into()).into(),
-        );
-    };
-    let mut array = ArrayValue::decode(blob)?;
-    if array.dimensions > 1 {
-        return Err(LimboError::ArrayShape("wrong number of array subscripts".to_string()).into());
-    }
-    let position = position_of(array.lower_bound, *subscript)
-        .filter(|position| *position < array.elements.len());
-    match position {
-        Some(position) => {
-            array.elements[position] = new_val;
-            state.registers.set_value(*dest, array.encode()?);
-        }
-        None => state.registers.set_blob(*dest, blob.clone())?,
-    }
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_make_record<C, P>(
@@ -3739,10 +3015,10 @@ pub(super) fn op_blob_write(
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
 pub(super) fn op_result_row(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
+    _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
@@ -7793,7 +7069,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
 ///   `[accumulated: Null|Text, count: Integer, first_separator_len: Integer,
 ///     separator_lengths: Blob]`
 /// - **JsonGroup***: `[raw_jsonb: Blob]` - accumulated raw JSONB bytes
-/// - **ArrayAgg/Mode/PercentileCont/PercentileDisc**: buffer every input value by growing the
+/// - **Mode/PercentileCont/PercentileDisc**: buffer every input value by growing the
 ///   payload `Vec` (one push per row); the leading slots hold a running count and, for the
 ///   ordered-set aggregates, the collation / percentile fraction to use at finalize time.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::AggAccumulate)]
@@ -9797,9 +9073,11 @@ fn op_agg_step_dialect(
     aggregate: &crate::dialect::DialectAggregate,
     connection: &Arc<Connection>,
 ) -> InsnResult {
+    let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
         site: &aggregate.site,
         connection,
+        times,
     };
     // Take the state out of its register while the function reads the arguments.
     let accumulator = std::mem::replace(
@@ -10096,9 +9374,11 @@ pub(super) fn op_agg_final(
             dest_reg,
             "a dialect aggregate's state gives its value once"
         );
+        let times = state.times_of_statement(connection);
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
             connection,
+            times,
         };
         let accumulator = std::mem::replace(
             &mut *state.registers.write(acc_reg),
@@ -10991,11 +10271,10 @@ pub(super) fn op_function(
                 collation: &func.collation,
                 pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
             };
-            let value = connection.dialect_ref().call_scalar(
-                &context,
-                scalar_func,
-                &state.registers[*start_reg..*start_reg + arg_count],
-            )?;
+            let args = &state.registers[*start_reg..*start_reg + arg_count];
+            let value = connection
+                .dialect_ref()
+                .call_scalar(&context, scalar_func, args)?;
             state.registers.set_value(*dest, value);
         }
         crate::function::Func::Vector(vector_func) => {
@@ -11154,14 +10433,14 @@ pub(super) fn op_function(
 
             let (new_name, new_tbl_name, new_sql) = match alter_func {
                 AlterTableFunc::RenameTable => {
-                    let rename_from = {
+                    let original_rename_from = {
                         match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(rename_from) => {
-                                normalize_ident(connection.ident_rules(), rename_from.as_str())
-                            }
+                            Value::Text(rename_from) => rename_from,
                             _ => panic!("rename_from parameter should be TEXT"),
                         }
                     };
+                    let rename_from =
+                        normalize_ident(connection.ident_rules(), original_rename_from.as_str());
 
                     let original_rename_to = {
                         match &state.registers[*start_reg + 6].get_value() {
@@ -11222,6 +10501,20 @@ pub(super) fn op_function(
                         let Value::Text(sql) = sql else {
                             break 'sql None;
                         };
+                        match rewrite_stored_sql_for_alter(
+                            connection,
+                            entry_type.as_str(),
+                            *root_page,
+                            sql.as_str(),
+                            &crate::dialect::TableChange::RenameTable {
+                                from: original_rename_from.as_str(),
+                                to: original_rename_to.as_str(),
+                            },
+                        )? {
+                            crate::dialect::StoredRewrite::Text(sql) => break 'sql Some(sql),
+                            crate::dialect::StoredRewrite::Unchanged => break 'sql None,
+                            crate::dialect::StoredRewrite::ByEngine => {}
+                        }
                         let cmd = parse_schema_sql_for_alter(
                             connection.dialect().as_ref(),
                             entry_type.as_str(),
@@ -11541,14 +10834,13 @@ pub(super) fn op_function(
                     (new_name, new_tbl_name, new_sql)
                 }
                 AlterTableFunc::AlterColumn | AlterTableFunc::RenameColumn => {
-                    let table = {
+                    let original_table = {
                         match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(rename_to) => {
-                                normalize_ident(connection.ident_rules(), rename_to.as_str())
-                            }
+                            Value::Text(table) => table,
                             _ => panic!("table parameter should be TEXT"),
                         }
                     };
+                    let table = normalize_ident(connection.ident_rules(), original_table.as_str());
 
                     let original_rename_from = {
                         match &state.registers[*start_reg + 6].get_value() {
@@ -11574,6 +10866,24 @@ pub(super) fn op_function(
                         let Value::Text(sql) = sql else {
                             break 'sql None;
                         };
+                        // ALTER COLUMN on PostgreSQL text fails before anything is stored.
+                        if matches!(alter_func, AlterTableFunc::RenameColumn) {
+                            match rewrite_stored_sql_for_alter(
+                                connection,
+                                entry_type.as_str(),
+                                *root_page,
+                                sql.as_str(),
+                                &crate::dialect::TableChange::RenameColumn {
+                                    table: original_table.as_str(),
+                                    from: original_rename_from.as_str(),
+                                    to: column_def.col_name.as_str(),
+                                },
+                            )? {
+                                crate::dialect::StoredRewrite::Text(sql) => break 'sql Some(sql),
+                                crate::dialect::StoredRewrite::Unchanged => break 'sql None,
+                                crate::dialect::StoredRewrite::ByEngine => {}
+                            }
+                        }
                         let cmd = parse_schema_sql_for_alter(
                             connection.dialect().as_ref(),
                             entry_type.as_str(),
@@ -11974,6 +11284,33 @@ impl Clock for StatementClock<'_> {
 }
 
 pub(super) type OpAttachState = crate::attach::AttachDatabaseState;
+
+/// Asks the dialect to apply `change` to a schema row's stored text. Only table and index
+/// rows can hold PostgreSQL text. Other rows hold SQLite text, which core changes itself.
+fn rewrite_stored_sql_for_alter(
+    connection: &Connection,
+    entry_type: &str,
+    root_page: i64,
+    sql: &str,
+    change: &crate::dialect::TableChange<'_>,
+) -> Result<crate::dialect::StoredRewrite> {
+    let dialect = connection.dialect();
+    if entry_type == "index" {
+        return dialect.rewrite_stored_index_sql(sql, change);
+    }
+    if entry_type != "table" || root_page == 0 {
+        return Ok(crate::dialect::StoredRewrite::ByEngine);
+    }
+    let rewrite = dialect.rewrite_stored_table_sql(sql, change)?;
+    if let crate::dialect::StoredRewrite::Text(text) = &rewrite {
+        // Parse the new text as a reopen would. If that fails, the statement fails and
+        // the row keeps its old text.
+        connection.with_schema(crate::MAIN_DB_ID, |schema| {
+            dialect.parse_table_sql(schema, text, root_page)
+        })?;
+    }
+    Ok(rewrite)
+}
 
 pub(super) fn op_sequence(
     _program: &Program,
@@ -14580,7 +13917,8 @@ pub(super) fn op_catalog_apply(
         CatalogApply {
             db,
             apply,
-            value_regs
+            value_regs,
+            bound_expressions
         },
         insn
     );
@@ -14588,7 +13926,19 @@ pub(super) fn op_catalog_apply(
         .iter()
         .map(|reg| state.registers[*reg].get_value().clone())
         .collect::<Vec<Value>>();
-    connection.with_database_schema_mut(*db, |schema| apply.apply(schema, &values))??;
+    connection.with_database_schema_mut(*db, |schema| match bound_expressions {
+        crate::dialect::BoundExpressions::Keep => apply.apply(schema, &values),
+        crate::dialect::BoundExpressions::BindAgain => {
+            let before = schema.try_clone()?;
+            apply.apply(schema, &values)?;
+            schema
+                .bind_schema_expressions_again(&connection.dialect(), &connection.syms.read())
+                .inspect_err(|_| {
+                    // A reopen would fail the same way, so fail now and restore the schema.
+                    *schema = before;
+                })
+        }
+    })??;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -15531,12 +14881,12 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     if let Some(cookie) = temp_schema_cookie {
                         schema.schema_version = cookie;
                     }
-                    // The schema already holds every stored type.
-                    schema.populate_types_views_then_indices(
+                    schema.populate_views_then_indices(
                         &dialect,
                         &syms,
                         unbuilt,
                         has_mv_store,
+                        Some(crate::schema::StoredBindFailure::OfStatement),
                     )
                 })??;
 
@@ -17235,6 +16585,16 @@ pub(super) fn op_rename_table(
 
     let conn = connection.clone();
 
+    // Automatic indexes are named after the table's mangled name, as in its schema row.
+    let mangled_from = crate::namespace::mangle_name(*namespace, &normalized_from);
+    // The new name is as the statement wrote it.
+    let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
+    let dialect = conn.dialect();
+    let stored_change = crate::dialect::TableChange::RenameTable {
+        from: &mangled_from,
+        to: &mangled_to,
+    };
+
     conn.with_database_schema_mut(*db, |schema| -> crate::Result<()> {
         if let Some(mut indexes) = schema.take_indices(*namespace, &normalized_from) {
             indexes.iter_mut().for_each(|index| {
@@ -17295,10 +16655,23 @@ pub(super) fn op_rename_table(
                     // rewritten expression.
                     check.source = None;
                 }
+                // The same for generated columns. Only the PostgreSQL
+                // frontend accepts a table name in such an expression.
+                for column in btree.columns_mut().iter_mut() {
+                    if let Some(expr) = column.generated_expr_mut() {
+                        rewrite_check_expr_table_refs(
+                            connection.ident_rules(),
+                            expr,
+                            &normalized_from,
+                            &normalized_to,
+                        );
+                    }
+                }
 
                 // The name keeps the case that the statement gave the new
                 // name, as the schema row does.
                 btree.name = Ident::with_rules(to.clone(), btree.name.rules());
+                btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
@@ -17339,6 +16712,7 @@ pub(super) fn op_rename_table(
                         fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
                     }
                 }
+                child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
             }
         }
 
@@ -17596,15 +16970,14 @@ pub(super) fn op_drop_column(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        DropColumn {
-            db,
-            namespace,
-            table,
-            column_index
-        },
-        insn
-    );
+    load_insn!(DropColumn { data }, insn);
+    let crate::vdbe::insn::DropColumnData {
+        db,
+        namespace,
+        table,
+        column_index,
+        dialect_sql,
+    } = data.as_ref();
 
     let conn = connection.clone();
 
@@ -17644,6 +17017,7 @@ pub(super) fn op_drop_column(
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
+                btree.dialect_sql.clone_from(dialect_sql);
                 btree.columns_mut().remove(*column_index);
                 // Remove column-level CHECK constraints for the dropped column
                 btree.check_constraints.retain(|c| {
@@ -17797,6 +17171,7 @@ pub(super) fn op_add_column(
             &dialect,
             &conn.syms.read(),
             |btree, _| {
+                btree.dialect_sql.clone_from(&data.dialect_sql);
                 btree.columns_mut().try_push(data.column.clone())?;
                 // Update CHECK constraints to include any constraints from the new column
                 btree.check_constraints = new_check_constraints;
@@ -17834,14 +17209,14 @@ pub(super) fn op_alter_column(
 
     let conn = connection.clone();
 
-    let dialect = conn.dialect();
-    // The statement checked the definition with the connection's search path, so use it here too.
+    let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
+    // Use the connection's search order, as the statement did when it checked the column.
     let search_order: Vec<_> = conn
         .search_order()
         .into_iter()
         .map(|qualifier| qualifier.target)
         .collect();
-    let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
+    let (old_column_name, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
             .expect("table being ALTERed should be in schema");
@@ -17868,7 +17243,7 @@ pub(super) fn op_alter_column(
                     },
                 )
         });
-        (old_column_name, table.is_strict(), new_column)
+        (old_column_name, new_column)
     });
     let new_column = new_column.transpose()?;
     let new_name = definition.col_name.as_str().to_owned();
@@ -17971,11 +17346,26 @@ pub(super) fn op_alter_column(
                 }
                 match &new_column {
                     None => {
+                        btree.rewrite_dialect_sql(
+                            dialect.as_ref(),
+                            &crate::dialect::TableChange::RenameColumn {
+                                table: &crate::namespace::mangle_name(
+                                    *namespace,
+                                    &normalized_table_name,
+                                ),
+                                from: &old_column_name,
+                                to: &new_name,
+                            },
+                        )?;
                         btree.columns_mut()[*column_index]
                             .name
                             .clone_from(&new_name);
                     }
                     Some(new_column) => {
+                        turso_assert!(
+                            btree.dialect_sql.is_none(),
+                            "ALTER COLUMN is refused for a table whose text the dialect wrote"
+                        );
                         btree.columns_mut()[*column_index] = new_column.clone();
                     }
                 }
@@ -18282,6 +17672,7 @@ pub(super) fn op_add_constraint(
             &dialect,
             &connection.syms.read(),
             |btree, _| {
+                btree.dialect_sql.clone_from(&data.dialect_sql);
                 btree.unique_sets = unique_sets;
                 btree.foreign_keys = foreign_keys;
                 btree.check_constraints = check_constraints;
@@ -18336,6 +17727,7 @@ pub(super) fn op_dialect_call(
         },
         insn
     );
+    let times = state.times_of_statement(connection);
     let args = &state.registers[*start_reg..*start_reg + call.site.arguments.len()];
     if call.strict
         && args
@@ -18349,6 +17741,7 @@ pub(super) fn op_dialect_call(
     let context = crate::dialect::CallContext {
         site: &call.site,
         connection,
+        times,
     };
     let value = call.func.call(&context, args)?;
     value.check_length_limit()?;
@@ -18372,9 +17765,11 @@ pub(super) fn op_dialect_array_open(
         },
         insn
     );
+    let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
         site: &array.site,
         connection,
+        times,
     };
     let elements = array
         .ops
@@ -18464,9 +17859,11 @@ pub(super) fn op_dialect_array_close(
         .dialect_array_loops
         .remove(loop_reg)
         .expect("DialectArrayOpen starts the loop");
+    let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
         site: &array.site,
         connection,
+        times,
     };
     let value = array.ops.with_elements(
         &context,
@@ -20448,7 +19845,7 @@ fn op_vacuum_into_inner(
                 let encryption_opts = target.encryption_opts()?;
                 let source_db = connection.get_source_database(source_db_id);
                 // Mirror source feature flags to the output so schema replay
-                // can resolve custom types, generated columns, vtab modules, etc.
+                // can resolve generated columns, vtab modules, etc.
                 // A connection opens an encrypted database only with its cipher and key, so the
                 // copy of an encrypted source does not need the encryption opt-in.
                 let output_opts = vacuum_target_opts_from_source(&source_db).with_encryption(

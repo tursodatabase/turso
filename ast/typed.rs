@@ -250,6 +250,9 @@ pub enum ResultListUse {
     Query,
     /// An arm of a set operation.
     SetOperationArm,
+    /// The query of a subquery that is an input of a set operation
+    /// ([crate::SelectTable::Select::set_operation_input]).
+    SetOperationInput,
     /// The source of an INSERT.
     InsertSource,
 }

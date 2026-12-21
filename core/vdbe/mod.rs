@@ -1426,6 +1426,14 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    /// The start times of the statement and its transaction, fixed until the statement
+    /// ends. See `ScalarFuncContext::statement_times`.
+    fn times_of_statement(&mut self, connection: &Connection) -> crate::dialect::StatementTimes {
+        *self.statement_times.get_or_insert_with(|| {
+            crate::dialect::StatementTimes::new(connection.current_time_wall_clock(), connection)
+        })
+    }
+
     #[cfg(test)]
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
         Self::new_with_nan_policy(max_registers, max_cursors, NanPolicy::Null)

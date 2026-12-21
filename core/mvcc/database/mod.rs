@@ -6,7 +6,7 @@ use crate::ast::SortOrder;
 use crate::connection::DeferredFkViolations;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
-use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
+use crate::mvcc::sqlite_schema_row::SqliteSchemaRow;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -58,7 +58,7 @@ use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap as StdHashMap};
+use std::collections::HashMap as StdHashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::Bound;
@@ -229,7 +229,7 @@ impl SortableIndexKey {
     fn reject_fallible_comparator(&self) -> Result<()> {
         for info in self.metadata.key_info.iter() {
             match &info.collation {
-                CollationSeq::Text(_) | CollationSeq::Type(_) => {}
+                CollationSeq::Text(_) => {}
                 // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
                 // fail. So it takes only typed keys with a total comparison. Other keys need a
                 // list whose comparison can fail.
@@ -2079,8 +2079,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         // Use the connection's tx-level schema_did_change flag as the
         // single source of truth.  This flag is set by SetCookie(SchemaVersion)
         // which every DDL emits, so it covers all schema-changing operations
-        // including ones that don't write to sqlite_schema (e.g. AddType
-        // writing to __turso_internal_types for custom types).
+        // including ones that don't write to sqlite_schema (e.g. a statement
+        // that changes only the dialect's own tables).
         let schema_did_change_from_tx = matches!(
             connection.get_tx_state(),
             crate::connection::TransactionState::Write {
@@ -4614,8 +4614,9 @@ pub struct RecoverCtx {
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
     schema_rows: HashMap<i64, ImmutableRecord>,
-    /// CREATE TYPE statements in the types table, by rowid.
-    type_sqls: BTreeMap<i64, String>,
+    /// The table ids of [`crate::Dialect::schema_state_tables`]. None before the first
+    /// frame reads them.
+    state_table_ids: Option<Vec<(MVTableId, &'static str)>>,
     dropped_root_pages: HashSet<i64>,
     current_schema: Arc<Schema>,
     index_infos: HashMap<(MVTableId, IndexOpKind), Arc<IndexInfo>>,
@@ -9875,7 +9876,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             replay_cutoff_ts: persistent_tx_ts_max,
                             max_commit_ts_seen: persistent_tx_ts_max,
                             schema_rows,
-                            type_sqls,
+                            state_table_ids: None,
                             dropped_root_pages: HashSet::default(),
                             current_schema,
                             index_infos: HashMap::default(),
@@ -10089,59 +10090,71 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     _ => {}
                 }
             }
-            // CREATE TYPE and DROP TYPE write the types table. The rebuilt
-            // schema needs those types to give indexes their columns' type
-            // orders, so stage the types table the same way.
-            let types_table_id = if connection.experimental_custom_types_enabled() {
-                let schema_rows = schema_rows_after.as_ref().unwrap_or(&schema_rows);
-                types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                    .map(|root_page| self.get_table_id_from_root_page(root_page))
-            } else {
-                None
-            };
-            let mut type_sqls_after: Option<BTreeMap<i64, String>> = None;
-            for parsed_op in &frame {
-                match parsed_op {
-                    ParsedOp::UpsertTable {
-                        rowid,
-                        record_bytes,
-                        ..
-                    } if Some(rowid.table_id) == types_table_id => {
-                        let sql = Schema::type_sql_from_record(
-                            &ImmutableRecordRef::from_bin_record(record_bytes),
-                        )?;
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .insert(rowid.row_id.to_int_or_panic(), sql);
+            // A frame can write a `CREATE TYPE` and a table with a column of that type, so
+            // the frame's schema gets the state rows that the frame writes.
+            let state_tables = connection.dialect().schema_state_tables();
+            let mut state_rows = Vec::new();
+            if !state_tables.is_empty() {
+                if ctx.state_table_ids.is_none() || schema_rows_after.is_some() {
+                    let mut ids = Vec::new();
+                    for record in schema_rows_after.as_ref().unwrap_or(&schema_rows).values() {
+                        let row = SqliteSchemaRow::from_record_bytes(record.get_payload())?;
+                        let table = state_tables.iter().find(|table| **table == row.name);
+                        if let Some(table) = table.filter(|_| row.row_type == "table") {
+                            ids.push((self.get_table_id_from_root_page(row.root_page), *table));
+                        }
                     }
-                    ParsedOp::DeleteTable { rowid, .. }
-                        if Some(rowid.table_id) == types_table_id =>
-                    {
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .remove(&rowid.row_id.to_int_or_panic());
-                    }
-                    _ => {}
+                    ctx.state_table_ids = Some(ids);
+                }
+                let ids = ctx
+                    .state_table_ids
+                    .as_deref()
+                    .expect("the ids of the state tables are set before this");
+                for parsed_op in &frame {
+                    let (rowid, record) = match parsed_op {
+                        ParsedOp::UpsertTable {
+                            rowid,
+                            record_bytes,
+                            ..
+                        } => (rowid, Some(record_bytes)),
+                        ParsedOp::DeleteTable { rowid, .. } => (rowid, None),
+                        _ => continue,
+                    };
+                    let Some((_, table)) = ids.iter().find(|(id, _)| *id == rowid.table_id) else {
+                        continue;
+                    };
+                    state_rows.push(crate::dialect::SchemaStateRow {
+                        table,
+                        rowid: rowid.row_id.to_int_or_panic(),
+                        values: record
+                            .map(|record| {
+                                ImmutableRecordRef::from_bin_record(record).get_values_owned()
+                            })
+                            .transpose()?
+                            // The dialect API takes a std Vec and the record gives a Vec of
+                            // core's allocator. On stable they are the same type.
+                            .map(|values| values.into_iter().collect()),
+                    });
+                }
+                if !state_rows.is_empty() && schema_rows_after.is_none() {
+                    schema_rows_after = Some(schema_rows.clone());
                 }
             }
             // schema_rows_after is Some if the frame changes the schema
             let schema_rows_after = schema_rows_after;
 
             let schema_after = match schema_rows_after.as_ref() {
-                Some(schema_rows_after) => {
-                    let type_sqls_after = type_sqls_after.as_ref().unwrap_or(&type_sqls);
-                    Some(
-                        self.build_schema_from_rows(
-                            connection,
-                            schema_rows_after
-                                .iter()
-                                .map(|(rowid, record)| (*rowid, record.get_payload())),
-                            &type_sqls_after.values().cloned().collect::<Vec<_>>(),
-                            self.global_schema_cookie().unwrap_or(cookie),
-                            &ctx.preserved_table_valued_functions,
-                        )?,
-                    )
-                }
+                Some(schema_rows_after) => Some(
+                    self.build_schema_from_rows(
+                        connection,
+                        schema_rows_after
+                            .iter()
+                            .map(|(rowid, record)| (*rowid, record.get_payload())),
+                        &state_rows,
+                        self.global_schema_cookie().unwrap_or(cookie),
+                        &ctx.preserved_table_valued_functions,
+                    )?,
+                ),
                 None => None,
             };
 
@@ -10577,19 +10590,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map(|header| header.schema_cookie.get())
     }
 
-    /// Build a `Schema` from `sqlite_schema` records, given as (rowid, record),
-    /// and the CREATE TYPE statements `type_sqls`.
+    /// Build a `Schema` from `sqlite_schema` records, given as (rowid, record).
+    /// The dialect state is the connection's, changed by `state_rows`.
     fn build_schema_from_rows<'r>(
         &self,
         connection: &Arc<Connection>,
         schema_rows: impl IntoIterator<Item = (i64, &'r [u8])>,
-        type_sqls: &[String],
+        state_rows: &[crate::dialect::SchemaStateRow],
         schema_cookie: u32,
         preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<Arc<Schema>> {
         let mut fresh = connection.db.new_schema()?;
         fresh.schema_version = schema_cookie;
         Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
+        // The connection's dialect state has the rows of the file and of earlier frames.
+        // `state_rows` are the changes of this frame. Both come before the tables.
+        fresh
+            .dialect_schema
+            .clone_from(&connection.schema.read().dialect_schema);
+        if !state_rows.is_empty() {
+            connection
+                .dialect()
+                .apply_schema_state_rows(&mut fresh, state_rows)?;
+        }
         let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
         let syms = connection.syms.read();
         let mv_store = connection.db.get_mv_store().clone();
@@ -10623,11 +10646,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 connection.dialect().as_ref(),
             )?;
         }
-        fresh.populate_types_views_then_indices(
+        fresh.populate_views_then_indices(
             &connection.dialect(),
             &syms,
             unbuilt,
             mv_store.is_some(),
+            // Recovery is part of an open, and the open's load steps run after it.
+            crate::schema::StoredBindFailure::of_load(connection.dialect().as_ref()),
         )?;
 
         Ok(Arc::new(fresh))

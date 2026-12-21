@@ -13,7 +13,7 @@ use crate::{
     translate::{
         collate::CollationSeq,
         emitter::{MaterializedColumnRef, Resolver, TransactionMode},
-        plan::{ColumnMask, NameSource, ResultSetColumn, TableReferences},
+        plan::{NameSource, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
 };
@@ -290,7 +290,7 @@ pub struct ProgramBuilder {
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column.
-    /// None when no types were worked out for the statement.
+    /// None when the statement has no typer.
     pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     /// Bytecode instructions emitted so far.
     pub(crate) insns: Vec<Insn>,
@@ -323,7 +323,7 @@ pub struct ProgramBuilder {
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
-    /// True once any `Insn::Function` or `Insn::TypeConversion` has been
+    /// True once any `Insn::Function` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
     /// True once code that may raise an ABORT was emitted. See
@@ -370,8 +370,8 @@ pub struct ProgramBuilder {
     pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
 }
 
-/// The maps of a builder that only some programs fill: the hash joins, the
-/// expressions of custom types and the attached databases use them. Each
+/// The maps of a builder that only some programs fill: the hash joins and
+/// the attached databases use them. Each
 /// prepare makes a builder, and most programs fill none of these maps, so a
 /// builder makes them at the first insert.
 #[derive(Default)]
@@ -552,10 +552,9 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, the values INSERT and UPDATE write to custom-type columns
-    /// are already stored values, so they are written without ENCODE. Set
-    /// for statements that copy rows, such as VACUUM's table copy and an
-    /// ON UPDATE CASCADE action.
+    /// When set, the values that INSERT and UPDATE write are values that a
+    /// table already stored. Set for statements that copy rows, such as
+    /// VACUUM's table copy and an ON UPDATE CASCADE action.
     pub(crate) const fn writes_stored_values(self) -> bool {
         self.get(Self::WRITES_STORED_VALUES)
     }
@@ -1476,9 +1475,8 @@ impl ProgramBuilder {
             .set_readonly(self.flags.readonly() & insn.is_readonly());
         self.flags
             .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
-        // Any function can raise at runtime, and so can the conversion of a
-        // type; see Self::may_abort.
-        if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
+        // Any function can raise at runtime; see Self::may_abort.
+        if matches!(insn, Insn::Function { .. }) {
             self.emitted_function_call = true;
         }
 

@@ -1256,7 +1256,7 @@ impl AggContext {
     }
 
     /// Get a mutable reference to the builtin payload Vec (for aggregates that
-    /// grow the payload, e.g. array_agg).
+    /// grow the payload, e.g. mode).
     pub(crate) fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,

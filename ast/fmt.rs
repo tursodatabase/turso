@@ -709,6 +709,8 @@ impl WriteSql for Stmt {
                 s.text("RETURN")?;
                 body.write_sql(s, context)
             }
+            // The text is in the frontend's syntax.
+            Self::DialectCatalog { sql } => s.text(sql),
             Self::DropFunction {
                 if_exists,
                 functions,
@@ -1052,15 +1054,7 @@ impl WriteSql for Expr {
             }
             Self::Unresolved(unresolved) => unresolved.write_sql(s, context),
             Self::Typed(typed) => typed.write_sql(s, context),
-            Self::Literal(lit) | Self::TypedConst { value: lit, .. } => lit.write_sql(s, context),
-            // Written with the function id, since that is all the engine knows.
-            // Not valid SQL.
-            Self::TypedCall { function, args, .. } => {
-                s.text(&format!("f{}", function.0))?;
-                s.punct("(")?;
-                comma(args, s, context)?;
-                s.punct(")")
-            }
+            Self::Literal(lit) => lit.write_sql(s, context),
             Self::Name(name) => name.write_sql(s, context),
             Self::NotNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
@@ -1430,6 +1424,7 @@ impl WriteSql for SelectTable {
                 select,
                 alias,
                 lateral,
+                ..
             } => {
                 if *lateral {
                     s.keyword("LATERAL")?;
@@ -2452,6 +2447,15 @@ impl WriteSql for TypeSize {
                 size1.write_sql(s, context)?;
                 s.punct(",")?;
                 size2.write_sql(s, context)
+            }
+            Self::Modifiers(modifiers) => {
+                for (i, modifier) in modifiers.iter().enumerate() {
+                    if i > 0 {
+                        s.punct(",")?;
+                    }
+                    modifier.write_sql(s, context)?;
+                }
+                Ok(())
             }
         }
     }

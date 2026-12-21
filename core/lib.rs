@@ -146,12 +146,11 @@ pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
-    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
-    DomainDefinition, DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropType, DropView, EnumLabelChange, FunctionScope, GrantedPrivilege, NewOwner,
-    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
-    SqlFunction, SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable,
+    Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks, DialectTyper, DropColumn,
+    DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes, TableText,
     TempTriggerOfRenamedTable,
 };
 pub(crate) use error::bail_error;
@@ -180,20 +179,10 @@ pub use io::{
     SyscallIO, WriteCompletion, IO,
 };
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
-pub use numeric::{
-    decimal::{
-        fit_stored_numeric, format_numeric_text, numeric_arithmetic, numeric_function,
-        numeric_typmod_error, stored_numeric_from_text, stored_numeric_text, Decimal,
-        NumericFunction, NumericOperator,
-    },
-    double::Double,
-    Numeric,
-};
+pub use numeric::{double::Double, Numeric};
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
 pub use security::roles::{SessionRole, UsageRole};
-pub use statement::{
-    ColumnOrigin, ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter,
-};
+pub use statement::{ColumnOrigin, ColumnTypeInfo, Statement, StatementStatusCounter};
 pub use storage::{
     buffer_pool::BufferPool,
     database::{DatabaseStorage, IOContext},
@@ -206,7 +195,7 @@ pub use storage::{
     },
 };
 pub use translate::collate::CollationSeq;
-pub use translate::expr::{walk_expr, walk_expr_mut, WalkControl};
+pub use translate::expr::{walk_expr, walk_expr_mut, AnalyzedExpression, WalkControl};
 pub use translate::sequence::{emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write};
 pub use turso_ext::ContextDestructor;
 pub use turso_macros::{
@@ -218,18 +207,17 @@ pub use turso_macros::{
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
 pub use types::array_text::{
-    array_text, parse_text_array_of_texts, parse_text_array_of_texts_value, parse_text_array_value,
-    read_text_array_of_texts, text_array_literal, ArrayTextError,
+    parse_text_array_of_texts, parse_text_array_value, text_array_literal,
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{
-    database_path_from_uri, rewrite_select_expressions, single_value_of, walk_schema_expressions,
-    IOExt, SchemaExprOwner,
+    database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
+    SchemaExprOwner,
 };
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
-    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
+    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral,
 };
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{

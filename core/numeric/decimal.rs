@@ -1,9 +1,7 @@
-//! The `numeric` type: an exact decimal number that behaves as PostgreSQL's
-//! numeric does.
+//! An exact decimal in PostgreSQL's numeric format. Only `numeric_fit` uses it, to round
+//! a stored numeric to a scale and check its precision.
 
-mod arithmetic;
-mod functions;
-mod order;
+mod round;
 mod typmod;
 mod value;
 

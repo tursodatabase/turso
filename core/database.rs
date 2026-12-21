@@ -961,7 +961,7 @@ impl Database {
     ) -> Result<Self> {
         let opts = options.db_opts;
         let dialect = options.dialect.clone();
-        if opts.enable_custom_types && !dialect.requires_custom_types() {
+        if opts.enable_custom_types {
             return Err(LimboError::InvalidArgument(
                 CUSTOM_TYPES_REMOVED.to_string(),
             ));
@@ -1006,8 +1006,7 @@ impl Database {
             path,
             wal_path,
             schema: Arc::new(Mutex::new(Arc::new({
-                let mut schema = dialect.new_schema(enable_custom_types)?;
-                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                let mut schema = dialect.new_schema()?;
                 schema.set_dialect(Arc::clone(&dialect));
                 schema
             }))),
@@ -3883,10 +3882,7 @@ impl Database {
     }
 
     pub(crate) fn new_schema(&self) -> Result<Schema> {
-        let mut schema = self
-            .dialect
-            .new_schema(self.experimental_custom_types_enabled())?;
-        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        let mut schema = self.dialect.new_schema()?;
         schema.set_dialect(Arc::clone(&self.dialect));
         Ok(schema)
     }

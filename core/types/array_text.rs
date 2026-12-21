@@ -1,38 +1,26 @@
-use std::fmt::Write;
+use crate::types::Value;
+use crate::vdbe::array_value::{ArrayValue, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS};
 
-use crate::dialect::Dialect;
-use crate::numeric::Numeric;
-use crate::types::{TextOutput, Value};
-use crate::vdbe::array_value::{
-    inner_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS,
-};
-use crate::{LimboError, Result};
-
-/// Parse a text array literal in PG format `{1, hello, NULL}` into a Vec<Value>.
-/// Handles integers, floats, strings (quoted and unquoted), and NULL.
-pub(crate) fn parse_text_array(text: &str) -> Option<Vec<Value>> {
-    parse_text_array_value(text).map(|array| array.elements)
-}
-
-/// [parse_text_array] with the lower bound that the text gives.
+/// Parse a text array literal in PG format `{1, hello, NULL}`, with the lower bound that the
+/// text gives. Handles integers, floats, strings (quoted and unquoted), and NULL.
 pub fn parse_text_array_value(text: &str) -> Option<ArrayValue> {
     parse_text_array_as(text, UnquotedElements::Numbers)
 }
 
-/// [parse_text_array] for an array whose elements are texts, such as a
+/// [parse_text_array_value] for an array whose elements are texts, such as a
 /// `text[]`: an unquoted `1.0` stays the text `1.0`.
 pub fn parse_text_array_of_texts(text: &str) -> Option<Vec<Value>> {
     parse_text_array_of_texts_value(text).map(|array| array.elements)
 }
 
 /// [parse_text_array_of_texts] with the lower bound that the text gives.
-pub fn parse_text_array_of_texts_value(text: &str) -> Option<ArrayValue> {
+fn parse_text_array_of_texts_value(text: &str) -> Option<ArrayValue> {
     parse_text_array_as(text, UnquotedElements::Texts)
 }
 
 /// Why a text is not the text of an array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrayTextError {
+enum ArrayTextError {
     Malformed,
     /// The text has more than MAX_DIMENSIONS dimensions.
     TooManyDimensions,
@@ -323,7 +311,14 @@ fn write_pg_text_element(result: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vdbe::array_value::encode_array;
+
+    fn read_text_array_of_texts(text: &str) -> std::result::Result<ArrayValue, ArrayTextError> {
+        read_text_array_as(text, UnquotedElements::Texts)
+    }
+
+    fn parse_text_array(text: &str) -> Option<Vec<Value>> {
+        parse_text_array_value(text).map(|array| array.elements)
+    }
 
     #[test]
     fn test_parse_text_array_multibyte_utf8() {

@@ -263,20 +263,12 @@ pub enum Stmt {
         /// The functions to drop, as the statement names them.
         functions: Vec<FunctionSignature>,
     },
-    /// `CREATE DOMAIN`
-    CreateDomain {
-        /// `IF NOT EXISTS`
-        if_not_exists: bool,
-        /// domain name
-        domain_name: String,
-        /// base type (primitive or another domain/custom type)
-        base_type: String,
-        /// default expression
-        default: Option<Box<Expr>>,
-        /// NOT NULL constraint
-        not_null: bool,
-        /// CHECK constraints
-        constraints: Vec<DomainConstraint>,
+    /// A statement that only the dialect's catalog knows, such as PostgreSQL's
+    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it a write transaction,
+    /// the catalog's instructions and a new schema cookie.
+    DialectCatalog {
+        /// The statement text as the frontend got it. The catalog parses it again.
+        sql: String,
     },
     /// `DELETE`
     Delete {
@@ -516,16 +508,16 @@ pub trait ColumnTypes {
     /// The result column types of the subquery behind an [Expr::SubqueryResult].
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ValueType>;
 
-/// SQL expression
-/// Pre-resolved field/variant index for FieldAccess expressions.
-/// Populated during binding so that translation can emit instructions directly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum FieldAccessResolution {
-    StructField { field_index: usize },
-    UnionVariant { tag_index: u8 },
+    /// The number of query levels between a column of `table` and the expression that reads
+    /// it: 0 for a table of the expression's own query, 1 for the query around it.
+    fn column_level(&self, table: TableInternalId) -> usize;
+
+    /// The tables of the queries around the subquery behind an [Expr::SubqueryResult] that the
+    /// subquery and the subqueries in it read.
+    fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId>;
 }
 
+/// SQL expression
 // https://sqlite.org/syntax/expr.html
 //
 // Large and rare parts, such as subqueries and window definitions, are boxed.
@@ -817,14 +809,8 @@ impl Parameter {
     }
 
     /// A parameter that stands for a column of the caller of a subprogram,
-    /// with the given custom type and collation, or for the rowid when
-    /// `is_rowid` is true.
-    pub fn for_column(
-        index: NonZeroU32,
-        custom_type: Option<Type>,
-        collation: Option<&str>,
-        is_rowid: bool,
-    ) -> Self {
+    /// with the given collation, or for the rowid when `is_rowid` is true.
+    pub fn for_column(index: NonZeroU32, collation: Option<&str>, is_rowid: bool) -> Self {
         Self {
             index,
             kind: ParameterKind::CallerColumn {
@@ -922,12 +908,9 @@ impl Expr {
         Expr::Binary(Box::new(lhs), operator, Box::new(rhs))
     }
 
-    /// A register that holds no custom-type value.
+    /// The value in `register`.
     pub fn register(register: usize) -> Expr {
-        Expr::Register {
-            register,
-            custom_type: None,
-        }
+        Expr::Register { register }
     }
 
     pub fn not_null(expr: Expr) -> Expr {
@@ -1388,6 +1371,9 @@ pub enum SelectTable {
         select: Select,
         alias: Option<As>,
         lateral: bool,
+        /// The subquery is an input of a set operation, written as a subquery because it has
+        /// its own ORDER BY, LIMIT, OFFSET or WITH. The SQLite parser writes false.
+        set_operation_input: bool,
     },
     /// subquery
     Sub(FromClause, Option<As>),
@@ -2745,6 +2731,9 @@ pub enum TypeSize {
     MaxSize(Box<Expr>),
     /// precision
     TypeSize(Box<Expr>, Box<Expr>),
+    /// Three or more modifiers, as in `numeric(1, 2, 3)`. Only the PostgreSQL parser writes
+    /// them, because there a type's typmodin function decides how many modifiers it takes.
+    Modifiers(Vec<Box<Expr>>),
 }
 
 /// Transaction types

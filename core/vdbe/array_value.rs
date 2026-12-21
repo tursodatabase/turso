@@ -48,42 +48,7 @@ impl ArrayValue {
     }
 }
 
-/// The number of elements of the array `blob` that are not arrays: all the elements of an array of
-/// one dimension, and those of its inner arrays otherwise.
-pub fn leaf_count(blob: &[u8]) -> Result<usize> {
-    let view = ArrayView::parse(blob)?;
-    if view.dimensions() == 1 {
-        return Ok(view.elements().count());
-    }
-    let mut count = 0;
-    for element in view.elements() {
-        count += leaf_count(inner_array(&element?)?)?;
-    }
-    Ok(count)
-}
-
-/// The leaf of the array `blob` at `index` (counted from 0, in the order the array is written), or
-/// None past the last.
-pub(super) fn leaf_at(blob: &[u8], mut index: usize) -> Result<Option<Value>> {
-    let view = ArrayView::parse(blob)?;
-    if view.dimensions() == 1 {
-        let Some(element) = view.elements().nth(index) else {
-            return Ok(None);
-        };
-        return Ok(Some(element?.to_owned()?));
-    }
-    for element in view.elements() {
-        let inner = inner_array(&element?)?;
-        let count = leaf_count(inner)?;
-        if index < count {
-            return leaf_at(inner, index);
-        }
-        index -= count;
-    }
-    Ok(None)
-}
-
-pub(crate) fn inner_array<'a>(element: &crate::ValueRef<'a>) -> Result<&'a [u8]> {
+fn inner_array<'a>(element: &crate::ValueRef<'a>) -> Result<&'a [u8]> {
     match element {
         crate::ValueRef::Blob(blob) => Ok(blob),
         _ => Err(LimboError::Corrupt(

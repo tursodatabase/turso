@@ -184,15 +184,9 @@ impl ExtFunc {
 
     /// How the type of the function's result follows from its arguments.
     fn result_type(&self) -> ResultType {
-        match self {
-            Self::NativeScalar {
-                returns_argument_type: Some(index),
-                ..
-            } => ResultType::Argument(*index),
-            _ => match self.return_type() {
-                Some(return_type) => ResultType::Declared(return_type),
-                None => ResultType::Unknown,
-            },
+        match self.return_type() {
+            Some(return_type) => ResultType::Declared(return_type),
+            None => ResultType::Unknown,
         }
     }
 
@@ -1047,7 +1041,7 @@ pub enum ScalarFunc {
     ConnTxnId,
     IsAutocommit,
     SequenceWatermark,
-    // Test type functions (for custom type system testing)
+    // A test function that the SQLite dialect can still call.
     TestUintEncode,
     /// Test-only: returns a monotonically increasing 64-bit integer on every
     /// evaluation. Used to verify that the planner does not deduplicate
@@ -1219,10 +1213,7 @@ impl ScalarFunc {
             | Self::CurrValOfComputedName
             | Self::SetVal => ResultType::Declared(ReturnType::Integer),
             Self::Glob
-            | Self::Like
-            | Self::ArrayContains
-            | Self::ArrayOverlap
-            | Self::ArrayContainsAll => ResultType::Declared(ReturnType::Boolean),
+            | Self::Like => ResultType::Declared(ReturnType::Boolean),
             #[cfg(feature = "test_helper")]
             Self::TestNondetCounter => ResultType::Declared(ReturnType::Integer),
             Self::JulianDay => ResultType::Declared(ReturnType::Real),
@@ -1259,8 +1250,7 @@ impl ScalarFunc {
             | Self::EnumInvalidLabel
             | Self::IntToBoolean
             | Self::TestUintEncode
-            | Self::StatGet
-            | Self::UnionTagFunc => ResultType::Declared(ReturnType::Text),
+            | Self::StatGet => ResultType::Declared(ReturnType::Text),
             Self::RandomBlob
             | Self::ZeroBlob
             | Self::Unhex
@@ -1771,8 +1761,7 @@ impl Deterministic for Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReturnType {
     Integer,
-    /// 1 or 0: the function answers a condition, as `like` and
-    /// `array_contains` do. See `BuiltinType::Boolean`.
+    /// 1 or 0: the function answers a condition, as `like` does.
     Boolean,
     Real,
     Text,
@@ -1780,9 +1769,8 @@ pub enum ReturnType {
 }
 
 /// How the type of a function's result follows from the types of its
-/// arguments. Query typing (`type_of`) and the STRICT CHECK checker
-/// (`resolve_func_return_type`) both read it, so each function states its rule
-/// once.
+/// arguments. The STRICT CHECK checker (`resolve_func_return_type`) reads
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultType {
     /// Every non-NULL result has this type, whatever the arguments.
@@ -1841,9 +1829,7 @@ impl Func {
             }
             #[cfg(all(feature = "fts", not(target_family = "wasm")))]
             Self::Fts(_) => ResultType::Unknown,
-            Self::Agg(_) | Self::Window(_) | Self::AlterTable(_) | Self::Dialect(_) => {
-                ResultType::Unknown
-            }
+            Self::Agg(_) | Self::Window(_) | Self::AlterTable(_) => ResultType::Unknown,
         }
     }
 
@@ -1959,11 +1945,9 @@ impl Func {
             Self::Json(func) => func.arities(),
             #[cfg(all(feature = "fts", not(target_family = "wasm")))]
             Self::Fts(_) => return true,
-            Self::Agg(_)
-            | Self::Window(_)
-            | Self::AlterTable(_)
-            | Self::External(_)
-            | Self::Dialect(_) => return true,
+            Self::Agg(_) | Self::Window(_) | Self::AlterTable(_) | Self::External(_) => {
+                return true
+            }
         };
         arities.contains(&-1) || arities.contains(&(arg_count as i32))
     }

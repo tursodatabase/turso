@@ -366,7 +366,7 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_match" => Ok(Some(Func::Fts(FtsFunc::Match))),
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
-        // Test type functions (for custom type system testing)
+        // A test function that the SQLite dialect can still call.
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),

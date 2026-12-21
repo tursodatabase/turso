@@ -5,7 +5,7 @@ use crate::vdbe::{
     builder::CursorType,
     insn::{
         ClearBtreeCount, DeferredFkCounter, FkCounterKind, HaltAction, IntegrityCkData,
-        RegisterOrLiteral, SorterOpenData, TypeText,
+        RegisterOrLiteral, SorterOpenData,
     },
 };
 
@@ -1971,6 +1971,7 @@ fn insn_to_row(
                 db,
                 apply,
                 value_regs,
+                bound_expressions,
             } => (
                 "CatalogApply",
                 *db as i64,
@@ -1978,7 +1979,15 @@ fn insn_to_row(
                 0,
                 Value::build_text(format!("{apply:?}")),
                 0,
-                "apply the change to the dialect's state in the schema".to_string(),
+                match bound_expressions {
+                    crate::dialect::BoundExpressions::Keep => {
+                        "apply the change to the dialect's state in the schema".to_string()
+                    }
+                    crate::dialect::BoundExpressions::BindAgain => {
+                        "apply the change to the dialect's state in the schema; bind the stored expressions again"
+                            .to_string()
+                    }
+                },
             ),
             Insn::DropView {
                 db,
@@ -2451,19 +2460,14 @@ fn insn_to_row(
                 0,
                 format!("rename_table({}, {})", data.from, data.to),
             ),
-            Insn::DropColumn {
-                db: _,
-                namespace: _,
-                table,
-                column_index,
-            } => (
+            Insn::DropColumn { data } => (
                 "DropColumn",
                 0,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("drop_column({table}, {column_index})"),
+                format!("drop_column({}, {})", data.table, data.column_index),
             ),
             Insn::AddColumn { data } => (
                 "AddColumn",

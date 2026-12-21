@@ -6,9 +6,8 @@
 //! UPDATE action reads it from the resolved key, so that they all find the
 //! same rows.
 
-use crate::dialect::{column_type_refs, DialectTyper, ForeignKeyComparison, KeyColumnTypes};
-use crate::function::Func;
-use crate::schema::{BTreeTable, Column, ForeignKey, Schema};
+use crate::dialect::{DialectTyper, ForeignKeyComparison};
+use crate::schema::{BTreeTable, Column, ForeignKey};
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::affinity::Affinity;
 use crate::Result;
@@ -41,9 +40,8 @@ pub struct ParentKeyColumn {
     pub(crate) is_rowid: bool,
     /// The collation of the column, BINARY for the rowid. A child key matches
     /// a parent key when they compare equal under it, as in SQLite's
-    /// `fkScanChildren` and `fkActionTrigger`, unless a search of child rows
-    /// converts the key (see [ForeignKeyColumn::child_search_collation]). Only
-    /// an index with this collation can enforce the parent key.
+    /// `fkScanChildren` and `fkActionTrigger`. Only an index with this collation can
+    /// enforce the parent key.
     pub collation: CollationSeq,
 }
 
