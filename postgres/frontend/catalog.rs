@@ -2657,15 +2657,13 @@ impl SnapshotRows for PgAttributeTable {
             attrelid INTEGER,
             attname name,
             atttypid INTEGER,
-            attstattarget INTEGER,
             attlen INTEGER,
             attnum INTEGER,
-            attndims INTEGER,
-            attcacheoff INTEGER,
             atttypmod INTEGER,
+            attndims INTEGER,
             attbyval BOOLEAN,
-            attstorage \"char\",
             attalign \"char\",
+            attstorage \"char\",
             attcompression \"char\",
             attnotnull BOOLEAN,
             atthasdef BOOLEAN,
@@ -2676,6 +2674,7 @@ impl SnapshotRows for PgAttributeTable {
             attislocal BOOLEAN,
             attinhcount INTEGER,
             attcollation INTEGER,
+            attstattarget INTEGER,
             attacl TEXT,
             attoptions TEXT,
             attfdwoptions TEXT,
@@ -2726,15 +2725,13 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(table_oid),                         // attrelid
                     Value::Text(col_name.into()),                       // attname
                     Value::from_i64(type_oid),                          // atttypid
-                    Value::from_i64(-1),                                // attstattarget
                     Value::from_i64(-1),                                // attlen
                     Value::from_i64(attnum),                            // attnum
-                    Value::from_i64(i64::from(col.array_dimensions())), // attndims
-                    Value::from_i64(-1),                                // attcacheoff
                     Value::from_i64(attribute_typmod(col)),             // atttypmod
+                    Value::from_i64(i64::from(col.array_dimensions())), // attndims
                     Value::from_i64(1),                                 // attbyval
-                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("i".into()),                            // attalign (int)
+                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("".into()),
                     Value::from_i64(notnull),      // attnotnull
                     Value::from_i64(has_def),      // atthasdef
@@ -2745,6 +2742,7 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(1),            // attislocal
                     Value::from_i64(0),            // attinhcount
                     Value::from_i64(0),            // attcollation
+                    Value::Null,                   // attstattarget
                     acl,                           // attacl
                     Value::Null,                   // attoptions
                     Value::Null,                   // attfdwoptions
@@ -2832,14 +2830,12 @@ fn simple_attribute_row(
         Value::build_text(column.name.clone()),
         Value::from_i64(attribute_type_oid(schema, column, true)),
         Value::from_i64(-1),
-        Value::from_i64(-1),
         Value::from_i64(position as i64 + 1),
-        Value::from_i64(i64::from(column.array_dimensions())),
-        Value::from_i64(-1),
         Value::from_i64(attribute_typmod(column)),
+        Value::from_i64(i64::from(column.array_dimensions())),
         Value::from_i64(1),
-        Value::build_text("p"),
         Value::build_text("i"),
+        Value::build_text("p"),
         Value::build_text(""),
         Value::from_i64(i64::from(column.notnull())),
         Value::from_i64(0),
@@ -2850,6 +2846,7 @@ fn simple_attribute_row(
         Value::from_i64(1),
         Value::from_i64(0),
         Value::from_i64(0),
+        Value::Null,
         Value::Null,
         Value::Null,
         Value::Null,
@@ -3137,6 +3134,7 @@ impl SnapshotRows for PgProcTable {
             procost REAL,
             prorows REAL,
             provariadic INTEGER,
+            prosupport TEXT,
             prokind \"char\",
             prosecdef BOOLEAN,
             proleakproof BOOLEAN,
@@ -3178,6 +3176,7 @@ impl SnapshotRows for PgProcTable {
                     Value::from_f64(proc.cost),
                     Value::from_f64(proc.rows),
                     Value::from_i64(proc.variadic_type),
+                    Value::build_text(support_function_name(proc.oid)),
                     Value::build_text(proc.kind),
                     Value::from_i64(0),
                     Value::from_i64(i64::from(proc.leakproof)),
@@ -3257,6 +3256,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::from_f64(definition.hints.cost),                          // procost
                 Value::from_f64(0.0),                                            // prorows
                 Value::from_i64(0),                                              // provariadic
+                Value::build_text("-"),                                          // prosupport
                 Value::build_text("f"),                                          // prokind
                 Value::from_i64(0),                                              // prosecdef
                 Value::from_i64(definition.hints.leakproof.into()),              // proleakproof
@@ -3283,6 +3283,19 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// `prosupport` of the built-in function `oid`, as the type regproc
+/// prints it: the name of the planner support function, or `-` for none.
+// FIXME(pg-catalog): tursopg has no type regproc, so the column
+// `pg_proc.prosupport` is text that holds the output of regproc. An oid
+// column of type regproc replaces this text.
+fn support_function_name(oid: i64) -> &'static str {
+    u32::try_from(oid)
+        .ok()
+        .and_then(turso_pg_catalog::PgProc::by_oid)
+        .and_then(|row| turso_pg_catalog::PgProc::by_oid(row.prosupport))
+        .map_or("-", |support| support.proname)
+}
+
 /// Virtual table implementation for pg_catalog.pg_database
 /// Returns one row per database, deriving the name from the database file path.
 #[derive(Debug)]
@@ -3297,14 +3310,20 @@ impl SnapshotRows for PgDatabaseTable {
             datlocprovider \"char\",
             datistemplate BOOLEAN,
             datallowconn BOOLEAN,
+            dathasloginevt BOOLEAN,
             datconnlimit INTEGER,
             datfrozenxid INTEGER,
             datminmxid INTEGER,
             dattablespace INTEGER,
             datcollate TEXT,
             datctype TEXT,
+            -- FIXME(pg-version): PostgreSQL 17 named this column datlocale.
+            -- The server reports version 16.6, and psql reads daticulocale
+            -- for `\\l` from a server before version 17. The name datlocale
+            -- replaces this when the server reports version 18.
             daticulocale TEXT,
             daticurules TEXT,
+            datcollversion TEXT,
             datacl TEXT,
             tableoid INTEGER HIDDEN
         ) STRICT";
@@ -3322,6 +3341,7 @@ impl SnapshotRows for PgDatabaseTable {
             Value::build_text("c"),           // datlocprovider (libc)
             Value::from_i64(0),               // datistemplate
             Value::from_i64(1),               // datallowconn
+            Value::from_i64(0),               // dathasloginevt
             Value::from_i64(-1),              // datconnlimit (unlimited)
             Value::from_i64(0),               // datfrozenxid
             Value::from_i64(0),               // datminmxid
@@ -3330,6 +3350,7 @@ impl SnapshotRows for PgDatabaseTable {
             Value::build_text("en_US.UTF-8"), // datctype
             Value::Null,                      // daticulocale
             Value::Null,                      // daticurules
+            Value::Null,                      // datcollversion
             Value::Null,                      // datacl
         ]]
     }
@@ -6214,7 +6235,7 @@ mod tests {
         assert_eq!(column_index::<PgClassTable>("relnamespace"), 2);
         assert_eq!(column_index::<PgClassTable>("relkind"), 17);
         assert_eq!(column_index::<PgAttributeTable>("attname"), 1);
-        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 26);
+        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 25);
     }
     use tempfile::tempdir;
     use turso_core::{ConnectOpts, SessionRole};
