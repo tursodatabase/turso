@@ -3587,6 +3587,31 @@ expect {
     pg_namespace|nspname|name
 }
 
+# pg_foreign_server has a stored table, so its columns have the types of
+# PostgreSQL. The test leaves out srvacl, because tursopg
+# has no aclitem type and gives the column the type text.
+test pg-foreign-server-has-the-columns-of-postgresql {
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'pg_catalog' AND c.relname = 'pg_foreign_server'
+      AND a.attnum > 0 AND a.attname <> 'srvacl'
+    ORDER BY a.attnum;
+    SELECT c.oid, s.srvacl, s.srvoptions
+    FROM pg_class c LEFT JOIN pg_foreign_server s ON s.srvname = c.relname
+    WHERE c.relname = 'pg_foreign_server';
+}
+expect {
+    oid|oid
+    srvname|name
+    srvowner|oid
+    srvfdw|oid
+    srvtype|text
+    srvversion|text
+    srvoptions|text[]
+    1417||
+}
+
 # A "char" column of a catalog that has a stored table compares with a
 # string literal, and prints as its character.
 test stored-catalog-char-column-compares-with-a-literal {

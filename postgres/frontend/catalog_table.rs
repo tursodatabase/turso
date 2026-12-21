@@ -88,7 +88,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 16]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 17]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -166,6 +166,24 @@ static CATALOG_TABLES: LazyLock<[Catalog; 16]> = LazyLock::new(|| {
         Catalog::of::<PgPublicationNamespace>(),
         // No statement writes it yet: CREATE PUBLICATION is not supported.
         Catalog::of::<PgPublicationRel>(),
+        // No statement writes it yet: CREATE SERVER is not supported.
+        // FIXME(pg-catalog): regrole, regnamespace and regproc have no
+        // registered type, so a value of one is numeric, and a comparison
+        // of it with an oid column, such as
+        // `srvowner = 'postgres'::regrole`, finds no operator. Registered
+        // types for them, which take the operators of oid through their
+        // rows of pg_cast as regclass does, replace this.
+        // FIXME(pg-catalog): The hidden column tableoid of the overlay has
+        // the type oid but the operator rows do not check it, so core
+        // compares it and refuses an integer: `tableoid = 1417` fails. The
+        // implicit casts of pg_cast from int4 and int8 to oid, applied to
+        // each operand of a comparison, replace this.
+        // FIXME(pg-catalog): srvacl has the type text, because tursopg has
+        // no aclitem type. PostgreSQL has aclitem[]. A UNION of srvacl with
+        // an ACL column that a hand-written catalog declares text[], such
+        // as pg_language.lanacl, thus finds no common type. A row of
+        // pg_type for aclitem would replace it.
+        Catalog::of::<turso_pg_catalog::PgForeignServer>(),
     ]
 });
 
