@@ -1941,6 +1941,7 @@ impl Expr {
     /// Create a subquery (records to context).
     pub(crate) fn subquery(ctx: &mut Context, select: SelectStmt) -> Self {
         ctx.record(ExprKind::Subquery);
+        ctx.record_expression_subquery();
         Expr::Subquery(Box::new(select))
     }
 
@@ -2021,6 +2022,7 @@ impl Expr {
     /// Create an EXISTS expression (records to context).
     pub(crate) fn exists(ctx: &mut Context, subquery: SelectStmt, negated: bool) -> Self {
         ctx.record(ExprKind::Exists);
+        ctx.record_expression_subquery();
         Expr::Exists(Box::new(ExistsExpr { subquery, negated }))
     }
 
@@ -2032,6 +2034,7 @@ impl Expr {
         negated: bool,
     ) -> Self {
         ctx.record(ExprKind::InSubquery);
+        ctx.record_expression_subquery();
         Expr::InSubquery(Box::new(InSubqueryExpr {
             expr,
             subquery,
