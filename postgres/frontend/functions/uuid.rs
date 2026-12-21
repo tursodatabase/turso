@@ -48,8 +48,6 @@ pub(super) const PORTS: &[Port] = ports![
     uuid_extract_version,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The count of bytes of a `uuid`.
 const UUID_LEN: usize = 16;
 

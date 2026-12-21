@@ -27,8 +27,6 @@ pub(crate) fn by_oid(schema: &Schema, oid: i64) -> Option<PgType<&str>> {
     if let Some(row) = PgType::by_oid(oid) {
         return Some(*row);
     }
-    Some(schema_state(schema)?.types.rows.get(&oid)?.as_ref())
-}
 
 pub(crate) fn by_key<'a>(schema: &'a Schema, key: &TypeKey) -> Option<PgType<&'a str>> {
     let types = &schema_state(schema)?.types;
@@ -42,11 +40,6 @@ pub(crate) fn declared<'a>(schema: &'a Schema, name: &str) -> Option<PgType<&'a 
     } else {
         by_oid(schema, pg_type_oid(key.name())?)
     }
-}
-
-pub(crate) fn key(row: &PgType<&str>) -> TypeKey {
-    TypeKey::new(NamespaceId::new(row.typnamespace), row.typname)
-}
 
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
@@ -93,7 +86,6 @@ impl TypeCatalog {
         }
         Ok(())
     }
-}
 
 /// Both the schema loader and the DDL instruction read the columns in
 /// PostgreSQL catalog order. The oid is the rowid of the stored table.
@@ -102,53 +94,6 @@ fn decode(values: &[Value]) -> Result<PgType<String>> {
     if values.len() != PgType::COLUMN_TYPES.len() || !matches!(values[31], Value::Null) {
         return Err(invalid());
     }
-    let int = |i: usize| values[i].as_int().ok_or_else(invalid);
-    let oid = |i| Oid::try_from(int(i)?).map_err(|_| invalid());
-    let flag = |i| match int(i)? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(invalid()),
-    };
-    let byte = |i| u8::try_from(int(i)?).map(char::from).map_err(|_| invalid());
-    let text = |i: usize| match &values[i] {
-        Value::Null => Ok(None),
-        Value::Text(s) => Ok(Some(s.as_str().to_owned())),
-        _ => Err(invalid()),
-    };
-    Ok(PgType {
-        oid: oid(0)?,
-        typname: text(1)?.ok_or_else(invalid)?,
-        typnamespace: oid(2)?,
-        typowner: oid(3)?,
-        typlen: int(4)?.try_into().map_err(|_| invalid())?,
-        typbyval: flag(5)?,
-        typtype: byte(6)?,
-        typcategory: byte(7)?,
-        typispreferred: flag(8)?,
-        typisdefined: flag(9)?,
-        typdelim: byte(10)?,
-        typrelid: oid(11)?,
-        typsubscript: oid(12)?,
-        typelem: oid(13)?,
-        typarray: oid(14)?,
-        typinput: oid(15)?,
-        typoutput: oid(16)?,
-        typreceive: oid(17)?,
-        typsend: oid(18)?,
-        typmodin: oid(19)?,
-        typmodout: oid(20)?,
-        typanalyze: oid(21)?,
-        typalign: byte(22)?,
-        typstorage: byte(23)?,
-        typnotnull: flag(24)?,
-        typbasetype: oid(25)?,
-        typtypmod: int(26)?.try_into().map_err(|_| invalid())?,
-        typndims: int(27)?.try_into().map_err(|_| invalid())?,
-        typcollation: oid(28)?,
-        typdefaultbin: text(29)?,
-        typdefault: text(30)?,
-        typacl: None,
-    })
 }
 
 /// Allocate the array and its element together. pg_enum needs the element
@@ -247,30 +192,6 @@ pub(crate) fn emit_create(
             ..element
         };
     }
-    // All arrays have the same access and I/O functions. Use the
-    // catalog's int4[] row for those fields.
-    let array = PgType {
-        oid: 0,
-        typname: array_name.as_str(),
-        typnamespace: element.typnamespace,
-        typowner: owner,
-        typelem: 0,
-        typalign: if element.typalign == 'd' { 'd' } else { 'i' },
-        typcollation: element.typcollation,
-        ..*PgType::by_oid(1007).expect("int4[] has a built-in row")
-    };
-    let array_regs = writer.alloc_row_with_oid(program, ctx)?;
-    let element_regs = writer.alloc_row_with_oid(program, ctx)?;
-    emit_row(
-        program,
-        &writer,
-        element_regs,
-        element,
-        14,
-        array_regs.rowid,
-    );
-    emit_row(program, &writer, array_regs, array, 13, element_regs.rowid);
-    Ok(element_regs.rowid)
 }
 
 /// The enum and domain I/O procedures each have one signature in pg_catalog.
@@ -302,8 +223,6 @@ fn array_name(schema: &Schema, key: &TypeKey, reserved: Option<&str>) -> String 
             &suffix.to_string(),
         );
     }
-    array_name
-}
 
 fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
     CatalogWriter::open(program, schema, catalog::<PgType>())?
@@ -369,9 +288,6 @@ fn emit_row(
             dest: row.column(30),
         });
     }
-    writer.insert(program, &row);
-    cache_row(program, &row);
-}
 
 fn cache_row(program: &mut ProgramBuilder, row: &RowRegs) {
     let regs = std::iter::once(row.rowid)
@@ -389,16 +305,6 @@ pub(crate) fn emit_drop(program: &mut ProgramBuilder, schema: &Schema, name: &st
     if ty.typtype == 'e' {
         crate::enum_labels::emit_delete_enum_labels(program, schema, i64::from(ty.oid))?;
     }
-    let writer = open_writer(program, schema)?;
-    for oid in [ty.typarray, ty.oid] {
-        let reg = program.alloc_register();
-        program.emit_int(i64::from(oid), reg);
-        let row = writer.seek_row(program, reg, format!("missing pg_type oid {oid}"));
-        writer.delete(program, &row);
-        emit_catalog_apply(program, Change::Drop(oid), vec![]);
-    }
-    Ok(())
-}
 
 #[derive(Debug)]
 enum Change {

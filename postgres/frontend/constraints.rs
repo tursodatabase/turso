@@ -29,7 +29,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use turso_core::ast::RefAct;
 use turso_core::dialect::{AddConstraint, CreateTable, DropColumn};
 use turso_core::schema::{BTreeTable, CheckConstraint, ForeignKey, Schema};
@@ -228,7 +227,6 @@ fn constraint_from_row(row: &[Value]) -> Result<Constraint> {
     let table_oid = integer(table_oid)
         .filter(|oid| *oid > 0)
         .ok_or_else(corrupt)?;
-    let letter = |value: &Value| integer(value).and_then(|letter| u8::try_from(letter).ok());
     let reference = if kind == ConstraintKind::ForeignKey {
         Some(Reference {
             table_oid: integer(referenced_table_oid).ok_or_else(corrupt)?,
@@ -651,14 +649,6 @@ struct OidRegs {
     referenced_table: usize,
 }
 
-/// The stored form of `conbin`: the oid of the CHECK constraint that has
-/// the expression.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredExpression {
-    conbin: i64,
-}
-
 /// Emits the insert of the row of `constraint` with the next oid of the
 /// database, and the change of the schema state. The registers of `regs`
 /// hold the other oids of the row, in the place of those of `constraint`.
@@ -682,17 +672,11 @@ fn emit_new_constraint(
     let action = |action: fn(&Reference) -> u8| i64::from(reference.map_or(b' ', action));
     let integers = [
         (CONNAMESPACE_COLUMN, constraint.namespace_oid),
-        (CONTYPE_COLUMN, i64::from(constraint.kind.letter())),
         (CONDEFERRABLE_COLUMN, i64::from(deferred)),
         (CONDEFERRED_COLUMN, i64::from(deferred)),
         (CONENFORCED_COLUMN, 1),
         (CONVALIDATED_COLUMN, 1),
-        (CONTYPID_COLUMN, 0),
         (CONPARENTID_COLUMN, 0),
-        (CONFUPDTYPE_COLUMN, action(|reference| reference.on_update)),
-        (CONFDELTYPE_COLUMN, action(|reference| reference.on_delete)),
-        // MATCH SIMPLE, the only match type that the frontend accepts.
-        (CONFMATCHTYPE_COLUMN, action(|_| b's')),
         (CONISLOCAL_COLUMN, 1),
         (CONINHCOUNT_COLUMN, 0),
         // PostgreSQL sets connoinherit for each constraint that is not a

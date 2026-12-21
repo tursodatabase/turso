@@ -179,8 +179,6 @@ pub(super) const PORTS: &[Port] = ports![
     timetz_at_local,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `DATEVAL_NOBEGIN`: the date `-infinity`.
 const DATEVAL_NOBEGIN: i32 = i32::MIN;
 /// `DATEVAL_NOEND`: the date `infinity`.

@@ -80,14 +80,6 @@ pub(crate) fn prepare_copy_to_stdout(
             {
                 return Err(not_a_plain_table());
             }
-            schema
-                .get_table(ns, &spec.table)
-                .map(|table| table.btree().ok_or_else(not_a_plain_table))
-                .transpose()
-        })?;
-        if let Some(table) = table {
-            found = Some((namespace, table));
-            break;
         }
     }
     let (namespace, table) = found.ok_or_else(|| {

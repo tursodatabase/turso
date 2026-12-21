@@ -72,8 +72,6 @@ pub(super) const PORTS: &[Port] = ports![
     btbpchar_pattern_cmp,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// PostgreSQL's `VARHDRSZ`: a type modifier of `bpchar` and `varchar` is
 /// the length plus this number.
 const VARHDRSZ: i32 = 4;

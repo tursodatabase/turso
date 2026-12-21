@@ -36,8 +36,6 @@ pub(super) const PORTS: &[Port] = ports![
     jsonb_hash_extended,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `jsonb_exists(jsonb, text)`: the operator `?`.
 ///
 /// The string must be a key of the object or an element of the array at

@@ -54,7 +54,6 @@ struct StoredCondition {
     /// The oid of the table of the policy, which has the columns that the
     /// condition names.
     rel: i64,
-    expr: String,
     sql: String,
 }
 
@@ -309,7 +308,6 @@ fn parse_roles(text: &str) -> Option<Vec<RoleId>> {
 fn stored_condition(table_oid: i64, expr: &ast::Expr, sql: &str) -> String {
     serde_json::to_string(&StoredCondition {
         rel: table_oid,
-        expr: expr.to_string(),
         sql: sql.to_string(),
     })
     .expect("a condition serializes")
@@ -342,38 +340,6 @@ fn command_of_letter(letter: i64) -> Option<ast::PolicyCommand> {
         b'd' => ast::PolicyCommand::Delete,
         _ => return None,
     })
-}
-
-/// Reads a condition that is written as engine SQL.
-pub(crate) fn parse_condition(sql: &str) -> Option<ast::Expr> {
-    let select_sql = format!("SELECT {sql}");
-    let mut parser = Parser::new(select_sql.as_bytes());
-    let Ok(Some(ast::Cmd::Stmt(ast::Stmt::Select(select)))) = parser.next_cmd() else {
-        return None;
-    };
-    if !matches!(parser.next_cmd(), Ok(None)) {
-        return None;
-    }
-    let ast::OneSelect::Select {
-        mut columns,
-        from: None,
-        where_clause: None,
-        group_by: None,
-        ..
-    } = select.body.select
-    else {
-        return None;
-    };
-    if columns.len() != 1 || !select.body.compounds.is_empty() {
-        return None;
-    }
-    match columns.remove(0) {
-        ast::ResultColumn::Expr(mut expr, None | Some(ast::As::ImplicitColumnName(_))) => {
-            crate::role_keywords::restore_in_expr(&mut expr).ok()?;
-            Some(*expr)
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]

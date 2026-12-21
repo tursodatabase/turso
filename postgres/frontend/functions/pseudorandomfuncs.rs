@@ -40,8 +40,6 @@ use pg_prng::{
 
 pub(super) const PORTS: &[Port] = ports![setseed, drandom, drandom_normal, int4random, int8random];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The generator that all the random functions of one session share: the
 /// static variables `prng_state` and `prng_seed_set` of the C file. It is
 /// None until a function seeds it.

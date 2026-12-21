@@ -53,8 +53,6 @@ pub(super) const PORTS: &[Port] = ports![
     like_escape_bytea,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `name LIKE text`.
 fn namelike(call: &Call<'_>) -> Result<Value> {
     let matched = generic_match_text(call.text(0), call.text(1), call.collation())?;

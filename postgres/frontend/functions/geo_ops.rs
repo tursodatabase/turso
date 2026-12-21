@@ -275,8 +275,6 @@ pub(super) const PORTS: &[Port] = ports![
     poly_circle,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// A `point`: the C struct `Point`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Point {

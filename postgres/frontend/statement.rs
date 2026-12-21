@@ -188,7 +188,6 @@ impl Statement {
         {
             info.declared_name = "regproc".to_string();
         }
-        Ok(Some(info))
     }
 
     /// Result semantics independent of core columns and read/write policy.

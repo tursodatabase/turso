@@ -47,8 +47,6 @@ pub(super) const PORTS: &[Port] = ports![
     macaddr8tomacaddr,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The count of bytes of a `macaddr8`.
 const MACADDR8_LEN: usize = 8;
 

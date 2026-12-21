@@ -88,8 +88,6 @@ pub(super) const PORTS: &[Port] = ports![
     anycompatiblenonarray_out,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `PG_RETURN_VOID`: the value of the type `void`.
 pub(super) fn void() -> Value {
     Value::from_i64(0)

@@ -44,8 +44,6 @@ pub(super) const PORTS: &[Port] = ports![
     makeaclitem,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![aclexplode];
-
 /// `ACLITEMOID`.
 const ACLITEMOID: Oid = 1033;
 

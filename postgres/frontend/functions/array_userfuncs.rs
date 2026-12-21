@@ -60,8 +60,6 @@ pub(super) const PORTS: &[Port] = ports![
     array_sort_order_nulls_first,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `array_append`: the array of one dimension with the second argument
 /// after its last element. A NULL array counts as an empty array.
 fn array_append(call: &Call<'_>) -> Result<Value> {

@@ -23,8 +23,6 @@ use crate::functions::{ports, set_ports, Port, SetPort};
 
 pub(super) const PORTS: &[Port] = ports![pg_size_pretty, pg_size_pretty_numeric, pg_size_bytes];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `struct size_pretty_unit`: a unit of `pg_size_pretty`.
 struct SizePrettyUnit {
     name: &'static str,

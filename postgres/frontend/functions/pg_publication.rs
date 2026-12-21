@@ -10,8 +10,6 @@ use crate::functions::{ports, set_ports, Port, SetPort};
 
 pub(super) const PORTS: &[Port] = ports![pg_relation_is_publishable];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `pg_relation_is_publishable(regclass)`: whether a publication can hold
 /// the relation. NULL when no relation has the oid.
 fn pg_relation_is_publishable(call: &Call<'_>) -> Result<Value> {

@@ -17,8 +17,6 @@ pub(super) const PORTS: &[Port] = ports![
     i4tochar, text_char, char_text,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// Accepts the texts that `charout` writes. Of other text with more than
 /// one byte it takes the first byte and drops the rest, as PostgreSQL does
 /// for old dumps.

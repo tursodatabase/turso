@@ -15,8 +15,6 @@ use crate::functions::{ports, set_ports, Port, SetPort};
 
 pub(super) const PORTS: &[Port] = ports![binary_encode, binary_decode];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// PostgreSQL's `MaxAllocSize` minus the header of a varlena value: the
 /// most bytes that a text or a bytea can have.
 const MAX_VARLENA_DATA: u64 = 0x3fff_ffff - 4;

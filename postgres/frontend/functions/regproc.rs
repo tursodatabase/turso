@@ -80,8 +80,6 @@ pub(super) const PORTS: &[Port] = ports![
     regrolesend,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The soft form of an input function: the value of the text, or the soft
 /// error of the text. The outer `Err` is an error that PostgreSQL raises
 /// even when the caller gives an `ErrorSaveContext`.

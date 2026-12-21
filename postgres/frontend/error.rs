@@ -81,11 +81,6 @@ pub(crate) fn not_supported(what: impl std::fmt::Display) -> LimboError {
     )
 }
 
-/// The error of a division by zero, which PostgreSQL raises with SQLSTATE 22012.
-pub(crate) fn division_by_zero() -> LimboError {
-    sqlstate_error(ERRCODE_DIVISION_BY_ZERO, "division by zero", None)
-}
-
 /// Like `sqlstate_error`, with the HINT `hint`: how to get the same result in
 /// a way that tursopg supports.
 pub(crate) fn sqlstate_error_with_hint(
@@ -190,7 +185,6 @@ impl From<&LimboError> for ErrorReport {
 
                 if let Some(ForeignKeyViolation::ReferencedParent {
                     child_table,
-                    child_columns,
                     restrict,
                 }) = &violation.foreign_key
                 {
@@ -245,35 +239,6 @@ impl From<&LimboError> for ErrorReport {
     }
 }
 
-fn constraint_name(violation: &ConstraintViolation, table: &str) -> Option<String> {
-    if let Some(name) = &violation.constraint_name {
-        return Some(name.clone());
-    }
-    match violation.kind {
-        ConstraintKind::PrimaryKey => Some(format!("{table}_pkey")),
-        ConstraintKind::Unique => {
-            if let Some(index) = &violation.index_name {
-                if !index.starts_with("sqlite_autoindex_") {
-                    return Some(index.clone());
-                }
-            }
-            Some(format!(
-                "{}_{}_key",
-                table,
-                violation.column_names.join("_")
-            ))
-        }
-        ConstraintKind::ForeignKey => {
-            Some(default_fk_constraint_name(table, &violation.column_names))
-        }
-        ConstraintKind::Check => Some(format!("{table}_check")),
-        ConstraintKind::NotNull
-        | ConstraintKind::Trigger
-        | ConstraintKind::Datatype
-        | ConstraintKind::Other => None,
-    }
-}
-
 /// The message of a constraint violation. A statement such as CREATE UNIQUE
 /// INDEX or ALTER TABLE ADD CONSTRAINT can find a violation by a row that the
 /// table already has. Such a violation gets the message that PostgreSQL gives
@@ -315,7 +280,6 @@ fn constraint_detail(violation: &ConstraintViolation) -> Option<String> {
     if violation.existing_row && violation.kind == ConstraintKind::Check {
         return None;
     }
-    let values = format_values(&violation.values);
     if violation.row_values {
         Some(format!("Failing row contains ({values})."))
     } else if !violation.values.is_empty() {
@@ -345,7 +309,6 @@ impl ErrorReport {
         violation: &ConstraintViolation,
         parent: &str,
         child_table: &str,
-        child_columns: &[String],
         restrict: bool,
     ) {
         let child = turso_core::namespace::demangle_name(true, child_table).1;
@@ -462,7 +425,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::MisusedAggregate(_) => ERRCODE_GROUPING_ERROR,
         LimboError::MisusedWindowFunction(_) => ERRCODE_WINDOWING_ERROR,
         LimboError::InvalidColumnReference(_) => ERRCODE_INVALID_COLUMN_REFERENCE,
-        LimboError::UndefinedCast(_) => ERRCODE_CANNOT_COERCE,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
@@ -543,8 +505,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
-        || msg.starts_with("cannot drop type")
-        || msg.starts_with("cannot drop built-in type: ")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
         || (msg.starts_with("error in table ")
             && msg.contains(" after drop column: no such column"))
@@ -557,13 +517,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg == turso_core::GENERATION_EXPRESSION_NOT_IMMUTABLE
-        || msg == turso_core::INDEX_EXPRESSION_NOT_IMMUTABLE
-        || msg == turso_core::INDEX_PREDICATE_NOT_IMMUTABLE
-    {
-        // FIXME(pg-catalog): HACK. Raised for a timestamp compared with a timestamptz in a
-        // schema expression; delete together with timestamp_compared_with_timestamptz.
-        ERRCODE_INVALID_OBJECT_DEFINITION
     } else if msg.starts_with("cannot compare type ") {
         // tursopg refuses comparisons that PostgreSQL may run, and it does not know
         // which ones. PostgreSQL itself reports 42883 for some of these, so this
@@ -586,14 +539,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     } else {
         ERRCODE_SYNTAX_ERROR
     }
-}
-
-/// Whether a parse error refuses an assignment to NEW that PostgreSQL runs:
-/// in a trigger that is not a BEFORE INSERT or UPDATE trigger, or to the
-/// rowid or a generated column.
-fn is_refused_trigger_assignment(msg: &str) -> bool {
-    (msg.starts_with("only a BEFORE INSERT") && msg.contains(" trigger can set NEW."))
-        || msg.starts_with("a trigger cannot set the ")
 }
 
 fn is_identity_write_error(msg: &str) -> bool {

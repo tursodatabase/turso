@@ -33,7 +33,6 @@ fn pgsql_version(call: &Call<'_>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use crate::functions::call::{oid_function_call, Site};
     use crate::functions::datum;
     use crate::functions::session::FixedSession;
     use crate::functions::tests::{error_of, row_of};

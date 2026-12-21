@@ -102,8 +102,6 @@ pub(super) const SET_PORTS: &[SetPort] = set_ports![
     jsonb_to_recordset,
 ];
 
-pub(super) const ROW_PORTS: &[RowPort] = row_ports![json_to_record, jsonb_to_record];
-
 /// `jsonb_object_keys(jsonb)`: one row for each key of the outermost
 /// object.
 fn jsonb_object_keys(call: &Call<'_>) -> Result<Rows> {

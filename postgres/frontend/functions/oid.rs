@@ -19,8 +19,6 @@ pub(super) const PORTS: &[Port] = ports![
     oidsmaller,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 fn oidin(call: &Call<'_>) -> Result<Value> {
     Ok(datum::oid(uint32in(call.cstring(0), "oid")?))
 }

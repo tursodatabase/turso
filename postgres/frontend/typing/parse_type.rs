@@ -6,7 +6,6 @@
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
 use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
-use crate::deparse::unquote;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     existing_type_row, format_type_be, get_array_type, get_element_type, get_typtype, BITOID,

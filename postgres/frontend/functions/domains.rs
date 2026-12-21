@@ -23,8 +23,6 @@ use crate::functions::{ports, set_ports, Port, SetPort};
 
 pub(super) const PORTS: &[Port] = ports![domain_in];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `domain_in`: the input function of every domain. It reads the text with
 /// the input function of the base type, then checks the constraints of the
 /// domain. The function is not strict: a NULL text is checked too, so that

@@ -29,8 +29,6 @@ pub(super) const PORTS: &[Port] = ports![
     btint28cmp, btint82cmp, btoidcmp, btcharcmp,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 fn btboolcmp(call: &Call<'_>) -> Result<Value> {
     let a = call.bool(0);
     let b = call.bool(1);

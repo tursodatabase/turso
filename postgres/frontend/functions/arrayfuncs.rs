@@ -165,9 +165,6 @@ pub(super) const PORTS: &[Port] = ports![
     hashoidvectorextended,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_subscripts, generate_subscripts_nodir, array_unnest];
-
 /// `PG_GETARG_ARRAYTYPE_P`: the argument `n` of a call, which is an array.
 pub(super) fn getarg_arraytype<'a>(call: &Call<'a>, n: usize) -> ArrayType<'a> {
     ArrayType::from_datum(call.datum(n))

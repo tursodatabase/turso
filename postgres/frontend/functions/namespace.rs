@@ -12,8 +12,6 @@ use crate::functions::{ports, set_ports, Port, SetPort};
 
 pub(super) const PORTS: &[Port] = ports![pg_type_is_visible, pg_function_is_visible];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `pg_type_is_visible(oid)`: NULL when no type has the oid
 /// (`TypeIsVisibleExt` with `is_missing`).
 fn pg_type_is_visible(call: &Call<'_>) -> Result<Value> {

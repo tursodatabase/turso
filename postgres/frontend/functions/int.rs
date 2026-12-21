@@ -107,9 +107,6 @@ pub(super) const PORTS: &[Port] = ports![
     int2shr,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_series_int4, generate_series_step_int4];
-
 fn int2in(call: &Call<'_>) -> Result<Value> {
     Ok(datum::int16(pg_strtoint16(call.cstring(0))?))
 }

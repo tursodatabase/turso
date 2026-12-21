@@ -72,8 +72,6 @@ pub(super) const PORTS: &[Port] = ports![
     hashcidextended,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `DatumGetFullTransactionId`, as the number of `U64FromFullTransactionId`.
 fn get_xid8(value: &Value) -> u64 {
     datum::get_int64(value) as u64

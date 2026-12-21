@@ -44,8 +44,6 @@ pub(super) const PORTS: &[Port] = ports![
     macaddr_trunc,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The count of bytes of a `macaddr`.
 const MACADDR_LEN: usize = 6;
 

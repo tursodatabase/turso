@@ -22,8 +22,6 @@ use crate::functions::{ports, set_ports, Port, SetPort};
 
 pub(super) const PORTS: &[Port] = ports![to_ascii_encname, to_ascii_enc, to_ascii_default];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `to_ascii(text, name)`: the encoding is the one with the name.
 fn to_ascii_encname(call: &Call<'_>) -> Result<Value> {
     let data = call.text(0);

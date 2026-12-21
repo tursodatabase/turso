@@ -49,8 +49,6 @@ pub(super) const PORTS: &[Port] = ports![
     PG_encoding_to_char,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `convert_to(text, name)`: the bytes of a text of the database in the
 /// encoding with the name of the second argument.
 fn pg_convert_to(call: &Call<'_>) -> Result<Value> {

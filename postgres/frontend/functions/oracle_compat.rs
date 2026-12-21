@@ -22,8 +22,6 @@ pub(super) const PORTS: &[Port] = ports![
     ltrim, ltrim1, rtrim, rtrim1, translate, ascii, chr, repeat,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `pg_database_encoding_max_length()` for UTF8, which PostgreSQL uses to
 /// find the most bytes that a result can have.
 const MAX_BYTES_OF_CHARACTER: i32 = 4;

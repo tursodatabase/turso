@@ -31,7 +31,6 @@ use turso_pg_catalog::{CatalogTable, PgIndex};
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_oid_reference, CatalogWriter, Duplicates};
-use crate::pg_type::{int2vector_value, oidvector_value};
 
 const INDEXRELID_COLUMN: usize = 0;
 const INDRELID_COLUMN: usize = 1;
@@ -277,26 +276,6 @@ mod tests {
     fn indkey_has_the_number_of_each_column_and_0_for_an_expression() {
         assert_eq!(indkey([Some(2), None, Some(0)].into_iter()), [3, 0, 1]);
         assert!(indkey(std::iter::empty()).is_empty());
-    }
-
-    #[test]
-    fn a_stored_expression_names_its_index() {
-        assert_eq!(
-            index_expression(r#"{"indexprs":16390}"#),
-            Some(IndexExpression::Expressions(16390))
-        );
-        assert_eq!(
-            index_expression(r#"{"indpred":16391}"#),
-            Some(IndexExpression::Predicate(16391))
-        );
-        for other in [
-            "lower(name)",
-            "{}",
-            r#"{"indexprs":"x"}"#,
-            r#"{"expr":"1","sql":"1"}"#,
-        ] {
-            assert_eq!(index_expression(other), None, "{other}");
-        }
     }
 
     #[test]

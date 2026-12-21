@@ -15,7 +15,6 @@ use turso_core::schema::{Schema, Sequence};
 use turso_core::{CmpInsFlags, CollationSeq, Insn, ProgramBuilder, Result};
 use turso_pg_catalog::PgSequence;
 
-use crate::catalog::pg_type_oid;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
 

@@ -76,8 +76,6 @@ pub(super) const PORTS: &[Port] = ports![
     bitgetbit,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `VARBITMAXLEN`: the largest count of bits of a bit string. It makes the
 /// count of bits plus 7 fit in an `int`.
 const VARBITMAXLEN: i32 = i32::MAX - BITS_PER_BYTE + 1;

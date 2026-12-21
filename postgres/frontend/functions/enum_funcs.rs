@@ -49,8 +49,6 @@ pub(super) const PORTS: &[Port] = ports![
     enum_range_all,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `NAMEDATALEN`.
 const NAMEDATALEN: usize = 64;
 

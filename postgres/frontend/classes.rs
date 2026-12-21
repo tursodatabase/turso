@@ -47,8 +47,6 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{CatalogTable, PgRewrite};
 
-use turso_pg_parser::translator::PG_CLASS_OID;
-
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
@@ -1080,7 +1078,6 @@ impl Catalog for PostgresCatalog {
                             column_dependencies(
                                 ObjectAddress::relation(Oid::Register(index_oid_reg)),
                                 Oid::Value(table_oid),
-                                key_numbers,
                                 DependencyKind::Auto,
                             ),
                         )?;
@@ -1313,21 +1310,9 @@ impl Catalog for PostgresCatalog {
                 crate::constraints::emit_dropped_column(program, ctx.schema, column)?;
                 emit_dependencies_after_dropped_column(program, ctx, column)?;
             }
-            CatalogCmd::DropType(ty) => {
-                crate::type_catalog::emit_drop(program, ctx.schema, ty.name)?;
-            }
-            CatalogCmd::CreateType(ty) => {
-                // An enum needs its oid earlier, when it writes its labels.
-                if let Some(domain) = ty.domain {
-                    crate::type_catalog::emit_create(program, ctx, ty.name, Some(domain))?;
-                }
-            }
-            // A trigger has no class row, and neither has a virtual table,
-            // a domain or a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
-            | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
             CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
@@ -1339,16 +1324,6 @@ impl Catalog for PostgresCatalog {
 
     fn provides_enum_label_ids(&self) -> bool {
         true
-    }
-
-    fn emit_enum_labels(
-        &self,
-        program: &mut ProgramBuilder,
-        ctx: &CmdContext<'_>,
-        type_name: &str,
-        change: turso_core::EnumLabelChange<'_>,
-    ) -> turso_core::Result<Vec<usize>> {
-        crate::enum_labels::emit_enum_labels(program, ctx, type_name, change)
     }
 
     fn emit_access(

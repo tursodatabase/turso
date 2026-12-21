@@ -97,8 +97,6 @@ pub(super) const PORTS: &[Port] = ports![
     inetmi,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The family of an IPv4 address in the stored form: `AF_INET + 0`.
 const PGSQL_AF_INET: u8 = 2;
 

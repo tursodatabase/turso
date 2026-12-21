@@ -186,9 +186,6 @@ pub(super) const PORTS: &[Port] = ports![
     int2int4_sum,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_series_numeric, generate_series_step_numeric];
-
 /// The limits of the precision and of the scale of a typmod of `numeric`.
 /// The pg_proc row of `numeric_in`.
 pub(crate) const F_NUMERIC_IN: Oid = 1701;

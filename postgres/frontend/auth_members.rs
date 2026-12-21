@@ -31,7 +31,6 @@ use turso_pg_catalog::errcodes::{
 use crate::catalog::{pg_role_by_name, PgRole, PG_DATABASE_OWNER_NAME};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
-use crate::functions::role_name_in;
 use crate::roles::predefined::{gives_privileges, predefined_role_oid};
 use crate::roles::{schema_roles, stored_role_id, RoleCatalog};
 use crate::schema_init::TableInit;

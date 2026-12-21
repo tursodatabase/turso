@@ -97,7 +97,6 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         Catalog::of::<PgDescription>(),
         // CREATE TYPE ... AS ENUM and DROP TYPE write it.
         Catalog::of::<PgEnum>(),
-        Catalog::of::<PgType>(),
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
         Catalog::of::<PgInitPrivs>(),
@@ -473,15 +472,6 @@ impl Catalog {
         )
     }
 
-    /// Changes the values of `row`, a built-in row, to the values that the
-    /// types of the columns store.
-    fn convert_row(&self, connection: &Arc<Connection>, row: &mut [Value]) -> Result<()> {
-        for (value, reader) in row.iter_mut().zip(&self.readers) {
-            reader.read(connection, value)?;
-        }
-        Ok(())
-    }
-
     /// The values of the key columns of `row`.
     fn key_values(&self, row: &[Value]) -> Result<Vec<i64>> {
         self.key()
@@ -499,55 +489,6 @@ impl Catalog {
     }
 }
 
-/// How the overlay reads a value of a column of a built-in row. A built-in
-/// row holds a value as PostgreSQL prints it, and the overlay gives the
-/// value that the type of the column stores, as the stored table holds it.
-#[derive(Clone, Copy)]
-enum BuiltinReader {
-    /// The type stores the value as the row holds it.
-    AsHeld,
-    /// The INPUT of the type reads the text of the value.
-    Input(TextInput),
-    /// The column is an array of this type. A cast from text to the array
-    /// reads the text of the value.
-    Array(CastType),
-}
-
-impl BuiltinReader {
-    fn of(column: &Column) -> Self {
-        if column.is_array() {
-            let element = crate::catalog::pg_type_oid(&column.ty_str)
-                .and_then(crate::catalog::pg_type_name)
-                .and_then(CastType::from_name)
-                .unwrap_or_else(|| panic!("no cast gives an array of {}", column.ty_str));
-            return Self::Array(element);
-        }
-        match crate::pg_type::input_of_type_that_stores_no_text(&column.ty_str) {
-            Some(input) => Self::Input(input),
-            None => Self::AsHeld,
-        }
-    }
-
-    /// Changes `value` of a built-in row to the value that the type stores.
-    fn read(self, connection: &Arc<Connection>, value: &mut Value) -> Result<()> {
-        let Value::Text(text) = &*value else {
-            return Ok(());
-        };
-        *value = match self {
-            Self::AsHeld => return Ok(()),
-            Self::Input(input) => input(None, text.as_str())?,
-            Self::Array(element) => crate::cast_planning::convert_array(
-                connection,
-                value,
-                CastType::Text,
-                element,
-                None,
-            )?,
-        };
-        Ok(())
-    }
-}
-
 /// The statement `sql`, a `CREATE TABLE` or `CREATE INDEX` statement that
 /// the generator writes for a catalog.
 ///
@@ -560,11 +501,6 @@ fn parse_catalog_sql(sql: &str) -> ast::Stmt {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
     }
-}
-
-/// The dialect that reads the SQL of a catalog.
-fn catalog_dialect() -> PostgresDialect {
-    PostgresDialect::with_typing(TypingMode::default())
 }
 
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the
@@ -639,8 +575,6 @@ impl VirtualTable for CatalogVTab {
             active: None,
             filter: Filter::Idle,
             current: Current::Done,
-            filtered: false,
-            builtin_rows: Vec::new(),
             row: Vec::new(),
         })
     }
@@ -788,11 +722,6 @@ struct CatalogCursor {
 impl VirtualTableCursor for CatalogCursor {
     fn filter(&mut self, args: &[Value], _idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool> {
         if self.filter == Filter::Idle {
-            if self.filtered && self.builtin_rows.is_empty() {
-                self.builtin_rows
-                    .resize_with(self.catalog.rows.len(), || None);
-            }
-            self.filtered = true;
             let key_len = self.catalog.key().len();
             let prefix_len = usize::try_from(idx_num).unwrap_or(usize::MAX);
             if prefix_len > key_len || args.len() != prefix_len {
@@ -861,17 +790,6 @@ impl VirtualTableCursor for CatalogCursor {
 }
 
 impl CatalogCursor {
-    /// The values of the current row, without `tableoid`.
-    fn values(&self) -> &[Value] {
-        match self.current {
-            Current::Builtin(index) if !self.builtin_rows.is_empty() => self.builtin_rows[index]
-                .as_deref()
-                .expect("advance converts a built-in row before it makes the row current"),
-            Current::Builtin(_) | Current::Stored(_) => &self.row,
-            Current::Done => unreachable!("{} has no current row", self.catalog.name()),
-        }
-    }
-
     /// Starts a filter that reads the rows whose key starts with `prefix`.
     /// Returns the first step of the filter.
     fn start(&mut self, prefix: &[i64]) -> Result<Filter> {
@@ -1007,7 +925,6 @@ impl CatalogCursor {
                 self.row.clear();
                 Ok(IOResult::Done(false))
             }
-            waiting => Ok(IOResult::IO(completions_of(statement, waiting)?)),
         }
     }
 }
@@ -1065,18 +982,6 @@ fn key_of(value: &Value) -> Key {
 mod tests {
     use super::*;
     use turso_pg_catalog::PgCollation;
-
-    fn connection() -> crate::PgConnection {
-        let (io, db) = crate::open_database(
-            ":memory:",
-            None,
-            turso_core::OpenFlags::default(),
-            turso_core::DatabaseOpts::new(),
-        )
-        .unwrap();
-        drop(io);
-        crate::PgConnection::connect(&db).unwrap()
-    }
 
     #[test]
     fn the_stored_table_has_the_name_the_columns_and_the_indexes_of_the_catalog() {
@@ -1145,8 +1050,6 @@ mod tests {
         assert!(overlay_columns("pg_type").is_some());
     }
 
-    /// The overlay gives a `"char"` and a vector as the type stores it,
-    /// and leaves a value of a type that stores text as it is.
     #[test]
     fn the_overlay_gives_the_values_that_its_types_store() {
         // pg_init_privs: objoid, classoid, objsubid, privtype, initprivs.

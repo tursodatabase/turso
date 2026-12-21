@@ -72,8 +72,6 @@ pub(super) const PORTS: &[Port] = ports![
     int8_cash,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `DatumGetCash`.
 fn get_cash(value: &Value) -> i64 {
     datum::get_int64(value)

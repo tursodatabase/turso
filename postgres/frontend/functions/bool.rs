@@ -37,8 +37,6 @@ pub(super) const PORTS: &[Port] = ports![
     bool_anytrue,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `parse_bool`: the boolean that `value` is the text of, or None.
 ///
 /// The texts are `true`, `false`, `yes`, `no`, `on`, `off`, each prefix of

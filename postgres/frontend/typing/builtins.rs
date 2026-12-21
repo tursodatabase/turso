@@ -39,11 +39,6 @@ impl Catalog for Builtins {
         INDEXES.types_by_name.get(&(name, namespace)).copied()
     }
 
-    /// A built-in relation has its row type in the built-in pg_type rows.
-    fn relation_lacks_row_type(&self, _name: &str, _namespace: Oid) -> bool {
-        false
-    }
-
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow> {
         PgProc::by_oid(oid).map(proc_row)
     }
@@ -86,15 +81,6 @@ impl Catalog for Builtins {
         })
     }
 
-    fn opclasses_of_method(&self, method: Oid) -> Vec<OpclassRow> {
-        let mut rows: Vec<&PgOpclass> = PG_OPCLASS
-            .iter()
-            .filter(|row| row.opcmethod == method)
-            .collect();
-        rows.sort_by_key(|row| (row.opcname, row.opcnamespace));
-        rows.into_iter().map(opclass_row).collect()
-    }
-
     fn opclass_by_oid(&self, oid: Oid) -> Option<OpclassRow> {
         PgOpclass::by_oid(oid).map(opclass_row)
     }
@@ -134,13 +120,6 @@ impl Catalog for Builtins {
 
     fn range_by_type(&self, range: Oid) -> Option<RangeRow> {
         PgRange::by_rngtypid(range).map(range_row)
-    }
-
-    fn range_by_multirange(&self, multirange: Oid) -> Option<RangeRow> {
-        PG_RANGE
-            .iter()
-            .find(|row| row.rngmultitypid == multirange)
-            .map(range_row)
     }
 
     fn collation_by_oid(&self, oid: Oid) -> Option<CollationRow> {

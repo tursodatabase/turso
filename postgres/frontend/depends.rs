@@ -219,7 +219,6 @@ pub(crate) fn relation_and_owner(row: &[Value]) -> Result<(i64, SequenceOwner)> 
         }
         _ => None,
     }
-    .ok_or_else(|| LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgDepend::NAME)))
 }
 
 /// Emits the insert of a row for each dependency of `dependencies`.
@@ -250,7 +249,6 @@ pub(crate) fn emit_dependencies(
             (OBJSUBID_COLUMN, dependent.column_number),
             (REFCLASSID_COLUMN, referenced.catalog_oid),
             (REFOBJSUBID_COLUMN, referenced.column_number),
-            (DEPTYPE_COLUMN, kind.stored()),
         ];
         for (column, value) in integers {
             program.emit_int(value, row.column(column));
@@ -413,7 +411,6 @@ mod tests {
 
     #[test]
     fn an_invalid_row_is_corruption() {
-        let a = i64::from(b'a');
         for invalid in [
             // The dependent is a column.
             row([16385, 1, 16384, 2, a]),

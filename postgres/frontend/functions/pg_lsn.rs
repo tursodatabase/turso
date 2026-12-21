@@ -49,8 +49,6 @@ pub(super) const PORTS: &[Port] = ports![
     pg_lsn_mii,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `DatumGetLSN`.
 fn get_lsn(value: &Value) -> u64 {
     datum::get_int64(value) as u64

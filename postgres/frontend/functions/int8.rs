@@ -103,9 +103,6 @@ pub(super) const PORTS: &[Port] = ports![
     oidtoi8,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_series_int8, generate_series_step_int8];
-
 fn int8in(call: &Call<'_>) -> Result<Value> {
     Ok(datum::int64(pg_strtoint64(call.cstring(0))?))
 }

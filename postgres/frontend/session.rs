@@ -12,7 +12,6 @@ use crate::error::{
 };
 use crate::identifiers::PostgresIdentRules;
 use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
-use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
     find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
@@ -21,10 +20,7 @@ use crate::settings::{
 use crate::sql_functions;
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
-use turso_core::dialect::Dialect;
-use turso_core::function::Func;
 use turso_core::schema::ident::Ident;
-use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
@@ -85,7 +81,6 @@ pub(crate) const DEFAULT_SEARCH_PATH: &str = "\"$user\", public";
 pub fn tursopg_database_opts() -> turso_core::DatabaseOpts {
     turso_core::DatabaseOpts::new()
         .with_views(true)
-        .with_custom_types(true)
         .with_encryption(true)
         .with_index_method(true)
 }
@@ -97,18 +92,6 @@ pub fn open_database(
     vfs: Option<&str>,
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
-) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
-    open_database_with_typing(path, vfs, flags, opts, TypingMode::default())
-}
-
-/// Like [open_database], where `typing` says what statements do with the
-/// parts that the PostgreSQL typer can't type.
-pub fn open_database_with_typing(
-    path: &str,
-    vfs: Option<&str>,
-    flags: turso_core::OpenFlags,
-    opts: turso_core::DatabaseOpts,
-    typing: TypingMode,
 ) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
     let io = match vfs {
         Some(vfs) => turso_core::Database::io_for_vfs(vfs)?,
@@ -140,7 +123,6 @@ pub(crate) fn open_with_dialect(
     path: &str,
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
-    dialect: impl Dialect,
 ) -> crate::Result<Arc<turso_core::Database>> {
     let is_empty =
         turso_core::is_memory_like(path) || io.open_file(path, flags, true)?.size()? == 0;
@@ -545,8 +527,6 @@ struct TranslatedStatement<'a> {
     sql: Cow<'a, str>,
     result_kind: StatementResultKind,
     marks_query_start: bool,
-    /// The result of checking the labels of `CREATE TYPE ... AS ENUM`.
-    enum_labels: std::result::Result<(), ParseError>,
 }
 
 /// Parses `sql` and translates it, or prepares it when the frontend runs it
@@ -560,8 +540,6 @@ fn translate_statement<'a>(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &'a str,
 ) -> Result<Translation<'a>> {
-    reject_sqlite_catalog_access(sql)?;
-
     let parse_result = turso_pg_parser::parse(sql).map_err(crate::error::sql_parse_error)?;
 
     // In an aborted transaction block PostgreSQL accepts only the statements
@@ -684,8 +662,6 @@ fn translate_statement<'a>(
         }
     }
     let conn_for_names = Arc::clone(&pg_conn.conn);
-    let conn_for_functions = Arc::clone(&pg_conn.conn);
-    let conn_for_types = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
     // CREATE TABLE and ALTER TABLE ADD CONSTRAINT choose or check constraint
     // names in the schema of their table. A new table is in the schema that
@@ -706,16 +682,9 @@ fn translate_statement<'a>(
         })
         .unwrap_or_default();
     let translator = PostgreSQLTranslator::new()
-        .with_source_text(&sql)
-        .with_type_resolver(move |schema, name, resolution| {
-            crate::pg_type::resolve_user_type(&conn_for_types, schema, name, resolution)
-        })
         .with_relation_name_check(move |schema, name| {
             schema_has_relation(&conn_for_names, schema, name)
         })
-        .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
-        .with_type_modifier_check(crate::pg_type::check_written_modifiers)
-        .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |_, table, name| {
             constraint_namespace
@@ -781,7 +750,6 @@ fn translate_statement<'a>(
         sql,
         result_kind,
         marks_query_start,
-        enum_labels: check_enum_labels(&parse_result),
     })))
 }
 
@@ -828,20 +796,6 @@ fn execute_prepared(
     let prepared = session_state(&pg_conn.conn)?
         .prepared(&execute.name)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
-    if execute.args.len() != prepared.parameter_count {
-        return Err(translation_error(
-            &pg_conn.conn,
-            turso_pg_parser::prepared::wrong_argument_count(&prepared.name),
-        ));
-    }
-    let values = execute
-        .args
-        .iter()
-        .map(|arg| match arg {
-            Some(text) => crate::pg_type::oid_input(text),
-            None => Ok(Value::Null),
-        })
-        .collect::<Result<Vec<_>>>()?;
     let tag = CommandTag::of(
         &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
     );
@@ -1018,7 +972,6 @@ enum DeferredCommand {
     /// that a dialect parses: CREATE SCHEMA, DROP SCHEMA and GRANT.
     Ast(ast::Stmt),
     Postgres(String),
-    Sqlite(String),
     /// A statement of the engine that writes a table of the frontend's own,
     /// which no role has the privilege to write.
     Engine(String),
@@ -1075,8 +1028,6 @@ struct CommandSequence {
 }
 
 struct CopyState {
-    stmt: PgCopyFromStmt,
-    columns: usize,
     rows: Vec<Vec<Option<String>>>,
     sql: String,
     index: usize,
@@ -1267,7 +1218,6 @@ impl DeferredExecution {
         use DeferredPhase::*;
 
         let conn = &self.pg_conn.conn;
-        let sql = self.phase_sql();
         self.active = match self.phase {
             Execute => {
                 let active = self
@@ -1355,23 +1305,6 @@ impl DeferredExecution {
             Some(_) => DeferredPhase::Savepoint,
         };
         Ok(())
-    }
-
-    fn phase_sql(&self) -> Cow<'_, str> {
-        use DeferredPhase::*;
-
-        match self.phase {
-            Savepoint => format!("SAVEPOINT \"{PG_STMT_SAVEPOINT}\"").into(),
-            Execute => self.work.as_ref().unwrap().sql(),
-            Release | RollbackRelease => {
-                format!("RELEASE SAVEPOINT \"{PG_STMT_SAVEPOINT}\"").into()
-            }
-            Rollback if self.was_in_tx == Some(true) => {
-                format!("ROLLBACK TO SAVEPOINT \"{PG_STMT_SAVEPOINT}\"").into()
-            }
-            Rollback => Cow::Borrowed("ROLLBACK"),
-            Start | Inspect | Done => unreachable!(),
-        }
     }
 
     fn fail(&mut self, error: LimboError) {
@@ -1769,7 +1702,6 @@ impl CommandSequence {
             DeferredCommand::Postgres(_) => {
                 prepare_statement_inner(pg_conn, sql)?.without_tx_tracking()
             }
-            DeferredCommand::Sqlite(_) => crate::Statement::new(conn.prepare_sqlite(sql)?),
             DeferredCommand::Engine(_) => {
                 crate::Statement::new(conn.prepare_engine_schema_statement(sql)?)
             }
@@ -1784,7 +1716,6 @@ impl CommandSequence {
     fn sql(&self) -> Cow<'_, str> {
         match &self.current().command {
             DeferredCommand::Translated(_, sql)
-            | DeferredCommand::Sqlite(sql)
             | DeferredCommand::Engine(sql)
             | DeferredCommand::Postgres(sql) => Cow::Borrowed(sql),
             DeferredCommand::Ast(stmt) => stmt.to_string().into(),
@@ -1808,16 +1739,6 @@ impl CopyState {
         }
         bind_copy_row(&mut stmt, &self.rows[self.index])?;
         Ok(Some(stmt))
-    }
-
-    fn finish_inspection(&mut self, was_in_tx: bool) -> Result<()> {
-        let (sql, rows) = prepare_copy_rows(&self.stmt, self.columns)?;
-        self.sql = sql;
-        self.rows = rows;
-        if was_in_tx {
-            return Err(LimboError::TransactionAlreadyActive);
-        }
-        Ok(())
     }
 
     fn finish_statement(&mut self, active: &mut Option<crate::Statement>) -> Result<bool> {
@@ -2463,20 +2384,6 @@ fn reject_catalog_ddl(stmt: &ast::Stmt) -> Result<()> {
     ))
 }
 
-fn reject_sqlite_catalog_access(sql: &str) -> Result<()> {
-    let lower = sql.to_ascii_lowercase();
-    for table_name in ["sqlite_master", "sqlite_schema"] {
-        if lower.contains(table_name) {
-            return Err(sqlstate_error(
-                ERRCODE_UNDEFINED_TABLE,
-                format!("no such table: {table_name}"),
-                None,
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn try_prepare_special(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
@@ -2490,10 +2397,6 @@ fn try_prepare_special(
     };
     if let FrontendStmt::Prepare(prepare) = &stmt {
         check_prepare(pg_conn, prepare)?;
-    }
-    if let FrontendStmt::CreateFunction(create) = &stmt {
-        check_function_modifiers(&create.definition)
-            .map_err(|e| translation_error(&pg_conn.conn, e))?;
     }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
@@ -3124,7 +3027,6 @@ fn drop_schema_commands(
             None,
         ));
     }
-    reject_users_of_types_outside(conn, &name)?;
 
     if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
         return Err(sqlstate_error(
@@ -3177,29 +3079,6 @@ fn drop_schema_commands(
         },
     });
     Ok(commands)
-}
-
-/// Refuses DROP SCHEMA ... CASCADE when a column or a type of another schema
-/// uses a type of the schema.
-// FIXME(pg-depend): The users of a type are found by reading every table and type. The pg_depend rows of a type replace this scan, and CASCADE then drops them.
-fn reject_users_of_types_outside(conn: &Arc<Connection>, schema_name: &str) -> Result<()> {
-    let Some(namespace) = conn.qualifier(schema_name) else {
-        return Ok(());
-    };
-    let namespace = namespace.target.id;
-    let current = conn.current_schema();
-    let dialect = conn.dialect();
-    for type_def in current.type_registry().types_of(namespace) {
-        if let Some(user) =
-            current.first_use_of_type_outside(dialect.as_ref(), type_def, namespace)?
-        {
-            return Err(not_supported(format!(
-                "DROP SCHEMA \"{schema_name}\" CASCADE with {user} that uses the type \"{}\"",
-                type_def.display_name()
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn engine_statement(sql: String) -> DeferredStatement {
@@ -3687,7 +3566,6 @@ fn schema_exists(conn: &Connection, schema_name: &str) -> bool {
 
 fn prepare_copy_rows(
     stmt: &PgCopyFromStmt,
-    column_count: usize,
 ) -> Result<(String, Vec<Vec<Option<String>>>)> {
     let data = std::fs::read_to_string(&stmt.filename).map_err(|e| {
         // The SQLSTATEs that PostgreSQL gives a failed open of a file.
@@ -3776,32 +3654,6 @@ fn bind_copy_row(stmt: &mut crate::Statement, row: &[Option<String>]) -> Result<
             .map_err(crate::Error::into_core_error)?;
     }
     Ok(())
-}
-
-fn prepare_copy_columns(
-    conn: &Arc<Connection>,
-    table_name: &str,
-    schema_name: Option<&str>,
-) -> Result<Statement> {
-    // The pragma runs as an engine statement, without the search path, so
-    // a table named without a schema is looked up here, as a query would.
-    let schema = match schema_name {
-        Some(schema) => Some(schema.to_string()),
-        None => relation_lookup_namespaces(conn, None)
-            .into_iter()
-            .find(|namespace| {
-                namespace.database_id() == turso_core::MAIN_DB_ID
-                    && conn
-                        .current_schema()
-                        .has_table(namespace.target.id, table_name)
-            })
-            .map(|namespace| namespace.name),
-    };
-    let sql = match schema {
-        Some(schema) => format!("PRAGMA \"{schema}\".table_info('{table_name}')"),
-        None => format!("PRAGMA table_info('{table_name}')"),
-    };
-    conn.prepare_internal(&sql)
 }
 
 #[cfg(test)]

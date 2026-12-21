@@ -56,8 +56,6 @@ pub(super) const PORTS: &[Port] = ports![
     hashbyteaextended,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 fn hashchar(call: &Call<'_>) -> Result<Value> {
     Ok(hash_datum(hash_bytes_uint32(char_key(call))))
 }

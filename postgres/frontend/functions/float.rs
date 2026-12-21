@@ -186,8 +186,6 @@ pub(super) const PORTS: &[Port] = ports![
     width_bucket_float8,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `FLT_DIG` of C: the decimal digits that a `float4` always keeps.
 const FLT_DIG: i32 = 6;
 /// `DBL_DIG` of C: the decimal digits that a `float8` always keeps.

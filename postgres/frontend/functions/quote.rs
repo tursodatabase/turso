@@ -18,8 +18,6 @@ use crate::functions::{ports, set_ports, Port, SetPort};
 
 pub(super) const PORTS: &[Port] = ports![quote_ident, quote_literal, quote_nullable];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The category of a key word: the third field of `PG_KEYWORD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeywordCategory {

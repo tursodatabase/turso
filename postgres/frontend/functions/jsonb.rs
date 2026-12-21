@@ -105,8 +105,6 @@ pub(super) const PORTS: &[Port] = ports![
     jsonb_float8,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `DatumGetJsonbP`: the root container of a `jsonb` datum.
 pub(super) fn get_jsonb(value: &Value) -> JsonbContainer<'_> {
     JsonbContainer::new(datum::get_bytea(value))

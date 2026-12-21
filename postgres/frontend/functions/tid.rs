@@ -44,8 +44,6 @@ pub(super) const PORTS: &[Port] = ports![
     hashtidextended,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// PostgreSQL's `ItemPointerData`, with the two halves of the block number
 /// as one number. The order of the fields is the order of the type:
 /// `ItemPointerCompare` compares the block numbers, then the offsets.

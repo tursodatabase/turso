@@ -44,8 +44,6 @@ pub(super) const PORTS: &[Port] = ports![
     nameconcatoid,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `namein(cstring)`: the text without the bytes after the first 63, and
 /// without a part of a character.
 fn namein(call: &Call<'_>) -> Result<Value> {

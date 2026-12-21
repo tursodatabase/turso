@@ -37,8 +37,6 @@ pub(super) const PORTS: &[Port] = ports![
     sha512_bytea,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The MD5 hash of a text value, as hexadecimal digits.
 fn md5_text(call: &Call<'_>) -> Result<Value> {
     md5_hex(call.text(0).as_bytes())

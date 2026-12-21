@@ -17,8 +17,6 @@ use pg_crc32c_sb8::pg_comp_crc32c_sb8;
 
 pub(super) const PORTS: &[Port] = ports![crc32_bytea, crc32c_bytea];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// CRC-32, the checksum of Ethernet.
 fn crc32_bytea(call: &Call<'_>) -> Result<Value> {
     // INIT_TRADITIONAL_CRC32

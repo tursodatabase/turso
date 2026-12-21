@@ -79,8 +79,6 @@ const F_NUMERIC_POWER: u32 = 1738;
 const FLT_DIG: i32 = 6;
 const DBL_DIG: i32 = 15;
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `timestamp_to_char`: the text of a `timestamp` in a format.
 fn timestamp_to_char(call: &Call<'_>) -> Result<Value> {
     let dt = call.int64(0);

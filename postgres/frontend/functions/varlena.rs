@@ -168,8 +168,6 @@ pub(super) const PORTS: &[Port] = ports![
     unistr,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![text_to_table, text_to_table_null];
-
 /// PostgreSQL's `MaxAllocSize`: the most bytes that one value can have.
 pub(super) const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
 

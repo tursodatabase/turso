@@ -73,8 +73,6 @@ pub(super) const PORTS: &[Port] = ports![
     json_typeof,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The pg_proc rows of the output functions of the text types.
 const F_TEXTOUT: Oid = 47;
 const F_VARCHAROUT: Oid = 1047;
