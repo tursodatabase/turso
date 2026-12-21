@@ -108,7 +108,7 @@ pub const SQLITE_DONE: ffi::c_int = 101; /* sqlite3_step() has finished executin
 
 /* extended error-codes */
 pub const SQLITE_ABORT_ROLLBACK: ffi::c_int = SQLITE_ABORT | (2 << 8);
-pub const SQLITE_BUSY_SNAPSHOT: ffi::c_int = SQLITE_BUSY | (2 << 8);
+const SQLITE_BUSY_SNAPSHOT: ffi::c_int = SQLITE_BUSY | (2 << 8);
 
 pub const SQLITE_STATE_OPEN: u8 = 0x76;
 pub const SQLITE_STATE_SICK: u8 = 0xba;
