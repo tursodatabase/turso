@@ -6,30 +6,31 @@
 //! with `RowLockConflict`, in either commit order, and no child row is left
 //! without a parent row.
 
-use super::checkpoint::FixedYieldInjector;
+use super::checkpoint::{step_commit_until_state, FixedYieldInjector};
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::step_until_done;
 use crate::assertions::{AssertColumn, Cell};
 use crate::common::{limbo_exec_rows, TempDatabase};
 use asserting::prelude::*;
 use std::sync::Arc;
-use turso_core::mvcc::database::CommitYieldPoint;
+use turso_core::mvcc::database::{CommitYieldPoint, TransactionState};
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::{Connection, LimboError, StepResult};
 
-/// A database with parents 1 and 2, and child 10 of parent 1. `on_delete` is
-/// the action of the foreign key, for example `ON DELETE CASCADE`.
-fn parents_and_children(on_delete: &str) -> MvccTestDbNoConn {
+/// A database with parents 1 and 2, and child 10 of parent 1. `options` is
+/// the rest of the foreign key of `child.parent_id`, for example
+/// `ON DELETE CASCADE`.
+fn parents_and_children(options: &str) -> MvccTestDbNoConn {
     let db = MvccTestDbNoConn::new_with_random_db();
-    create_parents_and_children(&connect(&db), on_delete);
+    create_parents_and_children(&connect(&db), options);
     db
 }
 
-fn create_parents_and_children(conn: &Arc<Connection>, on_delete: &str) {
+fn create_parents_and_children(conn: &Arc<Connection>, options: &str) {
     conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
         .unwrap();
     conn.execute(format!(
-        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) {on_delete}, \
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) {options}, \
          parent_code TEXT REFERENCES parent(code))"
     ))
     .unwrap();
@@ -899,6 +900,416 @@ fn foreign_keys_that_were_on_in_a_transaction_keep_its_row_lock_check() {
             "foreign keys at begin: {foreign_keys_at_begin}"
         );
     }
+}
+
+#[test]
+fn deferred_foreign_key_check_locks_the_parent_row() {
+    for child_commits_first in [true, false] {
+        let db = parents_and_children("DEFERRABLE INITIALLY DEFERRED");
+        let child_writer = begin(&db);
+        let parent_deleter = begin(&db);
+        child_writer
+            .execute("INSERT INTO child VALUES (20, 2, NULL)")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+
+        assert_second_commit_conflicts(&child_writer, &parent_deleter, child_commits_first);
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
+}
+
+#[test]
+fn set_default_action_locks_the_default_parent_row() {
+    for action_commits_first in [true, false] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+                 parent_id INTEGER DEFAULT 3 REFERENCES parent(id) ON DELETE SET DEFAULT, \
+                 parent_code TEXT)",
+            )
+            .unwrap();
+        setup
+            .execute(
+                "INSERT INTO parent VALUES (1, 'a', 'one'), (2, 'b', 'two'), (3, 'c', 'three')",
+            )
+            .unwrap();
+        setup
+            .execute("INSERT INTO child VALUES (10, 2, NULL)")
+            .unwrap();
+
+        let parent_deleter = begin(&db);
+        let default_deleter = begin(&db);
+        // The action moves child 10 to parent 3, the default parent.
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        // Parent 3 has no child row in this snapshot.
+        default_deleter
+            .execute("DELETE FROM parent WHERE id = 3")
+            .unwrap();
+
+        assert_second_commit_conflicts(&parent_deleter, &default_deleter, action_commits_first);
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
+}
+
+#[test]
+fn child_insert_of_a_trigger_locks_the_parent_row() {
+    for child_commits_first in [true, false] {
+        let db = parents_and_children("");
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE request(id INTEGER PRIMARY KEY, parent_id INTEGER)")
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TRIGGER request_child AFTER INSERT ON request BEGIN \
+                 INSERT INTO child VALUES (new.id, new.parent_id, NULL); END",
+            )
+            .unwrap();
+
+        let requester = begin(&db);
+        let parent_deleter = begin(&db);
+        // The trigger inserts child 20 of parent 2.
+        requester
+            .execute("INSERT INTO request VALUES (20, 2)")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+
+        assert_second_commit_conflicts(&requester, &parent_deleter, child_commits_first);
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
+}
+
+#[test]
+fn failed_statement_takes_back_the_locks_of_its_trigger() {
+    let db = parents_and_children("");
+    let setup = connect(&db);
+    setup
+        .execute("CREATE TABLE request(id INTEGER PRIMARY KEY, parent_id INTEGER)")
+        .unwrap();
+    // The first child row locks its parent row, and the second one has no
+    // parent row.
+    setup
+        .execute(
+            "CREATE TRIGGER request_children AFTER INSERT ON request BEGIN \
+             INSERT INTO child VALUES (new.id, new.parent_id, NULL); \
+             INSERT INTO child VALUES (new.id + 1, new.parent_id + 100, NULL); END",
+        )
+        .unwrap();
+
+    let parent_deleter = begin(&db);
+    let requester = begin(&db);
+    // A write that stays, so that the commit of `requester` is not read-only
+    // and keeps its locks.
+    requester
+        .execute("INSERT INTO child VALUES (30, 1, NULL)")
+        .unwrap();
+    assert!(requester
+        .execute("INSERT INTO request VALUES (20, 2)")
+        .is_err());
+    requester.execute("COMMIT").unwrap();
+
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    parent_deleter.execute("COMMIT").unwrap();
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+    assert_eq!(count(&db, "SELECT count(*) FROM request"), 0);
+}
+
+#[test]
+fn lock_by_a_nocase_key_conflicts_with_a_delete_of_the_parent_row() {
+    for child_commits_first in [true, false] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE)")
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_code TEXT REFERENCES parent(code))",
+            )
+            .unwrap();
+        setup
+            .execute("INSERT INTO parent VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+
+        let child_writer = begin(&db);
+        let parent_deleter = begin(&db);
+        // The key of the child row is equal to the key 'b' of parent 2 in the
+        // collation of the parent key.
+        child_writer
+            .execute("INSERT INTO child VALUES (20, 'B')")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+
+        assert_second_commit_conflicts(&child_writer, &parent_deleter, child_commits_first);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM child \
+                 WHERE NOT EXISTS (SELECT 1 FROM parent WHERE code = child.parent_code)"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn self_referencing_foreign_key_locks_the_parent_row() {
+    for child_commits_first in [true, false] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))")
+            .unwrap();
+        setup
+            .execute("INSERT INTO parent VALUES (1, NULL), (2, NULL)")
+            .unwrap();
+
+        let child_writer = begin(&db);
+        let parent_deleter = begin(&db);
+        child_writer
+            .execute("INSERT INTO parent VALUES (20, 2)")
+            .unwrap();
+        // A row that is its own parent row takes no lock.
+        child_writer
+            .execute("INSERT INTO parent VALUES (21, 21)")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+
+        assert_second_commit_conflicts(&child_writer, &parent_deleter, child_commits_first);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM parent \
+                 WHERE parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM parent)"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn parent_replace_conflicts_only_when_it_removes_the_locked_key() {
+    // The REPLACE of the parent writer, the INSERT of the child writer, and
+    // whether the two conflict.
+    let cases = [
+        // The new row has the rowid and the code of the old row.
+        (
+            "INSERT OR REPLACE INTO parent VALUES (2, 'b', 'zwei')",
+            "INSERT INTO child VALUES (20, 2, 'b')",
+            false,
+        ),
+        // The new row takes the code of parent 2 with another rowid, so the
+        // entry of parent 2 in the index of `code` goes.
+        (
+            "INSERT OR REPLACE INTO parent VALUES (7, 'b', 'sieben')",
+            "INSERT INTO child VALUES (20, NULL, 'b')",
+            true,
+        ),
+    ];
+    for (replace, child_insert, conflicts) in cases {
+        for child_commits_first in [true, false] {
+            let db = parents_and_children("");
+            let child_writer = begin(&db);
+            let parent_writer = begin(&db);
+            child_writer.execute(child_insert).unwrap();
+            parent_writer.execute(replace).unwrap();
+
+            if conflicts {
+                assert_second_commit_conflicts(&child_writer, &parent_writer, child_commits_first);
+            } else {
+                child_writer.execute("COMMIT").unwrap();
+                parent_writer.execute("COMMIT").unwrap();
+            }
+            assert_eq!(orphans(&db), Vec::<i64>::new(), "{replace}");
+        }
+    }
+}
+
+#[test]
+fn cascade_from_a_grandparent_conflicts_with_a_child_insert() {
+    for child_commits_first in [true, false] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE grandparent(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, \
+                 grandparent_id INTEGER REFERENCES grandparent(id) ON DELETE CASCADE)",
+            )
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+                 parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE, parent_code TEXT)",
+            )
+            .unwrap();
+        setup.execute("INSERT INTO grandparent VALUES (1)").unwrap();
+        setup
+            .execute("INSERT INTO parent VALUES (2, 'b', 1)")
+            .unwrap();
+
+        let child_writer = begin(&db);
+        let grandparent_deleter = begin(&db);
+        child_writer
+            .execute("INSERT INTO child VALUES (20, 2, NULL)")
+            .unwrap();
+        // The cascade deletes parent 2. It does not see child 20.
+        grandparent_deleter
+            .execute("DELETE FROM grandparent WHERE id = 1")
+            .unwrap();
+
+        assert_second_commit_conflicts(&child_writer, &grandparent_deleter, child_commits_first);
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
+}
+
+#[test]
+fn passive_checkpoint_between_the_commits_keeps_the_conflict() {
+    for child_commits_first in [true, false] {
+        let db = MvccTestDbNoConn::new_with_random_db_passive();
+        create_parents_and_children(&connect(&db), "");
+        let child_writer = begin(&db);
+        let parent_deleter = begin(&db);
+        child_writer
+            .execute("INSERT INTO child VALUES (20, 2, NULL)")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        let (first, second) = if child_commits_first {
+            (&child_writer, &parent_deleter)
+        } else {
+            (&parent_deleter, &child_writer)
+        };
+
+        first.execute("COMMIT").unwrap();
+        // The checkpoint writes the rows of the first transaction to the
+        // B-tree. The second transaction still needs the lock or the version
+        // of the first one.
+        connect(&db)
+            .execute("PRAGMA wal_checkpoint(PASSIVE)")
+            .unwrap();
+        assert_row_lock_conflict(second.execute("COMMIT"));
+        assert_eq!(
+            orphans(&db),
+            Vec::<i64>::new(),
+            "child commits first: {child_commits_first}"
+        );
+    }
+}
+
+/// How [`commit_with_more_locks_than_one_step_moves`] ends the COMMIT.
+#[derive(Clone, Copy, Debug)]
+enum CommitEnd {
+    Finish,
+    /// The statement is dropped after the transaction is committed, while
+    /// some of its locks still have its transaction id.
+    Drop,
+}
+
+#[test]
+fn commit_with_more_locks_than_one_step_moves_keeps_all_of_them() {
+    // COMMIT moves `MVCC_COMMIT_BATCH_SIZE` (1,024) locks to the commit
+    // timestamp in one step, the last ones first.
+    const LOCKS: i64 = 1_500;
+    const FIRST_PARENT: i64 = 3;
+    const LAST_PARENT: i64 = FIRST_PARENT + LOCKS - 1;
+    for commit_end in [CommitEnd::Finish, CommitEnd::Drop] {
+        let db = parents_and_children("");
+        let setup = connect(&db);
+        setup.execute("BEGIN CONCURRENT").unwrap();
+        for parent in FIRST_PARENT..=LAST_PARENT {
+            setup
+                .execute(format!(
+                    "INSERT INTO parent VALUES ({parent}, 'code {parent}', NULL)"
+                ))
+                .unwrap();
+        }
+        setup.execute("COMMIT").unwrap();
+
+        let deleter_of_first = begin(&db);
+        let deleter_of_last = begin(&db);
+        let child_writer = begin(&db);
+        for parent in FIRST_PARENT..=LAST_PARENT {
+            child_writer
+                .execute(format!(
+                    "INSERT INTO child VALUES ({}, {parent}, NULL)",
+                    parent + 100_000
+                ))
+                .unwrap();
+        }
+        let child_tx = child_writer.get_mv_tx().unwrap().0;
+        let mut commit = child_writer.prepare("COMMIT").unwrap();
+        match commit_end {
+            CommitEnd::Finish => step_until_done(&mut commit).unwrap(),
+            CommitEnd::Drop => {
+                step_commit_until_state(&mut commit, &db.get_mvcc_store(), child_tx, |state| {
+                    matches!(state, TransactionState::Committed(_))
+                });
+            }
+        }
+        drop(commit);
+
+        for (deleter, parent) in [
+            (deleter_of_first, FIRST_PARENT),
+            (deleter_of_last, LAST_PARENT),
+        ] {
+            deleter
+                .execute(format!("DELETE FROM parent WHERE id = {parent}"))
+                .unwrap();
+            let commit = deleter.execute("COMMIT");
+            assert!(
+                matches!(commit, Err(LimboError::RowLockConflict)),
+                "{commit_end:?}: the delete of parent {parent} must fail, got {commit:?}"
+            );
+        }
+        assert_eq!(orphans(&db), Vec::<i64>::new(), "{commit_end:?}");
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM child WHERE id > 100000"),
+            LOCKS,
+            "{commit_end:?}"
+        );
+    }
+}
+
+/// Commits the transaction that locked a row and the transaction that removed
+/// the row, `locker` first if `locker_commits_first`. The second commit must
+/// fail with a row lock conflict.
+fn assert_second_commit_conflicts(
+    locker: &Arc<Connection>,
+    remover: &Arc<Connection>,
+    locker_commits_first: bool,
+) {
+    let (first, second) = if locker_commits_first {
+        (locker, remover)
+    } else {
+        (remover, locker)
+    };
+    first.execute("COMMIT").unwrap();
+    let second_commit = second.execute("COMMIT");
+    assert!(
+        matches!(second_commit, Err(LimboError::RowLockConflict)),
+        "locker commits first: {locker_commits_first}: expected RowLockConflict, got {second_commit:?}"
+    );
 }
 
 /// Reads the parent rows in the open transaction of `conn`, which takes its

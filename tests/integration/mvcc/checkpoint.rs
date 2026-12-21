@@ -2727,7 +2727,7 @@ fn step_commit_until_done(commit: &mut turso_core::Statement) {
 
 /// Steps a COMMIT until a step returns IO or Yield while the transaction is in
 /// a state that `reached` accepts.
-fn step_commit_until_state(
+pub(super) fn step_commit_until_state(
     commit: &mut turso_core::Statement,
     store: &Store,
     tx_id: u64,
