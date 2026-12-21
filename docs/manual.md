@@ -212,13 +212,13 @@ When a concurrent transaction commits, the database performs these steps:
    - The row is currently being modified by another active transaction, or
    - The row was modified by a transaction that committed after this transaction's begin timestamp
 
-3. **Row lock check**: A foreign key check locks the parent row that it finds, unless the transaction wrote that row itself. The lock stays after the transaction commits, until every transaction that began before that commit has ended. A row lock conflict occurs when another transaction committed after this transaction's begin timestamp, or is committing at the same time with a lower commit timestamp, and:
+3. **Row lock check**: A foreign key check locks the parent row that it finds, unless the transaction wrote that row itself. The lock stays after the transaction commits, until every transaction that began before that commit has ended. A row lock conflict occurs when another transaction has a commit timestamp that is after this transaction's begin timestamp and before this transaction's commit timestamp, and:
    - It deleted a row that this transaction locked, or changed the key of that row, or
    - It holds a lock on a row that this transaction deleted, or whose key this transaction changed.
 
-   The check also runs when a statement takes the lock. So a child row write fails at once when a transaction that committed after this transaction's begin timestamp deleted the parent row.
+   A check also runs when a transaction locks a row for the first time. The statement fails at once with a row lock conflict when another transaction deleted the row or changed its key, and that transaction is still open or committed after this transaction's begin timestamp. Only the statement is rolled back, and the transaction stays open.
 
-4. **Commit or abort**: If no conflicts are detected, the transaction commits successfully. All row versions in the write set have their begin timestamps updated to the transaction's commit timestamp, making them visible to future transactions. If a conflict is detected, the transaction fails with a write-write conflict or a row lock conflict error and must be rolled back and retried by the application.
+4. **Commit or abort**: If no conflicts are detected, the transaction commits successfully. All row versions in the write set have their begin timestamps updated to the transaction's commit timestamp, making them visible to future transactions. If a conflict is detected, the commit fails with a write-write conflict or a row lock conflict error. The database rolls the transaction back, and the application must retry it.
 
 #### Interaction with exclusive transactions
 

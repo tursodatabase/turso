@@ -216,6 +216,77 @@ fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_
     assert_eq!(orphan_profiles(&first), "");
 }
 
+// D-59: child row inserted while the delete of its parent is open
+// tursopg: the INSERT fails at once with SQLSTATE 40001
+// (serialization_failure), because a row lock does not wait for the
+// transaction that deleted the row. After the ROLLBACK of the DELETE, the
+// same INSERT succeeds.
+// PostgreSQL (REPEATABLE READ): the INSERT waits for the transaction of the
+// DELETE, and succeeds after its ROLLBACK. If that transaction commits, the
+// INSERT fails with SQLSTATE 40001 in both.
+#[turso_macros::test]
+fn gap_d_59_tursopg_returns_wrong_result_child_insert_while_a_parent_delete_is_open(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and an open transaction of a second connection that deleted user 2.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+    second
+        .execute("DELETE FROM auth.users WHERE id = 2")
+        .unwrap();
+
+    // WHEN: the first connection inserts a profile of user 2.
+    let error = first
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap_err();
+
+    // THEN: the INSERT fails. After the ROLLBACK of the DELETE it succeeds.
+    assert_eq!(error.sqlstate, "40001");
+    second.execute("ROLLBACK").unwrap();
+    first
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+    assert_eq!(orphan_profiles(&first), "");
+}
+
+// D-60: parent row deleted while the insert of its child is open
+// tursopg: the DELETE succeeds and commits, because a write does not wait
+// for a row lock. Then the COMMIT of the INSERT fails with SQLSTATE 40001
+// (serialization_failure): of two open transactions, the one that commits
+// second fails.
+// PostgreSQL (REPEATABLE READ): the DELETE waits for the transaction of the
+// INSERT. After its COMMIT, the DELETE fails with SQLSTATE 23503, so the
+// transaction that locked first wins. In both, no profile references a
+// missing user.
+#[turso_macros::test]
+fn gap_d_60_tursopg_returns_wrong_result_parent_delete_while_a_child_insert_is_open(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and an open transaction of a second connection that inserted a
+    // profile of user 2.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+    second
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+
+    // WHEN: the first connection deletes user 2. Then the transaction of
+    // the second connection commits.
+    first
+        .execute("DELETE FROM auth.users WHERE id = 2")
+        .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: user 2 is deleted, the COMMIT of the INSERT fails, and no
+    // profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT count(*) FROM auth.users WHERE id = 2"),
+        "0"
+    );
+    assert_eq!(orphan_profiles(&first), "");
+}
+
 // As in PostgreSQL (REPEATABLE READ), an INSERT that fails with SQLSTATE
 // 40001 aborts the transaction block but keeps its savepoints. ROLLBACK TO
 // a savepoint from before the INSERT recovers the transaction.

@@ -13,13 +13,21 @@
 //! row. PostgreSQL counts only the columns of the unique index as the key.
 //!
 //! A lock never makes a transaction wait. A conflict between a lock and a write
-//! fails one of the two transactions with [`LimboError::RowLockConflict`]. The
-//! rules are the same as for a write-write conflict. A transaction wins if it
-//! committed after the snapshot of the other one. If both transactions are
-//! preparing, the one with the lower commit timestamp wins. The transaction
-//! that commits second always finds the locks and writes of the other one,
-//! because each transaction takes its locks and writes before it gets its
-//! commit timestamp.
+//! fails one of the two transactions with [`LimboError::RowLockConflict`]:
+//!
+//! - A transaction cannot lock a row that another transaction removed, when
+//!   that transaction is still open or committed after the snapshot of the
+//!   locker. The statement that takes the lock fails at once, as a write to a
+//!   row that another open transaction wrote does.
+//! - A transaction that removes a row does not fail at once when another open
+//!   transaction has a lock on the row. Their commits decide. A transaction
+//!   fails when the other one has a commit timestamp that is after its
+//!   snapshot and before its own commit timestamp. So of two open
+//!   transactions, the one that commits first wins.
+//!
+//! The transaction that commits second always finds the locks and writes of
+//! the other one, because each transaction takes its locks and writes before
+//! it gets its commit timestamp.
 //!
 //! A lock stays after its holder commits, until every transaction that began
 //! before that commit has ended. Such a transaction does not see the writes of
@@ -96,10 +104,11 @@ pub(super) struct HeldRowLock {
 impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Locks the row `id` for transaction `tx_id`.
     ///
-    /// Fails with [`LimboError::RowLockConflict`] when a transaction that
-    /// committed after the snapshot of `tx_id` deleted the row or changed its
-    /// key. The row must be visible to `tx_id`. Commit checks the lock again,
-    /// because a transaction that has not committed yet can still conflict.
+    /// Fails with [`LimboError::RowLockConflict`] when another transaction
+    /// deleted the row or changed its key, and that transaction is still open
+    /// or committed after the snapshot of `tx_id`. The row must be visible to
+    /// `tx_id`. Commit checks the lock again, because a transaction can remove
+    /// the row after `tx_id` locked it.
     pub(in crate::mvcc) fn lock_row(&self, tx_id: TxID, id: RowID) -> Result<()> {
         let tx = self
             .txs
@@ -123,7 +132,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             if self.lock_conflicts_with_chain(tx, &versions, None) {
                 tracing::debug!(
-                    "lock_row: tx {tx_id} cannot lock {id:?}: a committed writer removed it"
+                    "lock_row: tx {tx_id} cannot lock {id:?}: another transaction removed it"
                 );
                 return Err(LimboError::RowLockConflict);
             }
@@ -273,21 +282,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 { "tx_id": tx.tx_id, "other_id": other_id }
             )
         };
-        match other_state {
-            TransactionState::Committed(commit_ts) => commit_ts > tx.begin_ts,
+        match (other_state, end_ts) {
+            (TransactionState::Committed(commit_ts), _) => commit_ts > tx.begin_ts,
+            // `tx` wants a lock on a row that an open transaction removed. The
+            // second of the two fails at once, as the second writer of a row
+            // does.
+            (TransactionState::Active | TransactionState::Preparing(_), None) => true,
             // A transaction preparing at or before `tx.begin_ts` is already in
             // `tx`'s snapshot via speculative reads/ignores and commit
             // dependencies. Otherwise the lower commit timestamp wins: `tx` is
             // preparing already, so a transaction with a higher one sees `tx`
-            // when it validates. A transaction that has not committed can
-            // still abort, so taking a lock leaves the decision to the commit
-            // of either.
-            TransactionState::Preparing(other_end_ts) => {
-                end_ts.is_some_and(|end_ts| other_end_ts > tx.begin_ts && other_end_ts < end_ts)
+            // when it validates.
+            (TransactionState::Preparing(other_end_ts), Some(end_ts)) => {
+                other_end_ts > tx.begin_ts && other_end_ts < end_ts
             }
             // An active transaction sees `tx` when it validates.
-            TransactionState::Active => false,
-            TransactionState::Aborted | TransactionState::Terminated => false,
+            (TransactionState::Active, Some(_)) => false,
+            (TransactionState::Aborted | TransactionState::Terminated, _) => false,
         }
     }
 

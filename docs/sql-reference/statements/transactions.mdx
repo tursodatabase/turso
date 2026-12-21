@@ -195,7 +195,12 @@ With `PRAGMA foreign_keys = ON`, row locks protect foreign key checks from write
 - Transaction A deletes a parent row, or changes its key.
 - Transaction B inserts a child row of it, or changes a child row to point to it.
 
-The same applies when only one of the two uses `BEGIN CONCURRENT`, and to `ON DELETE CASCADE`, `ON UPDATE CASCADE` and `SET NULL` actions. Usually, the transaction that commits second fails. If the parent delete committed before the child check ran, the child statement fails at once.
+The same applies when only one of the two uses `BEGIN CONCURRENT`, and to `ON DELETE CASCADE`, `ON UPDATE CASCADE` and `SET NULL` actions. Which of the two fails depends on the order:
+
+- If transaction A deleted the parent row, or changed its key, before the check of transaction B ran, the statement of B fails at once. This applies when A is still open, and when A committed after B took its snapshot. If A is open and then rolls back, B can run the statement again.
+- If the check of B ran first, both statements succeed, and the transaction that commits second fails at its `COMMIT`.
+
+No transaction waits for another one. So a transaction that deletes a parent row can fail again and again while other transactions insert child rows of that row and commit.
 
 If a statement fails with a write-write conflict, the transaction is rolled back. Do not run the next statements. Each one would run and commit as a separate transaction, without the statements before it. Retry the whole transaction.
 

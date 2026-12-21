@@ -659,3 +659,61 @@ fn row_lock_conflict_of_a_commit_rolls_back_the_transaction() {
         0
     );
 }
+
+#[test]
+fn child_insert_fails_at_once_while_a_parent_delete_is_open() {
+    let db = parents_and_children("ON DELETE CASCADE");
+    let parent_deleter = begin(&db);
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+
+    // A transaction that begins after the DELETE still sees parent 2.
+    let child_writer = begin(&db);
+    assert_row_lock_conflict(child_writer.execute("INSERT INTO child VALUES (20, 2, NULL)"));
+    // So does a child insert that is its own transaction.
+    assert_row_lock_conflict(connect(&db).execute("INSERT INTO child VALUES (21, 2, NULL)"));
+
+    // No child row was written, so the DELETE commits.
+    parent_deleter.execute("COMMIT").unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 0);
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn child_insert_succeeds_after_the_open_parent_delete_rolled_back() {
+    let db = parents_and_children("");
+    let parent_deleter = begin(&db);
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    let child_writer = begin(&db);
+    assert_row_lock_conflict(child_writer.execute("INSERT INTO child VALUES (20, 2, NULL)"));
+
+    parent_deleter.execute("ROLLBACK").unwrap();
+
+    // The transaction of the child writer is still open, and now the same
+    // statement takes the lock.
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+    child_writer.execute("COMMIT").unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 1);
+}
+
+#[test]
+fn child_insert_does_not_fail_while_a_parent_update_that_keeps_the_key_is_open() {
+    let db = parents_and_children("");
+    let parent_updater = begin(&db);
+    parent_updater
+        .execute("UPDATE parent SET name = 'zwei' WHERE id = 2")
+        .unwrap();
+
+    let child_writer = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, 'b')")
+        .unwrap();
+    child_writer.execute("COMMIT").unwrap();
+    parent_updater.execute("COMMIT").unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 1);
+}
