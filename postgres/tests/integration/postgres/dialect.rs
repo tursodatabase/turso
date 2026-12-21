@@ -4680,7 +4680,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_attrdef', 'pg_depend', 'pg_description', 'pg_enum', 'pg_foreign_server', 'pg_index', 'pg_init_privs', 'pg_class', 'pg_constraint', 'pg_namespace', 'pg_parameter_acl', 'pg_policy', 'pg_publication', 'pg_publication_namespace', 'pg_publication_rel', 'pg_sequence', 'pg_type') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_attrdef', 'pg_depend', 'pg_description', 'pg_enum', 'pg_foreign_server', 'pg_index', 'pg_init_privs', 'pg_class', 'pg_constraint', 'pg_namespace', 'pg_parameter_acl', 'pg_policy', 'pg_publication', 'pg_publication_namespace', 'pg_publication_rel', 'pg_sequence', 'pg_subscription', 'pg_type') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {

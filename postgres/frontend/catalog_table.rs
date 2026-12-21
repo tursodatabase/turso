@@ -61,8 +61,8 @@ use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy,
-    PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgType, RowObject,
-    RowSink,
+    PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgSubscription, PgType,
+    RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -88,7 +88,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 17]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 18]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -184,6 +184,11 @@ static CATALOG_TABLES: LazyLock<[Catalog; 17]> = LazyLock::new(|| {
         // as pg_language.lanacl, thus finds no common type. A row of
         // pg_type for aclitem would replace it.
         Catalog::of::<turso_pg_catalog::PgForeignServer>(),
+        // No statement writes it yet.
+        // FIXME(pg-catalog): subskiplsn has the type text, because tursopg
+        // has no pg_lsn type. PostgreSQL has pg_lsn. A row of pg_type for
+        // pg_lsn would replace it.
+        Catalog::of::<PgSubscription>(),
     ]
 });
 

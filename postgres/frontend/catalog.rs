@@ -41,7 +41,7 @@ use turso_pg_catalog::errcodes::{
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex,
     PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace,
-    PgPublicationRel, PgSequence, PgType,
+    PgPublicationRel, PgSequence, PgSubscription, PgType,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1841,8 +1841,8 @@ macro_rules! builtin_catalogs {
             // pg_class, pg_constraint, pg_depend, pg_description, pg_enum,
             // pg_foreign_server, pg_index, pg_init_privs, pg_namespace,
             // pg_parameter_acl, pg_policy, pg_publication,
-            // pg_publication_namespace, pg_publication_rel, pg_sequence and
-            // pg_type.
+            // pg_publication_namespace, pg_publication_rel, pg_sequence,
+            // pg_subscription and pg_type.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1860,9 +1860,9 @@ macro_rules! builtin_catalogs {
             (PgPublicationNamespace::OID as i64, PgPublicationNamespace::NAME, RelationKind::Table, false),
             (PgPublicationRel::OID as i64, PgPublicationRel::NAME, RelationKind::Table, false),
             (turso_pg_catalog::PgForeignServer::OID as i64, turso_pg_catalog::PgForeignServer::NAME, RelationKind::Table, false),
+            (PgSubscription::OID as i64, PgSubscription::NAME, RelationKind::Table, true),
             // register_catalog_modules registers these, which have no rows
-            // and the number of columns of PostgreSQL. pg_subscription is
-            // not here: it lacks columns of PostgreSQL.
+            // and the number of columns of PostgreSQL.
             (3079, "pg_extension", RelationKind::Table, false),
             (2620, "pg_trigger", RelationKind::Table, false),
             (3381, "pg_statistic_ext", RelationKind::Table, false),
@@ -2825,11 +2825,32 @@ fn simple_attribute_row(
         Value::from_i64(0),
         Value::from_i64(0),
         Value::Null,
-        Value::Null,
+        // pg_dump compares attacl with the row of the column in
+        // pg_init_privs, and writes a REVOKE when they differ.
+        builtin_column_acl(oid, position).map_or(Value::Null, Value::build_text),
         Value::Null,
         Value::Null,
         Value::Null,
     ]
+}
+
+/// The `attacl` that PostgreSQL gives the column at `position` of the
+/// built-in catalog `oid` at initdb, as text. None for a column without one.
+fn builtin_column_acl(oid: i64, position: usize) -> Option<String> {
+    let key = (oid, PG_CLASS_OID, position as i64 + 1);
+    let privs = &turso_pg_catalog::PG_INIT_PRIVS;
+    let found = privs
+        .binary_search_by_key(&key, |row| {
+            (
+                i64::from(row.objoid),
+                i64::from(row.classoid),
+                i64::from(row.objsubid),
+            )
+        })
+        .ok()?;
+    let mut acl = String::new();
+    turso_pg_catalog::push_array(privs[found].initprivs, &mut acl);
+    Some(acl)
 }
 
 /// The type modifier of a column, which is -1 when the type has none.
@@ -4166,16 +4187,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             "CREATE TABLE pg_event_trigger (
             oid INTEGER, evtname name, evtevent name, evtowner INTEGER, evtfoid INTEGER,
             evtenabled \"char\", evttags TEXT[], tableoid INTEGER HIDDEN
-        ) STRICT",
-        ),
-        (
-            "pg_subscription",
-            "CREATE TABLE pg_subscription (
-            oid INTEGER, subdbid INTEGER, subskiplsn TEXT, subname name, subowner INTEGER,
-            subenabled BOOLEAN, subbinary BOOLEAN, substream \"char\", subtwophasestate \"char\",
-            subdisableonerr BOOLEAN, subpasswordrequired BOOLEAN, subrunasowner BOOLEAN,
-            subfailover BOOLEAN, subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
-            suborigin TEXT, tableoid INTEGER HIDDEN
         ) STRICT",
         ),
         (
