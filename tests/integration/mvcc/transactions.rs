@@ -1626,9 +1626,7 @@ fn test_speculative_delete_hides_committed_version() {
     // T2: insert_btree_resident for the same row (called directly via API to
     // simulate the UPSERT code path that bypasses eager conflict detection).
     let row_v2 = generate_simple_string_row(table_id, 1, "v2");
-    db.mvcc_store
-        .insert_btree_resident_to_table_or_index(tx2, row_v2, None)
-        .unwrap();
+    db.mvcc_store.insert_btree_resident(tx2, row_v2).unwrap();
 
     // T2: commit → must fail with WriteWriteConflict.
     let result = commit_tx(db.mvcc_store, &conn2, tx2);
@@ -1685,9 +1683,7 @@ fn test_committed_delete_tombstone_conflict() {
 
     // T2: insert_btree_resident for the same row.
     let row_v2 = generate_simple_string_row(table_id, 1, "v2");
-    db.mvcc_store
-        .insert_btree_resident_to_table_or_index(tx2, row_v2, None)
-        .unwrap();
+    db.mvcc_store.insert_btree_resident(tx2, row_v2).unwrap();
 
     // T2: commit → must detect conflict with Td.
     let result = commit_tx(db.mvcc_store, &conn2, tx2);
@@ -1742,9 +1738,7 @@ fn test_committed_update_version_conflict() {
 
     // T2: insert_btree_resident for the same row.
     let row_v2 = generate_simple_string_row(table_id, 1, "v2");
-    db.mvcc_store
-        .insert_btree_resident_to_table_or_index(tx2, row_v2, None)
-        .unwrap();
+    db.mvcc_store.insert_btree_resident(tx2, row_v2).unwrap();
 
     // T2: commit → must detect conflict with Td.
     let result = commit_tx(db.mvcc_store, &conn2, tx2);
