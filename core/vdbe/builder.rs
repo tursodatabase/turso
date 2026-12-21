@@ -393,6 +393,9 @@ pub struct ProgramBuilder {
     /// True once code that may raise an ABORT was emitted. See
     /// [`Self::mark_may_abort`].
     emitted_abort: bool,
+    /// True once code that writes a row besides the rows of the statement was
+    /// emitted. See [`Self::mark_multi_write`].
+    emitted_multi_write: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -986,6 +989,7 @@ impl ProgramBuilder {
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
             emitted_abort: false,
+            emitted_multi_write: false,
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
@@ -1137,6 +1141,14 @@ impl ProgramBuilder {
     /// When false, statement journals are skipped since single-write statements are atomic.
     pub(crate) const fn set_multi_write(&mut self, is_multi_write: bool) {
         self.flags.set_is_multi_write(is_multi_write);
+    }
+
+    /// Record that code emitted into this program writes a row that the
+    /// analysis of the statement does not count, such as the row that
+    /// `nextval()` writes to the table of its sequence. Mirrors the
+    /// sqlite3MultiWrite() calls that SQLite makes while it codes a statement.
+    pub(crate) const fn mark_multi_write(&mut self) {
+        self.emitted_multi_write = true;
     }
 
     /// Mark that this statement may throw an ABORT exception (mirrors SQLite's sqlite3MayAbort).
@@ -2941,9 +2953,11 @@ impl ProgramBuilder {
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
         // need statement-level rollback. Both flags default to true; specific translate paths
         // (e.g., single-row INSERT) set is_multi_write=false to opt out.
-        let needs_stmt_subtransactions = matches!(self.txn_mode, TransactionMode::Write)
-            && self.flags.is_multi_write()
-            && self.may_abort();
+        // The analysis can clear the flag after the write was emitted, so the
+        // write that mark_multi_write records is a separate bit.
+        let is_multi_write = self.flags.is_multi_write() || self.emitted_multi_write;
+        let needs_stmt_subtransactions =
+            matches!(self.txn_mode, TransactionMode::Write) && is_multi_write && self.may_abort();
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,
@@ -2974,7 +2988,7 @@ impl ProgramBuilder {
             needs_stmt_subtransactions: crate::vdbe::CopiedAtomicBool::new(
                 needs_stmt_subtransactions,
             ),
-            is_multi_write: self.flags.is_multi_write(),
+            is_multi_write,
             hides_constraint_values: self.flags.hides_constraint_values(),
             checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),

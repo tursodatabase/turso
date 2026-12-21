@@ -1079,6 +1079,10 @@ pub(super) fn emit_backing_table_row_insert(
     key_reg: usize,
     table_name: &str,
 ) {
+    // nextval() and setval() write this row before the statement writes its
+    // own rows, and those can still fail. A statement that writes one row then
+    // needs a statement journal too, to undo the write of the sequence.
+    program.mark_multi_write();
     for (offset, value) in [
         seq.start_value,
         seq.increment_by,
