@@ -142,7 +142,7 @@ condition that it cannot print in that form, it prints the text that
 `CREATE POLICY` wrote. A policy that names `PUBLIC` and other roles has
 `polroles = '{0}'`, as in PostgreSQL.
 `pg_constraint` is a stored table with one row for each PRIMARY KEY, UNIQUE,
-FOREIGN KEY and CHECK constraint of a table. A constraint gets its oid when it
+FOREIGN KEY, CHECK and NOT NULL constraint of a table. A constraint gets its oid when it
 is made and keeps it. It also shows the rows of the constraints of
 PostgreSQL's system catalogs, which come from the running binary. `conkey` and
 `confkey` are arrays of column numbers, and `conindid` is the index that
@@ -154,8 +154,21 @@ only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
 are in the order in which PostgreSQL makes the constraints of a table, but
 the CHECK constraints of a table come before those of its columns. Two
 constraints of a new table with the same name are refused with 42710. A
-table has no rows for its NOT NULL constraints (`contype` `n` in
-PostgreSQL 18), and a domain has no rows for its CHECK constraints.
+column that is NOT NULL has a row with `contype` `n`, as in PostgreSQL 18:
+a column with NOT NULL, a column of a PRIMARY KEY, a serial column and an
+identity column, in CREATE TABLE and in ALTER TABLE ADD COLUMN. The row has
+the name `<table>_<column>_not_null`, or the name that `CONSTRAINT name NOT
+NULL` wrote, and `pg_get_constraintdef` prints it as `NOT NULL column`. The
+rows have the order and the names that PostgreSQL gives them, and a name that
+PostgreSQL refuses is refused with the same SQLSTATE (42710, 23505 or XX000).
+The 23505 error for a name that the table has already has no DETAIL. The
+constraint keeps its name when the column or the table gets a new name. Only
+the row has the name of the constraint, so a table of a database that an
+earlier version wrote has no such rows. A NOT NULL table constraint (`NOT NULL
+column`), ADD CONSTRAINT ... NOT NULL, SET NOT NULL, DROP NOT NULL and DROP
+CONSTRAINT are refused with 0A000, so the rows of a column change only when
+the column is dropped. A domain has no rows for its NOT NULL and CHECK
+constraints.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own
