@@ -1347,6 +1347,9 @@ pub(super) fn emit_fk_child_new_key_check(
     let fk_ok = program.allocate_label();
     let is_self_ref = fk_ref.is_self_referencing();
     let parent_tbl = &fk_ref.parent_table;
+    // Only an MVCC transaction locks rows. The attached databases have the
+    // journal mode of the main database, and the temp database never uses MVCC.
+    let locks_parent = program.is_mvcc_enabled() && database_id != crate::TEMP_DB_ID;
     // The register of column `pos` in the NEW row.
     let new_reg = |pos: usize| {
         layout.column_register(new_start_reg, new_rowid_reg, pos, &child_tbl.columns()[pos])
@@ -1543,12 +1546,14 @@ pub(super) fn emit_fk_child_new_key_check(
             rowid_reg: tmp,
             target_pc: violation,
         });
-        // The child row now depends on the parent key, so keep a concurrent
-        // transaction from deleting the parent row or changing its key.
-        program.emit_insn(Insn::LockRow {
-            cursor_id: pcur,
-            mode: RowLockMode::KeyShare,
-        });
+        if locks_parent {
+            // The child row now depends on the parent key, so keep a concurrent
+            // transaction from deleting the parent row or changing its key.
+            program.emit_insn(Insn::LockRow {
+                cursor_id: pcur,
+                mode: RowLockMode::KeyShare,
+            });
+        }
         program.emit_insn(Insn::Close { cursor_id: pcur });
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
@@ -1603,10 +1608,12 @@ pub(super) fn emit_fk_child_new_key_check(
             ncols,
             missing,
             |program| {
-                program.emit_insn(Insn::LockRow {
-                    cursor_id: icur,
-                    mode: RowLockMode::KeyShare,
-                });
+                if locks_parent {
+                    program.emit_insn(Insn::LockRow {
+                        cursor_id: icur,
+                        mode: RowLockMode::KeyShare,
+                    });
+                }
                 Ok(())
             },
             &emit_missing_parent,

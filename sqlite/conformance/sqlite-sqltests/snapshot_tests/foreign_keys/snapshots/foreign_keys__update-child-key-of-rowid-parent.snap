@@ -14,11 +14,11 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode       p1  p2  p3  p4        p5  comment
-   0  Init          0  32   0             0  Start at 32
+   0  Init          0  31   0             0  Start at 31
    1  OpenWrite     0   3   0             0  root=3; iDb=0
-   2  SeekRowid     0   1  31             0  if (r[1]!=cursor 0 for table c_rowid.rowid) goto 31
+   2  SeekRowid     0   1  30             0  if (r[1]!=cursor 0 for table c_rowid.rowid) goto 30
    3  RowId         0   2   0             0  r[2]=c_rowid.rowid
-   4  IsNull        2  31   0             0  if (r[2]==NULL) goto 31
+   4  IsNull        2  30   0             0  if (r[2]==NULL) goto 30
    5  Null          0   3   0             0  r[3]=NULL
    6  Affinity      3   2   0             0  r[3..5] = D, D
    7  FkIfZero     19   0   0             0
@@ -33,20 +33,19 @@ addr  opcode       p1  p2  p3  p4        p5  comment
   16  Close         1   0   0             0
   17  FkIfZero     19   0   0             0
   18  FkCounter    -1   0   0             0
-  19  IsNull        4  29   0             0  if (r[4]==NULL) goto 29
+  19  IsNull        4  28   0             0  if (r[4]==NULL) goto 28
   20  OpenRead      2   2   0  k(2,B,B)   0  =p_rowid, root=2, iDb=0
   21  Copy          4   7   0             0  r[7]=r[4]
-  22  MustBeInt     7  27   0             0
-  23  NotExists     2  27   7             0
-  24  LockRow       2   0   0  KeyShare   0  Lock the row of cursor 2 in KeyShare mode
-  25  Close         2   0   0             0
-  26  Goto          0  29   0             0
-  27  Close         2   0   0             0
-  28  FkCounter     1   0   0             0
-  29  MakeRecord    3   2   8             0  r[8]=mkrec(r[3..4])
-  30  Insert        0   8   2  c_rowid    0  intkey=r[2] data=r[8]
-  31  Halt          0   0   0             0
-  32  Transaction   0   2  12             0  iDb=0 tx_mode=Write
-  33  Integer       1   1   0             0  r[1]=1
-  34  Integer       2   4   0             0  r[4]=2
-  35  Goto          0   1   0             0
+  22  MustBeInt     7  26   0             0
+  23  NotExists     2  26   7             0
+  24  Close         2   0   0             0
+  25  Goto          0  28   0             0
+  26  Close         2   0   0             0
+  27  FkCounter     1   0   0             0
+  28  MakeRecord    3   2   8             0  r[8]=mkrec(r[3..4])
+  29  Insert        0   8   2  c_rowid    0  intkey=r[2] data=r[8]
+  30  Halt          0   0   0             0
+  31  Transaction   0   2  12             0  iDb=0 tx_mode=Write
+  32  Integer       1   1   0             0  r[1]=1
+  33  Integer       2   4   0             0  r[4]=2
+  34  Goto          0   1   0             0

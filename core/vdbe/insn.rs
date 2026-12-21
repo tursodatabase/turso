@@ -2707,10 +2707,12 @@ pub enum Insn {
     },
 
     /// Lock the row or index entry that `cursor_id` is on, for the transaction
-    /// of the cursor. In the MVCC journal mode, a conflicting write of another
-    /// transaction fails one of the two with `RowLockConflict` (see the
-    /// `mvcc::database::row_locks` module). Without MVCC, only one transaction
-    /// can write at a time, so the instruction does nothing.
+    /// of the cursor. A conflicting write of another transaction fails one of
+    /// the two with `RowLockConflict` (see the `mvcc::database::row_locks`
+    /// module). The translator emits the instruction only for a database in
+    /// the MVCC journal mode. The connection that starts an MVCC database
+    /// reads the B-tree and has no MVCC transaction, so the instruction does
+    /// nothing for its cursors.
     LockRow {
         cursor_id: CursorID,
         mode: crate::mvcc::database::RowLockMode,

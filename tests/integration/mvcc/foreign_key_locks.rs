@@ -9,6 +9,9 @@
 use super::checkpoint::FixedYieldInjector;
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::step_until_done;
+use crate::assertions::{AssertColumn, Cell};
+use crate::common::{limbo_exec_rows, TempDatabase};
+use asserting::prelude::*;
 use std::sync::Arc;
 use turso_core::mvcc::database::CommitYieldPoint;
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
@@ -18,7 +21,11 @@ use turso_core::{Connection, LimboError, StepResult};
 /// the action of the foreign key, for example `ON DELETE CASCADE`.
 fn parents_and_children(on_delete: &str) -> MvccTestDbNoConn {
     let db = MvccTestDbNoConn::new_with_random_db();
-    let conn = connect(&db);
+    create_parents_and_children(&connect(&db), on_delete);
+    db
+}
+
+fn create_parents_and_children(conn: &Arc<Connection>, on_delete: &str) {
     conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
         .unwrap();
     conn.execute(format!(
@@ -30,7 +37,6 @@ fn parents_and_children(on_delete: &str) -> MvccTestDbNoConn {
         .unwrap();
     conn.execute("INSERT INTO child VALUES (10, 1, 'a')")
         .unwrap();
-    db
 }
 
 fn connect(db: &MvccTestDbNoConn) -> Arc<Connection> {
@@ -567,4 +573,24 @@ fn cascading_parent_delete_after_preparing_child_insert_commits_without_conflict
     assert_eq!(orphans(&db), Vec::<i64>::new());
     assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 0);
     assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 0);
+}
+
+#[test]
+fn only_a_program_of_an_mvcc_database_locks_the_parent_row() {
+    let child_insert = "EXPLAIN INSERT INTO child VALUES (20, 2, 'b')";
+
+    let mvcc_db = parents_and_children("");
+    assert_that!(limbo_exec_rows(&connect(&mvcc_db), child_insert))
+        .named("opcodes of a child insert in the MVCC journal mode")
+        .column(1)
+        .contains_any_of([Cell::from("LockRow")]);
+
+    let wal_db = TempDatabase::new_empty();
+    let conn = wal_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    create_parents_and_children(&conn, "");
+    assert_that!(limbo_exec_rows(&conn, child_insert))
+        .named("opcodes of a child insert in the WAL journal mode")
+        .column(1)
+        .does_not_contain_any_of([Cell::from("LockRow")]);
 }

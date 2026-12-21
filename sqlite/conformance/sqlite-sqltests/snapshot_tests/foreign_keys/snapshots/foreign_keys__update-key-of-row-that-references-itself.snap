@@ -14,12 +14,12 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4          p5  comment
-   0  Init            0  85   0               0  Start at 85
+   0  Init            0  84   0               0  Start at 84
    1  OpenWrite       0  16   0               0  root=16; iDb=0
    2  OpenWrite       1  17   0               0  root=17; iDb=0
-   3  SeekRowid       0   2  84               0  if (r[2]!=cursor 0 for table tree.rowid) goto 84
+   3  SeekRowid       0   2  83               0  if (r[2]!=cursor 0 for table tree.rowid) goto 83
    4  RowId           0   3   0               0  r[3]=tree.rowid
-   5  IsNull          3  84   0               0  if (r[3]==NULL) goto 84
+   5  IsNull          3  83   0               0  if (r[3]==NULL) goto 83
    6  Null            0   4   0               0  r[4]=NULL
    7  Affinity        4   3   0               0  r[4..7] = D, B, B
    8  Copy            5   7   0               0  r[7]=r[5]
@@ -63,44 +63,43 @@ addr  opcode         p1  p2  p3  p4          p5  comment
   46  Affinity       16   1   0               0  r[16..17] = B
   47  Ne             16  12  49  Binary       0  if r[16]!=r[12] goto 49
   48  FkCounter       1   0   0               0
-  49  IsNull          6  61   0               0  if (r[6]==NULL) goto 61
+  49  IsNull          6  60   0               0  if (r[6]==NULL) goto 60
   50  Ne              6   5  52  Binary       0  if r[6]!=r[5] goto 52
-  51  Goto            0  61   0               0
+  51  Goto            0  60   0               0
   52  OpenRead        4  17   0  k(2,B)       0  =sqlite_autoindex_tree_1, root=17, iDb=0
   53  Copy            6  17   0               0  r[17]=r[6]
   54  Affinity       17   1   0               0  r[17..18] = B
   55  Found           4  58  17               0  if found goto 58
   56  FkCounter       1   0   0               0
-  57  Goto            0  59   0               0
-  58  LockRow         4   0   0  KeyShare     0  Lock the row of cursor 4 in KeyShare mode
-  59  Close           4   0   0               0
-  60  Goto            0  61   0               0
-  61  FkIfZero       78   0   0               0
-  62  Eq             12  13  78  Binary       0  if r[12]==r[13] goto 78
-  63  Goto            0  64   0               0
-  64  FkIfZero       78   0   0               0
-  65  IsNull         13  78   0               0  if (r[13]==NULL) goto 78
-  66  OpenRead        5  16   0  k(3,B,B,B)   0  =tree, root=16, iDb=0
-  67  Rewind          5  77   0               0  Rewind  tree
-  68    Column        5   2  18               0  r[18]=tree.parent_k
-  69    IsNull       18  76   0               0  if (r[18]==NULL) goto 76
-  70    Eq           18  13  72  Binary       0  if r[18]==r[13] goto 72
-  71    Goto          0  76   0               0
-  72    RowId         5  19   0               0  r[19]=tree.rowid
-  73    Eq           19   3  76  Binary       0  if r[19]==r[3] goto 76
-  74    FkIfZero     76   0   0               0
-  75    FkCounter    -1   0   0               0
-  76  Next            5  68   0               0
-  77  Close           5   0   0               0
-  78  Column          0   1  20               0  r[20]=tree.k
-  79  RowId           0  21   0               0  r[21]=tree.rowid
-  80  IdxDelete       1  20   2               1
-  81  IdxInsert       1   1   7               2  key=r[1]
-  82  MakeRecord      4   3  22               0  r[22]=mkrec(r[4..6])
-  83  Insert          0  22   3  tree         0  intkey=r[3] data=r[22]
-  84  Halt            0   0   0               0
-  85  Transaction     0   2  12               0  iDb=0 tx_mode=Write
-  86  Integer         1   2   0               0  r[2]=1
-  87  String8         0   5   0  b            0  r[5]='b'
-  88  String8         0   6   0  b            0  r[6]='b'
-  89  Goto            0   1   0               0
+  57  Goto            0  58   0               0
+  58  Close           4   0   0               0
+  59  Goto            0  60   0               0
+  60  FkIfZero       77   0   0               0
+  61  Eq             12  13  77  Binary       0  if r[12]==r[13] goto 77
+  62  Goto            0  63   0               0
+  63  FkIfZero       77   0   0               0
+  64  IsNull         13  77   0               0  if (r[13]==NULL) goto 77
+  65  OpenRead        5  16   0  k(3,B,B,B)   0  =tree, root=16, iDb=0
+  66  Rewind          5  76   0               0  Rewind  tree
+  67    Column        5   2  18               0  r[18]=tree.parent_k
+  68    IsNull       18  75   0               0  if (r[18]==NULL) goto 75
+  69    Eq           18  13  71  Binary       0  if r[18]==r[13] goto 71
+  70    Goto          0  75   0               0
+  71    RowId         5  19   0               0  r[19]=tree.rowid
+  72    Eq           19   3  75  Binary       0  if r[19]==r[3] goto 75
+  73    FkIfZero     75   0   0               0
+  74    FkCounter    -1   0   0               0
+  75  Next            5  67   0               0
+  76  Close           5   0   0               0
+  77  Column          0   1  20               0  r[20]=tree.k
+  78  RowId           0  21   0               0  r[21]=tree.rowid
+  79  IdxDelete       1  20   2               1
+  80  IdxInsert       1   1   7               2  key=r[1]
+  81  MakeRecord      4   3  22               0  r[22]=mkrec(r[4..6])
+  82  Insert          0  22   3  tree         0  intkey=r[3] data=r[22]
+  83  Halt            0   0   0               0
+  84  Transaction     0   2  12               0  iDb=0 tx_mode=Write
+  85  Integer         1   2   0               0  r[2]=1
+  86  String8         0   5   0  b            0  r[5]='b'
+  87  String8         0   6   0  b            0  r[6]='b'
+  88  Goto            0   1   0               0

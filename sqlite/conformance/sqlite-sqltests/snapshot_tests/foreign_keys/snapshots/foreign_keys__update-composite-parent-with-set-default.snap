@@ -122,9 +122,9 @@ addr  opcode               p1  p2  p3  p4                  p5  comment
   12      Insert            0   8   1  ephemeral_scratch    6  intkey=r[1] data=r[8]
   13    Next                1   4   0                       1
   14    OpenWrite           1  11   0                       0  root=11; iDb=0
-  15    Rewind              0  51   0                       0  Rewind table ephemeral(ephemeral_scratch)
+  15    Rewind              0  50   0                       0  Rewind table ephemeral(ephemeral_scratch)
   16    RowId               0   9   0                       0  r[9]=ephemeral(ephemeral_scratch).rowid
-  17    NotExists           1  50   9                       0
+  17    NotExists           1  49   9                       0
   18    Integer             0  10   0                       0  r[10]=0
   19    String8             0  11   0                       0  r[11]=''
   20    Affinity           10   2   0                       0  r[10..12] = D, B
@@ -141,21 +141,20 @@ addr  opcode               p1  p2  p3  p4                  p5  comment
   31    FkIfZero           33   0   0                       0
   32    FkCounter          -1   0   0                       0
   33    Close               2   0   0                       0
-  34    IsNull             10  46   0                       0  if (r[10]==NULL) goto 46
-  35    IsNull             11  46   0                       0  if (r[11]==NULL) goto 46
+  34    IsNull             10  45   0                       0  if (r[10]==NULL) goto 45
+  35    IsNull             11  45   0                       0  if (r[11]==NULL) goto 45
   36    OpenRead            3  10   0  k(3,B,B)             0  =sqlite_autoindex_p_pair_1, root=10, iDb=0
   37    Copy               10  16   0                       0  r[16]=r[10]
   38    Copy               11  17   0                       0  r[17]=r[11]
   39    Affinity           16   2   0                       0  r[16..18] = D, B
   40    Found               3  43  16                       0  if found goto 43
   41    FkCounter           1   0   0                       0
-  42    Goto                0  44   0                       0
-  43    LockRow             3   0   0  KeyShare             0  Lock the row of cursor 3 in KeyShare mode
-  44    Close               3   0   0                       0
-  45    Goto                0  46   0                       0
-  46    MakeRecord         10   2  18                       0  r[18]=mkrec(r[10..11])
-  47    NotExists           1  50   9                       0
-  48    Delete              1   0   0  c_pair               0
-  49    Insert              1  18   9  c_pair               3  intkey=r[9] data=r[18]
-  50  Next                  0  16   0                       1
-  51  Halt                  0   0   0  fk action            0
+  42    Goto                0  43   0                       0
+  43    Close               3   0   0                       0
+  44    Goto                0  45   0                       0
+  45    MakeRecord         10   2  18                       0  r[18]=mkrec(r[10..11])
+  46    NotExists           1  49   9                       0
+  47    Delete              1   0   0  c_pair               0
+  48    Insert              1  18   9  c_pair               3  intkey=r[9] data=r[18]
+  49  Next                  0  16   0                       1
+  50  Halt                  0   0   0  fk action            0
