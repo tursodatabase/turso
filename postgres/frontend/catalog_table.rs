@@ -62,7 +62,7 @@ use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgIndex, PgInitPrivs,
     PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel,
-    PgSequence, PgSubscription, PgType, RowObject, RowSink,
+    PgSequence, PgStatisticExt, PgSubscription, PgType, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -88,7 +88,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 20]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 21]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -216,6 +216,17 @@ static CATALOG_TABLES: LazyLock<[Catalog; 20]> = LazyLock::new(|| {
         // expression tree that carries the reg* type and a lookup in pg_cast
         // would replace it.
         Catalog::of::<PgEventTrigger>(),
+        // No statement writes it yet: CREATE STATISTICS is refused.
+        // FIXME(pg-search-path): The name alone decides that a relation is
+        // this catalog (is_catalog_table_name). A write to a table of the
+        // user's with this name, such as public.pg_statistic_ext, is thus
+        // refused. A check of the schema that the statement names, or a
+        // lookup of the name in pg_class through the schemas of the search
+        // path, would replace it.
+        // FIXME(pg-catalog): stxexprs has the type text, because tursopg has
+        // no pg_node_tree type. A row of pg_type for pg_node_tree would
+        // replace it.
+        Catalog::of::<PgStatisticExt>(),
     ]
 });
 
