@@ -48,6 +48,7 @@ use turso_pg_catalog::{CatalogTable, PgConstraint};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::translator::available_object_name;
 
+use crate::catalog_array::parse_text_array_of_integers;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_oid_reference, emit_text_around_oid, CatalogWriter, Duplicates};
 use crate::classes::{class_catalog, RelationClass};
@@ -222,8 +223,7 @@ fn constraint_from_row(row: &[Value]) -> Result<Constraint> {
     };
     let numbers = |value: &Value| match value {
         Value::Null => Some(Vec::new()),
-        Value::Text(text) => turso_core::parse_text_array_value(text.as_str())?
-            .elements
+        Value::Text(text) => parse_text_array_of_integers(text.as_str())?
             .iter()
             .map(Value::as_int)
             .collect(),

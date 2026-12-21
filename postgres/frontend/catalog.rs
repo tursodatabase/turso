@@ -1,3 +1,4 @@
+use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_columns, typed_schema, ColumnInput};
 use crate::depends::ExpressionUses;
 use crate::namespace::acl::role_has_namespace_privilege;
@@ -26,9 +27,9 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr, Connection, Dialect, DialectChecks, DialectError, Func,
-    IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc,
-    Value, WalkControl, MAIN_DB_ID,
+    walk_expr, Connection, Dialect, DialectChecks, DialectError, Func, IOResult, LimboError,
+    NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Value, WalkControl,
+    MAIN_DB_ID,
 };
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};

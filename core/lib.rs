@@ -206,15 +206,11 @@ pub use turso_macros::{
     turso_assert_sometimes_less_than, turso_assert_sometimes_less_than_or_equal,
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
-pub use types::array_text::{
-    parse_text_array_of_texts, parse_text_array_value, text_array_literal,
-};
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{
     database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
     SchemaExprOwner,
 };
-pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
     to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral,

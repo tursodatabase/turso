@@ -5,6 +5,7 @@ mod attrdefs;
 mod auth_members;
 mod backend_functions;
 mod catalog;
+mod catalog_array;
 mod catalog_columns;
 mod catalog_functions;
 mod catalog_session;

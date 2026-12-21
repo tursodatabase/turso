@@ -415,7 +415,7 @@ fn builtin_owner_and_acl(namespace: NamespaceId) -> (i64, Option<Acl>) {
         return (SUPERUSER_OID, None);
     };
     let acl = row.nspacl.map(|items| {
-        let text = turso_core::text_array_literal(items.iter().copied());
+        let text = crate::catalog_array::text_array_literal(items.iter().copied());
         Acl::parse_display(&text, &builtin_role_oid).unwrap_or_else(|| {
             panic!(
                 "the built-in row of {} has a list {text:?} that does not parse",
