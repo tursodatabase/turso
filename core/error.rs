@@ -436,8 +436,9 @@ pub enum LimboError {
     WriteWriteConflict,
     /// A row lock of one transaction conflicts with a write of another one, for
     /// example a foreign key check locked a parent row that another transaction
-    /// deleted. The database rolls back the transaction, as for a write-write
-    /// conflict.
+    /// deleted. A statement that fails with it while it takes the lock is
+    /// rolled back, and its transaction stays open. A commit that fails with
+    /// it rolls back the transaction, as for a write-write conflict.
     #[error("Row lock conflict")]
     RowLockConflict,
     #[error("Commit dependency aborted")]

@@ -216,6 +216,45 @@ fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_
     assert_eq!(orphan_profiles(&first), "");
 }
 
+// As in PostgreSQL (REPEATABLE READ), an INSERT that fails with SQLSTATE
+// 40001 aborts the transaction block but keeps its savepoints. ROLLBACK TO
+// a savepoint from before the INSERT recovers the transaction.
+#[turso_macros::test]
+fn rollback_to_recovers_the_transaction_after_a_child_insert_failed_with_40001(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and a transaction of a second connection that has its snapshot and a
+    // savepoint.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+    second.execute("SAVEPOINT before_insert").unwrap();
+
+    // WHEN: the first connection deletes user 2. Then the transaction of the
+    // second connection inserts a profile of user 2.
+    first
+        .execute("DELETE FROM auth.users WHERE id = 2")
+        .unwrap();
+    let error = second
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap_err();
+
+    // THEN: the INSERT fails, and the block rejects the next statement.
+    assert_eq!(error.sqlstate, "40001");
+    let error = second
+        .execute("INSERT INTO profiles VALUES (11, 1)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "25P02");
+
+    // AND: after ROLLBACK TO, the transaction writes and commits.
+    second.execute("ROLLBACK TO before_insert").unwrap();
+    second
+        .execute("INSERT INTO profiles VALUES (11, 1)")
+        .unwrap();
+    second.execute("COMMIT").unwrap();
+    assert_eq!(
+        rows(&first, "SELECT id, user_id FROM profiles ORDER BY id"),
+        "10|1 ; 11|1"
+    );
+}
+
 /// Two connections to a database in the MVCC journal mode, with users 1
 /// and 2 in `auth` and profile 10 of user 1 in `public`. The second
 /// connection has an open REPEATABLE READ transaction that has read

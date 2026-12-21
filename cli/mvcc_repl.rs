@@ -145,8 +145,11 @@ fn execute_and_display(conn: &Arc<Connection>, sql: &str, conn_name: &str) -> an
         Err(LimboError::WriteWriteConflict) => Err(anyhow::anyhow!(
             "write-write conflict (transaction rolled back)"
         )),
-        Err(LimboError::RowLockConflict) => Err(anyhow::anyhow!(
+        Err(LimboError::RowLockConflict) if conn.get_auto_commit() => Err(anyhow::anyhow!(
             "row lock conflict (transaction rolled back)"
+        )),
+        Err(LimboError::RowLockConflict) => Err(anyhow::anyhow!(
+            "row lock conflict (statement rolled back, transaction still open)"
         )),
         Err(e) => Err(anyhow::anyhow!("{e}")),
     }

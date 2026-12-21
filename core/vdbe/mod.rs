@@ -4236,6 +4236,21 @@ impl Program {
             }
         }
 
+        /// Whether an MVCC conflict ends the transaction. A row lock conflict
+        /// ends it only when a commit found the conflict. When a statement
+        /// found it while it took the lock, the transaction has no lock and
+        /// no write that depends on it, so only that statement fails, as for
+        /// an ordinary error. The other conflicts always end the transaction.
+        fn conflict_ends_txn(err: &LimboError, commit_was_in_progress: bool) -> bool {
+            match err {
+                LimboError::WriteWriteConflict
+                | LimboError::SchemaConflict
+                | LimboError::CommitDependencyAborted => true,
+                LimboError::RowLockConflict => commit_was_in_progress,
+                _ => false,
+            }
+        }
+
         let mut abort_error: Option<LimboError> = None;
         if let Err(err) = execute::abort_active_subprogram(connection, state, err) {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
@@ -4253,6 +4268,12 @@ impl Program {
                 "Failed to clean up journal-mode checkpoint during abort",
             );
         }
+        // `cleanup_abandoned_mvcc_commit` below resets the state, so note
+        // first whether the error is from a commit.
+        let mvcc_commit_was_in_progress = matches!(
+            state.commit_state,
+            CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
+        );
         // MVCC auto-checkpoint is owned by commit_state, not by normal_step().
         // If its yielded I/O fails, normal_step sees the error before
         // CommitStateMachine::Checkpoint gets another step, so the checkpoint
@@ -4524,12 +4545,7 @@ impl Program {
                 // is expected to handle transaction cleanup explicitly if
                 // needed.
                 Some(LimboError::SchemaUpdated) => {}
-                Some(
-                    LimboError::WriteWriteConflict
-                    | LimboError::RowLockConflict
-                    | LimboError::SchemaConflict
-                    | LimboError::CommitDependencyAborted,
-                ) => {
+                Some(error) if conflict_ends_txn(error, mvcc_commit_was_in_progress) => {
                     // These MVCC errors mean the current transaction cannot
                     // commit. Roll it back even if this statement opened a
                     // statement savepoint, as DDL does.

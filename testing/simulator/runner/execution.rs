@@ -8,7 +8,9 @@ use turso_core::{Connection, LimboError, Result, Value};
 /// Checks if an error is a recoverable error that should not fail the simulation.
 /// These errors indicate expected behavior, not bugs.
 ///
-/// - WriteWriteConflict, RowLockConflict: MVCC conflict, the DB rolled back the transaction
+/// - WriteWriteConflict: MVCC conflict, the DB rolled back the transaction
+/// - RowLockConflict: MVCC conflict. The DB rolled back the transaction if a
+///   COMMIT failed with it, and only the statement otherwise
 /// - TxError: Transaction state error (e.g., BEGIN twice, COMMIT with no transaction)
 /// - Busy / BusySnapshot: another connection holds the write lock or
 ///   read snapshot. The simulator drives multiple connections against
@@ -40,12 +42,16 @@ fn is_recoverable_tx_error(err: &LimboError) -> bool {
     )
 }
 
-/// Returns true if the error indicates the transaction was rolled back by the database.
-fn error_causes_rollback(err: &LimboError) -> bool {
-    matches!(
-        err,
-        LimboError::WriteWriteConflict | LimboError::RowLockConflict
-    )
+/// Returns true if the database rolled back the transaction for the error.
+/// `db_in_transaction` tells whether the connection is in a transaction after
+/// the error: a row lock conflict ends the transaction only when the COMMIT
+/// fails with it.
+fn error_caused_rollback(err: &LimboError, db_in_transaction: bool) -> bool {
+    match err {
+        LimboError::WriteWriteConflict => true,
+        LimboError::RowLockConflict => !db_in_transaction,
+        _ => false,
+    }
 }
 
 /// `PRAGMA wal_checkpoint` on a connection that has a transaction open is
@@ -341,7 +347,9 @@ fn finish_turso_query(
     {
         let continuation = match err {
             err if is_recoverable_tx_error(err) => {
-                if error_causes_rollback(err) && env.conn_in_transaction(connection_index) {
+                if error_caused_rollback(err, env.conn_db_in_transaction(connection_index))
+                    && env.conn_in_transaction(connection_index)
+                {
                     env.rollback_conn(connection_index);
                 }
                 ExecutionContinuation::NextInteractionOutsideThisProperty

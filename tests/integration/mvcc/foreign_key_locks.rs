@@ -601,3 +601,61 @@ fn only_a_program_of_an_mvcc_database_locks_the_parent_row() {
         .column(1)
         .does_not_contain_any_of([Cell::from("LockRow")]);
 }
+
+#[test]
+fn row_lock_conflict_of_a_statement_rolls_back_only_that_statement() {
+    let db = parents_and_children("");
+    let child_writer = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (30, 1, NULL)")
+        .unwrap();
+    child_writer.execute("SAVEPOINT before_conflict").unwrap();
+    connect(&db)
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+
+    // The statement writes child 31 of parent 1, and then it cannot lock
+    // parent 2.
+    assert_row_lock_conflict(
+        child_writer.execute("INSERT INTO child VALUES (31, 1, NULL), (20, 2, NULL)"),
+    );
+
+    // The transaction is still open, with its savepoint and without child 31.
+    assert!(!child_writer.get_auto_commit());
+    child_writer.execute("ROLLBACK TO before_conflict").unwrap();
+    child_writer
+        .execute("INSERT INTO child VALUES (32, 1, NULL)")
+        .unwrap();
+    child_writer.execute("COMMIT").unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM child WHERE id IN (30, 32)"),
+        2
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM child WHERE id IN (31, 20)"),
+        0
+    );
+}
+
+#[test]
+fn row_lock_conflict_of_a_commit_rolls_back_the_transaction() {
+    let db = parents_and_children("");
+    let parent_deleter = begin(&db);
+    parent_deleter
+        .execute("UPDATE parent SET name = 'kept?' WHERE id = 1")
+        .unwrap();
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+
+    assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+
+    assert!(parent_deleter.get_auto_commit());
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM parent WHERE name = 'kept?'"),
+        0
+    );
+}

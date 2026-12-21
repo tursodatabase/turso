@@ -1153,11 +1153,15 @@ impl ProgramBuilder {
     /// translate paths' constraint analysis with emission taint: any emitted
     /// function call can raise at runtime, like SQLite's
     /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(), and so can the code
-    /// that [`Self::mark_may_abort`] records. The taint is a separate
-    /// monotonic bit (not folded into the flag) because the analysis assigns
-    /// the flag mid-translation and would clobber it.
+    /// that [`Self::mark_may_abort`] records. A `LockRow` fails its statement
+    /// on a row lock conflict. The taint is a separate monotonic bit (not
+    /// folded into the flag) because the analysis assigns the flag
+    /// mid-translation and would clobber it.
     pub(crate) const fn may_abort(&self) -> bool {
-        self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
+        self.flags.may_abort()
+            || self.emitted_function_call
+            || self.emitted_abort
+            || self.emitted_row_lock
     }
 
     /// Record that code emitted into this program may raise an ABORT: a call
