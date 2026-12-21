@@ -927,6 +927,23 @@ fn renaming_a_referenced_column_survives_an_alter_of_the_child() {
     conn.execute("INSERT INTO c VALUES (1, 0)").unwrap();
 }
 
+/// The stored CHECK names the table as `"T".a` after the rename, and the next open reads it.
+#[test]
+fn renaming_a_table_to_a_mixed_case_name_keeps_a_qualified_check() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a int, CHECK (t.a > 0))")
+        .unwrap();
+    conn.execute(r#"ALTER TABLE t RENAME TO "T""#).unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute(r#"INSERT INTO "T" VALUES (1)"#).unwrap();
+    let error = conn.execute(r#"INSERT INTO "T" VALUES (0)"#).unwrap_err();
+    assert_eq!(error.sqlstate, "23514", "{error}");
+}
+
 #[turso_macros::test]
 fn renaming_a_table_updates_the_foreign_keys_of_other_schemas(db: TempDatabase) {
     let conn = db.connect_postgres();

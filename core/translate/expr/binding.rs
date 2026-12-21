@@ -873,7 +873,7 @@ fn analyze_self_reference(
             }),
             unmatched_right_rows_plan: None,
             table: table.clone(),
-            identifier: table.name().to_ascii_lowercase().into(),
+            identifier: resolver.schema().ident_rules().key(table.name()).into(),
             has_alias: false,
             internal_id,
             join_info: None,
