@@ -185,7 +185,7 @@ An array with a frame takes 9 bytes more than a plain array.
 
 `int2vector` and `oidvector` are the arrays that the PostgreSQL catalogs use.
 Their first subscript is 0, so a value of one of these types is stored as an
-array with the lower bound 0, with a frame. See [DESIGN.md](DESIGN.md).
+array with the lower bound 0, with a frame.
 
 ## Code
 
@@ -193,5 +193,3 @@ array with the lower bound 0, with a frame. See [DESIGN.md](DESIGN.md).
 | -- | -- |
 | Reading and writing the format | `core/vdbe/array_value.rs`: `ArrayValue`, `ArrayView`, `encode_array`, `encode_array_of` |
 | Text form | `core/types/array_text.rs` |
-| Element access and the array functions | `core/vdbe/array.rs` |
-| The instructions | `core/vdbe/execute.rs`, `core/vdbe/insn.rs` |

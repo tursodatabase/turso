@@ -31,7 +31,6 @@ ignores:
   - core/translate/schema/mod.rs
   - core/vtab.rs
   - core/translate/index.rs
-  - core/translate/optimizer/unnest.rs
   - core/translate/expand.rs
 rule:
   matches: typing-mode-test
@@ -58,15 +57,10 @@ rule:
 # Root. The two walks of name binding start here: the typer types each
 # node in the order of PostgreSQL's transformExpr, or the engine binds in
 # SQLite's order, which decides the error that SQLite reports.
-# analyze_self_reference: the check of a generated column. With a typer the
-# dialect checks that the typed expression is immutable. With no typer the
-# engine refuses a comparison of a timestamp with a timestamptz, and that
-# rule reads the types of the expression with DialectTyping, which cannot
-# read a typed node.
 id: no-typing-mode-test-bind
 language: rust
 severity: error
-message: "This file may test whether the statement or the dialect has a typer only in analyze_names and analyze_self_reference. See scripts/lint/rules/no-typing-mode-test.yml."
+message: "This file may test whether the statement or the dialect has a typer only in analyze_names. See scripts/lint/rules/no-typing-mode-test.yml."
 files:
   - core/translate/expr/binding.rs
 rule:
@@ -78,7 +72,7 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(analyze_names|analyze_self_reference)$
+            regex: ^(analyze_names)$
 ---
 # Root, not folded into analyze_names. BETWEEN in WHERE is rewritten to
 # two comparisons before the bind, only with no typer: the typer writes
@@ -106,15 +100,10 @@ rule:
 # reads the collation with the type. The columns are still syntax here,
 # and declared_value_type also runs when the schema is loaded, where this
 # refusal must not run.
-# check_column_type: the declared type of a column of CREATE TABLE, ADD
-# COLUMN and ALTER COLUMN. The column is syntax here too. With a typer, the
-# typer refuses a type that the dialect does not have when the column is
-# built. With no typer the engine checks the type against its own types
-# and its custom types.
 id: no-typing-mode-test-create-table
 language: rust
 severity: error
-message: "This file may test whether the statement or the dialect has a typer only in validate and check_column_type. See scripts/lint/rules/no-typing-mode-test.yml."
+message: "This file may test whether the statement or the dialect has a typer only in validate. See scripts/lint/rules/no-typing-mode-test.yml."
 files:
   - core/translate/schema/mod.rs
 rule:
@@ -126,7 +115,7 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(validate|check_column_type)$
+            regex: ^(validate)$
 ---
 # Root, not folded into declared_value_type. The word HIDDEN in the
 # declared type of a column of a virtual table is taken out before the
@@ -153,12 +142,10 @@ rule:
 # only a bound expression, and the schema load builds the key columns
 # before it binds them. It waits for the schema load plan: bind the keys
 # of a stored index first, then give this function the order of each key.
-# translate_create_index: the check of the keys and of the WHERE clause, as
-# in analyze_self_reference of core/translate/expr/binding.rs.
 id: no-typing-mode-test-index
 language: rust
 severity: error
-message: "This file may test whether the statement or the dialect has a typer only in resolve_sorted_columns_with_catalog and translate_create_index. See scripts/lint/rules/no-typing-mode-test.yml."
+message: "This file may test whether the statement or the dialect has a typer only in resolve_sorted_columns_with_catalog. See scripts/lint/rules/no-typing-mode-test.yml."
 files:
   - core/translate/index.rs
 rule:
@@ -170,30 +157,9 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(resolve_sorted_columns_with_catalog|translate_create_index)$
+            regex: ^(resolve_sorted_columns_with_catalog)$
 ---
-# A named gap, FIXME(pg-opfamily). The rewrite writes an equality of the
-# engine and reads the engine's comparison rules. The optimizer seam owns
-# it: it goes when the typer writes the comparison from the operator
-# family.
-id: no-typing-mode-test-unnest
-language: rust
-severity: error
-message: "This file may test whether the statement or the dialect has a typer only in rewrite_correlated_subqueries. See scripts/lint/rules/no-typing-mode-test.yml."
-files:
-  - core/translate/optimizer/unnest.rs
-rule:
-  all:
-    - matches: typing-mode-test
-    - not:
-        inside:
-          stopBy: end
-          kind: function_item
-          has:
-            field: name
-            regex: ^(rewrite_correlated_subqueries)$
----
-# Three places.
+# Two places.
 # parse_named_table: a function in FROM. One syntax node
 # (SelectTable::TableCall) has two meanings: a table-valued function of
 # the engine, or a function that the typer chooses. It goes when the
@@ -203,14 +169,10 @@ rule:
 # Dialect::row_id_names does not say the same thing: a dialect that types
 # can have such names (the typing mock has them), and its name binding
 # refuses the name.
-# plan_join_constraint: the two columns of a USING name. With no typer the
-# pair must pass the check of the results of DialectTyping, which reads
-# the types of columns with no type of a dialect. With a typer, the typer
-# checks the pair when it types the comparison.
 id: no-typing-mode-test-from
 language: rust
 severity: error
-message: "This file may test whether the statement or the dialect has a typer only in parse_named_table, parenthesized_join_output_columns and plan_join_constraint. See scripts/lint/rules/no-typing-mode-test.yml."
+message: "This file may test whether the statement or the dialect has a typer only in parse_named_table and parenthesized_join_output_columns. See scripts/lint/rules/no-typing-mode-test.yml."
 files:
   - core/translate/expand.rs
 rule:
@@ -222,4 +184,4 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(parse_named_table|parenthesized_join_output_columns|plan_join_constraint)$
+            regex: ^(parse_named_table|parenthesized_join_output_columns)$
