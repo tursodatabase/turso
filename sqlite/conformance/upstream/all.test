@@ -632,7 +632,7 @@ set test_files {
   tkt-f3e5abed55       fail
   tkt-f67b41381a       fail
   tkt-f777251dc7a      fail
-  tkt-f7b4edec         fail
+  tkt-f7b4edec         pass
   tkt-f973c7ac31       pass
   tkt-fa7bf5ec         pass
   tkt-fc62af4523       fail

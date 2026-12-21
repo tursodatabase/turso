@@ -175,6 +175,11 @@ pub struct Resolver<'a> {
     pub(super) automatic_index: bool,
     /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
     pub(super) defer_foreign_keys: bool,
+    /// Whether the writes of the statement call the pre-update hook: the
+    /// connection had one when the statement was prepared, and the user, not
+    /// the engine, made the statement. Setting or removing the hook makes the
+    /// statements prepare again.
+    pub(super) calls_preupdate_hook: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
     /// The state that the resolver shares with its forks.
@@ -526,6 +531,7 @@ impl<'a> Resolver<'a> {
             dqs_dml,
             automatic_index: true,
             defer_foreign_keys: false,
+            calls_preupdate_hook: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
             fork_shared: Rc::default(),
@@ -612,6 +618,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
+            calls_preupdate_hook: self.calls_preupdate_hook,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fork_shared: Rc::clone(&self.fork_shared),
@@ -635,6 +642,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
+            calls_preupdate_hook: self.calls_preupdate_hook,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fork_shared: Rc::clone(&self.fork_shared),
@@ -2789,4 +2797,24 @@ pub(super) fn with_columns_in_registers<'a>(
     resolver.expr_to_reg_cache_enabled = false;
 
     result
+}
+
+/// Emits the call of the pre-update hook for `change`, which the next write
+/// of cursor `cursor_id` makes, when the statement calls the hook (see
+/// `Resolver::calls_preupdate_hook`). `new_row` holds the register of the new
+/// rowid and the register of the new record, for INSERT and UPDATE.
+pub(super) fn emit_preupdate(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    cursor_id: usize,
+    change: crate::data_change_hooks::RowChange,
+    new_row: Option<(usize, usize)>,
+) {
+    if resolver.calls_preupdate_hook {
+        program.emit_insn(Insn::PreUpdate {
+            cursor_id,
+            change,
+            new_row,
+        });
+    }
 }

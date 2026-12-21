@@ -2,9 +2,10 @@ use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom
 use super::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
-use super::TranslateCtx;
+use super::{emit_preupdate, TranslateCtx};
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
+use crate::data_change_hooks::RowChange;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
@@ -2013,25 +2014,37 @@ fn emit_update_insns<'a>(
                     cursor_id: target_table_cursor_id,
                 });
             }
+            emit_preupdate(
+                program,
+                &t_ctx.resolver,
+                target_table_cursor_id,
+                RowChange::Update,
+                Some((effective_rowid_reg, record_reg)),
+            );
             if needs_delete {
                 program.emit_insn(Insn::Delete {
                     cursor_id: target_table_cursor_id,
                     table_name: CompactString::from(&*table_name),
                     is_part_of_update: true,
+                    update_hook: false,
                 });
             }
 
+            let mut insert_flags = if not_exists_check_required {
+                // The previous Insn::NotExists and Insn::Delete seek to the old rowid,
+                // so to insert a new user-provided rowid, we need to seek to the correct place.
+                InsertFlags::new().require_seek().update_rowid_change()
+            } else {
+                InsertFlags::new()
+            };
+            if !program.flags.is_engine_statement() {
+                insert_flags = insert_flags.update_hook_update();
+            }
             program.emit_insn(Insn::Insert {
                 cursor: target_table_cursor_id,
                 key_reg: effective_rowid_reg,
                 record_reg,
-                flag: if not_exists_check_required {
-                    // The previous Insn::NotExists and Insn::Delete seek to the old rowid,
-                    // so to insert a new user-provided rowid, we need to seek to the correct place.
-                    InsertFlags::new().require_seek().update_rowid_change()
-                } else {
-                    InsertFlags::new()
-                },
+                flag: insert_flags,
                 table_name: target_table.identifier.as_str().into(),
             });
 

@@ -544,6 +544,61 @@ int sqlite3_column_bytes(sqlite3_stmt *_stmt, int _idx);
 const unsigned char *sqlite3_column_text(sqlite3_stmt *stmt, int idx);
 ```
 
+#### `sqlite3_update_hook`, `sqlite3_commit_hook` and `sqlite3_rollback_hook`
+
+Set the callbacks that Turso calls when a row changes, before a transaction commits and after a transaction rolls back.
+
+**Synopsis:**
+
+```c
+void *sqlite3_update_hook(sqlite3 *db,
+                          void (*xCallback)(void *, int, const char *, const char *, sqlite3_int64),
+                          void *pArg);
+void *sqlite3_commit_hook(sqlite3 *db, int (*xCallback)(void *), void *pArg);
+void *sqlite3_rollback_hook(sqlite3 *db, void (*xCallback)(void *), void *pArg);
+```
+
+**Description:**
+
+The hooks work as in SQLite. Each function returns the `pArg` of the previous call for the same connection. A NULL callback removes the hook.
+
+* The update hook gets `SQLITE_INSERT`, `SQLITE_UPDATE` or `SQLITE_DELETE`, the database name, the table name and the rowid. Turso calls it after each row of a rowid table that a statement, a trigger or a foreign key action changes. Turso does not call it for WITHOUT ROWID tables, for rows that `REPLACE` deletes, or for a `DELETE` with no `WHERE` clause that erases a whole table. When a pre-update hook is set, such a `DELETE` deletes each row, and Turso calls the update hook for each row.
+* Turso calls the commit hook before a transaction that writes commits. If the callback returns non-zero, the transaction rolls back and the statement fails with `SQLITE_CONSTRAINT_COMMITHOOK`.
+* Turso calls the rollback hook after `ROLLBACK`, after an error that rolls back the transaction, after a commit that the commit hook refuses, and when `sqlite3_close()` rolls back an open transaction. `ROLLBACK TO` does not call it.
+
+A callback can read the database with its connection. While a callback runs, a statement of the connection that writes, or that begins or ends a transaction, fails with `SQLITE_BUSY`.
+
+#### `sqlite3_preupdate_hook`
+
+Set the callback that Turso calls before a row of a table changes, and read the row in the callback.
+
+**Synopsis:**
+
+```c
+void *sqlite3_preupdate_hook(sqlite3 *db,
+                             void (*xPreUpdate)(void *pCtx, sqlite3 *db, int op,
+                                                const char *zDb, const char *zName,
+                                                sqlite3_int64 iKey1, sqlite3_int64 iKey2),
+                             void *pCtx);
+int sqlite3_preupdate_old(sqlite3 *db, int iIdx, void **ppValue);
+int sqlite3_preupdate_new(sqlite3 *db, int iIdx, void **ppValue);
+int sqlite3_preupdate_count(sqlite3 *db);
+int sqlite3_preupdate_depth(sqlite3 *db);
+int sqlite3_preupdate_blobwrite(sqlite3 *db);
+```
+
+**Description:**
+
+The hook works as in SQLite. `sqlite3_preupdate_hook()` returns the `pCtx` of the previous call for the same connection. A NULL callback removes the hook.
+
+* Turso calls the callback before each change of a row of a table. It also calls it for WITHOUT ROWID tables, for rows that `REPLACE` deletes, and for the rows of `sqlite_stat1` that `ANALYZE` writes. It does not call it for the schema table.
+* `iKey1` is the rowid before the change and `iKey2` is the rowid after the change. They are different only for an `UPDATE` that changes the rowid. For a WITHOUT ROWID table, both are 0.
+* In the callback, `sqlite3_preupdate_old()` and `sqlite3_preupdate_new()` give the value of column `iIdx` before and after the change. The value stays valid until the callback returns. They return `SQLITE_MISUSE` for the old row of an `INSERT` and for the new row of a `DELETE`. They return `SQLITE_RANGE` for a column that the table does not have, and for a virtual generated column.
+* `sqlite3_preupdate_count()` gives the number of columns of the table. `sqlite3_preupdate_depth()` gives 0 for a change that the statement makes, 1 for a change that a trigger or a foreign key action of the statement makes, and so on.
+* `sqlite3_preupdate_blobwrite()` always returns -1, because Turso does not call the callback for `sqlite3_blob_write()`.
+
+When you set or remove the hook, the prepared statements of the connection prepare again before their next run. Thus, unlike in SQLite, a `DELETE` with no `WHERE` clause that was prepared before the hook was set also calls the callback for each row.
+
 ### WAL manipulation
 
 #### `libsql_wal_frame_count`

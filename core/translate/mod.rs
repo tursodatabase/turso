@@ -142,6 +142,7 @@ pub fn translate(
         origin,
         crate::statement::StatementOrigin::InternalHelper
     ));
+    program.flags.set_is_engine_statement(origin.is_engine());
     program
         .flags
         .set_writes_stored_values(connection.writes_stored_values());
@@ -468,6 +469,7 @@ fn new_resolver<'a>(
     }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
+    resolver.calls_preupdate_hook = connection.has_preupdate_hook() && !is_engine_statement;
     #[cfg(feature = "simulator")]
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
     resolver

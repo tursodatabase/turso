@@ -381,6 +381,7 @@ pub(super) fn emit_sequence_function(
             table_name: normalized_name.as_str().into(),
             // Sequence storage is internal bookkeeping, not a SQL row change.
             is_part_of_update: true,
+            update_hook: false,
         });
         program.emit_insn(Insn::Next {
             cursor_id,

@@ -791,6 +791,7 @@ fn emit_backing_table_compaction(
         table_name: seq_name.into(),
         // Sequence compaction is internal bookkeeping, not a SQL row change.
         is_part_of_update: true,
+        update_hook: false,
     });
     program.preassign_label_to_next_insn(skip_delete_label);
     program.emit_insn(Insn::Next {
@@ -1016,6 +1017,7 @@ fn emit_sqlite_sequence_row_write_of_table(
         table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
         // sqlite_sequence maintenance is excluded from changes().
         is_part_of_update: true,
+        update_hook: false,
     });
     program.preassign_label_to_next_insn(skip_delete_label);
     program.emit_insn(Insn::Next {

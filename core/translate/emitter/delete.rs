@@ -1,5 +1,6 @@
-use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
+use super::{emit_columns_and_dependencies, emit_preupdate, Resolver, Result, TranslateCtx};
 use crate::ast::{TableInternalId, TriggerEvent};
+use crate::data_change_hooks::RowChange;
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
@@ -195,6 +196,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.update_hook,
         )?;
 
         // Continue loop
@@ -241,6 +243,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.update_hook,
         )?;
 
         // Clean up and close the main execution loop
@@ -392,6 +395,7 @@ fn emit_clear_btree_delete(
         || plan.rowset_plan.is_some()
         || plan.safety.requires_stable_write_set()
         || program.capture_data_changes_info().is_some()
+        || resolver.calls_preupdate_hook
         || plan
             .indexes
             .iter()
@@ -671,6 +675,7 @@ fn emit_delete_insns<'a>(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    update_hook: bool,
 ) -> Result<()> {
     let table_reference = table_references.joined_tables().first().unwrap();
     if table_reference
@@ -802,6 +807,7 @@ fn emit_delete_insns<'a>(
         Some(cursor_id), // Use the cursor_id from the operation for virtual tables
         returning_buffer,
         checks_fks,
+        update_hook,
     )?;
 
     // Delete from the iteration index after deleting from the main table,
@@ -826,6 +832,8 @@ fn emit_delete_insns<'a>(
 /// - `virtual_table_cursor_id`: If Some, use this cursor for virtual table deletion
 /// - `checks_fks`: [crate::translate::plan::DeletePlan::checks_fks] of the
 ///   DELETE
+/// - `update_hook`: [crate::translate::plan::DeletePlan::update_hook] of the
+///   DELETE
 #[expect(clippy::too_many_arguments)]
 fn emit_delete_row_common(
     connection: &Arc<Connection>,
@@ -842,6 +850,7 @@ fn emit_delete_row_common(
     virtual_table_cursor_id: Option<usize>,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    update_hook: bool,
 ) -> Result<()> {
     let internal_id = table_reference.internal_id;
     let table_name = table_reference.table.legacy_name();
@@ -956,10 +965,18 @@ fn emit_delete_row_common(
             )?;
         }
 
+        emit_preupdate(
+            program,
+            &t_ctx.resolver,
+            main_table_cursor_id,
+            RowChange::Delete,
+            None,
+        );
         program.emit_insn(Insn::Delete {
             cursor_id: main_table_cursor_id,
             table_name: table_name.into(),
             is_part_of_update: false,
+            update_hook,
         });
     }
 
@@ -1043,6 +1060,7 @@ fn emit_delete_insns_when_triggers_present(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    update_hook: bool,
 ) -> Result<()> {
     // Seek to the rowid and delete it
     let skip_not_found_label = program.allocate_label();
@@ -1131,6 +1149,7 @@ fn emit_delete_insns_when_triggers_present(
         None, // Use main_table_cursor_id for virtual tables
         returning_buffer,
         checks_fks,
+        update_hook,
     )?;
 
     // Fire AFTER DELETE triggers
@@ -1351,10 +1370,14 @@ pub(in crate::translate) fn emit_replace_delete(
         )?;
     }
 
+    // As in SQLite, the pre-update hook sees the rows that REPLACE deletes,
+    // and the update hook does not.
+    emit_preupdate(program, resolver, table_cursor_id, RowChange::Delete, None);
     program.emit_insn(Insn::Delete {
         cursor_id: table_cursor_id,
         table_name: table_name.into(),
         is_part_of_update: true,
+        update_hook: false,
     });
 
     prepared_fk_actions.fire_prepared_fk_delete_actions(

@@ -330,6 +330,7 @@ impl CatalogWriter {
             cursor_id: self.table_cursor,
             table_name: self.table_name.as_str().into(),
             is_part_of_update: true,
+            update_hook: false,
         });
     }
 
@@ -380,6 +381,7 @@ impl CatalogWriter {
             cursor_id: self.table_cursor,
             table_name: self.table_name.as_str().into(),
             is_part_of_update: true,
+            update_hook: false,
         });
         self.write_row(
             program,

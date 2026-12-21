@@ -1,7 +1,8 @@
+use crate::data_change_hooks::RowChange;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
-use crate::translate::emitter::emit_jump_if_other_spelling;
+use crate::translate::emitter::{emit_jump_if_other_spelling, emit_preupdate};
 
 use crate::ast;
 use crate::{
@@ -356,10 +357,14 @@ pub(super) fn translate_analyze(
                 cursor_id: stat_cursor,
                 dest: rowid_reg,
             });
+            // As in SQLite, the pre-update hook sees the rows of
+            // sqlite_stat1 that ANALYZE writes, and the update hook does not.
+            emit_preupdate(program, resolver, stat_cursor, RowChange::Delete, None);
             program.emit_insn(Insn::Delete {
                 cursor_id: stat_cursor,
                 table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
+                update_hook: false,
             });
             program.emit_insn(Insn::Next {
                 cursor_id: stat_cursor,
@@ -373,10 +378,14 @@ pub(super) fn translate_analyze(
                 cursor_id: stat_cursor,
                 dest: rowid_reg,
             });
+            // As in SQLite, the pre-update hook sees the rows of
+            // sqlite_stat1 that ANALYZE writes, and the update hook does not.
+            emit_preupdate(program, resolver, stat_cursor, RowChange::Delete, None);
             program.emit_insn(Insn::Delete {
                 cursor_id: stat_cursor,
                 table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
+                update_hook: false,
             });
             program.emit_insn(Insn::Next {
                 cursor_id: stat_cursor,
@@ -467,6 +476,13 @@ pub(super) fn translate_analyze(
             });
             // FIXME: SQLite sets OPFLAG_APPEND on the insert, but that's not supported in turso right now.
             // SQLite doesn't emit the table name, but like... why not?
+            emit_preupdate(
+                program,
+                resolver,
+                stat_cursor,
+                RowChange::Insert,
+                Some((rowid_reg, record_reg)),
+            );
             program.emit_insn(Insn::Insert {
                 cursor: stat_cursor,
                 key_reg: rowid_reg,
@@ -479,6 +495,7 @@ pub(super) fn translate_analyze(
         for index in indexes {
             emit_index_stats(
                 program,
+                resolver,
                 stat_cursor,
                 &mangled_table_name,
                 &index,
@@ -502,6 +519,7 @@ pub(super) fn translate_analyze(
 /// where avgN = ceil(total / distinctN) = average rows per distinct prefix
 fn emit_index_stats(
     program: &mut ProgramBuilder,
+    resolver: &Resolver,
     stat_cursor: usize,
     mangled_table_name: &str,
     index: &Arc<Index>,
@@ -683,6 +701,13 @@ fn emit_index_stats(
         rowid_reg: idx_rowid_reg,
         prev_largest_reg: 0,
     });
+    emit_preupdate(
+        program,
+        resolver,
+        stat_cursor,
+        RowChange::Insert,
+        Some((idx_rowid_reg, idx_record_reg)),
+    );
     program.emit_insn(Insn::Insert {
         cursor: stat_cursor,
         key_reg: idx_rowid_reg,

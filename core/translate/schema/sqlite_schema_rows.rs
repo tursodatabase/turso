@@ -338,6 +338,7 @@ pub(crate) fn emit_delete_sequence_backing_table_row(
         cursor_id: sqlite_schema_cursor_id,
         table_name: "sqlite_schema".into(),
         is_part_of_update: false,
+        update_hook: false,
     });
     program.preassign_label_to_next_insn(skip_delete_label);
     program.emit_insn(Insn::Next {
@@ -455,6 +456,7 @@ fn emit_delete_index_row(
         cursor_id: sqlite_schema_cursor_id,
         table_name: "sqlite_schema".into(),
         is_part_of_update: false,
+        update_hook: false,
     });
 
     program.preassign_label_to_next_insn(next_label);
@@ -575,6 +577,7 @@ fn emit_delete_rows_of_table(
         cursor_id: sqlite_schema_cursor_id_0,
         table_name: SQLITE_TABLEID.into(),
         is_part_of_update: false,
+        update_hook: false,
     });
 
     program.preassign_label_to_next_insn(next_label);
@@ -690,6 +693,7 @@ fn emit_delete_temp_triggers_on_table(
                 cursor_id: temp_cursor,
                 table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: false,
+                update_hook: false,
             });
             program.preassign_label_to_next_insn(temp_next_label);
             program.emit_insn(Insn::Next {
@@ -853,6 +857,7 @@ fn emit_drop_view_row(
         cursor_id: sqlite_schema_cursor_id,
         table_name: "sqlite_schema".into(),
         is_part_of_update: false,
+        update_hook: false,
     });
 
     program.preassign_label_to_next_insn(skip_delete_label);
@@ -978,6 +983,7 @@ fn emit_delete_trigger_row(
         cursor_id: sqlite_schema_cursor_id,
         table_name: SQLITE_TABLEID.into(),
         is_part_of_update: false,
+        update_hook: false,
     });
     program.emit_insn(Insn::Goto {
         target_pc: done_label,
@@ -1255,6 +1261,7 @@ fn emit_delete_type_row(
         cursor_id: types_cursor_id,
         table_name: TURSO_TYPES_TABLE_NAME.into(),
         is_part_of_update: false,
+        update_hook: false,
     });
 
     program.preassign_label_to_next_insn(skip_delete_label);

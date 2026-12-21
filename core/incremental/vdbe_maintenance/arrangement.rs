@@ -242,6 +242,7 @@ fn emit_output_arrangement(
         cursor_id: table_cursor,
         table_name: arrangement_table_name.into(),
         is_part_of_update: true,
+        update_hook: false,
     });
     program.emit_insn(Insn::Goto {
         target_pc: emit_label,

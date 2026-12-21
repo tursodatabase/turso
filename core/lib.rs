@@ -56,6 +56,7 @@ mod assert;
 pub mod attach;
 pub mod connection;
 mod connection_hooks;
+mod data_change_hooks;
 mod database;
 pub mod dialect;
 mod error;
@@ -139,6 +140,9 @@ pub use connection::{
     StorageStatsRead, SymbolTable,
 };
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
+pub use data_change_hooks::{
+    CommitHook, PreUpdate, PreUpdateHook, PreUpdateValueError, RollbackHook, RowChange, UpdateHook,
+};
 pub use database::is_memory_like;
 #[cfg(feature = "simulator")]
 pub use database::{clear_database_registry, SharedWalTestingSnapshot};

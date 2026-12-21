@@ -3,6 +3,7 @@ use crate::alloc::{
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
+use crate::data_change_hooks::{PreUpdate, RowChange};
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
 use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
@@ -47,7 +48,8 @@ use crate::types::{
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
 use crate::vdbe::affinity::{
-    apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
+    apply_integer_affinity, apply_numeric_affinity, real_to_i64, try_for_float, Affinity,
+    NumericParseResult, ParsedNumber,
 };
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
@@ -3959,7 +3961,6 @@ pub(crate) fn halt(
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
-    let mv_store = state.mv_store(connection).cloned();
     let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
     // halt() runs while the statement is still stepping, so it is always
     // counted in n_active_root_statements here.
@@ -4077,15 +4078,7 @@ pub(crate) fn halt(
             let deferred_violations = connection.clear_deferred_fk_violations();
             if deferred_violations.total() > 0 {
                 vtab_rollback_all(connection)?;
-                if let Some(mv_store) = mv_store.as_ref() {
-                    if let Some(tx_id) = connection.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), connection, MAIN_DB_ID);
-                    }
-                    pager.end_read_tx();
-                } else {
-                    pager.rollback_tx(connection);
-                }
-                connection.set_tx_state(TransactionState::None);
+                connection.rollback_current_txn_state(pager, true);
                 return Err(LimboError::ForeignKeyConstraint(
                     "FOREIGN KEY constraint failed".to_string(),
                 )
@@ -4951,6 +4944,10 @@ fn op_transaction_inner(
     loop {
         match *state.active_op_state.transaction() {
             OpTransactionState::Start => {
+                if write {
+                    connection
+                        .refuse_in_data_change_hook("cannot write to the database from a hook")?;
+                }
                 let conn = connection.clone();
                 let mut started_secondary_tx = false;
                 if write && (conn.is_readonly(*db) || (statement_writes_db && conn.is_query_only()))
@@ -5634,6 +5631,7 @@ pub(super) fn op_auto_commit(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
+    conn.refuse_in_data_change_hook("cannot begin or end a transaction from a hook")?;
 
     #[derive(Debug)]
     enum TxOp {
@@ -5674,26 +5672,29 @@ pub(super) fn op_auto_commit(
 
         match tx_op {
             TxOp::Rollback => {
-                if let Some(mv_store) = mv_store.as_ref() {
-                    if let Some(tx_id) = conn.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
+                conn.roll_back_transaction(|| -> Result<()> {
+                    if let Some(mv_store) = mv_store.as_ref() {
+                        if let Some(tx_id) = conn.get_mv_tx_id() {
+                            mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
+                        }
+                        pager.end_read_tx();
+                        conn.rollback_attached_mvcc_txs(true);
+                    } else {
+                        pager.rollback_tx(&conn);
                     }
-                    pager.end_read_tx();
-                    conn.rollback_attached_mvcc_txs(true);
-                } else {
-                    pager.rollback_tx(&conn);
-                }
-                conn.rollback_attached_wal_txns();
-                conn.rollback_temp_schema();
-                vtab_rollback_all(&conn)?;
-                conn.index_methods_on_transaction_rolled_back();
-                if let Some(hooks) = conn.hooks() {
-                    hooks.transaction_rolled_back(&conn);
-                }
-                conn.set_tx_state(TransactionState::None);
-                conn.auto_commit.store(true, Ordering::SeqCst);
-                conn.set_tx_read_only(false);
-                conn.set_cdc_transaction_id(-1);
+                    conn.rollback_attached_wal_txns();
+                    conn.rollback_temp_schema();
+                    vtab_rollback_all(&conn)?;
+                    conn.index_methods_on_transaction_rolled_back();
+                    if let Some(hooks) = conn.hooks() {
+                        hooks.transaction_rolled_back(&conn);
+                    }
+                    conn.set_tx_state(TransactionState::None);
+                    conn.auto_commit.store(true, Ordering::SeqCst);
+                    conn.set_tx_read_only(false);
+                    conn.set_cdc_transaction_id(-1);
+                    Ok(())
+                })?;
             }
             TxOp::Commit => {
                 if conn.tx_is_poisoned() {
@@ -5711,6 +5712,13 @@ pub(super) fn op_auto_commit(
                 }
                 // Pre-check deferred FKs; leave tx open and do NOT clear violations
                 check_deferred_fk_on_commit(&conn)?;
+                // The hook runs while the transaction is still explicit, so
+                // a query of the hook does not end it. When the hook
+                // refuses, abort() rolls back the transaction.
+                if !state.commit_hook_called {
+                    state.commit_hook_called = true;
+                    conn.call_commit_hook()?;
+                }
                 vtab_commit_all(&conn)?;
                 conn.auto_commit.store(true, Ordering::SeqCst);
                 conn.set_tx_read_only(false);
@@ -5797,6 +5805,7 @@ pub(super) fn op_savepoint(
 ) -> InsnResult {
     load_insn!(Savepoint { op, name }, insn);
     let conn = connection.clone();
+    conn.refuse_in_data_change_hook("cannot use a savepoint from a hook")?;
     let mv_store = conn.mv_store();
 
     // No savepoint operation may run while a write statement on this
@@ -5967,7 +5976,7 @@ pub(super) fn op_savepoint(
             // op_auto_commit after the savepoint was already removed. On
             // re-entry, resume that commit instead of looking up the savepoint again.
             if !matches!(state.commit_state, CommitState::Ready) {
-                return op_auto_commit(program, state, &release_commit_insn(), connection, pager);
+                return commit_for_release(program, state, connection, pager);
             }
             let release_result = if let Some(mv_store) = mv_store.as_ref() {
                 match conn.get_mv_tx_id() {
@@ -5999,13 +6008,7 @@ pub(super) fn op_savepoint(
                         SavepointMirror::Release(name),
                     )?;
                     // This means that releasing the savepoint caused the transaction to commit, so we need to auto-commit here.
-                    return op_auto_commit(
-                        program,
-                        state,
-                        &release_commit_insn(),
-                        connection,
-                        pager,
-                    );
+                    return commit_for_release(program, state, connection, pager);
                 }
             }
 
@@ -6083,6 +6086,22 @@ pub(super) fn op_savepoint(
             Ok(InsnFunctionStepResult::Step)
         }
     }
+}
+
+/// Commits the transaction for a RELEASE of its outermost savepoint. When
+/// the commit hook refuses the commit, the transaction rolls back, but
+/// autocommit stays off, as in SQLite's OP_Savepoint.
+fn commit_for_release(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    let result = op_auto_commit(program, state, &release_commit_insn(), connection, pager);
+    if matches!(&result, Err(err) if matches!(**err, LimboError::CommitHookRollback)) {
+        state.release_commit_refused = true;
+    }
+    result
 }
 
 fn release_commit_insn() -> Insn {
@@ -12782,6 +12801,20 @@ pub(super) fn op_insert(
                             state.record_statement_change();
                         }
                     }
+                    // The insert is done, and this sub-state does not wait for
+                    // IO, so the hook is called once for the row.
+                    if flag.has(InsertFlags::UPDATE_HOOK) && connection.has_update_hook() {
+                        let rowid = match &state.registers[*key_reg].get_value() {
+                            Value::Numeric(Numeric::Integer(i)) => *i,
+                            _ => unreachable!("expected integer key"),
+                        };
+                        let change = if flag.has(InsertFlags::IS_UPDATE) {
+                            RowChange::Update
+                        } else {
+                            RowChange::Insert
+                        };
+                        call_update_hook(program, state, connection, *cursor_id, change, rowid);
+                    }
                 } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
                     if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
                         state.record_total_change();
@@ -12962,6 +12995,10 @@ pub(super) struct OpDeleteState {
     /// list on every sub-state transition.
     pub(super) route: Option<ChangeLogRoute>,
     pub(super) deleted_record: Option<(i64, crate::alloc::Vec<Value>)>,
+    /// The rowid of the row, read before the delete when the update hook
+    /// must be called for it. The hook is called, and the value taken, when
+    /// the delete is done.
+    pub(super) update_hook_rowid: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -12989,6 +13026,7 @@ pub(super) fn op_delete(
             cursor_id,
             table_name,
             is_part_of_update,
+            update_hook,
         },
         insn
     );
@@ -12997,6 +13035,15 @@ pub(super) fn op_delete(
     loop {
         match state.active_op_state.delete().sub_state {
             OpDeleteSubState::MaybeCaptureRecord => {
+                // The cursor is on the row to delete. After the delete it is
+                // not, so the rowid for the hook is read now. A second run of
+                // this sub-state after IO reads it again.
+                if *update_hook && connection.has_update_hook() {
+                    let cursor = state.get_cursor(*cursor_id);
+                    let cursor = cursor.as_btree_mut();
+                    let rowid = return_if_io!(state, cursor.rowid());
+                    state.active_op_state.delete().update_hook_rowid = rowid;
+                }
                 let route = if program.prepared().has_materialized_views {
                     change_log_route(program, state, connection, *cursor_id)?
                 } else {
@@ -13047,6 +13094,16 @@ pub(super) fn op_delete(
                 }
                 // Increment metrics for row write (DELETE is a write operation)
                 state.record_rows_written(1);
+                if let Some(rowid) = state.active_op_state.delete().update_hook_rowid.take() {
+                    call_update_hook(
+                        program,
+                        state,
+                        connection,
+                        *cursor_id,
+                        RowChange::Delete,
+                        rowid,
+                    );
+                }
                 let has_change_log_subscribers = state
                     .active_op_state
                     .delete()
@@ -13115,6 +13172,258 @@ pub(super) fn op_delete(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Calls the update hook of the connection for row `rowid` of the table of
+/// cursor `cursor_id`. As in SQLite, the hook gets the name of the table as
+/// its CREATE TABLE statement wrote it.
+#[cold]
+#[inline(never)]
+fn call_update_hook(
+    program: &Program,
+    state: &ProgramState,
+    connection: &Connection,
+    cursor_id: usize,
+    change: RowChange,
+    rowid: i64,
+) {
+    let Some((_, CursorType::BTreeTable(table))) = program.cursor_ref.get(cursor_id) else {
+        unreachable!("only a write to a rowid table calls the update hook")
+    };
+    let database_id =
+        state.cursor_databases[cursor_id].expect("the cursor of a write was opened on a database");
+    connection.call_update_hook(change, database_id, table.name.as_str(), rowid);
+}
+
+/// Calls the pre-update hook of the connection for the change that the next
+/// write of a cursor makes, when the connection has a pre-update hook.
+pub(super) fn op_pre_update(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        PreUpdate {
+            cursor_id,
+            change,
+            new_row,
+        },
+        insn
+    );
+    if connection.has_preupdate_hook() {
+        // A read of the old row can wait for IO, and the instruction then
+        // runs again. The hook is called after the last read, so once.
+        return_if_io!(
+            state,
+            call_preupdate_hook(program, state, connection, *cursor_id, *change, *new_row)
+        );
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Reads the rows of `change` and calls the pre-update hook with them. The
+/// old row is the row under cursor `cursor_id`, and `new_row` holds the
+/// registers of the rowid and of the record of the new row.
+#[cold]
+#[inline(never)]
+fn call_preupdate_hook(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Connection,
+    cursor_id: usize,
+    change: RowChange,
+    new_row: Option<(usize, usize)>,
+) -> crate::types::IOResultOr<()> {
+    let Some((_, CursorType::BTreeTable(table))) = program.cursor_ref.get(cursor_id) else {
+        unreachable!("only a write to a table calls the pre-update hook")
+    };
+    // As in SQLite, a change of the schema table calls no hook. ALTER TABLE
+    // writes the schema table with an UPDATE statement of its own.
+    let root_page = state.get_cursor(cursor_id).as_btree_mut().root_page();
+    if root_page == 1 || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID)
+    {
+        return Ok(IOResult::Done(()));
+    }
+    let old = if change == RowChange::Insert {
+        None
+    } else {
+        let cursor = state.get_cursor(cursor_id);
+        let cursor = cursor.as_btree_mut();
+        let rowid = if cursor.has_rowid() {
+            crate::return_if_io!(cursor.rowid()).ok_or_else(|| {
+                LimboError::InternalError("the pre-update hook found no row".to_string())
+            })?
+        } else {
+            0
+        };
+        let Some(record) = crate::return_if_io!(cursor.record()) else {
+            return Err(
+                LimboError::InternalError("the pre-update hook found no row".to_string()).into(),
+            );
+        };
+        let values = record.get_values_owned()?;
+        Some((
+            rowid,
+            preupdate_row(table, rowid, values, PreUpdateRow::Old)?,
+        ))
+    };
+    let new = match new_row {
+        None => None,
+        Some((rowid_reg, record_reg)) => {
+            let rowid = if table.has_rowid {
+                match state.registers[rowid_reg].get_value() {
+                    Value::Numeric(Numeric::Integer(rowid)) => *rowid,
+                    _ => unreachable!("the rowid of a new row is an integer"),
+                }
+            } else {
+                0
+            };
+            let values = match &state.registers[record_reg] {
+                Register::Record(record) => record.get_values_owned()?,
+                Register::Value(value) => {
+                    let values = [value];
+                    ImmutableRecord::from_values(values, values.len())?.get_values_owned()?
+                }
+                Register::Aggregate(..) => unreachable!("a row is not an aggregate"),
+            };
+            let kind = if change == RowChange::Update {
+                PreUpdateRow::Updated
+            } else {
+                PreUpdateRow::Inserted
+            };
+            Some((rowid, preupdate_row(table, rowid, values, kind)?))
+        }
+    };
+    let old_rowid = old
+        .as_ref()
+        .or(new.as_ref())
+        .map(|(rowid, _)| *rowid)
+        .expect("a change has an old row or a new row");
+    let new_rowid = new.as_ref().map_or(old_rowid, |(rowid, _)| *rowid);
+    let database_id =
+        state.cursor_databases[cursor_id].expect("the cursor of a write was opened on a database");
+    let database = connection
+        .namespace_name(database_id)
+        .expect("a database that a statement writes has a name");
+    connection.call_preupdate_hook(&PreUpdate {
+        change,
+        database: &database,
+        table: table.name.as_str(),
+        old_rowid,
+        new_rowid,
+        depth: state.subprogram_depth,
+        column_count: table.columns().len(),
+        old: old.as_ref().map(|(_, row)| row.as_slice()),
+        new: new.as_ref().map(|(_, row)| row.as_slice()),
+    });
+    Ok(IOResult::Done(()))
+}
+
+/// A row of a change that the pre-update hook gets. SQLite gives the values
+/// of each row from a different place, and the type of a number in a REAL
+/// column depends on the place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreUpdateRow {
+    /// The row before an UPDATE or a DELETE. SQLite reads it from the record
+    /// and makes a REAL of an integer in a REAL column.
+    Old,
+    /// The row of an INSERT. SQLite reads it from the record, which stores a
+    /// whole number in a REAL column as an integer when the integer fits in 6
+    /// bytes.
+    Inserted,
+    /// The row after an UPDATE. SQLite reads it from the registers, which
+    /// hold each number in a REAL column as a REAL.
+    Updated,
+}
+
+/// The columns of a row of `table` for the pre-update hook, from the
+/// `values` of its record, as `sqlite3_preupdate_old` and
+/// `sqlite3_preupdate_new` of SQLite give them: the rowid for a rowid alias,
+/// no value for a virtual generated column, and for a column that a short
+/// record lacks (the row is older than an ALTER TABLE ADD COLUMN) the default
+/// value in the old row, else NULL.
+fn preupdate_row(
+    table: &crate::schema::BTreeTable,
+    rowid: i64,
+    values: crate::alloc::Vec<Value>,
+    kind: PreUpdateRow,
+) -> Result<Vec<Option<Value>>> {
+    let mut row = Vec::with_capacity(table.columns().len());
+    for (i, column) in table.columns().iter().enumerate() {
+        if column.is_rowid_alias() {
+            row.push(Some(Value::from_i64(rowid)));
+            continue;
+        }
+        if column.is_virtual_generated() {
+            row.push(None);
+            continue;
+        }
+        let value = match values.get(table.logical_to_physical_map[i]) {
+            None if kind == PreUpdateRow::Old => preupdate_default_value(column)?,
+            None => Value::Null,
+            Some(value) if column.affinity() != Affinity::Real => value.clone(),
+            Some(value) if kind == PreUpdateRow::Inserted => stored_real(value.clone()),
+            Some(Value::Numeric(Numeric::Integer(integer))) => Value::from_f64(*integer as f64),
+            Some(value) => value.clone(),
+        };
+        row.push(Some(value));
+    }
+    Ok(row)
+}
+
+/// The value of `column` in a row that is older than the ALTER TABLE ADD
+/// COLUMN of the column, as `sqlite3_preupdate_old` gives it. SQLite gets
+/// the default value with `sqlite3ValueFromExpr`, which applies the affinity
+/// of the column. Unlike a read of the column, it does not make a REAL of a
+/// whole number.
+fn preupdate_default_value(column: &crate::schema::Column) -> Result<Value> {
+    let Some(default) = column.default.as_deref() else {
+        return Ok(Value::Null);
+    };
+    let value = crate::translate::alter::eval_constant_default_value(default)?;
+    let value = match column.affinity() {
+        Affinity::Text if matches!(value, Value::Numeric(_)) => {
+            match Affinity::Text.convert(&value) {
+                Some(Either::Right(text)) => text,
+                _ => value,
+            }
+        }
+        Affinity::Text | Affinity::Blob | Affinity::None => value,
+        Affinity::Numeric | Affinity::Integer | Affinity::Real => {
+            let value = match apply_numeric_affinity(value.as_value_ref(), true) {
+                Some(ValueRef::Numeric(numeric)) => Value::from(numeric),
+                _ => value,
+            };
+            match apply_integer_affinity(value.as_value_ref()) {
+                Some(ValueRef::Numeric(numeric)) => Value::from(numeric),
+                _ => value,
+            }
+        }
+    };
+    Ok(value)
+}
+
+/// A number in a REAL column as the record of SQLite stores it: a whole
+/// number that fits in 6 bytes as an integer, and any other number as a
+/// REAL. SQLite's OP_MakeRecord stores a REAL as an integer when it can, to
+/// use less space.
+fn stored_real(value: Value) -> Value {
+    let integer = match value {
+        Value::Numeric(Numeric::Integer(integer)) => integer,
+        Value::Numeric(Numeric::Float(_)) => match apply_integer_affinity(value.as_value_ref()) {
+            Some(ValueRef::Numeric(Numeric::Integer(integer))) => integer,
+            _ => return value,
+        },
+        value => return value,
+    };
+    if (-(1 << 47)..1 << 47).contains(&integer) {
+        Value::from_i64(integer)
+    } else {
+        Value::from_f64(integer as f64)
+    }
 }
 
 #[derive(Debug)]

@@ -465,6 +465,7 @@ impl ProgramBuilderFlags {
     const MAY_ABORT: u16 = 1 << 2;
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
+    const IS_ENGINE_STATEMENT: u16 = 1 << 5;
     const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const READS_STORED_VALUES: u16 = 1 << 9;
@@ -593,6 +594,20 @@ impl ProgramBuilderFlags {
     #[inline]
     const fn set_is_subprogram(&mut self, v: bool) {
         self.set(Self::IS_SUBPROGRAM, v)
+    }
+
+    #[inline]
+    /// Whether the engine made the statement: a helper statement, a read of
+    /// the engine's metadata or a schema write of the engine (see
+    /// [crate::statement::StatementOrigin::is_engine]). The rows that such a
+    /// statement writes do not call the update hook of the connection, as
+    /// SQLite does not report the writes of its nested statements.
+    pub(crate) const fn is_engine_statement(self) -> bool {
+        self.get(Self::IS_ENGINE_STATEMENT)
+    }
+    #[inline]
+    pub(crate) const fn set_is_engine_statement(&mut self, v: bool) {
+        self.set(Self::IS_ENGINE_STATEMENT, v)
     }
 
     #[inline]

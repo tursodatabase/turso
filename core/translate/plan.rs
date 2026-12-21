@@ -1566,6 +1566,12 @@ pub(crate) struct DeletePlan {
     /// DELETE emitter emits foreign key instructions for the deleted rows only
     /// when this is true.
     pub(super) checks_fks: bool,
+    /// Whether the deletes of the rows call the update hook of the
+    /// connection. False for a WITHOUT ROWID table, for a statement that the
+    /// engine made, and when SQLite erases the whole table with OP_Clear (its
+    /// truncate optimization, which calls no hook), also when Turso deletes
+    /// the rows one by one.
+    pub(super) update_hook: bool,
 }
 
 #[derive(Debug, Clone)]
