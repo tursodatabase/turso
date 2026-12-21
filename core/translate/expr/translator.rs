@@ -1478,9 +1478,7 @@ fn translate_function_call_expr(
                 | ScalarFunc::Lpad
                 | ScalarFunc::Rpad
                 | ScalarFunc::BooleanToInt
-                | ScalarFunc::IntToBoolean
-                | ScalarFunc::EnumInvalidLabel
-                | ScalarFunc::NumericFit => translate_call(program),
+                | ScalarFunc::IntToBoolean => translate_call(program),
                 ScalarFunc::NextVal | ScalarFunc::SetVal => translate_sequence_function(
                     program,
                     args,

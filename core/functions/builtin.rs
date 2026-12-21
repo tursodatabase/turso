@@ -10,7 +10,6 @@ use crate::info;
 #[cfg(feature = "json")]
 use crate::json;
 use crate::namespace::{mangle_name, NamespaceId};
-use crate::numeric::decimal::Decimal;
 use crate::numeric::Numeric;
 use crate::stats::StatAccum;
 use crate::translate::roles;
@@ -379,8 +378,6 @@ pub(crate) fn resolve_builtin_function_name(
         // Built-in type support functions
         "boolean_to_int" => Ok(Some(Func::Scalar(ScalarFunc::BooleanToInt))),
         "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
-        "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
-        "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
         // Sequence functions
         "nextval" => Ok(Some(Func::Scalar(ScalarFunc::NextVal))),
         "currval" => Ok(Some(Func::Scalar(ScalarFunc::CurrVal))),
@@ -1014,23 +1011,6 @@ pub fn call_builtin_scalar(
                 _ => Value::build_text("true".to_string()),
             })
         }
-        ScalarFunc::EnumInvalidLabel => {
-            check_arg_count(args, 2)?;
-            Err(LimboError::InvalidEnumLabel(Box::new(
-                crate::error::InvalidEnumLabel {
-                    type_name: args[1].get_value().to_string(),
-                    label: args[0].get_value().to_string(),
-                },
-            )))
-        }
-        ScalarFunc::NumericFit => {
-            check_arg_count(args, 3)?;
-            exec_numeric_fit(
-                args[0].get_value(),
-                args[1].get_value(),
-                args[2].get_value(),
-            )
-        }
     }
 }
 
@@ -1063,37 +1043,6 @@ fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
         other => {
             return Err(LimboError::Constraint(format!(
                 "invalid input for type boolean: \"{other}\""
-            )));
-        }
-    })
-}
-
-/// The stored numeric `value` rounded to `scale`, or an error when it has
-/// more digits than `precision` allows.
-pub(crate) fn exec_numeric_fit(
-    value: &Value,
-    precision: &Value,
-    scale: &Value,
-) -> crate::Result<Value> {
-    Ok(match value {
-        Value::Null => Value::Null,
-        Value::Blob(stored) => {
-            let value = Decimal::from_blob(stored)?;
-            let (
-                Value::Numeric(Numeric::Integer(precision)),
-                Value::Numeric(Numeric::Integer(scale)),
-            ) = (precision, scale)
-            else {
-                return Err(LimboError::Constraint(
-                    "numeric_fit: precision and scale must be integers".to_string(),
-                ));
-            };
-            Value::from_blob(value.fit(*precision, *scale)?.to_blob())
-        }
-        other => {
-            return Err(LimboError::InternalError(format!(
-                "numeric_fit expects a stored numeric, got {}",
-                other.value_type()
             )));
         }
     })

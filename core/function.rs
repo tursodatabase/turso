@@ -1058,9 +1058,6 @@ pub enum ScalarFunc {
     // Built-in type support functions
     BooleanToInt,
     IntToBoolean,
-    EnumInvalidLabel,
-    // Numeric type functions
-    NumericFit,
     // Sequence functions
     NextVal,
     CurrVal,
@@ -1155,10 +1152,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::Rpad => true,
             #[cfg(feature = "test_helper")]
             ScalarFunc::TestNondetCounter => false,
-            ScalarFunc::BooleanToInt
-            | ScalarFunc::IntToBoolean
-            | ScalarFunc::EnumInvalidLabel
-            | ScalarFunc::NumericFit => true,
+            ScalarFunc::BooleanToInt | ScalarFunc::IntToBoolean => true,
             ScalarFunc::NextVal
             | ScalarFunc::CurrVal
             | ScalarFunc::CurrValOfComputedName
@@ -1247,7 +1241,6 @@ impl ScalarFunc {
             | Self::Repeat
             | Self::Lpad
             | Self::Rpad
-            | Self::EnumInvalidLabel
             | Self::IntToBoolean
             | Self::TestUintEncode
             | Self::StatGet => ResultType::Declared(ReturnType::Text),
@@ -1255,7 +1248,6 @@ impl ScalarFunc {
             | Self::ZeroBlob
             | Self::Unhex
             | Self::SetByte
-            | Self::NumericFit
             | Self::StatInit
             | Self::StatPush => ResultType::Declared(ReturnType::Blob),
         }
@@ -1359,8 +1351,6 @@ impl Display for ScalarFunc {
             Self::Rpad => "rpad",
             Self::BooleanToInt => "boolean_to_int",
             Self::IntToBoolean => "int_to_boolean",
-            Self::EnumInvalidLabel => "enum_invalid_label",
-            Self::NumericFit => "numeric_fit",
             Self::NextVal => "nextval",
             Self::CurrVal | Self::CurrValOfComputedName => "currval",
             Self::SetVal => "setval",
@@ -1495,8 +1485,6 @@ impl ScalarFunc {
             Self::TestUintEncode | Self::StringReverse => &[1],
             // Built-in type functions
             Self::BooleanToInt | Self::IntToBoolean => &[1],
-            Self::EnumInvalidLabel => &[2],
-            Self::NumericFit => &[3],
             // Sequence functions
             Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],
