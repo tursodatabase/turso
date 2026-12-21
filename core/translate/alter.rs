@@ -2038,17 +2038,13 @@ fn translate_add_constraint(
                 SelfReference::Check,
                 resolver,
             )?;
-            // CREATE TABLE can also compare the types of the two sides of each
-            // comparison in a CHECK of a STRICT table. It does this only if the
-            // dialect asks for it. Only the PostgreSQL translator makes ADD
-            // CONSTRAINT, and the PostgreSQL dialect does not ask for this
-            // check. A dialect that asks for it must add the check here.
+            // CREATE TABLE compares the types of the two sides of each
+            // comparison in a CHECK of a STRICT table. Only the PostgreSQL
+            // translator makes ADD CONSTRAINT, and a dialect with a typer has
+            // no STRICT tables. A dialect that can add a CHECK to a STRICT
+            // table must add the check here.
             turso_assert!(
-                !(btree.is_strict
-                    && resolver
-                        .catalog
-                        .dialect
-                        .core_checks_check_constraint_types()),
+                !btree.is_strict,
                 "ADD CHECK does not compare the types in a CHECK of a STRICT table"
             );
             let mut check =

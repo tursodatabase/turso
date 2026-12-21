@@ -440,10 +440,6 @@ impl Dialect for PostgresDialect {
         turso_core::dialect::call_builtin_scalar(context, func, args)
     }
 
-    fn core_checks_check_constraint_types(&self) -> bool {
-        false
-    }
-
     fn qualified_column_uses_nearest_table_only(&self) -> bool {
         true
     }

@@ -442,10 +442,6 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn core_checks_check_constraint_types(&self) -> bool {
-        true
-    }
-
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::Refuse
     }

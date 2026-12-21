@@ -833,12 +833,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `a`.
     fn fires_triggers_in_name_order(&self) -> bool;
 
-    /// Whether core compares the types of the two sides of each comparison in
-    /// a CHECK constraint of a STRICT table when it creates the table, and
-    /// refuses a mismatch such as a text column against an integer. A dialect
-    /// with a typer returns false, because its typer checks each operator's operand types.
-    fn core_checks_check_constraint_types(&self) -> bool;
-
     /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
     /// constraint that names the dropped column.
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey;
