@@ -344,26 +344,33 @@ fn rolled_back_child_insert_does_not_block_a_parent_delete() {
 
 #[test]
 fn failed_child_insert_statement_does_not_block_a_parent_delete() {
-    let db = parents_and_children("");
-    let parent_deleter = begin(&db);
-    let child_writer = begin(&db);
-    // A write that stays, so that the commit of `child_writer` is not
-    // read-only and keeps its locks.
-    child_writer
-        .execute("INSERT INTO child VALUES (30, 1, NULL)")
-        .unwrap();
-    // The second row fails the primary key, so the statement takes back the
-    // first row and its lock on parent 2.
-    assert!(child_writer
-        .execute("INSERT INTO child VALUES (20, 2, NULL), (10, 1, NULL)")
-        .is_err());
-    child_writer.execute("COMMIT").unwrap();
+    for failing_insert in [
+        // The second row fails the primary key, so the statement takes back
+        // the first row and its lock on parent 2.
+        "INSERT INTO child VALUES (20, 2, NULL), (10, 1, NULL)",
+        // The check of `parent_id` locks parent 2, and then the check of
+        // `parent_code` finds no parent.
+        "INSERT INTO child VALUES (20, 2, 'no parent has this code')",
+    ] {
+        let db = parents_and_children("");
+        let parent_deleter = begin(&db);
+        let child_writer = begin(&db);
+        // A write that stays, so that the commit of `child_writer` is not
+        // read-only and keeps its locks.
+        child_writer
+            .execute("INSERT INTO child VALUES (30, 1, NULL)")
+            .unwrap();
+        assert!(child_writer.execute(failing_insert).is_err());
+        child_writer.execute("COMMIT").unwrap();
 
-    parent_deleter
-        .execute("DELETE FROM parent WHERE id = 2")
-        .unwrap();
-    parent_deleter.execute("COMMIT").unwrap();
-    assert_eq!(orphans(&db), Vec::<i64>::new());
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        parent_deleter
+            .execute("COMMIT")
+            .unwrap_or_else(|error| panic!("{failing_insert}: {error}"));
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
 }
 
 #[test]

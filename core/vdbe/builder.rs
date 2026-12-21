@@ -393,6 +393,10 @@ pub struct ProgramBuilder {
     /// True once code that may raise an ABORT was emitted. See
     /// [`Self::mark_may_abort`].
     emitted_abort: bool,
+    /// True once a `LockRow` was emitted. Such a statement needs a statement
+    /// savepoint, also when it writes one row: when the statement fails after
+    /// it took a lock, the rollback of the savepoint releases the lock.
+    emitted_row_lock: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -986,6 +990,7 @@ impl ProgramBuilder {
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
             emitted_abort: false,
+            emitted_row_lock: false,
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
@@ -1605,6 +1610,9 @@ impl ProgramBuilder {
             }
             Insn::FkRestrict { .. } => {
                 self.emitted_abort = true;
+            }
+            Insn::LockRow { .. } => {
+                self.emitted_row_lock = true;
             }
             _ => {}
         }
@@ -2940,9 +2948,10 @@ impl ProgramBuilder {
         // Statement journals are only needed when a statement writes multiple rows AND could
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
         // need statement-level rollback. Both flags default to true; specific translate paths
-        // (e.g., single-row INSERT) set is_multi_write=false to opt out.
+        // (e.g., single-row INSERT) set is_multi_write=false to opt out. A row lock counts
+        // as a write here: see `emitted_row_lock`.
         let needs_stmt_subtransactions = matches!(self.txn_mode, TransactionMode::Write)
-            && self.flags.is_multi_write()
+            && (self.flags.is_multi_write() || self.emitted_row_lock)
             && self.may_abort();
 
         let prepared = PreparedProgram {
