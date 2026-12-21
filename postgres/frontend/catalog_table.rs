@@ -60,8 +60,8 @@ use turso_ext::{
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
-    PgType, RowObject, RowSink,
+    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy,
+    PgSequence, PgType, RowObject, RowSink,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -87,7 +87,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 12]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 13]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -135,6 +135,16 @@ static CATALOG_TABLES: LazyLock<[Catalog; 12]> = LazyLock::new(|| {
         // it, and the load of the schema state reads the owner of each
         // sequence.
         Catalog::of::<PgDepend>(),
+        // No statement writes it yet. GRANT ... ON PARAMETER, which tursopg
+        // does not have, writes it in PostgreSQL.
+        // FIXME(pg-search-path): The name alone decides that a relation is
+        // this catalog (is_catalog_table_name). A write to a table of the
+        // user's with this name, such as public.pg_parameter_acl, is thus
+        // refused, and the name without a schema is the catalog also when
+        // the search path has public before pg_catalog. A lookup of the name
+        // in pg_class, through the schemas of the search path, would
+        // replace it.
+        Catalog::of::<PgParameterAcl>(),
     ]
 });
 
