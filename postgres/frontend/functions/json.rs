@@ -41,7 +41,7 @@ use crate::functions::jsonfuncs::{
     json_categorize_type, json_errsave_error, make_json_lex_context, pg_parse_json_or_ereport,
     JsonTypeCategory,
 };
-use crate::functions::lsyscache::TEXTOID;
+use crate::functions::lsyscache::{TEXTOID, UNKNOWNOID};
 use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::timestamp::{timestamp2tm, timestamp2tm_zone, timestamp_not_finite};
 use crate::functions::varlena::enlarge_string_info;
@@ -74,9 +74,6 @@ pub(super) const PORTS: &[Port] = ports![
 ];
 
 pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
-/// `UNKNOWNOID`: the pg_type row of the type of a literal.
-const UNKNOWNOID: Oid = 705;
 
 /// The pg_proc rows of the output functions of the text types.
 const F_TEXTOUT: Oid = 47;

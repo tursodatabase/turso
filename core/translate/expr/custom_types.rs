@@ -911,7 +911,7 @@ pub(super) fn check_cast_from_text_input_type(
     if target_reads_text {
         return Ok(());
     }
-    Err(LimboError::ParseError(format!(
+    Err(LimboError::UndefinedCast(format!(
         "cannot cast type {source} to type {}",
         crate::util::dequote(&target_name.name)
     )))
@@ -1096,6 +1096,9 @@ pub(crate) fn emit_constraint_values_output(
         info.row_values || row_names.is_empty(),
         "the registers of a key have no row names"
     );
+    // A column with a dialect type gets that type's output function. The loop below writes the
+    // rest.
+    super::typed::emit_typed_constraint_values_output(program, resolver, table, info, row_names)?;
     let names = if info.row_values {
         either::Either::Left(row_names.iter().copied())
     } else {
@@ -1105,6 +1108,9 @@ pub(crate) fn emit_constraint_values_output(
         let Some((_, column)) = table.get_column(name) else {
             continue;
         };
+        if column.value_type().is_some() {
+            continue;
+        }
         let column_type = expr_type::column_type(column, table.is_strict, resolver.schema());
         let scalar_output = column_type.output(resolver.schema());
         if !column.is_array() && scalar_output.is_none() {

@@ -6,11 +6,12 @@
 //! UPDATE action reads it from the resolved key, so that they all find the
 //! same rows.
 
-use crate::dialect::{column_type_refs, ForeignKeyComparison, KeyColumnTypes};
+use crate::dialect::{column_type_refs, DialectTyper, ForeignKeyComparison, KeyColumnTypes};
 use crate::function::Func;
-use crate::schema::{BTreeTable, Column, Schema};
+use crate::schema::{BTreeTable, Column, ForeignKey, Schema};
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::affinity::Affinity;
+use crate::Result;
 
 /// One column of a resolved foreign key: a child key column, the parent key
 /// column that it references, and how their values compare.
@@ -20,8 +21,9 @@ pub struct ForeignKeyColumn {
     pub(crate) child_pos: usize,
     /// The parent key column.
     pub parent: ParentKeyColumn,
-    /// The collation of the child key column.
-    pub(super) child_collation: CollationSeq,
+    /// The child key column's collation, or None for a typed column. A typed key is never
+    /// converted, so no search reads it.
+    pub(super) child_collation: Option<CollationSeq>,
     /// The affinity applied when a child key value is compared with a parent
     /// key value, as SQLite compares `parent_col = child_col`.
     pub(crate) comparison_affinity: Affinity,
@@ -55,7 +57,9 @@ impl ForeignKeyColumn {
     pub(crate) fn key_to_child_form(&self) -> Option<&Func> {
         match &self.comparison {
             ForeignKeyComparison::Converted(conversion) => Some(&conversion.to_child),
-            ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChild { .. } => None,
+            ForeignKeyComparison::StoredValues
+            | ForeignKeyComparison::CastChild { .. }
+            | ForeignKeyComparison::CastChildToType { .. } => None,
         }
     }
 
@@ -66,10 +70,13 @@ impl ForeignKeyColumn {
     /// parent column otherwise.
     pub(crate) fn child_search_collation(&self) -> &CollationSeq {
         match &self.comparison {
-            ForeignKeyComparison::Converted(_) => &self.child_collation,
-            ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChild { .. } => {
-                &self.parent.collation
-            }
+            ForeignKeyComparison::Converted(_) => self
+                .child_collation
+                .as_ref()
+                .expect("only a key of untyped columns converts the key"),
+            ForeignKeyComparison::StoredValues
+            | ForeignKeyComparison::CastChild { .. }
+            | ForeignKeyComparison::CastChildToType { .. } => &self.parent.collation,
         }
     }
 }
@@ -112,4 +119,29 @@ impl Schema {
 
         (self.foreign_key_comparison_lookup)(self, &child_types, &parent_types)
     }
+}
+
+/// How the typed foreign key `fk` compares `child_column` with `parent_column`, as `typer` decides
+/// from their types. Fails when the types cannot be compared.
+pub(crate) fn typed_key_column_comparison(
+    typer: Option<&dyn DialectTyper>,
+    fk: &ForeignKey,
+    child: &BTreeTable,
+    child_column: &Column,
+    parent_column: &Column,
+) -> Result<ForeignKeyComparison> {
+    let (Some(child_type), Some(parent_type)) =
+        (child_column.value_type(), parent_column.value_type())
+    else {
+        unreachable!("every column of a typed table has a type")
+    };
+    let typer = typer.expect("a typed column has a typer");
+    typer.foreign_key_comparison(
+        fk,
+        child.name.as_str(),
+        &child_column.name,
+        child_type,
+        &parent_column.name,
+        parent_type,
+    )
 }

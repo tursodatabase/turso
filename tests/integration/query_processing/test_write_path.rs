@@ -920,7 +920,7 @@ fn test_wal_bad_frame(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 dbg!(&error);
                 let panic_msg = error.downcast_ref::<LimboError>().unwrap();
                 let msg = match panic_msg {
-                    LimboError::ParseError(message) => message,
+                    LimboError::UndefinedTable(message) => message,
                     _ => panic!("Unexpected panic message: {panic_msg}"),
                 };
 
@@ -973,7 +973,7 @@ fn test_insert_with_column_names(tmp_db: TempDatabase) -> anyhow::Result<()> {
         Ok(_) => panic!("Expected error but query succeeded."),
         Err(error) => {
             let error_msg = match error {
-                LimboError::ParseError(msg) => msg,
+                LimboError::UndefinedColumn(msg) => msg,
                 _ => panic!("Unexpected {error}"),
             };
 

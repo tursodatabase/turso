@@ -19,7 +19,6 @@ use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
 
 use crate::ast;
-use crate::bail_parse_error;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
 use crate::schema::{
     BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
@@ -41,6 +40,7 @@ use crate::vdbe::insn::{
 use crate::vdbe::BranchOffset;
 use crate::Connection;
 use crate::Result;
+use crate::{bail_error, bail_parse_error, LimboError};
 
 pub(crate) fn sequence_backing_table_name(seq_name: &str) -> String {
     String::from(SEQ_BACKING_TABLE_PREFIX) + seq_name
@@ -685,6 +685,73 @@ impl BackingTableWrite {
     }
 }
 
+/// Emits a setval of sequence `seq_name` in an autonomous inner transaction, like nextval, so that
+/// a rollback does not undo it. The caller checks the value first.
+/// - `is_called_reg`: the is_called flag. None means 1.
+pub(super) fn emit_autonomous_setval(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    seq_name: &str,
+    seq: &Sequence,
+    value_reg: usize,
+    is_called_reg: Option<usize>,
+) -> Result<()> {
+    let write = BackingTableWrite::begin(program, resolver, namespace, seq_name)?;
+    let cursor_id = write.cursor_id;
+
+    // The new state row replaces every row of the backing table.
+    let empty_label = program.allocate_label();
+    let loop_label = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: empty_label,
+    });
+    program.preassign_label_to_next_insn(loop_label);
+    program.emit_insn(Insn::Delete {
+        cursor_id,
+        table_name: seq_name.into(),
+        // Sequence storage is internal bookkeeping, not a SQL row change.
+        is_part_of_update: true,
+    });
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: loop_label,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(empty_label);
+
+    let col_base = program.alloc_registers(7);
+    program.emit_insn(Insn::Copy {
+        src_reg: value_reg,
+        dst_reg: col_base,
+        extra_amount: 0,
+    });
+    match is_called_reg {
+        Some(is_called_reg) => program.emit_insn(Insn::Copy {
+            src_reg: is_called_reg,
+            dst_reg: col_base + 1,
+            extra_amount: 0,
+        }),
+        None => program.emit_insn(Insn::Integer {
+            dest: col_base + 1,
+            value: 1,
+        }),
+    }
+    emit_backing_table_row_insert(program, cursor_id, seq, col_base, value_reg, seq_name);
+    program.emit_insn(Insn::Close { cursor_id });
+    emit_autoincrement_sqlite_sequence_sync(
+        program,
+        resolver,
+        namespace.database_id,
+        &write.mangled_seq_name,
+        value_reg,
+    );
+    write.commit(program);
+    Ok(())
+}
+
 /// Emit a scan-and-delete loop over a sequence backing table that
 /// keeps only the row whose `value` (== rowid, since `value` is the
 /// table's `INTEGER PRIMARY KEY`) equals `keep_value_reg`. Runs every
@@ -1111,7 +1178,11 @@ pub(super) fn translate_create_sequence(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" already exists", normalized_name);
+        bail_error!(
+            DuplicateTable,
+            "sequence \"{}\" already exists",
+            normalized_name
+        );
     }
 
     // Validate parameters early (gives immediate error instead of deferred)
@@ -1257,7 +1328,9 @@ pub(super) fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     };
     if let Some(usage) = schema::find_object_using_sequence(
         resolver,
@@ -1289,7 +1362,9 @@ pub(super) fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     }
 
     // Bump schema version so other connections detect the change
@@ -1387,7 +1462,9 @@ pub(super) fn translate_alter_sequence_owned_by(
 ) -> Result<()> {
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
-        bail_parse_error!("sequence \"{normalized_name}\" does not exist");
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
         bail_parse_error!("cannot change ownership of identity sequence");
@@ -1405,7 +1482,10 @@ pub(super) fn translate_alter_sequence_owned_by(
                 })
             });
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
-                bail_parse_error!("relation \"{normalized_table}\" does not exist");
+                bail_error!(
+                    UndefinedTable,
+                    "relation \"{normalized_table}\" does not exist"
+                );
             };
             if table_namespace.database_id != namespace.database_id
                 || table_namespace.id != namespace.id
@@ -1416,7 +1496,8 @@ pub(super) fn translate_alter_sequence_owned_by(
                 .get_column(column.as_str())
                 .map(|(_, column)| column.name.clone())
             else {
-                bail_parse_error!(
+                bail_error!(
+                    UndefinedColumn,
                     "column \"{}\" of relation \"{normalized_table}\" does not exist",
                     column.as_str()
                 );

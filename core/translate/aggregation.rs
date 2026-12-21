@@ -626,8 +626,12 @@ pub(super) fn open_aggregate_sorter(
         tables,
         resolver,
     )?;
+    // SQLite keeps the last row with equal DISTINCT keys. A dialect aggregate keeps the first, like
+    // PostgreSQL: `array_agg(DISTINCT x)` over 1.0 and 1.00 returns {1.0}.
+    let keeps_last_duplicate =
+        aggregate.distinct_uses_order_key() && !matches!(aggregate.func, AggFunc::Dialect(_));
     data.order_collations_nulls.try_push((
-        if aggregate.distinct_uses_order_key() {
+        if keeps_last_duplicate {
             ast::SortOrder::Desc
         } else {
             ast::SortOrder::Asc
@@ -691,6 +695,25 @@ pub(super) fn translate_aggregation_step(
         minmax_keeps_best_reg: None,
     };
     let data = match func {
+        AggFunc::Dialect(aggregate) => {
+            crate::turso_assert_eq!(
+                num_args,
+                aggregate.site.arguments.len(),
+                "the call site of an aggregate has the type of each argument"
+            );
+            let expr_reg = contiguous_arguments(
+                program,
+                referenced_tables,
+                &agg_arg_source,
+                resolver,
+                num_args,
+            )?;
+            // Name binding accepts DISTINCT only on one argument.
+            if num_args == 1 {
+                handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            }
+            step(expr_reg)
+        }
         AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
@@ -833,26 +856,8 @@ pub(super) fn translate_aggregation_step(
                 );
             }
             let argc = num_args;
-            // AggStep reads the argc registers that start at expr_reg, but
-            // AggArgumentSource::translate can return the register of an equal constant
-            // that the statement loaded earlier, so each argument gets its own register.
-            let expr_reg = match &agg_arg_source {
-                _ if argc == 0 => 0,
-                AggArgumentSource::Register { src_reg_start, .. } => *src_reg_start,
-                AggArgumentSource::Expression { args, .. } => {
-                    let start_reg = program.alloc_registers(argc);
-                    for (i, arg) in args.iter().enumerate() {
-                        translate_expr(
-                            program,
-                            Some(referenced_tables),
-                            arg,
-                            start_reg + i,
-                            resolver,
-                        )?;
-                    }
-                    start_reg
-                }
-            };
+            let expr_reg =
+                contiguous_arguments(program, referenced_tables, &agg_arg_source, resolver, argc)?;
             // invariant: distinct aggregates are only supported for single-argument functions
             if argc == 1 {
                 handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
@@ -871,6 +876,34 @@ pub(super) fn translate_aggregation_step(
         data: Box::new(data),
     });
     Ok(target_register)
+}
+
+/// Puts the `argc` aggregate arguments in consecutive registers for AggStep. The argument
+/// translation can reuse an earlier constant's register, so each argument gets its own register.
+fn contiguous_arguments(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    agg_arg_source: &AggArgumentSource,
+    resolver: &Resolver,
+    argc: usize,
+) -> Result<usize> {
+    Ok(match agg_arg_source {
+        _ if argc == 0 => 0,
+        AggArgumentSource::Register { src_reg_start, .. } => *src_reg_start,
+        AggArgumentSource::Expression { args, .. } => {
+            let start_reg = program.alloc_registers(argc);
+            for (i, arg) in args.iter().enumerate() {
+                translate_expr(
+                    program,
+                    Some(referenced_tables),
+                    arg,
+                    start_reg + i,
+                    resolver,
+                )?;
+            }
+            start_reg
+        }
+    })
 }
 
 /// The collation an ordered-set aggregate (mode, percentile) sorts its values

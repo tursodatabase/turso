@@ -59,7 +59,7 @@ pub(super) fn quote_all_identifiers(call: &Call<'_>) -> bool {
 /// `quote_identifier`: `ident` as it must be written in a statement. The
 /// result has double quotes when `ident` is not a lowercase identifier, or
 /// when it is a key word that an identifier cannot be.
-pub(super) fn quote_identifier(ident: &str, quote_all_identifiers: bool) -> Cow<'_, str> {
+pub(crate) fn quote_identifier(ident: &str, quote_all_identifiers: bool) -> Cow<'_, str> {
     let bytes = ident.as_bytes();
     let mut safe = matches!(bytes.first(), Some(b'a'..=b'z' | b'_'))
         && bytes

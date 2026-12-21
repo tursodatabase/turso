@@ -1029,6 +1029,7 @@ impl Database {
             schema: Arc::new(Mutex::new(Arc::new({
                 let mut schema = dialect.new_schema(enable_custom_types)?;
                 schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                schema.set_dialect(Arc::clone(&dialect));
                 schema
             }))),
             enum_ranks,
@@ -3933,6 +3934,7 @@ impl Database {
             .dialect
             .new_schema(self.experimental_custom_types_enabled())?;
         schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        schema.set_dialect(Arc::clone(&self.dialect));
         Ok(schema)
     }
 

@@ -40,6 +40,39 @@ pub(crate) fn add_aggregate(
     expr: &Expr,
     resolver: &Resolver,
 ) -> Result<()> {
+    if let Expr::Typed(typed) = expr {
+        let ast::Typed::Aggregate {
+            distinct,
+            args,
+            filter,
+            ..
+        } = &**typed
+        else {
+            unreachable!("a typed aggregate call is an Aggregate node");
+        };
+        if aggs
+            .iter()
+            .all(|a| !exprs_are_equivalent(&a.original_expr, expr))
+        {
+            aggs.push(Aggregate {
+                order_cursor: None,
+                func: AggFunc::Dialect(resolver.typing.typer().aggregate(expr)),
+                args: args.clone(),
+                original_expr: expr.clone(),
+                distinctness: if *distinct {
+                    Distinctness::Distinct {
+                        ctx: None,
+                        ordered: false,
+                    }
+                } else {
+                    Distinctness::NonDistinct
+                },
+                filter_expr: filter.clone().map(Box::new),
+                fraction_reg: None,
+            });
+        }
+        return Ok(());
+    }
     let (name, args, distinctness, filter_over, order_by, within_group) = match expr {
         Expr::FunctionCall {
             name,
@@ -150,7 +183,11 @@ pub(super) fn link_window_function(
         _ => return Ok(()),
     };
     let Some(over_clause) = filter_over.over_clause.as_deref() else {
-        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+        crate::bail_error!(
+            MisusedWindowFunction,
+            "misuse of window function {}()",
+            name.as_str()
+        );
     };
     if !order_by.is_empty() {
         crate::bail_parse_error!(
@@ -162,7 +199,11 @@ pub(super) fn link_window_function(
         crate::bail_parse_error!("DISTINCT is not supported for window functions");
     }
     if windows.is_none() {
-        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+        crate::bail_error!(
+            MisusedWindowFunction,
+            "misuse of window function {}()",
+            name.as_str()
+        );
     }
     if matches!(func, AccumulatorFunc::Agg(AggFunc::External(_))) {
         crate::bail_parse_error!(
@@ -224,8 +265,9 @@ pub(super) fn link_window_function(
                     let def = named_windows
                         .iter()
                         .rfind(|d| d.name == window_name)
-                        .ok_or_else(|| {
-                            crate::LimboError::ParseError(format!("no such window: {window_name}"))
+                        .ok_or_else(|| crate::LimboError::UndefinedObject {
+                            kind: "window",
+                            name: window_name.to_string(),
                         })?;
                     // `bound` may already be `None` (taken on an earlier
                     // attachment), but the def's order_by length we
@@ -377,7 +419,10 @@ fn chain_inline_window_base(
     let base = window.base.as_ref().expect("caller checked base.is_some()");
     let base_name = normalize_ident(rules, base.as_str());
     let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-        crate::bail_parse_error!("no such window: {}", base_name);
+        return Err(crate::LimboError::UndefinedObject {
+            kind: "window",
+            name: base_name,
+        });
     };
     if !window.partition_by.is_empty() {
         crate::bail_parse_error!("cannot override PARTITION clause of window: {}", base_name);
@@ -450,8 +495,9 @@ fn resolve_window<'a>(
             let def = named_windows
                 .iter_mut()
                 .rfind(|d| d.name == window_name)
-                .ok_or_else(|| {
-                    crate::LimboError::ParseError(format!("no such window: {window_name}"))
+                .ok_or_else(|| crate::LimboError::UndefinedObject {
+                    kind: "window",
+                    name: window_name.to_string(),
                 })?;
             // First attachment under this name takes ownership of the
             // bound exprs. Subsequent distinct-frame
@@ -597,14 +643,22 @@ pub(super) fn parse_where(
     if let Some(mut where_expr) = where_clause {
         // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        rewrite_between_exprs(&mut where_expr, Some(resolver))?;
+        // The typer writes the two comparisons of `x BETWEEN a AND b` itself.
+        if !resolver.typing.has_typer() {
+            rewrite_between_exprs(&mut where_expr, Some(resolver))?;
+        }
         // SQLite resolves the names of the whole WHERE expression in one walk
         // (resolveSelectStep), and the order of the walk decides which error
         // it reports. So the expression is split into terms after binding.
         bind_names_and_subqueries(
             &mut where_expr,
             Some(table_references),
-            scope,
+            &BindScope {
+                completion: crate::translate::expr::FinishMode::Place(
+                    crate::dialect::ExprClauseKind::Condition { clause: "WHERE" },
+                ),
+                ..*scope
+            },
             resolver,
             binder,
             connection,
@@ -681,6 +735,9 @@ pub(super) fn bind_join_conditions(
             aliases: names.aliases,
             hides_enclosing_queries: names.hides_enclosing_queries,
             hidden_tables: &hidden_tables,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause: "JOIN/ON" },
+            ),
             ..*scope
         };
         bind_names_and_subqueries(
@@ -932,7 +989,7 @@ pub(super) fn table_mask_from_expr(
                     // Tables from outer query scopes are guaranteed to be 'in scope' for this query,
                     // so they don't need to be added to the table mask. However, if the table is not found
                     // in the outer scope either, then it's an invalid reference.
-                    crate::bail_parse_error!("table not found in joined_tables");
+                    crate::bail_error!(UndefinedTable, "table not found in joined_tables");
                 }
             }
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
@@ -1175,14 +1232,19 @@ pub(super) fn append_vtab_predicates_to_where_clause(
         } else {
             Vec::new()
         };
-        let argument_scope = if reads_only_earlier_tables {
-            BindScope {
-                aliases: &[],
-                hidden_tables: &hidden_tables,
-                ..*scope
+        let argument_scope = BindScope {
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::FromFunction,
+            ),
+            ..if reads_only_earlier_tables {
+                BindScope {
+                    aliases: &[],
+                    hidden_tables: &hidden_tables,
+                    ..*scope
+                }
+            } else {
+                *scope
             }
-        } else {
-            *scope
         };
         bind_names_and_subqueries(
             &mut expr,
@@ -1330,10 +1392,16 @@ pub(super) fn parse_limit(
         query: scope.query,
         ..scope.root()
     };
-    // FIXME(pg-catalog): PostgreSQL converts LIMIT and OFFSET to int8
-    // (transformLimitClause). A typed LIMIT keeps the type of its expression
-    // here. The counter holds a 64-bit integer, so the value is the same.
-    for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
+    let clauses = [(&mut limit.expr, "LIMIT")]
+        .into_iter()
+        .chain(limit.offset.as_mut().map(|offset| (offset, "OFFSET")));
+    for (expr, clause) in clauses {
+        let scope = BindScope {
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::LimitOffset { clause },
+            ),
+            ..scope
+        };
         bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))

@@ -222,8 +222,25 @@ impl SortableIndexKey {
             )?),
             metadata,
         };
+        key.reject_fallible_comparator()?;
         key.check_stored()?;
         Ok(key)
+    }
+
+    fn reject_fallible_comparator(&self) -> Result<()> {
+        for info in self.metadata.key_info.iter() {
+            match &info.collation {
+                CollationSeq::Text(_) | CollationSeq::Type(_) => {}
+                // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
+                // fail. So it takes only typed keys with a total comparison. Other keys need a
+                // list whose comparison can fail.
+                CollationSeq::Dialect(ordering) if ordering.is_infallible() => {}
+                CollationSeq::Dialect(_) => {
+                    return Err(crate::translate::collate::no_native_comparison_error());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_stored(&self) -> Result<()> {
@@ -414,7 +431,7 @@ impl SortableIndexKey {
                 std::iter::once(&lhs_value),
                 std::iter::once(&rhs_value),
                 &self.metadata.key_info[i..i + 1],
-            );
+            )?;
 
             if cmp != std::cmp::Ordering::Equal {
                 return Ok(false);
@@ -447,6 +464,7 @@ impl PartialOrd for SortableIndexKey {
 
 impl Ord for SortableIndexKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // [Self::new_from_payload_in] takes only keys whose comparison cannot fail.
         self.compare(other).expect("Failed to compare IndexKeys")
     }
 }
@@ -5484,7 +5502,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                          WHERE rowid = 1 AND k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
                     )) {
                         Ok(stmt) => stmt,
-                        Err(LimboError::ParseError(msg)) if msg.contains("no such table") => {
+                        Err(LimboError::UndefinedTable(_)) => {
                             return Ok(IOResult::Done(None));
                         }
                         Err(err) => {

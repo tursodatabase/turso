@@ -49,7 +49,8 @@ fn validate_delete(
         s.get_table(namespace.id, tbl_name)
     }) {
         Some(table) => table,
-        None => crate::bail_parse_error!(
+        None => crate::bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(qualified_name)
         ),
@@ -753,6 +754,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         }],
         where_clause: std::mem::take(&mut plan.where_clause),

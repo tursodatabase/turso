@@ -44,7 +44,7 @@ pub(super) fn ereport(code: &'static str, message: impl Into<String>) -> LimboEr
 pub(crate) struct Report(DialectError);
 
 impl Report {
-    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self(DialectError {
             code,
             message: message.into(),
@@ -53,14 +53,25 @@ impl Report {
         })
     }
 
+    /// PostgreSQL's `elog(ERROR, ...)`: a state that the catalog or the caller must not produce.
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self::new(ERRCODE_INTERNAL_ERROR, message)
+    }
+
+    /// The 0A000 error for a statement that PostgreSQL accepts but Turso cannot run as
+    /// PostgreSQL does.
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ERRCODE_FEATURE_NOT_SUPPORTED, message)
+    }
+
     /// PostgreSQL's `errdetail`.
-    pub(super) fn detail(mut self, detail: impl Into<String>) -> Self {
+    pub(crate) fn detail(mut self, detail: impl Into<String>) -> Self {
         self.0.detail = Some(detail.into());
         self
     }
 
     /// PostgreSQL's `errhint`.
-    pub(super) fn hint(mut self, hint: impl Into<String>) -> Self {
+    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
         self.0.hint = Some(hint.into());
         self
     }

@@ -312,6 +312,14 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
+    /// The dialect typer, for code that holds a typed node.
+    #[track_caller]
+    pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
+        self.dialect()
+            .typer(Some(self.schema()))
+            .expect("only a typed dialect has typed nodes")
+    }
+
     /// The function a custom type's operator calls.
     pub(super) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         match self {
@@ -676,6 +684,7 @@ impl ColumnCustomType {
             _ => unreachable!("a column type has at most two parameters"),
         };
         ast::Type {
+            namespace: None,
             name: self.type_def.stored_name().to_string(),
             size,
             array_dimensions: 0,
@@ -881,7 +890,12 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
 
 /// Custom types only apply to columns of STRICT tables.
 pub(crate) fn column_type(column: &Column, is_strict: bool, schema: &Schema) -> ExprType {
-    let scalar = match schema.get_type_def(&column.ty_str, is_strict) {
+    // A column with a dialect type has no custom type.
+    let type_def = match column.value_type() {
+        Some(_) => None,
+        None => schema.get_type_def(&column.ty_str, is_strict),
+    };
+    let scalar = match type_def {
         Some(type_def) => ExprType::Custom {
             type_def: Arc::clone(type_def),
             params: column.ty_params.clone(),
@@ -1137,6 +1151,7 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
     let dimensions = dimensions.min(1);
     let registered = |name: &str| {
         OperandType::Registered(ast::Type {
+            namespace: None,
             name: name.to_string(),
             size: None,
             array_dimensions: dimensions,
@@ -1162,6 +1177,7 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {
+                namespace: None,
                 name: type_def.stored_name().to_string(),
                 size: None,
                 array_dimensions: dimensions,

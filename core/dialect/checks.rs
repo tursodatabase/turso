@@ -3,6 +3,7 @@
 use super::{CastSource, Dependent, TypeRef};
 use crate::namespace::NamespaceId;
 use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, TypeDef};
+use crate::translate::expr::SelfReference;
 use crate::{ast, Connection, Result};
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
@@ -13,6 +14,7 @@ use crate::{ast, Connection, Result};
 /// decides each of these. `scripts/lint/run.sh` refuses a default here.
 ///
 /// A dialect returns its implementation from [super::Dialect::checks].
+#[turso_macros::delegatable(module = crate::dialect::checks)]
 pub trait DialectChecks {
     /// Checks whether this dialect permits ATTACH and DETACH.
     fn validate_attach(&self) -> Result<()>;
@@ -37,6 +39,15 @@ pub trait DialectChecks {
         column: &str,
         type_def: &TypeDef,
         array_dimensions: u32,
+    ) -> Result<()>;
+
+    /// Checks that a stored expression of kind `kind` is immutable. SQLite accepts everything
+    /// here. PostgreSQL refuses a generated column, an index expression and an index predicate
+    /// that are not immutable (42P17).
+    fn check_schema_expression_is_immutable(
+        &self,
+        kind: SelfReference,
+        calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
     /// Refuses the registered type `type_def` as the base type of a domain.
@@ -180,4 +191,7 @@ pub trait DialectChecks {
         table: &BTreeTable,
         column_index: usize,
     ) -> Result<()>;
+
+    /// Checks a CREATE TABLE column with an array type (`INTEGER[]`). SQLite refuses it.
+    fn check_array_column_type(&self) -> Result<()>;
 }
