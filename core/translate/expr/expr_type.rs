@@ -821,7 +821,7 @@ fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType 
         if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
             let scalar = ExprType::Custom {
                 type_def: Arc::clone(type_def),
-                params: column.ty_params.clone(),
+                params: column.ty_params.to_vec(),
             };
             return ExprType::array(scalar, column.array_dimensions());
         }
@@ -898,7 +898,7 @@ pub(crate) fn column_type(column: &Column, is_strict: bool, schema: &Schema) -> 
     let scalar = match type_def {
         Some(type_def) => ExprType::Custom {
             type_def: Arc::clone(type_def),
-            params: column.ty_params.clone(),
+            params: column.ty_params.to_vec(),
         },
         // A BLOB column of a STRICT table holds only blobs. In other tables it
         // may hold any value, as may an ANY column.

@@ -1,7 +1,7 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource,
+    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource, JoinOrder,
     JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference,
     QueryDestination, Search, TableReferences, Window,
 };
@@ -792,7 +792,7 @@ fn bind_expanded_select(
     } = *head;
     let result_columns = Vec::with_capacity(columns.len());
     let mut plan = SelectPlan {
-        join_order: vec![],
+        join_order: JoinOrder::new(),
         table_references,
         result_columns,
         where_clause: where_predicates,
@@ -2018,7 +2018,7 @@ fn bind_values(
     }
 
     let mut plan = SelectPlan {
-        join_order: vec![],
+        join_order: JoinOrder::new(),
         table_references,
         result_columns,
         where_clause: vec![],

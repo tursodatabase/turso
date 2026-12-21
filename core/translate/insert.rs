@@ -512,6 +512,23 @@ pub(super) fn bind_insert_statement(
     } else {
         Vec::new()
     };
+    let upserts = if upsert_actions.is_empty() {
+        turso_assert!(
+            do_updates.is_empty()
+                && reachable_upserts.is_empty()
+                && upsert_row_checks.conflicting_row.is_empty()
+                && upsert_row_checks.updated_row.is_empty(),
+            "an INSERT without ON CONFLICT clauses has no upsert state"
+        );
+        None
+    } else {
+        Some(Box::new(BoundUpserts {
+            upsert_actions,
+            do_updates,
+            reachable_upserts,
+            upsert_row_checks,
+        }))
+    };
     Ok(BoundInsert {
         value_sources,
         table_name: tbl_name.name,
@@ -522,12 +539,9 @@ pub(super) fn bind_insert_statement(
         table_references,
         returning,
         allow_dbpage_write,
-        upsert_actions,
-        do_updates,
-        reachable_upserts,
+        upserts,
         constraints,
         row_checks,
-        upsert_row_checks,
     })
 }
 
@@ -542,11 +556,21 @@ pub(super) struct BoundInsert {
     pub(super) table_references: TableReferences,
     pub(super) returning: BoundReturning,
     allow_dbpage_write: bool,
+    /// The bound ON CONFLICT clauses. None for an INSERT without one, which
+    /// is most INSERTs: see [BoundUpserts].
+    upserts: Option<Box<BoundUpserts>>,
+    constraints: ConstraintsToCheck,
+    row_checks: Vec<row_security::RowCheck>,
+}
+
+/// The ON CONFLICT clauses of an INSERT, bound. Each INSERT is bound into a
+/// boxed [BoundInsert], and the four lists take 120 bytes, so an INSERT
+/// without the clauses keeps none of them.
+#[derive(Default)]
+struct BoundUpserts {
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     do_updates: Vec<Option<BoundDoUpdate>>,
     reachable_upserts: Vec<bool>,
-    constraints: ConstraintsToCheck,
-    row_checks: Vec<row_security::RowCheck>,
     upsert_row_checks: row_security::UpsertRowChecks,
 }
 
@@ -567,13 +591,16 @@ pub(super) fn compile_insert(
         mut table_references,
         mut returning,
         allow_dbpage_write,
+        upserts,
+        constraints,
+        row_checks,
+    } = bound;
+    let BoundUpserts {
         upsert_actions,
         mut do_updates,
         reachable_upserts,
-        constraints,
-        row_checks,
         upsert_row_checks,
-    } = bound;
+    } = upserts.map(|upserts| *upserts).unwrap_or_default();
     let target = &table_references.joined_tables()[0];
     let table = target.table.clone();
     let namespace = target.namespace;
@@ -2888,8 +2915,10 @@ pub(super) struct Insertion<'a> {
     generate_rowid_on_null: bool,
     /// The column values that will be fed to the MakeRecord instruction to insert the row.
     /// If the table has a rowid alias column, it will also be included in this record,
-    /// but a NULL will be stored for it.
-    col_mappings: Vec<ColMapping<'a>>,
+    /// but a NULL will be stored for it. The mappings of a table of up to four
+    /// columns are inline, so that the insert into such a table does not
+    /// allocate them.
+    col_mappings: smallvec::SmallVec<[ColMapping<'a>; 4]>,
     /// The register that will contain the record built using the MakeRecord instruction.
     record_reg: usize,
     /// Base register of the contiguous column block. Non-virtual columns occupy
@@ -3008,7 +3037,10 @@ pub struct ColMapping<'a> {
 struct InsertColumns {
     rowid: BoundRowid,
     targets: Vec<InsertTarget>,
-    record: Vec<InsertColumn>,
+    /// One entry for each column of the table. The entries of a table of up
+    /// to four columns are inline, so that the bind of an insert into such a
+    /// table does not allocate them.
+    record: smallvec::SmallVec<[InsertColumn; 4]>,
 }
 
 #[derive(Default)]
@@ -3026,7 +3058,7 @@ impl InsertColumns {
         rowid: BoundRowid,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let mut record: Vec<_> = table
+        let mut record: smallvec::SmallVec<[_; 4]> = table
             .columns()
             .iter()
             .map(|_| InsertColumn::default())
@@ -3194,7 +3226,7 @@ fn build_insertion<'a>(
             type_default: columns.record[i].type_default.as_deref(),
             register: layout.to_register(base_reg, i),
         })
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
 
     Ok(Insertion {
         key: insertion_key,

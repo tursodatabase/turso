@@ -290,11 +290,16 @@ fn vacuum_temp_db_encryption(
     let Some(cipher_mode) = source_conn.get_encryption_cipher_mode() else {
         return Ok((None, None));
     };
-    let encryption_key = source_conn.encryption_key.clone().ok_or_else(|| {
-        LimboError::InternalError(
-            "encrypted in-place VACUUM temp database requires source encryption key".to_string(),
-        )
-    })?;
+    let encryption_key = source_conn
+        .encryption_key
+        .as_deref()
+        .cloned()
+        .ok_or_else(|| {
+            LimboError::InternalError(
+                "encrypted in-place VACUUM temp database requires source encryption key"
+                    .to_string(),
+            )
+        })?;
     let encryption_opts = EncryptionOpts {
         cipher: cipher_mode.to_string(),
         hexkey: hex::encode(encryption_key.as_slice()),

@@ -63,7 +63,7 @@ use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use turso_macros::turso_assert;
 
@@ -162,7 +162,7 @@ pub struct Resolver<'a> {
     pub(super) register_columns: HashMap<usize, RegisterColumn>,
     /// The planned subqueries that give one row, and the types of the result
     /// columns of the planned IN subqueries.
-    pub(super) subqueries: Rc<PlannedSubqueries>,
+    pub(super) subqueries: PlannedSubqueries,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
     /// few expressions set it, for example the keys of expression indexes
@@ -271,9 +271,22 @@ impl RegisterColumn {
 /// can compile a separate program (a trigger or a foreign key action) whose
 /// internal IDs repeat the parent's. A fork forks both kinds, so one layer
 /// holds both.
+///
+/// The layer of a resolver is made at its first entry, or when a fork needs
+/// it as its parent. Thus a resolver that plans no subquery and is not
+/// forked, as the resolver of most INSERTs, allocates no layer.
 #[derive(Default)]
 pub(super) struct PlannedSubqueries {
-    parent: Option<Rc<PlannedSubqueries>>,
+    /// The layer of the resolver that this resolver is a fork of.
+    parent: Option<Rc<SubqueryLayer>>,
+    /// The layer of this resolver, once it is made.
+    layer: OnceCell<Rc<SubqueryLayer>>,
+}
+
+/// One layer of [PlannedSubqueries].
+#[derive(Default)]
+struct SubqueryLayer {
+    parent: Option<Rc<SubqueryLayer>>,
     row_values: RefCell<HashMap<TableInternalId, Rc<RowValueSubquery>>>,
     in_column_types: RefCell<HashMap<TableInternalId, Rc<Vec<ExprType>>>>,
 }
@@ -284,7 +297,8 @@ impl PlannedSubqueries {
         subquery_id: TableInternalId,
         subquery: RowValueSubquery,
     ) {
-        self.row_values
+        self.layer()
+            .row_values
             .borrow_mut()
             .insert(subquery_id, Rc::new(subquery));
     }
@@ -299,7 +313,8 @@ impl PlannedSubqueries {
         subquery_id: TableInternalId,
         types: Vec<ExprType>,
     ) {
-        self.in_column_types
+        self.layer()
+            .in_column_types
             .borrow_mut()
             .insert(subquery_id, Rc::new(types));
     }
@@ -312,21 +327,38 @@ impl PlannedSubqueries {
         self.find(|layer| &layer.in_column_types, subquery_id)
     }
 
-    fn fork(self: &Rc<Self>) -> Rc<Self> {
-        Rc::new(Self {
-            parent: Some(self.clone()),
-            ..Self::default()
+    /// The subqueries of a fork of the resolver. The layer of the fork is
+    /// made at its first entry. Its parent is the layer of this resolver,
+    /// which is made now, so that the fork also finds what this resolver
+    /// adds later.
+    fn fork(&self) -> Self {
+        Self {
+            parent: Some(Rc::clone(self.layer())),
+            layer: OnceCell::new(),
+        }
+    }
+
+    /// The layer of this resolver. Makes it if it is not made.
+    fn layer(&self) -> &Rc<SubqueryLayer> {
+        self.layer.get_or_init(|| {
+            Rc::new(SubqueryLayer {
+                parent: self.parent.clone(),
+                ..SubqueryLayer::default()
+            })
         })
     }
 
-    /// The entry `subquery_id` of the map that `map` selects, from this layer
-    /// or the nearest parent layer that has it.
+    /// The entry `subquery_id` of the map that `map` selects, from the layer
+    /// of this resolver or the nearest parent layer that has it.
     fn find<T>(
         &self,
-        map: impl Fn(&Self) -> &RefCell<HashMap<TableInternalId, Rc<T>>>,
+        map: impl Fn(&SubqueryLayer) -> &RefCell<HashMap<TableInternalId, Rc<T>>>,
         subquery_id: TableInternalId,
     ) -> Option<Rc<T>> {
-        let mut layer = self;
+        let mut layer = match self.layer.get() {
+            Some(layer) => layer.as_ref(),
+            None => self.parent.as_deref()?,
+        };
         loop {
             if let Some(entry) = map(layer).borrow().get(&subquery_id) {
                 return Some(entry.clone());
@@ -489,7 +521,7 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
             register_columns: HashMap::default(),
-            subqueries: Rc::default(),
+            subqueries: PlannedSubqueries::default(),
             self_table_scope: RefCell::new(None),
             dqs_dml,
             automatic_index: true,
