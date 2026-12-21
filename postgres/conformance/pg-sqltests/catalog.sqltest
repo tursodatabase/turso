@@ -401,6 +401,25 @@ expect error {permission denied for table pg_cast}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_cast"}
 
+test pg-transform-columns-have-postgres-types {
+    SELECT a.attname, a.attnotnull FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'pg_transform' AND a.attnum > 0 ORDER BY a.attnum;
+    SELECT a.attname, a.atttypid::regtype FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'pg_transform' AND a.attnum BETWEEN 1 AND 3 ORDER BY a.attnum;
+}
+expect {
+    oid|t
+    trftype|t
+    trflang|t
+    trffromsql|t
+    trftosql|t
+    oid|oid
+    trftype|oid
+    trflang|oid
+}
+
 test pg-transform-is-read-only {
     CREATE ROLE reader_of_transform_is_read_only_role;
     SET ROLE reader_of_transform_is_read_only_role;

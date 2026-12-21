@@ -89,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 23]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 24]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -248,6 +248,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 23]> = LazyLock::new(|| {
         // in pg_class by the schemas of search_path would replace the
         // list of names of is_catalog_table_name.
         Catalog::of::<PgUserMapping>(),
+        // No statement writes it yet. pg_dump reads it to find the
+        // functions of a transform.
+        Catalog::of::<turso_pg_catalog::PgTransform>(),
     ]
 });
 
