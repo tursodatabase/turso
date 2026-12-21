@@ -6759,9 +6759,7 @@ mod path_operations_tests {
             0xFB, // ARRAY type (11) with 8-byte payload size marker (15 << 4)
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, // huge payload size
         ];
-        let jsonb = Jsonb {
-            data: malformed,
-        };
+        let jsonb = Jsonb { data: malformed };
 
         // Should return an error instead of panicking with overflow
         let result = jsonb.array_len();
