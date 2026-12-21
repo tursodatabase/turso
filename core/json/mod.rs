@@ -84,7 +84,7 @@ pub fn jsonb(json_value: &Value, cache: &JsonCacheCell) -> crate::Result<Value> 
             .get_or_insert_with(json_value, json_conv_fn)
             .map_err(|error| match error {
                 LimboError::OutOfMemory => LimboError::OutOfMemory,
-                _ => LimboError::ParseError("malformed JSON".to_string()),
+                _ => LimboError::MalformedJson,
             })?;
     Ok(Value::Blob(jsonbin.data()))
 }
@@ -99,11 +99,11 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
     let (header, header_len) = JsonbHeader::from_slice(cursor, data)?;
     let element_len = header_len
         .checked_add(header.payload_size())
-        .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+        .ok_or(LimboError::MalformedJson)?;
     let end = cursor
         .checked_add(element_len)
         .filter(|end| *end <= data.len())
-        .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+        .ok_or(LimboError::MalformedJson)?;
     debug_assert_eq!(end - cursor, element_len);
     Ok(element_len)
 }
@@ -145,7 +145,7 @@ fn parse_as_json_text_tracking(slice: &[u8]) -> crate::Result<(Jsonb, ParseInfo)
 fn malformed_json_error(error: JsonError) -> LimboError {
     match error {
         JsonError::OutOfMemory => LimboError::OutOfMemory,
-        JsonError::Message { .. } => LimboError::ParseError("malformed JSON".to_string()),
+        JsonError::Message { .. } | JsonError::Malformed { .. } => LimboError::MalformedJson,
     }
 }
 
@@ -748,7 +748,7 @@ fn scalar_to_db_type(
     if element_type == ElementType::TEXT5 {
         return Some(
             jsonb::scalar_payload(element)
-                .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))
+                .ok_or(LimboError::MalformedJson)
                 .map(|payload| Value::Text(Text::new(unescape_string(&utf8_lossy(payload))))),
         );
     }
@@ -989,7 +989,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
             let text = sqlite_text_prefix(text);
             match Jsonb::from_str(text) {
                 Ok(_) => Ok(Value::from_i64(0)),
-                Err(JsonError::Message { location, .. }) => {
+                Err(JsonError::Message { location, .. } | JsonError::Malformed { location }) => {
                     if let Some(loc) = location {
                         // The parser reports a byte offset, but SQLite
                         // reports the position in characters (jsonErrorFunc
@@ -1024,7 +1024,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
             let zero_pos = first_nul(blob).unwrap_or(blob.len());
             match Jsonb::from_str(&String::from_utf8_lossy(&blob[..zero_pos])) {
                 Ok(_) => Ok(Value::from_i64(0)),
-                Err(JsonError::Message { location, .. }) => {
+                Err(JsonError::Message { location, .. } | JsonError::Malformed { location }) => {
                     Ok(Value::from_i64(location.map_or(1, |loc| loc as i64 + 1)))
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
@@ -1253,7 +1253,7 @@ mod tests {
 
         assert!(matches!(
             jsonb(&invalid, &cache),
-            Err(LimboError::ParseError(message)) if message == "malformed JSON"
+            Err(LimboError::MalformedJson)
         ));
 
         let valid = Value::build_text(r#"{"key":"value"}"#);

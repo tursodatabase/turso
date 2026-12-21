@@ -20,7 +20,7 @@ pub(super) fn pg_strtoint32(s: &str) -> Result<i32> {
 }
 
 /// `pg_strtoint64_safe`.
-pub(super) fn pg_strtoint64(s: &str) -> Result<i64> {
+pub(crate) fn pg_strtoint64(s: &str) -> Result<i64> {
     strtoint(s, 1 << 63, "bigint")
 }
 

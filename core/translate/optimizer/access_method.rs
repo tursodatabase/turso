@@ -9,7 +9,9 @@ use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
 use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{comparison_of, do_comparison_affinity, walk_expr, WalkControl};
+use crate::translate::expr::{
+    comparison_of, do_comparison_affinity, expr_is_volatile, walk_expr, WalkControl,
+};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::optimizer::constraints::{
     convert_to_vtab_constraint, ordered_ephemeral_key_columns, partial_index,
@@ -85,6 +87,8 @@ pub(crate) enum AccessMethodParams {
     /// Boxed, as the query of `IndexMethod`: these two variants are the
     /// largest, and the planner moves many access methods of other tables.
     VirtualTable(Box<VirtualTableAccess>),
+    /// A typed dialect's function call in FROM. The scan keeps the arguments from name binding.
+    FunctionScan,
     /// FROM-subquery scan. Coroutine-backed scans run forwards; materialized
     /// subqueries may also be scanned backwards when their intrinsic order
     /// matches the requested extremum order.
@@ -827,6 +831,11 @@ impl AccessMethodSearch<'_, '_> {
     pub(super) fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
         match &self.rhs_table.table {
             Table::BTree(_) => self.find_best_access_method_for_btree(),
+            Table::Virtual(vtab)
+                if matches!(vtab.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
+            {
+                self.find_best_access_method_for_function_scan()
+            }
             Table::Virtual(vtab) => self.find_best_access_method_for_vtab(vtab),
             Table::FromClauseSubquery(subquery) => {
                 self.find_best_access_method_for_subquery(subquery)
@@ -847,6 +856,50 @@ impl AccessMethodSearch<'_, '_> {
                 params: AccessMethodParams::RecursiveCteInput,
             })),
         }
+    }
+
+    /// The scan of a function in FROM, or None when an argument reads a table that is not on its
+    /// left in the join order.
+    fn find_best_access_method_for_function_scan(&self) -> Result<Option<AccessMethod>> {
+        let crate::translate::plan::Operation::Scan(crate::translate::plan::Scan::VirtualTable {
+            constraints,
+            ..
+        }) = &self.rhs_table.op
+        else {
+            unreachable!("name binding gives a function in FROM the scan of its arguments");
+        };
+        let table_references = self.planning_context.table_references;
+        let own_index = table_references
+            .joined_tables()
+            .iter()
+            .position(|table| table.internal_id == self.rhs_table.internal_id);
+        for argument in constraints {
+            let mut read = table_mask_from_expr(argument, table_references, &[])?;
+            if let Some(own_index) = own_index {
+                read.clear(own_index);
+            }
+            if !self.lhs_mask.contains_all_set_bits_of(&read) {
+                return Ok(None);
+            }
+        }
+        // FIXME(pg-range-function): PostgreSQL estimates the rows from pg_proc.prorows (1000 for
+        // most set-returning functions). The dialect does not return the estimate yet.
+        let rows = RowCountEstimate::HardcodedFallback(1000.0);
+        Ok(Some(AccessMethod {
+            cost: estimate_cost_for_scan_or_seek(
+                None,
+                &[],
+                &[],
+                self.input_cardinality,
+                rows,
+                false,
+                self.planning_context.params,
+                None,
+            ),
+            estimated_rows_per_outer_row: 1000.0,
+            consumed_where_terms: Default::default(),
+            params: AccessMethodParams::FunctionScan,
+        }))
     }
 
     /// Return the best B-tree access method, or `None` if `INDEXED BY` leaves no valid method.
@@ -1483,7 +1536,8 @@ fn one_table_in_expr(expr: &ast::Expr) -> Option<TableInternalId> {
 
 /// Return the two tables used by one equal test.
 /// The two tables of an equal test that a hash join can use: each side reads
-/// one table, and the test compares with a collation that can be hashed.
+/// one table, and a hash table can find the pairs of rows that pass the test
+/// ([crate::translate::expr::Comparison::hash_use]).
 pub(super) fn tables_in_hashable_equal_test(
     expr: &ast::Expr,
     tables: &TableReferences,
@@ -1519,10 +1573,12 @@ pub(super) fn tables_in_hashable_equal_test(
     // on which terms a hash table can serve. The answer is the same for a
     // hash table on each of the two operands.
     let context = ExprContext::new(Some(tables), resolver);
-    if comparison
-        .hash_use(BinaryExprSide::Lhs, &context)?
-        .is_none()
-    {
+    let Some(hash_use) = comparison.hash_use(BinaryExprSide::Lhs, &context)? else {
+        return Ok(None);
+    };
+    // When equal keys do not prove the term, the join runs the term again on each pair. A volatile
+    // term cannot run twice.
+    if !hash_use.exact && expr_is_volatile(expr, resolver)? {
         return Ok(None);
     }
     Ok(Some((left_table, right_table)))
@@ -1993,19 +2049,23 @@ fn intrinsic_subquery_scan_direction(
     maybe_order_target: Option<&OrderTarget>,
     table_materialization_required: bool,
     resolver: &Resolver,
-) -> Option<IterationDirection> {
-    let order_target = maybe_order_target?;
+) -> Result<Option<IterationDirection>> {
+    let Some(order_target) = maybe_order_target else {
+        return Ok(None);
+    };
     let cols = &order_target.columns;
+    let need = order_target.purpose.key_need();
 
     let matches_forwards = subquery_intrinsic_order_consumed(
         rhs_table.internal_id,
         subquery,
         IterationDirection::Forwards,
         cols,
+        need,
         resolver,
-    ) == cols.len();
+    )? == cols.len();
     if matches_forwards {
-        return Some(IterationDirection::Forwards);
+        return Ok(Some(IterationDirection::Forwards));
     }
 
     let matches_backwards = table_materialization_required
@@ -2014,9 +2074,10 @@ fn intrinsic_subquery_scan_direction(
             subquery,
             IterationDirection::Backwards,
             cols,
+            need,
             resolver,
-        ) == cols.len();
-    matches_backwards.then_some(IterationDirection::Backwards)
+        )? == cols.len();
+    Ok(matches_backwards.then_some(IterationDirection::Backwards))
 }
 
 impl AccessMethodSearch<'_, '_> {
@@ -2159,7 +2220,7 @@ impl AccessMethodSearch<'_, '_> {
                 maybe_order_target,
                 table_materialization_required,
                 planning_context.resolver,
-            ) {
+            )? {
                 return Ok(Some(AccessMethod {
                     cost: scan_cost,
                     estimated_rows_per_outer_row: *base_row_count,

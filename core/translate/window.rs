@@ -276,11 +276,12 @@ fn split_window_layer(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
 
-    let new_join_order = vec![JoinOrderMember {
+    let new_join_order = smallvec::smallvec![JoinOrderMember {
         table_id: subquery_id,
         original_idx: 0,
         is_outer: false,
@@ -485,7 +486,7 @@ fn rewrite_terminal_expr(
                     {
                         let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
                         if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {
-                            crate::bail_parse_error!("misuse of aggregate: {}()", name);
+                            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name);
                         }
                     }
                     // The whole expression moves into the source subquery. If an
@@ -719,6 +720,7 @@ fn push_new_subquery_column(
         written_name: None,
         contains_aggregates,
         values_type: None,
+        value_type: None,
     });
 }
 

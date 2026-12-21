@@ -25,6 +25,11 @@ pub struct GeneratedStatement {
     /// of an INSERT, UPDATE or DELETE, or the table of a DROP TABLE. The
     /// foreign key coverage report counts these writes.
     pub written_table: Option<String>,
+    /// The known gap that explains an "integer overflow" error of Turso
+    /// alone: [`KnownGap::SubqueryRunsWhereSqliteSkipsIt`] when the statement
+    /// contains a subquery expression and the run avoids that gap. The oracle
+    /// then accepts the error and does not run the statement on SQLite.
+    pub turso_overflow_gap: Option<KnownGap>,
 }
 
 impl std::fmt::Display for GeneratedStatement {
@@ -522,6 +527,10 @@ impl SqlGenerator for SqlGenBackend {
             .or_else(|| stmt.non_unique_order_by_reason(schema))
             .map(str::to_string);
         let check_unnesting_invariant = self.ctx.take_generated_correlated_subquery();
+        let has_expression_subquery = self.ctx.take_generated_expression_subquery();
+        let gap = KnownGap::SubqueryRunsWhereSqliteSkipsIt;
+        let turso_overflow_gap =
+            (has_expression_subquery && self.policy.avoids(gap)).then_some(gap);
         Ok(GeneratedStatement {
             sql,
             is_ddl,
@@ -530,6 +539,7 @@ impl SqlGenerator for SqlGenBackend {
             unordered_limit_reason,
             check_unnesting_invariant,
             written_table: stmt.written_table().map(str::to_string),
+            turso_overflow_gap,
         })
     }
 
@@ -655,6 +665,7 @@ impl SqlGenerator for PropTestBackend {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         })
     }
 }

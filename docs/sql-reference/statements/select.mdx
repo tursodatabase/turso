@@ -416,6 +416,16 @@ SELECT * FROM employees ORDER BY salary DESC LIMIT 10 OFFSET 20;
 Always use ORDER BY with LIMIT and OFFSET. Without ORDER BY, the set of rows skipped or returned is arbitrary.
 </Info>
 
+In the PostgreSQL frontend, a LIMIT or OFFSET that names a column of the query's own tables fails with 42P10, as in PostgreSQL. A column of an enclosing query fails with 0A000 (not supported), but PostgreSQL accepts it.
+
+```sql
+-- PostgreSQL frontend: error 42P10, argument of LIMIT must not contain variables
+SELECT a FROM t LIMIT a;
+
+-- PostgreSQL frontend: error 0A000, a column of an enclosing query in LIMIT is not supported
+SELECT a, (SELECT 1 LIMIT t.a) FROM t;
+```
+
 ## Subqueries
 
 A subquery is a SELECT statement nested inside another query.
@@ -606,6 +616,14 @@ SELECT name FROM customers
 UNION
 SELECT name FROM employees
 ORDER BY name;
+```
+
+With SQLite syntax an ORDER BY term can be the alias, the name or the expression of a result column of any SELECT. In the PostgreSQL frontend, as in PostgreSQL, a term can only be a column number or the name of one result column of the first SELECT. A cast of such a name follows the rule of SQLite syntax: it works when, after the engine types it, it is the same expression as a result column of a SELECT. For an int column `a`, `a::int` works in `SELECT a FROM t UNION SELECT 9`, and `a::numeric` works in `SELECT a FROM t UNION SELECT 1.5`.
+
+```sql
+SELECT a AS x FROM t UNION SELECT 9 AS y ORDER BY y;
+-- SQLite syntax: accepted, sorts by the result column y
+-- PostgreSQL frontend: error, column "y" does not exist
 ```
 
 ## Examples

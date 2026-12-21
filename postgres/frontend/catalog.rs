@@ -16,14 +16,14 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, ResultAliases,
-        ScalarFuncContext, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, FunctionVolatility,
+        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, ForeignKey, Index, IndexColumn, Schema, Sequence, Table, UniqueSet,
-        AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, ColumnTyping, ForeignKey, Index, IndexColumn, Schema, Sequence, Table,
+        UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -35,8 +35,8 @@ use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgAuthid, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex,
@@ -106,7 +106,7 @@ impl Dialect for PostgresDialect {
         expr: &turso_core::ast::Expr,
         typer: &turso_core::dialect::ExprTyper,
     ) -> turso_core::dialect::ExprType {
-        crate::typing::type_of(expr, typer)
+        crate::sqlite_typing::type_of(expr, typer)
     }
 
     fn name(&self) -> &'static str {
@@ -199,6 +199,11 @@ impl Dialect for PostgresDialect {
                 true,
                 self.ident_rules(),
                 self,
+                ColumnTyping {
+                    typer: None,
+                    search_order: &[],
+                    usage_role: &turso_core::UsageRole::none(),
+                },
             )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
@@ -228,6 +233,11 @@ impl Dialect for PostgresDialect {
                     true,
                     self.ident_rules(),
                     self,
+                    ColumnTyping {
+                        typer: None,
+                        search_order: &[],
+                        usage_role: &turso_core::UsageRole::none(),
+                    },
                 )?;
                 Ok(table)
             }
@@ -307,6 +317,14 @@ impl Dialect for PostgresDialect {
         Ok(encode_pg_schema_sql(&sql))
     }
 
+    fn qualify_calls_in_ddl(
+        &self,
+        _statement: &str,
+        _calls: &[turso_core::dialect::CallQualifier],
+    ) -> Result<String> {
+        unreachable!("the typer of this dialect gives no schema for a function")
+    }
+
     fn format_rewritten_table_sql(&self, stmt: &turso_core::ast::Stmt) -> Result<String> {
         let turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } = stmt else {
             return Err(LimboError::InternalError(
@@ -350,7 +368,9 @@ impl Dialect for PostgresDialect {
         // the dialect that has the name of the keyword. CURRENT_USER, CURRENT_ROLE and USER
         // are the same value in PostgreSQL.
         let Some(keyword) = RoleKeyword::from_word(name) else {
-            return Err(LimboError::ParseError(format!("no such function: {name}")));
+            return Err(LimboError::UndefinedFunction(format!(
+                "no such function: {name}"
+            )));
         };
         Ok(Value::build_text(crate::functions::role_keyword_name(
             conn, keyword,
@@ -460,6 +480,7 @@ impl Dialect for PostgresDialect {
         Ok(
             crate::operators::common_type_name(construct, &inputs())?.map(|name| {
                 turso_core::ast::Type {
+                    namespace: None,
                     name: name.to_string(),
                     size: None,
                     array_dimensions: 0,
@@ -587,6 +608,10 @@ impl Dialect for PostgresDialect {
 
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
         false
+    }
+
+    fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
+        turso_core::dialect::CompoundOrderByTerms::FirstArmName
     }
 
     /// simplify_EXISTS_query (subselect.c) keeps the target list of a query
@@ -815,6 +840,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+        turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         true
     }
@@ -903,6 +932,13 @@ impl Dialect for PostgresDialect {
     fn typing(&self) -> &dyn DialectTyping {
         &self.typing
     }
+
+    fn typer<'a>(
+        &'a self,
+        _schema: Option<&'a Schema>,
+    ) -> Option<&'a dyn turso_core::dialect::DialectTyper> {
+        None
+    }
 }
 
 impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
@@ -923,9 +959,9 @@ impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
             strict: row.proisstrict,
             leakproof: row.proleakproof,
             volatility: match row.provolatile {
-                'i' => Volatility::Immutable,
-                's' => Volatility::Stable,
-                'v' => Volatility::Volatile,
+                'i' => FunctionVolatility::Immutable,
+                's' => FunctionVolatility::Stable,
+                'v' => FunctionVolatility::Volatile,
                 other => unreachable!("pg_proc.provolatile is i, s or v, not {other}"),
             },
         }
@@ -1176,6 +1212,41 @@ impl DialectChecks for PostgresDialect {
         )
     }
 
+    fn check_row_count_column(
+        &self,
+        clauses: &[&str],
+        column: &mut dyn FnMut(usize) -> Result<turso_core::dialect::RowCountColumn>,
+    ) -> Result<()> {
+        // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), and `clauses` has
+        // the LIMIT first. Only a clause that PostgreSQL accepts can give 0A000, so that
+        // error waits until every clause is checked.
+        let mut enclosing_column_in = None;
+        for i in (0..clauses.len()).rev() {
+            match column(i)? {
+                turso_core::dialect::RowCountColumn::OfQuery => {
+                    return Err(sqlstate_error(
+                        ERRCODE_INVALID_COLUMN_REFERENCE,
+                        format!("argument of {} must not contain variables", clauses[i]),
+                        None,
+                    ))
+                }
+                turso_core::dialect::RowCountColumn::OfEnclosingQuery => {
+                    enclosing_column_in = enclosing_column_in.or(Some(clauses[i]));
+                }
+            }
+        }
+        match enclosing_column_in {
+            // FIXME(pg-correlated-limit): PostgreSQL's LIMIT and OFFSET can read an outer
+            // column and are computed per outer row. Core binds them with no tables, once.
+            Some(clause) => Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!("a column of an enclosing query in {clause} is not supported"),
+                None,
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// PostgreSQL makes an index with the default btree operator class of the
     /// type of each key column. It fails for a type that has no such class.
     fn check_index_key_type(
@@ -1200,6 +1271,26 @@ impl DialectChecks for PostgresDialect {
         Err(sqlstate_error(
             ERRCODE_UNDEFINED_OBJECT,
             format!("data type {shown} has no default operator class for access method \"btree\""),
+            None,
+        ))
+    }
+
+    fn check_update_from_returning(
+        &self,
+        binds_with_target: bool,
+        binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // PostgreSQL reads the list with the target and the FROM tables, so an error
+        // there is PostgreSQL's error, such as 42702 for a column of both tables.
+        binds_with_from()?;
+        if binds_with_target {
+            return Ok(());
+        }
+        // FIXME(pg-update-from-returning): core keeps only the target row for RETURNING,
+        // not the joined FROM rows.
+        Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "RETURNING a column of a table of FROM in UPDATE is not supported",
             None,
         ))
     }
@@ -1372,6 +1463,39 @@ impl DialectChecks for PostgresDialect {
             foreign_key_detail_lines(connection, schema, &others, &format!("depends on {target}"));
 
         Err(LimboError::dependent_objects(target, dependents))
+    }
+
+    // Generated columns and index expressions must be immutable. PostgreSQL accepts a CHECK or a
+    // policy that is not immutable.
+    fn check_schema_expression_is_immutable(
+        &self,
+        kind: turso_core::dialect::SelfReference,
+        calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        use turso_core::dialect::SelfReference;
+        let message = match kind {
+            SelfReference::GeneratedColumn => "generation expression is not immutable",
+            SelfReference::IndexExpression => {
+                "functions in index expression must be marked IMMUTABLE"
+            }
+            SelfReference::PartialIndexWhere => {
+                "functions in index predicate must be marked IMMUTABLE"
+            }
+            SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
+        };
+        if calls_not_immutable()? {
+            return Err(sqlstate_error(
+                turso_pg_catalog::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
+                message,
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    // The typer gives a column its array type.
+    fn check_array_column_type(&self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -3790,6 +3914,22 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             create: PgGetTableDefTable::new,
         },
     );
+    // FIXME(pg-range-function): This table function is written by hand for
+    // one row of pg_proc, `pg_get_sequence_data` (oid 6427). The engine runs
+    // a function in FROM only as a table function module, so it cannot run
+    // such a function from its row of pg_proc. pg_dump 18 needs this
+    // function: for a server of version 18 it reads the state of all
+    // sequences with `FROM pg_sequence, pg_get_sequence_data(seqrelid)`.
+    // Remove this module when tursopg runs a function in FROM directly from
+    // its row of pg_proc.
+    options = options.native_module(
+        SEQUENCE_DATA_MODULE,
+        VTabKind::TableValuedFunction,
+        CatalogModule {
+            schema: PgGetSequenceDataTable::schema,
+            create: PgGetSequenceDataTable::new,
+        },
+    );
 
     options = options.native_module(
         "pg_input_error_info",
@@ -4860,6 +5000,203 @@ impl VirtualTable for PgInputErrorInfoTable {
             estimated_rows: 1,
             constraint_usages: usages,
         })
+    }
+}
+
+/// The table function `pg_get_sequence_data(sequence_oid regclass)` of
+/// PostgreSQL 18. It returns one row `(last_value, is_called)`. As in
+/// PostgreSQL, the two values are NULL when the oid is not the oid of a
+/// sequence, and when the role does not have SELECT on the sequence.
+///
+/// The translator casts the argument to regclass, so it is an oid or NULL here.
+#[derive(Debug)]
+struct PgGetSequenceDataTable;
+
+/// The oid of the row of `pg_proc` for `pg_get_sequence_data`.
+const PG_GET_SEQUENCE_DATA_OID: u32 = 6427;
+
+/// The name of the table function. It is not the name of the function,
+/// because the engine finds a table function also as a relation: with the
+/// name of the function, `FROM pg_get_sequence_data WHERE sequence_oid = 1`
+/// would read it without a call. PostgreSQL has no such relation.
+const SEQUENCE_DATA_MODULE: &str = "__turso_internal_pg_get_sequence_data";
+
+/// The number of columns in the result of `pg_get_sequence_data`.
+const SEQUENCE_DATA_RESULT_COLUMNS: usize = 2;
+
+impl PgGetSequenceDataTable {
+    fn new() -> Self {
+        Self
+    }
+
+    /// The columns come from the row of `pg_proc`: first the OUT arguments,
+    /// which are the result, then the IN argument as a hidden column.
+    fn schema() -> String {
+        let function = turso_pg_catalog::PgProc::by_oid(PG_GET_SEQUENCE_DATA_OID)
+            .expect("pg_proc has pg_get_sequence_data");
+        let (Some(types), Some(modes), Some(names)) = (
+            function.proallargtypes,
+            function.proargmodes,
+            function.proargnames,
+        ) else {
+            unreachable!("pg_get_sequence_data has OUT arguments");
+        };
+        let column = |index: usize| {
+            let type_name = turso_pg_catalog::PgType::by_oid(types[index])
+                .expect("pg_type has the type of each argument")
+                .typname;
+            format!("{} {type_name}", names[index])
+        };
+        let is_result = |index: &usize| modes[*index] == 'o';
+        let results: Vec<String> = (0..names.len()).filter(is_result).map(column).collect();
+        assert_eq!(results.len(), SEQUENCE_DATA_RESULT_COLUMNS);
+        let arguments = (0..names.len())
+            .filter(|index| !is_result(index))
+            .map(|index| format!("{} HIDDEN", column(index)));
+        let columns: Vec<String> = results.into_iter().chain(arguments).collect();
+        format!(
+            "CREATE TABLE {SEQUENCE_DATA_MODULE} ({})",
+            columns.join(", ")
+        )
+    }
+}
+
+impl VirtualTable for PgGetSequenceDataTable {
+    type Cursor = PgGetSequenceDataCursor;
+
+    fn open(&self, conn: Arc<Connection>) -> Result<Self::Cursor> {
+        Ok(PgGetSequenceDataCursor {
+            conn,
+            statement: None,
+            row: [Value::Null, Value::Null],
+        })
+    }
+
+    fn best_index(
+        &self,
+        constraints: &[ConstraintInfo],
+        _order_by: &[OrderByInfo],
+    ) -> Result<IndexInfo, ResultCode> {
+        use turso_ext::{ConstraintOp, ConstraintUsage};
+
+        let constraint_usages = constraints
+            .iter()
+            .map(|constraint| {
+                let is_argument = constraint.usable
+                    && constraint.op == ConstraintOp::Eq
+                    && constraint.column_index as usize == SEQUENCE_DATA_RESULT_COLUMNS;
+                ConstraintUsage {
+                    argv_index: is_argument.then_some(1),
+                    omit: is_argument,
+                }
+            })
+            .collect();
+        Ok(IndexInfo {
+            idx_num: 0,
+            idx_str: None,
+            order_by_consumed: false,
+            estimated_cost: 1.0,
+            estimated_rows: 1,
+            constraint_usages,
+        })
+    }
+}
+
+struct PgGetSequenceDataCursor {
+    conn: Arc<Connection>,
+    /// The statement that reads the sequence, while it waits for I/O.
+    statement: Option<Statement>,
+    row: [Value; 2],
+}
+
+impl PgGetSequenceDataCursor {
+    /// The statement that reads the state of the sequence that `argument`
+    /// names. None when `argument` names no sequence that the role may read.
+    fn sequence_statement(&self, argument: &Value) -> Result<Option<Statement>> {
+        let Some(oid) = argument.as_int() else {
+            return Ok(None);
+        };
+        let schema = self.conn.current_schema();
+        let Some(class) = crate::classes::class_catalog(&schema)
+            .and_then(|catalog| catalog.get_by_oid(oid))
+            .filter(|class| class.relkind == RelationKind::Sequence)
+        else {
+            return Ok(None);
+        };
+        let may_select = self.conn.current_role_is_superuser()
+            || crate::classes::role_has_relation_privilege(
+                &schema,
+                class.relnamespace,
+                class.relname.as_str(),
+                self.conn.current_role(),
+                ast::Privilege::Select,
+            );
+        if !may_select {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT last_value, is_called FROM {}.{}",
+            quote_identifier(schema_name_of(&schema, class.relnamespace)),
+            quote_identifier(class.relname.as_str())
+        );
+        self.conn.prepare_internal(&sql).map(Some)
+    }
+}
+
+impl VirtualTableCursor for PgGetSequenceDataCursor {
+    fn next(&mut self) -> turso_core::types::IOResultOr<bool> {
+        Ok(IOResult::Done(false))
+    }
+
+    fn rowid(&self) -> i64 {
+        0
+    }
+
+    fn column(&mut self, column: usize) -> turso_core::types::IOResultOr<Value> {
+        Ok(IOResult::Done(
+            self.row.get(column).cloned().unwrap_or(Value::Null),
+        ))
+    }
+
+    fn filter(
+        &mut self,
+        args: &[Value],
+        _idx_str: Option<&str>,
+        _idx_num: i32,
+    ) -> turso_core::types::IOResultOr<bool> {
+        // A call always has the argument. Without it, the statement names
+        // the table function as a relation, and PostgreSQL has no such
+        // relation.
+        let Some(argument) = args.first() else {
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_TABLE,
+                "relation \"pg_get_sequence_data\" does not exist",
+                None,
+            )
+            .into());
+        };
+        // The engine calls filter again with the same arguments after the
+        // statement waited for I/O.
+        if self.statement.is_none() {
+            self.row = [Value::Null, Value::Null];
+            self.statement = self.sequence_statement(argument)?;
+        }
+        if let Some(statement) = &mut self.statement {
+            let cells = &mut self.row;
+            let result = statement.run_with_row_callback_nonblock(|row| {
+                *cells = [row.get_value(0).clone(), row.get_value(1).clone()];
+                Ok(())
+            });
+            match result {
+                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+                Ok(IOResult::Done(())) => self.statement = None,
+                Err(error) => {
+                    self.statement = None;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(IOResult::Done(true))
     }
 }
 

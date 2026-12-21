@@ -801,7 +801,7 @@ mod tests {
         let (key, _) = create_test_pair("{\"test\": \"value\"}");
         let result = cache_cell.with_jsonb(
             &key,
-            |_, _| Err(crate::LimboError::ParseError("malformed JSON".to_string())),
+            |_, _| Err(crate::LimboError::MalformedJson),
             |_| Ok(()),
         );
         assert!(result.is_err());

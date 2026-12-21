@@ -173,6 +173,11 @@ pub(crate) fn rewrite_correlated_subqueries(
     resolver: &Resolver<'_>,
     mode: UnnestMode<'_>,
 ) -> Result<bool> {
+    if resolver.typing.has_typer() {
+        // FIXME(pg-opfamily): the rewrite reads only SQLite comparisons. A typed column equality
+        // needs an operator family lookup, and no hook returns one yet.
+        return Ok(false);
+    }
     if plan.table_references.has_right_or_full_join() {
         // SQLite keeps correlated subqueries inside the shared join body. A
         // later semi-join cannot take part in the unmatched-right scan.
@@ -979,6 +984,7 @@ fn try_rewrite_single_value_aggregate(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }

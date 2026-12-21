@@ -73,6 +73,15 @@ pub(crate) enum SqlText {
 /// Such a statement is a top-level statement like a root statement, so it
 /// runs in its own read transaction, but its names are looked up like in a
 /// helper statement: in every database, whatever the search path says.
+///
+/// A statement in normal mode makes its registers and cursor slots in
+/// `Statement::prepare_step`, which its first step goes through. Only a
+/// [`StatementOrigin::Subprogram`] makes them at the prepare, because its
+/// steps go through `Statement::step_subprogram` and not `prepare_step`.
+/// `Statement::new_with_origin` names each origin, so a new origin does not
+/// compile before it chooses. An origin whose steps do not go through
+/// `prepare_step` must make them at the prepare: else its first step panics
+/// on an index out of the registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatementOrigin {
     Root,
@@ -189,7 +198,7 @@ pub struct ColumnTypeInfo {
     pub kind: ColumnTypeKind,
     /// The type that the dialect assigned to the column, such as a pg_type
     /// oid and type modifier. `None` when the dialect assigned none.
-    pub(crate) dialect_type: Option<crate::ast::DialectType>,
+    pub dialect_type: Option<crate::ast::DialectType>,
 }
 
 /// Classification of a result column's declared type.
@@ -347,7 +356,22 @@ impl Statement {
         nested_guard_active: bool,
     ) -> Result<Self> {
         let (max_registers, cursor_count) = match query_mode {
-            QueryMode::Normal => (program.max_registers, program.cursor_ref.len()),
+            // This match names each origin, so that a new origin does not
+            // compile before it chooses where it makes its registers.
+            QueryMode::Normal => match origin {
+                // The steps of a subprogram do not go through `prepare_step`,
+                // and a subprogram runs when it is made, so it makes its
+                // registers and cursor slots here.
+                StatementOrigin::Subprogram => (program.max_registers, program.cursor_ref.len()),
+                // The first step of these statements goes through
+                // `prepare_step`, which makes the registers and the cursor
+                // slots, so that a statement that is prepared and not run, as
+                // in a cache of statements, does not keep them.
+                StatementOrigin::Root
+                | StatementOrigin::InternalHelper
+                | StatementOrigin::EngineMetadataRead
+                | StatementOrigin::EngineSchemaWrite => (0, 0),
+            },
             QueryMode::Explain => (EXPLAIN_COLUMNS.len(), 0),
             QueryMode::ExplainQueryPlan {
                 format: EqpFormat::Text,
@@ -744,6 +768,19 @@ impl Statement {
                     return Err(err);
                 }
             }
+        }
+        // A statement in normal mode makes its registers and cursor slots at
+        // its first step (see `new_with_origin`). The first step of each
+        // statement gets here, because the statement does not count as an
+        // active root before it, also when its state is not `Init`: an
+        // interrupt before the first step sets it to `Interrupted`. The steps
+        // in the middle of a run of a root statement do not get here, so they
+        // do not pay for this check.
+        if self.query_mode == QueryMode::Normal {
+            self.state.make_registers_and_cursors(
+                self.program.max_registers,
+                self.program.cursor_ref.len(),
+            );
         }
 
         self.arm_query_timeout_if_needed();
@@ -1560,15 +1597,15 @@ impl Statement {
     /// returned struct is `#[non_exhaustive]` so additional metadata can be
     /// added over time without breaking callers.
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
-        if !self.connection.experimental_custom_types_enabled() {
+        let Some(types) = &self.program.result_column_types else {
             return Err(LimboError::ParseError(
                 "get_column_type_info is not supported in SQLite mode".to_string(),
             ));
-        }
+        };
         if self.query_mode != QueryMode::Normal {
             return Ok(None);
         }
-        Ok(self.program.result_column_types.get(idx).cloned().flatten())
+        Ok(types.get(idx).cloned().flatten())
     }
 
     /// Returns the type affinity name of a result column (e.g., "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC").

@@ -1,0 +1,46 @@
+# Shared matcher: a test of "does this statement (or this dialect) have a
+# typer". The rules of scripts/lint/rules/no-typing-mode-test.yml use it.
+#
+# A statement shows its typer through TyperHandle::has_typer. A dialect shows its
+# typer as an Option (Dialect::typer), so each way to ask an Option whether
+# it has a value is a test: a method such as `is_some` or `map`, a pattern
+# (`if let`, `let .. else`, `match`, `matches!`) and the `?` operator.
+# `expect` is not a test: it is the assertion of code that holds a typed node
+# or a typed column.
+id: typing-mode-test
+language: rust
+rule:
+  any:
+    - pattern: $X.has_typer()
+    - kind: call_expression
+      has:
+        field: function
+        kind: field_expression
+        all:
+          - has:
+              field: field
+              regex: ^(is_some|is_none|is_some_and|is_none_or|map|map_or|map_or_else|and_then|and|or|or_else|xor|filter|zip|unwrap_or|unwrap_or_else|unwrap_or_default|ok_or|ok_or_else|iter|into_iter|inspect)$
+          - has:
+              field: value
+              matches: typer-option
+    - kind: let_condition
+      has:
+        field: value
+        matches: typer-option
+    - kind: let_declaration
+      all:
+        - has:
+            field: alternative
+            kind: block
+        - has:
+            field: value
+            matches: typer-option
+    - kind: match_expression
+      has:
+        field: value
+        matches: typer-option
+    - kind: try_expression
+      has:
+        matches: typer-option
+    - kind: macro_invocation
+      regex: ^matches!\s*\(\s*&?([\w.()]+\.)?typer(_if_any\(\)|\([^()]*(\([^()]*\))?[^()]*\))?\s*,

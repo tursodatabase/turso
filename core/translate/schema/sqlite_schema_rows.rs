@@ -1176,7 +1176,10 @@ fn emit_delete_type_row(
     let schema = ctx.resolver.schema();
     let types_table = schema
         .get_btree_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME)
-        .ok_or_else(|| crate::LimboError::ParseError(format!("no such type: {}", ty.name)))?;
+        .ok_or_else(|| crate::LimboError::UndefinedObject {
+            kind: "type",
+            name: ty.name.to_string(),
+        })?;
     let types_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(types_table.clone()));
     program.emit_insn(Insn::OpenWrite {
         cursor_id: types_cursor_id,
@@ -1346,6 +1349,7 @@ fn emit_create_internal_table(
             primary_key.conflict_clause,
             &primary_key.columns,
             primary_key.constraint_name.clone(),
+            resolver.catalog.dialect.typer(Some(resolver.schema())),
         )?;
         indexes.push((Arc::new(index), RegisterOrLiteral::Register(index_root_reg)));
     }

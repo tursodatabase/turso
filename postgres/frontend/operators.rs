@@ -137,6 +137,7 @@ fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorCho
         as_oid = Checked {
             oid: OID,
             cast_to: ast::Type {
+                namespace: None,
                 name: "oid".to_string(),
                 size: None,
                 array_dimensions: 0,
@@ -258,6 +259,7 @@ fn enum_concatenation(operands: &[OperandType]) -> Option<OperatorChoice> {
         _ => return None,
     };
     let text = ast::Type {
+        namespace: None,
         name: "text".to_string(),
         size: None,
         array_dimensions: 0,
@@ -289,6 +291,7 @@ pub(crate) fn choose_ilike(operands: &[OperandType]) -> Result<FunctionChoice> {
 
 fn text_type() -> ast::Type {
     ast::Type {
+        namespace: None,
         name: "text".to_string(),
         size: None,
         array_dimensions: 0,
@@ -335,6 +338,7 @@ fn choose_like(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
         function: Some(OperatorFunction {
             name: if op == "~~*" { "~~*" } else { "textlike" }.to_string(),
             result: ast::Type {
+                namespace: None,
                 name: "boolean".to_string(),
                 size: None,
                 array_dimensions: 0,
@@ -385,17 +389,20 @@ fn jsonb_delete_choice(right: &OperandType) -> Result<OperatorChoice> {
         .find(|row| row.name == "-" && row.left == JSONB && row.right == right_oid)
         .expect("OPERATORS has the rows of jsonb - x");
     let jsonb = ast::Type {
+        namespace: None,
         name: "jsonb".to_string(),
         size: None,
         array_dimensions: 0,
     };
     let right_type = match right_oid {
         TEXT_ARRAY => ast::Type {
+            namespace: None,
             name: "text".to_string(),
             size: None,
             array_dimensions: 1,
         },
         oid => ast::Type {
+            namespace: None,
             name: pg_type_name(oid)
                 .expect("a row names types of pg_type")
                 .to_string(),
@@ -523,6 +530,7 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
         return Some(Err(undefined_operator_of(op, &names)));
     }
     let text = ast::Type {
+        namespace: None,
         name: "text".to_string(),
         size: None,
         array_dimensions: 0,
@@ -579,6 +587,7 @@ fn date_and_timestamp_comparison(op: &str, types: &[Option<Checked>]) -> Option<
         TIMESTAMP
     };
     let common_type = ast::Type {
+        namespace: None,
         name: pg_type_name(common)
             .expect("a row names types of pg_type")
             .to_string(),
@@ -696,6 +705,7 @@ fn network_operator_choice(op: &str, types: &[Option<Checked>]) -> Result<Operat
         return Err(undefined_operator_of(op, &names));
     };
     let named = |name: &str| ast::Type {
+        namespace: None,
         name: name.to_string(),
         size: None,
         array_dimensions: 0,
@@ -745,11 +755,13 @@ const NETWORK_OPERATOR_FUNCTIONS: [(i64, &str, &str); 12] = [
 /// The choice of the row `row` of bytea: both operands are read as bytea.
 fn bytea_row_choice(row: &Operator) -> OperatorChoice {
     let bytea = ast::Type {
+        namespace: None,
         name: "bytea".to_string(),
         size: None,
         array_dimensions: 0,
     };
     let boolean = ast::Type {
+        namespace: None,
         name: "boolean".to_string(),
         size: None,
         array_dimensions: 0,
@@ -814,6 +826,7 @@ fn prefix_implicit_cast_choice(op: &str, operand: &Checked) -> Option<OperatorCh
 /// The type of `oid` as a type of the operands of a choice.
 fn row_type(oid: i64) -> ast::Type {
     ast::Type {
+        namespace: None,
         name: pg_type_name(oid)
             .expect("a row names types of pg_type")
             .to_string(),
@@ -894,6 +907,7 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Result<Option<Op
     }
     let wanted = |oid: i64, array: Option<ast::Type>| {
         array.unwrap_or_else(|| ast::Type {
+            namespace: None,
             name: if oid == ANYNONARRAY {
                 "text"
             } else {
@@ -1187,6 +1201,7 @@ where
     Some(OperatorFunction {
         name,
         result: ast::Type {
+            namespace: None,
             name: result,
             size: None,
             array_dimensions: 0,
@@ -1273,6 +1288,7 @@ pub(crate) fn choose_list_operator(
         as_inet = Checked {
             oid: INET,
             cast_to: ast::Type {
+                namespace: None,
                 name: "inet".to_string(),
                 size: None,
                 array_dimensions: 0,
@@ -1730,6 +1746,7 @@ fn checked_engine_type(ty: EngineType, array_dimensions: u32) -> Option<Checked>
     Some(Checked {
         oid,
         cast_to: ast::Type {
+            namespace: None,
             name: cast_to.to_string(),
             size: None,
             array_dimensions,
@@ -2493,6 +2510,7 @@ mod tests {
 
     fn registered(name: &str) -> OperandType {
         OperandType::Registered(ast::Type {
+            namespace: None,
             name: name.to_string(),
             size: None,
             array_dimensions: 0,

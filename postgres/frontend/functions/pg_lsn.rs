@@ -23,6 +23,7 @@ use crate::functions::datum;
 use crate::functions::error::{
     ereport, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_TEXT_REPRESENTATION,
 };
+use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::pqformat::pq_copymsgbytes;
 use crate::functions::pseudotypes::same_call;
 use crate::functions::{ports, set_ports, Port, SetPort};
@@ -63,7 +64,6 @@ fn lsn(value: u64) -> Value {
 // The pg_proc rows of the functions of other files that the C code calls.
 const F_HASHINT8EXTENDED: Oid = 442;
 const F_HASHINT8: Oid = 949;
-const F_NUMERIC_IN: Oid = 1701;
 const F_NUMERIC_OUT: Oid = 1702;
 const F_NUMERIC_ADD: Oid = 1724;
 const F_NUMERIC_SUB: Oid = 1725;

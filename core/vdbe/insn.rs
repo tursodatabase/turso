@@ -569,7 +569,10 @@ pub struct ConstraintInfo {
     /// names of the columns of the row are not kept: only the translation
     /// reads them, see `emit_constraint_values_output`.
     pub(crate) row_values: bool,
-    pub(crate) foreign_key: Option<crate::ForeignKeyViolation>,
+    /// The side of the foreign key, for a foreign key constraint. It is
+    /// boxed, because few constraints are foreign keys, and inline it makes
+    /// each constraint 48 bytes larger.
+    pub(crate) foreign_key: Option<Box<crate::ForeignKeyViolation>>,
 }
 
 impl ConstraintInfo {
@@ -661,7 +664,9 @@ impl ConstraintInfo {
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
-            foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
+            foreign_key: Some(Box::new(crate::ForeignKeyViolation::MissingParent {
+                parent_table,
+            })),
         }
     }
 }
@@ -2666,6 +2671,45 @@ pub enum Insn {
         version: crate::CdcVersion,
         cdc_mode: String,
     },
+
+    /// Calls typed dialect code on the registers from `start_reg`, one for each argument, and
+    /// writes the result to `dest`. A strict call with a NULL argument writes NULL without calling
+    /// the code.
+    DialectCall {
+        call: Arc<crate::dialect::DialectCall>,
+        start_reg: usize,
+        dest: usize,
+    },
+
+    /// Starts a loop over the elements of the non-NULL array in `array_reg`, using the dialect's
+    /// code. `loop_reg` names the loop.
+    DialectArrayOpen {
+        array: Arc<crate::dialect::DialectArray>,
+        array_reg: usize,
+        loop_reg: usize,
+    },
+
+    /// Writes the next element of loop `loop_reg` to `dest`, or jumps to `target_pc_when_done`.
+    DialectArrayNext {
+        loop_reg: usize,
+        dest: usize,
+        target_pc_when_done: BranchOffset,
+    },
+
+    /// Adds `value_reg` as the next element of the array that loop `loop_reg` builds.
+    DialectArrayPush {
+        loop_reg: usize,
+        value_reg: usize,
+    },
+
+    /// Ends loop `loop_reg`. The dialect's code builds an array from the added elements, with the
+    /// dimensions of the array in `source_reg`, and writes it to `dest`.
+    DialectArrayClose {
+        array: Arc<crate::dialect::DialectArray>,
+        loop_reg: usize,
+        source_reg: usize,
+        dest: usize,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2924,6 +2968,11 @@ impl InsnVariants {
             InsnVariants::VacuumInto => execute::op_vacuum_into,
             InsnVariants::Vacuum => execute::op_vacuum,
             InsnVariants::InitCdcVersion => execute::op_init_cdc_version,
+            InsnVariants::DialectCall => execute::op_dialect_call,
+            InsnVariants::DialectArrayOpen => execute::op_dialect_array_open,
+            InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
+            InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
+            InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
         }
     }
 }

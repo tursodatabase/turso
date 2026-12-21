@@ -95,7 +95,8 @@ The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
 `pg_namespace`, `pg_attribute`, `pg_type` (the built-in types that tursopg supports, with the values of PostgreSQL 18, the array of each, and the enum and domain types of the schema; a type without a row is not supported),
 `pg_enum`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_tables`, `pg_sequence`, `pg_sequences`,
 `pg_database`, `pg_authid` (the roles of PostgreSQL 18 itself and the roles from `CREATE ROLE`, with the columns of PostgreSQL 18; only a superuser reads it), `pg_roles` (the roles of `pg_authid`, with the columns of PostgreSQL 18 in its order; `rolpassword` is `********` and `rolconfig` is NULL), `pg_auth_members` (memberships from `GRANT role TO role`), `pg_proc`, `pg_am`,
-`pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info`. Present but
+`pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info` and
+`pg_get_sequence_data` (only as a function in FROM). Present but
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).

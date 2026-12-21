@@ -67,6 +67,13 @@ pub(crate) fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             within_group,
             ..
         } => function_type(name, args, within_group, typer),
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            unreachable!("only a typed dialect has typed or unresolved nodes")
+        }
+        ast::Expr::SubqueryResult {
+            query_type: ast::SubqueryType::Array { .. },
+            ..
+        } => unreachable!("only a typed dialect plans an ARRAY sublink"),
         ast::Expr::AggregateOfEnclosingQuery { call, .. } => typer.type_of(call),
         ast::Expr::SubqueryResult {
             subquery_id,
@@ -784,20 +791,3 @@ fn lacks_exact_numbers(ty: &ExprType) -> bool {
 fn stored_type(type_def: &TypeDef) -> ExprType {
     ExprType::Builtin(type_def.stored_type())
 }
-
-#[allow(
-    dead_code,
-    reason = "the ports of PostgreSQL's functions have no caller until a later pull request of the stack wires them into the frontend"
-)]
-mod builtins;
-#[allow(
-    dead_code,
-    reason = "the ports of PostgreSQL's functions have no caller until a later pull request of the stack wires them into the frontend"
-)]
-mod catalog;
-
-pub(crate) use builtins::Builtins;
-pub(crate) use catalog::AggregateRow;
-pub(crate) use catalog::Catalog;
-pub(crate) use catalog::ProcRow;
-pub(crate) use catalog::TypeRow;

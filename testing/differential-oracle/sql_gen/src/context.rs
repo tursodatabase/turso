@@ -155,6 +155,9 @@ pub struct Context {
     /// Counter for generating unique table aliases (t0, t1, t2, ...).
     alias_counter: usize,
     generated_correlated_subquery: bool,
+    /// A subquery expression (scalar, EXISTS or IN) was generated since the
+    /// last `take_generated_expression_subquery`.
+    generated_expression_subquery: bool,
     transaction: TransactionState,
     /// The most recent literals that INSERT values and UPDATE SET clauses
     /// wrote to each column, keyed by table name and column name, newest
@@ -195,6 +198,7 @@ impl Context {
             table_scope: Vec::new(),
             alias_counter: 0,
             generated_correlated_subquery: false,
+            generated_expression_subquery: false,
             trigger_insert_targets: HashSet::new(),
             transaction: TransactionState::default(),
             stored_literals: HashMap::new(),
@@ -390,6 +394,14 @@ impl Context {
 
     pub fn take_generated_correlated_subquery(&mut self) -> bool {
         std::mem::take(&mut self.generated_correlated_subquery)
+    }
+
+    pub(crate) fn record_expression_subquery(&mut self) {
+        self.generated_expression_subquery = true;
+    }
+
+    pub fn take_generated_expression_subquery(&mut self) -> bool {
+        std::mem::take(&mut self.generated_expression_subquery)
     }
 
     pub(crate) fn transaction(&self) -> &TransactionState {
