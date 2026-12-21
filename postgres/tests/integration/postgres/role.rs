@@ -1120,7 +1120,7 @@ fn database_without_the_membership_table_has_no_memberships_after_its_schema_is_
     assert_eq!(role_names(&conn), vec!["postgres", "readers", "alice"]);
 }
 
-/// A database can have a classes table and no roles table. Then it has no
+/// A database can have a stored pg_class and no roles table. Then it has no
 /// roles to load, and its tables still load.
 #[test]
 fn database_without_the_roles_table_opens_read_only_without_roles() {
