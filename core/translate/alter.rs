@@ -1293,6 +1293,7 @@ pub(super) fn translate_alter_table(
                     namespace: namespace.id,
                     name: &normalize_ident(resolver.schema().ident_rules(), table_name),
                     table: &btree,
+                    definition: &col_def,
                     statement: input,
                 }),
             )?;

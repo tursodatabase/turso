@@ -95,9 +95,10 @@ fn functions_are_stored_in_the_database_file() {
     .unwrap();
     conn.execute("INSERT INTO t VALUES (7)").unwrap();
     let oid = query(&conn, "SELECT oid FROM pg_proc WHERE proname = 'label'");
-    // The schema, the table, the index of its primary key and the
-    // constraint of that index took the first four oids.
-    assert_eq!(oid, [[Value::from_i64(16388)]]);
+    // The schema, the table, the NOT NULL constraint of its column, the
+    // index of its primary key and the constraint of that index took the
+    // first five oids.
+    assert_eq!(oid, [[Value::from_i64(16389)]]);
     drop(conn);
 
     let db = db.reopen();
@@ -114,7 +115,7 @@ fn functions_are_stored_in_the_database_file() {
     conn.execute("CREATE TABLE u (id int)").unwrap();
     assert_eq!(
         query(&conn, "SELECT oid FROM pg_class WHERE relname = 'u'"),
-        [[Value::from_i64(16389)]]
+        [[Value::from_i64(16390)]]
     );
 }
 

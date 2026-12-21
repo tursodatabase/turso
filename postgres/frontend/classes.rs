@@ -1287,12 +1287,15 @@ impl Catalog for PostgresCatalog {
                 let class = class_catalog(ctx.schema)
                     .and_then(|classes| classes.get_by_name(column.namespace, column.name));
                 if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    // PostgreSQL stores the default before it makes the
+                    // NOT NULL constraint.
                     crate::attrdefs::emit_added_column_default(
                         program,
                         ctx,
                         class.oid,
                         column.table,
                     )?;
+                    crate::constraints::emit_added_column_not_null(program, ctx, column, class)?;
                 }
             }
             // The statement drops the sequences that the column owns
@@ -1412,7 +1415,7 @@ impl Catalog for PostgresCatalog {
 /// constraint before this check. This check also runs when the connection
 /// prepares the statement again from its text, without the checks of the
 /// session.
-fn refuse_constraint_name_of_table(
+pub(crate) fn refuse_constraint_name_of_table(
     ctx: &CmdContext<'_>,
     namespace: NamespaceId,
     table: &BTreeTable,
@@ -1599,6 +1602,16 @@ fn emit_new_table_rows(
     } else {
         crate::catalog::ConstraintNames::default()
     };
+    // PostgreSQL makes the CHECK constraints, then the NOT NULL constraints,
+    // then each index with its constraint, then the foreign keys.
+    crate::constraints::emit_new_table_checks(program, rows.ctx, table, table_oid_reg)?;
+    let not_null_names = crate::constraints::emit_new_table_not_nulls(
+        program,
+        rows.ctx,
+        table,
+        table_oid_reg,
+        &constraint_names,
+    )?;
     // The name of each PRIMARY KEY and UNIQUE constraint, with its index
     // and the register of the oid of the index.
     let mut constraint_keys = Vec::new();
@@ -1607,8 +1620,14 @@ fn emit_new_table_rows(
                          engine_name: Option<&str>,
                          index: NewIndex|
      -> turso_core::Result<()> {
-        let name =
-            constraint_index_name(rows.schema, &constraint_names, table, key, &chosen_names)?;
+        let name = constraint_index_name(
+            rows.schema,
+            &constraint_names,
+            table,
+            key,
+            &chosen_names,
+            &not_null_names,
+        )?;
         chosen_names.push(name.clone());
         let index_oid_reg = rows
             .new_relation(
@@ -1677,7 +1696,6 @@ fn emit_new_table_rows(
     // So the primary key index has the lowest oid and gets its name first.
     // A foreign key uses the index with the lowest oid that matches.
     keys.sort_by_key(|(key, _, _)| !matches!(key, ConstraintKey::PrimaryKey));
-    crate::constraints::emit_new_table_checks(program, rows.ctx, table, table_oid_reg)?;
     for (key, engine_name, index) in keys {
         new_index(program, key, engine_name, index)?;
     }
@@ -1687,6 +1705,7 @@ fn emit_new_table_rows(
         table,
         table_oid_reg,
         &constraint_keys,
+        &not_null_names,
     )
 }
 
@@ -1774,6 +1793,7 @@ fn constraint_index_name(
     table: &CreateTable<'_>,
     key: ConstraintKey<'_>,
     chosen_names: &[String],
+    not_null_names: &[String],
 ) -> turso_core::Result<String> {
     use turso_pg_parser::translator::available_object_name;
 
@@ -1806,15 +1826,17 @@ fn constraint_index_name(
             || class_catalog(schema)
                 .is_some_and(|catalog| catalog.name_is_taken(table.namespace, name))
     };
-    // PostgreSQL adds the CHECK constraints of a new table first, then the
-    // keys, then the foreign keys. So a default key name avoids the name of a
-    // CHECK constraint of the statement. A key name that the statement wrote
-    // fails on such a CHECK name, and a foreign key fails on the name of a key.
+    // PostgreSQL adds the CHECK and NOT NULL constraints of a new table
+    // first, then the keys, then the foreign keys. So a default key name
+    // avoids the name of a CHECK or NOT NULL constraint of the statement. A
+    // key name that the statement wrote fails on such a name, and a foreign
+    // key fails on the name of a key.
     let is_check = |name: &str| {
         table
             .table
             .own_check_constraints()
             .any(|check| check.name.as_deref() == Some(name))
+            || not_null_names.iter().any(|not_null| not_null == name)
     };
     let is_foreign_key = |name: &str| {
         let foreign_keys = &table.table.foreign_keys;

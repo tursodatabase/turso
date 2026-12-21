@@ -4512,7 +4512,10 @@ fn test_postgres_catalog_conkey_any_matches_the_columns_of_the_constraint(db: Te
         .unwrap();
 
     let mut stmt = conn
-        .prepare("SELECT count(*) FROM pg_constraint WHERE conrelid = 'pkt'::regclass")
+        .prepare(
+            "SELECT count(*) FROM pg_constraint \
+             WHERE conrelid = 'pkt'::regclass AND contype = 'p'",
+        )
         .unwrap();
     let rows = stmt.run_collect_rows().unwrap();
     assert_eq!(
@@ -4526,8 +4529,8 @@ fn test_postgres_catalog_conkey_any_matches_the_columns_of_the_constraint(db: Te
     let mut stmt = conn
         .prepare(
             "SELECT a.attname FROM pg_attribute a, pg_constraint c \
-             WHERE c.conrelid = 'pkt'::regclass AND a.attrelid = c.conrelid \
-             AND a.attnum = ANY(c.conkey) ORDER BY a.attnum",
+             WHERE c.conrelid = 'pkt'::regclass AND c.contype = 'p' \
+             AND a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) ORDER BY a.attnum",
         )
         .unwrap();
     let rows = stmt.run_collect_rows().unwrap();

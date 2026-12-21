@@ -541,15 +541,11 @@ expect {
 
 # E-35: pg_constraint rows for non-public schema
 @setup schema_api_api_items_id
-@compat-gap "syntax:catalog"
 test pg-constraint-rows-for-non-public-schema {
     SELECT conname, contype FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = 'api';
 }
 expect {
     items_id_not_null|n
-    items_pkey|p
-}
-expect @tursopg {
     items_pkey|p
 }
 
