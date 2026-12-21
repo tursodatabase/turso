@@ -3659,6 +3659,23 @@ expect {
     {=r/postgres}
 }
 
+# pg_default_acl has a stored table, so its columns have the types of
+# PostgreSQL and are NOT NULL.
+test pg-default-acl-has-the-column-types-of-postgresql {
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_default_acl'::regclass
+      AND a.attname IN ('oid', 'defaclrole', 'defaclnamespace', 'defaclobjtype')
+    ORDER BY a.attnum;
+    SELECT oid, defaclrole, defaclnamespace, defaclobjtype, defaclacl FROM pg_default_acl;
+}
+expect {
+    oid|oid|t
+    defaclrole|oid|t
+    defaclnamespace|oid|t
+    defaclobjtype|"char"|t
+}
+
 # A "char" column of a catalog that has a stored table compares with a
 # string literal, and prints as its character.
 test stored-catalog-char-column-compares-with-a-literal {

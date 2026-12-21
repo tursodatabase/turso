@@ -138,6 +138,9 @@ catalog. `paracl` has the type `text`, where PostgreSQL has `aclitem[]`.
 `pg_subscription` has the columns of PostgreSQL 18, except that `subskiplsn`
 is `text`, and a row in `pg_class`. It is always empty: subscriptions are not
 supported, and no statement writes the catalog.
+`pg_default_acl` has the columns and the indexes of PostgreSQL 18 and a row in
+`pg_class`. It has no rows, because ALTER DEFAULT PRIVILEGES is not supported.
+`defaclacl` has the type `text`, where PostgreSQL has `aclitem[]`.
 `pg_index` is a stored table with one row for each index. It also shows the
 rows of the indexes of PostgreSQL's system catalogs, which come from the
 running binary. `indkey` and `indoption` hold the columns of the index and

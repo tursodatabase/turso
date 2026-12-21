@@ -60,9 +60,9 @@ use turso_ext::{
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy,
-    PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgSubscription, PgType,
-    RowObject, RowSink,
+    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace,
+    PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence,
+    PgSubscription, PgType, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -88,7 +88,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 18]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 19]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -189,6 +189,23 @@ static CATALOG_TABLES: LazyLock<[Catalog; 18]> = LazyLock::new(|| {
         // has no pg_lsn type. PostgreSQL has pg_lsn. A row of pg_type for
         // pg_lsn would replace it.
         Catalog::of::<PgSubscription>(),
+        // No statement writes it yet. ALTER DEFAULT PRIVILEGES is not
+        // supported, so the catalog has no rows.
+        // FIXME(pg-catalog): regnamespace and regrole have no
+        // registered type, so a value of one is numeric, and a comparison
+        // of it with an oid column, such as
+        // `defaclnamespace = 'public'::regnamespace`, finds no operator. Registered
+        // types for them, which take the operators of oid through their
+        // rows of pg_cast as regclass does, replace this.
+        // FIXME(pg-catalog): The hidden column tableoid of the overlay has
+        // the type oid but the operator rows do not check it, so core
+        // compares it and refuses an integer: `tableoid = 826` fails. The
+        // implicit casts of pg_cast from int4 and int8 to oid, applied to
+        // each operand of a comparison, replace this.
+        // FIXME(pg-catalog): defaclacl has the type text, because tursopg
+        // has no aclitem type. PostgreSQL has aclitem[]. A row of pg_type
+        // for aclitem would replace it.
+        Catalog::of::<PgDefaultAcl>(),
     ]
 });
 
