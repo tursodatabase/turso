@@ -3994,3 +3994,25 @@ expect {
     evttags|text[]|f
     0
 }
+
+# pg_largeobject_metadata is a stored table with the columns of PostgreSQL.
+# The test does not read the type of lomacl: a stored catalog has text for an
+# aclitem[] column.
+test pg-largeobject-metadata-has-the-columns-of-postgres {
+    SELECT a.attname, a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_largeobject_metadata'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_largeobject_metadata'::regclass
+      AND a.attname IN ('oid', 'lomowner')
+    ORDER BY a.attnum;
+}
+expect {
+    oid|t
+    lomowner|t
+    lomacl|f
+    oid|oid
+    lomowner|oid
+}

@@ -61,9 +61,9 @@ use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex,
-    PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace,
-    PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription, PgTrigger, PgType, PgUserMapping,
-    RowObject, RowSink,
+    PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
+    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
+    PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -89,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 25]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -258,6 +258,12 @@ static CATALOG_TABLES: LazyLock<[Catalog; 25]> = LazyLock::new(|| {
         // as pg_language.lanacl, thus finds no common type. A row of
         // pg_type for aclitem would replace it.
         Catalog::of::<PgForeignDataWrapper>(),
+        // No statement writes it yet: the frontend has no large objects.
+        // FIXME(pg-catalog): lomacl has the type text, because tursopg has
+        // no aclitem type. PostgreSQL has aclitem[]. The array operators
+        // @>, <@ and && thus refuse lomacl, and its attndims is 0. A row of
+        // pg_type for aclitem would replace it.
+        Catalog::of::<PgLargeobjectMetadata>(),
     ]
 });
 

@@ -130,6 +130,9 @@ indexes of the catalogs.
 privileges that `initdb` granted on its relations, functions and schemas. The
 rows come from the running binary, as the built-in rows of `pg_description` do.
 No statement writes the catalog.
+`pg_largeobject_metadata` is a stored table with no rows, because large objects
+are not supported. `lomacl` has the type `text`, where PostgreSQL has
+`aclitem[]`, so the array operators `@>`, `<@` and `&&` do not accept it.
 `pg_parameter_acl` is a stored table with no rows: `GRANT ... ON PARAMETER`,
 which writes it in PostgreSQL, is not supported. `pg_class` lists it as a shared
 catalog. `paracl` has the type `text`, where PostgreSQL has `aclitem[]`.
