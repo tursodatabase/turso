@@ -6,7 +6,6 @@
 
 mod expanded_sql;
 mod trigger_body;
-mod typing;
 
 use std::sync::Arc;
 use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
@@ -32,7 +31,6 @@ use turso_parser::parser::Parser;
 pub use expanded_sql::expanded_sql;
 pub use trigger_body::trigger_cmd_to_stmt;
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
-pub use typing::type_of as sqlite_type_of;
 
 /// The SQLite dialect.
 pub struct SqliteDialect;
@@ -65,52 +63,12 @@ impl Dialect for SqliteDialect {
         }
         Ok(())
     }
-
-    fn foreign_key_comparison_lookup(&self) -> turso_core::dialect::ForeignKeyComparisonLookup {
-        |_, _, _| turso_core::dialect::ForeignKeyComparison::StoredValues
-    }
-
     fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
         turso_core::dialect::UnchangedChildKeyCheck::Always
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        // CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP are literals of
-        // their own in the syntax tree. SQLite has no other such keyword.
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
-    ) -> turso_core::Result<turso_core::SqlFunctionLookup> {
-        // SQLite has no functions that users define in SQL.
-        Ok(turso_core::SqlFunctionLookup::None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        // The engine knows the date and time functions, which are the only
-        // functions of SQLite that are stable in a statement.
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        typing::type_of(expr, typer)
     }
 
     fn name(&self) -> &'static str {
@@ -212,29 +170,6 @@ impl Dialect for SqliteDialect {
         call_builtin_scalar(context, func, args)
     }
 
-    fn exec_scalar_function(
-        &self,
-        _conn: &Connection,
-        name: &str,
-        _args: &[Value],
-    ) -> Result<Value> {
-        Err(LimboError::UndefinedFunction(format!(
-            "no such function: {name}"
-        )))
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        false
-    }
-
-    fn virtual_columns_have_declared_types(&self) -> bool {
-        false
-    }
-
-    fn compares_timestamp_with_timestamptz(&self) -> bool {
-        false
-    }
-
     fn qualified_column_uses_nearest_table_only(&self) -> bool {
         false
     }
@@ -244,10 +179,6 @@ impl Dialect for SqliteDialect {
     }
 
     fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        false
-    }
-
-    fn unknown_qualifier_is_missing_table(&self) -> bool {
         false
     }
 
@@ -459,10 +390,6 @@ impl Dialect for SqliteDialect {
         true
     }
 
-    fn mod_of_integers_is_integer(&self) -> bool {
-        false
-    }
-
     fn sum_counts_infinite_inputs(&self) -> bool {
         false
     }
@@ -475,14 +402,6 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn allows_qualified_columns_in_index_terms(&self) -> bool {
-        false
-    }
-
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
@@ -491,77 +410,12 @@ impl Dialect for SqliteDialect {
         true
     }
 
-    fn ctas_declares_registered_types(&self) -> bool {
-        false
-    }
-
-    fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
-        out.push_str("\"X'");
-        turso_core::dialect::push_hex_upper(out, blob);
-        out.push_str("'\"");
-    }
-
-    fn json_contains_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn choose_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice> {
-        Ok(OperatorChoice::LeftToTheEngine)
-    }
-
-    fn choose_common_type(
-        &self,
-        _construct: &str,
-        _inputs: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<ast::Type>> {
-        Ok(None)
-    }
-
     fn core_checks_check_constraint_types(&self) -> bool {
         true
     }
 
-    fn choose_function(
-        &self,
-        _name: &str,
-        _windowed: bool,
-        _args: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<FunctionChoice> {
-        Ok(FunctionChoice::LeftToTheEngine)
-    }
-
-    fn chooses_function_named(&self, _name: &str) -> bool {
-        false
-    }
-
-    fn choose_list_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>> {
-        Ok(None)
-    }
-
-    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
-        LimboError::ParseError(undefined_operator_message(op, operand_types))
-    }
-
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::Refuse
-    }
-
-    fn apply_cast(
-        &self,
-        _operand: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _target: &TypeRef,
-        _context: CastContext,
-    ) -> Result<CastDecision> {
-        Ok(CastDecision::EngineRules)
     }
 
     fn converts_values_before_not_null(&self) -> bool {
@@ -572,47 +426,6 @@ impl Dialect for SqliteDialect {
         ForeignKeyColumnCountCheck::WhenParsed
     }
 }
-/// SQLite types expressions during code generation, with no dialect types.
-impl DialectTyping for SqliteDialect {
-    fn type_expr(&self, _expr: &mut ast::Expr, _context: &dyn ast::TypingContext) -> Result<()> {
-        Ok(())
-    }
-
-    fn function(&self, _function: ast::FunctionId) -> turso_core::dialect::FunctionInfo {
-        unreachable!("SqliteDialect writes no typed calls")
-    }
-
-    // SQLite has no dialect types, so the engine's rules type every part.
-    fn untyped(&self, _part: turso_core::dialect::Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, _name: &str) -> Option<ast::DialectType> {
-        None
-    }
-
-    /// Only the exact name INTEGER: existing databases depend on it.
-    fn can_be_rowid_alias(&self, ty: &ast::Type) -> bool {
-        !ty.is_array()
-            && (ty.name.eq_ignore_ascii_case("INTEGER")
-                || ty.name.eq_ignore_ascii_case("[INTEGER]"))
-    }
-
-    fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
-        unreachable!("SqliteDialect assigns no dialect types")
-    }
-
-    fn coerce(
-        &self,
-        _expr: &ast::Expr,
-        _from: ast::DialectType,
-        _to: ast::DialectType,
-        _context: turso_core::dialect::CastContext,
-        _engine: &dyn ast::TypingContext,
-    ) -> Option<ast::Expr> {
-        unreachable!("SqliteDialect assigns no dialect types")
-    }
-}
 
 /// SQLite accepts each of these statements.
 impl DialectChecks for SqliteDialect {
@@ -621,37 +434,6 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_capture_data_changes(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_type(
-        &self,
-        _column: &str,
-        _type_def: &TypeDef,
-        _array_dimensions: u32,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_domain_base_type(&self, _type_def: &TypeDef) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_ctas_column_type(&self, _column: &str, _type_name: Option<&str>) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-        _cast_target: &TypeRef,
-    ) -> Result<()> {
         Ok(())
     }
 

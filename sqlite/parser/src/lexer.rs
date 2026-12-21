@@ -159,7 +159,6 @@ keywords! {
     b"TO" => TokenType::TK_TO,
     b"TRANSACTION" => TokenType::TK_TRANSACTION,
     b"TRIGGER" => TokenType::TK_TRIGGER,
-    b"TYPE" => TokenType::TK_TYPE,
     b"UNBOUNDED" => TokenType::TK_UNBOUNDED,
     b"UNION" => TokenType::TK_UNION,
     b"UNIQUE" => TokenType::TK_UNIQUE,
@@ -285,22 +284,6 @@ impl<'a> Iterator for Lexer<'a> {
                         &self.input[start..self.offset],
                         TokenType::TK_ILLEGAL,
                     )))
-                }
-                b':' => {
-                    // `:name` is a named parameter, and so is `:::name` (the
-                    // name may start with a "::" pair, as in SQLite). Any other
-                    // `:` — before a digit, a space, `]`, a lone `:` — is a
-                    // standalone colon, which the slice syntax `a[1:2]` needs.
-                    // SQLite has no slices and reads `:2` as a parameter; that
-                    // is the one place we deviate from its tokenizer.
-                    match (
-                        self.input.get(self.offset + 1),
-                        self.input.get(self.offset + 2),
-                    ) {
-                        (Some(&b), _) if is_identifier_start(b) => Some(self.mark(|l| l.eat_var())),
-                        (Some(&b':'), Some(&b':')) => Some(self.mark(|l| l.eat_var())),
-                        _ => Some(Ok(self.eat_one_token(TokenType::TK_COLON))),
-                    }
                 }
                 b if is_identifier_start(b) => Some(self.mark(|l| l.eat_blob_or_id())),
                 _ => Some(self.eat_unrecognized()),
@@ -642,28 +625,6 @@ impl<'a> Lexer<'a> {
 
         // Otherwise it is a bitwise OR operator
         Token::new(&self.input[start..self.offset], TokenType::TK_BITOR)
-    }
-
-    /// Tokenize `&&` (array overlap) or single `&` (bitwise AND).
-    fn eat_overlap_or_bitand(&mut self) -> Token<'a> {
-        let start = self.offset;
-        self.eat_and_assert(|b| b == b'&');
-        if self.peek() == Some(b'&') {
-            self.eat_and_assert(|b| b == b'&');
-            return Token::new(&self.input[start..self.offset], TokenType::TK_ARRAY_OVERLAP);
-        }
-        Token::new(&self.input[start..self.offset], TokenType::TK_BITAND)
-    }
-
-    /// Tokenize `@>` (array contains).
-    fn eat_array_contains(&mut self) -> Token<'a> {
-        let start = self.offset;
-        self.eat_and_assert(|b| b == b'@');
-        self.eat_and_assert(|b| b == b'>');
-        Token::new(
-            &self.input[start..self.offset],
-            TokenType::TK_ARRAY_CONTAINS,
-        )
     }
 
     fn eat_lit_or_id(&mut self) -> Result<Token<'a>> {
@@ -1574,17 +1535,6 @@ mod tests {
                     Token::new(b"a", TokenType::TK_ID),
                     Token::new(b"[", TokenType::TK_LBRACKET),
                     Token::new(b"$lo::hi", TokenType::TK_VARIABLE),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
-                ],
-            ),
-            (
-                b"a[$lo:$hi]".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
-                    Token::new(b"$lo", TokenType::TK_VARIABLE),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b"$hi", TokenType::TK_VARIABLE),
                     Token::new(b"]", TokenType::TK_RBRACKET),
                 ],
             ),
