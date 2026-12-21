@@ -682,15 +682,6 @@ impl Statement {
                 return Ok(result);
             }
         }
-        // A paused result set can resume after an interrupt arrived. The VM
-        // checks connection interrupts only periodically, so short work could
-        // otherwise finish (or commit a RETURNING statement) first.
-        if self.options.pause_between_rows
-            && self.has_returned_row
-            && self.connection.is_interrupted()
-        {
-            self.state.interrupt();
-        }
         let res = match self.query_mode {
             QueryMode::Normal => {
                 match self.program.normal_step(
@@ -1884,18 +1875,65 @@ impl Statement {
                 && self.program.change_cnt_on
                 && self.has_returned_row
             {
-                // A reset commits a paused RETURNING statement through halt().
-                // Respect a pending interrupt unless halt() has already
-                // started committing the statement.
-                if self.options.pause_between_rows
-                    && (self.state.is_interrupted() || self.connection.is_interrupted())
-                    && !self.state.halt_in_progress
-                {
-                    self.state.interrupt();
-                    if reset_error.is_none() {
-                        reset_error = Some(LimboError::Interrupt);
+                // Write statement with RETURNING, user got at least one Row.
+                // With ephemeral-buffered RETURNING, ALL DML completed before any
+                // rows were yielded. The remaining work is just the scan-back
+                // (in-memory) + Halt. Commit the transaction via halt().
+                let mut halt_completed = false;
+                loop {
+                    match vdbe::execute::halt(
+                        &self.program,
+                        &mut self.state,
+                        &self.connection,
+                        &self.pager,
+                        0,
+                        "",
+                        crate::vdbe::insn::HaltAction::ABORT,
+                        None,
+                    ) {
+                        Ok(vdbe::execute::InsnFunctionStepResult::Done) => {
+                            halt_completed = true;
+                            break;
+                        }
+                        Ok(vdbe::execute::InsnFunctionStepResult::IO) => {
+                            // halt() is re-entered until it finishes; the
+                            // IO loop runs once per attempt, as before the
+                            // completion was parked in the state.
+                            drop(self.state.take_suspended_io());
+                            if let Err(e) = self.pager.io.step() {
+                                capture_reset_error(
+                                    &mut reset_error,
+                                    e,
+                                    "Error committing during statement reset",
+                                );
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            capture_reset_error(
+                                &mut reset_error,
+                                *e,
+                                "Error halting statement during reset",
+                            );
+                            break;
+                        }
+                        Ok(vdbe::execute::InsnFunctionStepResult::Row)
+                        | Ok(vdbe::execute::InsnFunctionStepResult::Step)
+                        | Ok(vdbe::execute::InsnFunctionStepResult::Interrupt) => {
+                            capture_reset_error(
+                                &mut reset_error,
+                                LimboError::InternalError(
+                                    "Unexpected halt result during reset".to_string(),
+                                ),
+                                "Statement reset encountered unexpected halt result",
+                            );
+                            break;
+                        }
                     }
-                    statement_failed = true;
+                }
+
+                statement_failed = !halt_completed;
+                if !halt_completed {
                     if let Err(abort_err) = self.program.abort(
                         &self.connection,
                         &self.pager,
@@ -1908,80 +1946,6 @@ impl Statement {
                             abort_err,
                             "Abort failed during statement reset",
                         );
-                    }
-                } else {
-                    // Write statement with RETURNING, user got at least one Row.
-                    // With ephemeral-buffered RETURNING, ALL DML completed before any
-                    // rows were yielded. The remaining work is just the scan-back
-                    // (in-memory) + Halt. Commit the transaction via halt().
-                    let mut halt_completed = false;
-                    loop {
-                        match vdbe::execute::halt(
-                            &self.program,
-                            &mut self.state,
-                            &self.connection,
-                            &self.pager,
-                            0,
-                            "",
-                            crate::vdbe::insn::HaltAction::ABORT,
-                            None,
-                        ) {
-                            Ok(vdbe::execute::InsnFunctionStepResult::Done) => {
-                                halt_completed = true;
-                                break;
-                            }
-                            Ok(vdbe::execute::InsnFunctionStepResult::IO) => {
-                                // halt() is re-entered until it finishes; the
-                                // IO loop runs once per attempt, as before the
-                                // completion was parked in the state.
-                                drop(self.state.take_suspended_io());
-                                if let Err(e) = self.pager.io.step() {
-                                    capture_reset_error(
-                                        &mut reset_error,
-                                        e,
-                                        "Error committing during statement reset",
-                                    );
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                capture_reset_error(
-                                    &mut reset_error,
-                                    *e,
-                                    "Error halting statement during reset",
-                                );
-                                break;
-                            }
-                            Ok(vdbe::execute::InsnFunctionStepResult::Row)
-                            | Ok(vdbe::execute::InsnFunctionStepResult::Step)
-                            | Ok(vdbe::execute::InsnFunctionStepResult::Interrupt) => {
-                                capture_reset_error(
-                                    &mut reset_error,
-                                    LimboError::InternalError(
-                                        "Unexpected halt result during reset".to_string(),
-                                    ),
-                                    "Statement reset encountered unexpected halt result",
-                                );
-                                break;
-                            }
-                        }
-                    }
-
-                    statement_failed = !halt_completed;
-                    if !halt_completed {
-                        if let Err(abort_err) = self.program.abort(
-                            &self.connection,
-                            &self.pager,
-                            reset_error.as_ref(),
-                            &mut self.state,
-                            self.counted_as_active_root,
-                        ) {
-                            capture_reset_error(
-                                &mut reset_error,
-                                abort_err,
-                                "Abort failed during statement reset",
-                            );
-                        }
                     }
                 }
             } else {

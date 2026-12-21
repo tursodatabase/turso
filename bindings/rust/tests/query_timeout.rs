@@ -104,7 +104,7 @@ async fn reset_error_still_invalidates_stale_rows() -> turso::Result<()> {
 }
 
 #[tokio::test]
-async fn interrupted_reset_returns_interrupt_and_rolls_back() -> turso::Result<()> {
+async fn interrupted_reset_after_pause_commits_like_unpaused() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", ())
@@ -117,14 +117,11 @@ async fn interrupted_reset_returns_interrupt_and_rolls_back() -> turso::Result<(
     assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
 
     conn.interrupt()?;
-    let error = stmt
-        .reset()
-        .expect_err("reset must report the pending interrupt");
-    assert!(matches!(error, Error::Interrupt(_)), "{error:?}");
+    stmt.reset()?;
     drop(rows);
 
     let mut count = conn.query("SELECT count(*) FROM t", ()).await?;
-    assert_eq!(count.next().await?.unwrap().get::<i64>(0)?, 0);
+    assert_eq!(count.next().await?.unwrap().get::<i64>(0)?, 1);
     Ok(())
 }
 
@@ -163,15 +160,12 @@ async fn stale_rows_cannot_step_after_interrupted_reset() -> turso::Result<()> {
     assert_eq!(stale_rows.next().await?.unwrap().get::<i64>(0)?, 1);
 
     conn.interrupt()?;
-    let error = stmt
-        .reset()
-        .expect_err("reset must report the pending interrupt");
-    assert!(matches!(error, Error::Interrupt(_)), "{error:?}");
+    stmt.reset()?;
     assert!(matches!(stale_rows.next().await, Err(Error::Misuse(_))));
     drop(stale_rows);
 
     let mut count = conn.query("SELECT count(*) FROM t", ()).await?;
-    assert_eq!(count.next().await?.unwrap().get::<i64>(0)?, 0);
+    assert_eq!(count.next().await?.unwrap().get::<i64>(0)?, 1);
     Ok(())
 }
 

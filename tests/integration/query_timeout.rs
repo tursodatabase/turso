@@ -328,7 +328,7 @@ fn a_pragma_between_prepare_and_first_step_keeps_a_positive_timeout_override(
 }
 
 #[turso_macros::test]
-fn connection_interrupt_between_paused_rows_stops_short_query(
+fn connection_interrupt_between_paused_rows_returns_next_row(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -338,12 +338,13 @@ fn connection_interrupt_between_paused_rows_stops_short_query(
     assert_eq!(stmt.row().unwrap().get::<i64>(0)?, 1);
 
     conn.interrupt();
-    assert!(matches!(stmt.step()?, StepResult::Interrupt));
+    assert!(matches!(stmt.step()?, StepResult::Row));
+    assert_eq!(stmt.row().unwrap().get::<i64>(0)?, 2);
     Ok(())
 }
 
 #[turso_macros::test]
-fn connection_interrupt_between_paused_returning_rows_rolls_back(
+fn connection_interrupt_between_paused_returning_rows_commits(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -354,17 +355,17 @@ fn connection_interrupt_between_paused_returning_rows_rolls_back(
     assert_eq!(stmt.row().unwrap().get::<i64>(0)?, 1);
 
     conn.interrupt();
-    assert!(matches!(stmt.step()?, StepResult::Interrupt));
+    assert!(matches!(stmt.step()?, StepResult::Done));
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT count(*) FROM t"),
-        vec![vec![Value::Integer(0)]],
-        "interrupting the paused RETURNING statement must roll back its row"
+        vec![vec![Value::Integer(1)]],
+        "interrupting between paused RETURNING rows commits, as unpaused"
     );
     Ok(())
 }
 
 #[turso_macros::test]
-fn connection_interrupt_then_reset_rolls_back_paused_returning(
+fn connection_interrupt_then_reset_commits_paused_returning(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -374,20 +375,17 @@ fn connection_interrupt_then_reset_rolls_back_paused_returning(
     assert!(matches!(run_until_row(&mut stmt)?, StepResult::Row));
 
     conn.interrupt();
-    let error = stmt
-        .reset()
-        .expect_err("reset must not commit after an interrupt");
-    assert!(matches!(error, LimboError::Interrupt), "{error:?}");
+    stmt.reset()?;
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT count(*) FROM t"),
-        vec![vec![Value::Integer(0)]],
-        "reset must roll back the paused RETURNING row"
+        vec![vec![Value::Integer(1)]],
+        "reset commits the paused RETURNING row, as unpaused"
     );
     Ok(())
 }
 
 #[turso_macros::test]
-fn connection_interrupt_then_drop_rolls_back_paused_returning(
+fn connection_interrupt_then_drop_commits_paused_returning(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -400,14 +398,14 @@ fn connection_interrupt_then_drop_rolls_back_paused_returning(
     }
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT count(*) FROM t"),
-        vec![vec![Value::Integer(0)]],
-        "dropping the interrupted RETURNING statement must roll back its row"
+        vec![vec![Value::Integer(1)]],
+        "dropping the interrupted RETURNING statement commits its row, as unpaused"
     );
     Ok(())
 }
 
 #[turso_macros::test]
-fn statement_interrupt_then_reset_rolls_back_paused_returning(
+fn statement_interrupt_then_reset_commits_paused_returning(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -417,20 +415,17 @@ fn statement_interrupt_then_reset_rolls_back_paused_returning(
     assert!(matches!(run_until_row(&mut stmt)?, StepResult::Row));
 
     stmt.interrupt();
-    let error = stmt
-        .reset()
-        .expect_err("reset must not commit after a statement interrupt");
-    assert!(matches!(error, LimboError::Interrupt), "{error:?}");
+    stmt.reset()?;
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT count(*) FROM t"),
-        vec![vec![Value::Integer(0)]],
-        "reset must roll back the paused RETURNING row"
+        vec![vec![Value::Integer(1)]],
+        "reset commits the paused RETURNING row, as unpaused"
     );
     Ok(())
 }
 
 #[turso_macros::test]
-fn statement_interrupt_then_drop_rolls_back_paused_returning(
+fn statement_interrupt_then_drop_commits_paused_returning(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -443,8 +438,8 @@ fn statement_interrupt_then_drop_rolls_back_paused_returning(
     }
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT count(*) FROM t"),
-        vec![vec![Value::Integer(0)]],
-        "dropping the interrupted RETURNING statement must roll back its row"
+        vec![vec![Value::Integer(1)]],
+        "dropping the interrupted RETURNING statement commits its row, as unpaused"
     );
     Ok(())
 }

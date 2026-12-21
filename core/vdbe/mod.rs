@@ -1504,7 +1504,7 @@ impl ProgramState {
         self.countdown_synced = 1;
     }
 
-    pub(crate) fn is_interrupted(&self) -> bool {
+    fn is_interrupted(&self) -> bool {
         matches!(self.execution_state, ProgramExecutionState::Interrupting)
     }
 
