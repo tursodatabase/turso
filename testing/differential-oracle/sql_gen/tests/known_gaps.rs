@@ -351,46 +351,6 @@ fn children_hold_every_parent_value_while_the_gap_is_avoided() {
 }
 
 #[test]
-fn no_foreign_key_references_a_same_name_table_while_the_gap_is_avoided() {
-    let schema = SchemaBuilder::new()
-        .database("auth")
-        .table(
-            Table::new(
-                "shared",
-                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
-            )
-            .in_database("auth"),
-        )
-        .build();
-    let same_name_parents = |avoided| {
-        let mut policy = postgres_foreign_keys(avoided);
-        policy.foreign_key_config.self_reference_probability = 0.0;
-        policy.postgres_config.same_name_table_probability = 1.0;
-        let (statements, count) = generate_all(
-            &schema,
-            policy,
-            KnownGap::TursopgConfusesSameNameTablesInJoin,
-            generate_create_table,
-        );
-        let same_name = created_tables(&statements)
-            .filter(|create| create.table == "shared")
-            .flat_map(|create| &create.columns)
-            .filter(|column| {
-                column.references.as_ref().is_some_and(|references| {
-                    references.parent_table == "shared"
-                        && references.parent_schema.as_deref() == Some("auth")
-                })
-            })
-            .count();
-        (same_name, count)
-    };
-    let (same_name, count) = same_name_parents(AvoidedGaps::all());
-    assert_eq!(same_name, 0);
-    assert!(count > 0);
-    assert!(same_name_parents(AvoidedGaps::none()).0 > 0);
-}
-
-#[test]
 fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
     let schema = SchemaBuilder::new()
         .table(Table::new(

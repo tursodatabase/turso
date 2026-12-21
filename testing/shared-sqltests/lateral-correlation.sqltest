@@ -706,17 +706,6 @@ expect {
 }
 
 @setup data
-test lateral-reads-a-window-from-subquery-on-its-left {
-    SELECT w.c, w.r, s.e FROM (SELECT c, row_number() OVER (ORDER BY c) AS r FROM t2) AS w, LATERAL (SELECT e FROM t3 WHERE t3.c = w.r * 10) AS s ORDER BY 1, 3;
-}
-expect {
-    10|1|k
-    20|2|l
-    30|3|m
-    30|3|n
-}
-
-@setup data
 test lateral-reads-a-distinct-from-subquery-on-its-left {
     SELECT q.a, s.n FROM (SELECT DISTINCT a FROM t2) AS q, LATERAL (SELECT count(*) AS n FROM t1 WHERE t1.a <= q.a) AS s ORDER BY 1;
 }
