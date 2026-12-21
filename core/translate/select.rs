@@ -2514,16 +2514,15 @@ fn check_sort_name_is_one_output_column(
     if aliases != ResultAliases::WholeTerm {
         return Ok(());
     }
-    let Some(name) = bare_name(expr) else {
+    let Some((name, indexes)) = result_columns_with_name(expr, plan, resolver) else {
         return Ok(());
     };
-    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
-    let mut columns_with_name = plan
-        .result_columns
-        .iter()
-        .filter(|column| column.name(&plan.table_references) == Some(name.as_str()));
-    if let Some(first) = columns_with_name.next() {
-        if columns_with_name.any(|other| !exprs_are_equivalent(&first.expr, &other.expr)) {
+    if let Some((&first, others)) = indexes.split_first() {
+        let first = &plan.result_columns[first].expr;
+        if others
+            .iter()
+            .any(|&other| !exprs_are_equivalent(first, &plan.result_columns[other].expr))
+        {
             crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
         }
     }
@@ -2624,11 +2623,15 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
+    let first_arm_name = match resolver.catalog.dialect.compound_order_by_terms() {
+        crate::dialect::CompoundOrderByTerms::AnyArm => false,
+        crate::dialect::CompoundOrderByTerms::FirstArmName => true,
+    };
     match expr {
         // An explicit COLLATE wraps the column reference. Resolve the inner
         // reference and carry the collation so it overrides the referenced
         // column's own collation when the compound result is sorted.
-        ast::Expr::Collate(inner, collation_name) => {
+        ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
             let (col_idx, _) =
                 resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
             let collation = compound_order_by_collation(
@@ -2656,6 +2659,11 @@ fn resolve_compound_order_by_expr(
             }
         }
         _ => {}
+    }
+    if first_arm_name {
+        if let Some(index) = compound_order_by_first_arm_name(expr, all_plans[0], root, resolver)? {
+            return Ok((index, None));
+        }
     }
 
     for plan in all_plans {
@@ -2717,6 +2725,100 @@ fn resolve_compound_order_by_expr(
         "{} ORDER BY term does not match any column in the result set",
         ordinal(term_number)
     );
+}
+
+/// The index of the first SELECT's result column that the ORDER BY term names.
+/// The term must name exactly one column. None when the term is a cast of such a column,
+/// which the rule of the SQLite dialect decides.
+fn compound_order_by_first_arm_name(
+    expr: &ast::Expr,
+    first_arm: &SelectPlan,
+    root: &BindScope,
+    resolver: &Resolver,
+) -> Result<Option<usize>> {
+    let name = match result_columns_with_name(expr, first_arm, resolver) {
+        Some((name, indexes)) => match indexes[..] {
+            [index] => return Ok(Some(index)),
+            [_, _, ..] => {
+                crate::bail_error!(AmbiguousColumn, "ORDER BY \"{name}\" is ambiguous")
+            }
+            [] => Some(name),
+        },
+        None => None,
+    };
+    // FIXME(pg-typer-hooks): PostgreSQL takes a cast of a result column as that column when
+    // the cast is to the type of the set operation's column, and refuses any other cast
+    // with 0A000 (transformSetOperationStmt). Example: with `a` an int column,
+    // `SELECT a FROM t UNION SELECT 1.5 ORDER BY a::numeric` sorts by `a`, and
+    // `ORDER BY a::bigint` fails. That needs the type of the set operation's column, which
+    // the typer of the statement will give. Until then a cast of a column of the first
+    // SELECT follows the rule of the SQLite dialect.
+    if let ast::Expr::Cast { expr: operand, .. } = expr {
+        compound_order_by_first_arm_name(operand, first_arm, root, resolver)?;
+        return Ok(None);
+    }
+    if name.is_none()
+        && !matches!(
+            expr,
+            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..)
+        )
+    {
+        return Err(invalid_compound_order_by_term());
+    }
+    // PostgreSQL looks for any other name in the enclosing queries only, and refuses the
+    // term when it finds a column there. Example: `ORDER BY t.a` in `SELECT a FROM t UNION
+    // SELECT 9 ORDER BY t.a` fails with 42P01, because the tables of an arm are not
+    // visible in the ORDER BY.
+    let mut term = expr.clone();
+    let mut enclosing_tables = TableReferences::new(
+        Vec::new(),
+        first_arm.table_references.outer_query_refs().to_vec(),
+    );
+    let term_scope = BindScope {
+        completion: crate::translate::expr::FinishMode::Place(
+            crate::dialect::ExprClauseKind::SortOrGroup,
+        ),
+        ..*root
+    };
+    match (
+        bind_and_rewrite_expr(
+            &mut term,
+            Some(&mut enclosing_tables),
+            &term_scope,
+            resolver,
+        ),
+        name,
+    ) {
+        (Ok(()), _) => Err(invalid_compound_order_by_term()),
+        (Err(crate::LimboError::UndefinedColumn(_)), Some(name)) => {
+            crate::bail_error!(UndefinedColumn, "column \"{name}\" does not exist")
+        }
+        (Err(error), _) => Err(error),
+    }
+}
+
+/// The error of PostgreSQL for an ORDER BY term of a set operation that is not a result column
+/// of the first SELECT.
+fn invalid_compound_order_by_term() -> crate::LimboError {
+    crate::LimboError::NotSupported("invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string())
+}
+
+/// The name that `expr` is, and the indexes of the result columns of `plan` that have this
+/// name. `None` when `expr` is not a bare name.
+fn result_columns_with_name(
+    expr: &ast::Expr,
+    plan: &SelectPlan,
+    resolver: &Resolver,
+) -> Option<(String, Vec<usize>)> {
+    let name = normalize_ident(resolver.schema().ident_rules(), bare_name(expr)?.as_str());
+    let indexes = plan
+        .result_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.name(&plan.table_references) == Some(name.as_str()))
+        .map(|(index, _)| index)
+        .collect();
+    Some((name, indexes))
 }
 
 fn resolve_compound_order_by(

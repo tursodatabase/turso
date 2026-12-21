@@ -610,6 +610,10 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
+        turso_core::dialect::CompoundOrderByTerms::FirstArmName
+    }
+
     /// simplify_EXISTS_query (subselect.c) keeps the target list of a query
     /// with set operations, aggregates, window functions, HAVING, OFFSET, or a
     /// LIMIT that is not a constant greater than 0 or NULL. It also keeps it
