@@ -217,6 +217,47 @@ expect error {
     invalid UNION/INTERSECT/EXCEPT ORDER BY clause
 }
 
+# The ORDER BY sees the column with the type of the set operation, which is
+# numeric or double precision here, not the int of the first SELECT.
+@setup t
+test order-by-a-cast-of-a-column-to-the-type-of-the-set-operation {
+    SELECT a FROM t UNION SELECT 1.5 ORDER BY a::numeric DESC;
+    SELECT a FROM t UNION SELECT 1.5::float8 ORDER BY a::float8 DESC;
+}
+expect {
+    2
+    1.5
+    1
+    2
+    1.5
+    1
+}
+
+@setup t
+test order-by-a-cast-of-a-column-to-the-type-of-its-first-select-in-a-numeric-set-operation {
+    SELECT a FROM t UNION SELECT 1.5 ORDER BY a::int;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+# PostgreSQL gives the column of the set operation the type varchar without a
+# length, so the cast to varchar(3) is an expression. tursopg keeps the length.
+@compat-gap "syntax:order-by"
+@setup t
+test order-by-a-cast-to-a-length-that-the-set-operation-drops {
+    SELECT b::varchar(3) AS v FROM t UNION SELECT 'q' ORDER BY v::varchar(3) DESC;
+}
+@sqlstate 0A000
+expect error {}
+expect @tursopg {
+    z
+    y
+    x
+    q
+}
+
 # PostgreSQL checks the COLLATE against the column's type before it refuses the
 # term. tursopg refuses every COLLATE term without that check.
 @compat-gap "syntax:collate"

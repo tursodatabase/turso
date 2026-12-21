@@ -2727,11 +2727,13 @@ fn compound_order_by_first_arm_name(
         },
         None => None,
     };
-    // A cast of a result column names that column when the cast does not change the
-    // column's value, as in PostgreSQL. Example: `ORDER BY a::int` names `a` when the column
-    // is an int, and is refused when the column is a bigint. To find this out, the term is
-    // typed with the result column in place of its operand. The typer drops a cast to the
-    // type that its operand already has.
+    // In PostgreSQL the ORDER BY sees each result column with the type of the column in the
+    // set operation (transformSetOperationStmt), so a cast to that type does not change the
+    // value and the term is the column. Example: with `a` an int column, `SELECT a FROM t
+    // UNION SELECT 9 ORDER BY a::int` sorts by `a`, `ORDER BY a::bigint` fails with 0A000,
+    // and with `UNION SELECT 1.5` it is `ORDER BY a::numeric` that sorts by `a`. To find
+    // this out, the term is typed with the result column in place of its operand. The typer
+    // drops a cast to the type that its operand already has.
     if let ast::Expr::Cast { expr: operand, .. } = expr {
         let index = compound_order_by_first_arm_name(operand, first_arm, root, resolver)?;
         let column = &first_arm.result_columns[index];
@@ -2762,6 +2764,25 @@ fn compound_order_by_first_arm_name(
         )?;
         if exprs_are_equivalent(&term, &column.expr) {
             return Ok(index);
+        }
+        // FIXME(pg-typer-hooks): without a typer for the statement, a column of the first
+        // SELECT whose type is not the type of the set operation's column is a cast to that
+        // type, and the typer does not drop a second cast to the same type. With typed result
+        // columns, the comparison above decides.
+        if let (
+            ast::Expr::Cast {
+                expr: cast_operand,
+                type_name: Some(term_type),
+            },
+            ast::Expr::Cast {
+                type_name: Some(column_type),
+                ..
+            },
+        ) = (&term, &column.expr)
+        {
+            if term_type == column_type && exprs_are_equivalent(cast_operand, &column.expr) {
+                return Ok(index);
+            }
         }
         return Err(invalid_compound_order_by_term());
     }
