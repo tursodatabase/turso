@@ -60,10 +60,10 @@ use turso_ext::{
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgIndex, PgInitPrivs,
-    PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel,
-    PgSequence, PgStatisticExt, PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject,
-    RowSink,
+    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex,
+    PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace,
+    PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription, PgTrigger, PgType, PgUserMapping,
+    RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -89,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 24]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 25]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -251,6 +251,13 @@ static CATALOG_TABLES: LazyLock<[Catalog; 24]> = LazyLock::new(|| {
         // No statement writes it yet. pg_dump reads it to find the
         // functions of a transform.
         Catalog::of::<turso_pg_catalog::PgTransform>(),
+        // No statement writes it yet.
+        // FIXME(pg-catalog): fdwacl has the type text, because tursopg has
+        // no aclitem type. PostgreSQL has aclitem[]. A UNION of fdwacl with
+        // an ACL column that a hand-written catalog declares text[], such
+        // as pg_language.lanacl, thus finds no common type. A row of
+        // pg_type for aclitem would replace it.
+        Catalog::of::<PgForeignDataWrapper>(),
     ]
 });
 

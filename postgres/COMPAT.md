@@ -144,6 +144,8 @@ supported, and no statement writes the catalog.
 `pg_transform` is a stored table with the columns and the indexes of
 PostgreSQL 18. It has no rows, because no statement writes it: `CREATE
 TRANSFORM` is not supported.
+`pg_foreign_data_wrapper` is a stored table with no rows: no statement writes
+it. `fdwacl` has the type `text`, where PostgreSQL has `aclitem[]`.
 `pg_index` is a stored table with one row for each index. It also shows the
 rows of the indexes of PostgreSQL's system catalogs, which come from the
 running binary. `indkey` and `indoption` hold the columns of the index and
