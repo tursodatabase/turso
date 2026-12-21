@@ -827,21 +827,19 @@ impl InteractionType {
                     &query_str[0..query_str.len().min(4096)],
                     err
                 );
-                if let Some(turso_core::LimboError::ParseError(e)) = err {
+                if let Some(e) = err.as_ref().filter(|e| {
+                    e.is_parse_error()
+                        && !matches!(e, turso_core::LimboError::UndefinedSequence { .. })
+                }) {
                     // Cross-connection sequence-schema lag is a benign
                     // transient: connection A's CREATE SEQUENCE commits;
                     // connection B picks the seq from the consistent
                     // model and runs nextval before B's per-connection
                     // schema reparse has observed A's commit. The model
-                    // and engine are both internally consistent. Let it
-                    // through as a normal error instead of aborting the
-                    // run.
-                    let is_seq_schema_lag =
-                        e.starts_with("sequence \"") && e.contains("does not exist");
-                    if !is_seq_schema_lag {
-                        panic!("Unexpected parse error: {e}");
-                    }
-                    return Err(turso_core::LimboError::ParseError(e));
+                    // and engine are both internally consistent. Its
+                    // UndefinedSequence error goes through as a normal error
+                    // instead of aborting the run.
+                    panic!("Unexpected parse error: {e}");
                 }
                 return Err(err.unwrap());
             }

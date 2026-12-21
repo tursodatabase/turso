@@ -99,7 +99,7 @@ pub(super) fn do_emit_table_column(
         }
         _ => {
             emit_stored_column(program, cursor_id, column_index, target_register, resolver)?;
-            maybe_apply_affinity(column.ty(), target_register, program);
+            maybe_apply_affinity(column, target_register, program);
         }
     }
     Ok(())
@@ -120,9 +120,13 @@ pub fn emit_stored_column(
     let encoded_default = match table.as_ref() {
         Some(table) => {
             let column = &table.columns()[column_index];
-            let custom_type = resolver
-                .schema()
-                .resolve_type(&column.ty_str, table.is_strict)?;
+            let custom_type = match column.value_type() {
+                // The typer gave the column its type, so it has no SQLite custom type.
+                Some(_) => None,
+                None => resolver
+                    .schema()
+                    .resolve_type(&column.ty_str, table.is_strict)?,
+            };
             // Only a row written before ADD COLUMN lacks the column, and ADD
             // COLUMN leaves only a constant default unstored. Every row stores
             // a column with another default, so that default is not compiled
@@ -234,13 +238,16 @@ pub(crate) fn emit_encoded_default(
                 &sources,
             )?;
         }
-        DefaultTarget::Register(_) => crate::translate::emitter::new_values::emit_assignment_cast(
-            program,
-            resolver,
-            column,
-            target_register,
-            &|| source.clone(),
-        )?,
+        DefaultTarget::Register(_) => {
+            resolver.typing.reject_untyped_assignment()?;
+            crate::translate::emitter::new_values::emit_assignment_cast(
+                program,
+                resolver,
+                column,
+                target_register,
+                &|| source.clone(),
+            )?
+        }
     }
     emit_custom_type_encode_columns(
         program,

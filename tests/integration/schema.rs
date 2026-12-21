@@ -53,6 +53,12 @@ fn test_column_definition_matches_create_table() -> Result<()> {
         else {
             panic!("expected CREATE TABLE: {sql}");
         };
+        let usage_role = turso_core::UsageRole::none();
+        let typing = ColumnTyping {
+            typer: SqliteDialect.typer(None),
+            search_order: &[],
+            usage_role: &usage_role,
+        };
         let table = create_table(
             "t",
             &body,
@@ -61,6 +67,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             turso_core::schema::ident::SqliteIdentRules::get(),
             ForeignKeyColumnCountCheck::WhenParsed,
             &SqliteDialect,
+            typing,
         )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");
@@ -75,7 +82,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
                     ty,
                 )
             });
-            let actual = Column::from_definition(definition, flags, can_be_rowid_alias)?;
+            let actual = Column::from_definition(definition, flags, can_be_rowid_alias, typing)?;
             assert_eq!(actual.name, expected.name, "{sql}");
             assert_eq!(actual.ty_str, expected.ty_str, "{sql}");
             assert_eq!(actual.ty_params, expected.ty_params, "{sql}");
@@ -864,6 +871,7 @@ fn test_automatic_index_single_column() {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )
     .unwrap();
 }
@@ -879,6 +887,7 @@ fn test_automatic_index_composite_key() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -906,6 +915,7 @@ fn test_automatic_index_no_primary_key() {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )
     .unwrap();
 }
@@ -921,6 +931,7 @@ fn test_automatic_index_unique_column() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -945,6 +956,7 @@ fn test_automatic_index_pkey_unique_column() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_unique(
             &table,
@@ -953,6 +965,7 @@ fn test_automatic_index_pkey_unique_column() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
     ];
 
@@ -992,6 +1005,7 @@ fn test_automatic_index_pkey_many_unique_columns() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_unique(
             &table,
@@ -1000,6 +1014,7 @@ fn test_automatic_index_pkey_many_unique_columns() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_unique(
             &table,
@@ -1008,6 +1023,7 @@ fn test_automatic_index_pkey_many_unique_columns() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
     ];
 
@@ -1049,6 +1065,7 @@ fn test_automatic_index_unique_set_dedup() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -1075,6 +1092,7 @@ fn test_automatic_index_primary_key_is_unique() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -1099,6 +1117,7 @@ fn test_automatic_index_primary_key_is_unique_and_composite() -> Result<()> {
         None,
         &[],
         None,
+        SqliteDialect.typer(None),
     )?;
 
     assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
@@ -1207,6 +1226,7 @@ fn test_automatic_index_unique_and_a_pk() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
         Index::automatic_from_primary_key(
             &table,
@@ -1215,6 +1235,7 @@ fn test_automatic_index_unique_and_a_pk() -> Result<()> {
             None,
             &[],
             None,
+            SqliteDialect.typer(None),
         )?,
     ];
 
@@ -1305,6 +1326,7 @@ fn test_named_unique_constraint_stores_constraint_name() {
         None,
         &unique_set.columns,
         unique_set.constraint_name.clone(),
+        SqliteDialect.typer(None),
     )
     .unwrap();
     assert_eq!(

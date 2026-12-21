@@ -943,12 +943,12 @@ impl InPlaceJsonPath {
             return Ok(());
         }
         let key = Jsonb::from_raw_data(key)?;
-        // Copy the stored bytes into the path as they are, for every key
-        // type, as SQLite does. The JSON text rendering would rewrite them
-        // (a JSON5 `\v` becomes \u0009, a raw quote or control character
-        // becomes an escape). A constructed key holds its escapes in the
-        // payload already, so copying the stored bytes gives the same path
-        // either way.
+// Copy the stored bytes into the path as they are, for every key
+// type, as SQLite does. The JSON text rendering would rewrite them
+// (a JSON5 `\v` becomes \u0009, a raw quote or control character
+// becomes an escape). A constructed key holds its escapes in the
+// payload already, so copying the stored bytes gives the same path
+// either way.
         let stored = key.scalar_payload_text()?;
         self.last_name = jsonb::unescape_string(&stored);
         self.last_element = LastElement::Name;

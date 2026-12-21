@@ -807,6 +807,22 @@ fn assign_new_subquery_output(
                 QueryDestination::ExistsSubqueryResult { result_reg },
             )
         }
+        SubqueryType::Array { .. } => {
+            let Some(QueryDestination::ArraySubqueryResult { aggregate, .. }) =
+                plan.select_query_destination()
+            else {
+                panic!("an ARRAY subquery must build its array");
+            };
+            let aggregate = aggregate.clone();
+            let result_reg = program.alloc_register();
+            (
+                SubqueryType::Array { result_reg },
+                QueryDestination::ArraySubqueryResult {
+                    result_reg,
+                    aggregate,
+                },
+            )
+        }
         SubqueryType::RowValue {
             num_regs,
             row_count_reg,
@@ -828,7 +844,11 @@ fn assign_new_subquery_output(
                 },
             )
         }
-        SubqueryType::In { affinity_str, .. } => {
+        SubqueryType::In {
+            affinity_str,
+            tests,
+            ..
+        } => {
             let (index, destination_affinity, is_delete) = match plan
                 .select_query_destination()
                 .expect("a subquery must have a query destination")
@@ -846,6 +866,7 @@ fn assign_new_subquery_output(
                 SubqueryType::In {
                     cursor_id,
                     affinity_str: affinity_str.clone(),
+                    tests: tests.clone(),
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,
@@ -856,9 +877,8 @@ fn assign_new_subquery_output(
             )
         }
     };
-    *plan
-        .select_query_destination_mut()
-        .expect("a subquery must have a query destination") = destination;
+    // A compound subquery has one destination for each SELECT. Change all of them.
+    crate::translate::compound_select::set_select_plan_destination(plan, &destination);
     subquery.query_type = query_type.clone();
     query_type
 }

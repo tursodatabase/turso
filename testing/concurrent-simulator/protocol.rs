@@ -142,7 +142,9 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::SchemaUpdated => "SchemaUpdated",
         LimboError::SchemaConflict => "SchemaConflict",
         LimboError::TableLocked => "TableLocked",
-        LimboError::InvalidArgument(_) => "InvalidArgument",
+        LimboError::InvalidArgument(_)
+        | LimboError::UndefinedIndex { .. }
+        | LimboError::UndefinedDatabase { .. } => "InvalidArgument",
         LimboError::Constraint(_) => "Constraint",
         LimboError::Corrupt(_) => "Corrupt",
         LimboError::ReadOnly => "ReadOnly",
@@ -150,9 +152,9 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::InternalError(_) => "InternalError",
         LimboError::Conflict(_) => "Conflict",
         LimboError::CheckpointFailed(_) => "CheckpointFailed",
-        LimboError::ParseError(_) => "ParseError",
+        err if err.is_parse_error() => "ParseError",
         LimboError::DependentObjects(_) => "DependentObjects",
-        LimboError::TxError(_) => "TxError",
+        LimboError::TxError(_) | LimboError::UndefinedSavepoint { .. } => "TxError",
         LimboError::TransactionAlreadyActive => "TransactionAlreadyActive",
         LimboError::NoActiveTransaction { op: "commit" } => "NoActiveTransactionCommit",
         LimboError::NoActiveTransaction { .. } => "NoActiveTransactionRollback",

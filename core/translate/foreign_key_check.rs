@@ -71,7 +71,7 @@ fn children_of_table(
             None
         }
         None => {
-            return Err(LimboError::ParseError(format!(
+            return Err(LimboError::UndefinedTable(format!(
                 "no such table: {table_name}"
             )))
         }

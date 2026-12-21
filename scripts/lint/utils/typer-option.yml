@@ -1,0 +1,30 @@
+# Shared matcher: an expression that is the typer of a dialect as an Option
+# (the answer of Dialect::typer): a call of `typer(..)` or `typer_if_any()`,
+# a variable or a field with the name `typer`, and a reference to or a tuple
+# with one of these. Core names each such value `typer`.
+id: typer-option
+language: rust
+rule:
+  any:
+    - kind: identifier
+      regex: ^typer$
+    - kind: field_expression
+      has:
+        field: field
+        regex: ^typer$
+    - kind: call_expression
+      has:
+        field: function
+        kind: field_expression
+        has:
+          field: field
+          regex: ^(typer|typer_if_any)$
+    - kind: reference_expression
+      has:
+        matches: typer-option
+    - kind: parenthesized_expression
+      has:
+        matches: typer-option
+    - kind: tuple_expression
+      has:
+        matches: typer-option

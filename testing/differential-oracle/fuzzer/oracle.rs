@@ -1420,7 +1420,7 @@ fn from_items(
                 };
                 (alias(as_).or(Some(table_name)), chosen)
             }
-            SelectTable::TableCall(qualified, _, as_) => (
+            SelectTable::TableCall(qualified, _, as_, _) => (
                 alias(as_).or_else(|| Some(lowercase(&qualified.name))),
                 Vec::new(),
             ),
