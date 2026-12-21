@@ -1957,6 +1957,97 @@ test pg-sequence-empty-pgdump-query {
 }
 expect {}
 
+test pg-get-sequence-data-gives-the-state-of-each-sequence {
+    CREATE SEQUENCE fresh_seq START 5;
+    CREATE SEQUENCE called_seq;
+    CREATE SEQUENCE set_seq;
+    SELECT nextval('called_seq'), nextval('called_seq'), setval('set_seq', 40, false);
+    SELECT c.relname, last_value, is_called
+    FROM pg_catalog.pg_sequence, pg_get_sequence_data(seqrelid), pg_class AS c
+    WHERE c.oid = seqrelid ORDER BY c.relname;
+    SELECT * FROM pg_get_sequence_data('called_seq');
+}
+expect {
+    1|2|40
+    called_seq|2|t
+    fresh_seq|5|f
+    set_seq|40|f
+    2|t
+}
+
+test pg-get-sequence-data-is-null-for-a-relation-that-is-not-a-sequence {
+    CREATE TABLE not_a_sequence (a int);
+    SELECT last_value IS NULL, is_called IS NULL
+    FROM pg_get_sequence_data('not_a_sequence'::regclass);
+    SELECT last_value IS NULL, is_called IS NULL FROM pg_get_sequence_data(99999);
+    SELECT last_value IS NULL, is_called IS NULL FROM pg_get_sequence_data(NULL);
+}
+expect {
+    t|t
+    t|t
+    t|t
+}
+
+test a-user-table-can-have-the-name-pg-get-sequence-data {
+    CREATE SEQUENCE beside_the_table;
+    CREATE TABLE pg_get_sequence_data (a int);
+    INSERT INTO pg_get_sequence_data VALUES (42);
+    SELECT a FROM pg_get_sequence_data;
+    SELECT last_value, is_called FROM pg_get_sequence_data('beside_the_table');
+}
+expect {
+    42
+    1|f
+}
+
+test pg-get-sequence-data-refuses-an-argument-that-is-not-an-oid {
+    SELECT * FROM pg_get_sequence_data(4294967296);
+}
+@sqlstate 22003
+expect error {OID out of range}
+
+test pg-get-sequence-data-is-not-a-relation {
+    CREATE SEQUENCE not_read_as_a_relation;
+    SELECT * FROM pg_get_sequence_data;
+}
+@sqlstate 42P01
+expect error {relation "pg_get_sequence_data" does not exist}
+@sqlstate 42P01
+expect @tursopg error {no such table: pg_get_sequence_data}
+
+test pg-get-sequence-data-is-not-a-relation-with-a-filter-on-its-argument {
+    CREATE SEQUENCE not_read_by_a_filter START 5;
+    SELECT * FROM pg_get_sequence_data WHERE sequence_oid = 'not_read_by_a_filter'::regclass;
+}
+@sqlstate 42P01
+expect error {relation "pg_get_sequence_data" does not exist}
+@sqlstate 42P01
+expect @tursopg error {no such table: pg_get_sequence_data}
+
+test pg-get-sequence-data-takes-a-column-alias-list {
+    CREATE SEQUENCE aliased_seq START 9;
+    SELECT f.a, f.b FROM pg_get_sequence_data('aliased_seq') AS f(a, b);
+}
+expect {
+    9|f
+}
+
+test pg-get-sequence-data-is-null-without-select-on-the-sequence {
+    CREATE SEQUENCE guarded_seq;
+    CREATE ROLE sequence_data_usage_role;
+    CREATE ROLE sequence_data_select_role;
+    GRANT USAGE ON SEQUENCE guarded_seq TO sequence_data_usage_role;
+    GRANT SELECT ON SEQUENCE guarded_seq TO sequence_data_select_role;
+    SET ROLE sequence_data_usage_role;
+    SELECT last_value IS NULL, is_called IS NULL FROM pg_get_sequence_data('guarded_seq');
+    SET ROLE sequence_data_select_role;
+    SELECT last_value, is_called FROM pg_get_sequence_data('guarded_seq');
+}
+expect {
+    t|t
+    1|f
+}
+
 test pg-sequence-metadata-matches-pg-class {
     CREATE TABLE seq_items (id bigint PRIMARY KEY, label text);
     CREATE INDEX seq_items_label ON seq_items (label);

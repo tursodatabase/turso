@@ -7543,14 +7543,17 @@ fn lateral_function_call(
     })
 }
 
-/// The rows of `pg_proc` of the set-returning functions of pg_catalog that
-/// are named `name`.
+/// The rows of `pg_proc` of the functions of pg_catalog that are named `name`
+/// and that tursopg can run in FROM: the set-returning functions, and the
+/// functions that return one row and have a table function.
 fn set_returning_functions(name: &str) -> &'static [&'static turso_pg_catalog::PgProc] {
     type Rows = std::collections::HashMap<&'static str, Vec<&'static turso_pg_catalog::PgProc>>;
     static ROWS: std::sync::LazyLock<Rows> = std::sync::LazyLock::new(|| {
         let mut rows = Rows::new();
         for row in &turso_pg_catalog::PG_PROC {
-            if row.proretset && row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE {
+            if (row.proretset || table_function(row.prosrc).is_some())
+                && row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE
+            {
                 rows.entry(row.proname).or_default().push(row);
             }
         }
