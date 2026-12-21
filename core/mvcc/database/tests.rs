@@ -737,7 +737,7 @@ fn gc_keeps_sole_current_version_for_reader_that_began_after_lwm_sample() {
     use crate::mvcc::database::WalPos;
 
     let store = empty_mv_store();
-    let lwm_sampled_while_idle = store.sample_gc_lwm();
+    let lwm_sampled_while_idle = store.sample_gc_lwm().lwm;
     assert_eq!(lwm_sampled_while_idle, u64::MAX);
 
     let reader_id: TxID = 9_000_100;
@@ -4224,7 +4224,7 @@ fn row_lock_gc_keeps_a_lock_committed_after_an_idle_horizon_sample() {
         .unwrap();
     commit_tx(db.mvcc_store.clone(), &db.conn, setup).unwrap();
 
-    let horizon = db.mvcc_store.row_lock_gc_horizon();
+    let horizon = db.mvcc_store.sample_gc_lwm().row_lock_horizon();
 
     let deleter_conn = db
         .db
@@ -4269,12 +4269,13 @@ fn row_lock_gc_incremental_with_zero_budget_does_not_report_completion() {
         .unwrap();
     commit_tx(db.mvcc_store.clone(), &db.conn, tx).unwrap();
 
+    let horizon = db.mvcc_store.sample_gc_lwm().row_lock_horizon();
     assert!(
-        !db.mvcc_store.gc_row_locks_incremental(0),
+        !db.mvcc_store.gc_row_locks_incremental(horizon, 0),
         "a zero-entry pass must not claim it swept the lock map"
     );
     assert_eq!(db.mvcc_store.debug_gc_snapshot().locked_rows, 1);
-    assert!(db.mvcc_store.gc_row_locks_incremental(1));
+    assert!(db.mvcc_store.gc_row_locks_incremental(horizon, 1));
     assert_eq!(db.mvcc_store.debug_gc_snapshot().locked_rows, 0);
 }
 

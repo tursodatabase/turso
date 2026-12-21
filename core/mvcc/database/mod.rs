@@ -4787,6 +4787,17 @@ pub struct Watermarks {
     pub durable_txid_max: u64,
 }
 
+/// The low-water mark and the clock, read together under the clock lock.
+#[derive(Debug, Clone, Copy)]
+struct GcSample {
+    /// The lowest begin timestamp of the open transactions, or `u64::MAX` when
+    /// no transaction is open.
+    lwm: u64,
+    /// The timestamp that the clock gave to the sample. A transaction that
+    /// begins or commits after the sample gets a higher one.
+    now: u64,
+}
+
 /// SkipMap / GC counters for debugging (see [`MvStore::debug_gc_snapshot`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GcDebugSnapshot {
@@ -8549,18 +8560,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         current.saturating_sub(at_last) >= threshold as usize
     }
 
-    /// Sample the GC low-water mark under the clock lock.
+    /// Sample the GC low-water mark and the clock under the clock lock.
     ///
     /// `begin_tx` publishes into `txs` under that same lock, so a sample taken
     /// here cannot miss a transaction mid-publish. Call this *before* taking
     /// any version-chain write lock. Taking the clock while holding a chain
     /// lock deadlocks against Passive publish (`clock` then `versions.write()`).
-    fn sample_gc_lwm(&self) -> u64 {
+    fn sample_gc_lwm(&self) -> GcSample {
         let mut lwm = u64::MAX;
-        self.clock.get_timestamp(|_| {
+        let now = self.clock.get_timestamp(|_| {
             lwm = self.compute_lwm();
         });
-        lwm
+        GcSample { lwm, now }
     }
 
     /// Apply the chain rules with a previously sampled LWM.
@@ -8651,7 +8662,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let _gate = GcGate(&self.gc_in_progress);
 
         let passive = self.experimental_mvcc_passive_checkpoint;
-        let lwm = self.sample_gc_lwm();
+        let sample = self.sample_gc_lwm();
+        let lwm = sample.lwm;
 
         // Short-circuit when a long-running transaction has pinned the LWM at
         // the same value since the last pass: nothing newly reclaimable can
@@ -8709,7 +8721,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // `gc_index_incremental`). Each map has an independent cursor so a
         // single huge index can't force an unbounded pass.
         dropped += self.gc_index_incremental(lwm, ckpt_max, max_chains);
-        let row_locks_wrapped = self.gc_row_locks_incremental(max_chains);
+        let row_locks_wrapped =
+            self.gc_row_locks_incremental(sample.row_lock_horizon(), max_chains);
 
         self.dec_live_version_count_approx(dropped);
         // Reset the trigger baseline so `should_gc` measures growth from here.
@@ -8810,7 +8823,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         reader_mark_floor: WalPos,
     ) -> usize {
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
-        let lwm = self.sample_gc_lwm();
+        let sample = self.sample_gc_lwm();
+        let lwm = sample.lwm;
         let mut referenced_tx_ids = HashSet::default();
 
         let dropped = self.gc_table_row_versions(
@@ -8827,7 +8841,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             reader_mark_floor,
         );
         self.dec_live_version_count_approx(dropped);
-        self.gc_all_row_locks();
+        self.gc_all_row_locks(sample.row_lock_horizon());
         let pruned_finalized = self.prune_finalized_tx_states(&referenced_tx_ids);
 
         tracing::trace!(
