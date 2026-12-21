@@ -217,13 +217,14 @@ fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_
 }
 
 // D-59: child row inserted while the delete of its parent is open
-// tursopg: the INSERT fails at once with SQLSTATE 40001
-// (serialization_failure), because a row lock does not wait for the
-// transaction that deleted the row. After the ROLLBACK of the DELETE, the
-// same INSERT succeeds.
+// tursopg: the INSERT succeeds at once, because a row lock does not wait
+// for the transaction that deleted the row. Then the COMMIT of the DELETE
+// fails with SQLSTATE 40001 (serialization_failure): of two open
+// transactions, the one that commits second fails.
 // PostgreSQL (REPEATABLE READ): the INSERT waits for the transaction of the
-// DELETE, and succeeds after its ROLLBACK. If that transaction commits, the
-// INSERT fails with SQLSTATE 40001 in both.
+// DELETE. After its COMMIT, the INSERT fails with SQLSTATE 40001, so the
+// transaction that deleted first wins. In both, no profile references a
+// missing user.
 #[turso_macros::test]
 fn gap_d_59_tursopg_returns_wrong_result_child_insert_while_a_parent_delete_is_open(
     db: TempDatabase,
@@ -235,17 +236,20 @@ fn gap_d_59_tursopg_returns_wrong_result_child_insert_while_a_parent_delete_is_o
         .execute("DELETE FROM auth.users WHERE id = 2")
         .unwrap();
 
-    // WHEN: the first connection inserts a profile of user 2.
-    let error = first
-        .execute("INSERT INTO profiles VALUES (20, 2)")
-        .unwrap_err();
-
-    // THEN: the INSERT fails. After the ROLLBACK of the DELETE it succeeds.
-    assert_eq!(error.sqlstate, "40001");
-    second.execute("ROLLBACK").unwrap();
+    // WHEN: the first connection inserts a profile of user 2. Then the
+    // transaction of the second connection commits.
     first
         .execute("INSERT INTO profiles VALUES (20, 2)")
         .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: the profile is stored, the COMMIT of the DELETE fails, and no
+    // profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT count(*) FROM profiles WHERE id = 20"),
+        "1"
+    );
     assert_eq!(orphan_profiles(&first), "");
 }
 

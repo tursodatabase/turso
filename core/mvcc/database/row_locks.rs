@@ -16,15 +16,19 @@
 //! fails one of the two transactions with [`LimboError::RowLockConflict`]:
 //!
 //! - A transaction cannot lock a row that another transaction removed, when
-//!   that transaction is still open or committed after the snapshot of the
-//!   locker. The statement that takes the lock fails at once, as a write to a
-//!   row that another open transaction wrote does. A transaction that has the
-//!   lock already does not fail here: the next rule decides.
-//! - A transaction that removes a row does not fail at once when another open
-//!   transaction has a lock on the row. Their commits decide. A transaction
-//!   fails when the other one has a commit timestamp that is after its
-//!   snapshot and before its own commit timestamp. So of two open
-//!   transactions, the one that commits first wins.
+//!   that transaction committed after the snapshot of the locker, or is
+//!   committing now. The statement that takes the lock fails at once. A
+//!   transaction that has the lock already does not fail here: the next rule
+//!   decides.
+//! - In each other case, the commits of the two transactions decide. A
+//!   transaction that removes a row does not fail at once when another open
+//!   transaction has a lock on the row. A transaction that takes a lock does
+//!   not fail at once when an open transaction that is not committing removed
+//!   the row: an UPDATE ends the old version of a row and then adds the new
+//!   one, so such a row can come back. At commit, a transaction fails when the
+//!   other one has a commit timestamp that is after its snapshot and before
+//!   its own commit timestamp. So of two open transactions, the one that
+//!   commits first wins.
 //!
 //! The transaction that commits second always finds the locks and writes of
 //! the other one, because each transaction takes its locks and writes before
@@ -109,11 +113,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Locks the row `id` for transaction `tx_id`.
     ///
     /// Fails with [`LimboError::RowLockConflict`] when another transaction
-    /// deleted the row or changed its key, and that transaction is still open
+    /// deleted the row or changed its key, and that transaction is committing
     /// or committed after the snapshot of `tx_id`. The row must be visible to
     /// `tx_id`. Commit checks the lock again, because a transaction can remove
-    /// the row after `tx_id` locked it. So a lock that `tx_id` has already
-    /// needs no check here.
+    /// the row after `tx_id` locked it, and to decide against a transaction
+    /// that was open at the time of the lock. So a lock that `tx_id` has
+    /// already needs no check here.
     pub(in crate::mvcc) fn lock_row(&self, tx_id: TxID, id: RowID) -> Result<()> {
         let tx = self
             .txs
@@ -328,10 +333,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         };
         match (other_state, end_ts) {
             (TransactionState::Committed(commit_ts), _) => commit_ts > tx.begin_ts,
-            // `tx` wants a lock on a row that an open transaction removed. The
-            // second of the two fails at once, as the second writer of a row
-            // does.
-            (TransactionState::Active | TransactionState::Preparing(_), None) => true,
+            // `tx` wants a lock on a row that a committing transaction
+            // removed. That transaction has the lower commit timestamp, so
+            // `tx` fails now, and not at its commit.
+            (TransactionState::Preparing(_), None) => true,
+            // An active transaction can be in the middle of an UPDATE, which
+            // ends the old version of the row and then adds the new one.
+            // Until then the row looks removed. So the commits decide.
+            (TransactionState::Active, None) => false,
             // A transaction preparing at or before `tx.begin_ts` is already in
             // `tx`'s snapshot via speculative reads/ignores and commit
             // dependencies. Otherwise the lower commit timestamp wins: `tx` is
