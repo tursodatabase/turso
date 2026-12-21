@@ -243,7 +243,7 @@ or transaction sequence and dropped after measurement. The same boundaries apply
 under CodSpeed instrumentation.
 Existing Criterion profiles retain their separate harness and measurement rules.
 
-# Memory of databases, connections, statements, sorted rows and joined rows
+# Memory of databases, connections, statements, sorted rows, joined rows and row locks
 
 `codspeed/benches/footprint.rs` measures the memory that open databases,
 connections and prepared statements keep. A benchmark keeps 1, 8 or 32
@@ -258,7 +258,11 @@ rows in memory. `spilled_sorted_rows[100000]` does the same sort with the
 smallest page cache (200 pages), so the sorter writes the rows to a file in
 three sorted runs and merges them. `joined_rows[10000]` joins two tables of
 10,000 rows on a column that has no index, so the join keeps the rows of one
-table in a hash table and probes it once for each row of the other table. The
+table in a hash table and probes it once for each row of the other table.
+`locked_parent_rows[10000]` inserts one child row for each of 10,000 parent
+rows in one transaction of an MVCC database. The foreign key check of each
+child row locks its parent row, so the transaction holds 10,000 row locks, and
+the peak grows with the memory of one row lock and one child row. The
 workloads are in `src/footprint.rs`.
 
 ```bash

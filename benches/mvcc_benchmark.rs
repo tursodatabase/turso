@@ -6,12 +6,14 @@ use turso_sqlite::SqliteDialect;
 
 #[cfg(not(feature = "codspeed"))]
 use criterion::{
-    async_executor::FuturesExecutor, criterion_group, criterion_main, Criterion, Throughput,
+    async_executor::FuturesExecutor, criterion_group, criterion_main, Bencher, Criterion,
+    Throughput,
 };
 
 #[cfg(feature = "codspeed")]
 use codspeed_criterion_compat::{
-    async_executor::FuturesExecutor, criterion_group, criterion_main, Criterion, Throughput,
+    async_executor::FuturesExecutor, criterion_group, criterion_main, Bencher, Criterion,
+    Throughput,
 };
 
 use turso_core::mvcc::clock::MvccClock;
@@ -369,8 +371,8 @@ fn run_to_completion(db: &Arc<Database>, stmt: &mut Statement) {
             // Drain the RETURNING rows.
             StepResult::Row => {}
             StepResult::Done => break,
-            StepResult::Busy => panic!("huge multi-write batch insert returned Busy"),
-            StepResult::Interrupt => panic!("huge multi-write batch insert was interrupted"),
+            StepResult::Busy => panic!("the benchmark statement returned Busy"),
+            StepResult::Interrupt => panic!("the benchmark statement was interrupted"),
         }
     }
 }
@@ -453,10 +455,350 @@ fn bench_huge_multi_write_rowid(c: &mut Criterion) {
     run_huge_multi_write(c, "mvcc-huge-multi-write-rowid", GhostPlacement::RowidProbe);
 }
 
+/// Rows that one transaction of the foreign key benchmarks writes.
+const FK_ROWS_PER_TXN: i64 = 100;
+/// Parent rows of [`bench_foreign_key_child_insert`]. The child rows of one
+/// transaction have different parent rows.
+const FK_PARENTS: i64 = 1_000;
+/// Transactions that a foreign key benchmark runs on one database. Then it
+/// makes a new database, so that the committed rows stay bounded.
+const FK_TXNS_PER_DB: u64 = 200;
+
+/// The cost of the row locks on child inserts: one transaction inserts 100
+/// child rows with one statement each. With foreign keys off, the inserts run
+/// no foreign key check and take no lock.
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_foreign_key_child_insert(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc-foreign-key-child-insert");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(FK_ROWS_PER_TXN as u64));
+
+    for (key, insert) in [
+        ("rowid", "INSERT INTO child VALUES (?1, ?2, NULL)"),
+        ("unique", "INSERT INTO child VALUES (?1, NULL, 'k' || ?2)"),
+    ] {
+        for (foreign_keys, setting) in [(true, "on"), (false, "off")] {
+            group.bench_function(format!("key={key}/foreign_keys={setting}"), |b| {
+                measure_on_fresh_state(
+                    b,
+                    FK_TXNS_PER_DB,
+                    || ChildWriter::new(insert, foreign_keys),
+                    ChildWriter::insert_children,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+/// The cost of the lock check on a long version chain: a transaction inserts
+/// one child row and commits, after the parent row got new versions that its
+/// snapshot does not have. The time must not grow with the number of versions.
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_foreign_key_updated_parent(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc-foreign-key-updated-parent");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(1));
+
+    for newer_versions in [0, 1_000] {
+        group.bench_function(format!("newer_parent_versions={newer_versions}"), |b| {
+            measure_on_fresh_state(
+                b,
+                OldSnapshotWriters::COUNT,
+                || OldSnapshotWriters::new(newer_versions),
+                OldSnapshotWriters::insert_child,
+            );
+        });
+    }
+    group.finish();
+}
+
+/// The cost of the row locks on a commit that takes none: a transaction
+/// deletes 100 rows of a table without a foreign key and commits, while the
+/// store has row locks on the rows of another table. The time must not grow
+/// with the number of row locks.
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_commit_next_to_row_locks(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc-commit-next-to-row-locks");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(FK_ROWS_PER_TXN as u64));
+
+    for row_locks in [0, 100_000] {
+        group.bench_function(format!("row_locks={row_locks}"), |b| {
+            measure_on_fresh_state(
+                b,
+                FK_TXNS_PER_DB,
+                || PlainDeleter::new(row_locks),
+                PlainDeleter::delete_rows,
+            );
+        });
+    }
+    group.finish();
+}
+
+/// Runs `run` once for each iteration on a state that `setup` makes, and
+/// measures only `run`. `run` gets the number of the iteration on this state.
+/// After `runs_per_state` iterations, `setup` makes a new state.
+///
+/// codspeed-criterion-compat does not run the closure of `iter_custom`, so a
+/// CodSpeed build makes one state before `iter`, which calls its closure only
+/// a few times.
+fn measure_on_fresh_state<S>(
+    b: &mut Bencher<'_>,
+    runs_per_state: u64,
+    setup: impl Fn() -> S,
+    mut run: impl FnMut(&mut S, u64),
+) {
+    #[cfg(feature = "codspeed")]
+    {
+        let mut state = setup();
+        let mut iteration = 0;
+        b.iter(|| {
+            assert!(iteration < runs_per_state, "the state is used up");
+            run(&mut state, iteration);
+            iteration += 1;
+        });
+    }
+    #[cfg(not(feature = "codspeed"))]
+    b.iter_custom(|iters| {
+        let mut total = Duration::ZERO;
+        let mut state = None;
+        for iteration in 0..iters {
+            let run_on_state = iteration % runs_per_state;
+            if run_on_state == 0 {
+                // Drop the old state first, so that one database is in memory.
+                drop(state.take());
+                state = Some(setup());
+            }
+            let state = state.as_mut().expect("the first iteration makes a state");
+            let start = Instant::now();
+            run(state, run_on_state);
+            total += start.elapsed();
+        }
+        total
+    });
+}
+
+/// A connection that inserts child rows.
+struct ChildWriter {
+    db: ForeignKeyDb,
+    _conn: Arc<Connection>,
+    begin: Statement,
+    insert: Statement,
+    commit: Statement,
+}
+
+impl ChildWriter {
+    /// `insert` takes the id of the child row and the id of its parent row.
+    fn new(insert: &str, foreign_keys: bool) -> Self {
+        let db = ForeignKeyDb::new(FK_PARENTS);
+        let conn = db.connect(foreign_keys);
+        Self {
+            begin: conn.prepare("BEGIN CONCURRENT").unwrap(),
+            insert: conn.prepare(insert).unwrap(),
+            commit: conn.prepare("COMMIT").unwrap(),
+            _conn: conn,
+            db,
+        }
+    }
+
+    /// Transaction number `txn` on this database: it inserts
+    /// [`FK_ROWS_PER_TXN`] child rows, each of another parent row.
+    fn insert_children(&mut self, txn: u64) {
+        run(&self.db, &mut self.begin, &[]);
+        let first_id = txn as i64 * FK_ROWS_PER_TXN;
+        for id in first_id..first_id + FK_ROWS_PER_TXN {
+            run(&self.db, &mut self.insert, &[id, id % FK_PARENTS + 1]);
+        }
+        run(&self.db, &mut self.commit, &[]);
+    }
+}
+
+/// Open transactions that took their snapshot before the one parent row got
+/// new versions.
+struct OldSnapshotWriters {
+    db: ForeignKeyDb,
+    writers: Vec<OldSnapshotWriter>,
+}
+
+struct OldSnapshotWriter {
+    _conn: Arc<Connection>,
+    insert: Statement,
+    commit: Statement,
+}
+
+impl OldSnapshotWriters {
+    /// The number of open transactions. Each one is measured once.
+    const COUNT: u64 = 64;
+
+    fn new(newer_versions: usize) -> Self {
+        let db = ForeignKeyDb::new(1);
+        let writers = (0..Self::COUNT)
+            .map(|_| {
+                let conn = db.connect(true);
+                db.begin_with_snapshot(&conn);
+                OldSnapshotWriter {
+                    insert: conn
+                        .prepare("INSERT INTO child VALUES (?1, 1, NULL)")
+                        .unwrap(),
+                    commit: conn.prepare("COMMIT").unwrap(),
+                    _conn: conn,
+                }
+            })
+            .collect();
+        let mut update = db
+            .conn
+            .prepare("UPDATE parent SET n = n + 1 WHERE id = 1")
+            .unwrap();
+        for _ in 0..newer_versions {
+            run(&db, &mut update, &[]);
+        }
+        Self { db, writers }
+    }
+
+    /// Transaction number `txn` inserts a child row of the parent row, and
+    /// commits.
+    fn insert_child(&mut self, txn: u64) {
+        let writer = &mut self.writers[txn as usize];
+        run(&self.db, &mut writer.insert, &[txn as i64 + 1]);
+        run(&self.db, &mut writer.commit, &[]);
+    }
+}
+
+/// A connection that deletes rows of `plain`, a table without a foreign key,
+/// while the store has row locks on the rows of `parent`.
+struct PlainDeleter {
+    db: ForeignKeyDb,
+    /// An open transaction with a snapshot from before the child rows. Their
+    /// row locks stay until it ends.
+    _old_snapshot: Arc<Connection>,
+    _conn: Arc<Connection>,
+    begin: Statement,
+    delete: Statement,
+    commit: Statement,
+}
+
+impl PlainDeleter {
+    fn new(row_locks: usize) -> Self {
+        let db = ForeignKeyDb::new(row_locks.max(1) as i64);
+        db.conn
+            .execute(format!(
+                "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < {}) \
+                 INSERT INTO plain SELECT i, 0 FROM seq",
+                FK_TXNS_PER_DB as i64 * FK_ROWS_PER_TXN
+            ))
+            .unwrap();
+        let old_snapshot = db.connect(false);
+        db.begin_with_snapshot(&old_snapshot);
+        if row_locks > 0 {
+            // The foreign key check of each child row locks its parent row.
+            db.connect(true)
+                .execute("INSERT INTO child SELECT id, id, NULL FROM parent")
+                .unwrap();
+        }
+        let locked_rows = db.db.get_mv_store().as_ref().unwrap().debug_gc_snapshot();
+        assert_eq!(locked_rows.locked_rows, row_locks);
+
+        let conn = db.connect(true);
+        Self {
+            begin: conn.prepare("BEGIN CONCURRENT").unwrap(),
+            delete: conn
+                .prepare("DELETE FROM plain WHERE id BETWEEN ?1 AND ?2")
+                .unwrap(),
+            commit: conn.prepare("COMMIT").unwrap(),
+            _old_snapshot: old_snapshot,
+            _conn: conn,
+            db,
+        }
+    }
+
+    /// Transaction number `txn` on this database: it deletes
+    /// [`FK_ROWS_PER_TXN`] rows of `plain`.
+    fn delete_rows(&mut self, txn: u64) {
+        let first_id = txn as i64 * FK_ROWS_PER_TXN + 1;
+        run(&self.db, &mut self.begin, &[]);
+        run(
+            &self.db,
+            &mut self.delete,
+            &[first_id, first_id + FK_ROWS_PER_TXN - 1],
+        );
+        run(&self.db, &mut self.commit, &[]);
+    }
+}
+
+/// A fresh MVCC database with `parents` rows in `parent`. A row of `child`
+/// references a parent row by its rowid (`parent_id`) or by its UNIQUE key
+/// (`parent_code`). The table `plain` has no foreign key.
+struct ForeignKeyDb {
+    db: Arc<Database>,
+    conn: Arc<Connection>,
+}
+
+impl ForeignKeyDb {
+    fn new(parents: i64) -> Self {
+        let io = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        // Keep every row version and row lock in the MvStore, so that the
+        // benchmarks measure them and not checkpoint I/O.
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.wal_auto_actions_disable();
+        conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, n INTEGER)")
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+             parent_id INTEGER REFERENCES parent(id), parent_code TEXT REFERENCES parent(code))",
+        )
+        .unwrap();
+        conn.execute("CREATE TABLE plain(id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        conn.execute(format!(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < {parents}) \
+             INSERT INTO parent SELECT i, 'k' || i, 0 FROM seq"
+        ))
+        .unwrap();
+        Self { db, conn }
+    }
+
+    /// A new connection with foreign keys on or off.
+    fn connect(&self, foreign_keys: bool) -> Arc<Connection> {
+        let conn = self
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.set_foreign_keys_enabled(foreign_keys);
+        conn
+    }
+
+    /// Starts a concurrent transaction on `conn`, with its snapshot. A
+    /// transaction takes its snapshot at its first statement.
+    fn begin_with_snapshot(&self, conn: &Arc<Connection>) {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        let mut read = conn.prepare("SELECT count(*) FROM parent").unwrap();
+        run(self, &mut read, &[]);
+    }
+}
+
+/// Runs `stmt` with the parameters `params`, and resets it.
+fn run(db: &ForeignKeyDb, stmt: &mut Statement, params: &[i64]) {
+    for (position, param) in (1..).zip(params) {
+        let position = NonZeroUsize::new(position).expect("positions start at 1");
+        stmt.bind_at(position, Value::from_i64(*param)).unwrap();
+    }
+    run_to_completion(&db.db, stmt);
+    stmt.reset().unwrap();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = bench, bench_huge_multi_write, bench_huge_multi_write_rowid
+    targets = bench, bench_huge_multi_write, bench_huge_multi_write_rowid,
+        bench_foreign_key_child_insert, bench_foreign_key_updated_parent,
+        bench_commit_next_to_row_locks
 }
 
 criterion_main!(benches);
