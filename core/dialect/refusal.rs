@@ -89,7 +89,10 @@ impl Refusal<'_> {
                 LimboError::MisusedWindowFunction
             }
             Self::PositionNotInSelectList { .. } => LimboError::InvalidColumnReference,
-            _ => LimboError::ParseError,
+            Self::CompoundColumnCount { .. }
+            | Self::ScalarSubqueryColumnCount { .. }
+            | Self::NoConflictTarget { .. }
+            | Self::ReservedObjectName { .. } => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
