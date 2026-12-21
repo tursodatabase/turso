@@ -1839,9 +1839,10 @@ macro_rules! builtin_catalogs {
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
             // pg_class, pg_constraint, pg_depend, pg_description, pg_enum,
-            // pg_index, pg_init_privs, pg_namespace, pg_parameter_acl,
-            // pg_policy, pg_publication, pg_publication_namespace,
-            // pg_publication_rel, pg_sequence and pg_type.
+            // pg_foreign_server, pg_index, pg_init_privs, pg_namespace,
+            // pg_parameter_acl, pg_policy, pg_publication,
+            // pg_publication_namespace, pg_publication_rel, pg_sequence and
+            // pg_type.
             (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
@@ -1858,6 +1859,7 @@ macro_rules! builtin_catalogs {
             (PgPublication::OID as i64, PgPublication::NAME, RelationKind::Table, false),
             (PgPublicationNamespace::OID as i64, PgPublicationNamespace::NAME, RelationKind::Table, false),
             (PgPublicationRel::OID as i64, PgPublicationRel::NAME, RelationKind::Table, false),
+            (turso_pg_catalog::PgForeignServer::OID as i64, turso_pg_catalog::PgForeignServer::NAME, RelationKind::Table, false),
             // register_catalog_modules registers these, which have no rows
             // and the number of columns of PostgreSQL. pg_subscription is
             // not here: it lacks columns of PostgreSQL.
@@ -1878,7 +1880,6 @@ macro_rules! builtin_catalogs {
             (3600, "pg_ts_dict", RelationKind::Table, false),
             (3602, "pg_ts_config", RelationKind::Table, false),
             (2328, "pg_foreign_data_wrapper", RelationKind::Table, false),
-            (1417, "pg_foreign_server", RelationKind::Table, false),
             (826, "pg_default_acl", RelationKind::Table, false),
             (2607, "pg_conversion", RelationKind::Table, false),
             (3541, "pg_range", RelationKind::Table, false),
@@ -4135,13 +4136,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             "CREATE TABLE pg_foreign_data_wrapper (
             oid INTEGER, fdwname name, fdwowner INTEGER, fdwhandler INTEGER,
             fdwvalidator INTEGER, fdwacl TEXT[], fdwoptions TEXT[], tableoid INTEGER HIDDEN
-        ) STRICT",
-        ),
-        (
-            "pg_foreign_server",
-            "CREATE TABLE pg_foreign_server (
-            oid INTEGER, srvname name, srvowner INTEGER, srvfdw INTEGER, srvtype TEXT,
-            srvversion TEXT, srvacl TEXT[], srvoptions TEXT[], tableoid INTEGER HIDDEN
         ) STRICT",
         ),
         (
