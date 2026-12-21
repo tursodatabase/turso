@@ -6176,7 +6176,7 @@ impl Pager {
                         }
                     };
                     *self.allocate_page1_state.write() = AllocatePage1State::Syncing {
-                        page: page.clone(),
+                        page,
                         completion: c.clone(),
                     };
                     io_yield_one!(c);
