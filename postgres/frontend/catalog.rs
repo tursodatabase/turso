@@ -2461,7 +2461,11 @@ impl SnapshotRows for PgAttributeTable {
                     acl: column_acl(column_acls, &column.name),
                     ..AttributeExtras::NONE
                 };
-                rows.push(attribute_row(oid, position, column.into(), &extras));
+                let column = AttributeColumn {
+                    dimensions: bootstrap_dimensions(column),
+                    ..column.into()
+                };
+                rows.push(attribute_row(oid, position, column, &extras));
             }
         }
         rows
@@ -2568,6 +2572,16 @@ impl<'a> From<&'a turso_core::schema::Column> for AttributeColumn<'a> {
             not_null: column.notnull(),
         }
     }
+}
+
+/// The attndims of a column of a built-in catalog. As DefineAttr of
+/// bootstrap.c does, a column of an array type has 1 dimension.
+fn bootstrap_dimensions(column: &turso_core::schema::Column) -> u32 {
+    let ty = column
+        .value_type()
+        .expect("a column of a built-in catalog has a type");
+    let row = PgType::by_oid(ty.ty.id.0).expect("a catalog column has a built-in type");
+    u32::from(row.typelem != 0 && row.typlen < 0)
 }
 
 /// exprType, exprTypmod and exprCollation of a bound index key.

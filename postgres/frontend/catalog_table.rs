@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
             "CREATE TABLE pg_init_privs (objoid oid, classoid oid, objsubid int4, \
-             privtype char, initprivs aclitem[], tableoid oid HIDDEN)"
+             privtype char, initprivs _aclitem, tableoid oid HIDDEN)"
         );
         assert_eq!(
             catalog::<PgInitPrivs>().create_sql[0],

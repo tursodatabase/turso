@@ -3539,6 +3539,21 @@ expect {
     d|23|0|integer
 }
 
+# Bootstrap gives each array column of a catalog 1 dimension.
+test pg-attribute-array-columns-of-catalogs-have-one-dimension {
+    SELECT c.relname, a.attname, a.atttypid, a.attndims
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE a.attname IN ('relacl', 'reloptions', 'relname', 'initprivs')
+        AND c.relname IN ('pg_class', 'pg_init_privs')
+    ORDER BY 1, 2;
+}
+expect {
+    pg_class|relacl|1034|1
+    pg_class|relname|19|0
+    pg_class|reloptions|1009|1
+    pg_init_privs|initprivs|1034|1
+}
+
 test pg-attribute-typmod-of-varchar-and-numeric-columns {
     CREATE TABLE typmods (n numeric(10,2), p numeric(7), v varchar(5), a varchar(3)[], t text, d numeric(5,-2));
     SELECT a.attname, a.atttypmod, format_type(a.atttypid, a.atttypmod)

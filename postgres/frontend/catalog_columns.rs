@@ -24,7 +24,7 @@ use crate::typer::PgTyper;
 pub(crate) fn typed_schema(name: &str, tableoid: bool) -> String {
     let mut columns: Vec<String> = relation_columns(name)
         .iter()
-        .map(|(column, ty)| format!("{column} {}", type_name(ty)))
+        .map(|(column, ty)| format!("{column} {ty}"))
         .collect();
     if tableoid {
         columns.push("tableoid oid HIDDEN".to_string());
@@ -125,15 +125,6 @@ fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {
             })
         })
         .collect()
-}
-
-/// The type name for a virtual table schema: `_oid` becomes `oid[]`, and `char`
-/// becomes `"char"`, because the typer looks names up in pg_type.
-fn type_name(bki: &str) -> String {
-    match bki.strip_prefix('_') {
-        Some(element) => format!("{element}[]"),
-        None => bki.to_string(),
-    }
 }
 
 /// The columns of system view `name`, with `postgres.bki` type names.
@@ -573,12 +564,5 @@ mod tests {
             "CREATE TABLE pg_am (oid oid, amname name, amhandler regproc, \
              amtype char, tableoid oid HIDDEN)"
         );
-    }
-
-    #[test]
-    fn an_array_type_is_written_with_brackets() {
-        assert_eq!(type_name("_oid"), "oid[]");
-        assert_eq!(type_name("_char"), "char[]");
-        assert_eq!(type_name("char"), "char");
     }
 }
