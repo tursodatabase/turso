@@ -15,7 +15,7 @@ use crate::schema::{Schema, Sequence, Table};
 use crate::skiplist::comparator::BasicComparator;
 use crate::skiplist::equivalent::{Comparable, Equivalent};
 use crate::skiplist::map::Entry;
-use crate::skiplist::SkipMap;
+use crate::skiplist::{SkipMap, SkipSet};
 use crate::state_machine::StateMachine;
 use crate::state_machine::StateTransition;
 use crate::state_machine::TransitionResult;
@@ -4846,6 +4846,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// Row locks, keyed by the [`RowID`] of the version chain that they cover.
     /// See the `row_locks` module.
     row_locks: RowLockMap<A>,
+    /// The tables and indexes whose rows got a row lock since the store
+    /// opened. Commit skips the row lock check for the rows of other tables.
+    row_lock_tables: SkipSet<MVTableId, BasicComparator, A>,
     /// Table ID is an opaque identifier that is only meaningful to the MV store.
     /// Each checkpointed MVCC table corresponds to a single B-tree on the pager,
     /// which naturally has a root page.
@@ -4981,6 +4984,11 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// crosses `gc_version_threshold`, giving a roughly fixed GC cadence per N
     /// new versions regardless of how many a single pass reclaims.
     live_versions_at_last_gc: AtomicUsize,
+    /// The lowest number of `row_locks` entries since the end of the last
+    /// `gc_incremental` pass. `should_gc` also fires once the map has grown
+    /// from there by the number of entries that one pass can remove, so that
+    /// the passes keep up with new locks.
+    row_locks_at_last_gc: AtomicUsize,
     /// Growth in `live_version_count_approx` (number of newly inserted versions since
     /// the last GC pass) that triggers an incremental GC pass on the commit
     /// path. Negative disables inline GC entirely. Configurable via the
@@ -5111,6 +5119,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(Self {
             rows: SkipMap::new_in(alloc.clone()),
             row_locks: SkipMap::new_in(alloc.clone()),
+            row_lock_tables: SkipSet::new_in(alloc.clone()),
             table_id_to_rootpage,
             index_rows: SkipMap::new_in(alloc.clone()),
             index_rows_epoch: AtomicU64::new(0),
@@ -5145,6 +5154,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             sequence_allocations: Mutex::new(HashMap::default()),
             live_version_count_approx: AtomicUsize::new(0),
             live_versions_at_last_gc: AtomicUsize::new(0),
+            row_locks_at_last_gc: AtomicUsize::new(0),
             gc_version_threshold: AtomicI64::new(Self::DEFAULT_GC_VERSION_THRESHOLD),
             gc_table_cursor: Mutex::new(None),
             gc_index_cursor: Mutex::new(None),
@@ -8581,8 +8591,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Whether an incremental GC pass should run now: inline GC is enabled
-    /// (threshold >= 0) and `live_version_count_approx` has grown past the threshold
-    /// since the last pass. Heuristic — drift only changes GC frequency.
+    /// (threshold >= 0), and since the last pass either
+    /// `live_version_count_approx` has grown past the threshold or `row_locks`
+    /// has grown by `MAX_CHAINS_PER_GC` entries. Heuristic — drift only
+    /// changes GC frequency.
     pub fn should_gc(&self) -> bool {
         let threshold = self.gc_version_threshold.load(Ordering::Relaxed);
         if threshold < 0 {
@@ -8590,7 +8602,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
         let current = self.live_version_count_approx.load(Ordering::Relaxed);
         let at_last = self.live_versions_at_last_gc.load(Ordering::Relaxed);
-        current.saturating_sub(at_last) >= threshold as usize
+        if current.saturating_sub(at_last) >= threshold as usize {
+            return true;
+        }
+        // A rollback and a checkpoint remove lock entries too, so the
+        // baseline follows the map down.
+        let locks = self.row_locks.len();
+        let locks_at_last = self
+            .row_locks_at_last_gc
+            .fetch_min(locks, Ordering::Relaxed)
+            .min(locks);
+        locks - locks_at_last >= Self::MAX_CHAINS_PER_GC
     }
 
     /// Sample the GC low-water mark and the clock under the clock lock.
@@ -8706,10 +8728,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // the trigger baseline so `should_gc` doesn't spin on every commit
         // while the LWM is stuck.
         if lwm != u64::MAX && lwm == self.gc_last_lwm.load(Ordering::Relaxed) {
-            self.live_versions_at_last_gc.store(
-                self.live_version_count_approx.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+            self.reset_gc_baseline();
             return 0;
         }
 
@@ -8758,11 +8777,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.gc_row_locks_incremental(sample.row_lock_horizon(), max_chains);
 
         self.dec_live_version_count_approx(dropped);
-        // Reset the trigger baseline so `should_gc` measures growth from here.
-        self.live_versions_at_last_gc.store(
-            self.live_version_count_approx.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
+        self.reset_gc_baseline();
 
         // Record the LWM only once a full cycle (all cursors wrapped back to
         // the start) has completed at this LWM, so the short-circuit above
@@ -8783,6 +8798,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             );
         }
         dropped
+    }
+
+    /// Makes `should_gc` measure growth from the current sizes.
+    fn reset_gc_baseline(&self) {
+        self.live_versions_at_last_gc.store(
+            self.live_version_count_approx.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.row_locks_at_last_gc
+            .store(self.row_locks.len(), Ordering::Relaxed);
     }
 
     /// Resumable index-chain GC: the index-map counterpart to the table sweep

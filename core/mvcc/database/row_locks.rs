@@ -35,6 +35,9 @@
 //! the holder, so its own checks cannot find them. For example, a transaction
 //! with an older snapshot must not delete a parent row whose child row the holder
 //! inserted. Garbage collection removes a lock when no such transaction is left.
+//! The lock stays that long even if the child row is deleted in between, so
+//! such a delete of the parent row can fail without need. A rollback removes
+//! the locks of its transaction at once.
 //!
 //! The locks are in a map of their own, keyed by the [`RowID`] of the table row
 //! or index entry, like the version chains. So a row that is only in the B-tree
@@ -194,6 +197,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         id: RowID,
     ) -> Result<RowLockMapEntry<'_, A>, TryReserveError> {
+        // Commit skips the lock check for a table that is not in
+        // `row_lock_tables`, so the table goes in before its first lock.
+        self.row_lock_tables.try_get_or_insert(id.table_id)?;
         self.row_locks
             .try_get_or_insert_with(id, || Arc::new(RowLockEntry::default()))
     }
@@ -238,13 +244,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         versions: &RowVersions<A>,
         end_ts: u64,
     ) -> Result<()> {
-        let Some(map_entry) = self.row_locks.get(id) else {
+        if !self.row_lock_tables.contains(&id.table_id) {
             return Ok(());
-        };
+        }
+        // A write that leaves a version keeps the key of the row, so it
+        // conflicts with no lock.
         if chain_write_of(&versions.read(), TxTimestampOrID::TxID(tx.tx_id)) == ChainWrite::Replace
         {
             return Ok(());
         }
+        let Some(map_entry) = self.row_locks.get(id) else {
+            return Ok(());
+        };
         let holders = map_entry.value().holders.lock();
         if holders
             .committed_ts
@@ -355,9 +366,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         held.is_empty()
     }
 
-    /// Removes the locks that `tx` took after it had taken `keep` of them.
-    /// Rollback calls it with zero; a read-only commit calls it too, because
-    /// no write of the transaction depends on its locks.
+    /// Removes the locks that `tx` took after it had taken `keep` of them, and
+    /// the entries that they leave without a holder. Rollback calls it with
+    /// zero; a read-only commit calls it too, because no write of the
+    /// transaction depends on its locks.
     #[spec(ensures: tx.row_locks.lock().len() <= keep)]
     pub(super) fn release_row_locks(&self, tx: &Transaction<A>, keep: usize) {
         let mut held = tx.row_locks.lock();
@@ -365,11 +377,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return;
         }
         for lock in held.drain(keep..) {
-            lock.entry
-                .holders
-                .lock()
-                .uncommitted
-                .retain(|&holder| holder != tx.tx_id);
+            let mut holders = lock.entry.holders.lock();
+            holders.uncommitted.retain(|&holder| holder != tx.tx_id);
+            if !holders.is_empty() {
+                continue;
+            }
+            // Only an entry without a holder leaves the map, and `tx` was a
+            // holder until now.
+            let Some(map_entry) = self.row_locks.get(&lock.id) else {
+                turso_assert_unreachable!(
+                    "a row lock entry left the map while it had a holder",
+                    { "tx_id": tx.tx_id }
+                )
+            };
+            // The lock of the entry is held, as in `gc_row_locks_from`.
+            map_entry.remove();
         }
     }
 

@@ -503,6 +503,67 @@ fn garbage_collection_keeps_a_lock_until_every_older_snapshot_ended() {
 }
 
 #[test]
+fn rollback_removes_the_lock_entries_of_its_transaction() {
+    let db = parents_and_children("");
+    let store = db.get_mvcc_store();
+    // The locks of the setup are older than every snapshot, so they go.
+    store.drop_unused_row_versions();
+    assert_eq!(store.debug_gc_snapshot().locked_rows, 0);
+
+    let child_writer = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, 'b')")
+        .unwrap();
+    // One lock on the row of parent 2, and one on its entry in the index of `code`.
+    assert_eq!(store.debug_gc_snapshot().locked_rows, 2);
+
+    // The check of `parent_id` locks parent 1, and then the check of
+    // `parent_code` fails, so the statement takes the lock back.
+    assert!(child_writer
+        .execute("INSERT INTO child VALUES (21, 1, 'no parent has this code')")
+        .is_err());
+    assert_eq!(store.debug_gc_snapshot().locked_rows, 2);
+
+    child_writer.execute("ROLLBACK").unwrap();
+    assert_eq!(store.debug_gc_snapshot().locked_rows, 0);
+}
+
+#[test]
+fn garbage_collection_keeps_up_with_locks_on_new_rows() {
+    const PARENTS: i64 = 10_000;
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = connect(&db);
+    // A checkpoint removes the locks too, so this test runs without one.
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))",
+    )
+    .unwrap();
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    for id in 1..=PARENTS {
+        conn.execute(format!("INSERT INTO parent VALUES ({id})"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+
+    // Each transaction locks another parent row, and no older snapshot needs
+    // the locks of the transactions before it.
+    for id in 1..=PARENTS {
+        conn.execute(format!("INSERT INTO child VALUES ({id}, {id})"))
+            .unwrap();
+    }
+
+    let locked_rows = db.get_mvcc_store().debug_gc_snapshot().locked_rows;
+    assert!(
+        locked_rows < PARENTS as usize / 2,
+        "{locked_rows} of {PARENTS} locks are left"
+    );
+}
+
+#[test]
 fn of_two_preparing_transactions_the_one_with_the_later_commit_timestamp_fails() {
     for child_prepares_first in [true, false] {
         let db = parents_and_children("");
