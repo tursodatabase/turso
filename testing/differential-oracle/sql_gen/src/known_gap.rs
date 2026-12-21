@@ -320,6 +320,24 @@ pub enum KnownGap {
     /// such a key or index. Delete the gap when the bundled SQLite is 3.54
     /// or later.
     UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite,
+    /// #13926: in the bundled SQLite (3.50.2), a multi-row INSERT with an
+    /// ON CONFLICT DO UPDATE arm opens no statement journal when no
+    /// constraint check of the statement can abort. When a later row then
+    /// fails with an error that no such check raises, such as a STRICT type
+    /// error or "datatype mismatch" for an INTEGER PRIMARY KEY, the rows
+    /// that the statement inserted or updated before stay in the open
+    /// transaction. SQLite 3.54 and Turso undo them. For example, after
+    /// `CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER) STRICT; INSERT
+    /// INTO t VALUES (4, 1); BEGIN; INSERT INTO t VALUES (4, 8), (5, 1.5) ON
+    /// CONFLICT (a) DO UPDATE SET b = excluded.b;`, the bundled SQLite has
+    /// the row (4, 8). An upsert in a trigger body shows the gap too, with
+    /// DO NOTHING or DO UPDATE, when a multi-row statement fires the trigger
+    /// and a later row fails: then the bundled SQLite keeps the rows that
+    /// the statement and the trigger wrote before. Avoided by writing no ON
+    /// CONFLICT DO UPDATE on an INSERT of two or more rows while a
+    /// transaction is open, and no ON CONFLICT clause in a trigger body.
+    /// Delete the gap when the bundled SQLite is 3.54 or later.
+    UpsertKeepsEarlierRowsAfterErrorInBundledSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
     /// SQLite accepts any order. For example, after `CREATE TABLE p (a, b,
@@ -390,6 +408,7 @@ impl KnownGap {
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
+            | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt
@@ -432,6 +451,7 @@ impl KnownGap {
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
+            | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,
