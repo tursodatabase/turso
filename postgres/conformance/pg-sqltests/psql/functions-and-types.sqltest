@@ -1,0 +1,297 @@
+# The queries that psql 18 sends for the commands that list functions, types, domains, collations and statistics.
+#
+# `psql -E` prints these queries. Each test has one query of one command, as
+# psql sends it to a server of version 18. A query that psql sends with the
+# oid of a relation has `'<name>'::pg_catalog.regclass` in place of the oid,
+# because the oid is different on each server. A comment above a test tells
+# each other change to the query.
+#
+# A test with `@compat-gap` records a difference from PostgreSQL 18: the
+# default `expect` block is the PostgreSQL answer and the `expect @tursopg`
+# block is the current tursopg answer. When tursopg gives the PostgreSQL
+# answer, delete only `@compat-gap` and the `expect @tursopg` block.
+
+@database :memory:
+
+setup objects {
+    CREATE SCHEMA app;
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
+    CREATE SEQUENCE s;
+    CREATE TABLE parent (id integer PRIMARY KEY, name text NOT NULL DEFAULT 'x', m mood);
+    CREATE TABLE child (id serial PRIMARY KEY, parent_id integer REFERENCES parent (id) ON DELETE CASCADE, qty posint, note varchar(20), CONSTRAINT qty_small CHECK (qty < 100), UNIQUE (note));
+    CREATE INDEX child_parent_idx ON child (parent_id);
+    CREATE TABLE app.items (id integer PRIMARY KEY);
+    CREATE FUNCTION add1(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$;
+    COMMENT ON TABLE parent IS 'the parents';
+    GRANT SELECT ON parent TO PUBLIC;
+}
+
+# \df
+@compat-gap "function:pg_get_function_result"
+@setup objects
+test psql-df {
+    SELECT n.nspname as "Schema",
+      p.proname as "Name",
+      pg_catalog.pg_get_function_result(p.oid) as "Result data type",
+      pg_catalog.pg_get_function_arguments(p.oid) as "Argument data types",
+     CASE p.prokind
+      WHEN 'a' THEN 'agg'
+      WHEN 'w' THEN 'window'
+      WHEN 'p' THEN 'proc'
+      ELSE 'func'
+     END as "Type"
+    FROM pg_catalog.pg_proc p
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE pg_catalog.pg_function_is_visible(p.oid)
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname <> 'information_schema'
+    ORDER BY 1, 2, 4;
+}
+expect {
+    public|add1|integer|x integer|func
+}
+expect @tursopg {
+    public|add1|||func
+}
+
+# \df+ add1
+@compat-gap "function:pg_get_function_result"
+@setup objects
+test psql-df-plus {
+    SELECT n.nspname as "Schema",
+      p.proname as "Name",
+      pg_catalog.pg_get_function_result(p.oid) as "Result data type",
+      pg_catalog.pg_get_function_arguments(p.oid) as "Argument data types",
+     CASE p.prokind
+      WHEN 'a' THEN 'agg'
+      WHEN 'w' THEN 'window'
+      WHEN 'p' THEN 'proc'
+      ELSE 'func'
+     END as "Type",
+     CASE
+      WHEN p.provolatile = 'i' THEN 'immutable'
+      WHEN p.provolatile = 's' THEN 'stable'
+      WHEN p.provolatile = 'v' THEN 'volatile'
+     END as "Volatility",
+     CASE
+      WHEN p.proparallel = 'r' THEN 'restricted'
+      WHEN p.proparallel = 's' THEN 'safe'
+      WHEN p.proparallel = 'u' THEN 'unsafe'
+     END as "Parallel",
+     pg_catalog.pg_get_userbyid(p.proowner) as "Owner",
+     CASE WHEN prosecdef THEN 'definer' ELSE 'invoker' END AS "Security",
+     CASE WHEN p.proleakproof THEN 'yes' ELSE 'no' END as "Leakproof?",
+     CASE WHEN pg_catalog.array_length(p.proacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(p.proacl, E'\n') END AS "Access privileges",
+     l.lanname as "Language",
+     CASE WHEN l.lanname IN ('internal', 'c') THEN p.prosrc END as "Internal name",
+     pg_catalog.obj_description(p.oid, 'pg_proc') as "Description"
+    FROM pg_catalog.pg_proc p
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+    WHERE p.proname OPERATOR(pg_catalog.~) '^(add1)$' COLLATE pg_catalog.default
+      AND pg_catalog.pg_function_is_visible(p.oid)
+    ORDER BY 1, 2, 4;
+}
+expect {
+    public|add1|integer|x integer|func|volatile|unsafe|postgres|invoker|no||sql||
+}
+expect @tursopg {
+    public|add1|||func|volatile|unsafe|postgres|invoker|no||sql||
+}
+
+# \sf add1: find the function
+# The result has a cast to regproc, because the oid is different on each server.
+@compat-gap "cast:regproc -> oid"
+@setup objects
+test psql-sf-find-function {
+    SELECT 'add1'::pg_catalog.regproc::pg_catalog.oid::pg_catalog.regproc;
+}
+expect {
+    add1
+}
+@sqlstate 42846
+expect @tursopg error {
+}
+
+# \sf add1: definition of the function
+# psql sends the oid from the query above as a number.
+@compat-gap "function:pg_get_functiondef"
+@setup objects
+test psql-sf-definition {
+    SELECT pg_catalog.pg_get_functiondef('add1'::pg_catalog.regproc::pg_catalog.oid);
+}
+expect raw {
+CREATE OR REPLACE FUNCTION public.add1(x integer)
+ RETURNS integer
+ LANGUAGE sql
+AS $function$ SELECT x + 1 $function$
+
+}
+@sqlstate 42883
+expect @tursopg error {
+}
+
+# \dT
+@setup objects
+test psql-dt-types {
+    SELECT n.nspname as "Schema",
+      pg_catalog.format_type(t.oid, NULL) AS "Name",
+      pg_catalog.obj_description(t.oid, 'pg_type') as "Description"
+    FROM pg_catalog.pg_type t
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
+      AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_type_is_visible(t.oid)
+    ORDER BY 1, 2;
+}
+expect {
+    public|mood|
+    public|posint|
+}
+
+# \dT+
+@setup objects
+test psql-dt-types-plus {
+    SELECT n.nspname as "Schema",
+      pg_catalog.format_type(t.oid, NULL) AS "Name",
+      t.typname AS "Internal name",
+      CASE WHEN t.typrelid != 0
+          THEN CAST('tuple' AS pg_catalog.text)
+        WHEN t.typlen < 0
+          THEN CAST('var' AS pg_catalog.text)
+        ELSE CAST(t.typlen AS pg_catalog.text)
+      END AS "Size",
+      pg_catalog.array_to_string(
+          ARRAY(
+              SELECT e.enumlabel
+              FROM pg_catalog.pg_enum e
+              WHERE e.enumtypid = t.oid
+              ORDER BY e.enumsortorder
+          ),
+          E'\n'
+      ) AS "Elements",
+      pg_catalog.pg_get_userbyid(t.typowner) AS "Owner",
+    CASE WHEN pg_catalog.array_length(t.typacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(t.typacl, E'\n') END AS "Access privileges",
+        pg_catalog.obj_description(t.oid, 'pg_type') as "Description"
+    FROM pg_catalog.pg_type t
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
+      AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_type_is_visible(t.oid)
+    ORDER BY 1, 2;
+}
+expect {
+    public|mood|mood|4|sad
+    ok
+    happy|postgres||
+    public|posint|posint|4||postgres||
+}
+
+# \dD
+@compat-gap "syntax:catalog"
+@setup objects
+test psql-dd-domains {
+    SELECT n.nspname as "Schema",
+           t.typname as "Name",
+           pg_catalog.format_type(t.typbasetype, t.typtypmod) as "Type",
+           (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type bt
+            WHERE c.oid = t.typcollation AND bt.oid = t.typbasetype AND t.typcollation <> bt.typcollation) as "Collation",
+           CASE WHEN t.typnotnull THEN 'not null' END as "Nullable",
+           t.typdefault as "Default",
+           pg_catalog.array_to_string(ARRAY(
+             SELECT pg_catalog.pg_get_constraintdef(r.oid, true) FROM pg_catalog.pg_constraint r WHERE t.oid = r.contypid AND r.contype = 'c' ORDER BY r.conname
+           ), ' ') as "Check"
+    FROM pg_catalog.pg_type t
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE t.typtype = 'd'
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_type_is_visible(t.oid)
+    ORDER BY 1, 2;
+}
+expect {
+    public|posint|integer||||CHECK (VALUE > 0)
+}
+expect @tursopg {
+    public|posint|integer||||
+}
+
+# \da
+@setup objects
+test psql-da {
+    SELECT n.nspname as "Schema",
+      p.proname AS "Name",
+      pg_catalog.format_type(p.prorettype, NULL) AS "Result data type",
+      CASE WHEN p.pronargs = 0
+        THEN CAST('*' AS pg_catalog.text)
+        ELSE pg_catalog.pg_get_function_arguments(p.oid)
+      END AS "Argument data types",
+      pg_catalog.obj_description(p.oid, 'pg_proc') as "Description"
+    FROM pg_catalog.pg_proc p
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE p.prokind = 'a'
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_function_is_visible(p.oid)
+    ORDER BY 1, 2, 4;
+}
+expect {
+}
+
+# \dO
+@compat-gap "function:getdatabaseencoding"
+@setup objects
+test psql-do-collations {
+    SELECT
+      n.nspname AS "Schema",
+      c.collname AS "Name",
+      CASE c.collprovider WHEN 'd' THEN 'default' WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Provider",
+      c.collcollate AS "Collate",
+      c.collctype AS "Ctype",
+      c.colllocale AS "Locale",
+      c.collicurules AS "ICU Rules",
+      CASE WHEN c.collisdeterministic THEN 'yes' ELSE 'no' END AS "Deterministic?"
+    FROM pg_catalog.pg_collation c, pg_catalog.pg_namespace n
+    WHERE n.oid = c.collnamespace
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname <> 'information_schema'
+          AND c.collencoding IN (-1, pg_catalog.pg_char_to_encoding(pg_catalog.getdatabaseencoding()))
+      AND pg_catalog.pg_collation_is_visible(c.oid)
+    ORDER BY 1, 2;
+}
+expect {
+}
+@sqlstate 42883
+expect @tursopg error {
+}
+
+# \dX
+@compat-gap "function:pg_statistics_obj_is_visible"
+@setup objects
+test psql-dx-statistics {
+    SELECT 
+    es.stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS "Schema", 
+    es.stxname AS "Name", 
+    pg_catalog.format('%s FROM %s', 
+      pg_catalog.pg_get_statisticsobjdef_columns(es.oid), 
+      es.stxrelid::pg_catalog.regclass) AS "Definition",
+    CASE WHEN 'd' = any(es.stxkind) THEN 'defined' 
+    END AS "Ndistinct", 
+    CASE WHEN 'f' = any(es.stxkind) THEN 'defined' 
+    END AS "Dependencies",
+    CASE WHEN 'm' = any(es.stxkind) THEN 'defined' 
+    END AS "MCV"  
+    FROM pg_catalog.pg_statistic_ext es 
+    WHERE pg_catalog.pg_statistics_obj_is_visible(es.oid)
+    ORDER BY 1, 2;
+}
+expect {
+}
+@sqlstate 42883
+expect @tursopg error {
+}

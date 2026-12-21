@@ -1,0 +1,98 @@
+# The queries that psql 18 sends for the commands that list roles, publications and databases.
+#
+# `psql -E` prints these queries. Each test has one query of one command, as
+# psql sends it to a server of version 18. A query that psql sends with the
+# oid of a relation has `'<name>'::pg_catalog.regclass` in place of the oid,
+# because the oid is different on each server. A comment above a test tells
+# each other change to the query.
+#
+# A test with `@compat-gap` records a difference from PostgreSQL 18: the
+# default `expect` block is the PostgreSQL answer and the `expect @tursopg`
+# block is the current tursopg answer. When tursopg gives the PostgreSQL
+# answer, delete only `@compat-gap` and the `expect @tursopg` block.
+
+@database :memory:
+
+setup objects {
+    CREATE SCHEMA app;
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
+    CREATE SEQUENCE s;
+    CREATE TABLE parent (id integer PRIMARY KEY, name text NOT NULL DEFAULT 'x', m mood);
+    CREATE TABLE child (id serial PRIMARY KEY, parent_id integer REFERENCES parent (id) ON DELETE CASCADE, qty posint, note varchar(20), CONSTRAINT qty_small CHECK (qty < 100), UNIQUE (note));
+    CREATE INDEX child_parent_idx ON child (parent_id);
+    CREATE TABLE app.items (id integer PRIMARY KEY);
+    CREATE FUNCTION add1(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$;
+    COMMENT ON TABLE parent IS 'the parents';
+    GRANT SELECT ON parent TO PUBLIC;
+}
+
+# \du postgres
+# Roles belong to the server and other tests create roles, so the test gives a pattern.
+@compat-gap "syntax:catalog"
+@setup objects
+test psql-du {
+    SELECT r.rolname, r.rolsuper, r.rolinherit,
+      r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,
+      r.rolconnlimit, r.rolvaliduntil
+    , r.rolreplication
+    , r.rolbypassrls
+    FROM pg_catalog.pg_roles r
+    WHERE r.rolname OPERATOR(pg_catalog.~) '^(postgres)$' COLLATE pg_catalog.default
+    ORDER BY 1;
+}
+expect {
+    postgres|t|t|t|t|t|-1||t|t
+}
+expect @tursopg {
+    postgres|1|1|1|1|1|-1||1|1
+}
+
+# \dRp
+@setup objects
+test psql-drp {
+    SELECT pubname AS "Name",
+      pg_catalog.pg_get_userbyid(pubowner) AS "Owner",
+      puballtables AS "All tables",
+      pubinsert AS "Inserts",
+      pubupdate AS "Updates",
+      pubdelete AS "Deletes",
+      pubtruncate AS "Truncates",
+     (CASE pubgencols
+        WHEN 'n' THEN 'none'
+        WHEN 's' THEN 'stored'
+       END) AS "Generated columns",
+      pubviaroot AS "Via root"
+    FROM pg_catalog.pg_publication
+    ORDER BY 1;
+}
+expect {
+}
+
+# \l
+# Each run gives the database another name, and a server can have other databases.
+# The test puts the query of psql in a subquery, reads the row of the current
+# database and leaves the name out. It also leaves out "Collate" and "Ctype",
+# because the spelling of a locale name depends on the operating system of
+# the server.
+@setup objects
+test psql-l {
+    SELECT "Owner", "Encoding", "Locale Provider", "Locale", "ICU Rules", "Access privileges"
+    FROM (
+    SELECT
+      d.datname as "Name",
+      pg_catalog.pg_get_userbyid(d.datdba) as "Owner",
+      pg_catalog.pg_encoding_to_char(d.encoding) as "Encoding",
+      CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Locale Provider",
+      d.datcollate as "Collate",
+      d.datctype as "Ctype",
+      d.datlocale as "Locale",
+      d.daticurules as "ICU Rules",
+      CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\n') END AS "Access privileges"
+    FROM pg_catalog.pg_database d
+    ) l
+    WHERE "Name" = pg_catalog.current_database();
+}
+expect {
+    postgres|UTF8|libc|||
+}

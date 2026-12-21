@@ -1,0 +1,493 @@
+# The queries that psql 18 sends for `\d <relation>`, `\d+ <relation>`, `\sf` and `\sv`.
+#
+# `psql -E` prints these queries. Each test has one query of one command, as
+# psql sends it to a server of version 18. A query that psql sends with the
+# oid of a relation has `'<name>'::pg_catalog.regclass` in place of the oid,
+# because the oid is different on each server. A comment above a test tells
+# each other change to the query.
+#
+# A test with `@compat-gap` records a difference from PostgreSQL 18: the
+# default `expect` block is the PostgreSQL answer and the `expect @tursopg`
+# block is the current tursopg answer. When tursopg gives the PostgreSQL
+# answer, delete only `@compat-gap` and the `expect @tursopg` block.
+
+@database :memory:
+
+setup objects {
+    CREATE SCHEMA app;
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
+    CREATE SEQUENCE s;
+    CREATE TABLE parent (id integer PRIMARY KEY, name text NOT NULL DEFAULT 'x', m mood);
+    CREATE TABLE child (id serial PRIMARY KEY, parent_id integer REFERENCES parent (id) ON DELETE CASCADE, qty posint, note varchar(20), CONSTRAINT qty_small CHECK (qty < 100), UNIQUE (note));
+    CREATE INDEX child_parent_idx ON child (parent_id);
+    CREATE TABLE app.items (id integer PRIMARY KEY);
+    CREATE FUNCTION add1(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$;
+    COMMENT ON TABLE parent IS 'the parents';
+    GRANT SELECT ON parent TO PUBLIC;
+}
+
+# \d child: find the relation
+# The oid column has a cast to regclass, because the oid is different on each server.
+@setup objects
+test psql-d-table-find-relation {
+    SELECT c.oid::pg_catalog.regclass,
+      n.nspname,
+      c.relname
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname OPERATOR(pg_catalog.~) '^(child)$' COLLATE pg_catalog.default
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 2, 3;
+}
+expect {
+    child|public|child
+}
+
+# \d child: properties of the relation
+@compat-gap "syntax:catalog"
+@setup objects
+test psql-d-table-relation-info {
+    SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+    FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+    LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+    WHERE c.oid = 'child'::pg_catalog.regclass;
+}
+expect {
+    1|r|t|f|t|f|f|f|f||0||p|d|heap
+}
+expect @tursopg {
+    1|r|t|f|f|f|f|f|f||0||p|d|heap
+}
+
+# \d child: columns
+@setup objects
+test psql-d-table-columns {
+    SELECT a.attname,
+      pg_catalog.format_type(a.atttypid, a.atttypmod),
+      (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)
+       FROM pg_catalog.pg_attrdef d
+       WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),
+      a.attnotnull,
+      (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t
+       WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,
+      a.attidentity,
+      a.attgenerated
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'child'::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped
+    ORDER BY a.attnum;
+}
+expect {
+    id|integer|nextval('child_id_seq'::regclass)|t|||
+    parent_id|integer||f|||
+    qty|posint||f|||
+    note|character varying(20)||f|||
+}
+
+# \d child: indexes
+@setup objects
+test psql-d-table-indexes {
+    SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+      pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, con.conperiod
+    FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+      LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))
+    WHERE c.oid = 'child'::pg_catalog.regclass AND c.oid = i.indrelid AND i.indexrelid = c2.oid
+    ORDER BY i.indisprimary DESC, c2.relname;
+}
+expect {
+    child_pkey|t|t|f|t|CREATE UNIQUE INDEX child_pkey ON child USING btree (id)|PRIMARY KEY (id)|p|f|f|f|0|f
+    child_note_key|f|t|f|t|CREATE UNIQUE INDEX child_note_key ON child USING btree (note)|UNIQUE (note)|u|f|f|f|0|f
+    child_parent_idx|f|f|f|t|CREATE INDEX child_parent_idx ON child USING btree (parent_id)|||||f|0|
+}
+
+# \d child: check constraints
+@compat-gap "function:pg_get_constraintdef"
+@setup objects
+test psql-d-table-check-constraints {
+    SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true)
+    FROM pg_catalog.pg_constraint r
+    WHERE r.conrelid = 'child'::pg_catalog.regclass AND r.contype = 'c'
+    ORDER BY 1;
+}
+expect {
+    qty_small|CHECK (qty::integer < 100)
+}
+expect @tursopg {
+    qty_small|CHECK (qty < 100)
+}
+
+# \d child: foreign keys
+@setup objects
+test psql-d-table-foreign-keys {
+    SELECT true as sametable, conname,
+      pg_catalog.pg_get_constraintdef(r.oid, true) as condef,
+      conrelid::pg_catalog.regclass AS ontable
+    FROM pg_catalog.pg_constraint r
+    WHERE r.conrelid = 'child'::pg_catalog.regclass AND r.contype = 'f'
+         AND conparentid = 0
+    ORDER BY conname;
+}
+expect {
+    t|child_parent_id_fkey|FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE|child
+}
+
+# \d parent: foreign keys of other tables that reference the table
+@setup objects
+test psql-d-table-referenced-by {
+    SELECT conname, conrelid::pg_catalog.regclass AS ontable,
+           pg_catalog.pg_get_constraintdef(oid, true) AS condef
+      FROM pg_catalog.pg_constraint c
+     WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('parent'::pg_catalog.regclass)
+                         UNION ALL VALUES ('parent'::pg_catalog.regclass))
+           AND contype = 'f' AND conparentid = 0
+    ORDER BY conname;
+}
+expect {
+    child_parent_id_fkey|child|FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE
+}
+
+# \d child: row security policies
+@setup objects
+test psql-d-table-policies {
+    SELECT pol.polname, pol.polpermissive,
+      CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,
+      pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),
+      pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),
+      CASE pol.polcmd
+        WHEN 'r' THEN 'SELECT'
+        WHEN 'a' THEN 'INSERT'
+        WHEN 'w' THEN 'UPDATE'
+        WHEN 'd' THEN 'DELETE'
+        END AS cmd
+    FROM pg_catalog.pg_policy pol
+    WHERE pol.polrelid = 'child'::pg_catalog.regclass ORDER BY 1;
+}
+expect {
+}
+
+# \d child: extended statistics
+@setup objects
+test psql-d-table-extended-statistics {
+    SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,
+    pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,
+      'd' = any(stxkind) AS ndist_enabled,
+      'f' = any(stxkind) AS deps_enabled,
+      'm' = any(stxkind) AS mcv_enabled,
+    stxstattarget
+    FROM pg_catalog.pg_statistic_ext
+    WHERE stxrelid = 'child'::pg_catalog.regclass
+    ORDER BY nsp, stxname;
+}
+expect {
+}
+
+# \d child: publications
+@setup objects
+test psql-d-table-publications {
+    SELECT pubname
+         , NULL
+         , NULL
+    FROM pg_catalog.pg_publication p
+         JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid
+         JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid
+    WHERE pc.oid ='child'::pg_catalog.regclass and pg_catalog.pg_relation_is_publishable('child'::pg_catalog.regclass)
+    UNION
+    SELECT pubname
+         , pg_get_expr(pr.prqual, c.oid)
+         , (CASE WHEN pr.prattrs IS NOT NULL THEN
+             (SELECT string_agg(attname, ', ')
+               FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,
+                    pg_catalog.pg_attribute
+              WHERE attrelid = pr.prrelid AND attnum = prattrs[s])
+            ELSE NULL END) FROM pg_catalog.pg_publication p
+         JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid
+         JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid
+    WHERE pr.prrelid = 'child'::pg_catalog.regclass
+    UNION
+    SELECT pubname
+         , NULL
+         , NULL
+    FROM pg_catalog.pg_publication p
+    WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('child'::pg_catalog.regclass)
+    ORDER BY 1;
+}
+expect {
+}
+
+# \d child: triggers
+@setup objects
+test psql-d-table-triggers {
+    SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,
+      CASE WHEN t.tgparentid != 0 THEN
+        (SELECT u.tgrelid::pg_catalog.regclass
+         FROM pg_catalog.pg_trigger AS u,
+              pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)
+         WHERE u.tgname = t.tgname AND u.tgrelid = a.relid
+               AND u.tgparentid = 0
+         ORDER BY a.depth LIMIT 1)
+      END AS parent
+    FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = 'child'::pg_catalog.regclass AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))
+    ORDER BY 1;
+}
+expect {
+}
+
+# \d child: parent tables
+@setup objects
+test psql-d-table-inherits {
+    SELECT c.oid::pg_catalog.regclass
+    FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i
+    WHERE c.oid = i.inhparent AND i.inhrelid = 'child'::pg_catalog.regclass
+      AND c.relkind != 'p' AND c.relkind != 'I'
+    ORDER BY inhseqno;
+}
+expect {
+}
+
+# \d child: child tables and partitions
+@setup objects
+test psql-d-table-child-tables {
+    SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)
+    FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i
+    WHERE c.oid = i.inhrelid AND i.inhparent = 'child'::pg_catalog.regclass
+    ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;
+}
+expect {
+}
+
+# \d+ parent: properties of the relation
+@compat-gap "syntax:catalog"
+@setup objects
+test psql-d-plus-table-relation-info {
+    SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')
+    , c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+    FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+    LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+    WHERE c.oid = 'parent'::pg_catalog.regclass;
+}
+expect {
+    0|r|t|f|t|f|f|f|f||0||p|d|heap
+}
+expect @tursopg {
+    0|r|t|f|f|f|f|f|f||0||p|d|heap
+}
+
+# \d+ parent: columns
+@setup objects
+test psql-d-plus-table-columns {
+    SELECT a.attname,
+      pg_catalog.format_type(a.atttypid, a.atttypmod),
+      (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)
+       FROM pg_catalog.pg_attrdef d
+       WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),
+      a.attnotnull,
+      (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t
+       WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,
+      a.attidentity,
+      a.attgenerated,
+      a.attstorage,
+      a.attcompression AS attcompression,
+      CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget,
+      pg_catalog.col_description(a.attrelid, a.attnum)
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'parent'::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped
+    ORDER BY a.attnum;
+}
+expect {
+    id|integer||t||||p|||
+    name|text|'x'::text|t||||x|||
+    m|mood||f||||p|||
+}
+
+# \d+ parent: not-null constraints
+@setup objects
+test psql-d-plus-table-not-null-constraints {
+    SELECT c.conname, a.attname, c.connoinherit,
+      c.conislocal, c.coninhcount <> 0,
+      c.convalidated
+    FROM pg_catalog.pg_constraint c JOIN
+      pg_catalog.pg_attribute a ON
+        (a.attrelid = c.conrelid AND a.attnum = c.conkey[1])
+    WHERE c.contype = 'n' AND
+      c.conrelid = 'parent'::pg_catalog.regclass
+    ORDER BY a.attnum;
+}
+expect {
+    parent_id_not_null|id|f|t|f|t
+    parent_name_not_null|name|f|t|f|t
+}
+
+# \d s: properties of the relation
+@setup objects
+test psql-d-sequence-relation-info {
+    SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+    FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+    LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+    WHERE c.oid = 's'::pg_catalog.regclass;
+}
+expect {
+    0|S|f|f|f|f|f|f|f||0||p|n|
+}
+
+# \d s: parameters of the sequence
+@setup objects
+test psql-d-sequence-parameters {
+    SELECT pg_catalog.format_type(seqtypid, NULL) AS "Type",
+           seqstart AS "Start",
+           seqmin AS "Minimum",
+           seqmax AS "Maximum",
+           seqincrement AS "Increment",
+           CASE WHEN seqcycle THEN 'yes' ELSE 'no' END AS "Cycles?",
+           seqcache AS "Cache"
+    FROM pg_catalog.pg_sequence
+    WHERE seqrelid = 's'::pg_catalog.regclass;
+}
+expect {
+    bigint|1|1|9223372036854775807|1|no|1
+}
+
+# \d s: the column that owns the sequence
+@setup objects
+test psql-d-sequence-owned-by {
+    SELECT pg_catalog.quote_ident(nspname) || '.' ||
+       pg_catalog.quote_ident(relname) || '.' ||
+       pg_catalog.quote_ident(attname),
+       d.deptype
+    FROM pg_catalog.pg_class c
+    INNER JOIN pg_catalog.pg_depend d ON c.oid=d.refobjid
+    INNER JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    INNER JOIN pg_catalog.pg_attribute a ON (
+     a.attrelid=c.oid AND
+     a.attnum=d.refobjsubid)
+    WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass
+     AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass
+     AND d.objid='s'::pg_catalog.regclass
+     AND d.deptype IN ('a', 'i');
+}
+expect {
+}
+
+# \d child_parent_idx: properties of the relation
+@setup objects
+test psql-d-index-relation-info {
+    SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+    FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+    LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+    WHERE c.oid = 'child_parent_idx'::pg_catalog.regclass;
+}
+expect {
+    0|i|f|f|f|f|f|f|f||0||p|n|btree
+}
+
+# \d child_parent_idx: columns
+@setup objects
+test psql-d-index-columns {
+    SELECT a.attname,
+      pg_catalog.format_type(a.atttypid, a.atttypmod),
+      CASE WHEN a.attnum <= (SELECT i.indnkeyatts FROM pg_catalog.pg_index i WHERE i.indexrelid = 'child_parent_idx'::pg_catalog.regclass) THEN 'yes' ELSE 'no' END AS is_key,
+      pg_catalog.pg_get_indexdef(a.attrelid, a.attnum, TRUE) AS indexdef
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'child_parent_idx'::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped
+    ORDER BY a.attnum;
+}
+expect {
+    parent_id|integer|yes|parent_id
+}
+
+# \d child_parent_idx: properties of the index
+@setup objects
+test psql-d-index-properties {
+    SELECT i.indisunique, i.indisprimary, i.indisclustered, i.indisvalid,
+      (NOT i.indimmediate) AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x') AND condeferrable) AS condeferrable,
+      (NOT i.indimmediate) AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x') AND condeferred) AS condeferred,
+    i.indisreplident,
+    i.indnullsnotdistinct,
+      a.amname, c2.relname, pg_catalog.pg_get_expr(i.indpred, i.indrelid, true)
+    FROM pg_catalog.pg_index i, pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_am a
+    WHERE i.indexrelid = c.oid AND c.oid = 'child_parent_idx'::pg_catalog.regclass AND c.relam = a.oid
+    AND i.indrelid = c2.oid;
+}
+expect {
+    f|f|f|t|f|f|f|f|btree|child|
+}
+
+# \d v: properties of the relation
+@compat-gap "syntax:create-view"
+@setup objects
+test psql-d-view-relation-info {
+    CREATE VIEW v AS SELECT id, name FROM parent;
+    SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+    FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+    LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+    WHERE c.oid = 'v'::pg_catalog.regclass;
+}
+expect {
+    0|v|f|t|f|f|f|f|f||0||p|n|
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# \d v: columns
+@compat-gap "syntax:create-view"
+@setup objects
+test psql-d-view-columns {
+    CREATE VIEW v AS SELECT id, name FROM parent;
+    SELECT a.attname,
+      pg_catalog.format_type(a.atttypid, a.atttypmod),
+      (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)
+       FROM pg_catalog.pg_attrdef d
+       WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),
+      a.attnotnull,
+      (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t
+       WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,
+      a.attidentity,
+      a.attgenerated
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'v'::pg_catalog.regclass AND a.attnum > 0 AND NOT a.attisdropped
+    ORDER BY a.attnum;
+}
+expect {
+    id|integer||f|||
+    name|text||f|||
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# \sv v: find the view
+# The result has a cast to regclass, because the oid is different on each server.
+@compat-gap "syntax:create-view"
+@setup objects
+test psql-sv-find-view {
+    CREATE VIEW v AS SELECT id, name FROM parent;
+    SELECT 'v'::pg_catalog.regclass::pg_catalog.oid::pg_catalog.regclass;
+}
+expect {
+    v
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# \sv v: definition of the view
+@compat-gap "syntax:create-view"
+@setup objects
+test psql-sv-definition {
+    CREATE VIEW v AS SELECT id, name FROM parent;
+    SELECT nspname, relname, relkind, pg_catalog.pg_get_viewdef(c.oid, true), pg_catalog.array_remove(pg_catalog.array_remove(c.reloptions,'check_option=local'),'check_option=cascaded') AS reloptions, CASE WHEN 'check_option=local' = ANY (c.reloptions) THEN 'LOCAL'::text WHEN 'check_option=cascaded' = ANY (c.reloptions) THEN 'CASCADED'::text ELSE NULL END AS checkoption FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE c.oid = 'v'::pg_catalog.regclass;
+}
+expect raw {
+public|v|v| SELECT id,
+    name
+   FROM parent;||
+}
+@sqlstate 0A000
+expect @tursopg error {
+}

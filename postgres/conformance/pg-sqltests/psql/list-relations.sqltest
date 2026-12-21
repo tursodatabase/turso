@@ -1,0 +1,274 @@
+# The queries that psql 18 sends for the commands that list relations, schemas and privileges.
+#
+# `psql -E` prints these queries. Each test has one query of one command, as
+# psql sends it to a server of version 18. A query that psql sends with the
+# oid of a relation has `'<name>'::pg_catalog.regclass` in place of the oid,
+# because the oid is different on each server. A comment above a test tells
+# each other change to the query.
+#
+# A test with `@compat-gap` records a difference from PostgreSQL 18: the
+# default `expect` block is the PostgreSQL answer and the `expect @tursopg`
+# block is the current tursopg answer. When tursopg gives the PostgreSQL
+# answer, delete only `@compat-gap` and the `expect @tursopg` block.
+
+@database :memory:
+
+setup objects {
+    CREATE SCHEMA app;
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
+    CREATE SEQUENCE s;
+    CREATE TABLE parent (id integer PRIMARY KEY, name text NOT NULL DEFAULT 'x', m mood);
+    CREATE TABLE child (id serial PRIMARY KEY, parent_id integer REFERENCES parent (id) ON DELETE CASCADE, qty posint, note varchar(20), CONSTRAINT qty_small CHECK (qty < 100), UNIQUE (note));
+    CREATE INDEX child_parent_idx ON child (parent_id);
+    CREATE TABLE app.items (id integer PRIMARY KEY);
+    CREATE FUNCTION add1(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$;
+    COMMENT ON TABLE parent IS 'the parents';
+    GRANT SELECT ON parent TO PUBLIC;
+}
+
+# \d
+@setup objects
+test psql-d {
+    SELECT n.nspname as "Schema",
+      c.relname as "Name",
+      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+      pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+    WHERE c.relkind IN ('r','p','v','m','S','f','')
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname !~ '^pg_toast'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 1,2;
+}
+expect {
+    public|child|table|postgres
+    public|child_id_seq|sequence|postgres
+    public|parent|table|postgres
+    public|s|sequence|postgres
+}
+
+# \dt
+@setup objects
+test psql-dt {
+    SELECT n.nspname as "Schema",
+      c.relname as "Name",
+      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+      pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+    WHERE c.relkind IN ('r','p','')
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname !~ '^pg_toast'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 1,2;
+}
+expect {
+    public|child|table|postgres
+    public|parent|table|postgres
+}
+
+# \di
+@setup objects
+test psql-di {
+    SELECT n.nspname as "Schema",
+      c.relname as "Name",
+      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+      pg_catalog.pg_get_userbyid(c.relowner) as "Owner",
+      c2.relname as "Table"
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+         LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+         LEFT JOIN pg_catalog.pg_class c2 ON i.indrelid = c2.oid
+    WHERE c.relkind IN ('i','I','')
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname !~ '^pg_toast'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 1,2;
+}
+expect {
+    public|child_note_key|index|postgres|child
+    public|child_parent_idx|index|postgres|child
+    public|child_pkey|index|postgres|child
+    public|parent_pkey|index|postgres|parent
+}
+
+# \ds
+@setup objects
+test psql-ds {
+    SELECT n.nspname as "Schema",
+      c.relname as "Name",
+      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+      pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('S','')
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname !~ '^pg_toast'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 1,2;
+}
+expect {
+    public|child_id_seq|sequence|postgres
+    public|s|sequence|postgres
+}
+
+# \dv
+@compat-gap "syntax:create-view"
+@setup objects
+test psql-dv {
+    CREATE VIEW v AS SELECT id, name FROM parent;
+    SELECT n.nspname as "Schema",
+      c.relname as "Name",
+      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+      pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('v','')
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname !~ '^pg_toast'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 1,2;
+}
+expect {
+    public|v|view|postgres
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# \dt+ child
+# The table has no rows and no TOAST table, so its size is 0 bytes.
+@compat-gap "function:pg_table_size"
+@setup objects
+test psql-dt-plus {
+    SELECT n.nspname as "Schema",
+      c.relname as "Name",
+      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+      pg_catalog.pg_get_userbyid(c.relowner) as "Owner",
+      CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary' WHEN 'u' THEN 'unlogged' END as "Persistence",
+      am.amname as "Access method",
+      pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) as "Size",
+      pg_catalog.obj_description(c.oid, 'pg_class') as "Description"
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+    WHERE c.relkind IN ('r','p','')
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname !~ '^pg_toast'
+          AND n.nspname <> 'information_schema'
+      AND c.relname OPERATOR(pg_catalog.~) '^(child)$' COLLATE pg_catalog.default
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 1,2;
+}
+expect {
+    public|child|table|postgres|permanent|heap|0 bytes|
+}
+@sqlstate 42883
+expect @tursopg error {
+}
+
+# \dn
+@setup objects
+test psql-dn {
+    SELECT n.nspname AS "Name",
+      pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner"
+    FROM pg_catalog.pg_namespace n
+    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+    ORDER BY 1;
+}
+expect {
+    app|postgres
+    public|pg_database_owner
+}
+
+# \dn+
+@compat-gap "function:array_to_string"
+@setup objects
+test psql-dn-plus {
+    SELECT n.nspname AS "Name",
+      pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner",
+      CASE WHEN pg_catalog.array_length(n.nspacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(n.nspacl, E'\n') END AS "Access privileges",
+      pg_catalog.obj_description(n.oid, 'pg_namespace') AS "Description"
+    FROM pg_catalog.pg_namespace n
+    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+    ORDER BY 1;
+}
+expect {
+    app|postgres||
+    public|pg_database_owner|pg_database_owner=UC/pg_database_owner
+    =U/pg_database_owner|standard public schema
+}
+@sqlstate 42883
+expect @tursopg error {
+}
+
+# \dp
+@compat-gap "function:array_to_string"
+@setup objects
+test psql-dp {
+    SELECT n.nspname as "Schema",
+      c.relname as "Name",
+      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END as "Type",
+      CASE WHEN pg_catalog.array_length(c.relacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(c.relacl, E'\n') END AS "Access privileges",
+      pg_catalog.array_to_string(ARRAY(
+        SELECT attname || E':\n  ' || pg_catalog.array_to_string(attacl, E'\n  ')
+        FROM pg_catalog.pg_attribute a
+        WHERE attrelid = c.oid AND NOT attisdropped AND attacl IS NOT NULL
+      ), E'\n') AS "Column privileges",
+      pg_catalog.array_to_string(ARRAY(
+        SELECT polname
+        || CASE WHEN NOT polpermissive THEN
+           E' (RESTRICTIVE)'
+           ELSE '' END
+        || CASE WHEN polcmd != '*' THEN
+               E' (' || polcmd::pg_catalog.text || E'):'
+           ELSE E':'
+           END
+        || CASE WHEN polqual IS NOT NULL THEN
+               E'\n  (u): ' || pg_catalog.pg_get_expr(polqual, polrelid)
+           ELSE E''
+           END
+        || CASE WHEN polwithcheck IS NOT NULL THEN
+               E'\n  (c): ' || pg_catalog.pg_get_expr(polwithcheck, polrelid)
+           ELSE E''
+           END    || CASE WHEN polroles <> '{0}' THEN
+               E'\n  to: ' || pg_catalog.array_to_string(
+                   ARRAY(
+                       SELECT rolname
+                       FROM pg_catalog.pg_roles
+                       WHERE oid = ANY (polroles)
+                       ORDER BY 1
+                   ), E', ')
+           ELSE E''
+           END
+        FROM pg_catalog.pg_policy pol
+        WHERE polrelid = c.oid), E'\n')
+        AS "Policies"
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r','v','m','S','f','p')
+          AND n.nspname <> 'pg_catalog'
+          AND n.nspname <> 'information_schema'
+      AND pg_catalog.pg_table_is_visible(c.oid)
+    ORDER BY 1, 2;
+}
+expect {
+    public|child|table|||
+    public|child_id_seq|sequence|||
+    public|parent|table|postgres=arwdDxtm/postgres
+    =r/postgres||
+    public|s|sequence|||
+}
+@sqlstate 42883
+expect @tursopg error {
+}
