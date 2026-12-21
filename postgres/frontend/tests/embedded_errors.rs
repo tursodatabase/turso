@@ -418,6 +418,11 @@ fn lookup_and_input_errors_report_postgres_sqlstates() {
         ("DROP SEQUENCE nosuchschema.q", "3F000"),
         ("DROP SCHEMA nosuchschema", "3F000"),
         ("SELECT 1 x 'malformed JSON'", "42601"),
+        ("SELECT json_extract('[1', '$')", "22P02"),
+        (
+            "SELECT bin_record_json_object('1.2.3', '\\x00'::bytea)",
+            "22P02",
+        ),
     ] {
         let e = exec_err(&conn, sql);
         assert_eq!(e.sqlstate, code, "{sql}: {e:?}");

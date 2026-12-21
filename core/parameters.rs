@@ -18,6 +18,8 @@ pub struct Parameters {
     /// `?N` markers. None until the first of them, because most statements
     /// have none, and the two maps take 64 bytes.
     names: Option<Box<ParameterNames>>,
+    /// The dialect type of each parameter, by index from 0. None in SQLite.
+    dialect_types: Option<Vec<crate::ast::DialectType>>,
 }
 
 /// The names of the parameters of a statement that have a name.
@@ -77,7 +79,17 @@ impl Parameters {
             next_index: 1.try_into().unwrap(),
             present: BitSet::default(),
             names: None,
+            dialect_types: None,
         }
+    }
+
+    /// The dialect type of each parameter, by index from 0. None in SQLite.
+    pub fn dialect_types(&self) -> Option<&[crate::ast::DialectType]> {
+        self.dialect_types.as_deref()
+    }
+
+    pub(crate) fn set_dialect_types(&mut self, types: Vec<crate::ast::DialectType>) {
+        self.dialect_types = Some(types);
     }
 
     pub fn count(&self) -> usize {

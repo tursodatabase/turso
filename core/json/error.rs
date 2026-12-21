@@ -15,6 +15,12 @@ pub enum Error {
         /// The location of the error, if applicable.
         location: Option<usize>,
     },
+    /// A text that is not valid JSON, for which SQLite reports only
+    /// "malformed JSON".
+    Malformed {
+        /// The location of the error, if applicable.
+        location: Option<usize>,
+    },
     OutOfMemory,
     /// The encoded JSONB value would exceed the caller's byte budget.
     TooBig,
@@ -48,6 +54,7 @@ impl Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Message { ref msg, .. } => write!(formatter, "{msg}"),
+            Self::Malformed { .. } => formatter.write_str("malformed JSON"),
             Self::OutOfMemory => formatter.write_str("out of memory"),
             Self::TooBig => formatter.write_str("JSON value too big"),
         }
@@ -60,6 +67,7 @@ impl From<Error> for crate::LimboError {
     fn from(err: Error) -> Self {
         match err {
             Error::Message { msg, .. } => crate::LimboError::ParseError(msg),
+            Error::Malformed { .. } => crate::LimboError::MalformedJson,
             Error::OutOfMemory => crate::LimboError::OutOfMemory,
             Error::TooBig => crate::LimboError::TooBig,
         }

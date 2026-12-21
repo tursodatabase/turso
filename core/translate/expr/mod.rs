@@ -44,9 +44,10 @@ mod affinity;
 mod arrays;
 mod binary;
 mod binding;
+pub use binding::SelfReference;
 pub(crate) use binding::{
     bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
-    check_sequence_namespace_usage, QueryBindContext, SelfReference,
+    check_sequence_namespace_usage, QueryBindContext,
 };
 pub(crate) use binding::{
     column_dialect_type, expr_dialect_type, pure_call_place, refused_clause, typing_context,
@@ -61,6 +62,7 @@ mod emission;
 pub(crate) mod expr_type;
 pub(crate) mod functions;
 mod translator;
+mod typed;
 mod utils;
 mod vectors;
 mod walk;
@@ -102,15 +104,22 @@ pub(crate) use affinity::{
     comparison_affinity, do_comparison_affinity, expr_data_type, get_expr_affinity,
     StorageClassMask,
 };
-pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
+pub(crate) use arrays::{
+    assert_engine_arrays, emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput,
+};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub(super) use binding::bind_names_and_subqueries;
 pub use binding::{bind_and_rewrite_expr, BindScope};
+pub(crate) use binding::{
+    bind_domain_check, bind_generated_column, bind_policy_subquery_value,
+    bind_stored_generated_column, check_column_has_type, check_result_column_reads_no_aggregate,
+    check_typed_sql_function_body, DefaultBind, FinishMode,
+};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub(in crate::translate) use comparison::KeyUse;
-pub(crate) use comparison::{comparison_of, Comparison, HashUse, Rhs};
+pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs};
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
 pub(crate) use custom_type_operators::{
@@ -138,15 +147,28 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
-pub(crate) use utils::column_reference_name;
+pub(crate) use typed::{assert_no_untyped_nodes, translate_row_count, with_case_test};
 pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
+pub(crate) use utils::{
+    as_typed_any_of_list, as_typed_operator, column_reference_name, in_list_operands,
+};
 pub use vectors::expr_vector_size;
-pub(crate) use walk::{expr_contains_function, expression_can_fail_on_input, is_volatile_function};
+pub(crate) use walk::{
+    expr_contains_function, expression_can_fail_on_input, is_volatile_function,
+    typed_node_volatility,
+};
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
     WalkControl,
 };
+
+/// Panics when code applies a SQLite rule, such as affinity, to a typed node. The dialect decides
+/// everything about such a node, so the caller has a bug. `node` is the variant name.
+#[cold]
+pub(super) fn panic_sqlite_rule_on_typed_node(rule: &str, node: &'static str) -> ! {
+    panic!("the engine's {rule} do not apply to a typed {node} node")
+}

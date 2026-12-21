@@ -276,7 +276,8 @@ pub(super) fn bind_insert_statement(
         s.get_table(namespace.id, table_name.as_str())
     }) {
         Some(table) => table,
-        None => crate::bail_parse_error!(
+        None => crate::bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&tbl_name)
         ),
@@ -319,7 +320,8 @@ pub(super) fn bind_insert_statement(
         allow_dbpage_write
     } else {
         if table.btree().is_none() {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                UndefinedTable,
                 "no such table: {}",
                 crate::util::table_name_for_error(&tbl_name)
             );
@@ -479,6 +481,14 @@ pub(super) fn bind_insert_statement(
     };
     let targets = bind_insert_columns(&table, columns, num_values)?;
     let value_sources = if let InsertSource::Query(query) = &mut source {
+        // The typer converts each value to its column's type, for any table.
+        resolver
+            .typing
+            .assign_insert_source(&mut query.plan, &|position| {
+                targets
+                    .get(position)
+                    .and_then(|target| target.column(&table))
+            })?;
         let targets = if table.is_strict() && !connection.writes_stored_values() {
             targets.iter().map(|target| target.column(&table)).collect()
         } else {
@@ -2568,6 +2578,9 @@ fn bound_column_default<'a>(
     if let Some(default) = column.bound_default() {
         return Ok(Some(Cow::Borrowed(default)));
     }
+    if let Some(null) = resolver.typing.implicit_null_default(column, resolver)? {
+        return Ok(Some(Cow::Owned(null)));
+    }
     let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
         return Ok(None);
     };
@@ -2575,7 +2588,12 @@ fn bound_column_default<'a>(
         return Ok(None);
     };
     let mut default = default.clone();
-    crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+    crate::translate::expr::bind_column_default(
+        &mut default,
+        crate::translate::expr::DefaultBind::Use,
+        column,
+        resolver,
+    )?;
     Ok(Some(Cow::Owned(default)))
 }
 
@@ -2634,8 +2652,28 @@ fn bind_insert_values(
                             // No tables are in scope, so a double-quoted name is a
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
-                            for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
+                            let value_scope = BindScope {
+                                completion: crate::translate::expr::FinishMode::ByCaller,
+                                ..*scope
+                            };
+                            // FIXME(pg-insert-row): PostgreSQL types the whole row before it
+                            // casts, so `VALUES ($1, $1)` into int and text columns fails with
+                            // 42P08. Bind the whole row first, then cast.
+                            for row in values_expr.iter_mut() {
+                                for (position, expr) in row.iter_mut().enumerate() {
+                                    bind_and_rewrite_expr(
+                                        expr,
+                                        Some(&mut no_tables),
+                                        &value_scope,
+                                        resolver,
+                                    )?;
+                                    // Convert each value to its target column's type.
+                                    resolver.typing.assign_insert_value(
+                                        expr,
+                                        || insert_target_column(table, columns, position),
+                                        Some(&no_tables),
+                                    )?;
+                                }
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -3001,7 +3039,9 @@ impl InsertColumns {
             }
         }
         for (input, column) in record.iter_mut().zip(table.columns()) {
-            if input.value_index.is_none() && column.bound_default().is_none() {
+            // A generated column and a hidden column take no default.
+            let takes_default = !column.is_generated() && !column.hidden();
+            if input.value_index.is_none() && takes_default && column.bound_default().is_none() {
                 if let Some(default) = bound_column_default(column, table.is_strict(), resolver)? {
                     input.type_default = Some(Box::new(default.into_owned()));
                 }
@@ -3098,7 +3138,8 @@ fn bind_insert_columns(
             {
                 Ok(InsertTarget::Rowid(name))
             } else {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    UndefinedColumn,
                     "table {} has no column named {}",
                     &table.legacy_name(),
                     key

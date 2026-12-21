@@ -71,6 +71,15 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         }
         Expr::DoublyQualified(..) => 1,
         Expr::Exists(_) => 1, // EXISTS returns a single boolean value (0 or 1)
+        // The typer already rejected a row where one value is needed, so the parts are not checked.
+        Expr::Typed(typed) => match typed.as_ref() {
+            ast::Typed::Row { args, .. } => args.len(),
+            _ => 1,
+        },
+        Expr::Unresolved(unresolved) => match unresolved.as_ref() {
+            ast::Unresolved::Row(args) => args.len(),
+            _ => 1,
+        },
         Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
             for arg in args.iter() {
                 let evs_arg = expr_vector_size(arg)?;
@@ -163,7 +172,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         Expr::Parameter(_) => 1,
         Expr::SubqueryResult { query_type, .. } => match query_type {
             SubqueryType::Exists { .. } => 1,
-            SubqueryType::In { .. } => 1,
+            SubqueryType::In { .. } | SubqueryType::Array { .. } => 1,
             SubqueryType::RowValue { num_regs, .. } => *num_regs,
         },
         Expr::Default => 1,

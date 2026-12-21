@@ -992,7 +992,7 @@ fn anytime_typmodin(istz: bool, call: &Call<'_>) -> Result<i32> {
 // WARNING 22023 "TIME(n) precision reduced to maximum allowed, 6" (with
 // " WITH TIME ZONE" after "TIME(n)" for `timetz`). A port can return only
 // a value or an error. A way to raise a warning from a port replaces this.
-fn anytime_typmod_check(istz: bool, typmod: i32) -> Result<i32> {
+pub(crate) fn anytime_typmod_check(istz: bool, typmod: i32) -> Result<i32> {
     if typmod < 0 {
         return Err(ereport(
             ERRCODE_INVALID_PARAMETER_VALUE,

@@ -1172,12 +1172,10 @@ impl Jsonb {
     fn element_end(&self, cursor: usize, sizes: &[usize]) -> Result<usize> {
         let mut end = cursor;
         for size in sizes {
-            end = end
-                .checked_add(*size)
-                .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            end = end.checked_add(*size).ok_or(LimboError::MalformedJson)?;
         }
         if end > self.data.len() {
-            return Err(LimboError::ParseError("malformed JSON".to_string()));
+            return Err(LimboError::MalformedJson);
         }
         Ok(end)
     }
@@ -1191,10 +1189,10 @@ impl Jsonb {
                 if end.is_some() {
                     Ok(header.0)
                 } else {
-                    bail_parse_error!("malformed JSON")
+                    Err(LimboError::MalformedJson)
                 }
             }
-            Err(_) => bail_parse_error!("malformed JSON"),
+            Err(_) => Err(LimboError::MalformedJson),
         }
     }
 
@@ -1231,11 +1229,11 @@ impl Jsonb {
         // near usize::MAX, so the end must be computed without overflow.
         let payload_end = header_size
             .checked_add(len)
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(LimboError::MalformedJson)?;
         let payload = self
             .data
             .get(header_size..payload_end)
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(LimboError::MalformedJson)?;
         Ok(utf8_lossy(payload))
     }
 
@@ -1441,7 +1439,7 @@ impl Jsonb {
             ElementType::TEXTRAW | ElementType::TEXTJ | ElementType::TEXT5 => {
                 self.serialize_string(string, cursor, len, &element_type, true)
             }
-            _ => bail_parse_error!("malformed JSON"),
+            _ => Err(LimboError::MalformedJson),
         }
     }
 
@@ -1538,7 +1536,7 @@ impl Jsonb {
                         // Handle escape sequences
                         b'\\' => {
                             let Some(&next_ch) = word_slice.get(i + 1) else {
-                                bail_parse_error!("malformed JSON");
+                                return Err(LimboError::MalformedJson);
                             };
                             match next_ch {
                                 // Single quote
@@ -1561,7 +1559,7 @@ impl Jsonb {
                                 // Hex escapes like \x27
                                 b'x' => {
                                     if i + 3 >= word_slice.len() {
-                                        bail_parse_error!("malformed JSON");
+                                        return Err(LimboError::MalformedJson);
                                     }
                                     string.push_str("\\u00");
                                     string.push(word_slice[i + 2] as char);
@@ -1595,7 +1593,7 @@ impl Jsonb {
                                         word_slice.get(i + 2..i + 4),
                                         Some([0x80, 0xa8 | 0xa9])
                                     ) {
-                                        bail_parse_error!("malformed JSON");
+                                        return Err(LimboError::MalformedJson);
                                     }
                                     i += 4;
                                 }
@@ -1731,7 +1729,7 @@ impl Jsonb {
             // Signed integer with at least one digit after sign - output as-is
             string.push_str(hex_str);
         } else {
-            bail_parse_error!("malformed JSON");
+            return Err(LimboError::MalformedJson);
         }
 
         Ok(())
@@ -2520,8 +2518,7 @@ impl Jsonb {
                     // A number holds at most one dot, and none inside
                     // the exponent. SQLite reports the offending dot.
                     if seen_dot || in_exponent {
-                        return Err(PError::Message {
-                            msg: "malformed JSON".to_string(),
+                        return Err(PError::Malformed {
                             location: Some(pos),
                         });
                     }
@@ -2541,8 +2538,7 @@ impl Jsonb {
                     // A second exponent marker is reported like a
                     // repeated dot.
                     if in_exponent {
-                        return Err(PError::Message {
-                            msg: "malformed JSON".to_string(),
+                        return Err(PError::Malformed {
                             location: Some(pos),
                         });
                     }
@@ -2561,8 +2557,7 @@ impl Jsonb {
 
                     // Exponent must have at least one digit
                     if pos >= input.len() || !input[pos].is_ascii_digit() {
-                        return Err(PError::Message {
-                            msg: "malformed JSON".to_string(),
+                        return Err(PError::Malformed {
                             location: Some(pos - 1),
                         });
                     }
@@ -3567,7 +3562,7 @@ impl Jsonb {
         let (header, skip_header) = self.read_header(pos)?;
         pos.checked_add(skip_header)
             .and_then(|p| p.checked_add(header.1))
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))
+            .ok_or(LimboError::MalformedJson)
     }
 
     pub(super) fn patch(&mut self, patch: &Jsonb) -> Result<()> {
@@ -4147,12 +4142,12 @@ fn find_object_member(
     while pos < object.end {
         let (JsonbHeader(key_type, key_len), key_header_size) = JsonbHeader::from_slice(pos, data)?;
         if !key_type.is_valid_key() {
-            bail_parse_error!("malformed JSON");
+            return Err(LimboError::MalformedJson);
         }
         let key_start = pos + key_header_size;
         let value = match key_start.checked_add(key_len) {
             Some(value) if value < object.end => value,
-            _ => bail_parse_error!("malformed JSON"),
+            _ => return Err(LimboError::MalformedJson),
         };
         let value_end = element_end_within(data, value, object.end)?;
         if compare((&data[key_start..value], key_type), (path_key, quoted)) {
@@ -4219,7 +4214,7 @@ fn element_end_within(data: &[u8], pos: usize, limit: usize) -> Result<usize> {
             }
         }
     }
-    bail_parse_error!("malformed JSON")
+    Err(LimboError::MalformedJson)
 }
 
 /// The number of elements of the array at the start of `element`, or 0 when
@@ -4232,7 +4227,7 @@ pub(super) fn array_len(element: &[u8]) -> Result<usize> {
 
     let end = header_skip
         .checked_add(header.1)
-        .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+        .ok_or(LimboError::MalformedJson)?;
     let mut count = 0;
     let mut pos = header_skip;
     while pos < end {
@@ -4240,7 +4235,7 @@ pub(super) fn array_len(element: &[u8]) -> Result<usize> {
         pos = pos
             .checked_add(header_size)
             .and_then(|pos| pos.checked_add(header.1))
-            .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(LimboError::MalformedJson)?;
         count += 1;
     }
 

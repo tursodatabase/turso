@@ -794,6 +794,11 @@ fn exprs_match(
                     .zip(args2)
                     .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
         }
+        // Typed nodes come from the catalog and have no spelling variants, so compare them node by
+        // node.
+        (Expr::Typed(typed1), Expr::Typed(typed2)) => {
+            typed_nodes_match(typed1, typed2, operands_can_swap, self_table)
+        }
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
             op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)
@@ -955,6 +960,28 @@ fn exprs_match(
             expr1 == expr2
         }
     }
+}
+
+/// Whether `typed1` and `typed2` are the same node and their sub-expressions match
+/// ([exprs_match]).
+fn typed_nodes_match(
+    typed1: &ast::Typed,
+    typed2: &ast::Typed,
+    operands_can_swap: bool,
+    self_table: Option<TableInternalId>,
+) -> bool {
+    if !typed1.same_apart_from_children(typed2) {
+        return false;
+    }
+    let mut children1 = Vec::new();
+    typed1.for_each_child(&mut |child| children1.push(child));
+    let mut children2 = Vec::new();
+    typed2.for_each_child(&mut |child| children2.push(child));
+    children1.len() == children2.len()
+        && children1
+            .into_iter()
+            .zip(children2)
+            .all(|(child1, child2)| exprs_match(child1, child2, operands_can_swap, self_table))
 }
 
 /// The table that a column of `table` in the first expression of
@@ -2401,7 +2428,7 @@ fn visit_select_table<V: AstVisitor>(
         ast::SelectTable::Table(name, _, _) => visitor.table(name),
         ast::SelectTable::Select { select, .. } => visit_select(select, visitor),
         ast::SelectTable::Sub(from_clause, _) => visit_from_clause(from_clause, visitor),
-        ast::SelectTable::TableCall(name, args, _) => {
+        ast::SelectTable::TableCall(name, args, _, _) => {
             visitor.table_function(name)?;
             for arg in args {
                 visit_expr_with_subqueries(arg, visitor)?;
@@ -2612,7 +2639,7 @@ where
 {
     match select_table {
         ast::SelectTable::Table(..) => {}
-        ast::SelectTable::TableCall(_, args, _) => {
+        ast::SelectTable::TableCall(_, args, _, _) => {
             for arg in args {
                 rewrite_expression_tree(arg, rewrite_expr)?;
             }
@@ -3178,6 +3205,7 @@ pub mod tests {
         let cast1 = Expr::Cast {
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
+                namespace: None,
                 name: "INTEGER".to_string(),
                 size: None,
                 array_dimensions: 0,
@@ -3187,6 +3215,7 @@ pub mod tests {
         let cast2 = Expr::Cast {
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
+                namespace: None,
                 name: "integer".to_string(),
                 size: None,
                 array_dimensions: 0,

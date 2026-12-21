@@ -3067,6 +3067,86 @@ fn insn_to_row(
             0,
             format!("ensure turso_cdc_version({cdc_table_name}, {version}); set cdc={cdc_mode}"),
         ),
+        Insn::DialectCall {
+            call,
+            start_reg,
+            dest,
+        } => (
+            "DialectCall",
+            i64::from(call.strict),
+            *start_reg as i64,
+            *dest as i64,
+            Value::build_text(match call.site.function {
+                Some(function) => format!("function {}", function.0),
+                None => format!("{:?}", call.func),
+            }),
+            0,
+            match call.site.arguments.len() {
+                0 => format!("r[{dest}]=code()"),
+                1 => format!("r[{dest}]=code(r[{start_reg}])"),
+                count => format!(
+                    "r[{dest}]=code(r[{start_reg}..{}])",
+                    start_reg + count - 1
+                ),
+            },
+        ),
+        Insn::DialectArrayOpen {
+            array: _,
+            array_reg,
+            loop_reg,
+        } => (
+            "DialectArrayOpen",
+            *array_reg as i64,
+            *loop_reg as i64,
+            0,
+            Value::build_text(""),
+            0,
+            format!("loop r[{loop_reg}] over the elements of r[{array_reg}]"),
+        ),
+        Insn::DialectArrayNext {
+            loop_reg,
+            dest,
+            target_pc_when_done,
+        } => (
+            "DialectArrayNext",
+            *loop_reg as i64,
+            target_pc_when_done.as_debug_int() as i64,
+            *dest as i64,
+            Value::build_text(""),
+            0,
+            format!(
+                "r[{dest}]=next element of loop r[{loop_reg}], or goto {}",
+                target_pc_when_done.as_debug_int()
+            ),
+        ),
+        Insn::DialectArrayPush {
+            loop_reg,
+            value_reg,
+        } => (
+            "DialectArrayPush",
+            *loop_reg as i64,
+            *value_reg as i64,
+            0,
+            Value::build_text(""),
+            0,
+            format!("loop r[{loop_reg}] keeps r[{value_reg}]"),
+        ),
+        Insn::DialectArrayClose {
+            array: _,
+            loop_reg,
+            source_reg,
+            dest,
+        } => (
+            "DialectArrayClose",
+            *loop_reg as i64,
+            *source_reg as i64,
+            *dest as i64,
+            Value::build_text(""),
+            0,
+            format!(
+                "r[{dest}]=array like r[{source_reg}] with the elements of loop r[{loop_reg}]"
+            ),
+        ),
     }
 }
 
