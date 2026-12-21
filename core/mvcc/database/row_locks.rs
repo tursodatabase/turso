@@ -114,11 +114,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Fails with [`LimboError::RowLockConflict`] when another transaction
     /// deleted the row or changed its key, and that transaction is committing
-    /// or committed after the snapshot of `tx_id`. The row must be visible to
-    /// `tx_id`. Commit checks the lock again, because a transaction can remove
-    /// the row after `tx_id` locked it, and to decide against a transaction
-    /// that was open at the time of the lock. So a lock that `tx_id` has
-    /// already needs no check here.
+    /// or committed after the snapshot of `tx_id`. The cursor of `tx_id` calls
+    /// it for the row that it is on, so `tx_id` sees the row. Commit checks
+    /// the lock again, because a transaction can remove the row after `tx_id`
+    /// locked it, and to decide against a transaction that was open at the
+    /// time of the lock. So a lock that `tx_id` has already needs no check
+    /// here.
     pub(in crate::mvcc) fn lock_row(&self, tx_id: TxID, id: RowID) -> Result<()> {
         let tx = self
             .txs
@@ -211,6 +212,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Checks the locks of a transaction that is committing with `end_ts`
     /// against the writes of other transactions to the locked rows.
+    #[spec(requires: tx.state == TransactionState::Preparing(end_ts))]
     pub(super) fn check_held_row_locks(&self, tx: &Transaction<A>, end_ts: u64) -> Result<()> {
         for lock in tx.row_locks.lock().iter() {
             let Some(versions) = self.version_chain_of(&lock.id) else {
@@ -242,6 +244,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Checks the chain `versions` of `id`, which a transaction committing with
     /// `end_ts` wrote, against the locks of other transactions on it.
+    #[spec(requires: tx.state == TransactionState::Preparing(end_ts))]
     pub(super) fn check_row_locks_on_written_chain(
         &self,
         tx: &Transaction<A>,
@@ -287,6 +290,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// True if another transaction deleted the row of `versions` or changed its
     /// key, and wins over `tx`, which has a lock on the row. With `end_ts`,
     /// `tx` is committing; without it, `tx` is taking the lock.
+    #[spec(requires: tx.state == end_ts.map_or(TransactionState::Active, TransactionState::Preparing))]
     fn lock_conflicts_with_chain(
         &self,
         tx: &Transaction<A>,
@@ -357,8 +361,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Moves at most `max` of the locks of `tx` from its id to its commit
     /// timestamp, and forgets them. Returns true when no lock is left. All
-    /// locks must be moved before `tx` leaves `txs`.
-    #[spec(ensures: |out| !*out || tx.row_locks.lock().is_empty())]
+    /// locks are moved before `tx` leaves `txs`: `remove_tx` asserts it.
+    #[spec(
+        requires: tx.state == TransactionState::Committed(end_ts),
+        ensures: |out| !*out || tx.row_locks.lock().is_empty(),
+    )]
     pub(super) fn rewrite_row_locks_to_timestamp(
         &self,
         tx: &Transaction<A>,
@@ -407,8 +414,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Removes the locks that no transaction can conflict with anymore, in at
     /// most `max_entries` entries, from where the previous call stopped.
     /// `horizon` is from [`GcSample::row_lock_horizon`]. Returns true when the
-    /// pass reached the end of the map. One caller at a time: `gc_incremental`
-    /// runs single-flight.
+    /// pass reached the end of the map. `gc_incremental` runs single-flight,
+    /// so two passes do not sweep the same entries.
     pub(super) fn gc_row_locks_incremental(&self, horizon: u64, max_entries: usize) -> bool {
         if max_entries == 0 {
             return false;

@@ -17,85 +17,6 @@ use turso_core::mvcc::database::{CommitYieldPoint, TransactionState};
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::{Connection, LimboError, StepResult};
 
-/// A database with parents 1 and 2, and child 10 of parent 1. `options` is
-/// the rest of the foreign key of `child.parent_id`, for example
-/// `ON DELETE CASCADE`.
-fn parents_and_children(options: &str) -> MvccTestDbNoConn {
-    let db = MvccTestDbNoConn::new_with_random_db();
-    create_parents_and_children(&connect(&db), options);
-    db
-}
-
-fn create_parents_and_children(conn: &Arc<Connection>, options: &str) {
-    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
-        .unwrap();
-    conn.execute(format!(
-        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) {options}, \
-         parent_code TEXT REFERENCES parent(code))"
-    ))
-    .unwrap();
-    conn.execute("INSERT INTO parent VALUES (1, 'a', 'one'), (2, 'b', 'two')")
-        .unwrap();
-    conn.execute("INSERT INTO child VALUES (10, 1, 'a')")
-        .unwrap();
-}
-
-fn connect(db: &MvccTestDbNoConn) -> Arc<Connection> {
-    let conn = db.connect();
-    conn.execute("PRAGMA foreign_keys = ON").unwrap();
-    conn
-}
-
-/// A connection with an open concurrent transaction that has taken its
-/// snapshot: the transaction begins at its first statement, not at `BEGIN`.
-fn begin(db: &MvccTestDbNoConn) -> Arc<Connection> {
-    let conn = connect(db);
-    conn.execute("BEGIN CONCURRENT").unwrap();
-    let mut stmt = conn.prepare("SELECT count(*) FROM parent").unwrap();
-    stmt.run_with_row_callback(|_| Ok(())).unwrap();
-    drop(stmt);
-    conn
-}
-
-fn assert_row_lock_conflict(result: turso_core::Result<()>) {
-    assert!(
-        matches!(result, Err(LimboError::RowLockConflict)),
-        "expected RowLockConflict, got {result:?}"
-    );
-}
-
-/// The ids of the child rows whose parent row does not exist.
-fn orphans(db: &MvccTestDbNoConn) -> Vec<i64> {
-    let conn = connect(db);
-    let mut stmt = conn
-        .prepare(
-            "SELECT id FROM child WHERE \
-             (parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM parent)) \
-             OR (parent_code IS NOT NULL AND parent_code NOT IN (SELECT code FROM parent)) \
-             ORDER BY id",
-        )
-        .unwrap();
-    let mut ids = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        ids.push(row.get_values().next().unwrap().as_int().unwrap());
-        Ok(())
-    })
-    .unwrap();
-    ids
-}
-
-fn count(db: &MvccTestDbNoConn, sql: &str) -> i64 {
-    let conn = connect(db);
-    let mut stmt = conn.prepare(sql).unwrap();
-    let mut value = None;
-    stmt.run_with_row_callback(|row| {
-        value = row.get_values().next().unwrap().as_int();
-        Ok(())
-    })
-    .unwrap();
-    value.unwrap()
-}
-
 #[test]
 fn child_insert_fails_when_a_concurrent_transaction_deleted_the_parent() {
     let db = parents_and_children("");
@@ -1390,4 +1311,83 @@ fn snapshot_parents(conn: &Arc<Connection>) -> i64 {
     })
     .unwrap();
     parents.unwrap()
+}
+
+/// A database with parents 1 and 2, and child 10 of parent 1. `options` is
+/// the rest of the foreign key of `child.parent_id`, for example
+/// `ON DELETE CASCADE`.
+fn parents_and_children(options: &str) -> MvccTestDbNoConn {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    create_parents_and_children(&connect(&db), options);
+    db
+}
+
+fn create_parents_and_children(conn: &Arc<Connection>, options: &str) {
+    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
+        .unwrap();
+    conn.execute(format!(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) {options}, \
+         parent_code TEXT REFERENCES parent(code))"
+    ))
+    .unwrap();
+    conn.execute("INSERT INTO parent VALUES (1, 'a', 'one'), (2, 'b', 'two')")
+        .unwrap();
+    conn.execute("INSERT INTO child VALUES (10, 1, 'a')")
+        .unwrap();
+}
+
+/// A connection with an open concurrent transaction that has taken its
+/// snapshot: the transaction begins at its first statement, not at `BEGIN`.
+fn begin(db: &MvccTestDbNoConn) -> Arc<Connection> {
+    let conn = connect(db);
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    let mut stmt = conn.prepare("SELECT count(*) FROM parent").unwrap();
+    stmt.run_with_row_callback(|_| Ok(())).unwrap();
+    drop(stmt);
+    conn
+}
+
+fn assert_row_lock_conflict(result: turso_core::Result<()>) {
+    assert!(
+        matches!(result, Err(LimboError::RowLockConflict)),
+        "expected RowLockConflict, got {result:?}"
+    );
+}
+
+/// The ids of the child rows whose parent row does not exist.
+fn orphans(db: &MvccTestDbNoConn) -> Vec<i64> {
+    let conn = connect(db);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM child WHERE \
+             (parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM parent)) \
+             OR (parent_code IS NOT NULL AND parent_code NOT IN (SELECT code FROM parent)) \
+             ORDER BY id",
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        ids.push(row.get_values().next().unwrap().as_int().unwrap());
+        Ok(())
+    })
+    .unwrap();
+    ids
+}
+
+fn count(db: &MvccTestDbNoConn, sql: &str) -> i64 {
+    let conn = connect(db);
+    let mut stmt = conn.prepare(sql).unwrap();
+    let mut value = None;
+    stmt.run_with_row_callback(|row| {
+        value = row.get_values().next().unwrap().as_int();
+        Ok(())
+    })
+    .unwrap();
+    value.unwrap()
+}
+
+fn connect(db: &MvccTestDbNoConn) -> Arc<Connection> {
+    let conn = db.connect();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn
 }
