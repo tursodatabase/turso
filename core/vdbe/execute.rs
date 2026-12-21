@@ -3368,7 +3368,7 @@ fn build_constraint_violation_error(
             violation.values = info
                 .violation_regs
                 .iter()
-                .map(|&reg| state.registers[reg].get_value().clone())
+                .map(|&reg| state.registers[reg as usize].get_value().clone())
                 .collect();
             violation.row_values = info.row_values;
         }
