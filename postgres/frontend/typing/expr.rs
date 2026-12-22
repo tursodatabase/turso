@@ -399,7 +399,7 @@ impl ParseState<'_> {
     ) -> Result<Expr> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
-        let comparisons = self.sublink_comparisons(opname, all, lhs, &columns)?;
+        let (comparisons, any_column) = self.sublink_comparisons(opname, lhs, &columns)?;
         let mut lefts = Vec::with_capacity(comparisons.len());
         let mut tests = Vec::with_capacity(comparisons.len());
         for comparison in comparisons {
@@ -432,7 +432,10 @@ impl ParseState<'_> {
                 affinity_str: Default::default(),
                 tests,
                 scan: false,
-                match_false: all,
+                row_test: ast::SubqueryRowTest {
+                    any_column,
+                    match_false: all,
+                },
             },
         })
     }
@@ -1203,14 +1206,14 @@ impl ParseState<'_> {
     }
 
     /// The comparisons of [Self::transform_any_all_sublink]: `lefthand opname column` for each of
-    /// the subquery's columns. A row compares each field with one column.
+    /// the subquery's columns. A row compares each field with one column. The flag is
+    /// [ast::SubqueryRowTest::any_column].
     fn sublink_comparisons(
         &mut self,
         opname: &OperatorName,
-        all: bool,
         lefthand: Expr,
         columns: &[ValueType],
-    ) -> Result<Vec<Expr>> {
+    ) -> Result<(Vec<Expr>, bool)> {
         let left_list = if is_row_expr(&lefthand) {
             row_args(lefthand)
         } else {
@@ -1230,27 +1233,24 @@ impl ParseState<'_> {
         check_sublink_column_count(left_list.len(), right_list.len())?;
         let (mut comparisons, interpretation) =
             self.row_comparison_columns(opname, left_list, right_list)?;
-        // Core finds a row whose tests are all true, or for ALL a row whose tests are all false.
-        // `(a, b) = (x, y)` is true when both are true. `(a, b) <> (x, y)` is false when both are
-        // false.
-        let supported = if all {
-            CompareType::Ne
-        } else {
-            CompareType::Eq
+        // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is `a <> x OR b <> y`.
+        let any_column = match interpretation {
+            None | Some((CompareType::Eq, _)) => false,
+            Some((CompareType::Ne, _)) => true,
+            Some(_) => {
+                // FIXME(pg-row-compare): `(a, b) < ANY (SELECT x, y ..)` fails with 0A000.
+                // PostgreSQL tests it with a RowCompareExpr. A test in core that reads all columns
+                // of a row would replace this.
+                return Err(Report::unsupported(
+                    "a comparison of a row with ANY or ALL of a subquery is not supported, except with = and <>",
+                )
+                .into());
+            }
         };
-        if interpretation.is_some_and(|(cmptype, _)| cmptype != supported) {
-            // FIXME(pg-row-compare): `(a, b) < ANY (SELECT x, y ..)` fails with 0A000. PostgreSQL
-            // tests it with a RowCompareExpr, and `<> ANY` and `= ALL` with an OR or an AND of the
-            // pairs. A test in core that reads all columns of a row would replace this.
-            return Err(Report::unsupported(
-                "a comparison of a row with ANY or ALL of a subquery is not supported, except = ANY and <> ALL",
-            )
-            .into());
-        }
         for comparison in &mut comparisons {
             self.assign_expr_collations(comparison)?;
         }
-        Ok(comparisons)
+        Ok((comparisons, any_column))
     }
 }
 

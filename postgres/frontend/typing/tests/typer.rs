@@ -2196,6 +2196,20 @@ fn subquery_comparisons() {
         row(vec![col("i4"), col("t")]),
         &["i8", "vc"],
     );
+    t.quantified_sublink(
+        "(i4, t) = ALL (SELECT i8, vc FROM t)",
+        "=",
+        true,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) <> ANY (SELECT i8, vc FROM t)",
+        "<>",
+        false,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
     t.done();
 }
 

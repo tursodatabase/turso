@@ -484,14 +484,14 @@ fn plan_bound_subquery(
         SubqueryType::Array { .. } => finish_array_subquery_plan(program, plan, resolver)?,
         SubqueryType::In {
             ref mut tests,
-            match_false,
+            row_test,
             ..
         } => finish_in_subquery_plan(
             program,
             plan,
             subquery.internal_id,
             lhs.expect("an IN subquery has a left side"),
-            (std::mem::take(tests), match_false),
+            (std::mem::take(tests), row_test),
             referenced_tables,
             resolver,
         )?,
@@ -712,13 +712,13 @@ fn finish_array_subquery_plan(
 /// Gives a planned IN subquery the ephemeral index that its rows go into.
 /// Before that, a typed dialect checks the comparison.
 /// - `tests`: the comparison for each column. Empty without a typer.
-/// - `match_false`: see [SubqueryType::In].
+/// - `row_test`: how the tests find the row that decides.
 fn finish_in_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     subquery_id: TableInternalId,
     lhs: &mut ast::Expr,
-    (tests, match_false): (Vec<ast::InSubqueryColumnTest>, bool),
+    (tests, row_test): (Vec<ast::InSubqueryColumnTest>, ast::SubqueryRowTest),
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
@@ -730,11 +730,11 @@ fn finish_in_subquery_plan(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            // A search of the ephemeral index finds the rows whose tests are true.
-            Some(if match_false {
-                None
-            } else {
+            // A search of the ephemeral index finds only the rows whose column tests are all true.
+            Some(if row_test == ast::SubqueryRowTest::default() {
                 typed_in_subquery_collations(lhs, referenced_tables, &tests, resolver)?
+            } else {
+                None
             })
         }
         None => {
@@ -839,7 +839,7 @@ fn finish_in_subquery_plan(
         affinity_str: in_affinity_str,
         tests,
         scan: matches!(typed_key_collations, Some(None)),
-        match_false,
+        row_test,
     })
 }
 

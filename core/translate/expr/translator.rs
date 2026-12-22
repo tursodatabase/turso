@@ -372,7 +372,7 @@ fn translate_subquery_result_expr(
             cursor_id,
             tests,
             scan: true,
-            match_false,
+            row_test,
             affinity_str: _,
         } => typed::emit_in_subquery_scan(
             program,
@@ -380,7 +380,7 @@ fn translate_subquery_result_expr(
             resolver,
             lhs.as_deref().expect("an IN subquery has a left side"),
             *not_in,
-            (*cursor_id, tests, *match_false),
+            (*cursor_id, tests, *row_test),
             target_register,
         ),
         SubqueryType::In {
@@ -388,8 +388,12 @@ fn translate_subquery_result_expr(
             affinity_str,
             tests,
             scan: false,
-            match_false: _,
+            row_test,
         } => {
+            turso_assert!(
+                *row_test == ast::SubqueryRowTest::default(),
+                "a search of the ephemeral index finds only the rows whose column tests are all true"
+            );
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
             // jump here when we can definitely include the row (result = 1/true)

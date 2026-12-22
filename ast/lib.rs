@@ -892,10 +892,21 @@ pub enum SubqueryType {
         /// a search of the ephemeral index cannot run the operator. No other index is searched
         /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
         scan: bool,
-        /// True when a stored row matches if its tests are false. `x op ALL (subquery)` is a
-        /// NOT IN of this kind: it is false when the test of a row is false.
-        match_false: bool,
+        row_test: SubqueryRowTest,
     },
+}
+
+/// How the column tests of a typed [SubqueryType::In] find the stored row that decides the result.
+/// The default is that of IN: each column test must be true.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubqueryRowTest {
+    /// The test of a row is true when the test of one column is true, not of each column.
+    /// Example: `(a, b) <> ANY (SELECT x, y ..)` tests `a <> x OR b <> y`.
+    pub any_column: bool,
+    /// The row whose test is false decides, not the row whose test is true. `x op ALL (subquery)`
+    /// is a NOT IN of this kind: it is false when the test of a row is false.
+    pub match_false: bool,
 }
 
 impl Expr {

@@ -1147,11 +1147,11 @@ pub(crate) fn with_case_test<T>(
 }
 
 /// Emits a typed `lhs IN (subquery)`, or NOT IN, that calls the function of each test on the left
-/// side and each row in the ephemeral index `cursor_id`. A row with all tests true decides the
-/// result. Without such a row, a row with a NULL test and no false test makes the result NULL.
+/// side and each row in the ephemeral index `cursor_id`. The first row whose test matches decides
+/// the result. Without such a row, a row whose test is NULL makes the result NULL.
 /// Example: `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
-/// With `match_false`, a row decides when all its tests are false. Example: `1 < ALL (SELECT y ..)`
-/// is false when `1 < y` is false for a row.
+/// `row_test` says how the column tests make the test of a row, and which value of it matches:
+/// `1 < ALL (SELECT y ..)` is false when `1 < y` is false for a row.
 ///
 /// As in PostgreSQL's hashed subplan, the left side is computed once, before the first test, and
 /// not at all when the subquery has no row. Example: `nextval('s') IN (SELECT float4_col ..)`
@@ -1167,7 +1167,7 @@ pub(super) fn emit_in_subquery_scan(
     resolver: &Resolver,
     lhs: &ast::Expr,
     not_in: bool,
-    (cursor_id, tests, match_false): (CursorID, &[ast::InSubqueryColumnTest], bool),
+    (cursor_id, tests, row_test): (CursorID, &[ast::InSubqueryColumnTest], ast::SubqueryRowTest),
     target_register: usize,
 ) -> Result<usize> {
     let [row_result, test_result] = [program.alloc_register(), program.alloc_register()];
@@ -1186,6 +1186,18 @@ pub(super) fn emit_in_subquery_scan(
                 target_pc,
                 jump_if_null,
             }
+        }
+    };
+    // A column whose test is `decides` gives the row the same value: false for AND, true for OR.
+    let ast::SubqueryRowTest {
+        any_column: decides,
+        match_false,
+    } = row_test;
+    let next_or_found = |row_value: bool| {
+        if row_value == match_false {
+            next_row
+        } else {
+            found
         }
     };
     program.emit_int(i64::from(not_in), target_register);
@@ -1227,17 +1239,17 @@ pub(super) fn emit_in_subquery_scan(
         )?;
         let result = if column == 0 { row_result } else { test_result };
         emit_call(program, call, args, result);
-        program.emit_insn(jump_when(match_false, result, next_row));
+        program.emit_insn(jump_when(decides, result, next_or_found(decides)));
         if column > 0 {
             let (lhs, rhs, dest) = (row_result, test_result, row_result);
-            program.emit_insn(if match_false {
+            program.emit_insn(if decides {
                 Insn::Or { lhs, rhs, dest }
             } else {
                 Insn::And { lhs, rhs, dest }
             });
         }
     }
-    program.emit_insn(jump_when(!match_false, row_result, found));
+    program.emit_insn(jump_when(!decides, row_result, next_or_found(!decides)));
     program.emit_null(target_register, None);
     program.preassign_label_to_next_insn(next_row);
     program.emit_insn(Insn::Next {
