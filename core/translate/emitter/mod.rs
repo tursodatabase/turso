@@ -1992,7 +1992,7 @@ pub(super) fn init_limit(
         return Ok(());
     };
 
-    match t_ctx.resolver.catalog.dialect.limit_offset_evaluation() {
+    match t_ctx.resolver.facts().queries.limit_offset_evaluation {
         LimitOffsetEvaluation::ByDialect => {
             if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
                 let counters = emit_typed_counters(

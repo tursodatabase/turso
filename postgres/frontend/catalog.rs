@@ -490,10 +490,6 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
-        turso_core::dialect::CompoundOrderByTerms::FirstArmName
-    }
-
     fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
         false
     }
@@ -528,10 +524,6 @@ impl Dialect for PostgresDialect {
     fn update_clause_order(&self) -> [turso_core::dialect::UpdateClause; 3] {
         use turso_core::dialect::UpdateClause::*;
         [Where, Returning, Set]
-    }
-
-    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
-        true
     }
 
     fn binds_names_at_create(&self) -> bool {
@@ -739,14 +731,6 @@ impl Dialect for PostgresDialect {
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
-        true
-    }
-
-    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
-        turso_core::dialect::LimitOffsetEvaluation::ByDialect
-    }
-
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         true
     }
 

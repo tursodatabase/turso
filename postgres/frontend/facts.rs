@@ -1,6 +1,8 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
-use turso_core::dialect::{DialectFacts, NameFacts};
+use turso_core::dialect::{
+    CompoundOrderByTerms, DialectFacts, LimitOffsetEvaluation, NameFacts, QueryFacts,
+};
 
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
@@ -12,5 +14,11 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // 12, so `SELECT oid FROM t` fails with 42703.
         row_id_names: &[],
         binding_stops_at_first_error: true,
+    },
+    queries: QueryFacts {
+        compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
+        having_or_sort_aggregate_makes_query_grouped: true,
+        limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+        rejects_scalar_subquery_with_several_rows: true,
     },
 };

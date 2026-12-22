@@ -11,10 +11,9 @@ use std::sync::Arc;
 use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
-    Dependent, DialectFacts, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
-    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
-    SQLITE_FACTS,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, DialectFacts,
+    DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases,
+    ScalarFuncContext, SqliteCatalog, Visibility, SQLITE_FACTS,
 };
 use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
@@ -371,23 +370,11 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
-        turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
-    }
-
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
-        false
-    }
-
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
             enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
         }
-    }
-
-    fn compound_order_by_terms(&self) -> CompoundOrderByTerms {
-        CompoundOrderByTerms::AnyArm
     }
 
     fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
@@ -405,10 +392,6 @@ impl Dialect for SqliteDialect {
     fn update_clause_order(&self) -> [turso_core::dialect::UpdateClause; 3] {
         use turso_core::dialect::UpdateClause::*;
         [Set, Returning, Where]
-    }
-
-    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
-        false
     }
 
     fn evaluates_failing_constants_when_reached(&self) -> bool {

@@ -42,7 +42,7 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
-pub use facts::{DialectFacts, NameFacts, SQLITE_FACTS};
+pub use facts::{DialectFacts, NameFacts, QueryFacts, SQLITE_FACTS};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
@@ -673,15 +673,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
-    /// How LIMIT and OFFSET values are computed and checked.
-    fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
-
-    /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
-    /// raises an error when it returns more than one row.
-    ///
-    /// PostgreSQL raises SQLSTATE 21000. SQLite uses the first row.
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool;
-
     /// Which names a clause of a SELECT can read besides the tables of its
     /// own FROM clause.
     ///
@@ -698,11 +689,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// that is only a name (parse_clause.c, findTargetlistEntrySQL92), and
     /// every clause reads the enclosing queries.
     fn clause_scope(&self, clause: ClauseKind) -> Visibility;
-
-    /// What a term of the ORDER BY of a compound SELECT can be.
-    /// Example: `SELECT 1 AS a UNION SELECT 2 AS b ORDER BY b` works in SQLite. PostgreSQL
-    /// fails with 42703, because only the first SELECT names the columns.
-    fn compound_order_by_terms(&self) -> CompoundOrderByTerms;
 
     /// Whether a WITH query without RECURSIVE sees its own name and later names.
     /// Example: `WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3)
@@ -738,27 +724,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// parameter types it, and which error comes first. Example: for
     /// `UPDATE t SET a = nope1 WHERE nope2`, SQLite reports `nope1` and PostgreSQL `nope2`.
     fn update_clause_order(&self) -> [UpdateClause; 3];
-
-    /// Whether a HAVING clause, or an aggregate in an ORDER BY or DISTINCT ON
-    /// term, makes the query an aggregate query when the query has no GROUP
-    /// BY and no aggregate in its result columns.
-    /// - In SQLite neither does. A query is an aggregate query when it has a
-    ///   GROUP BY or an aggregate in its result columns (resolve.c,
-    ///   resolveSelectStep, which sets SF_Aggregate before it resolves the
-    ///   ORDER BY). Otherwise HAVING is an error: "HAVING clause on a
-    ///   non-aggregate query", and an aggregate in the ORDER BY is a misuse,
-    ///   which the code that reads it reports (expr.c, TK_AGG_FUNCTION).
-    /// - In PostgreSQL both do. An aggregate is allowed in ORDER BY and
-    ///   DISTINCT ON (parse_agg.c, check_agglevels_and_constraints,
-    ///   EXPR_KIND_ORDER_BY and EXPR_KIND_DISTINCT_ON) and sets p_hasAggs.
-    ///   transformSelectStmt (analyze.c) then checks a query that has
-    ///   p_hasAggs or havingQual as an aggregate query (parseCheckAggregates),
-    ///   even when HAVING calls no aggregate, so `SELECT 1 FROM t HAVING true`
-    ///   returns one row.
-    ///
-    /// When this is true, binding does not report an aggregate in ORDER BY
-    /// or DISTINCT ON as a misuse.
-    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool;
 
     /// Whether a constant expression that can raise an error, such as
     /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
@@ -900,7 +865,7 @@ pub enum ForeignKeyOrder {
 }
 
 /// How the counts of LIMIT and OFFSET are computed
-/// ([Dialect::limit_offset_evaluation]).
+/// ([QueryFacts::limit_offset_evaluation]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitOffsetEvaluation {
     /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.

@@ -2792,17 +2792,14 @@ mod typing {
                     binding_stops_at_first_error: true,
                     ..SQLITE_FACTS.names
                 },
+                queries: QueryFacts {
+                    compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
+                    // The typer's function checks each count (NodeOp::LimitOffsetCheck).
+                    limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+                    ..SQLITE_FACTS.queries
+                },
             };
             &FACTS
-        }
-
-        // The typer's function checks each count (NodeOp::LimitOffsetCheck).
-        fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
-            turso_core::dialect::LimitOffsetEvaluation::ByDialect
-        }
-
-        fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
-            turso_core::dialect::CompoundOrderByTerms::FirstArmName
         }
 
         fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {

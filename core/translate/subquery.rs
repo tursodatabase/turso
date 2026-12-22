@@ -585,9 +585,9 @@ fn finish_row_value_subquery_plan(
             && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
             && plan.window.is_none());
     let row_count_reg = (resolver
-        .catalog
-        .dialect
-        .rejects_scalar_subquery_with_several_rows()
+        .facts()
+        .queries
+        .rejects_scalar_subquery_with_several_rows
         && !is_single_row_aggregate)
         .then(|| program.alloc_register());
     set_select_plan_destination(
@@ -609,7 +609,7 @@ fn finish_row_value_subquery_plan(
         column: 0,
         row_count_reg,
     };
-    if resolver.catalog.dialect.limit_offset_evaluation()
+    if resolver.facts().queries.limit_offset_evaluation
         == crate::dialect::LimitOffsetEvaluation::ByDialect
         && limit.is_some()
     {

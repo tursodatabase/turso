@@ -7,10 +7,10 @@
 use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
-    Dependent, Dialect, DialectChecks, DialectFacts, DialectTyper, ExistsQuery,
-    ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, Visibility, SQLITE_FACTS,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, Dialect,
+    DialectChecks, DialectFacts, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
+    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
+    SQLITE_FACTS,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -354,23 +354,11 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
-        crate::dialect::LimitOffsetEvaluation::MustBeInteger
-    }
-
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
-        false
-    }
-
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
             enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
         }
-    }
-
-    fn compound_order_by_terms(&self) -> CompoundOrderByTerms {
-        CompoundOrderByTerms::AnyArm
     }
 
     fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
@@ -388,10 +376,6 @@ impl Dialect for DialectThatCannotParse {
     fn update_clause_order(&self) -> [crate::dialect::UpdateClause; 3] {
         use crate::dialect::UpdateClause::*;
         [Set, Returning, Where]
-    }
-
-    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
-        false
     }
 
     fn evaluates_failing_constants_when_reached(&self) -> bool {

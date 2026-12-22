@@ -1,5 +1,6 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
+use super::{CompoundOrderByTerms, LimitOffsetEvaluation};
 use crate::translate::planner::ROWID_STRS;
 
 /// The constant answers of a dialect: where SQLite and PostgreSQL differ, and which way
@@ -11,6 +12,7 @@ use crate::translate::planner::ROWID_STRS;
 #[derive(Debug, Clone, Copy)]
 pub struct DialectFacts {
     pub names: NameFacts,
+    pub queries: QueryFacts,
 }
 
 /// How the names in a statement find what they name.
@@ -50,6 +52,30 @@ pub struct NameFacts {
     pub binding_stops_at_first_error: bool,
 }
 
+/// What the clauses of a SELECT and its subqueries do.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryFacts {
+    /// What a term of the ORDER BY of a compound SELECT can be.
+    /// Example: `SELECT 1 AS a UNION SELECT 2 AS b ORDER BY b` works in SQLite. PostgreSQL
+    /// fails with 42703, because only the first SELECT names the columns.
+    pub compound_order_by_terms: CompoundOrderByTerms,
+
+    /// Whether HAVING, or an aggregate in ORDER BY or DISTINCT ON, makes a query an aggregate
+    /// query when it has no GROUP BY and no aggregate in its result columns. Example:
+    /// `SELECT 1 FROM t HAVING true` returns one row in PostgreSQL. SQLite fails: "HAVING
+    /// clause on a non-aggregate query". If true, binding does not report an aggregate in
+    /// ORDER BY or DISTINCT ON as a misuse.
+    pub having_or_sort_aggregate_makes_query_grouped: bool,
+
+    /// How the values of LIMIT and OFFSET are computed and checked.
+    /// Example: `SELECT a FROM t LIMIT -1` returns all rows in SQLite. PostgreSQL fails.
+    pub limit_offset_evaluation: LimitOffsetEvaluation,
+
+    /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
+    /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
+    pub rejects_scalar_subquery_with_several_rows: bool,
+}
+
 /// The answers of SQLite.
 pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
@@ -59,5 +85,11 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         cte_body_sees_queries_around_its_use: true,
         row_id_names: &ROWID_STRS,
         binding_stops_at_first_error: false,
+    },
+    queries: QueryFacts {
+        compound_order_by_terms: CompoundOrderByTerms::AnyArm,
+        having_or_sort_aggregate_makes_query_grouped: false,
+        limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
+        rejects_scalar_subquery_with_several_rows: false,
     },
 };

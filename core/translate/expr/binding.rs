@@ -3382,9 +3382,9 @@ fn add_aggregate_of_query<'s>(
         // Adding the aggregate to this query would replace this arm.
         SubqueryOrigin::SelectOrderBy
             if resolver
-                .catalog
-                .dialect
-                .having_or_sort_aggregate_makes_query_grouped() =>
+                .facts()
+                .queries
+                .having_or_sort_aggregate_makes_query_grouped =>
         {
             return Ok(owner_clause);
         }
