@@ -789,6 +789,238 @@ fn translate_scalar_array_op(
     Ok(())
 }
 
+/// `lhs AND rhs` or `lhs OR rhs` as a value, with SQL three-valued logic. The right
+/// operand is skipped when the left decides the result: `false AND x` is false, and
+/// `true OR x` is true.
+pub(super) fn translate_and_or(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    is_and: bool,
+    rhs: &ast::Expr,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let lhs_reg = program.alloc_register();
+    let rhs_reg = program.alloc_register();
+    let done = program.allocate_label();
+    // PostgreSQL computes constants when it plans the statement, so a constant in `rhs` that
+    // fails, such as `1 / 0`, fails the statement even when `lhs` decides. It drops `rhs` when
+    // `lhs` is a constant that decides, as in `1 = 2 AND 1 / 0 = 1`.
+    let outer_operands = program.operands_with_constants_computed.len();
+    if !resolver
+        .catalog
+        .dialect
+        .evaluates_failing_constants_when_reached()
+        && !lhs.is_constant(resolver)
+        && !program
+            .operands_with_constants_computed
+            .contains(&operand_address(rhs))
+    {
+        emit_constant_parts(program, referenced_tables, rhs, resolver)?;
+    }
+    translate_expr(program, referenced_tables, lhs, lhs_reg, resolver)?;
+    // The result when `lhs` decides it.
+    program.emit_int(i64::from(!is_and), target_register);
+    program.emit_insn(if is_and {
+        Insn::IfNot {
+            reg: lhs_reg,
+            target_pc: done,
+            jump_if_null: false,
+        }
+    } else {
+        Insn::If {
+            reg: lhs_reg,
+            target_pc: done,
+            jump_if_null: false,
+        }
+    });
+    translate_expr(program, referenced_tables, rhs, rhs_reg, resolver)?;
+    program
+        .operands_with_constants_computed
+        .truncate(outer_operands);
+    program.emit_insn(if is_and {
+        Insn::And {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::Or {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    });
+    program.preassign_label_to_next_insn(done);
+    Ok(target_register)
+}
+
+/// Computes the constants in `expr` that PostgreSQL computes when it plans the statement, and
+/// drops the values. In `b = 1 / 0`, this is `1 / 0`.
+/// Of a CASE or COALESCE, it reads only the [operands_that_always_run].
+// FIXME(pg-const-fold): hand-codes that eval_const_expressions computes a constant even where the
+// row does not need it. A constant folder in the planner replaces this, and also finds the
+// constants that this skips: `CASE WHEN a THEN 1 / 0 END` fails in PostgreSQL.
+#[inline(never)]
+fn emit_constant_parts(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    resolver: &Resolver,
+) -> Result<()> {
+    walk_expr(expr, &mut |part| {
+        if decided_and_or(part, resolver)?.is_some() {
+            return Ok(WalkControl::SkipChildren);
+        }
+        if part.is_constant(resolver) {
+            if is_constant_call(part) {
+                let reg = program.alloc_register();
+                translate_expr(program, referenced_tables, part, reg, resolver)?;
+            }
+            return Ok(WalkControl::SkipChildren);
+        }
+        match part {
+            ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, rhs) => {
+                program
+                    .operands_with_constants_computed
+                    .push(operand_address(rhs));
+                Ok(WalkControl::Continue)
+            }
+            ast::Expr::Typed(typed)
+                if matches!(
+                    typed.as_ref(),
+                    ast::Typed::Case { .. } | ast::Typed::Coalesce { .. }
+                ) =>
+            {
+                for operand in operands_that_always_run(typed, resolver)? {
+                    emit_constant_parts(program, referenced_tables, operand, resolver)?;
+                }
+                Ok(WalkControl::SkipChildren)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(())
+}
+
+/// The operands of a CASE or COALESCE that run for every row, whatever the row holds:
+/// - `CASE x WHEN y THEN ..` always compares `x` with `y`, and `coalesce(x, y)` computes `x`.
+/// - After a written FALSE condition or NULL argument, the next one always runs too, and so does
+///   the result of a written TRUE condition.
+///
+/// PostgreSQL may drop any other operand. In `coalesce(b = 0 OR true, 1 / 0 = 1)`, the first
+/// argument is always true, so `1 / 0` does not fail.
+fn operands_that_always_run<'a>(
+    typed: &'a ast::Typed,
+    resolver: &Resolver,
+) -> Result<Vec<&'a ast::Expr>> {
+    let is_null = |expr: &ast::Expr| {
+        matches!(expr, ast::Expr::Typed(typed)
+            if matches!(typed.as_ref(), ast::Typed::Const { value, .. } if value.is_null()))
+    };
+    let mut operands = Vec::new();
+    match typed {
+        ast::Typed::Case {
+            arg: Some(arg),
+            whens,
+            ..
+        } => operands.extend([arg, &whens[0].0]),
+        ast::Typed::Case {
+            arg: None,
+            whens,
+            default,
+            ..
+        } => {
+            for (condition, result) in whens {
+                operands.push(condition);
+                match known_boolean(condition, resolver)? {
+                    Some(true) => {
+                        operands.push(result);
+                        return Ok(operands);
+                    }
+                    Some(false) => {}
+                    None if is_null(condition) => {}
+                    None => return Ok(operands),
+                }
+            }
+            operands.extend(default);
+        }
+        ast::Typed::Coalesce { args, .. } => {
+            let nulls = args.iter().take_while(|arg| is_null(arg)).count();
+            operands.extend(args.iter().take(nulls + 1));
+        }
+        _ => unreachable!("only a CASE or COALESCE has operands that may not run"),
+    }
+    Ok(operands)
+}
+
+/// The value of an AND or OR of typed operands that a written TRUE or FALSE decides, so that no
+/// operand has to run. As in PostgreSQL's simplify_and_arguments and simplify_or_arguments:
+/// - `x AND false` is false, and `x OR true` is true. `x` does not run.
+/// - The operands are read from the left, so a constant call before the TRUE or FALSE runs:
+///   `1 / 0 = 1 OR true` fails, and `true OR 1 / 0 = 1` is true.
+// FIXME(pg-const-fold): sees only a written TRUE or FALSE. PostgreSQL computes `1 = 2` first, so
+// `a AND 1 = 2 AND 1 / 0 = 1` is false there. A constant folder in the planner replaces this.
+pub(super) fn decided_and_or(expr: &ast::Expr, resolver: &Resolver) -> Result<Option<bool>> {
+    let ast::Expr::Binary(lhs, operator @ (ast::Operator::And | ast::Operator::Or), rhs) = expr
+    else {
+        return Ok(None);
+    };
+    let decides = *operator == ast::Operator::Or;
+    let left = known_boolean(lhs, resolver)?;
+    if left == Some(decides) {
+        return Ok(left);
+    }
+    let right = known_boolean(rhs, resolver)?;
+    if left.is_some() || (right == Some(decides) && !contains_constant_call(lhs, resolver)?) {
+        return Ok(right);
+    }
+    Ok(None)
+}
+
+/// The value of a written TRUE or FALSE, or of a NOT, AND or OR that one decides.
+fn known_boolean(expr: &ast::Expr, resolver: &Resolver) -> Result<Option<bool>> {
+    match expr {
+        ast::Expr::Typed(typed) => Ok(match typed.as_ref() {
+            ast::Typed::Const {
+                value: ast::Datum::Integer(value),
+                ..
+            } => Some(*value != 0),
+            _ => None,
+        }),
+        ast::Expr::Unary(UnaryOperator::Not, arg) => {
+            Ok(known_boolean(arg, resolver)?.map(|value| !value))
+        }
+        _ => decided_and_or(expr, resolver),
+    }
+}
+
+/// Whether `expr` has a constant that calls a function, such as `1 / 0`.
+fn contains_constant_call(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
+    let mut found = false;
+    walk_expr(expr, &mut |part| {
+        found = found || (part.is_constant(resolver) && is_constant_call(part));
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+fn operand_address(operand: &ast::Expr) -> usize {
+    std::ptr::from_ref(operand).addr()
+}
+
+/// Whether the constant `expr` calls a function, so that it can fail. A literal and a parameter
+/// do not.
+fn is_constant_call(expr: &ast::Expr) -> bool {
+    !matches!(expr, ast::Expr::Typed(typed)
+        if matches!(typed.as_ref(), ast::Typed::Const { .. } | ast::Typed::Param { .. }))
+}
+
 /// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
 /// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
 pub(crate) fn translate_row_count(

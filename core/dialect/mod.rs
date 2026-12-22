@@ -700,6 +700,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
+    /// Whether `a AND b` and `a OR b` skip the right operand when the left decides, and skip
+    /// both when an operand is a written FALSE (AND) or TRUE (OR).
+    /// Example: when `a` is false, PostgreSQL returns false for `a AND b/0 = 1`, and
+    /// `b/0 = 1 OR true` is true. SQLite runs both sides, so `a AND abs(b)` fails with
+    /// integer overflow when `b` is i64::MIN.
+    fn and_or_skip_right_operand(&self) -> bool;
+
     /// How LIMIT and OFFSET values are computed and checked.
     fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
 

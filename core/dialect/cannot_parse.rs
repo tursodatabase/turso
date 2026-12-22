@@ -365,6 +365,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn and_or_skip_right_operand(&self) -> bool {
+        false
+    }
+
     fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
         crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }

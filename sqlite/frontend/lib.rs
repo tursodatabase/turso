@@ -382,6 +382,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn and_or_skip_right_operand(&self) -> bool {
+        false
+    }
+
     fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
         turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
     }

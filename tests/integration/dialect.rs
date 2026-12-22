@@ -2786,6 +2786,11 @@ mod typing {
             "typing-test"
         }
 
+        // As PostgreSQL. typer_runs_boolean_logic counts the right operand's calls.
+        fn and_or_skip_right_operand(&self) -> bool {
+            true
+        }
+
         // The typer's function checks each count (NodeOp::LimitOffsetCheck).
         fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
             turso_core::dialect::LimitOffsetEvaluation::ByDialect
@@ -6214,7 +6219,7 @@ fn typer_runs_coalesce_greatest_and_least() {
 /// and skip the right operand when the left decides.
 #[test]
 fn typer_runs_boolean_logic() {
-    let (_dialect, _db, conn) = typed_table_db("typer_runs_boolean_logic.db");
+    let (dialect, _db, conn) = typed_table_db("typer_runs_boolean_logic.db");
     // Each test's operand is true, false and NULL.
     assert_eq!(
         typed_rows(
@@ -6236,6 +6241,16 @@ fn typer_runs_boolean_logic() {
         typed_rows(&conn, "SELECT b IS NULL, b IS NOT NULL, a IS NULL FROM t"),
         ["0|1|0", "0|1|0", "1|0|0"]
     );
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT a = 1 AND tick(a) = 1, a = 1 OR tick(a) = 2 FROM t"
+        ),
+        ["1|1", "0|1", "0|0"]
+    );
+    // AND runs its right operand for the first row, OR for the other two.
+    assert_eq!(dialect.calls("tick"), 3);
 }
 
 /// A parameter's value is read in the stored form of its typed type.
