@@ -21,6 +21,11 @@ pub enum Refusal<'a> {
     /// The arms of a set operation have different column counts.
     /// - `operator`: as written, such as `UNION ALL`.
     CompoundColumnCount { operator: &'a str },
+    /// The recursive term of a recursive CTE has an aggregate or GROUP BY, such as
+    /// `WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT max(n) FROM r) SELECT * FROM r`.
+    /// - `aggregates`: it has an aggregate. PostgreSQL refuses only that, and Turso refuses
+    ///   both.
+    GroupedRecursiveTerm { aggregates: bool },
     /// An ORDER BY or GROUP BY position is out of range.
     /// - `compound`: the ORDER BY of a set operation.
     PositionNotInSelectList {
@@ -90,6 +95,7 @@ impl Refusal<'_> {
             }
             Self::PositionNotInSelectList { .. } => LimboError::InvalidColumnReference,
             Self::CompoundColumnCount { .. }
+            | Self::GroupedRecursiveTerm { .. }
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
             | Self::ReservedObjectName { .. } => LimboError::ParseError,
@@ -107,6 +113,9 @@ impl Refusal<'_> {
             Self::CompoundColumnCount { operator } => format!(
                 "SELECTs to the left and right of {operator} do not have the same number of result columns"
             ),
+            Self::GroupedRecursiveTerm { .. } => {
+                "recursive aggregate queries not supported".to_string()
+            }
             Self::PositionNotInSelectList {
                 clause,
                 columns,
