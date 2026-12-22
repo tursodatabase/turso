@@ -2620,9 +2620,14 @@ fn bind_id(
             excluded,
             Some(&*resolver.catalog.dialect),
         )? {
-            let resolved_column = resolver
-                .typing
-                .merged_using_value(
+            // An expression that belongs to a table reads that table's own column. A row-level
+            // security policy of `a` has the table ID that `a` has in the join.
+            // Example: `i` in a policy of `a` is `a.i` in `SELECT i FROM b JOIN a USING (i)`,
+            // where `i` in the query is `b.i`.
+            let merged_column = if scope.self_reference.is_some() {
+                None
+            } else {
+                resolver.typing.merged_using_value(
                     joined_tables
                         .iter()
                         .map(|table| table.internal_id)
@@ -2630,7 +2635,8 @@ fn bind_id(
                     referenced_tables.ident_rules(),
                     id.as_str(),
                 )
-                .unwrap_or(resolved_column);
+            };
+            let resolved_column = merged_column.unwrap_or(resolved_column);
             *expr = resolved_column.expr;
             // FULL JOIN can make the merged value read several table columns.
             for (table_id, column_index) in resolved_column.source_columns {
