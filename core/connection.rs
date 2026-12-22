@@ -325,6 +325,10 @@ impl Drop for ExplicitCheckpointGuard {
 
 /// How much storage the main database uses, read by
 /// [`Connection::storage_stats`].
+///
+/// The pages of the database are `file_bytes`, which is `used_bytes` plus
+/// `free_bytes`. The MVCC logical log is not made of pages, so no other
+/// size counts `logical_log_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageStats {
     page_size: u32,
@@ -359,6 +363,32 @@ impl StorageStats {
     /// rows included. 0 without MVCC.
     pub fn logical_log_bytes(&self) -> u64 {
         self.logical_log_bytes
+    }
+
+    /// The bytes of all the pages of the database, used and free. After a
+    /// `TRUNCATE` checkpoint that copies all of the WAL, the database file
+    /// has this size. At other times the file can be smaller, because some
+    /// pages are only in the WAL, or larger, because only that checkpoint
+    /// makes the file shorter.
+    pub fn file_bytes(&self) -> u64 {
+        u64::from(self.page_size) * u64::from(self.page_count)
+    }
+
+    /// The bytes of the unused pages. They stay in the database file, and
+    /// the database uses them again before it makes the file larger.
+    pub fn free_bytes(&self) -> u64 {
+        u64::from(self.page_size) * u64::from(self.freelist_count)
+    }
+
+    /// The bytes of the pages that are not free: `file_bytes` without
+    /// `free_bytes`. These pages hold the schema, the tables and the
+    /// indexes. Under MVCC, as of the last checkpoint, like `page_count`.
+    #[turso_macros::spec(
+        requires: self.freelist_count <= self.page_count,
+        ensures: |out| *out + self.free_bytes() == self.file_bytes(),
+    )]
+    pub fn used_bytes(&self) -> u64 {
+        u64::from(self.page_size) * u64::from(self.page_count - self.freelist_count)
     }
 }
 

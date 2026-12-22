@@ -1,7 +1,8 @@
 use crate::assertions::{AssertColumn, Cell};
-use crate::common::{limbo_exec_rows, TempDatabase};
+use crate::common::{limbo_exec_rows, rng_from_time_or_env, TempDatabase};
 use crate::queued_io::QueuedIo;
 use asserting::prelude::*;
+use rand::Rng;
 use rusqlite::types::Value as RValue;
 use std::sync::Arc;
 use turso_core::{
@@ -517,8 +518,43 @@ fn test_storage_stats_returns_io_and_matches_pragmas() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// After any writes and a checkpoint, the used bytes and the free bytes
+/// add up to the file bytes, and the database file has that size.
+#[turso_macros::test(mvcc)]
+fn test_storage_stats_sizes_add_up_to_the_database_file(db: TempDatabase) {
+    let (mut rng, seed) = rng_from_time_or_env();
+    println!("seed: {seed}");
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b)")
+        .unwrap();
+    for step in 0..20 {
+        let write = if rng.random_bool(0.7) {
+            let bytes = rng.random_range(1..20_000);
+            format!("INSERT INTO t(b) VALUES (randomblob({bytes}))")
+        } else {
+            let divisor = rng.random_range(1..4);
+            format!("DELETE FROM t WHERE id % {divisor} = 0")
+        };
+        conn.execute(&write).unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        let stats = read_storage_stats(&db, &conn).unwrap();
+        let context = format!("seed {seed}, step {step}, after {write}: {stats:?}");
+        assert_eq!(
+            stats.used_bytes() + stats.free_bytes(),
+            stats.file_bytes(),
+            "{context}"
+        );
+        assert_eq!(
+            stats.file_bytes(),
+            std::fs::metadata(&db.path).unwrap().len(),
+            "{context}"
+        );
+    }
+}
+
 /// A database that has no pages has 0 free pages in 0 pages. These equal
-/// counts are not a damaged header.
+/// counts are not a damaged header, and each size is 0.
 #[test]
 fn test_storage_stats_of_a_database_without_pages_are_zero() {
     let db = TempDatabase::new_empty();
@@ -527,6 +563,61 @@ fn test_storage_stats_of_a_database_without_pages_are_zero() {
 
     assert_eq!(stats.page_count(), 0);
     assert_eq!(stats.freelist_count(), 0);
+    assert_eq!(stats.file_bytes(), 0);
+    assert_eq!(stats.free_bytes(), 0);
+    assert_eq!(stats.used_bytes(), 0);
+}
+
+/// A DELETE leaves its pages in the database file, so their bytes move
+/// from the used bytes to the free bytes.
+#[turso_macros::test(mvcc)]
+fn test_storage_stats_count_the_pages_of_deleted_rows_as_free(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let full = read_storage_stats(&db, &conn).unwrap();
+
+    conn.execute("DELETE FROM t").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let emptied = read_storage_stats(&db, &conn).unwrap();
+
+    assert!(
+        emptied.free_bytes() > full.free_bytes(),
+        "{full:?} {emptied:?}"
+    );
+    let freed = emptied.free_bytes() - full.free_bytes();
+    assert_eq!(emptied.file_bytes(), full.file_bytes());
+    assert_eq!(emptied.used_bytes(), full.used_bytes() - freed);
+}
+
+/// Under MVCC a committed row is only in the logical log until a
+/// checkpoint, so the used bytes count it only after the checkpoint.
+#[test]
+fn test_storage_stats_count_mvcc_rows_as_used_after_a_checkpoint() {
+    let db = TempDatabase::new_with_mvcc("storage-stats-mvcc.db");
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let before = read_storage_stats(&db, &conn).unwrap();
+
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let in_log = read_storage_stats(&db, &conn).unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let checkpointed = read_storage_stats(&db, &conn).unwrap();
+
+    assert_eq!(in_log.used_bytes(), before.used_bytes());
+    assert!(
+        in_log.logical_log_bytes() > before.logical_log_bytes(),
+        "{before:?} {in_log:?}"
+    );
+    assert!(
+        checkpointed.used_bytes() > in_log.used_bytes(),
+        "{in_log:?} {checkpointed:?}"
+    );
+    assert_eq!(checkpointed.logical_log_bytes(), 0);
 }
 
 /// Page 1 is never free. So a header that counts as many free pages as
