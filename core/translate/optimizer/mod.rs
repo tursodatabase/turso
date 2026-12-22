@@ -1774,10 +1774,11 @@ fn optimize_update_plan(
     resolver: &Resolver,
     connection: &crate::Connection,
 ) -> Result<()> {
-    // Prepare built the write-set SELECT of UPDATE ... FROM. It is optimized
-    // as any SELECT, also when its WHERE is false.
+    // Prepare built the write-set SELECT of an UPDATE that computes its SET
+    // values before the first write. It is optimized as any SELECT, also when
+    // its WHERE is false.
     if let Some(write_set_plan) = plan.write_set_plan.as_mut() {
-        plan.safety.require(DmlSafetyReason::UpdateFrom);
+        plan.safety.require(DmlSafetyReason::SetValuesBeforeWrites);
         optimize_select_plan(&mut write_set_plan.select, resolver)?;
         plan.contains_constant_false_condition =
             write_set_plan.select.contains_constant_false_condition;

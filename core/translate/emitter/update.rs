@@ -1185,10 +1185,8 @@ fn emit_update_insns<'a>(
     }
 
     // Emit any remaining SET-clause subqueries inside the loop, after the write cursor
-    // is positioned via NotExists. This only applies to the non-FROM ephemeral path:
-    // UPDATE ... FROM moves SET expressions into the ephemeral SELECT payload, but
-    // trigger/REPLACE/FK-driven ephemeral updates still keep SET subqueries in the
-    // main plan so correlated references resolve against the positioned write cursor.
+    // is positioned via NotExists. An UPDATE that computes its SET values before the
+    // first write, such as UPDATE ... FROM, has none: its write-set SELECT runs them.
     // RETURNING subqueries are skipped here and emitted after Insert so that
     // correlated column references read post-UPDATE values from the cursor.
     for subquery in non_from_clause_subqueries

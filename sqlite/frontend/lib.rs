@@ -390,6 +390,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn subqueries_read_tables_before_statement(&self) -> bool {
+        false
+    }
+
     fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
         turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
     }

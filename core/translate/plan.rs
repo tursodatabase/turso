@@ -1468,8 +1468,9 @@ pub(super) fn default_join_order(table_references: &TableReferences) -> JoinOrde
 /// Why an UPDATE/DELETE must gather target rowids first, then apply writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DmlSafetyReason {
-    /// UPDATE ... FROM computes writes from the materialized result of the FROM clause.
-    UpdateFrom,
+    /// The SET values are computed before the first write: in UPDATE ... FROM, and when a
+    /// subquery in SET must read a table as it was before the statement.
+    SetValuesBeforeWrites,
     /// Triggers exist, so we lock in target rows before writing.
     Trigger,
     /// The statement has a RETURNING clause. SQLite implements RETURNING as a
@@ -1571,7 +1572,8 @@ impl UpdateSetClause {
     }
 }
 
-/// The SELECT plan that is used for either a) UPDATE...FROM or b) a normal UPDATE where the write set must be prematerialized;
+/// The SELECT plan that is used for either a) an UPDATE whose SET values must be computed before
+/// the first write, as in UPDATE...FROM, or b) a normal UPDATE where the write set must be prematerialized;
 /// see [crate::translate::plan::DmlSafety].
 #[derive(Debug, Clone)]
 pub(super) struct WriteSetPlan {

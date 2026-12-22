@@ -10,6 +10,7 @@ use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
+use crate::translate::before_statement::TablesBeforeStatement;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
@@ -444,7 +445,7 @@ fn prepare_update_plan(
         mut where_clause,
         where_terms_from_on,
         on_queries,
-        set_queries,
+        mut set_queries,
         where_queries,
         set_aggregates,
         returning,
@@ -455,6 +456,16 @@ fn prepare_update_plan(
     let table_name = table.legacy_name_ref();
     program.begin_write_on_database(namespace.database_id, resolver)?;
     let is_update_from = read_scope_tables.joined_tables().len() > 1;
+    // A SELECT computes the SET values before the first write.
+    let selects_set_values = is_update_from
+        || (!set_queries.is_empty()
+            && TablesBeforeStatement::of_statement(target, resolver, connection)?
+                .is_some_and(|before_statement| before_statement.is_read_by(&set_queries)));
+    if selects_set_values {
+        for query in &mut set_queries {
+            query.origin = SubqueryOrigin::SelectList;
+        }
+    }
     let mut non_from_clause_subqueries = vec![];
     let mut select_subqueries = vec![];
     if is_update_from {
@@ -475,7 +486,7 @@ fn prepare_update_plan(
     }
     plan_clause_subqueries(
         program,
-        if is_update_from {
+        if selects_set_values {
             &mut select_subqueries
         } else {
             &mut non_from_clause_subqueries
@@ -512,7 +523,7 @@ fn prepare_update_plan(
     let columns = table.columns();
     plan_clause_subqueries(
         program,
-        if is_update_from {
+        if selects_set_values {
             &mut select_subqueries
         } else {
             &mut non_from_clause_subqueries
@@ -558,8 +569,8 @@ fn prepare_update_plan(
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
     let from_tables = read_scope_tables;
 
-    let write_set_plan = if is_update_from {
-        Some(build_update_from_select(
+    let write_set_plan = if selects_set_values {
+        Some(build_set_values_select(
             program,
             resolver,
             &target_table,
@@ -572,7 +583,7 @@ fn prepare_update_plan(
     } else {
         turso_assert!(
             set_aggregates.is_empty() && select_subqueries.is_empty(),
-            "a plain UPDATE has no SELECT to compute aggregates or run subqueries"
+            "this UPDATE has no SELECT to compute aggregates or run subqueries"
         );
         None
     };
@@ -869,13 +880,13 @@ fn apply_update_policies(
     Ok(row_checks)
 }
 
-/// Builds the SELECT of `UPDATE ... FROM`, as SQLite's updateFromSelect does
-/// (update.c). Its result columns are the SET values and then the rowid of
-/// the target. It reads the FROM tables joined with the target, and it writes
-/// each row to a scratch table. Each SET value then reads its column of the
-/// scratch table.
+/// Builds the SELECT that computes the SET values before the first write, as
+/// SQLite's updateFromSelect does for `UPDATE ... FROM` (update.c). Its result
+/// columns are the SET values and then the rowid of the target. It reads the
+/// FROM tables, if any, joined with the target, and it writes each row to a
+/// scratch table. Each SET value then reads its column of the scratch table.
 #[expect(clippy::too_many_arguments)]
-fn build_update_from_select(
+fn build_set_values_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     target_table: &JoinedTable,
