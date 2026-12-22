@@ -285,6 +285,19 @@ pub trait Dialect: Send + Sync + 'static {
     // FIXME(pg-stored-text): the SQLite fallback goes with [POSTGRES_TABLE_SQL_PREFIX].
     fn table_sql_for_replay(&self, sql: &str) -> Result<String>;
 
+    /// Whether a new table keeps its definition only in the catalog rows of the dialect,
+    /// so that `sqlite_schema.sql` is NULL. `stored_name` is its name in `sqlite_schema`.
+    fn stores_table_as_rows(&self, stored_name: &str, body: &CreateTableBody) -> bool;
+
+    /// Builds the table `stored_name`, whose `sqlite_schema.sql` is NULL, from the
+    /// dialect's state of `schema`. It must not run SQL: recovery calls it.
+    fn table_from_rows(
+        &self,
+        schema: &Schema,
+        stored_name: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable>;
+
     /// Produce the SQL text to store in `sqlite_schema` for a
     /// `CREATE TABLE`.
     ///

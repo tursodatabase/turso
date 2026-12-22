@@ -559,6 +559,9 @@ fn emit_update_of_table_sql(
     table: &BTreeTable,
     statement: &str,
 ) -> Result<()> {
+    if table.stored_as_rows {
+        return Ok(());
+    }
     let resolver = ctx.resolver;
     let namespace = NamespaceRef {
         database_id: ctx.database_id,
