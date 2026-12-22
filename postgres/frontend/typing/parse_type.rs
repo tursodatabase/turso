@@ -271,7 +271,7 @@ impl TyperState {
     /// The type of an SQL function parameter that CREATE FUNCTION declares as `type_name`.
     /// Its errors do not quote the name, unlike `typenameType`.
     pub(crate) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
-        match self.lookup_type_name(type_name)? {
+        match self.lookup_type_name(type_name, false)? {
             Some((tup, _)) if !tup.typisdefined => Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
                 format!(
@@ -300,7 +300,7 @@ impl TyperState {
 
     /// Port of `typenameType`. Fails for an unknown name and for a shell type.
     fn typename_type(&self, type_name: &ast::Type) -> Result<(TypeRow, i32)> {
-        let Some((tup, typmod)) = self.lookup_type_name(type_name)? else {
+        let Some((tup, typmod)) = self.lookup_type_name(type_name, false)? else {
             return Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type \"{}\" does not exist", type_name_to_string(type_name)),
@@ -341,10 +341,18 @@ impl TyperState {
         .into())
     }
 
-    /// Port of `LookupTypeNameExtended` for a name with no `%TYPE`. None for an unknown name.
-    pub(super) fn lookup_type_name(&self, type_name: &ast::Type) -> Result<Option<(TypeRow, i32)>> {
+    /// Port of `LookupTypeNameExtended` for a name with no `%TYPE`. None for an unknown name,
+    /// and with `missing_ok` also for an unknown schema.
+    pub(crate) fn lookup_type_name(
+        &self,
+        type_name: &ast::Type,
+        missing_ok: bool,
+    ) -> Result<Option<(TypeRow, i32)>> {
         let typoid = match &type_name.namespace {
             Some(schema) => {
+                if missing_ok && self.catalog.namespace_by_name(schema).is_none() {
+                    return Ok(None);
+                }
                 let namespace = lookup_explicit_namespace(&*self.catalog, &*self.env, schema)?;
                 type_of_namespace(&*self.catalog, &type_name.name, namespace)?
                     .unwrap_or(INVALID_OID)
@@ -514,7 +522,7 @@ impl TyperState {
 }
 
 /// Port of `TypeNameToString`.
-fn type_name_to_string(type_name: &ast::Type) -> String {
+pub(crate) fn type_name_to_string(type_name: &ast::Type) -> String {
     let mut string = match &type_name.namespace {
         Some(schema) => format!("{schema}.{}", type_name.name),
         None => type_name.name.clone(),

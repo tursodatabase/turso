@@ -1,0 +1,130 @@
+# DROP TYPE and DROP DOMAIN look a name up as PostgreSQL's LookupTypeName does:
+# `t[]` names the array type of t, and a type modifier goes to the typmodin
+# function of the type.
+
+@database :memory:
+
+# DROP TYPE and DROP DOMAIN on an array type never drop its element type.
+test drop-type-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn[];
+}
+@sqlstate 2BP01
+expect error {}
+
+test drop-type-if-exists-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE IF EXISTS gap_dn[][];
+}
+@sqlstate 2BP01
+expect error {}
+
+test drop-type-on-the-array-of-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e[3];
+}
+@sqlstate 2BP01
+expect error {}
+
+test drop-type-if-exists-on-the-array-of-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing[];
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test drop-domain-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn[];
+}
+@sqlstate 42809
+expect error {}
+
+# PostgreSQL refuses a type modifier in DROP TYPE and DROP DOMAIN only after
+# it finds the type, so a missing type is skipped with IF EXISTS.
+test drop-type-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn(5);
+}
+@sqlstate 42601
+expect error {}
+
+test drop-type-with-a-modifier-on-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e(1);
+}
+@sqlstate 42601
+expect error {}
+
+test drop-type-if-exists-with-a-modifier-on-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing(5);
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test drop-domain-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn(3);
+}
+@sqlstate 42601
+expect error {}
+
+test drop-type-with-a-modifier-that-varchar-refuses {
+    DROP TYPE varchar(0);
+}
+@sqlstate 22023
+expect error {
+    length for type varchar must be at least 1
+}
+
+test drop-type-with-a-modifier-that-varchar-accepts {
+    DROP TYPE varchar(5);
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type character varying because it is required by the database system
+}
+
+test drop-type-on-the-array-of-a-built-in-type {
+    DROP TYPE int4[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type integer\[\] because it is required by the database system
+}
+
+test drop-type-names-the-array-of-a-missing-type {
+    DROP TYPE gap_missing[];
+}
+@sqlstate 42704
+expect error {
+    type "gap_missing\[\]" does not exist
+}
+
+test drop-type-if-exists-in-a-missing-schema {
+    DROP TYPE IF EXISTS gap_nowhere.t(5);
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test drop-type-in-a-missing-schema {
+    DROP TYPE gap_nowhere.t;
+}
+@sqlstate 3F000
+expect error {
+    schema "gap_nowhere" does not exist
+}
+
+test drop-type-setof-drops-the-type {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE SETOF gap_e;
+    SELECT count(*) FROM pg_type WHERE typname = 'gap_e';
+}
+expect {
+    0
+}

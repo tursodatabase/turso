@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::EnumType;
-use crate::typing::{Builtins, Catalog as _, Oid, TyperState};
+use crate::typing::{Oid, TyperState};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema, Table};
@@ -37,7 +37,6 @@ use crate::catalog_writer::{CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
-use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
 use crate::oids::emit_allocate_oid;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state, SchemaState};
@@ -1608,7 +1607,7 @@ fn emit_drop_types(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     state: &SchemaState,
-    names: &[PgTypeName],
+    names: &[turso_core::ast::Type],
     if_exists: bool,
     cascade: bool,
     domain: bool,
@@ -1621,13 +1620,12 @@ fn emit_drop_types(
         let is_domain = matches!(found, FoundType::User(stored) if stored.typtype == 'd');
         if domain && !is_domain {
             // get_object_address_type: TypeNameToString of the written name.
-            let written = match &name.schema {
-                Some(schema) => format!("{schema}.{}", name.name),
-                None => name.name.clone(),
-            };
             return Err(sqlstate_error(
                 ERRCODE_WRONG_OBJECT_TYPE,
-                format!("\"{written}\" is not a domain"),
+                format!(
+                    "\"{}\" is not a domain",
+                    crate::typing::type_name_to_string(name)
+                ),
                 None,
             ));
         }
@@ -1921,7 +1919,14 @@ fn find_enum_to_alter<'a>(
     state: &'a SchemaState,
     name: &PgTypeName,
 ) -> turso_core::Result<&'a StoredType> {
-    let found = find_type(ctx.connection, state, name, false)?
+    // ALTER TYPE names the type with any_name, which has no array bounds and no modifiers.
+    let written = turso_core::ast::Type {
+        namespace: name.schema.clone(),
+        name: name.name.clone(),
+        size: None,
+        array_dimensions: 0,
+    };
+    let found = find_type(ctx.connection, state, &written, false)?
         .expect("a type lookup without IF EXISTS finds a type or fails");
     let not_an_enum = |oid: Oid| -> turso_core::Result<&'a StoredType> {
         Err(sqlstate_error(
@@ -2074,57 +2079,32 @@ enum FoundType<'a> {
     Builtin(Oid),
 }
 
-/// The type that DROP TYPE names. None when it is missing and `if_exists` is set.
+/// The type that DROP TYPE or ALTER TYPE names, as `LookupTypeName` finds it: `t[]` names the
+/// array type of `t`, and a type modifier goes to the typmodin function of the type. None when
+/// it is missing and `if_exists` is set.
 fn find_type<'a>(
     conn: &Connection,
     state: &'a SchemaState,
-    name: &PgTypeName,
+    written: &turso_core::ast::Type,
     if_exists: bool,
 ) -> turso_core::Result<Option<FoundType<'a>>> {
-    let builtin = || {
-        Builtins
-            .type_by_name(&name.name, PG_CATALOG_NAMESPACE)
-            .map(FoundType::Builtin)
-    };
-    let found = match name.schema.as_deref() {
-        Some("pg_catalog") => builtin(),
-        Some(schema) => match lookup_explicit_namespace(conn, schema, if_exists)? {
-            Some(namespace) => state
-                .types
-                .by_name(pg_namespace_oid(namespace), &name.name)
-                .map(FoundType::User),
-            None => return Ok(None),
-        },
-        // pg_catalog comes first unless the search_path puts it later, which
-        // `session::set_search_path` refuses.
-        None => builtin().or_else(|| {
-            conn.search_order()
-                .into_iter()
-                .filter(|qualifier| {
-                    qualifier.target.database_id == MAIN_DB_ID && !qualifier.target.id.is_root()
-                })
-                .find_map(|qualifier| {
-                    state
-                        .types
-                        .by_name(pg_namespace_oid(qualifier.target.id), &name.name)
-                })
-                .map(FoundType::User)
-        }),
-    };
-    match found {
-        Some(found) => Ok(Some(found)),
+    let typer = state
+        .typer()
+        .role_typer(conn.current_role(), crate::typer::session_search_path(conn));
+    match typer.lookup_type_name(written, if_exists)? {
+        Some((row, _)) => Ok(Some(match state.types.by_oid(row.oid) {
+            Some(stored) => FoundType::User(stored),
+            None => FoundType::Builtin(row.oid),
+        })),
         None if if_exists => Ok(None),
-        None => {
-            let written = match &name.schema {
-                Some(schema) => format!("{schema}.{}", name.name),
-                None => name.name.clone(),
-            };
-            Err(sqlstate_error(
-                ERRCODE_UNDEFINED_OBJECT,
-                format!("type \"{written}\" does not exist"),
-                None,
-            ))
-        }
+        None => Err(sqlstate_error(
+            ERRCODE_UNDEFINED_OBJECT,
+            format!(
+                "type \"{}\" does not exist",
+                crate::typing::type_name_to_string(written)
+            ),
+            None,
+        )),
     }
 }
 

@@ -28,9 +28,10 @@ pub enum PgTypeStmt {
         name: PgTypeName,
         labels: Vec<String>,
     },
-    /// `DROP TYPE names`, or `DROP DOMAIN names` with `domain`.
+    /// `DROP TYPE names`, or `DROP DOMAIN names` with `domain`. A name can have array bounds
+    /// and type modifiers, which PostgreSQL's LookupTypeName reads.
     DropType {
-        names: Vec<PgTypeName>,
+        names: Vec<ast::Type>,
         if_exists: bool,
         cascade: bool,
         domain: bool,
@@ -171,7 +172,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                     .objects
                     .iter()
                     .map(|object| match &object.node {
-                        Some(Node::TypeName(name)) => type_name_of_type_name(name),
+                        Some(Node::TypeName(name)) => dropped_type_name(name),
                         _ => Err(ParseError::internal_error("DROP TYPE names no type")),
                     })
                     .collect::<Result<_, _>>()?,
@@ -386,15 +387,16 @@ fn alter_enum_form(sql: &str) -> Result<AlterEnumForm, ParseError> {
     })
 }
 
-/// The type name of DROP TYPE. The grammar allows `%TYPE` and `SETOF`, which PostgreSQL
-/// refuses later.
-fn type_name_of_type_name(name: &pg_query::protobuf::TypeName) -> Result<PgTypeName, ParseError> {
-    if name.pct_type || name.setof || !name.array_bounds.is_empty() || !name.typmods.is_empty() {
-        return Err(ParseError::not_supported(
-            "DROP TYPE of a type name with %TYPE, SETOF, array bounds or modifiers",
-        ));
-    }
-    type_name_of_names(&name.names)
+/// The type name of DROP TYPE. LookupTypeName does not read SETOF, so `DROP TYPE SETOF t`
+/// drops `t`. The grammar takes no `%TYPE` there.
+fn dropped_type_name(name: &pg_query::protobuf::TypeName) -> Result<ast::Type, ParseError> {
+    // DeconstructQualifiedName refuses three or more names with its own message.
+    type_name_of_names(&name.names)?;
+    let name = pg_query::protobuf::TypeName {
+        setof: false,
+        ..name.clone()
+    };
+    crate::translator::PostgreSQLTranslator::new().translate_type_name(&name)
 }
 
 /// A type name from a list of names: the type, or the schema and the type.
@@ -438,13 +440,17 @@ mod tests {
             parse_type_statement("DROP TYPE IF EXISTS mood, s.other CASCADE").unwrap(),
             PgTypeStmt::DropType {
                 names: vec![
-                    PgTypeName {
-                        schema: None,
-                        name: "mood".into()
+                    ast::Type {
+                        namespace: None,
+                        name: "mood".into(),
+                        size: None,
+                        array_dimensions: 0,
                     },
-                    PgTypeName {
-                        schema: Some("s".into()),
-                        name: "other".into()
+                    ast::Type {
+                        namespace: Some("s".into()),
+                        name: "other".into(),
+                        size: None,
+                        array_dimensions: 0,
                     },
                 ],
                 if_exists: true,

@@ -32,6 +32,7 @@ pub(crate) use self::{
     coerce::CoercionContext,
     env::Environment,
     namespace::SearchPath,
+    parse_type::type_name_to_string,
     tablecmds::ForeignKeyOperators,
     typer::{StatementTyperState, TyperState},
 };
