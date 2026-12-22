@@ -847,7 +847,7 @@ impl PostgreSQLTranslator {
                         )));
                     }
                     explicit_default = true;
-                    default_expr = Some(self.translate_expr(raw_expr)?);
+                    default_expr = Some(self.translate_default_expr(raw_expr)?);
                 }
                 ConstrType::ConstrCheck => {
                     if let Some(ref raw_expr) = constraint.raw_expr {
@@ -1924,7 +1924,7 @@ impl PostgreSQLTranslator {
                         .as_ref()
                         .ok_or_else(|| ParseError::internal_error("DEFAULT missing expression"))?;
                     Some(ast::ColumnConstraint::Default(Box::new(
-                        self.translate_expr(raw_expr)?,
+                        self.translate_default_expr(raw_expr)?,
                     )))
                 }
                 ConstrType::ConstrGenerated => {
@@ -1965,6 +1965,38 @@ impl PostgreSQLTranslator {
             col_type: Some(col_type),
             constraints,
         })
+    }
+
+    /// Translates the expression of a DEFAULT. A column, a subquery, a parameter and a window
+    /// function fail with the errors that parse_expr.c and parse_agg.c give for
+    /// EXPR_KIND_COLUMN_DEFAULT.
+    fn translate_default_expr(
+        &self,
+        expr: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
+        for (node, ..) in expr.node.iter().flat_map(|root| root.nodes()) {
+            let (sqlstate, message) = match node {
+                NodeRef::ColumnRef(_) => (
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "cannot use column reference in DEFAULT expression".to_string(),
+                ),
+                NodeRef::SubLink(_) => (
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "cannot use subquery in DEFAULT expression".to_string(),
+                ),
+                NodeRef::ParamRef(param) => (
+                    ERRCODE_UNDEFINED_PARAMETER,
+                    format!("there is no parameter ${}", param.number),
+                ),
+                NodeRef::FuncCall(call) if call.over.is_some() => (
+                    ERRCODE_WINDOWING_ERROR,
+                    "window functions are not allowed in DEFAULT expressions".to_string(),
+                ),
+                _ => continue,
+            };
+            return Err(ParseError::sqlstate(sqlstate, message));
+        }
+        self.translate_expr(expr)
     }
 
     fn translate_create_index(

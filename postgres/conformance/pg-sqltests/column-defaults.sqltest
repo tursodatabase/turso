@@ -182,3 +182,61 @@ expect {
     jsonb_extract_path('{}'::jsonb, VARIADIC ARRAY['a'::text, 'b'::text])
     concat_ws(','::text, 'a', 'b')
 }
+
+# PostgreSQL allows no column, subquery, parameter or window function in a DEFAULT.
+test create-table-default-with-a-column {
+    CREATE TABLE d (id int, s text DEFAULT id);
+}
+@sqlstate 0A000
+expect error {
+    cannot use column reference in DEFAULT expression
+}
+
+test create-table-default-with-an-unknown-name {
+    CREATE TABLE d (id int, s text DEFAULT nosuch);
+}
+@sqlstate 0A000
+expect error {
+    cannot use column reference in DEFAULT expression
+}
+
+test create-table-default-with-a-double-quoted-name {
+    CREATE TABLE d (id int, s text DEFAULT "hello");
+}
+@sqlstate 0A000
+expect error {
+    cannot use column reference in DEFAULT expression
+}
+
+test add-column-default-with-a-column {
+    CREATE TABLE d (id int);
+    ALTER TABLE d ADD COLUMN s text DEFAULT id;
+}
+@sqlstate 0A000
+expect error {
+    cannot use column reference in DEFAULT expression
+}
+
+test create-table-default-with-a-subquery {
+    CREATE TABLE d (id int, n int DEFAULT 1 + (SELECT 1));
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in DEFAULT expression
+}
+
+test create-table-default-with-a-parameter {
+    CREATE TABLE d (id int, n int DEFAULT $1);
+}
+@sqlstate 42P02
+expect error {
+    there is no parameter \$1
+}
+
+test create-table-default-with-a-window-function {
+    CREATE TABLE d (id int, n bigint DEFAULT row_number() OVER ());
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in DEFAULT expressions
+}
