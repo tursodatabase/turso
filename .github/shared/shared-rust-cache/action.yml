@@ -1,0 +1,36 @@
+name: "Shared Rust cache"
+description: "Restores a Rust build cache that several jobs share"
+
+# Blacksmith deletes old cache entries when a repository has more than 25 GB.
+# If each job had its own entry, the entries would not fit, and many jobs would
+# build all dependencies again. Thus jobs that build the same dependencies use
+# one entry. One job on main saves it, and that
+# job builds what all the other jobs need.
+
+inputs:
+  name:
+    description: "Name of the shared entry"
+    required: true
+  save:
+    description: "Whether this job saves the entry. Only one job on main can do this."
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: "true if the entry for this Cargo.lock was found"
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: "v2-rust"
+        shared-key: ${{ inputs.name }}
+        # The key has only the variables that change the build output, so that
+        # jobs of different workflows get the same key.
+        env-vars: "RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_PROFILE"
+        cache-on-failure: true
+        save-if: ${{ inputs.save }}

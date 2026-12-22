@@ -66,6 +66,45 @@ jobs:
             exit 1
           fi
 
+  # Builds the dependencies of all jobs that restore the "dev" cache entry and
+  # saves the entry. The builds run only when Cargo.lock or the toolchain
+  # changed; at other times the entry exists and the job ends after the lookup.
+  dev-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: "./.github/shared/shared-rust-cache"
+        id: cache
+        with:
+          name: dev
+          save: true
+      # Cargo builds a dependency again when a job turns on other features of
+      # it. Thus each command here is a build that one of the jobs runs.
+      - name: Build the dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          # build-native, run-fuzz-tests
+          cargo build --locked --all-features
+          cargo test --no-run --locked --workspace --all-features --exclude memory-benchmark
+          cargo test --no-run --locked --all-features -p turso_core -p core_tester
+          cargo test --no-run --locked
+          # test-limbo
+          cargo build --locked
+          # synctest, sync tests of the JavaScript bindings
+          cargo build --locked --bin tursodb --bin synctest
+          cargo build --locked --bin tursodb
+          cargo build --locked -p turso_sync_sdk_kit
+          # integrity-corruption-tests, conn-raw-api-tests
+          cargo test --no-run --locked -p core_tester
+          cargo test --no-run --locked -p turso_core --features conn_raw_api
+          # Elle
+          cargo build --locked -p turso_whopper
+
   build-native:
     timeout-minutes: 60
     strategy:
@@ -258,11 +297,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Test integrity_check corruption and short reads (no checksum feature because it interferes with the test)
@@ -381,11 +418,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust-conn-raw-api"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Run conn_raw_api-gated core tests
@@ -399,11 +434,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust-synctest"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
       - uses: useblacksmith/setup-node@v5
         with:
           node-version: 24
@@ -734,11 +767,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: differential-fuzzer
       - name: Build differential_fuzzer
         run: cargo build -p differential-fuzzer --bin differential_fuzzer
       - name: Run differential_fuzzer on ${{ github.event_name == 'pull_request' && 'fixed' || 'random' }} seeds
@@ -821,11 +852,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: differential-fuzzer
       - name: Build differential_fuzzer
         run: cargo build -p differential-fuzzer --bin differential_fuzzer
       - name: Run differential_fuzzer in IVM mode on a fixed set of seeds
@@ -885,11 +914,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: differential-fuzzer
+          save: ${{ github.ref == 'refs/heads/main' }}
       - name: Build differential_fuzzer
         run: cargo build -p differential-fuzzer --bin differential_fuzzer
       # The sql_gen tests check that the generator writes type-correct
@@ -975,11 +1003,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: differential-fuzzer
       - name: Build differential_fuzzer
         run: cargo build -p differential-fuzzer --bin differential_fuzzer
       - name: Report which known gaps reproduce
@@ -1056,11 +1082,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
 
       - name: Install uv
         uses: useblacksmith/setup-uv@v4

@@ -37,14 +37,9 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
     - name: Setup mold linker
       uses: rui314/setup-mold@v1
-    # run-fuzz-tests and run-long-fuzz-tests build the same things, so they
-    # share one cache entry. Only part 1 of this job saves it.
-    - uses: Swatinem/rust-cache@v2
+    - uses: "./.github/shared/shared-rust-cache"
       with:
-        prefix-key: "v1-rust"
-        shared-key: "fuzz-all-features"
-        cache-on-failure: true
-        save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
+        name: dev
     - name: Install cargo-nextest
       uses: taiki-e/install-action@nextest
     - name: Set up Python 3.10
@@ -71,11 +66,9 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
     - name: Setup mold linker
       uses: rui314/setup-mold@v1
-    - uses: Swatinem/rust-cache@v2
+    - uses: "./.github/shared/shared-rust-cache"
       with:
-        prefix-key: "v1-rust"
-        shared-key: "fuzz-all-features"
-        save-if: false
+        name: dev
     - name: Install cargo-nextest
       uses: taiki-e/install-action@nextest
     - name: Set up Python 3.10

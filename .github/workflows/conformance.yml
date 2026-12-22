@@ -28,8 +28,11 @@ jobs:
           node-version: 24
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Only main saves this cache (see the last step), so that pull requests
+      # do not push the entries of main out of the cache.
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -54,6 +57,16 @@ jobs:
       - name: Run conformance tests against better-sqlite3
         working-directory: testing/conformance/javascript
         run: npm run test:better-sqlite3
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   sqlite-tcl:
     name: SQLite TCL conformance tests (part ${{ matrix.part }}/3)
@@ -70,8 +83,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Only main saves this cache (see the last step), so that pull requests
+      # do not push the entries of main out of the cache.
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -96,3 +112,13 @@ jobs:
           name: sqlite-tcl-logs-part-${{ matrix.part }}
           path: sqlite/conformance/upstream/logs/
           if-no-files-found: ignore
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' && matrix.part == 1
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

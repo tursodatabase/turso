@@ -134,8 +134,12 @@ jobs:
       - name: Setup MSVC
         if: runner.os == 'Windows'
         uses: "./.github/shared/setup-msvc"
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Only main saves this cache (see the last step). A pull request that
+      # saves it pushes the entries of main out of the 25 GB that the
+      # repository has.
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -216,6 +220,17 @@ jobs:
             bindings/javascript/sync/packages/native/sync.*.node
             bindings/javascript/sync/packages/wasm/sync.*.wasm
           if-no-files-found: error
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            .cargo-cache
+            target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
   test-db-linux-x64-gnu-binding:
     name: Test DB bindings on Linux-x64-gnu - node@${{ matrix.node }}
     timeout-minutes: 30
@@ -328,6 +343,10 @@ jobs:
           - "22"
           - "24"
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    # The same profile settings as in rust.yml, so that this job can use its
+    # "dev" cache entry.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Setup node
@@ -339,11 +358,9 @@ jobs:
       - name: Setup mold linker
         uses: rui314/setup-mold@v1
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
       - name: Build tursodb
         working-directory: .
         run: cargo build --bin tursodb --locked
