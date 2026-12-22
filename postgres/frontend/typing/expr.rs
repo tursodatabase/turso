@@ -209,7 +209,19 @@ impl ParseState<'_> {
                         self.row_comparison_columns(&name, left_list, vec![subquery])?;
                     return Ok(comparisons.remove(0));
                 };
-                self.transform_any_all_sublink(&name, (all, all), left, subquery_id)
+                let volatile = self.contain_volatile_functions(&left)?;
+                let test = self.transform_any_all_sublink(&name, (all, all), left, subquery_id)?;
+                if volatile {
+                    // FIXME(pg-subplan): PostgreSQL computes the left side again for each row
+                    // that it compares. Core computes it once and compares it with each
+                    // different row. A scan of all rows that computes the left side for each
+                    // one would replace this.
+                    return Err(Report::unsupported(
+                        "a volatile function on the left of ANY or ALL of a subquery is not supported, except with = ANY",
+                    )
+                    .into());
+                }
+                Ok(test)
             }
             Unresolved::BooleanTest { arg, test } => {
                 let clausename = match test {
@@ -448,6 +460,39 @@ impl ParseState<'_> {
                 },
             },
         })
+    }
+
+    /// Port of `contain_volatile_functions`, for an expression that is computed again after its
+    /// aggregates and window functions have their values: their arguments do not count.
+    /// A subquery that reads no column of the queries around it is computed once, so it does not
+    /// count either.
+    fn contain_volatile_functions(&self, expr: &Expr) -> Result<bool> {
+        match expr {
+            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } => return Ok(false),
+            Expr::SubqueryResult { subquery_id, .. }
+                if !self.cx.subquery_outer_tables(*subquery_id).is_empty()
+                    && self.cx.subquery_calls_volatile_function(*subquery_id) =>
+            {
+                return Ok(true);
+            }
+            Expr::Typed(node) => match node.as_ref() {
+                Typed::Aggregate { .. } => return Ok(false),
+                // pg_proc has no other volatile function that a node can call: the functions of
+                // operators and types are stable or immutable.
+                Typed::Func { function, .. } if self.proc_row(function.0)?.provolatile == 'v' => {
+                    return Ok(true);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        let mut found = Ok(false);
+        for_each_child(expr, &mut |child| {
+            if matches!(found, Ok(false)) {
+                found = self.contain_volatile_functions(child);
+            }
+        });
+        found
     }
 
     /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.

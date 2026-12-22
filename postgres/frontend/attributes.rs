@@ -716,6 +716,10 @@ impl ast::ColumnTypes for IndexedTable<'_> {
     fn subquery_outer_tables(&self, _: ast::TableInternalId) -> Vec<ast::TableInternalId> {
         unreachable!("a key of an index has no subquery")
     }
+
+    fn subquery_calls_volatile_function(&self, _: ast::TableInternalId) -> bool {
+        unreachable!("a key of an index has no subquery")
+    }
 }
 
 /// The names of the keys of the index of a constraint, from the name of

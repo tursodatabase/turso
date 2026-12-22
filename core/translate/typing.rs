@@ -323,9 +323,14 @@ impl TyperHandle {
     }
 
     /// Calls [StatementTypingState::set_subquery_columns].
-    pub(super) fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+    pub(super) fn set_subquery_columns(
+        &self,
+        subquery_id: TableInternalId,
+        plan: &Plan,
+        calls_volatile_function: bool,
+    ) {
         if let Some(typing) = &self.0 {
-            typing.set_subquery_columns(subquery_id, plan);
+            typing.set_subquery_columns(subquery_id, plan, calls_volatile_function);
         }
     }
 
@@ -840,16 +845,27 @@ impl StatementTypingState {
 
     /// Stores the result column types of a subquery expression, such as `(SELECT max(y) FROM t)`,
     /// for the typer to read when it types the node that holds the subquery.
-    fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+    /// - `calls_volatile_function`: whether the subquery calls one.
+    fn set_subquery_columns(
+        &self,
+        subquery_id: TableInternalId,
+        plan: &Plan,
+        calls_volatile_function: bool,
+    ) {
         let mut outer_tables = Vec::new();
         crate::translate::expr::for_each_outer_read(plan, &mut |read| {
             outer_tables.push(read.internal_id);
             Ok(())
         })
         .expect("the visitor does not fail");
-        self.subquery_columns
-            .borrow_mut()
-            .insert(subquery_id, (result_value_types(plan), outer_tables));
+        self.subquery_columns.borrow_mut().insert(
+            subquery_id,
+            SubqueryColumns {
+                types: result_value_types(plan),
+                outer_tables,
+                calls_volatile_function,
+            },
+        );
     }
 
     /// Gives `copy_id`, a copy of subquery `subquery_id`, the same column types.
@@ -886,9 +902,15 @@ struct BoundNames<'a> {
     subquery_columns: &'a RefCell<HashMap<TableInternalId, SubqueryColumns>>,
 }
 
-/// The result column types of a subquery expression, and the tables of the queries around it
-/// that it reads.
-type SubqueryColumns = (Vec<ast::ValueType>, Vec<TableInternalId>);
+/// What the typer reads about a subquery expression.
+#[derive(Clone)]
+struct SubqueryColumns {
+    /// The type of each result column.
+    types: Vec<ast::ValueType>,
+    /// The tables of the queries around the subquery that it reads.
+    outer_tables: Vec<TableInternalId>,
+    calls_volatile_function: bool,
+}
 
 impl ast::ColumnTypes for BoundNames<'_> {
     fn column_type(&self, table: TableInternalId, column: usize) -> ast::ValueType {
@@ -911,7 +933,7 @@ impl ast::ColumnTypes for BoundNames<'_> {
     }
 
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ast::ValueType> {
-        self.subquery(subquery_id).0.clone()
+        self.subquery(subquery_id).types.clone()
     }
 
     fn column_level(&self, table: TableInternalId) -> usize {
@@ -928,7 +950,11 @@ impl ast::ColumnTypes for BoundNames<'_> {
     }
 
     fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId> {
-        self.subquery(subquery_id).1.clone()
+        self.subquery(subquery_id).outer_tables.clone()
+    }
+
+    fn subquery_calls_volatile_function(&self, subquery_id: TableInternalId) -> bool {
+        self.subquery(subquery_id).calls_volatile_function
     }
 }
 

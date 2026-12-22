@@ -3831,7 +3831,10 @@ fn bind_subquery(
         crate::dialect::ResultListUse::Query,
     )?;
     let column_count = plan.select_result_columns().len();
-    resolver.typing.set_subquery_columns(subquery_id, &plan);
+    let calls_volatile = resolver.typing.volatile_calls() > volatile_calls_before;
+    resolver
+        .typing
+        .set_subquery_columns(subquery_id, &plan, calls_volatile);
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if is_array {
@@ -3906,7 +3909,7 @@ fn bind_subquery(
         origin: scope.clause,
         eval_phase: scope.clause.phase_floor(),
         reads_aggregate: reads.into_inner().aggregate_owner,
-        calls_volatile: resolver.typing.volatile_calls() > volatile_calls_before,
+        calls_volatile,
         preferred_eval_after_table: None,
     });
     Ok(())

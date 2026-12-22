@@ -515,6 +515,10 @@ pub trait ColumnTypes {
     /// The tables of the queries around the subquery behind an [Expr::SubqueryResult] that the
     /// subquery and the subqueries in it read.
     fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId>;
+
+    /// Whether the subquery behind an [Expr::SubqueryResult], or a subquery in it, calls a
+    /// volatile function, such as `nextval('s')`.
+    fn subquery_calls_volatile_function(&self, subquery_id: TableInternalId) -> bool;
 }
 
 /// SQL expression

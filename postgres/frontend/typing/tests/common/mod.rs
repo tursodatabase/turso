@@ -151,6 +151,10 @@ impl ColumnTypes for Cx {
     fn subquery_outer_tables(&self, _subquery_id: TableInternalId) -> Vec<TableInternalId> {
         Vec::new()
     }
+
+    fn subquery_calls_volatile_function(&self, _subquery_id: TableInternalId) -> bool {
+        false
+    }
 }
 
 static CX: Cx = Cx {
