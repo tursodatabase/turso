@@ -5402,6 +5402,7 @@ impl Connection {
             .iter()
             .rposition(|savepoint| savepoint.name == name)?;
         let frame = &savepoints[target_idx];
+        self.restore_deferred_fk_violations(frame.deferred_fk_violations);
         let info = RollbackFrameInfo {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),

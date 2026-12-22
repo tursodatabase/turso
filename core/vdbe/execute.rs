@@ -3936,12 +3936,7 @@ fn open_named_savepoint_frames_on_wal_pager(
         IOResult::IO(io) => return Ok(IOResult::IO(io)),
     };
     for frame in frames {
-        pager.open_named_savepoint(
-            frame.name.clone(),
-            db_size,
-            frame.starts_transaction,
-            frame.deferred_fk_violations,
-        )?;
+        pager.open_named_savepoint(frame.name.clone(), db_size, frame.starts_transaction)?;
     }
     Ok(IOResult::Done(()))
 }
@@ -3961,12 +3956,7 @@ fn open_connection_named_savepoints_for_db(
                 return Ok(IOResult::Done(()));
             };
             for frame in frames {
-                mv_store.begin_named_savepoint(
-                    tx_id,
-                    frame.name.clone(),
-                    frame.starts_transaction,
-                    frame.deferred_fk_violations,
-                );
+                mv_store.begin_named_savepoint(tx_id, frame.name.clone(), frame.starts_transaction);
             }
             Ok(IOResult::Done(()))
         } else {
@@ -4013,7 +4003,6 @@ fn mirror_named_savepoint_to_active_non_main_databases(
                             tx_id,
                             frame.name.clone(),
                             frame.starts_transaction,
-                            frame.deferred_fk_violations,
                         );
                     }
                     SavepointMirror::Release(name) => {
@@ -5017,7 +5006,6 @@ pub(super) fn op_savepoint(
             conn.with_savepoint_schema_snapshot(
                 |main_schema_snapshot, temp_schema_snapshot, staged_schema_snapshot| {
                     let starts_transaction = conn.auto_commit.load(Ordering::SeqCst);
-                    let deferred_fk_violations = conn.deferred_fk_violations();
 
                     if let Some(mv_store) = mv_store.as_ref() {
                         let tx_id = if let Some(tx_id) = conn.get_mv_tx_id() {
@@ -5040,12 +5028,7 @@ pub(super) fn op_savepoint(
                             }
                             tx_id
                         };
-                        mv_store.begin_named_savepoint(
-                            tx_id,
-                            name.clone(),
-                            starts_transaction,
-                            deferred_fk_violations,
-                        );
+                        mv_store.begin_named_savepoint(tx_id, name.clone(), starts_transaction);
                     } else {
                         // TODO: SQLite's SAVEPOINT takes no locks and no
                         // snapshot; its pager savepoint materializes at
@@ -5066,17 +5049,12 @@ pub(super) fn op_savepoint(
                             state,
                             pager.with_header(|header| header.database_size.get())
                         );
-                        pager.open_named_savepoint(
-                            name.clone(),
-                            db_size,
-                            starts_transaction,
-                            deferred_fk_violations,
-                        )?;
+                        pager.open_named_savepoint(name.clone(), db_size, starts_transaction)?;
                     }
                     let frame = crate::connection::NamedSavepointFrame {
                         name: name.clone(),
                         starts_transaction,
-                        deferred_fk_violations,
+                        deferred_fk_violations: conn.deferred_fk_violations(),
                         main_schema_snapshot,
                         temp_schema_snapshot,
                         staged_schema_snapshot,
@@ -5178,28 +5156,27 @@ pub(super) fn op_savepoint(
             Ok(InsnFunctionStepResult::Step)
         }
         SavepointOp::RollbackTo => {
-            let deferred_fk_snapshot = if let Some(mv_store) = mv_store.as_ref() {
+            let found = if let Some(mv_store) = mv_store.as_ref() {
                 match conn.get_mv_tx_id() {
                     Some(tx_id) => mv_store.rollback_to_named_savepoint(tx_id, name)?,
-                    None => None,
+                    None => false,
                 }
             } else {
                 pager.rollback_to_named_savepoint(name)?
             };
 
-            let Some(deferred_fk_snapshot) = deferred_fk_snapshot else {
+            if !found {
                 mark_unlikely();
                 return Err(LimboError::UndefinedSavepoint {
                     name: name.to_string(),
                 }
                 .into());
-            };
+            }
             let frame_info = conn.rollback_named_savepoint_frame(name);
             mirror_named_savepoint_to_active_non_main_databases(
                 &conn,
                 SavepointMirror::Rollback(name),
             )?;
-            conn.restore_deferred_fk_violations(deferred_fk_snapshot);
 
             // Restore all in-memory schemas (main, temp, attached) from the
             // frame's snapshot. The mirror call above rolled back on-disk
