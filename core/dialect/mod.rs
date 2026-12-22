@@ -399,14 +399,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// exist.
     fn qualified_column_uses_nearest_table_only(&self) -> bool;
 
-    /// Whether the arguments of a table function can only name columns of the
-    /// tables listed before it in FROM.
-    ///
-    /// SQLite looks in every table of the query, so `json_each(value)` reads
-    /// `json_each.value` and `json_each(t.x), t` is accepted. PostgreSQL only
-    /// lets a function in FROM read the tables to its left.
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool;
-
     /// Whether the ON, USING or NATURAL condition of a join can only name the
     /// tables listed since the last comma in FROM.
     ///
@@ -518,12 +510,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL stores its schemas this way. SQLite has no namespaces, so
     /// a name that looks like a mangled name is an ordinary name.
     fn supports_namespaces(&self) -> bool;
-
-    /// Whether a relation name is unique within its schema across kinds, so
-    /// that a table and a sequence cannot share one. PostgreSQL's are.
-    /// SQLite lets a sequence take a table's name, and keeps its own rules
-    /// for tables, views and indexes.
-    fn relation_names_unique_across_kinds(&self) -> bool;
 
     /// Where the dialect stores the objects of a database. SQLite stores them
     /// as rows of `sqlite_schema`, with [`SqliteCatalog`].
@@ -783,23 +769,6 @@ pub trait Dialect: Send + Sync + 'static {
     ///   reaches the call. Its planner never sees the statement.
     fn binding_stops_at_first_error(&self) -> bool;
 
-    /// Whether an ORDER BY or DISTINCT ON term can call an aggregate when the
-    /// query has no GROUP BY and no aggregate in its result columns or HAVING.
-    /// - In SQLite it cannot. A query is an aggregate query when it has a
-    ///   GROUP BY or an aggregate in its result columns (resolve.c, resolveSelectStep, which
-    ///   sets SF_Aggregate before it resolves the ORDER BY). An aggregate in
-    ///   the ORDER BY of another query is a misuse, which the code that reads
-    ///   it reports (expr.c, TK_AGG_FUNCTION).
-    /// - In PostgreSQL, an aggregate is allowed in ORDER BY and DISTINCT ON
-    ///   (parse_agg.c, check_agglevels_and_constraints, EXPR_KIND_ORDER_BY and
-    ///   EXPR_KIND_DISTINCT_ON). It sets p_hasAggs, and transformSelectStmt
-    ///   (analyze.c) then checks the query as an aggregate query
-    ///   (parseCheckAggregates).
-    ///
-    /// When this is true, binding does not report such an aggregate as a
-    /// misuse.
-    fn sort_term_allows_aggregate(&self) -> bool;
-
     /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
     /// an aggregate there aggregates over all the joined rows.
     /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
@@ -815,17 +784,26 @@ pub trait Dialect: Send + Sync + 'static {
     /// `UPDATE t SET a = nope1 WHERE nope2`, SQLite reports `nope1` and PostgreSQL `nope2`.
     fn update_clause_order(&self) -> [UpdateClause; 3];
 
-    /// Whether a HAVING clause makes the query an aggregate query when the
-    /// query has no GROUP BY and no aggregate in its result columns.
-    /// - In SQLite it does not. A query is an aggregate query when it has a
+    /// Whether a HAVING clause, or an aggregate in an ORDER BY or DISTINCT ON
+    /// term, makes the query an aggregate query when the query has no GROUP
+    /// BY and no aggregate in its result columns.
+    /// - In SQLite neither does. A query is an aggregate query when it has a
     ///   GROUP BY or an aggregate in its result columns (resolve.c,
-    ///   resolveSelectStep). Otherwise HAVING is an error: "HAVING clause on
-    ///   a non-aggregate query".
-    /// - In PostgreSQL it does. The query is grouped into one group, even
-    ///   when HAVING calls no aggregate (analyze.c, transformSelectStmt, and
-    ///   parse_agg.c, parseCheckAggregates, which checks a query that has
-    ///   havingQual), so `SELECT 1 FROM t HAVING true` returns one row.
-    fn having_makes_query_grouped(&self) -> bool;
+    ///   resolveSelectStep, which sets SF_Aggregate before it resolves the
+    ///   ORDER BY). Otherwise HAVING is an error: "HAVING clause on a
+    ///   non-aggregate query", and an aggregate in the ORDER BY is a misuse,
+    ///   which the code that reads it reports (expr.c, TK_AGG_FUNCTION).
+    /// - In PostgreSQL both do. An aggregate is allowed in ORDER BY and
+    ///   DISTINCT ON (parse_agg.c, check_agglevels_and_constraints,
+    ///   EXPR_KIND_ORDER_BY and EXPR_KIND_DISTINCT_ON) and sets p_hasAggs.
+    ///   transformSelectStmt (analyze.c) then checks a query that has
+    ///   p_hasAggs or havingQual as an aggregate query (parseCheckAggregates),
+    ///   even when HAVING calls no aggregate, so `SELECT 1 FROM t HAVING true`
+    ///   returns one row.
+    ///
+    /// When this is true, binding does not report an aggregate in ORDER BY
+    /// or DISTINCT ON as a misuse.
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool;
 
     /// Whether a constant expression that can raise an error, such as
     /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
@@ -842,13 +820,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// writes a NaN to a record, and reads one from a record as NULL.
     /// PostgreSQL's float4 and float8 have NaN as a value.
     fn nan_is_a_value(&self) -> bool;
-
-    /// Whether `ALTER TABLE ADD COLUMN` with a non-constant default works on
-    /// a table that has rows.
-    ///
-    /// PostgreSQL rewrites the table and computes the default for each
-    /// existing row. SQLite raises an error unless the table is empty.
-    fn add_column_computes_default_for_existing_rows(&self) -> bool;
 
     /// Whether constraint errors report the values that broke the constraint.
     ///
@@ -871,10 +842,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL only for names in lower case: PostgreSQL runs `"B"` before
     /// `a`.
     fn fires_triggers_in_name_order(&self) -> bool;
-
-    /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
-    /// constraint that names the dropped column.
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey;
 
     /// Whether a statement converts the new values of a row to the types of
     /// their columns before it checks NOT NULL.
@@ -1012,17 +979,6 @@ pub enum ForeignKeyComparison {
     /// Cast the child value to `to` (schema-qualified, no type modifiers) before the
     /// compare. A child row search then cannot use an index on the child key.
     CastChildToType { to: ast::Type },
-}
-
-/// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
-/// constraint that names the dropped column. A `REFERENCES` clause in the
-/// definition of the column always goes away with the column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropColumnInTableForeignKey {
-    /// The statement fails, as in SQLite.
-    Refuse,
-    /// The constraint goes away with the column, as in PostgreSQL.
-    DropConstraint,
 }
 
 /// When CREATE TABLE refuses a foreign key that has a different number of

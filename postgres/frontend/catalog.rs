@@ -16,9 +16,9 @@ use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
-        ClauseKind, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
-        ForeignKeyColumnCountCheck, ForeignKeyOrder, ResultAliases, ScalarFuncContext, StoredNames,
-        StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+        ResultAliases, ScalarFuncContext, StoredNames, StoredRewrite, TableChange, Visibility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
@@ -444,10 +444,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        true
-    }
-
     fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         true
     }
@@ -538,10 +534,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn sort_term_allows_aggregate(&self) -> bool {
-        true
-    }
-
     fn update_from_set_computes_aggregates(&self) -> bool {
         false
     }
@@ -552,7 +544,7 @@ impl Dialect for PostgresDialect {
         [Where, Returning, Set]
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
         true
     }
 
@@ -659,10 +651,6 @@ impl Dialect for PostgresDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
-    }
-
-    fn relation_names_unique_across_kinds(&self) -> bool {
-        true
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -803,20 +791,11 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    /// CREATE TABLE AS gives each column its result column's type, as PostgreSQL does.
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::DropConstraint
-    }
-
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
         ForeignKeyColumnCountCheck::AfterTargetLookup
     }
 
     fn nan_is_a_value(&self) -> bool {
-        true
-    }
-
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
         true
     }
 
@@ -964,6 +943,10 @@ impl DialectChecks for PostgresDialect {
         Err(turso_core::LimboError::NotSupported(
             "reading a sequence as a relation is not supported".to_string(),
         ))
+    }
+
+    fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
+        Ok(())
     }
 
     fn check_distinct_order_by(
@@ -1332,6 +1315,12 @@ impl DialectChecks for PostgresDialect {
             format!("relation \"{relation}\" does not exist"),
             None,
         ))
+    }
+
+    fn check_taken_relation_name(&self, name: &str) -> Result<()> {
+        Err(LimboError::DuplicateTable(format!(
+            "relation \"{name}\" already exists"
+        )))
     }
 }
 

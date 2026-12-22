@@ -22,6 +22,23 @@ expect {
     2|2
 }
 
+test function-in-from-cannot-read-a-later-table {
+    CREATE TABLE t (n int);
+    SELECT * FROM generate_series(1, t.n) g, t;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "t"
+}
+
+test function-in-from-cannot-read-its-own-column {
+    SELECT * FROM generate_series(1, g) g;
+}
+@sqlstate 42703
+expect error {
+    column "g" does not exist
+}
+
 test function-in-from-on-the-right-of-a-left-join-reads-an-earlier-table {
     CREATE TABLE t (n int);
     INSERT INTO t VALUES (1), (2), (NULL);
