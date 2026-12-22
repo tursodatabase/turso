@@ -14,7 +14,8 @@ Usage: turso-visibility [--fix] [--base <commit>] [-- <cargo arguments>]
 
 Finds the items that the working tree adds or changes, compared with <commit>,
 and that have more visibility than their uses need. The default <commit> is
-the merge base of HEAD and origin/main.
+the merge base of HEAD and origin/main. It skips the files that bindgen
+writes, because bindgen sets their visibilities.
 
   --fix   Change the visibility of these items. Then run `cargo fmt` and
           `cargo clippy -- --deny=warnings`. If clippy fails, put back the
