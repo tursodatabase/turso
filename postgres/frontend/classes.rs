@@ -1147,7 +1147,7 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::CreateIndex(index) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(index.namespace, index.table);
-                    let row = new_index_of_statement(ctx.schema, index);
+                    let row = new_index_of_statement(ctx, index)?;
                     let key_numbers =
                         crate::indexes::indkey(row.columns.iter().map(|column| column.position));
                     let index_oid_reg = rows.new_relation(
@@ -1836,7 +1836,7 @@ fn emit_new_table_rows(
                 position: Some(position),
                 descending: false,
                 nulls_first: false,
-                key_type: Some(KeyType::of_column(&btree.columns()[position])),
+                key_type: KeyType::of_column(&btree.columns()[position]),
             }],
             partial: false,
         };
@@ -1894,7 +1894,8 @@ fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> NewIndex {
                 )
             });
             new_index_column(
-                Some((position, KeyType::of_column(table_column))),
+                Some(position),
+                KeyType::of_column(table_column),
                 Some(column.sort_order),
                 column.nulls_order,
             )
@@ -1908,9 +1909,6 @@ fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> NewIndex {
     }
 }
 
-/// What `pg_index` says about the index that the `CREATE INDEX` statement
-/// of `index` creates. The engine has resolved the statement: a key that is
-/// only a column reference, such as `(t.a)`, is that column.
 /// What the keys and then the predicate of the new index `index` use, as
 /// PostgreSQL's index_create records them: each in a list of its own.
 fn index_uses(
@@ -1953,43 +1951,76 @@ fn index_uses(
     Ok(uses)
 }
 
-fn new_index_of_statement(schema: &Schema, index: &CreateIndex<'_>) -> NewIndex {
+/// What `pg_index` says about the index that the `CREATE INDEX` statement
+/// of `index` creates. The engine has resolved the statement: a key that is
+/// only a column reference, such as `(t.a)`, is that column.
+/// An expression key has the type and the collation of the expression.
+fn new_index_of_statement(
+    ctx: &CmdContext<'_>,
+    index: &CreateIndex<'_>,
+) -> turso_core::Result<NewIndex> {
     let resolved = index.index;
-    let table = schema
-        .get_btree_table(index.namespace, index.table)
-        .expect("the engine resolved the table of the index");
-    NewIndex {
+    let table = Table::BTree(
+        ctx.schema
+            .get_btree_table(index.namespace, index.table)
+            .expect("the engine resolved the table of the index"),
+    );
+    let columns = resolved
+        .columns
+        .iter()
+        .map(|column| {
+            let (position, key_type) = match column.expression() {
+                None => {
+                    let position = column.pos_in_table;
+                    (
+                        Some(position),
+                        KeyType::of_column(&table.columns()[position]),
+                    )
+                }
+                Some(expr) => {
+                    let analyzed = ctx.analyze_new_expression(
+                        index.namespace,
+                        AnalyzedExpression::IndexKey(&table),
+                        expr,
+                    )?;
+                    // The typer types each key that CREATE INDEX accepts, so this
+                    // refuses only a bound form that has no PostgreSQL type.
+                    let ty = crate::ruleutils::bound_value_type(&analyzed, Some(&table))
+                        .ok_or_else(|| not_supported("an index key of this expression"))?;
+                    (None, KeyType::of_value_type(ty))
+                }
+            };
+            Ok(new_index_column(
+                position,
+                key_type,
+                Some(column.order),
+                column.nulls_order,
+            ))
+        })
+        .collect::<turso_core::Result<_>>()?;
+    Ok(NewIndex {
         unique: resolved.unique,
         primary: false,
-        columns: resolved
-            .columns
-            .iter()
-            .map(|column| {
-                let key = column.expression().is_none().then(|| {
-                    let position = column.pos_in_table;
-                    (position, KeyType::of_column(&table.columns()[position]))
-                });
-                new_index_column(key, Some(column.order), column.nulls_order)
-            })
-            .collect(),
+        columns,
         partial: resolved.where_clause.is_some(),
-    }
+    })
 }
 
 /// A key column of a new index with the order that the statement wrote.
 /// PostgreSQL puts NULLs last in ascending order and first in descending
 /// order when the statement does not say where they go.
 fn new_index_column(
-    key: Option<(usize, KeyType)>,
+    position: Option<usize>,
+    key_type: KeyType,
     order: Option<ast::SortOrder>,
     nulls: Option<ast::NullsOrder>,
 ) -> NewIndexColumn {
     let descending = order == Some(ast::SortOrder::Desc);
     NewIndexColumn {
-        position: key.map(|(position, _)| position),
+        position,
         descending,
         nulls_first: nulls.map_or(descending, |nulls| nulls == ast::NullsOrder::First),
-        key_type: key.map(|(_, key_type)| key_type),
+        key_type,
     }
 }
 

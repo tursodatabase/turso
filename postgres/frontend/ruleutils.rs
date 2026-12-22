@@ -439,7 +439,7 @@ fn from_less_value(select: &ast::Select) -> Option<(&Expr, Option<&ast::As>)> {
 
 /// The type, modifier and collation of a bound expression, as PostgreSQL's
 /// exprType, exprTypmod and exprCollation return them.
-fn bound_value_type(expr: &Expr, table: Option<&Table>) -> Option<ast::ValueType> {
+pub(crate) fn bound_value_type(expr: &Expr, table: Option<&Table>) -> Option<ast::ValueType> {
     match expr {
         Expr::Typed(typed) => Some(typed.value_type(ast::TypeId(BOOLOID))),
         Expr::Column { column, .. } => table?.columns()[*column].value_type(),

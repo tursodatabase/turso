@@ -2,6 +2,7 @@
 //! which the schema load parses again.
 
 use super::cross_schema_foreign_keys::switch_to_mvcc_journal_mode;
+use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_pg::Connection;
 
@@ -263,6 +264,41 @@ fn index_text_follows_a_rename_of_its_table_and_of_a_column() {
                 "/* turso_frontend:postgres */ CREATE INDEX __turso_ns2200_t_sum ON __turso_ns2200_u USING btree ((u.n + b)) WHERE public.u.b >= 1",
                 "/* turso_frontend:postgres */ CREATE INDEX __turso_ns2200_other_a ON __turso_ns2200_other ((a + 1))",
             ],
+            "mvcc {mvcc}"
+        );
+    }
+}
+
+/// `pg_index` keeps the collation and the operator class of an expression key as text,
+/// as for a column key, so the check of the database finds no wrong type. In MVCC mode
+/// the rows reach the database file at a checkpoint.
+#[test]
+fn integrity_check_is_ok_with_an_expression_index() {
+    for mvcc in [true, false] {
+        let db = TempDatabase::builder().build();
+        let conn = connect(&db, mvcc);
+        for sql in [
+            "CREATE TABLE t (m int, n text)",
+            "CREATE INDEX i ON t ((m + 1))",
+            "CREATE INDEX j ON t (lower(n), m)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        if mvcc {
+            conn.inner()
+                .checkpoint(turso_core::CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(integrity_check(&conn), ["ok"], "mvcc {mvcc}");
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT indexrelid::regclass::text, indcollation::text, indclass::text \
+                 FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1"
+            ),
+            ["i|0|1978", "j|100 0|3126 1978"],
             "mvcc {mvcc}"
         );
     }

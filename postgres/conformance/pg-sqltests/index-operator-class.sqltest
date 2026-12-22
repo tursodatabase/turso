@@ -64,21 +64,6 @@ expect {
     t_c_a_key|3126 1978|100 0
 }
 
-# tursopg does not know the type of an expression of an index.
-@compat-gap "syntax:catalog"
-test expression-index-class-is-not-supported {
-    CREATE TABLE t(a int, b text);
-    CREATE INDEX ix2 ON t(lower(b), a);
-    SELECT indclass FROM pg_index WHERE indrelid = 't'::regclass;
-}
-expect {
-    3126 1978
-}
-@sqlstate 0A000
-expect @tursopg error {
-    operator class and the collation of an expression of an index
-}
-
 test expression-index-other-columns-can-be-read {
     CREATE TABLE t(a int, b text);
     CREATE INDEX ix2 ON t(lower(b), a);
