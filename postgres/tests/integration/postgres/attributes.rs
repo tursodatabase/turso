@@ -61,7 +61,7 @@ fn columns_are_the_same_after_each_reload_and_a_reopen(db: TempDatabase) {
     ] {
         conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         let before = columns(&conn);
-        // A reload reads the numbers from the stored rows.
+        // A reload checks the rows against the tables.
         conn.inner()
             .force_reparse_schema_without_publish()
             .unwrap_or_else(|e| panic!("reload after {sql}: {e}"));
@@ -78,4 +78,30 @@ fn columns_are_the_same_after_each_reload_and_a_reopen(db: TempDatabase) {
     assert!(columns(&conn)
         .iter()
         .any(|row| row.starts_with("p|3|last|")));
+}
+
+/// A table whose column rows are gone is corruption, also when it has an
+/// index.
+#[turso_macros::test]
+fn a_table_without_its_column_rows_fails_the_load(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE docs (id int PRIMARY KEY, a int UNIQUE)")
+        .unwrap();
+    conn.inner()
+        .prepare_engine_schema_statement(
+            "DELETE FROM pg_attribute WHERE attrelid = \
+             (SELECT oid FROM pg_class WHERE relname = 'docs')",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    let error = conn
+        .inner()
+        .force_reparse_schema_without_publish()
+        .unwrap_err();
+    assert!(
+        matches!(&error, turso_core::LimboError::Corrupt(message)
+            if message.contains("pg_attribute for the table \"docs\"")),
+        "{error:?}"
+    );
 }

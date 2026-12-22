@@ -62,7 +62,7 @@ use turso_pg_catalog::errcodes::{
 use turso_pg_catalog::{CatalogTable, PgAttribute, PgClass, PgRewrite};
 
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
-use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef};
+use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef, StoredColumns};
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_table::catalog;
@@ -261,14 +261,30 @@ impl ClassCatalog {
     /// table of each index from `pg_index`: gives each index the name that
     /// the schema has for it, checks that every user relation of `schema`
     /// has a row and that every row agrees with `schema`, and adds the
-    /// built-in catalogs. `index_keys` has the key of each index, by oid.
+    /// built-in catalogs. `index_keys` has the key of each index, by oid,
+    /// and `columns` the stored rows of the columns of each relation, by
+    /// oid.
     pub(crate) fn complete(
         self,
         schema: &Schema,
         index_keys: &HashMap<i64, IndexKey>,
+        columns: &BTreeMap<i64, StoredColumns>,
     ) -> turso_core::Result<Self> {
         let mut catalog = self;
         let relations = RelationSchemas::new(schema);
+        // The checks below, and the statements, convert the positions of
+        // the columns of a table to numbers. So the rows of the columns of
+        // each table must be the columns that the schema has.
+        let no_columns = StoredColumns::default();
+        for class in catalog.classes() {
+            if class.relkind != RelationKind::Table {
+                continue;
+            }
+            if let Some(table) = schema.get_btree_table(class.relnamespace, &class.relname) {
+                let stored = columns.get(&class.oid).unwrap_or(&no_columns);
+                stored.check_table(&class.relname, &table)?;
+            }
+        }
         catalog.set_index_engine_names(schema, &relations, index_keys)?;
         for (namespace, name) in relations.kinds.keys() {
             if catalog.get_by_name(*namespace, name).is_none() {
@@ -518,24 +534,27 @@ impl ClassCatalog {
 
     /// Gives the relations the numbers of their columns and the
     /// privileges on them from `rows`, the rows that
-    /// [`crate::attributes::schema_state_query`] read.
+    /// [`crate::attributes::schema_state_query`] read. Returns what the
+    /// rows say about the columns of each relation, by oid, for
+    /// [`ClassCatalog::complete`].
     pub(crate) fn set_columns(
         &mut self,
         rows: &[Vec<Value>],
         roles: &RoleCatalog,
-    ) -> turso_core::Result<()> {
-        for (oid, columns) in attributes::columns_of_relations(rows, roles)? {
-            let class = self.by_oid.get_mut(&oid).ok_or_else(|| {
+    ) -> turso_core::Result<BTreeMap<i64, StoredColumns>> {
+        let relations = attributes::columns_of_relations(rows, roles)?;
+        for (oid, columns) in &relations {
+            let class = self.by_oid.get_mut(oid).ok_or_else(|| {
                 LimboError::Corrupt(format!(
                     "{} has rows for the relation {oid}, which has no row in {}",
                     PgAttribute::NAME,
                     PgClass::NAME
                 ))
             })?;
-            class.columns = columns.numbers;
-            class.attacls = columns.acls;
+            class.columns = columns.numbers.clone();
+            class.attacls = columns.acls.clone();
         }
-        Ok(())
+        Ok(relations)
     }
 
     /// Gives the sequences their owners from `rows`, the rows that

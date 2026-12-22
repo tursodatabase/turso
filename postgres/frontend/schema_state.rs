@@ -9,7 +9,7 @@
 //! [`crate::namespace::acl`], the user types of [`crate::user_types`], and
 //! the typer of these rows.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::typing::Oid;
@@ -23,7 +23,7 @@ use turso_core::{
 use turso_pg_catalog::{CatalogTable, PgConstraint, PgEnum, PgNamespace, PgType};
 
 use crate::attrdefs::{self, ColumnDefaults};
-use crate::attributes;
+use crate::attributes::{self, StoredColumns};
 use crate::auth_members;
 use crate::catalog::PostgresDialect;
 use crate::catalog_table::TOMBSTONE_TABLE_NAME;
@@ -112,6 +112,9 @@ struct SchemaStateLoad {
     classes: ClassCatalog,
     /// The key of each index, by oid, from `pg_index`.
     index_keys: HashMap<i64, IndexKey>,
+    /// The stored rows of the columns of each relation, by oid, from
+    /// `pg_attribute`.
+    columns: BTreeMap<i64, StoredColumns>,
     defaults: ColumnDefaults,
     constraints: ConstraintCatalog,
     roles: RoleCatalog,
@@ -222,7 +225,7 @@ impl LoadStep for SchemaStateLoad {
         let TableRows { table, rows } = self.reading.as_ref().expect("rows belong to a statement");
         match table {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows, &self.roles)?,
-            Table::Columns => self.classes.set_columns(rows, &self.roles)?,
+            Table::Columns => self.columns = self.classes.set_columns(rows, &self.roles)?,
             Table::Indexes => self.index_keys = self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
             Table::Depends => self.classes.set_sequence_owners(rows)?,
@@ -260,8 +263,11 @@ impl SchemaStateLoad {
             typer: Arc::new(PgTyper::new(PgCatalog::default())),
         };
         // The classes are checked against the tables, so they load after them.
-        state.classes =
-            Arc::new(std::mem::take(&mut self.classes).complete(load.schema(), &self.index_keys)?);
+        state.classes = Arc::new(std::mem::take(&mut self.classes).complete(
+            load.schema(),
+            &self.index_keys,
+            &self.columns,
+        )?);
         state.types.check_row_types(&state.classes)?;
         let defaults = std::mem::take(&mut self.defaults);
         defaults.check(load.schema(), &state.classes)?;

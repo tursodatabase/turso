@@ -244,16 +244,16 @@ const ATTNAME_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attname");
 const ATTNUM_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attnum");
 const ATTACL_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attacl");
 
-/// The query that reads the number and the privileges of each column from
-/// the stored table of `pg_attribute`, in the order of the keys, or None
-/// when the database has no such table.
+/// The query that reads the stored rows of `pg_attribute` in the order of
+/// their keys, or None when the database has no such table.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(turso_core::NamespaceId::ROOT, PgAttribute::NAME)
         .then(|| {
             format!(
-                "SELECT attrelid, attnum, attname, attisdropped, attacl FROM {} \
-                 ORDER BY attrelid, attnum",
+                "SELECT attrelid, attnum, attname, atttypid, atttypmod, attcollation, attndims, \
+                 attnotnull, atthasdef, attidentity, attgenerated, attisdropped, attacl \
+                 FROM {} ORDER BY attrelid, attnum",
                 PgAttribute::NAME
             )
         })
@@ -265,12 +265,31 @@ pub(crate) struct StoredColumns {
     pub(crate) numbers: ColumnNumbers,
     /// The privileges on the columns that have some: `attacl`.
     pub(crate) acls: ColumnAcls,
+    /// The columns that the relation has now, in the order of their
+    /// numbers.
+    attributes: Vec<Attribute>,
+}
+
+impl StoredColumns {
+    /// Fails unless these are the columns of `table`, the table of the
+    /// schema with the name `relname`. The text of a table and its rows
+    /// are two copies of its columns, so a difference is corruption. Only
+    /// the rows have the numbers and the privileges.
+    pub(crate) fn check_table(&self, relname: &str, table: &BTreeTable) -> Result<()> {
+        if self.attributes == table_attributes(table)? {
+            return Ok(());
+        }
+        Err(LimboError::Corrupt(format!(
+            "the rows of {} for the table \"{relname}\" are not its columns: {:?}",
+            PgAttribute::NAME,
+            self.attributes
+        )))
+    }
 }
 
 /// The columns of each relation, by the oid of the relation, from `rows`,
 /// the rows that [`schema_state_query`] read. `roles` has the roles that
-/// the privileges name. Stored rows are input from disk, so an invalid row
-/// is corruption.
+/// the privileges name.
 pub(crate) fn columns_of_relations(
     rows: &[Vec<Value>],
     roles: &RoleCatalog,
@@ -279,38 +298,33 @@ pub(crate) fn columns_of_relations(
     let mut numbers: Vec<AttrNumber> = Vec::new();
     let mut rows = rows.iter().peekable();
     while let Some(row) = rows.next() {
-        let corrupt =
-            || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgAttribute::NAME));
-        let [Value::Numeric(Numeric::Integer(relation_oid)), Value::Numeric(Numeric::Integer(number)), Value::Text(name), Value::Numeric(Numeric::Integer(dropped)), acl] =
-            row.as_slice()
-        else {
-            return Err(corrupt());
-        };
-        let columns = relations.entry(*relation_oid).or_default();
+        let stored = stored_attribute(row, roles)?;
+        let columns = relations.entry(stored.relation_oid).or_default();
         // The row of a dropped column stays, so the numbers have no gap.
         let expected = columns
             .numbers
             .last_number
             .map_or(AttrNumber::FIRST, AttrNumber::next);
-        if AttrNumber::from_stored(*number) != Some(expected) {
+        if stored.number != expected {
             return Err(LimboError::Corrupt(format!(
-                "{} has no row for the column {expected} of the relation {relation_oid}",
-                PgAttribute::NAME
+                "{} has no row for the column {expected} of the relation {}",
+                PgAttribute::NAME,
+                stored.relation_oid
             )));
         }
         columns.numbers.last_number = Some(expected);
-        match (dropped, acl) {
-            (1, Value::Null) => {}
-            (0, Value::Null) => numbers.push(expected),
-            (0, Value::Text(acl)) => {
-                numbers.push(expected);
-                let acl = Acl::parse_display(acl.as_str(), &|name| role_oid_by_name(roles, name))
-                    .ok_or_else(corrupt)?;
-                if !columns.acls.set(name.as_str(), acl) {
-                    return Err(corrupt());
+        if !stored.dropped {
+            numbers.push(expected);
+            // An empty list, or a second column with the same name.
+            if let Some(acl) = stored.acl {
+                if !columns.acls.set(&stored.attribute.name, acl) {
+                    return Err(LimboError::Corrupt(format!(
+                        "{} has an invalid attacl: {row:?}",
+                        PgAttribute::NAME
+                    )));
                 }
             }
-            _ => return Err(corrupt()),
+            columns.attributes.push(stored.attribute);
         }
         let is_last_of_relation = rows.peek().is_none_or(|next| next.first() != row.first());
         if is_last_of_relation {
@@ -318,6 +332,79 @@ pub(crate) fn columns_of_relations(
         }
     }
     Ok(relations)
+}
+
+/// A row that [`schema_state_query`] read.
+struct StoredAttribute {
+    relation_oid: i64,
+    number: AttrNumber,
+    attribute: Attribute,
+    dropped: bool,
+    /// `attacl`, None for NULL.
+    acl: Option<Acl>,
+}
+
+/// Reads `row`, a row of [`schema_state_query`]. Stored rows are input from
+/// disk, so an invalid row is corruption.
+fn stored_attribute(row: &[Value], roles: &RoleCatalog) -> Result<StoredAttribute> {
+    let corrupt =
+        || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgAttribute::NAME));
+    let [relation_oid, number, Value::Text(name), type_oid, typmod, collation, dimensions, not_null, has_default, Value::Text(identity), Value::Text(generated), dropped, acl] =
+        row
+    else {
+        return Err(corrupt());
+    };
+    let integer = |value: &Value| match value {
+        Value::Numeric(Numeric::Integer(value)) => Ok(*value),
+        _ => Err(corrupt()),
+    };
+    let flag = |value: &Value| match integer(value)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(corrupt()),
+    };
+    let oid = |value: &Value| u32::try_from(integer(value)?).map_err(|_| corrupt());
+    let attribute = Attribute {
+        name: name.as_str().to_string(),
+        ty: ast::ValueType {
+            ty: ast::DialectType {
+                id: ast::TypeId(oid(type_oid)?),
+                modifier: ast::TypeMod(i32::try_from(integer(typmod)?).map_err(|_| corrupt())?),
+            },
+            collation: ast::CollationId(oid(collation)?),
+        },
+        dimensions: oid(dimensions)?,
+        not_null: flag(not_null)?,
+        has_default: flag(has_default)?,
+        identity: match identity.as_str() {
+            "" => None,
+            "a" => Some(ast::IdentityKind::Always),
+            "d" => Some(ast::IdentityKind::ByDefault),
+            _ => return Err(corrupt()),
+        },
+        generated: match generated.as_str() {
+            "" => false,
+            "s" => true,
+            _ => return Err(corrupt()),
+        },
+    };
+    let dropped = flag(dropped)?;
+    let acl = match acl {
+        Value::Null => None,
+        // The row of a dropped column has no privileges.
+        Value::Text(acl) if !dropped => Some(
+            Acl::parse_display(acl.as_str(), &|name| role_oid_by_name(roles, name))
+                .ok_or_else(corrupt)?,
+        ),
+        _ => return Err(corrupt()),
+    };
+    Ok(StoredAttribute {
+        relation_oid: integer(relation_oid)?,
+        number: AttrNumber::from_stored(integer(number)?).ok_or_else(corrupt)?,
+        attribute,
+        dropped,
+        acl,
+    })
 }
 
 /// The numbers of the columns of the built-in relation with the oid `oid`.
@@ -907,10 +994,19 @@ mod tests {
     #[test]
     fn the_stored_rows_give_the_numbers_of_the_columns() {
         let row = |relation: i64, number: i64, name: &str, dropped: i64| {
+            let int4 = if dropped == 1 { 0 } else { 23 };
             vec![
                 Value::from_i64(relation),
                 Value::from_i64(number),
                 Value::build_text(name.to_string()),
+                Value::from_i64(int4),
+                Value::from_i64(-1),
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::build_text(String::new()),
+                Value::build_text(String::new()),
                 Value::from_i64(dropped),
                 Value::Null,
             ]
@@ -927,6 +1023,15 @@ mod tests {
         let table = &relations[&16384].numbers;
         assert_eq!(*table, ColumnNumbers::of_new_relation(2).without(number(1)));
         assert_eq!(relations[&16390].numbers, ColumnNumbers::of_new_relation(1));
+        let names = |relation: i64| -> Vec<&str> {
+            let attributes = &relations[&relation].attributes;
+            attributes
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(16384), ["b"]);
+        assert_eq!(names(16390), ["a"]);
 
         let with_a_gap = [row(16384, 1, "a", 0), row(16384, 3, "c", 0)];
         assert!(matches!(

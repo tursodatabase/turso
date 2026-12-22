@@ -4546,11 +4546,11 @@ mod tests {
         let index_rows = rows(&crate::indexes::schema_state_query(&schema).unwrap());
         let mut catalog =
             crate::classes::ClassCatalog::from_rows(&class_rows, schema_roles(&schema)).unwrap();
-        catalog
+        let columns = catalog
             .set_columns(&column_rows, schema_roles(&schema))
             .unwrap();
         let index_keys = catalog.set_index_tables(&index_rows).unwrap();
-        let catalog = catalog.complete(&schema, &index_keys).unwrap();
+        let catalog = catalog.complete(&schema, &index_keys, &columns).unwrap();
         let engine_name = |relname: &str| {
             catalog
                 .classes()

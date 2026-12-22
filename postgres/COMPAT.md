@@ -131,7 +131,9 @@ DROP COLUMN keeps the row of the column, with `attisdropped` and the name
 `........pg.dropped.N........`, as PostgreSQL does, and a new column gets a
 number that no column of the table had. A table that used 1600 numbers
 refuses a new column (54011), as in PostgreSQL: the dropped columns count.
-The catalogs that name a column by
+The columns of a table are stored twice, as the `CREATE TABLE` text
+and as the rows of `pg_attribute`: when a database opens, tursopg compares
+the two and reports corruption if they differ. The catalogs that name a column by
 its number (`pg_index.indkey`, `pg_attrdef.adnum`, `pg_constraint.conkey` and
 `confkey`, `pg_depend.objsubid` and `refobjsubid`, `pg_description.objsubid`)
 do not change when another column is dropped. A column of a user relation has `attlen`,
