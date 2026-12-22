@@ -2175,6 +2175,16 @@ fn emit_unique_index_of_added_set(
         );
     }
     let schema = resolver.schema();
+    // For ALTER TABLE, PostgreSQL's transformIndexConstraint does not look
+    // for the keys in the table. It compares each key with the earlier keys,
+    // and DefineIndex looks for the keys later. So `ADD UNIQUE (zz, zz)`
+    // without a column `zz` fails for the repeated name.
+    let checks = resolver.catalog.dialect.checks();
+    for (position, key) in set.columns.iter().enumerate() {
+        if set.names_before(position, table.name.rules()) {
+            checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
+        }
+    }
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {

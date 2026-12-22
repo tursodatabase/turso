@@ -687,6 +687,12 @@ fn validate(
                 usage_role: resolver.usage_role(),
             },
         )?;
+        // PostgreSQL checks the key columns of the constraints before the
+        // CHECK constraints, the defaults and the foreign keys. The catalog
+        // command of the dialect reads the key columns of each constraint,
+        // so a key column that the table does not have must fail before the
+        // dialect sees the table.
+        check_key_columns(&table, table_name, constraints, resolver.dialect.checks())?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
         let self_table = Table::BTree(Arc::new(table.clone()));
@@ -1709,10 +1715,6 @@ pub(super) fn translate_create_table(
     for column in table.columns_mut().iter_mut() {
         column.bind_default(resolver)?;
     }
-    // The catalog command of the dialect reads the key columns of each
-    // constraint, so a key column that the table does not have must fail
-    // here, before the dialect sees the table.
-    check_key_columns_exist(&table, &normalized_tbl_name)?;
     let index_regs = collect_autoindexes(&table, program)?;
 
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
@@ -2074,16 +2076,48 @@ fn collect_autoindexes(
     }
 }
 
-/// Fails when a PRIMARY KEY or UNIQUE constraint of `table` names a column
-/// that the table does not have. `name` is the name of the table as the
-/// statement wrote it.
-fn check_key_columns_exist(table: &BTreeTable, name: &str) -> Result<()> {
-    for column in table.unique_sets.iter().flat_map(|set| &set.columns) {
-        if table.get_column(&column.name).is_none() {
+/// Checks the key columns of the PRIMARY KEY and UNIQUE table constraints
+/// `constraints` of the new table `table`. `checks` decides about a key that
+/// the table does not have, and about a key that its constraint names a
+/// second time. Then a key that the table does not have is an error. `name`
+/// is the name of the table as the statement wrote it.
+///
+/// The order is the order of PostgreSQL's transformIndexConstraint for
+/// CREATE TABLE: it takes the constraints in the order of the statement and
+/// the keys of a constraint in order. It looks for the key in the table, and
+/// then compares the key with the earlier keys.
+/// Example: `UNIQUE (a, b, a, b)` without a column `b` fails for `b`.
+fn check_key_columns(
+    table: &BTreeTable,
+    name: &str,
+    constraints: &[ast::NamedTableConstraint],
+    checks: &dyn crate::dialect::DialectChecks,
+) -> Result<()> {
+    // The sets of the table do not have this order: the table keeps only
+    // the first of two constraints with the same columns.
+    for constraint in constraints {
+        if !matches!(
+            constraint.constraint,
+            ast::TableConstraint::PrimaryKey { .. } | ast::TableConstraint::Unique { .. }
+        ) {
+            continue;
+        }
+        let set = crate::schema::UniqueSet::from_table_constraint(constraint)?;
+        for (position, key) in set.columns.iter().enumerate() {
+            if table.get_column(&key.name).is_none() {
+                checks.check_missing_key_column(&key.name)?;
+            }
+            if set.names_before(position, table.name.rules()) {
+                checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
+            }
+        }
+    }
+    for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
+        if table.get_column(&key.name).is_none() {
             bail_error!(
                 UndefinedColumn,
                 "Column {} not found in table {name}",
-                column.name
+                key.name
             );
         }
     }

@@ -747,7 +747,6 @@ fn translate_parsed<'a>(
                     )
                 })
         })
-        .with_repeated_unique_column_check()
         .with_unique_merged_into_primary_key()
         .with_parameter_types(parameter_types.to_vec());
     let translated = translator
