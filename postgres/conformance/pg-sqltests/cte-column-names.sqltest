@@ -130,3 +130,19 @@ expect {
     1|2|1|2
     1|2
 }
+
+test join-using-a-name-that-a-cte-has-twice {
+    WITH q(a, a) AS (SELECT 1, 2) SELECT * FROM (SELECT 1 AS a) u JOIN q USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test natural-join-on-a-name-that-a-cte-has-twice {
+    WITH q(a) AS (SELECT 1 AS b, 2 AS a) SELECT * FROM q NATURAL JOIN (SELECT 1 AS a) u;
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}

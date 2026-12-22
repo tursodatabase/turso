@@ -166,3 +166,53 @@ test second-column-with-one-name-has-no-other-name {
 expect error {
     column "a:1" does not exist
 }
+
+# PostgreSQL refuses to join on a name that one side has twice.
+test join-using-a-name-that-the-right-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a) u JOIN (SELECT 1 AS a, 2 AS a) s USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test join-using-a-name-that-the-left-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a, 2 AS a) s JOIN (SELECT 1 AS a) u USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test natural-join-on-a-name-that-the-right-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a) u NATURAL JOIN (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test natural-join-on-a-name-that-the-left-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a, 2 AS a) s NATURAL JOIN (SELECT 1 AS a) u;
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test join-using-a-name-given-twice-in-the-list-of-a-subquery {
+    SELECT * FROM (SELECT 1 AS a) u JOIN (SELECT 1, 2) s(a, a) USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test join-using-another-column-of-a-subquery-with-a-name-twice {
+    SELECT * FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s JOIN (SELECT 3 AS b, 4 AS c) u USING (b);
+    SELECT * FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s NATURAL JOIN (SELECT 3 AS b, 4 AS c) u;
+}
+expect {
+    3|1|2|4
+    3|1|2|4
+}
