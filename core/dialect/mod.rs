@@ -370,6 +370,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// comma: the condition only sees `b` and `c`.
     fn join_condition_reads_only_tables_since_comma(&self) -> bool;
 
+    /// Whether the column that a JOIN USING or NATURAL JOIN merges is a new column of the join.
+    /// A dialect that returns true needs a typer, which makes the value of the new column.
+    ///
+    /// Example: `a (x, i) FULL JOIN b (y, i) USING (i)`. In PostgreSQL `i` is a new column, so
+    /// `*` gives `i, x, y`, and `a.*` gives the column `a.i`. In SQLite it is the column of `a`
+    /// with another value, so `*` gives `x, i, y`, and `i` in `a.*` is `COALESCE(a.i, b.i)`.
+    fn using_makes_new_column(&self) -> bool;
+
     /// Whether RETURNING names the row that the statement wrote by the table
     /// name of the target, instead of through the FROM entry of the target.
     ///

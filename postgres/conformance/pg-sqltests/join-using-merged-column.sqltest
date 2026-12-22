@@ -1,0 +1,334 @@
+@database :memory:
+
+# JOIN USING and NATURAL JOIN merge each column that they compare into one
+# column. As in PostgreSQL's buildMergedJoinVar, the merged column has the
+# common type of the two columns. Its value is the left column for a LEFT
+# JOIN, the right column for a RIGHT JOIN, and COALESCE(left, right) for a
+# FULL JOIN. An inner join takes the column that needs no cast. `SELECT *`
+# gives the merged columns of each join first, then the other columns of the
+# left side, then those of the right side.
+
+setup tables {
+    CREATE TABLE a (x int, i int);
+    CREATE TABLE b (x bigint, i int);
+    CREATE TABLE c (i int);
+    INSERT INTO a VALUES (1, 1), (2, 2);
+    INSERT INTO b VALUES (1, 1), (3, 3);
+    INSERT INTO c VALUES (1), (3);
+    CREATE TABLE p (x int, i int);
+    CREATE TABLE q (y int, i int);
+    INSERT INTO p VALUES (10, 1), (11, 2);
+    INSERT INTO q VALUES (20, 1), (22, 3);
+    CREATE TABLE n (i numeric);
+    INSERT INTO n VALUES (1.0), (2.5);
+}
+
+# Each value is different, so that a wrong order shows in the values too.
+setup orders {
+    CREATE TABLE l (x int, y int, lv int);
+    CREATE TABLE r (rv int, y int, x int);
+    CREATE TABLE z (zv int, y int);
+    CREATE TABLE o (ov int, x int);
+    CREATE TABLE q0 (qv int);
+    INSERT INTO l VALUES (1, 2, 30), (5, 6, 31);
+    INSERT INTO r VALUES (40, 2, 1), (41, 8, 7);
+    INSERT INTO z VALUES (50, 2);
+    INSERT INTO o VALUES (60, 9);
+    INSERT INTO q0 VALUES (70);
+}
+
+setup strings {
+    CREATE TABLE tv (s varchar(5));
+    CREATE TABLE tt (s text);
+    INSERT INTO tv VALUES ('a'), ('b');
+    INSERT INTO tt VALUES ('b'), ('c');
+}
+
+setup domains {
+    CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+    CREATE TABLE d1 (i pos);
+    CREATE TABLE d2 (i pos);
+    CREATE TABLE di (i int);
+    INSERT INTO d1 VALUES (1), (2);
+    INSERT INTO d2 VALUES (2), (3);
+    INSERT INTO di VALUES (1);
+}
+
+@setup tables
+test using-columns-of-two-types {
+    SELECT * FROM a JOIN b USING (x);
+    SELECT x, pg_typeof(x) FROM a JOIN b USING (x);
+    SELECT x, pg_typeof(x) FROM b JOIN a USING (x);
+}
+expect {
+    1|1|1
+    1|bigint
+    1|bigint
+}
+
+@setup tables
+test natural-join-of-two-types {
+    SELECT * FROM a NATURAL JOIN b;
+    SELECT * FROM a NATURAL FULL JOIN b ORDER BY x, i;
+    SELECT DISTINCT pg_typeof(x) FROM a NATURAL FULL JOIN b;
+}
+expect {
+    1|1
+    1|1
+    2|2
+    3|3
+    bigint
+}
+
+@setup tables
+test star-of-a-full-join {
+    SELECT * FROM a FULL JOIN b USING (i) ORDER BY i;
+}
+expect {
+    1|1|1
+    2|2|
+    3||3
+}
+
+@setup tables
+test star-of-left-and-right-joins {
+    SELECT * FROM a LEFT JOIN b USING (i) ORDER BY i;
+    SELECT * FROM a RIGHT JOIN b USING (i) ORDER BY i;
+}
+expect {
+    1|1|1
+    2|2|
+    1|1|1
+    3||3
+}
+
+# The merged column comes first, also when the tables have it last.
+@setup tables
+test star-gives-the-merged-column-first {
+    SELECT * FROM p JOIN q USING (i);
+    SELECT * FROM a JOIN b USING (i, x);
+    SELECT * FROM c, a JOIN b USING (i) ORDER BY 1, 2;
+}
+expect {
+    1|10|20
+    1|1
+    1|1|1|1
+    3|1|1|1
+}
+
+# `table.*` gives the columns of the table, not the merged column.
+@setup tables
+test table-star-gives-the-table-columns {
+    SELECT p.*, q.* FROM p JOIN q USING (i);
+    SELECT a.*, b.* FROM a FULL JOIN b USING (i) ORDER BY 2, 4;
+}
+expect {
+    10|1|20|1
+    1|1|1|1
+    2|2||
+    ||3|3
+}
+
+@setup tables
+test join-on-the-column-that-a-right-join-merged {
+    SELECT * FROM a RIGHT JOIN b USING (i) JOIN c USING (i) ORDER BY i;
+    SELECT * FROM a RIGHT JOIN b USING (i) RIGHT JOIN c USING (i) ORDER BY i;
+}
+expect {
+    1|1|1
+    3||3
+    1|1|1
+    3||3
+}
+
+@setup tables
+test three-tables-with-full-joins {
+    SELECT i, pg_typeof(i) FROM a FULL JOIN b USING (i) FULL JOIN c USING (i) ORDER BY i;
+}
+expect {
+    1|integer
+    2|integer
+    3|integer
+}
+
+@setup tables
+test merged-column-in-where-group-by-and-order-by {
+    SELECT i, count(*) FROM a FULL JOIN b USING (i) WHERE i > 1 GROUP BY i ORDER BY i DESC;
+    SELECT * FROM a FULL JOIN b USING (i) WHERE i = 3;
+    SELECT i AS k FROM a FULL JOIN b USING (i) ORDER BY k;
+    SELECT (SELECT i + 0) FROM a FULL JOIN b USING (i) ORDER BY 1;
+}
+expect {
+    3|1
+    2|1
+    3||3
+    1
+    2
+    3
+    1
+    2
+    3
+}
+
+# An inner join takes the numeric column, which needs no cast, so 1.0 keeps
+# its scale. A LEFT JOIN takes the int column, cast to numeric.
+@setup tables
+test int-and-numeric {
+    SELECT i, pg_typeof(i) FROM a JOIN n USING (i);
+    SELECT i FROM n JOIN a USING (i);
+    SELECT i FROM a LEFT JOIN n USING (i) ORDER BY i;
+    SELECT i FROM a RIGHT JOIN n USING (i) ORDER BY i;
+    SELECT i FROM a FULL JOIN n USING (i) ORDER BY i;
+}
+expect {
+    1.0|numeric
+    1.0
+    1
+    2
+    1.0
+    2.5
+    1
+    2
+    2.5
+}
+
+@setup tables
+test merged-column-in-parenthesized-joins-and-subqueries {
+    SELECT * FROM (p FULL JOIN q USING (i)) FULL JOIN c USING (i) ORDER BY i;
+    SELECT * FROM p JOIN q USING (i) JOIN a USING (i);
+    SELECT i, (SELECT count(*) FROM (VALUES (1), (2)) v (k) WHERE k <= i)
+      FROM p FULL JOIN q USING (i) ORDER BY i;
+    SELECT * FROM c, LATERAL (SELECT i AS m FROM p FULL JOIN q USING (i) WHERE i = c.i) s
+      ORDER BY 1;
+}
+expect {
+    1|10|20
+    2|11|
+    3||22
+    1|10|20|1
+    1|1
+    2|2
+    3|2
+    1|1
+    3|3
+}
+
+@setup strings
+test varchar-and-text {
+    SELECT s, pg_typeof(s) FROM tv FULL JOIN tt USING (s) ORDER BY s;
+}
+expect {
+    a|character varying
+    b|character varying
+    c|character varying
+}
+
+@setup domains
+test domain-columns {
+    SELECT i, pg_typeof(i) FROM d1 FULL JOIN d2 USING (i) ORDER BY i;
+    SELECT i, pg_typeof(i) FROM di JOIN d1 USING (i);
+}
+expect {
+    1|pos
+    2|pos
+    3|pos
+    1|integer
+}
+
+# NATURAL merges the columns in the order of the left side: x, y. USING merges them in the
+# order of its list.
+@setup orders
+test natural-join-keeps-the-order-of-the-left-side {
+    SELECT * FROM l NATURAL JOIN r;
+    SELECT * FROM l NATURAL LEFT JOIN r ORDER BY x;
+    SELECT * FROM l NATURAL RIGHT JOIN r ORDER BY x;
+    SELECT * FROM l NATURAL FULL JOIN r ORDER BY x;
+    SELECT * FROM l JOIN r USING (y, x);
+}
+expect {
+    1|2|30|40
+    1|2|30|40
+    5|6|31|
+    1|2|30|40
+    7|8||41
+    1|2|30|40
+    5|6|31|
+    7|8||41
+    2|1|30|40
+}
+
+@setup orders
+test insert-the-star-of-a-natural-join {
+    CREATE TABLE d (x int, y int, lv int, rv int);
+    INSERT INTO d SELECT * FROM l NATURAL JOIN r;
+    SELECT x, y, lv, rv FROM d;
+}
+expect {
+    1|2|30|40
+}
+
+# The last join of a chain gives its merged column first. Its left side here is `x, y, lv, rv`,
+# so a NATURAL JOIN of it with z merges y.
+@setup orders
+test star-of-a-chain-of-natural-joins {
+    SELECT * FROM l NATURAL JOIN r NATURAL JOIN z;
+    SELECT * FROM z NATURAL JOIN l NATURAL JOIN r;
+    SELECT * FROM l NATURAL FULL JOIN r NATURAL FULL JOIN z ORDER BY y;
+}
+expect {
+    2|1|30|40|50
+    2|1|50|30|40
+    2|1|30|40|50
+    6|5|31||
+    8|7||41|
+}
+
+# A CROSS JOIN is a part of the left side of the next join. A comma ends the left side.
+@setup orders
+test star-of-a-using-join-after-a-cross-join-or-a-comma {
+    SELECT * FROM o CROSS JOIN l JOIN z USING (y);
+    SELECT * FROM o, l JOIN z USING (y);
+}
+expect {
+    2|60|9|1|30|50
+    60|9|2|1|30|50
+}
+
+# A join in parentheses gives the same columns in the same order as without them.
+@setup orders
+test star-of-parenthesized-using-joins {
+    SELECT * FROM o CROSS JOIN (z CROSS JOIN l JOIN r USING (x));
+    SELECT * FROM o CROSS JOIN (l JOIN r USING (x) JOIN z ON true);
+    SELECT l.*, r.* FROM o CROSS JOIN (l JOIN r USING (y, x));
+}
+expect {
+    60|9|1|50|2|2|30|40|2
+    60|9|1|2|30|40|2|50|2
+    1|2|30|40|2|1
+}
+
+@setup orders
+test names-of-parenthesized-using-joins {
+    SELECT x, y, r.x, z.y FROM q0 CROSS JOIN (l JOIN r USING (x, y) JOIN z USING (y));
+    SELECT y FROM q0 CROSS JOIN (l JOIN z USING (y) JOIN r USING (x, y));
+    SELECT r.x AS k, y FROM q0 CROSS JOIN (l FULL JOIN r USING (x, y)) ORDER BY y;
+}
+expect {
+    1|2|1|2
+    2
+    1|2
+    |6
+    7|8
+}
+
+# A JOIN USING of two int columns searches b with its index on i.
+@skip-if postgres "PostgreSQL prints its own plan tree"
+@setup tables
+test using-join-reads-the-index {
+    CREATE INDEX b_i ON b (i);
+    EXPLAIN SELECT * FROM a JOIN b USING (i);
+}
+expect {
+    1|0|0|SCAN a
+    2|0|0|SEARCH b USING INDEX b_i (i=?)
+}

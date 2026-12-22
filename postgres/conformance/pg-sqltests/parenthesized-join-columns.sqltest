@@ -80,31 +80,19 @@ test parenthesized-join-has-no-row-id-column {
 expect error {
 }
 
-# FIXME(pg-typer-hooks): the column that a FULL JOIN USING merges is COALESCE
-# of the two columns. tursopg has no typed COALESCE for it.
 @setup tables
-@compat-gap "syntax:join-using"
 test parenthesized-full-join-with-using {
     SELECT y FROM pc JOIN (pa FULL JOIN ca USING (x)) ON pc.k = pa.x ORDER BY 1;
 }
 expect {
     10
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a column that JOIN USING merges from several tables
-}
 
 @setup tables
-@compat-gap "syntax:join-using"
 test star-of-a-full-join-with-using {
     SELECT * FROM pa FULL JOIN ca USING (x) ORDER BY 1;
 }
 expect {
     1|10
     2|20
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a column that JOIN USING merges from several tables
 }

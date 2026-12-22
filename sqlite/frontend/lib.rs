@@ -221,6 +221,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn using_makes_new_column(&self) -> bool {
+        false
+    }
+
     fn returning_uses_table_name(&self) -> bool {
         true
     }
