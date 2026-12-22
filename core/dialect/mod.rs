@@ -936,6 +936,20 @@ pub trait Dialect: Send + Sync + 'static {
     /// DEFAULT, and rejects a NULL key.
     fn generates_integer_primary_keys(&self) -> bool;
 
+    /// The triggers on table `table` of `namespace`, in the database of
+    /// `schema`. Core filters them by time and event, orders them and fires
+    /// them. Each call gives the same `Arc` for a trigger, because the cache
+    /// of compiled bodies and the check of recursion compare the pointers.
+    /// Code that reads the commands of trigger bodies does not call this
+    /// method, for example ALTER TABLE and the AUTOINCREMENT check of INSERT.
+    /// It reads the triggers of `sqlite_schema` from the schema.
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<Trigger>>;
+
     /// Whether the triggers that a statement fires at the same time run in
     /// the order of their names.
     ///
@@ -1071,9 +1085,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// Writes the body of `trigger` with `builder`: the subprogram that runs
     /// each time the trigger fires for a row. Core calls this when it
     /// compiles a statement that fires the trigger. Only the dialect knows
-    /// the syntax of the commands of its triggers.
+    /// the syntax of the commands of its triggers. `schema` is the schema of
+    /// the database that the trigger came from, as given to
+    /// [Self::table_triggers].
     fn compile_trigger_body(
         &self,
+        schema: &Schema,
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;

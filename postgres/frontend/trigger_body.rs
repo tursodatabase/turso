@@ -2,7 +2,7 @@
 
 #[cfg(feature = "test_assign")]
 use turso_core::ast;
-use turso_core::schema::Trigger;
+use turso_core::schema::{SqliteTriggerData, Trigger};
 use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::Result;
 
@@ -14,7 +14,7 @@ pub(crate) fn compile_trigger_body(
     trigger: &Trigger,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
-    for command in &trigger.commands {
+    for command in &SqliteTriggerData::of(trigger).commands {
         // FIXME(pg-plpgsql): tursopg cannot run a trigger function. In a test
         // build, the parser makes the trigger `EXECUTE FUNCTION
         // test_assign(...)` with one command `SELECT test_assign('column',

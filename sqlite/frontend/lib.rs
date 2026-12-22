@@ -19,7 +19,8 @@ use turso_core::dialect::{
     TypeRef, Visibility,
 };
 use turso_core::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder,
+    SqliteTriggerData, Trigger, TypeDef,
 };
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::trigger_body::TriggerBodyBuilder;
@@ -42,6 +43,19 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<Trigger>> {
+        // A SQLite database keeps its triggers in sqlite_schema.
+        schema
+            .get_triggers_for_table(namespace, table)
+            .cloned()
+            .collect()
+    }
+
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
@@ -55,11 +69,12 @@ impl Dialect for SqliteDialect {
 
     fn compile_trigger_body(
         &self,
+        _schema: &Schema,
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
         // A SQLite trigger runs its commands in their order.
-        for command in &trigger.commands {
+        for command in &SqliteTriggerData::of(trigger).commands {
             let statement = trigger_cmd_to_stmt(command, builder);
             builder.append_statement(statement)?;
         }
