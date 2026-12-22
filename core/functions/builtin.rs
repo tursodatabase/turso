@@ -302,6 +302,8 @@ pub(crate) fn resolve_builtin_function_name(
         "julianday" => Ok(Some(Func::Scalar(ScalarFunc::JulianDay))),
         "hex" => Ok(Some(Func::Scalar(ScalarFunc::Hex))),
         "unhex" => Ok(Some(Func::Scalar(ScalarFunc::Unhex))),
+        "get_byte" => Ok(Some(Func::Scalar(ScalarFunc::GetByte))),
+        "set_byte" => Ok(Some(Func::Scalar(ScalarFunc::SetByte))),
         "zeroblob" => Ok(Some(Func::Scalar(ScalarFunc::ZeroBlob))),
         "soundex" => Ok(Some(Func::Scalar(ScalarFunc::Soundex))),
         "table_columns_json_array" => Ok(Some(Func::Scalar(ScalarFunc::TableColumnsJsonArray))),
@@ -585,6 +587,10 @@ pub fn call_builtin_scalar(
                 .get_value()
                 .exec_unhex(ignored_chars.map(|x| x.get_value())))
         }
+        ScalarFunc::GetByte => args[0].get_value().exec_get_byte(args[1].get_value()),
+        ScalarFunc::SetByte => args[0]
+            .get_value()
+            .exec_set_byte(args[1].get_value(), args[2].get_value()),
         ScalarFunc::Random => Ok(Value::from_i64(context.io.generate_random_number())),
         #[cfg(feature = "test_helper")]
         ScalarFunc::TestNondetCounter => Ok(Value::from_i64(

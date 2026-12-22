@@ -1468,6 +1468,8 @@ fn translate_function_call_expr(
                 }
                 ScalarFunc::Char
                 | ScalarFunc::Printf
+                | ScalarFunc::GetByte
+                | ScalarFunc::SetByte
                 | ScalarFunc::TestUintEncode
                 | ScalarFunc::StringReverse
                 | ScalarFunc::Gcd

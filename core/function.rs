@@ -1017,6 +1017,8 @@ pub enum ScalarFunc {
     JulianDay,
     Hex,
     Unhex,
+    GetByte,
+    SetByte,
     ZeroBlob,
     LastInsertRowid,
     Replace,
@@ -1115,6 +1117,8 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::JulianDay => false,
             ScalarFunc::Hex => true,
             ScalarFunc::Unhex => true,
+            ScalarFunc::GetByte => true,
+            ScalarFunc::SetByte => true,
             ScalarFunc::ZeroBlob => true,
             ScalarFunc::LastInsertRowid => false,
             ScalarFunc::Replace => true,
@@ -1187,6 +1191,7 @@ impl ScalarFunc {
             | Self::Sign
             | Self::Subtype
             | Self::Unicode
+            | Self::GetByte
             | Self::ConnTxnId
             | Self::IsAutocommit
             | Self::SequenceWatermark
@@ -1236,6 +1241,7 @@ impl ScalarFunc {
             Self::RandomBlob
             | Self::ZeroBlob
             | Self::Unhex
+            | Self::SetByte
             | Self::StatInit
             | Self::StatPush => ResultType::Declared(ReturnType::Blob),
         }
@@ -1303,6 +1309,8 @@ impl Display for ScalarFunc {
             Self::UnixEpoch => "unixepoch",
             Self::Hex => "hex",
             Self::Unhex => "unhex",
+            Self::GetByte => "get_byte",
+            Self::SetByte => "set_byte",
             Self::ZeroBlob => "zeroblob",
             Self::LastInsertRowid => "last_insert_rowid",
             Self::Replace => "replace",
@@ -1426,9 +1434,10 @@ impl ScalarFunc {
             | Self::Nullif
             | Self::IfNull
             | Self::Likelihood
+            | Self::GetByte
             | Self::TimeDiff => &[2],
             // 3-arg
-            Self::Replace => &[3],
+            Self::Replace | Self::SetByte => &[3],
             // Multi-arity (one row per valid arity)
             Self::Like => &[2, 3],
             Self::Trim | Self::LTrim | Self::RTrim | Self::Round | Self::Unhex => &[1, 2],
