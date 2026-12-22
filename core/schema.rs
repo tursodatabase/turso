@@ -5691,10 +5691,12 @@ impl BTreeTable {
             tbl_name.name.as_str(),
             body,
             root_page,
-            supports_namespaces,
-            rules,
-            ForeignKeyColumnCountCheck::WhenParsed,
-            TableDefinitionSource::Stored,
+            TableDefinitionOptions {
+                supports_namespaces,
+                rules,
+                fk_column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
+                source: TableDefinitionSource::Stored,
+            },
             typing,
         )
     }
@@ -6757,21 +6759,29 @@ pub enum TableDefinitionSource {
     Stored,
 }
 
-/// `supports_namespaces` says whether the database supports namespaces, so that
-/// a foreign key may name the mangled name of a table of one.
-/// `fk_column_count_check` says when a foreign key whose column lists differ
-/// in length is refused.
+pub struct TableDefinitionOptions {
+    /// Whether a foreign key may name a table in another namespace.
+    pub supports_namespaces: bool,
+    pub rules: &'static dyn IdentRules,
+    /// When to reject a foreign key whose column lists differ in length.
+    pub fk_column_count_check: ForeignKeyColumnCountCheck,
+    pub source: TableDefinitionSource,
+}
+
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
     root_page: i64,
-    supports_namespaces: bool,
-    rules: &'static dyn IdentRules,
-    fk_column_count_check: ForeignKeyColumnCountCheck,
-    source: TableDefinitionSource,
+    options: TableDefinitionOptions,
     typing: ColumnTyping<'_>,
 ) -> Result<BTreeTable> {
     trace!("Creating table {}", tbl_name);
+    let TableDefinitionOptions {
+        supports_namespaces,
+        rules,
+        fk_column_count_check,
+        source,
+    } = options;
     let has_rowid;
     let mut has_autoincrement = false;
     let mut primary_key_columns = vec![];

@@ -63,10 +63,12 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             "t",
             &body,
             0,
-            false,
-            turso_core::schema::ident::SqliteIdentRules::get(),
-            ForeignKeyColumnCountCheck::WhenParsed,
-            turso_core::schema::TableDefinitionSource::New,
+            turso_core::schema::TableDefinitionOptions {
+                supports_namespaces: false,
+                rules: turso_core::schema::ident::SqliteIdentRules::get(),
+                fk_column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
+                source: turso_core::schema::TableDefinitionSource::New,
+            },
             typing,
         )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
