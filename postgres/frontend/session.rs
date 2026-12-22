@@ -5134,10 +5134,10 @@ mod tests {
         );
     }
 
-    /// The bound DEFAULT inlines an SQL function's body. The analyzed form keeps the call,
-    /// because PostgreSQL prints `dep(1)`, not `(1 + 1)`.
+    /// The schema keeps the call of an SQL function in a DEFAULT, and INSERT reads the body.
+    /// PostgreSQL also prints `dep(1)`, not `(1 + 1)`.
     #[test]
-    fn analysis_keeps_the_call_that_the_bind_of_a_statement_inlines() {
+    fn default_keeps_the_call_of_an_sql_function() {
         use turso_core::ast;
         let conn = test_connection();
         conn.execute(
@@ -5159,12 +5159,7 @@ mod tests {
                 };
                 match &**typed {
                     ast::Typed::Func { .. } => calls.push("call"),
-                    ast::Typed::InlinableCall { call, body: _ } => {
-                        let is_call = matches!(call, ast::Expr::Typed(call)
-                            if matches!(**call, ast::Typed::Func { .. }));
-                        assert!(is_call, "the node keeps the call of the function");
-                        calls.push("call with its body");
-                    }
+                    ast::Typed::InlinableCall { .. } => calls.push("call with its body"),
                     _ => {}
                 }
                 Ok(turso_core::WalkControl::Continue)
@@ -5172,8 +5167,7 @@ mod tests {
             .unwrap();
             calls
         };
-        // The bound form that INSERT runs has no call: the body is inlined.
-        assert_eq!(calls(column.bound_default().unwrap()), [] as [&str; 0]);
+        assert_eq!(calls(column.bound_default().unwrap()), ["call"]);
         let analyzed = conn
             .inner()
             .analyze_stored_expression(
@@ -5183,7 +5177,7 @@ mod tests {
                 column.default.as_deref().unwrap(),
             )
             .unwrap();
-        assert_eq!(calls(&analyzed), ["call with its body"]);
+        assert_eq!(calls(&analyzed), ["call"]);
     }
 
     /// Stored expressions that call user functions bind at open, after the functions load.

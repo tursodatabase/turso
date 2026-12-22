@@ -107,6 +107,9 @@ pub struct BindScope<'a> {
     /// True for a column DEFAULT that the statement writes, as in `CREATE TABLE t (a int
     /// DEFAULT 1)`. A DEFAULT cannot read a column, so it has no [SelfReference].
     pub(in crate::translate) column_default: bool,
+    /// A call of an SQL function stays a call, and its body is not read. As in PostgreSQL, the
+    /// statement that computes the expression reads the body ([bind_function_bodies]).
+    pub(in crate::translate) keeps_sql_function_calls: bool,
     /// How a typed dialect completes the clause's expression.
     pub(crate) completion: FinishMode,
     /// The SQL functions whose inlined bodies hold the clause, innermost last. Empty outside a
@@ -695,6 +698,7 @@ fn analyze_column_default(
     let scope = BindScope {
         stored_schema: bind == DefaultBind::Stored,
         column_default: bind == DefaultBind::Definition,
+        keeps_sql_function_calls: bind != DefaultBind::Use,
         completion: FinishMode::ByCaller,
         ..BindScope::default()
     };
@@ -708,6 +712,69 @@ fn analyze_column_default(
         Some(&no_tables),
     )?;
     Ok(analyzed)
+}
+
+/// Binds the body of each SQL function that the bound DEFAULT `default` calls, with the search
+/// path and the role of the statement, and puts the body in place of the call. Returns None when
+/// the DEFAULT calls no SQL function. Example: `DEFAULT nv()`, where the body of nv is
+/// `SELECT nextval('s')`.
+pub(crate) fn bind_function_bodies(
+    default: &Expr,
+    resolver: &Resolver<'_>,
+) -> Result<Option<Expr>> {
+    let typer = resolver.catalog.typer();
+    let mut calls_sql_function = false;
+    walk_expr(default, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Some((function, _)) = called_function(node) {
+            calls_sql_function |= typer.sql_function_body(function)?.is_some();
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if !calls_sql_function {
+        return Ok(None);
+    }
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    let mut binding = NameBinding {
+        tables: Some(&mut no_tables),
+        subquery_context: None,
+        error: None,
+        inlinable_calls: 0,
+        inlined_functions: Vec::new(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: false,
+    };
+    let scope = BindScope {
+        completion: FinishMode::ByCaller,
+        ..BindScope::default()
+    };
+    let typing = resolver.typing.typer();
+    let mut default = default.clone();
+    bind_bodies_of_calls(&mut binding, &mut default, &scope, resolver, typing)?;
+    // The bodies need collations.
+    typing.finish_expr(
+        &mut default,
+        crate::dialect::ExprClauseKind::Stored,
+        Some(&no_tables),
+    )?;
+    inline_sql_function_bodies(&mut default)?;
+    crate::translate::catalog::check_inlined_depth(&default)?;
+    Ok(Some(default))
+}
+
+/// Replaces each call of an SQL function in the typed `expr`, the arguments first
+/// ([wrap_as_inlinable_call]).
+fn bind_bodies_of_calls(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    for_each_child_mut(expr, &mut |child| {
+        bind_bodies_of_calls(binding, child, scope, resolver, typing)
+    })?;
+    wrap_as_inlinable_call(binding, expr, false, scope, resolver, typing)
 }
 
 /// Binds and types a domain's CHECK as a table CHECK with no table, and casts it to boolean.
@@ -1228,14 +1295,8 @@ fn wrap_as_inlinable_call(
     resolver: &Resolver<'_>,
     typing: &StatementTypingState,
 ) -> Result<()> {
-    let Expr::Typed(typed) = &*expr else {
+    let Some((function, args)) = called_function(expr) else {
         return Ok(());
-    };
-    let (function, args) = match &**typed {
-        ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => {
-            (*function, args)
-        }
-        _ => return Ok(()),
     };
     let typer = resolver.catalog.typer();
     let Some(sql) = typer.sql_function_body(function)? else {
@@ -1295,6 +1356,9 @@ fn wrap_as_inlinable_call(
             sql.name
         )));
     }
+    if scope.keeps_sql_function_calls {
+        return Ok(());
+    }
     let call_type = typing.value_type(expr, binding.tables.as_deref());
     let info = typer.function_info(function);
     // Each body parameter becomes a Param of its argument's type. When the typer assigns
@@ -1312,8 +1376,7 @@ fn wrap_as_inlinable_call(
     if has_subquery
         && (binding.subquery_context.is_none()
             || scope.query.is_none()
-            || scope.self_reference.is_some()
-            || scope.column_default)
+            || scope.self_reference.is_some())
     {
         // Workaround for the missing SQL function executor: core plans a subquery only in a
         // query, not in a stored expression such as a CHECK or a DEFAULT.
@@ -1419,6 +1482,19 @@ fn wrap_as_inlinable_call(
     let call = std::mem::take(expr);
     *expr = Expr::Typed(Box::new(ast::Typed::InlinableCall { call, body }));
     Ok(())
+}
+
+/// The function and the arguments of a typed call or operator.
+fn called_function(expr: &Expr) -> Option<(ast::FunctionId, &Vec<Expr>)> {
+    let Expr::Typed(typed) = expr else {
+        return None;
+    };
+    match &**typed {
+        ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => {
+            Some((*function, args))
+        }
+        _ => None,
+    }
 }
 
 /// The number of expressions that `expr` holds after stage 2 inlines each call in it.

@@ -2702,8 +2702,7 @@ expect {
     1
 }
 
-# tursopg binds the default again when h0 changes, with the new body 40
-# levels below the top of the default.
+# INSERT puts the new body 40 levels below the top of the default.
 @compat-gap "syntax:create-function"
 test function-becomes-deep-after-a-deep-default-calls-it {
     CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
@@ -2717,7 +2716,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a change after which a stored expression of a table cannot be bound is not supported: malformed database schema \(t\) - an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
+    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
 }
 
 test call-with-an-argument-that-has-no-implicit-cast-to-the-parameter {
@@ -3160,10 +3159,7 @@ expect {
 # stay readable when the function that the default calls changes so that a
 # call of it fails.
 #
-# tursopg binds each default again when a function changes, because a later
-# open of the database binds it too. When the default cannot be bound with
-# the new body, tursopg refuses the change of the function.
-@compat-gap "syntax:create-function"
+# A SELECT does not compute the default, so the new body does not matter.
 test select-of-a-column-whose-default-calls-a-function-that-was-replaced {
     CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
     CREATE TABLE t (a int, b int DEFAULT f((random() * 10)::int));
@@ -3173,10 +3169,6 @@ test select-of-a-column-whose-default-calls-a-function-that-was-replaced {
 }
 expect {
     1|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a change after which a stored expression of a table cannot be bound is not supported: malformed database schema \(t\) - a call of the SQL function f that reads a volatile argument more than once is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -3223,7 +3215,6 @@ expect {
     2|5|x|10
 }
 
-@compat-gap "syntax:create-function"
 test select-of-a-column-whose-default-calls-a-function-that-became-too-deep {
     CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
     CREATE TABLE z (id int, a int DEFAULT {{repeat:20:abs(}}g(1){{repeat:20:)}});
@@ -3236,12 +3227,7 @@ expect {
     1|1
     1|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a change after which a stored expression of a table cannot be bound is not supported: malformed database schema \(z\) - an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
-}
 
-@compat-gap "syntax:create-function"
 test select-of-a-column-whose-default-calls-a-function-that-became-too-large {
     CREATE FUNCTION many(x text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT x';
     CREATE TABLE z (id int, a text DEFAULT many(many('a')));
@@ -3252,12 +3238,7 @@ test select-of-a-column-whose-default-calls-a-function-that-became-too-large {
 expect {
     1|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a change after which a stored expression of a table cannot be bound is not supported: malformed database schema \(z\) - a call of the SQL function many whose body is more volatile than the function is not supported
-}
 
-@compat-gap "syntax:create-function"
 test select-of-a-column-whose-default-calls-functions-that-now-call-each-other {
     CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 3';
     CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT g(x) + 1';
@@ -3268,10 +3249,6 @@ test select-of-a-column-whose-default-calls-functions-that-now-call-each-other {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function g is not supported in a DEFAULT
 }
 
 # Bodies and options that tursopg does not support
@@ -3639,7 +3616,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function a is not supported in a DEFAULT
+    a call of the SQL function b that calls itself is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -4699,7 +4676,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a change after which a stored expression of a table cannot be bound is not supported: malformed database schema \(z\) - a call of the SQL function many whose body is more volatile than the function is not supported
+    a call of the SQL function many whose body is more volatile than the function is not supported
 }
 
 test default-that-calls-a-function-of-a-schema-that-does-not-exist-errors {
@@ -4946,7 +4923,6 @@ expect {
 # with the search path of the session that calls the function. tursopg
 # binds a stored default as a load of the schema binds it, with no search
 # path of a session, and refuses the table.
-@compat-gap "syntax:create-function"
 test function-whose-body-calls-nextval {
     CREATE SEQUENCE s;
     CREATE FUNCTION nv() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$;
@@ -4960,9 +4936,77 @@ expect {
     3|a
     4|b
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a change after which a stored expression of a table cannot be bound is not supported: malformed database schema \(t\) - relation "s" does not exist
+
+test default-that-calls-nextval-in-a-function-in-each-write {
+    CREATE SEQUENCE s;
+    CREATE FUNCTION nv() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$;
+    CREATE TABLE t (id bigint DEFAULT nv(), v text);
+    INSERT INTO t VALUES (DEFAULT, 'a'), (90, 'b'), (91, 'c');
+    UPDATE t SET id = DEFAULT WHERE v = 'b';
+    ALTER TABLE t ADD COLUMN n bigint DEFAULT nv() + 100;
+    INSERT INTO t (v) VALUES ('d');
+    SELECT v, id, n > 102 FROM t ORDER BY v;
+}
+expect {
+    a|1|t
+    b|2|t
+    c|91|t
+    d|6|t
+}
+
+test default-that-calls-a-function-whose-body-calls-another-function {
+    CREATE FUNCTION g() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT g() + 1';
+    CREATE TABLE t (id int, a int DEFAULT f());
+    INSERT INTO t (id) VALUES (1);
+    CREATE OR REPLACE FUNCTION g() RETURNS int LANGUAGE sql AS 'SELECT 10';
+    INSERT INTO t (id) VALUES (2);
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|2
+    2|11
+}
+
+# The INSERT looks up s with its own search path.
+test default-that-calls-a-function-with-another-search-path {
+    CREATE SCHEMA other;
+    CREATE SEQUENCE s;
+    CREATE SEQUENCE other.s START 50;
+    CREATE FUNCTION nv() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$;
+    CREATE TABLE t (id bigint DEFAULT nv(), v text);
+    INSERT INTO t (v) VALUES ('a');
+    SET search_path = other, public;
+    INSERT INTO t (v) VALUES ('b');
+    SELECT id, v FROM t ORDER BY v;
+}
+expect {
+    1|a
+    50|b
+}
+
+test insert-that-does-not-use-a-default-whose-function-cannot-run {
+    CREATE SEQUENCE s;
+    CREATE FUNCTION nv() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$;
+    CREATE TABLE t (id bigint DEFAULT nv(), v text);
+    DROP SEQUENCE s;
+    INSERT INTO t VALUES (1, 'a');
+    SELECT id, v FROM t;
+}
+expect {
+    1|a
+}
+
+test insert-that-uses-a-default-whose-function-cannot-run-errors {
+    CREATE SEQUENCE s;
+    CREATE FUNCTION nv() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$;
+    CREATE TABLE t (id bigint DEFAULT nv(), v text);
+    DROP SEQUENCE s;
+    INSERT INTO t (v) VALUES ('a');
+}
+@sqlstate 42P01
+expect error {
+    relation "s" does not exist
 }
 
 # Aggregate and window functions in a body

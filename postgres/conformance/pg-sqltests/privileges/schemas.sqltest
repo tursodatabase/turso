@@ -1453,10 +1453,7 @@ expect error {
 }
 
 @setup usage_objects
-# PostgreSQL parses the body as the caller at each call. The schema binds a
-# DEFAULT once and with no role, so the INSERT binds it again as the caller
-# and refuses the write when the body does not bind (FIXME(pg-fmgr-sql)).
-@compat-gap "syntax:function-body-bound-as-caller"
+# The body is parsed as the role that runs the INSERT.
 test a-default-calls-a-function-whose-body-uses-a-sequence-of-a-schema-without-usage {
     CREATE FUNCTION public.next_s() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''su.s'')';
     CREATE TABLE public.df (id bigint DEFAULT public.next_s(), x int);
@@ -1468,10 +1465,6 @@ test a-default-calls-a-function-whose-body-uses-a-sequence-of-a-schema-without-u
 @sqlstate 42501
 expect error {
     permission denied for schema su
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 @setup usage_objects
@@ -1625,10 +1618,7 @@ expect {
 }
 
 @setup usage_objects
-# PostgreSQL parses the body as the caller at each call. The schema binds a
-# DEFAULT once and with no role, so the INSERT binds it again as the caller
-# and refuses the write when the body does not bind (FIXME(pg-fmgr-sql)).
-@compat-gap "syntax:function-body-bound-as-caller"
+# The body is parsed as the role that runs the INSERT.
 test a-default-calls-a-function-whose-body-uses-a-schema-without-usage {
     CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
     CREATE TABLE public.d (x int DEFAULT public.calls_answer(), y int);
@@ -1640,10 +1630,6 @@ test a-default-calls-a-function-whose-body-uses-a-schema-without-usage {
 @sqlstate 42501
 expect error {
     permission denied for schema su
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 @setup usage_objects
@@ -1662,7 +1648,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+    a write by a role that cannot bind an SQL function body of the table's CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 @setup usage_objects
@@ -1682,7 +1668,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+    a write by a role that cannot bind an SQL function body of the table's CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 @setup usage_objects
@@ -1701,7 +1687,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+    a write by a role that cannot bind an SQL function body of the table's CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 @setup usage_objects
@@ -1721,12 +1707,11 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+    a write by a role that cannot bind an SQL function body of the table's CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 # PostgreSQL binds a DEFAULT only when the INSERT uses it.
 @setup usage_objects
-@compat-gap "syntax:function-body-bound-as-caller"
 test an-insert-that-gives-the-column-does-not-bind-the-default {
     CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
     CREATE TABLE public.du (x int DEFAULT public.calls_answer(), y int);
@@ -1736,10 +1721,6 @@ test an-insert-that-gives-the-column-does-not-bind-the-default {
     INSERT INTO public.du VALUES (5, 1);
 }
 expect {
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 @setup usage_objects
