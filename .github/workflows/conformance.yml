@@ -10,6 +10,13 @@ on:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: 10
+  # The libraries are only for these tests, so they are built without the slow
+  # link-time optimization of the published ones.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
+  CARGO_PROFILE_RELEASE_OFFICIAL_LTO: "false"
+  CARGO_PROFILE_RELEASE_OFFICIAL_CODEGEN_UNITS: "16"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -19,7 +26,7 @@ jobs:
   javascript:
     name: JavaScript conformance tests
     timeout-minutes: 30
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
       - name: Setup node
@@ -39,9 +46,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: conformance-js-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: conformance-js-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            conformance-js-cargo-
+            conformance-js-cargo-v2-
       - name: Install JS binding dependencies
         working-directory: bindings/javascript
         run: yarn install
@@ -71,7 +78,7 @@ jobs:
   sqlite-tcl:
     name: SQLite TCL conformance tests (part ${{ matrix.part }}/3)
     timeout-minutes: 60
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     # The suite runs its test files one at a time (they share files in the
     # test directory), so it is spread over several machines instead.
     # all.test picks this part's files; every file runs in exactly one part.
@@ -94,9 +101,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: conformance-sqlite-tcl-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: conformance-sqlite-tcl-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            conformance-sqlite-tcl-cargo-
+            conformance-sqlite-tcl-cargo-v2-
       - name: Install TCL dev headers
         run: sudo apt-get update && sudo apt-get install -y tcl-dev tcl
       - name: Build libturso_tcl
