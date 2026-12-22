@@ -1182,6 +1182,11 @@ jobs:
   # below download the binary instead of each compiling it again.
   concurrent-simulator-build:
     name: "Concurrent simulator build (${{ matrix.toolchain.label }})"
+    env:
+      # The simulator is a test tool. A build without LTO is optimized enough
+      # and takes less time.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     strategy:
@@ -1397,8 +1402,14 @@ jobs:
           ' _
 
   concurrent-simulator-windows:
+    name: concurrent-simulator-windows (${{ matrix.suite }})
     runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 30
+    # The suites build different packages and do not need each other.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [simulator, cli, core]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -1410,8 +1421,10 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Windows concurrent simulator multiprocess regressions
+        if: matrix.suite == 'simulator'
         run: cargo test -q -p turso_whopper --test regression_tests
       - name: Reclaim Windows runner disk space
+        if: matrix.suite == 'simulator'
         shell: pwsh
         run: |
           Get-PSDrive -PSProvider FileSystem
@@ -1422,16 +1435,20 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-PSDrive -PSProvider FileSystem
       - name: Run Windows concurrent simulator cross-platform regression
+        if: matrix.suite == 'simulator'
         # Each test preallocates 8 GiB backing files. Run serially to stay below
         # the Windows runner's per-job allocation limit.
         run: cargo test -q -p turso_whopper --test regression_tests_cross_platform -- --test-threads=1
       - name: Run Windows CLI multiprocess VFS regression
+        if: matrix.suite == 'cli'
         run: cargo test -q -p turso_cli input::tests::experimental_win_iocp_backend_is_available_for_path_databases -- --exact
       - name: Run Windows core multiprocess regressions
+        if: matrix.suite == 'core'
         run: |
           cargo test -q -p turso_core --features "fs experimental_win_iocp" multiprocess_tests:: -- --nocapture
           cargo test -q -p core_tester --test integration_tests --features win_iocp multiprocess:: -- --nocapture
       - name: Run Windows multiprocess startup smoke
+        if: matrix.suite == 'simulator'
         run: cargo run -q -p turso_whopper -- --mode fast --multiprocess --connections-per-process 4 --processes 4 --kill-probability 0.01 --max-steps 10000
 
   test-sqlite:
