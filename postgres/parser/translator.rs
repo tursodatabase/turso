@@ -4346,6 +4346,13 @@ impl PostgreSQLTranslator {
 
         // ORDER BY
         let order_by = self.translate_order_by(&window_def.order_clause)?;
+        // FIXME(pg-window): PostgreSQL takes the order of `USING op` from the btree family of
+        // `op`, as for the ORDER BY of a query. Typed window calls replace this refusal.
+        if order_by.iter().any(|column| column.using.is_some()) {
+            return Err(ParseError::not_supported(
+                "ORDER BY ... USING operator in a window",
+            ));
+        }
 
         // Frame clause from frame_options bitmask
         let frame_clause = self.translate_frame_options(
@@ -5122,9 +5129,17 @@ impl PostgreSQLTranslator {
                         Ok(pg_query::protobuf::SortByDir::SortbyAsc) => Some(ast::SortOrder::Asc),
                         Ok(pg_query::protobuf::SortByDir::SortbyDesc) => Some(ast::SortOrder::Desc),
                         Ok(pg_query::protobuf::SortByDir::SortbyUsing) => {
-                            // FIXME(pg-catalog): `ORDER BY x USING op` needs the btree family of
-                            // `op` (pg_amop). A sort key with the operator name replaces this.
-                            return Err(ParseError::not_supported("ORDER BY ... USING operator"));
+                            // The operator's btree family decides the order and the default NULL
+                            // order. The typer looks it up.
+                            let using = Some(operator_name(&sort_by.use_op)?);
+                            let nulls = Self::translate_written_nulls_order(sort_by.sortby_nulls);
+                            sorted_columns.push(ast::SortedColumn {
+                                expr,
+                                order: None,
+                                nulls,
+                                using,
+                            });
+                            continue;
                         }
                         _ => None, // Default or undefined
                     };
@@ -5146,12 +5161,19 @@ impl PostgreSQLTranslator {
     /// The NULL order of a sort key. A key written without NULLS FIRST or NULLS LAST gets
     /// PostgreSQL's default: NULLs last for ASC and first for DESC.
     fn translate_nulls_order(nulls: i32, order: Option<ast::SortOrder>) -> Option<ast::NullsOrder> {
+        Some(
+            Self::translate_written_nulls_order(nulls).unwrap_or_else(|| {
+                Self::postgres_default_nulls_order(order.unwrap_or(ast::SortOrder::Asc))
+            }),
+        )
+    }
+
+    /// The NULLS FIRST or NULLS LAST of a sort key, None when the key has neither.
+    fn translate_written_nulls_order(nulls: i32) -> Option<ast::NullsOrder> {
         match pg_query::protobuf::SortByNulls::try_from(nulls) {
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => Some(ast::NullsOrder::First),
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
-            _ => Some(Self::postgres_default_nulls_order(
-                order.unwrap_or(ast::SortOrder::Asc),
-            )),
+            _ => None,
         }
     }
 

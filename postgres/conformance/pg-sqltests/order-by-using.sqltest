@@ -1,0 +1,214 @@
+# ORDER BY ... USING operator.
+# The operator must be the `<` or `>` of a btree operator family. `<` sorts ascending with
+# NULLs last, `>` sorts descending with NULLs first, unless the key says NULLS FIRST or LAST.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (x int, s text);
+    CREATE INDEX t_x ON t (x);
+    INSERT INTO t VALUES (1, 'a'), (NULL, NULL), (3, 'B'), (2, 'b');
+}
+
+@setup rows
+test order-by-using-table-with-index {
+    SELECT x, s FROM t ORDER BY x USING >;
+    SELECT x, s FROM t ORDER BY x USING < NULLS FIRST;
+}
+expect {
+    |
+    3|B
+    2|b
+    1|a
+    |
+    1|a
+    2|b
+    3|B
+}
+
+@setup rows
+test order-by-using-column-number-and-alias {
+    SELECT x AS y, s FROM t ORDER BY 1 USING >;
+    SELECT x AS y, s FROM t ORDER BY y USING > NULLS LAST;
+}
+expect {
+    |
+    3|B
+    2|b
+    1|a
+    3|B
+    2|b
+    1|a
+    |
+}
+
+@setup rows
+test order-by-using-text-follows-the-collation {
+    SELECT s FROM t WHERE s IS NOT NULL ORDER BY s COLLATE "C" USING >;
+    SELECT s FROM t WHERE s IS NOT NULL ORDER BY s COLLATE "C" USING <;
+}
+expect {
+    b
+    a
+    B
+    B
+    a
+    b
+}
+
+test order-by-using-other-types {
+    CREATE DOMAIN posint AS int CHECK (VALUE > 0);
+    SELECT x FROM (VALUES (1.5), (2), (0.25)) v(x) ORDER BY x USING >;
+    SELECT x FROM (VALUES ('a'::varchar), ('c'), ('b')) v(x) ORDER BY x USING >;
+    SELECT x FROM (VALUES (DATE '2020-01-01'), (DATE '2021-06-01')) v(x) ORDER BY x USING >;
+    SELECT x FROM (VALUES (ARRAY[1, 2]), (ARRAY[3]), (ARRAY[1])) v(x) ORDER BY x USING >;
+    SELECT x FROM (VALUES (2::posint), (5::posint), (1::posint)) v(x) ORDER BY x USING >;
+}
+expect {
+    2
+    1.5
+    0.25
+    c
+    b
+    a
+    2021-06-01
+    2020-01-01
+    {3}
+    {1,2}
+    {1}
+    5
+    2
+    1
+}
+
+@setup rows
+test order-by-using-with-distinct {
+    SELECT DISTINCT x, x IS NULL FROM t ORDER BY x USING >;
+}
+expect {
+    |t
+    3|f
+    2|f
+    1|f
+}
+
+test order-by-using-of-set-operation {
+    SELECT 1 AS x UNION SELECT 3 UNION SELECT 2 ORDER BY x USING >;
+    SELECT 1 AS x UNION SELECT 3 UNION SELECT 2 ORDER BY 1 USING <;
+}
+expect {
+    3
+    2
+    1
+    1
+    2
+    3
+}
+
+@setup rows
+test order-by-using-in-aggregate {
+    SELECT array_agg(x ORDER BY x USING >) FROM t;
+    SELECT array_agg(x ORDER BY x USING > NULLS LAST) FROM t;
+    SELECT string_agg(s, ',' ORDER BY s COLLATE "C" USING <) FROM t;
+    SELECT array_agg(DISTINCT x ORDER BY x USING >) FROM t;
+}
+expect {
+    {NULL,3,2,1}
+    {3,2,1,NULL}
+    B,a,b
+    {NULL,3,2,1}
+}
+
+@setup rows
+test order-by-using-in-subquery {
+    SELECT (SELECT x FROM t ORDER BY x USING > NULLS LAST LIMIT 1);
+}
+expect {
+    3
+}
+
+test order-by-using-qualified-operator {
+    SELECT x FROM (VALUES (1), (3), (2)) v(x) ORDER BY x USING OPERATOR(pg_catalog.>);
+}
+expect {
+    3
+    2
+    1
+}
+
+test order-by-using-operator-that-does-not-order-errors {
+    SELECT x FROM (VALUES (1), (2)) v(x) ORDER BY x USING <=;
+}
+@sqlstate 42809
+expect error {
+    operator <= is not a valid ordering operator
+}
+
+test order-by-using-equality-operator-errors {
+    SELECT x FROM (VALUES (1), (2)) v(x) ORDER BY x USING OPERATOR(pg_catalog.=);
+}
+@sqlstate 42809
+expect error {
+    operator = is not a valid ordering operator
+}
+
+test order-by-using-missing-operator-errors {
+    SELECT x FROM (VALUES (1), (2)) v(x) ORDER BY x USING @>;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer @> integer
+}
+
+test order-by-using-operator-of-other-schema-errors {
+    SELECT x FROM (VALUES (1), (2)) v(x) ORDER BY x USING OPERATOR(public.>);
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer public\.> integer
+}
+
+test order-by-using-operator-that-converts-errors {
+    SELECT n FROM (VALUES ('a'::name), ('b'::name)) v(n) ORDER BY n USING ||;
+}
+@sqlstate 42883
+expect error {
+    operator requires run-time type coercion: name \|\| name
+}
+
+test order-by-using-type-without-order-errors {
+    SELECT p FROM (VALUES (point(1, 2))) v(p) ORDER BY p USING <;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: point < point
+}
+
+# The sort of a key uses the default btree family of its type. text_pattern_ops is another
+# family of text.
+@compat-gap "syntax:order-by-using-other-operator-family"
+test order-by-using-operator-of-other-family {
+    SELECT x FROM (VALUES ('a'), ('B'), ('b')) v(x) ORDER BY x USING ~<~;
+}
+expect {
+    B
+    a
+    b
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ORDER BY \.\.\. USING ~<~, which is not an operator of the default btree operator class of type text, is not supported
+}
+
+@compat-gap "syntax:order-by-using-in-window"
+test order-by-using-in-window {
+    SELECT x, sum(x) OVER (ORDER BY x USING >) FROM (VALUES (1), (2)) v(x);
+}
+expect {
+    2|2
+    1|3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ORDER BY \.\.\. USING operator in a window is not supported
+}

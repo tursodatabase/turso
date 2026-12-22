@@ -5,7 +5,6 @@
 
 @database :memory:
 
-@compat-gap "syntax:order-by-using"
 test order-by-using-builtin-operators {
     CREATE TABLE order_using_values (x int);
     INSERT INTO order_using_values VALUES (1), (NULL), (2);
@@ -24,10 +23,6 @@ expect {
     2
     1
     N
-}
-@sqlstate 0A000
-expect @tursopg error {
-    ORDER BY \.\.\. USING operator is not supported
 }
 
 test cast-text-to-integer-array {
