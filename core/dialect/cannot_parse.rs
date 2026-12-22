@@ -9,8 +9,8 @@ use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
     Dependent, Dialect, DialectChecks, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
-    ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, Visibility,
+    ForeignKeyColumnCountCheck, ForeignKeyOrder, JoinSide, Refusal, ResultAliases,
+    ScalarFuncContext, SqliteCatalog, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -482,6 +482,14 @@ impl DialectChecks for DialectThatCannotParse {
         sequence_uses: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         sequence_uses()
+    }
+
+    fn check_join_using_column(
+        &self,
+        _column: &str,
+        _side_with_name_twice: &dyn Fn() -> Option<JoinSide>,
+    ) -> Result<()> {
+        Ok(())
     }
 
     fn check_names_stored_root_table(

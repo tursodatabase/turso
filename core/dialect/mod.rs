@@ -41,7 +41,7 @@ pub use catalog::{
     NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use checks::{DialectChecks, DroppedRelation, JoinSide, RowCountColumn};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,

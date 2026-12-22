@@ -61,6 +61,17 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
+    /// Checks a JOIN USING or NATURAL JOIN column whose name appears twice on one side.
+    /// - `side_with_name_twice`: finds that side. Call it only if needed.
+    ///
+    /// Example: `(t CROSS JOIN (SELECT 1 AS a) x) JOIN u USING (a)` where `t` has `a`.
+    /// SQLite joins on the first `a`. PostgreSQL fails with 42702.
+    fn check_join_using_column(
+        &self,
+        column: &str,
+        side_with_name_twice: &dyn Fn() -> Option<JoinSide>,
+    ) -> Result<()>;
+
     /// Checks a statement that names `table`.
     /// - `is_stored_root_table`: whether it is a schema table or a root namespace table.
     ///   It looks up the schema, so call it only if needed.
@@ -205,4 +216,11 @@ pub enum RowCountColumn {
     OfQuery,
     /// Only an enclosing query.
     OfEnclosingQuery,
+}
+
+/// A side of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSide {
+    Left,
+    Right,
 }
