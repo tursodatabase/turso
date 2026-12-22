@@ -19,8 +19,8 @@ pub const TRIGGER_TYPE_BEFORE: i32 = 1 << 1;
 pub const TRIGGER_TYPE_INSERT: i32 = 1 << 2;
 pub const TRIGGER_TYPE_DELETE: i32 = 1 << 3;
 pub const TRIGGER_TYPE_UPDATE: i32 = 1 << 4;
-const TRIGGER_TYPE_TRUNCATE: i32 = 1 << 5;
-const TRIGGER_TYPE_INSTEAD: i32 = 1 << 6;
+pub const TRIGGER_TYPE_TRUNCATE: i32 = 1 << 5;
+pub const TRIGGER_TYPE_INSTEAD: i32 = 1 << 6;
 
 /// A name as a statement writes it: the schema, if the statement names one,
 /// and the name.

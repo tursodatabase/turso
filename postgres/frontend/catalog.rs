@@ -2593,15 +2593,19 @@ impl SnapshotRows for PgTablesTable {
 
         for (namespace, name, table) in tables {
             let btree = table.btree().expect("user tables are B-trees");
+            // As pg_class.relhastriggers says it.
+            let has_triggers = crate::classes::class_catalog(&schema)
+                .and_then(|classes| classes.get_by_name(namespace, &name))
+                .is_some_and(|class| class.relhastriggers);
             rows.push(vec![
                 Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
                 Value::Text(btree.name.as_str().to_string().into()),               // tablename
                 Value::build_text(relation_owner_name(conn, &schema, namespace, &name)), // tableowner
-                Value::Null,        // tablespace
-                Value::from_i64(0), // hasindexes
-                Value::from_i64(0), // hasrules
-                Value::from_i64(0), // hastriggers
-                Value::from_i64(0), // rowsecurity
+                Value::Null,                              // tablespace
+                Value::from_i64(0),                       // hasindexes
+                Value::from_i64(0),                       // hasrules
+                Value::from_i64(i64::from(has_triggers)), // hastriggers
+                Value::from_i64(0),                       // rowsecurity
             ]);
         }
 

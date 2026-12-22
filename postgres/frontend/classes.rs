@@ -116,7 +116,7 @@ macro_rules! class_change {
 
 /// The columns of `pg_class` that the load of the schema state reads, in
 /// the order of the row that [`class_from_row`] takes.
-const LOADED_COLUMNS: [&str; 7] = [
+const LOADED_COLUMNS: [&str; 8] = [
     "oid",
     "relname",
     "relnamespace",
@@ -124,6 +124,7 @@ const LOADED_COLUMNS: [&str; 7] = [
     "relowner",
     "relrowsecurity",
     "relacl",
+    "relhastriggers",
 ];
 
 /// Fails for a database that has relations and no stored table of
@@ -202,6 +203,9 @@ pub(crate) struct RelationClass {
     pub(crate) relpolicies: TablePolicies,
     /// The table's triggers of `pg_trigger`.
     pub(crate) reltriggers: TableTriggers,
+    /// Whether the table had a trigger: CREATE TRIGGER sets it, and DROP
+    /// TRIGGER leaves it set.
+    pub(crate) relhastriggers: bool,
 }
 
 /// The class rows of a database, loaded as the engine's opaque dialect
@@ -276,6 +280,7 @@ impl ClassCatalog {
                 relrowsecurity: false,
                 relpolicies: TablePolicies::default(),
                 reltriggers: TableTriggers::default(),
+                relhastriggers: false,
             });
         }
         Ok(catalog)
@@ -557,7 +562,9 @@ impl ClassCatalog {
 
     /// Changes the triggers of the table with the oid `table_oid` with
     /// `change`, which also gets the name of the table. Does nothing when no
-    /// table has the oid.
+    /// table has the oid. A table that has a trigger after the change has
+    /// `relhastriggers` set, as [`emit_set_has_triggers`] sets it in the
+    /// class row.
     pub(crate) fn change_triggers(
         &mut self,
         table_oid: i64,
@@ -566,6 +573,7 @@ impl ClassCatalog {
         if let Some(table) = self.by_oid.get_mut(&table_oid) {
             let table_name = table.engine_name.clone().unwrap_or_default();
             change(&mut table.reltriggers, &table_name);
+            table.relhastriggers |= !table.reltriggers.is_empty();
         }
     }
 
@@ -782,6 +790,11 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         1 => true,
         _ => return Err(corrupt()),
     };
+    let relhastriggers = match integer(7)? {
+        0 => false,
+        1 => true,
+        _ => return Err(corrupt()),
+    };
     let relacl = match &row[6] {
         Value::Null => None,
         Value::Text(text) => Some(
@@ -820,6 +833,7 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         // pg_trigger the triggers.
         relpolicies: TablePolicies::default(),
         reltriggers: TableTriggers::default(),
+        relhastriggers,
     })
 }
 
@@ -3655,6 +3669,23 @@ fn emit_class_row_delete(
     Ok(())
 }
 
+/// Sets `relhastriggers` of the class row of `table`, as PostgreSQL does at
+/// CREATE TRIGGER.
+pub(crate) fn emit_set_has_triggers(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    table: &RelationClass,
+) -> turso_core::Result<()> {
+    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgClass>())?;
+    emit_class_row_update(
+        program,
+        &writer,
+        table,
+        vec![class_change!(relhastriggers: true)],
+    );
+    Ok(())
+}
+
 /// Gives the columns of `changes` of the class row of `class` their new
 /// values.
 fn emit_class_row_update(
@@ -3864,6 +3895,7 @@ impl ClassCreated {
             relrowsecurity: false,
             relpolicies: TablePolicies::default(),
             reltriggers: TableTriggers::default(),
+            relhastriggers: false,
         });
         Ok(())
     }

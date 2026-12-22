@@ -43,6 +43,7 @@ use crate::error::{not_supported, sqlstate_error};
 use crate::function_catalog::Function;
 use crate::functions::encode::{hex_decode, hex_encode};
 use crate::functions::lsyscache::TRIGGEROID;
+use crate::functions::session::TriggerRow;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 use crate::sql_functions::SqlFunction;
@@ -69,6 +70,8 @@ pub(crate) struct PgTriggerData {
     pub(crate) oid: i64,
     /// `tgfoid`: the trigger function.
     function_oid: i64,
+    /// `tgargs`: the arguments that the trigger gives the function.
+    arguments: Vec<String>,
 }
 
 impl PgTriggerData {
@@ -99,6 +102,10 @@ impl TableTriggers {
             let data = PgTriggerData::of(trigger).expect("a trigger of pg_trigger has its data");
             (trigger, data)
         })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// The trigger named `name`, with its data. A name is unique on a table.
@@ -182,12 +189,13 @@ pub(crate) fn trigger_from_row(
     .into_iter()
     .find(|event| trigger_type(event) == *tgtype)
     .ok_or_else(corrupt)?;
-    parse_arguments(arguments.as_str())
+    let arguments = parse_arguments(arguments.as_str())
         .filter(|arguments| i64::try_from(arguments.len()).ok() == Some(*count))
         .ok_or_else(corrupt)?;
     let data = PgTriggerData {
         oid: *oid,
         function_oid: *function_oid,
+        arguments,
     };
     Ok((*table_oid, name.as_str().to_string(), event, data))
 }
@@ -506,6 +514,12 @@ pub(crate) fn emit_create(
         });
     }
     writer.insert(program, &row);
+    // PostgreSQL sets relhastriggers of the table at CREATE TRIGGER, and
+    // DROP TRIGGER leaves it set. A table that had a trigger has it set
+    // already.
+    if !class.relhastriggers {
+        crate::classes::emit_set_has_triggers(program, ctx.schema, class)?;
+    }
     let trigger = ObjectAddress::trigger(Oid::Register(row.rowid));
     depends::emit_dependencies(
         program,
@@ -530,6 +544,7 @@ pub(crate) fn emit_create(
             name: create.name.clone(),
             event: create.event.clone(),
             function_oid,
+            arguments: create.arguments.to_vec(),
         },
         vec![row.rowid],
     );
@@ -650,6 +665,20 @@ pub(crate) fn trigger_by_oid(
     })
 }
 
+/// The row of pg_trigger of the trigger with the oid `oid` in `classes`, as
+/// `pg_get_triggerdef` reads it.
+pub(crate) fn trigger_row(classes: &ClassCatalog, oid: i64) -> Option<TriggerRow> {
+    let (class, trigger, data) = trigger_by_oid(classes, oid)?;
+    let oid = |oid: i64| u32::try_from(oid).expect("an oid has 32 bits");
+    Some(TriggerRow {
+        tgname: trigger.name.clone(),
+        tgrelid: oid(class.oid),
+        tgfoid: oid(data.function_oid),
+        tgtype: i16::try_from(trigger_type(&trigger.event)).expect("tgtype has 16 bits"),
+        tgargs: data.arguments.clone(),
+    })
+}
+
 /// Each trigger of `pg_trigger` in `schema`, with its table and its data.
 fn stored_triggers(
     schema: &Schema,
@@ -673,6 +702,7 @@ struct TriggerCreated {
     name: String,
     event: ast::TriggerEvent,
     function_oid: i64,
+    arguments: Vec<String>,
 }
 
 impl CatalogApply for TriggerCreated {
@@ -685,6 +715,7 @@ impl CatalogApply for TriggerCreated {
         let data = PgTriggerData {
             oid: *oid,
             function_oid: self.function_oid,
+            arguments: self.arguments.clone(),
         };
         change_schema_state(schema, |state| {
             let classes = Arc::make_mut(&mut state.classes);
@@ -742,6 +773,7 @@ mod tests {
         assert_eq!(event, ast::TriggerEvent::Update);
         assert_eq!(data.oid, 16390);
         assert_eq!(data.function_oid, 16385);
+        assert_eq!(data.arguments, arguments);
     }
 
     #[test]
