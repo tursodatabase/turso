@@ -689,7 +689,8 @@ pub enum Expr {
         /// and the reason they are not included in the [SubqueryType] enum is so that
         /// we don't have to clone this Box.
         lhs: Option<Box<Expr>>,
-        /// Whether the IN subquery is a NOT IN subquery.
+        /// The result when the IN subquery has no row: true for NOT IN and for
+        /// `x op ALL (subquery)`. A row that decides the result gives the opposite value.
         not_in: bool,
         /// The type of subquery.
         query_type: SubqueryType,
@@ -852,6 +853,8 @@ pub enum SubqueryType {
     Array { result_reg: usize },
     /// IN subquery; result is stored in an ephemeral index.
     /// Example: `x <NOT> IN (SELECT ...)`
+    /// A typed `x op ANY (subquery)` is an IN whose tests use `op`. `x op ALL (subquery)` is one
+    /// with `all_rows`.
     In {
         cursor_id: usize,
         /// Affinity string used by the IN operator probe and ephemeral materialization.
@@ -864,6 +867,9 @@ pub enum SubqueryType {
         /// a search of the ephemeral index cannot run the operator. No other index is searched
         /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
         scan: bool,
+        /// The comparison is `x op ALL (subquery)`: the test of each row must be true, so a row
+        /// whose test is false decides the result, not a row whose test is true.
+        all_rows: bool,
     },
 }
 

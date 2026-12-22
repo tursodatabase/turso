@@ -68,11 +68,12 @@ pub struct ValueType {
     pub collation: CollationId,
 }
 
-/// How `left IN (subquery)` compares its left side with one column of the subquery.
+/// How `left IN (subquery)` or `left op ANY (subquery)`, or ALL, compares its left side with one
+/// column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InSubqueryColumnTest {
-    /// The `=` operator.
+    /// The operator `op`. It is `=` for IN.
     pub operator: OperatorId,
     /// The function of `operator`.
     pub function: FunctionId,

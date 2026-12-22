@@ -112,6 +112,7 @@ impl ParseState<'_> {
                     affinity_str,
                     tests: _tests,
                     scan,
+                    all_rows,
                 } = query_type
                 else {
                     unreachable!("only an IN subquery has a left side");
@@ -126,6 +127,7 @@ impl ParseState<'_> {
                         affinity_str,
                         tests,
                         scan,
+                        all_rows,
                     },
                 })
             }

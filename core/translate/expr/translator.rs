@@ -378,6 +378,7 @@ fn translate_subquery_result_expr(
             cursor_id,
             tests,
             scan: true,
+            all_rows,
             affinity_str: _,
         } => typed::emit_in_subquery_scan(
             program,
@@ -385,7 +386,7 @@ fn translate_subquery_result_expr(
             resolver,
             lhs.as_deref().expect("an IN subquery has a left side"),
             *not_in,
-            (*cursor_id, tests),
+            (*cursor_id, tests, *all_rows),
             target_register,
         ),
         SubqueryType::In {
@@ -393,6 +394,7 @@ fn translate_subquery_result_expr(
             affinity_str,
             tests,
             scan: false,
+            all_rows: _,
         } => {
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();

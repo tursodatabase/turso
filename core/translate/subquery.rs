@@ -423,12 +423,17 @@ fn plan_subquery_result(
     }
     if let Some(index) = bound.iter().position(|s| s.internal_id == *subquery_id) {
         let mut subquery = bound.remove(index);
-        // The typer wrote the IN comparison into the node after name binding listed the subquery.
-        if let (SubqueryType::In { tests, .. }, SubqueryType::In { tests: bound, .. }) =
-            (&mut *query_type, &mut subquery.query_type)
-        {
-            *bound = std::mem::take(tests);
-        }
+        turso_assert!(
+            std::mem::discriminant(query_type) == std::mem::discriminant(&subquery.query_type)
+                || matches!(
+                    (&subquery.query_type, &*query_type),
+                    (SubqueryType::RowValue { .. }, SubqueryType::In { .. })
+                ),
+            "the typer changes the kind of a subquery only from a row value to an IN"
+        );
+        // Name binding lists the subquery before the typer changes the node: the typer writes the
+        // tests of an IN, and makes the row value of `x < ANY (SELECT ..)` an IN.
+        subquery.query_type = query_type.clone();
         plan_bound_subquery(
             program,
             &mut subquery,
@@ -528,12 +533,16 @@ fn plan_bound_subquery(
         }
         SubqueryType::RowValue { .. } => finish_row_value_subquery_plan(program, plan, resolver)?,
         SubqueryType::Array { .. } => finish_array_subquery_plan(program, plan, resolver)?,
-        SubqueryType::In { ref mut tests, .. } => finish_in_subquery_plan(
+        SubqueryType::In {
+            ref mut tests,
+            all_rows,
+            ..
+        } => finish_in_subquery_plan(
             program,
             plan,
             subquery.internal_id,
             lhs.expect("an IN subquery has a left side"),
-            std::mem::take(tests),
+            (std::mem::take(tests), all_rows),
             referenced_tables,
             resolver,
         )?,
@@ -754,12 +763,13 @@ fn finish_array_subquery_plan(
 /// Gives a planned IN subquery the ephemeral index that its rows go into.
 /// Before that, a typed dialect checks the comparison.
 /// - `tests`: the comparison for each column. Empty without a typer.
+/// - `all_rows`: see [SubqueryType::In].
 fn finish_in_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     subquery_id: TableInternalId,
     lhs: &mut ast::Expr,
-    tests: Vec<ast::InSubqueryColumnTest>,
+    (tests, all_rows): (Vec<ast::InSubqueryColumnTest>, bool),
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
@@ -771,12 +781,12 @@ fn finish_in_subquery_plan(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            Some(typed_in_subquery_collations(
-                lhs,
-                referenced_tables,
-                &tests,
-                resolver,
-            )?)
+            // A search of the ephemeral index finds the rows whose tests are true.
+            Some(if all_rows {
+                None
+            } else {
+                typed_in_subquery_collations(lhs, referenced_tables, &tests, resolver)?
+            })
         }
         None => {
             resolver
@@ -880,6 +890,7 @@ fn finish_in_subquery_plan(
         affinity_str: in_affinity_str,
         tests,
         scan: matches!(typed_key_collations, Some(None)),
+        all_rows,
     })
 }
 

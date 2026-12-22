@@ -1773,6 +1773,7 @@ fn in_subquery(left: Expr) -> Expr {
             affinity_str: Arc::new(String::new()),
             tests: Vec::new(),
             scan: false,
+            all_rows: false,
         },
     }
 }
