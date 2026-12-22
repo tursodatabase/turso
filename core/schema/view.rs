@@ -645,6 +645,32 @@ pub(crate) fn select_table_column_names(
 }
 
 /// Whether RENAME COLUMN of the column `old_column` of a table for which
+/// `is_target` is true gives the column of `select_table` that has the name
+/// `old_column` a new name, see [takes_renamed_column_name].
+pub(crate) fn select_table_takes_renamed_column(
+    namespace: NamespaceId,
+    select_table: &ast::SelectTable,
+    schema: &Schema,
+    ctes: &HashMap<String, ViewColumnSchema>,
+    old_column: &str,
+    is_target: &dyn Fn(&ViewTable) -> bool,
+) -> Result<bool> {
+    let mut tables = Vec::new();
+    let source = view_source_from_select_table(namespace, select_table, schema, ctes, &mut tables)?;
+    let rules = schema.ident_rules();
+    match source
+        .columns
+        .iter()
+        .find(|column| same(rules, &column.column.name, old_column))
+    {
+        Some(column) => Ok(takes_renamed_column_name(
+            schema, namespace, &tables, column, old_column, is_target,
+        )),
+        None => Ok(false),
+    }
+}
+
+/// Whether RENAME COLUMN of the column `old_column` of a table for which
 /// `is_target` is true gives `column` a new name. `column` is a column of a
 /// [ViewColumnSchema] with the tables `tables`, whose names are looked up in
 /// `namespace`. A column takes the new name when it has the name of the
