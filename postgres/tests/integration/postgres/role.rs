@@ -679,12 +679,12 @@ fn storage_stats_and_checkpoint_setting_work_after_set_role() {
     conn.execute("INSERT INTO t VALUES (repeat('a', 10000))")
         .unwrap();
     let after_insert = storage_stats(&db, &conn);
-    assert_eq!(after_insert.logical_log_bytes, file_size(&log_path));
+    assert_eq!(after_insert.logical_log_bytes(), file_size(&log_path));
     let mut stmt = superuser.query("SELECT length(x) FROM t").unwrap().unwrap();
     assert_eq!(stmt.run_collect_rows().unwrap()[0][0].to_string(), "10000");
     // The row is only in the logical log until it is checkpointed.
     assert!(
-        after_insert.logical_log_bytes >= before.logical_log_bytes + 10000,
+        after_insert.logical_log_bytes() >= before.logical_log_bytes() + 10000,
         "{before:?} {after_insert:?}"
     );
     superuser
@@ -693,21 +693,21 @@ fn storage_stats_and_checkpoint_setting_work_after_set_role() {
         .unwrap();
     let after_checkpoint = storage_stats(&db, &conn);
 
-    assert_eq!(after_checkpoint.logical_log_bytes, file_size(&log_path));
+    assert_eq!(after_checkpoint.logical_log_bytes(), file_size(&log_path));
     assert_eq!(
-        after_checkpoint.page_size as i64,
+        after_checkpoint.page_size() as i64,
         pragma(&superuser, "page_size")
     );
     assert_eq!(
-        after_checkpoint.page_count as i64,
+        after_checkpoint.page_count() as i64,
         pragma(&superuser, "page_count")
     );
     assert_eq!(
-        after_checkpoint.freelist_count as i64,
+        after_checkpoint.freelist_count() as i64,
         pragma(&superuser, "freelist_count")
     );
     assert!(
-        after_checkpoint.page_count > after_insert.page_count,
+        after_checkpoint.page_count() > after_insert.page_count(),
         "{after_insert:?} {after_checkpoint:?}"
     );
     for sql in [

@@ -327,19 +327,37 @@ impl Drop for ExplicitCheckpointGuard {
 /// [`Connection::storage_stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageStats {
+    page_size: u32,
+    page_count: u32,
+    freelist_count: u32,
+    logical_log_bytes: u64,
+}
+
+impl StorageStats {
     /// The page size in bytes, as `PRAGMA page_size` returns it.
-    pub page_size: u32,
+    pub fn page_size(&self) -> u32 {
+        self.page_size
+    }
+
     /// The pages in the database, as `PRAGMA page_count` returns it. Under
     /// MVCC this counts the pages as of the last checkpoint of the logical
     /// log: rows committed since then are only in the log.
-    pub page_count: u32,
+    pub fn page_count(&self) -> u32 {
+        self.page_count
+    }
+
     /// The unused pages, as `PRAGMA freelist_count` returns it. Under MVCC,
     /// as of the last checkpoint, like `page_count`.
-    pub freelist_count: u32,
+    pub fn freelist_count(&self) -> u32 {
+        self.freelist_count
+    }
+
     /// The bytes written to the MVCC logical log since its last checkpoint,
     /// which holds every change committed since then, deleted and replaced
     /// rows included. 0 without MVCC.
-    pub logical_log_bytes: u64,
+    pub fn logical_log_bytes(&self) -> u64 {
+        self.logical_log_bytes
+    }
 }
 
 /// A read of [`StorageStats`], started by [`Connection::storage_stats`].

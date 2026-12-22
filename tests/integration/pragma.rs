@@ -505,11 +505,11 @@ fn test_storage_stats_returns_io_and_matches_pragmas() -> anyhow::Result<()> {
     let pragma = |name: &str| -> anyhow::Result<i64> {
         Ok(conn.pragma_query(name)?[0][0].as_int().unwrap())
     };
-    assert_eq!(stats.page_size as i64, pragma("page_size")?);
-    assert_eq!(stats.page_count as i64, pragma("page_count")?);
-    assert_eq!(stats.freelist_count as i64, pragma("freelist_count")?);
-    assert!(stats.freelist_count > 0, "{stats:?}");
-    assert_eq!(stats.logical_log_bytes, 0);
+    assert_eq!(stats.page_size() as i64, pragma("page_size")?);
+    assert_eq!(stats.page_count() as i64, pragma("page_count")?);
+    assert_eq!(stats.freelist_count() as i64, pragma("freelist_count")?);
+    assert!(stats.freelist_count() > 0, "{stats:?}");
+    assert_eq!(stats.logical_log_bytes(), 0);
     // The read ended its read transaction, so the connection can write.
     conn.execute("INSERT INTO t1 VALUES (1)")?;
     Ok(())
