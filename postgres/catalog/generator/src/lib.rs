@@ -55,9 +55,10 @@
 //! built-in rows gets an empty table. A catalog gets a lookup by oid when
 //! a unique index of the file is on its first column alone.
 //!
-//! The structs of `pg_type` and `pg_attribute` have a type parameter for
-//! their texts, so that the frontend makes the rows that statements store
-//! as `PgType<String>` and `PgAttribute<String>`. Their
+//! The structs of `pg_type`, `pg_attribute` and `pg_class` have a type
+//! parameter for their texts, so that the frontend makes the rows that
+//! statements store as `PgType<String>`, `PgAttribute<String>` and
+//! `PgClass<String>`. Their
 //! `write_values` writes such a row in the form of the built-in rows, and
 //! `from_values` of `pg_type` reads it back from these values.
 //!
