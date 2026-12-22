@@ -4757,6 +4757,16 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
+/// The rows of the dialect's state tables ([crate::dialect::Dialect::schema_state_tables])
+/// that [MvStore::build_schema_from_rows] builds the dialect state from.
+enum DialectStateRows<'a> {
+    /// The rows that one transaction of the logical log changes. The connection's dialect
+    /// state has the rows of the file and of earlier transactions.
+    Changes(&'a [crate::dialect::SchemaStateRow]),
+    /// All rows at a snapshot.
+    All(&'a [crate::dialect::SchemaStateRow]),
+}
+
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
@@ -10165,7 +10175,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         schema_rows_after
                             .iter()
                             .map(|(rowid, record)| (*rowid, record.get_payload())),
-                        &state_rows,
+                        DialectStateRows::Changes(&state_rows),
                         self.global_schema_cookie().unwrap_or(cookie),
                         &ctx.preserved_table_valued_functions,
                     )?,
@@ -10606,27 +10616,41 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Build a `Schema` from `sqlite_schema` records, given as (rowid, record).
-    /// The dialect state is the connection's, changed by `state_rows`.
+    /// The dialect state comes from `state_rows`.
     fn build_schema_from_rows<'r>(
         &self,
         connection: &Arc<Connection>,
         schema_rows: impl IntoIterator<Item = (i64, &'r [u8])>,
-        state_rows: &[crate::dialect::SchemaStateRow],
+        state_rows: DialectStateRows<'_>,
         schema_cookie: u32,
         preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<Arc<Schema>> {
         let mut fresh = connection.db.new_schema()?;
         fresh.schema_version = schema_cookie;
         Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
-        // The connection's dialect state has the rows of the file and of earlier frames.
-        // `state_rows` are the changes of this frame. Both come before the tables.
-        fresh
-            .dialect_schema
-            .clone_from(&connection.schema.read().dialect_schema);
-        if !state_rows.is_empty() {
-            connection
-                .dialect()
-                .apply_schema_state_rows(&mut fresh, state_rows)?;
+        // The dialect state comes before the tables, because a table can have a column of
+        // a type that only the dialect state has.
+        let dialect = connection.dialect();
+        match state_rows {
+            DialectStateRows::Changes(rows) => {
+                fresh
+                    .dialect_schema
+                    .clone_from(&connection.schema.read().dialect_schema);
+                if !rows.is_empty() {
+                    dialect.apply_schema_state_rows(&mut fresh, rows)?;
+                }
+            }
+            // A dialect without state tables has no state that rows give.
+            DialectStateRows::All(rows) if dialect.schema_state_tables().is_empty() => {
+                turso_assert!(
+                    rows.is_empty(),
+                    "a dialect without state tables has no state rows"
+                );
+                fresh
+                    .dialect_schema
+                    .clone_from(&connection.schema.read().dialect_schema);
+            }
+            DialectStateRows::All(rows) => dialect.apply_schema_state_rows(&mut fresh, rows)?,
         }
         let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
         let syms = connection.syms.read();

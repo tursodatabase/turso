@@ -16,6 +16,7 @@ mod gaps;
 mod hash_join;
 mod index_text;
 mod index_use;
+mod mvcc_passive_checkpoint;
 mod mvcc_recovery;
 mod namespace;
 mod nested_expressions;
