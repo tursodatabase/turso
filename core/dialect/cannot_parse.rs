@@ -171,6 +171,13 @@ impl Dialect for DialectThatCannotParse {
         Ok(())
     }
 
+    fn schema_state_of_state_tables(
+        &self,
+        _schema: &Schema,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }

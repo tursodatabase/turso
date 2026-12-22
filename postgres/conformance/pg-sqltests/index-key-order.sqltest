@@ -582,3 +582,145 @@ expect {
     2
     2
 }
+
+# An index on an expression has the order of the type of the expression.
+test numeric-expression-index-searches-orders-and-changes-rows {
+    CREATE TABLE t (id int, n numeric);
+    INSERT INTO t VALUES (1, 1.4), (2, 10.2), (3, 2.6), (4, 'NaN');
+    CREATE INDEX t_n ON t (round(n));
+    INSERT INTO t VALUES (5, -3.5), (6, NULL), (7, 100);
+    SELECT id FROM t WHERE round(n) = 3.00;
+    SELECT id FROM t WHERE round(n) > 1.0 ORDER BY round(n);
+    SELECT id FROM t ORDER BY round(n) DESC;
+    UPDATE t SET n = 3.1 WHERE id = 1;
+    DELETE FROM t WHERE id = 3;
+    SELECT id FROM t WHERE round(n) = 3;
+}
+expect {
+    3
+    3
+    2
+    7
+    4
+    6
+    4
+    7
+    2
+    3
+    1
+    5
+    1
+}
+
+test float8-expression-index-searches-orders-and-changes-rows {
+    CREATE TABLE t (id int, n float8);
+    INSERT INTO t VALUES (1, 1.4), (2, 10.2), (3, 2.6), (4, 'NaN'), (5, -3.5), (6, NULL), (7, '-0');
+    CREATE INDEX t_n ON t (round(n));
+    SELECT id FROM t WHERE round(n) = 0;
+    SELECT id FROM t WHERE round(n) >= 3 ORDER BY round(n);
+    UPDATE t SET n = 3.1 WHERE id = 1;
+    DELETE FROM t WHERE id = 3;
+    SELECT id FROM t WHERE round(n) = 3;
+}
+expect {
+    7
+    3
+    2
+    4
+    1
+}
+
+test jsonb-expression-index-searches-and-orders {
+    CREATE TABLE t (id int, j jsonb);
+    CREATE INDEX t_j ON t ((j - 'name'));
+    INSERT INTO t VALUES (1, '{"a": 10, "name": "x"}'), (2, '{"a": 9, "name": "y"}'), (3, '[]'), (4, '{"a": 10.0}');
+    SELECT id FROM t WHERE j - 'name' = '{"a": 10}' ORDER BY id;
+    SELECT id FROM t WHERE j - 'name' > '[]' ORDER BY j - 'name', id;
+    DELETE FROM t WHERE id = 4;
+    SELECT id FROM t WHERE j - 'name' = '{"a": 10}';
+}
+expect {
+    1
+    4
+    2
+    1
+    4
+    1
+}
+
+test enum-expression-index-orders-by-the-place-of-the-label {
+    CREATE TYPE size AS ENUM ('small', 'medium', 'large');
+    CREATE TABLE t (id int, a size[]);
+    CREATE INDEX t_a ON t ((a[1]));
+    INSERT INTO t VALUES (1, '{large}'), (2, '{medium}'), (3, '{small}');
+    SELECT id FROM t WHERE a[1] > 'small' ORDER BY a[1];
+}
+expect {
+    2
+    1
+}
+
+test expression-index-with-other-keys-and-a-where-clause {
+    CREATE TABLE t (id int, n numeric, s text);
+    CREATE INDEX t_n ON t (s, round(n) DESC, string_to_array(s, ',')) WHERE id > 1;
+    INSERT INTO t VALUES (1, 9, 'a'), (2, 9.2, 'a'), (3, 10, 'a'), (4, 8, 'b');
+    SELECT id FROM t WHERE id > 1 AND s = 'a' AND round(n) >= 9.0 ORDER BY round(n) DESC;
+}
+expect {
+    3
+    2
+}
+
+test unique-numeric-expression-index-refuses-an-equal-value-of-another-scale {
+    CREATE TABLE t (n numeric);
+    CREATE UNIQUE INDEX t_n ON t ((n * 2));
+    INSERT INTO t VALUES (1.0);
+    INSERT INTO t VALUES (1.00);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_n"
+}
+
+test unique-jsonb-expression-index-refuses-rows-that-exist {
+    CREATE TABLE t (j jsonb);
+    INSERT INTO t VALUES ('{"a": 1, "name": "x"}'), ('{"a": 1.0, "name": "y"}');
+    CREATE UNIQUE INDEX t_j ON t ((j - 'name'));
+}
+@sqlstate 23505
+expect error {
+    could not create unique index "t_j"
+}
+
+test expression-index-after-the-columns-change {
+    CREATE TABLE t (id int, n numeric);
+    CREATE INDEX t_n ON t (round(n));
+    INSERT INTO t VALUES (1, 2), (2, 10);
+    ALTER TABLE t RENAME COLUMN n TO m;
+    ALTER TABLE t ADD COLUMN k int;
+    INSERT INTO t VALUES (3, 3, 0);
+    ALTER TABLE t DROP COLUMN k;
+    SELECT id FROM t WHERE round(m) > 2 ORDER BY round(m);
+}
+expect {
+    3
+    2
+}
+
+# The replay of the log reads the index before it reads the functions of users, so it does not
+# know the order of this key.
+@compat-gap "syntax:index-key-order"
+test numeric-expression-index-that-calls-a-function-of-a-user {
+    CREATE FUNCTION twice(numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2';
+    CREATE TABLE t (id int, n numeric);
+    CREATE INDEX t_n ON t (twice(n));
+    INSERT INTO t VALUES (1, 2);
+    SELECT id FROM t WHERE twice(n) = 4;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}

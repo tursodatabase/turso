@@ -15,8 +15,8 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema, Table};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
-    MAIN_DB_ID,
+    CatalogApply, CmdContext, CollationSeq, Connection, Insn, LimboError, Numeric, ProgramBuilder,
+    Value, MAIN_DB_ID,
 };
 use turso_pg_catalog::errcodes::{
     ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
@@ -1800,11 +1800,10 @@ fn check_no_index_key_of_enum(
                 continue;
             };
             for index in schema.get_indices(namespace, btree.name.as_str()) {
-                let key_of_enum = index.columns.iter().find(|key| {
-                    key.expression().is_none()
-                        && btree.columns()[key.pos_in_table]
-                            .value_type()
-                            .is_some_and(|ty| compared_type(ty.ty.id.0) == stored.oid)
+                // The collation has the type of the key, also for an expression.
+                let key_of_enum = index.columns.iter().find(|key| match &key.collation {
+                    CollationSeq::Dialect(order) => compared_type(order.ty.ty.id.0) == stored.oid,
+                    CollationSeq::Text(_) => false,
                 });
                 if let Some(key) = key_of_enum {
                     let type_name = format_type(ctx.connection, state, stored.oid)?;
@@ -1820,7 +1819,12 @@ fn check_no_index_key_of_enum(
                             )
                         },
                         Some(format!(
-                            "Column \"{}\" of table \"{}\" is a key of index \"{}\".",
+                            "{} \"{}\" of table \"{}\" is a key of index \"{}\".",
+                            if key.expression().is_some() {
+                                "Expression"
+                            } else {
+                                "Column"
+                            },
                             key.name,
                             btree.name.as_str(),
                             index.name.as_str()

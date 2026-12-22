@@ -227,6 +227,76 @@ const ENUM_INDEX_ERRORS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Indexes on expressions and on arrays in the file, more rows in the log.
+#[test]
+fn recovery_reads_an_index_on_an_expression_of_the_file() {
+    let (file, log) = EXPRESSION_INDEX_STATEMENTS.split_at(8);
+    check_reopen(file, log, EXPRESSION_INDEX_QUERIES, EXPRESSION_INDEX_ERRORS);
+}
+
+/// As above, with everything only in the log.
+#[test]
+fn recovery_reads_an_index_on_an_expression_of_the_log() {
+    check_reopen(
+        &[],
+        EXPRESSION_INDEX_STATEMENTS,
+        EXPRESSION_INDEX_QUERIES,
+        EXPRESSION_INDEX_ERRORS,
+    );
+}
+
+const EXPRESSION_INDEX_STATEMENTS: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE TABLE t (id int, n numeric, j jsonb, m mood[], a text[])",
+    "CREATE UNIQUE INDEX t_n ON t ((n * 2))",
+    "CREATE INDEX t_j ON t ((j - 'name'))",
+    "CREATE INDEX t_m ON t ((m[1]))",
+    "CREATE INDEX t_a ON t (a)",
+    "INSERT INTO t VALUES (1, 10, '{\"a\": 10}', '{happy}', '{b}')",
+    "INSERT INTO t VALUES (2, 9, '{\"a\": 9}', '{ok}', '{a,c}')",
+    // The rows of the log.
+    "INSERT INTO t VALUES (3, -3, '{\"a\": 100}', '{sad}', '{a}')",
+    "INSERT INTO t VALUES (4, 'NaN', '{\"a\": 10.0}', '{ok}', '{}')",
+    "INSERT INTO t VALUES (5, 100, '[]', NULL, NULL)",
+    "UPDATE t SET n = 9.5 WHERE id = 2",
+    "DELETE FROM t WHERE id = 5",
+];
+
+const EXPRESSION_INDEX_QUERIES: &[(&str, &str)] = &[
+    ("SELECT id FROM t WHERE n * 2 = 20.00", "1"),
+    ("SELECT id FROM t WHERE n * 2 = 18", ""),
+    (
+        "SELECT id FROM t WHERE n * 2 > -100 ORDER BY n * 2",
+        "3 ; 2 ; 1 ; 4",
+    ),
+    (
+        "SELECT id FROM t WHERE j - 'name' = '{\"a\": 10.00}' ORDER BY id",
+        "1 ; 4",
+    ),
+    (
+        "SELECT id FROM t WHERE j - 'name' > '{\"a\": 9}' ORDER BY j - 'name', id",
+        "1 ; 4 ; 3",
+    ),
+    (
+        "SELECT id FROM t WHERE m[1] > 'sad' ORDER BY m[1], id",
+        "2 ; 4 ; 1",
+    ),
+    ("SELECT id FROM t WHERE a > '{}' ORDER BY a", "3 ; 2 ; 1"),
+];
+
+const EXPRESSION_INDEX_ERRORS: &[(&str, &str, &str)] = &[
+    (
+        "INSERT INTO t (n) VALUES (10.0)",
+        "23505",
+        "duplicate key value violates unique constraint \"t_n\"",
+    ),
+    (
+        "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+        "0A000",
+        "ALTER TYPE ... ADD VALUE of a label that is not the last label of mood, which is the type of a key of an index, is not supported",
+    ),
+];
+
 /// DROP SCHEMA of a built-in schema writes a tombstone, and CREATE SCHEMA makes a new row.
 #[test]
 fn recovery_reads_a_table_of_a_public_schema_that_the_log_makes_again() {

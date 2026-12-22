@@ -14,7 +14,7 @@ use crate::translate::{
     catalog::CatalogContext,
     collate::{CollationSeq, TextCollation},
     emitter::Resolver,
-    expr::emit_typed_constraint_values_output,
+    expr::emit_typed_index_key_output,
     expr::{
         bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
         translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
@@ -31,6 +31,7 @@ use crate::{bail_parse_error, LimboError, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
     schema::{
         BTreeTable, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType, SchemaObjectType,
+        StoredBindFailure,
     },
     storage::pager::CreateBTreeFlags,
     util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
@@ -265,7 +266,7 @@ pub(super) fn translate_create_index(
     for (expr, kind) in predicate.chain(terms) {
         crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
     }
-    let columns = resolver.with_schema(database_id, |schema| {
+    let mut columns = resolver.with_schema(database_id, |schema| {
         resolve_sorted_columns_with_catalog(
             &tbl,
             &columns,
@@ -275,15 +276,30 @@ pub(super) fn translate_create_index(
         )
     })?;
 
+    let bound = BoundIndexExpressions {
+        keys: columns
+            .iter()
+            .map(|c| {
+                c.expression()
+                    .map(|expr| bind(expr, SelfReference::IndexExpression))
+                    .transpose()
+            })
+            .try_collect::<crate::Result<_>>()??,
+        where_clause: bound_where_clause,
+    };
+
     // Refuse a key that the index cannot order.
-    for (position, col) in columns.iter().enumerate() {
-        check_typed_index_key(col, bound_terms.get(position), &tbl, resolver)?;
-        // A table column, including a virtual generated column. `col.expr` also
+    for (col, bound_key) in columns.iter_mut().zip(&bound.keys) {
+        // None for a table column, including a virtual generated column. `col.expr` also
         // holds a virtual generated column's expression, so it cannot tell.
-        if col.expression().is_none() {
-            if let Some(column) = tbl.columns().get(col.pos_in_table) {
-                check_index_key_column_type(column, resolver, program.is_mvcc_enabled())?;
+        if let Some(bound_key) = bound_key {
+            if let Some(order) = expression_key_order(bound_key, &tbl, resolver)? {
+                check_replay_knows_key_order(col, &order, &table, namespace, resolver)?;
+                check_index_key_order(&order, program.is_mvcc_enabled())?;
+                col.collation = order;
             }
+        } else if let Some(column) = tbl.columns().get(col.pos_in_table) {
+            check_index_key_column_type(column, resolver, program.is_mvcc_enabled())?;
         }
     }
 
@@ -314,17 +330,6 @@ pub(super) fn translate_create_index(
             )?);
         }
     }
-    let bound = BoundIndexExpressions {
-        keys: columns
-            .iter()
-            .map(|c| {
-                c.expression()
-                    .map(|expr| bind(expr, SelfReference::IndexExpression))
-                    .transpose()
-            })
-            .try_collect::<crate::Result<_>>()??,
-        where_clause: bound_where_clause,
-    };
     let idx = Arc::new(Index {
         // The name as the statement wrote it, as in SQLite.
         name: Ident::with_rules(
@@ -421,34 +426,56 @@ pub(super) fn translate_create_index(
     Ok(())
 }
 
-/// Fails when the expression key `key` of an index on `table` does not sort by its stored value
-/// in the typed dialect. `bound` is the bound key expression.
-// FIXME(pg-opfamily): an expression key is in stored-value order. PostgreSQL orders it with
-// its type's default btree comparison function. The index would need to keep the type.
-pub(crate) fn check_typed_index_key(
-    key: &IndexColumn,
-    bound: Option<&Expr>,
+/// The order of an index key on `table` with the bound expression `bound`: that of its type's
+/// default btree comparison function. None in SQLite, where the COLLATE of the key decides.
+pub(crate) fn expression_key_order(
+    bound: &Expr,
     table: &BTreeTable,
     resolver: &Resolver,
+) -> crate::Result<Option<CollationSeq>> {
+    let context = crate::translate::expr_context::ExprContext::over_schema_table(table, resolver);
+    context
+        .dialect_type(bound)?
+        .map(|ty| {
+            crate::translate::collate::dialect_key_collation(
+                resolver.catalog.typer(),
+                ty,
+                crate::dialect::KeyRequirement::Order,
+            )
+        })
+        .transpose()
+}
+
+/// Fails when a replay of the MVCC log would not find `order` for the new expression key `key`
+/// on `table`, for a dialect whose last load step binds expressions. The replay runs before that
+/// step, and a replay with another order would lose rows. Example: a key that calls an SQL
+/// function of a user.
+// FIXME(pg-schema-load): goes away when a load has the whole dialect state before the replay.
+fn check_replay_knows_key_order(
+    key: &IndexColumn,
+    order: &CollationSeq,
+    table: &Table,
+    namespace: NamespaceRef,
+    resolver: &Resolver,
 ) -> crate::Result<()> {
-    if key.expression().is_none() {
-        // check_index_key_column_type checks the column's type.
+    let dialect = &resolver.catalog.dialect;
+    let replay_binds_later = StoredBindFailure::of_load(dialect.as_ref()).is_none();
+    // The replay uses the order of the stored values for a key that it cannot bind.
+    if !replay_binds_later || !matches!(order, CollationSeq::Dialect(_)) {
         return Ok(());
     }
-    // An internal statement, such as a schema copy, binds no key. The schema checks it on read.
-    let Some(bound) = bound else {
-        return Ok(());
-    };
-    let context = crate::translate::expr_context::ExprContext::over_schema_table(table, resolver);
-    // An untyped key sorts by its stored value.
-    let Some(ty) = context.dialect_type(bound)? else {
-        return Ok(());
-    };
-    crate::translate::collate::engine_order_collation(
-        resolver.catalog.typer(),
-        ty,
-        crate::dialect::KeyRequirement::Order,
+    let mut schema = resolver.with_schema(namespace.database_id, |schema| schema.try_clone())?;
+    schema.dialect_schema = dialect.schema_state_of_state_tables(&schema);
+    let replayed = schema.stored_key_order(
+        key,
+        table,
+        namespace.id,
+        dialect,
+        resolver.catalog.symbol_table,
     )?;
+    if replayed.as_ref() != Some(order) {
+        return Err(crate::translate::collate::no_native_comparison_error());
+    }
     Ok(())
 }
 
@@ -466,10 +493,16 @@ pub(super) fn check_index_key_column_type(
         resolver.catalog.typer_if_any(),
         crate::dialect::KeyRequirement::Order,
     )?;
+    check_index_key_order(&order, mvcc)
+}
+
+/// Fails when the index cannot keep keys in the order `order`.
+/// - `mvcc`: the database is in MVCC journal mode.
+fn check_index_key_order(order: &CollationSeq, mvcc: bool) -> crate::Result<()> {
     // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
     // refuse a typed key unless [crate::dialect::DialectCompareFunc::infallible] is true.
     // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
-    if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
+    if mvcc && matches!(order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
         return Err(crate::translate::collate::no_native_comparison_error());
     }
     Ok(())
@@ -799,7 +832,7 @@ pub(super) fn emit_refill_index(
                     idx,
                     key_start..key_start + columns.len(),
                 );
-                emit_typed_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
+                emit_typed_index_key_output(program, resolver, tbl, idx, &mut info)?;
                 Some(Box::new(info))
             } else {
                 None
@@ -1198,8 +1231,8 @@ fn resolve_sorted_columns_with_catalog(
             }
         } else {
             let collation = if dialect.typer(Some(schema)).is_some() {
-                // Only the typer knows an expression's type. [check_typed_index_key] accepts only
-                // keys that sort by their stored values, so BINARY is correct.
+                // Only the typer knows an expression's type. The bind of the key sets its order
+                // ([expression_key_order]).
                 CollationSeq::BINARY
             } else {
                 explicit_collation.map_or(CollationSeq::BINARY, CollationSeq::Text)

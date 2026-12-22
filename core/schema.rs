@@ -3068,7 +3068,10 @@ impl Schema {
         let mut bound_checks: Vec<(NamespaceId, Arc<str>, Checks)> = vec![];
         let mut bound_generated: Vec<(NamespaceId, Arc<str>, GeneratedColumns)> = vec![];
         let mut bound_defaults: Vec<(NamespaceId, Arc<str>, GeneratedColumns)> = vec![];
-        let mut bound_indexes: Vec<(NamespaceId, String, usize, BoundIndexExpressions)> = vec![];
+        // The order of each expression key, None for a key whose order the bind does not change.
+        type KeyOrders = Vec<Option<CollationSeq>>;
+        let mut bound_indexes: Vec<(NamespaceId, String, usize, BoundIndexExpressions, KeyOrders)> =
+            vec![];
         {
             let stored_scope = self.stored_schema_scope();
             let resolver = self.stored_schema_resolver(&stored_scope, syms, dialect.clone());
@@ -3230,19 +3233,21 @@ impl Schema {
                         let btree = table
                             .btree()
                             .expect("an index with key expressions is on a B-tree table");
-                        for (column, key) in index.columns.iter().zip(&keys) {
-                            crate::translate::index::check_typed_index_key(
-                                column,
-                                key.as_ref(),
-                                &btree,
-                                &resolver,
-                            )?;
-                        }
+                        let orders = keys
+                            .iter()
+                            .map(|key| match key {
+                                Some(key) => crate::translate::index::expression_key_order(
+                                    key, &btree, &resolver,
+                                ),
+                                None => Ok(None),
+                            })
+                            .try_collect::<Result<Vec<_>>>()??;
                         bound_indexes.push((
                             id,
                             table_name.clone(),
                             pos,
                             BoundIndexExpressions { keys, where_clause },
+                            orders,
                         ));
                     }
                 }
@@ -3299,7 +3304,7 @@ impl Schema {
                 columns[pos].default_bound = Some(Box::new(expr));
             }
         }
-        for (id, table_name, pos, bound) in bound_indexes {
+        for (id, table_name, pos, bound, orders) in bound_indexes {
             let namespace = self
                 .namespaces
                 .get_mut(&id)
@@ -3308,7 +3313,9 @@ impl Schema {
                 .indexes
                 .of_table_mut(&table_name)
                 .expect("index was read above");
-            Arc::make_mut(&mut indexes[pos]).bound = Some(bound);
+            let index = Arc::make_mut(&mut indexes[pos]);
+            index.bound = Some(bound);
+            index.set_key_orders(orders);
         }
         // A schema load and each ALTER TABLE end here, so debug builds check
         // here that no change of the indexes skipped the index name map.
@@ -3316,6 +3323,93 @@ impl Schema {
             namespace.indexes.debug_assert_maps_agree();
         }
         Ok(())
+    }
+
+    /// Sets the order of each expression key of the indexes, for a dialect whose last load step
+    /// binds the expressions. The MVCC log replay and the checkpoint sort index rows before
+    /// that step. A key that does not bind yet keeps the order of its stored value, and CREATE
+    /// INDEX accepts such a key only when that is its order.
+    pub(crate) fn set_expression_key_orders(
+        &mut self,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+    ) -> Result<()> {
+        let mut found: Vec<(NamespaceId, String, usize, Vec<Option<CollationSeq>>)> = vec![];
+        for (&id, namespace) in &self.namespaces {
+            for (table_name, indexes) in namespace.indexes.by_table() {
+                let Some(table) = namespace.tables.get(table_name.as_str()) else {
+                    continue;
+                };
+                for (pos, index) in indexes.iter().enumerate() {
+                    if index.columns.iter().all(|c| c.expression().is_none()) {
+                        continue;
+                    }
+                    let orders = index
+                        .columns
+                        .iter()
+                        .map(|key| self.stored_key_order(key, table, id, dialect, syms))
+                        .try_collect::<Result<Vec<_>>>()??;
+                    found.push((id, table_name.clone(), pos, orders));
+                }
+            }
+        }
+        for (id, table_name, pos, orders) in found {
+            let indexes = self
+                .namespace_mut(id)
+                .indexes
+                .of_table_mut(&table_name)
+                .expect("index was read above");
+            Arc::make_mut(&mut indexes[pos]).set_key_orders(orders);
+        }
+        Ok(())
+    }
+
+    /// Fails when an index sorts its keys in another order than in `before`, the schema that the
+    /// MVCC log replay sorted the index rows with. A search of such an index would miss rows.
+    pub(crate) fn check_same_key_orders(&self, before: &Schema) -> Result<()> {
+        for (id, namespace) in &self.namespaces {
+            for (table_name, indexes) in namespace.indexes.by_table() {
+                let replayed = before.namespace(*id).indexes.by_table();
+                let replayed = replayed.get(table_name).into_iter().flatten();
+                for (index, replayed) in indexes.iter().zip(replayed) {
+                    let orders = index.columns.iter().map(|c| &c.collation);
+                    if orders.ne(replayed.columns.iter().map(|c| &c.collation)) {
+                        return Err(LimboError::Corrupt(format!(
+                            "the log replay sorted index {} in another order than its keys have",
+                            index.name.as_str()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The order of the expression key `key` of an index on `table`. None for a key that is a
+    /// column, and for an expression that this schema cannot bind.
+    pub(crate) fn stored_key_order(
+        &self,
+        key: &IndexColumn,
+        table: &Table,
+        id: NamespaceId,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+    ) -> Result<Option<CollationSeq>> {
+        let (Some(expr), Some(btree)) = (key.expression(), table.btree()) else {
+            return Ok(None);
+        };
+        let scope = self.stored_schema_scope();
+        let resolver = self.stored_schema_resolver(&scope, syms, dialect.clone());
+        let namespace = crate::namespace::NamespaceRef {
+            database_id: crate::MAIN_DB_ID,
+            id,
+        };
+        let mut expr = expr.clone();
+        let kind = SelfReference::IndexExpression;
+        if bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver).is_err() {
+            return Ok(None);
+        }
+        crate::translate::index::expression_key_order(&expr, &btree, &resolver)
     }
 
     /// What [Schema::stored_schema_resolver] reads besides the schema.
@@ -8658,6 +8752,15 @@ impl Index {
                 .get(self.columns[pos].pos_in_table)
                 .filter(|column| column.is_virtual_generated())
                 .and_then(Column::bound_generated_expr),
+        }
+    }
+
+    /// Sets the order of each key that has one in `orders`.
+    fn set_key_orders(&mut self, orders: impl IntoIterator<Item = Option<CollationSeq>>) {
+        for (column, order) in self.columns.iter_mut().zip(orders) {
+            if let Some(order) = order {
+                column.collation = order;
+            }
         }
     }
 

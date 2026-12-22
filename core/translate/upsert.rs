@@ -48,7 +48,7 @@ use crate::{
             emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
         },
         expr::{
-            bind_names_and_subqueries, emit_table_column, emit_typed_constraint_values_output,
+            bind_names_and_subqueries, emit_table_column, emit_typed_index_key_output,
             translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
         },
         insert::Insertion,
@@ -1168,12 +1168,12 @@ pub(super) fn emit_upsert(
                 let description = format_unique_violation_desc(&bt, idx_meta);
                 let mut constraint_info =
                     ConstraintInfo::unique_index(ctx.namespace.id, &bt, idx_meta, ins..ins + k);
-                emit_typed_constraint_values_output(
+                emit_typed_index_key_output(
                     program,
                     resolver,
                     &bt,
+                    idx_meta,
                     &mut constraint_info,
-                    &[],
                 )?;
                 let err_code = constraint_info.kind.sqlite_extended_result_code();
                 program.emit_insn(Insn::Halt {

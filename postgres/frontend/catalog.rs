@@ -325,6 +325,14 @@ impl Dialect for PostgresDialect {
         crate::schema_state::apply_recovered_rows(schema, rows)
     }
 
+    fn schema_state_of_state_tables(
+        &self,
+        schema: &Schema,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        crate::schema_state::schema_state(schema)
+            .map(|state| Arc::new(state.of_recovered_tables()) as Arc<_>)
+    }
+
     fn format_index_sql(
         &self,
         index: &turso_core::dialect::CreateIndex<'_>,

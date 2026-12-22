@@ -8323,13 +8323,6 @@ fn typer_reads_engine_order_keys_in_each_journal_mode() {
 #[test]
 fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     let (_dialect, _db, conn) = typed_tables_db("typer_refuses_index_keys.db");
-    // A dialect expression key has no column that keeps its type.
-    for sql in [
-        "CREATE INDEX t_e ON t (b || 'x')",
-        "CREATE INDEX t_e ON t (a, length(b) + 1, b || 'x')",
-    ] {
-        assert_not_supported(&conn, sql, NO_ENGINE_ORDER);
-    }
     // An MVCC index needs a comparison that cannot fail. This dialect's text comparison
     // can fail, so a text key is refused when it is defined, not on each row.
     let (_dialect, _mvcc_db, mvcc) = typed_db("typer_refuses_index_keys_mvcc.db");
@@ -8341,6 +8334,8 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
         "CREATE TABLE k2 (a INTEGER, b TEXT, PRIMARY KEY (a, b))",
         "CREATE INDEX k_b ON k (b)",
         "CREATE UNIQUE INDEX k_ab ON k (a, b)",
+        "CREATE INDEX k_e ON k (b || 'x')",
+        "CREATE INDEX k_e ON k (a, length(b) + 1, b || 'x')",
     ] {
         assert_not_supported(&mvcc, sql, NO_ENGINE_ORDER);
     }
@@ -8452,12 +8447,23 @@ fn typer_decides_the_type_of_an_expression_key() {
             .unwrap();
         conn.execute("CREATE INDEX f_n ON f (a + 1)").unwrap();
         conn.execute("INSERT INTO f VALUES (1, 1)").unwrap();
-        for sql in [
-            "CREATE INDEX f_e ON f (nullif(n, n))",
-            "CREATE INDEX f_e ON f (CASE WHEN a = a THEN n END)",
-        ] {
-            assert_not_supported(&conn, sql, NO_ENGINE_ORDER);
-        }
+        // An expression key has the order of its type, and ABSINT puts -3 after 2.
+        conn.execute("CREATE INDEX f_e ON f (CASE WHEN a = a THEN n END)")
+            .unwrap();
+        conn.execute("INSERT INTO f VALUES (2, '-3'), (3, 2)")
+            .unwrap();
+        assert_eq!(
+            typed_rows(&conn, "SELECT n FROM f ORDER BY CASE WHEN a = a THEN n END"),
+            ["1", "2", "-3"],
+            "mvcc {mvcc}"
+        );
+        assert_eq!(
+            typed_rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc {mvcc}"
+        );
+        conn.execute("DELETE FROM f WHERE NOT a = 1").unwrap();
+        conn.execute("DROP INDEX f_e").unwrap();
         let error = typed_error(&conn, "ALTER TABLE f ALTER COLUMN a TO a ABSINT");
         assert!(
             error
@@ -8466,10 +8472,12 @@ fn typer_decides_the_type_of_an_expression_key() {
             "mvcc {mvcc}: {error}"
         );
         conn.execute("DROP INDEX f_n").unwrap();
-        assert_not_supported(
-            &conn,
-            "ALTER TABLE f ALTER COLUMN a TO a ABSINT",
-            NO_ENGINE_ORDER,
+        let error = typed_error(&conn, "ALTER TABLE f ALTER COLUMN a TO a ABSINT");
+        assert!(
+            error
+                .to_string()
+                .contains("it changes how the column sorts, and index f_a is sorted by it"),
+            "mvcc {mvcc}: {error}"
         );
         conn.execute("ALTER TABLE f ALTER COLUMN n TO n INTEGER")
             .unwrap();

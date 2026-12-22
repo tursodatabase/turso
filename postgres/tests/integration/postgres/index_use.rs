@@ -14,7 +14,7 @@ fn assert_seeks_index(conn: &Connection, sql: &str, index: &str) -> Vec<Value> {
 }
 
 /// Whether the program of `sql` seeks `index`, and the first column's values.
-fn seeks_index(conn: &Connection, sql: &str, index: &str) -> (bool, Vec<Value>) {
+pub(super) fn seeks_index(conn: &Connection, sql: &str, index: &str) -> (bool, Vec<Value>) {
     let mut stmt = conn.inner().prepare(sql).unwrap();
     let program = stmt.get_program();
     let cursor_index = |cursor_id: usize| {
