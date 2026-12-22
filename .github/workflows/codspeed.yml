@@ -112,7 +112,9 @@ jobs:
 
   build-stable:
     name: "Build benchmarks (stable)"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # All benchmark jobs wait for this build. Most of it is the compilation of
+    # more than 30 benchmark binaries, which can run at the same time.
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     needs: discover
     timeout-minutes: 60
     # Allow this job to fail without failing the entire CI run
