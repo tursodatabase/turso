@@ -1561,8 +1561,8 @@ pub struct UpdateSetClause {
     /// the INTEGER PRIMARY KEY. Most columns are named once, so the list keeps
     /// one name inline.
     pub(super) column_names: smallvec::SmallVec<[ast::Name; 1]>,
-    /// The SET value. In UPDATE ... FROM, this reads the column of the
-    /// scratch table that the write-set SELECT fills with the value.
+    /// The SET value. If a write-set SELECT computes the value, this reads the
+    /// column of the scratch table that the SELECT fills.
     pub expr: Box<ast::Expr>,
 }
 

@@ -29,10 +29,10 @@ use crate::{
             NonFromClauseSubquery, Operation, OutputColumnNames, Plan, QueryDestination,
             ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
         },
-        subquery::materialize_shared_cte,
+        subquery::{expr_reads_subquery, materialize_shared_cte},
     },
     vdbe::builder::ProgramBuilder,
-    Connection, NamespaceRef, Result,
+    Connection, LimboError, NamespaceRef, Result,
 };
 
 /// The number of rows that the planner assumes a statement writes. The number
@@ -57,6 +57,9 @@ pub(super) struct TablesBeforeStatement {
     changed: Vec<(NamespaceRef, String)>,
     /// Whether a changed table has a trigger. A trigger can change any table.
     has_trigger: bool,
+    /// The columns of the target that its foreign key actions can change, such
+    /// as `up` in `id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE`.
+    updated_by_actions: ColumnMask,
     /// Each copy holds one table of the statement. Its `cte` metadata has the
     /// id that all the readers of the copy share.
     copies: Vec<(NamespaceRef, FromClauseSubquery)>,
@@ -87,6 +90,7 @@ impl TablesBeforeStatement {
         let mut changed = vec![(target.namespace, target.table.legacy_name(), changes)];
         let mut to_visit = vec![0];
         let mut has_trigger = false;
+        let mut updated_by_actions = ColumnMask::default();
         while let Some(index) = to_visit.pop() {
             let (namespace, name, changes) = &changed[index];
             let namespace = *namespace;
@@ -118,6 +122,9 @@ impl TablesBeforeStatement {
                 let known = changed
                     .iter()
                     .position(|(other, other_name, _)| *other == namespace && *other_name == name);
+                if known == Some(0) {
+                    updated_by_actions.union_with(&changes.updates)?;
+                }
                 match known {
                     Some(index) => {
                         if changed[index].2.add(&changes)? && !to_visit.contains(&index) {
@@ -138,8 +145,60 @@ impl TablesBeforeStatement {
         Ok(Some(Self {
             changed,
             has_trigger,
+            updated_by_actions,
             copies: vec![],
         }))
+    }
+
+    /// The columns whose SET values are computed when their row is written,
+    /// also when a SELECT computes the other values before the first write.
+    ///
+    /// PostgreSQL runs the foreign key actions after the last write. Here, the
+    /// action of one row can change a later row before that row is written. A
+    /// value that was computed before the action, as in `SET up = up`, would
+    /// then undo the change.
+    pub(super) fn columns_set_at_the_write(&self) -> &ColumnMask {
+        &self.updated_by_actions
+    }
+
+    /// Refuses the SET `assignments` if a subquery can give the old key of a row
+    /// to a column that a foreign key action changes.
+    ///
+    /// FIXME(pg-ri-triggers): PostgreSQL writes that old key, and the action then
+    /// changes it to the new key. A queue of the actions, which runs after the
+    /// last write of the statement, replaces this and
+    /// [Self::columns_set_at_the_write].
+    pub(super) fn refuse_old_keys<'a>(
+        &self,
+        assignments: impl Iterator<Item = (usize, &'a Expr)>,
+        subqueries: &[NonFromClauseSubquery],
+    ) -> Result<()> {
+        let ids: Vec<_> = subqueries
+            .iter()
+            .filter(|subquery| self.can_give_an_old_key(subquery))
+            .map(|subquery| subquery.internal_id)
+            .collect();
+        for (column, value) in assignments {
+            if self.updated_by_actions.get(column) && expr_reads_subquery(value, &ids) {
+                return Err(LimboError::NotSupported(
+                    "a foreign key column cannot be set to the value of a subquery that reads \
+                     the updated row and a table that the statement changes, when the statement \
+                     also changes the key that the column refers to"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the bound `subquery` runs again after the first write and must
+    /// still read the old rows. A subquery that reads no column of the written
+    /// row runs once, before the first write.
+    fn can_give_an_old_key(&self, subquery: &NonFromClauseSubquery) -> bool {
+        let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+            unreachable!("a bound subquery has a plan");
+        };
+        plan_has_outer_scope_dependency(plan) && self.is_read_by(std::slice::from_ref(subquery))
     }
 
     /// Whether the statement can change a table other than its target.

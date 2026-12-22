@@ -340,6 +340,12 @@ impl BoundDoUpdate {
         program: &mut ProgramBuilder,
         resolver: &Resolver,
     ) -> crate::Result<()> {
+        before_statement.refuse_old_keys(
+            self.assignments
+                .iter()
+                .map(|(column, value)| (*column, value.as_ref())),
+            &self.subqueries,
+        )?;
         before_statement.read_copies(&mut self.subqueries, program, resolver)?;
         before_statement.read_copies(&mut self.returning.subqueries, program, resolver)
     }
