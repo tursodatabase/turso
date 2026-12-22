@@ -191,6 +191,77 @@ expect {
     2
 }
 
+# PostgreSQL computes a volatile left side again for each row that it compares.
+@compat-gap "syntax:volatile-left-of-any"
+test not-equals-any-with-nextval-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT nextval('s') <> ANY (VALUES (1::bigint), (2)), currval('s');
+}
+expect {
+    f|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function on the left of ANY or ALL of a subquery is not supported
+}
+
+@compat-gap "syntax:volatile-left-of-any"
+test not-equals-all-with-nextval-in-a-row-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT (nextval('s'), 1) <> ALL (VALUES (5::bigint, 1), (6, 1)), currval('s');
+}
+expect {
+    t|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function on the left of ANY or ALL of a subquery is not supported
+}
+
+@compat-gap "syntax:volatile-left-of-any"
+test not-equals-any-with-a-subquery-that-calls-nextval-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT (SELECT nextval('s') + x) <> ANY (VALUES (1::bigint), (2)) FROM (VALUES (0), (10)) t(x);
+}
+expect {
+    f
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a volatile function on the left of ANY or ALL of a subquery is not supported
+}
+
+# A subquery that reads no column of t runs once. The other one calls no volatile function.
+@setup ints_and_bigints
+test not-equals-any-with-a-subquery-on-the-left {
+    CREATE SEQUENCE s;
+    SELECT i, (SELECT nextval('s')) <> ANY (VALUES (1::bigint), (2)), (SELECT max(k) + i FROM b) > ALL (VALUES (4), (5))
+    FROM a ORDER BY i;
+    SELECT currval('s');
+}
+expect {
+    1|t|f
+    2|t|f
+    |t|
+    1
+}
+
+# An aggregate has its value before the comparison, and now() is not volatile. The body of f is
+# not volatile, so f(1) is not.
+test less-than-any-with-an-aggregate-of-nextval-now-or-a-function-on-the-left {
+    CREATE SEQUENCE s;
+    CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1';
+    SELECT max(nextval('s')) < ANY (VALUES (1::bigint), (2)) FROM (VALUES (1), (2)) v;
+    SELECT currval('s');
+    SELECT now() <> ANY (SELECT now()), f(1) < ALL (VALUES (3), (4));
+}
+expect {
+    f
+    2
+    f|t
+}
+
 @setup ints_and_bigints
 test any-and-all-in-where-of-an-outer-join {
     SELECT i, k FROM a RIGHT JOIN b ON i = k WHERE k >= ALL (SELECT k FROM b);
