@@ -5678,8 +5678,22 @@ impl BTreeTable {
             }
 
             if column.unique() {
+                let unique_set = self.inline_unique_set(column_name);
+                if let Some(name) = unique_set
+                    .filter(|unique_set| {
+                        unique_set.placement == ConstraintPlacement::Column
+                            && !unique_set.is_primary_key
+                    })
+                    .and_then(|unique_set| unique_set.constraint_name.as_ref())
+                {
+                    sql.push_str(" CONSTRAINT ");
+                    sql.push_str(&quote_ident(name));
+                }
                 sql.push_str(" UNIQUE");
-                push_on_conflict_clause(&mut sql, self.inline_unique_conflict_clause(column_name));
+                push_on_conflict_clause(
+                    &mut sql,
+                    unique_set.and_then(|unique_set| unique_set.conflict_clause),
+                );
             }
             if needs_pk_inline && column.primary_key() {
                 if let Some(name) = &self.primary_key_constraint_name {
@@ -5872,7 +5886,7 @@ impl BTreeTable {
         sql
     }
 
-    fn inline_unique_conflict_clause(&self, column_name: &str) -> Option<ResolveType> {
+    fn inline_unique_set(&self, column_name: &str) -> Option<&UniqueSet> {
         let is_single_column_set = |unique_set: &&UniqueSet| {
             unique_set.columns.len() == 1
                 && crate::schema::ident::same(
@@ -5886,7 +5900,6 @@ impl BTreeTable {
             .filter(is_single_column_set)
             .find(|unique_set| !unique_set.is_primary_key)
             .or_else(|| self.unique_sets.iter().find(is_single_column_set))
-            .and_then(|unique_set| unique_set.conflict_clause)
     }
 
     fn primary_key_conflict_clause(&self) -> Option<ResolveType> {
