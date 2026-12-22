@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use turso_core::ast::{self, RefAct};
-use turso_core::dialect::{AddColumn, AddConstraint, AlterColumn, CreateTable, DropColumn};
+use turso_core::dialect::{AddColumn, AddConstraint, ChangeColumn, CreateTable, DropColumn};
 use turso_core::schema::{BTreeTable, CheckConstraint, ForeignKey, Schema, Table};
 use turso_core::{
     AnalyzedExpression, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId,
@@ -397,39 +397,56 @@ pub(crate) fn emit_added_column_not_null(
     emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
 }
 
-/// Emits the change of the NOT NULL constraint of `column`, an `ALTER COLUMN` of the table
-/// `class`: a new row for SET NOT NULL and the deletion of the row for DROP NOT NULL. SET NOT
-/// NULL of a column that has the constraint keeps its row.
-pub(crate) fn emit_altered_column_not_null(
+/// Emits the new row of the NOT NULL constraint that SET NOT NULL gives `column` of the
+/// table `class`. A column that has the constraint keeps its row.
+pub(crate) fn emit_set_not_null(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    column: &AlterColumn<'_>,
+    column: &ChangeColumn<'_>,
     class: &RelationClass,
 ) -> Result<()> {
-    let table = column
-        .dialect_table
-        .expect("the PostgreSQL frontend stores the text of each user table");
-    let (position, _) = table
-        .get_column(column.old_name)
-        .expect("ALTER COLUMN keeps the name of the column");
-    let old = constraint_catalog(ctx.schema)
+    if not_null_of_column(ctx.schema, class, column.column_index).is_some() {
+        return Ok(());
+    }
+    let name = default_not_null_name(
+        ctx,
+        column.namespace,
+        class,
+        column.table.columns()[column.column_index].name.as_str(),
+    )?;
+    let constraint = not_null_constraint(column.namespace, name, column.column_index);
+    let table_oid_reg = emit_oid(program, class.oid);
+    let regs = OidRegs::of_table(program, table_oid_reg);
+    emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
+}
+
+/// Emits the delete of the row of the NOT NULL constraint that DROP NOT NULL takes from
+/// `column` of the table `class`, if it has one.
+pub(crate) fn emit_drop_not_null(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &ChangeColumn<'_>,
+    class: &RelationClass,
+) -> Result<()> {
+    match not_null_of_column(ctx.schema, class, column.column_index) {
+        Some(constraint) => emit_drop_constraints(program, ctx.schema, vec![constraint.oid]),
+        None => Ok(()),
+    }
+}
+
+/// The NOT NULL constraint of the column at `position` of the table `class`.
+fn not_null_of_column<'a>(
+    schema: &'a Schema,
+    class: &RelationClass,
+    position: usize,
+) -> Option<&'a Constraint> {
+    constraint_catalog(schema)
         .expect("a table with a class row has its constraints in the schema state")
         .of_table(class.oid)
         .find(|constraint| {
             constraint.kind == ConstraintKind::NotNull
                 && constraint.columns == [position as i64 + 1]
-        });
-    match (old, not_null_of_definition(column.definition)) {
-        (Some(_), Some(_)) | (None, None) => Ok(()),
-        (Some(old), None) => emit_drop_constraints(program, ctx.schema, vec![old.oid]),
-        (None, Some(_)) => {
-            let name = default_not_null_name(ctx, column.namespace, class, column.old_name)?;
-            let constraint = not_null_constraint(column.namespace, name, position);
-            let table_oid_reg = emit_oid(program, class.oid);
-            let regs = OidRegs::of_table(program, table_oid_reg);
-            emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
-        }
-    }
+        })
 }
 
 /// The name of a new NOT NULL constraint of the column `column` of the table `class` when the

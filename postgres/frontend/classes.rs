@@ -1314,12 +1314,14 @@ impl Catalog for PostgresCatalog {
                 )?;
             }
             CatalogCmd::AlterColumn(column) => {
-                // An engine table has no class row, no defaults and no constraints.
-                let class = class_catalog(ctx.schema)
-                    .and_then(|classes| classes.get_by_name(column.namespace, column.table));
-                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
-                    crate::attrdefs::emit_altered_column_default(program, ctx, class.oid, column)?;
-                    crate::constraints::emit_altered_column_not_null(program, ctx, column, class)?;
+                if writes_class_rows(ctx)? {
+                    crate::attrdefs::assert_default_is_not_altered(
+                        ctx.schema,
+                        column.namespace,
+                        column.table,
+                        column.old_name,
+                        column.definition,
+                    );
                 }
                 rename_column_in_class_rows(
                     program,
@@ -1329,6 +1331,26 @@ impl Catalog for PostgresCatalog {
                     column.old_name,
                     column.definition.col_name.as_str(),
                 )?;
+            }
+            CatalogCmd::ChangeColumn(column) => {
+                // An engine table has no class row, no defaults and no constraints.
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(column.namespace, column.name));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    match column.change {
+                        ast::ColumnChange::SetDefault(_) | ast::ColumnChange::DropDefault => {
+                            crate::attrdefs::emit_changed_column_default(
+                                program, ctx, class.oid, column,
+                            )?;
+                        }
+                        ast::ColumnChange::SetNotNull => {
+                            crate::constraints::emit_set_not_null(program, ctx, column, class)?;
+                        }
+                        ast::ColumnChange::DropNotNull => {
+                            crate::constraints::emit_drop_not_null(program, ctx, column, class)?;
+                        }
+                    }
+                }
             }
             // PostgreSQL names the index of a UNIQUE constraint after the
             // constraint. A foreign key and a CHECK have no class row. Each

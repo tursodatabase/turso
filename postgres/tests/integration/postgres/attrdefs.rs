@@ -113,13 +113,16 @@ fn stored_defaults_keep_their_oids_across_a_reopen_after_ddl(db: TempDatabase) {
 fn alter_column_defaults_and_not_null_are_kept_across_a_reopen(db: TempDatabase) {
     let conn = db.connect_postgres();
     for sql in [
-        "CREATE TABLE t (id int PRIMARY KEY, s text, d int DEFAULT 5, n int NOT NULL, c serial)",
+        "CREATE TABLE t (id int PRIMARY KEY, s text UNIQUE, d int DEFAULT 5 CHECK (d > 0), \
+         n int NOT NULL, c serial, g int GENERATED ALWAYS AS (id * 2) STORED)",
         "INSERT INTO t (id, s, n) VALUES (1, 'a', 1)",
         "ALTER TABLE t ALTER COLUMN s SET DEFAULT lower('X')",
         "ALTER TABLE t ALTER COLUMN d SET DEFAULT 2.6",
         "ALTER TABLE t ALTER COLUMN s SET NOT NULL",
         "ALTER TABLE t ALTER COLUMN n DROP NOT NULL",
         "ALTER TABLE t ALTER COLUMN c DROP DEFAULT",
+        "ALTER TABLE t ALTER COLUMN id SET NOT NULL",
+        "ALTER TABLE t ALTER COLUMN g SET NOT NULL",
     ] {
         conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
@@ -133,7 +136,11 @@ fn alter_column_defaults_and_not_null_are_kept_across_a_reopen(db: TempDatabase)
             .iter()
             .map(|row| row.split_once('|').unwrap().1)
             .collect::<Vec<_>>(),
-        ["public.t|2|lower('X'::text)", "public.t|3|2.6"]
+        [
+            "public.t|6|(id * 2)",
+            "public.t|2|lower('X'::text)",
+            "public.t|3|2.6"
+        ]
     );
 
     drop(conn);
@@ -166,26 +173,41 @@ fn alter_column_defaults_and_not_null_are_kept_across_a_reopen(db: TempDatabase)
     assert_eq!(error.sqlstate, "23502", "the serial column has no default");
 }
 
-/// An ALTER COLUMN that the engine prepares again after a schema change fails with 0A000,
-/// and the table keeps its default.
+/// The engine prepares an ALTER COLUMN again when the schema changed: after another
+/// connection's CREATE TABLE, and after an ALTER TABLE that failed.
 #[turso_macros::test(mvcc)]
-fn alter_column_prepared_again_after_a_schema_change_fails(db: TempDatabase) {
+fn alter_column_runs_after_a_schema_change(db: TempDatabase) {
     let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE t (id int, s text DEFAULT 'a')")
+    conn.execute("CREATE TABLE t (id int, s text DEFAULT 'a', d int)")
         .unwrap();
     let mut stmt = conn
         .prepare("ALTER TABLE t ALTER COLUMN s SET DEFAULT 'b'")
         .unwrap();
     let other = db.connect_postgres();
     other.execute("CREATE TABLE u (y int)").unwrap();
-    let error = stmt.run_collect_rows().unwrap_err();
-    assert_eq!(error.sqlstate, "0A000", "{error:?}");
-    let rows = defaults(&conn);
+    // The new default goes into the column as it is when the statement runs.
+    other
+        .execute("ALTER TABLE t ALTER COLUMN s SET NOT NULL")
+        .unwrap();
+    stmt.run_collect_rows().unwrap();
+    other.execute("CREATE TABLE v (y int)").unwrap();
+    conn.execute("ALTER TABLE t ALTER COLUMN d SET DEFAULT 1")
+        .unwrap();
+    let error = conn.execute("INSERT INTO t (s) VALUES (NULL)").unwrap_err();
+    assert_eq!(error.sqlstate, "23502", "{error:?}");
+    conn.execute("INSERT INTO t (d) VALUES (NULL)").unwrap();
+    let error = conn
+        .execute("ALTER TABLE t ALTER COLUMN d SET NOT NULL")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23502", "{error:?}");
+    conn.execute("ALTER TABLE t ALTER COLUMN d SET DEFAULT 2")
+        .unwrap();
     assert_eq!(
-        rows.iter()
+        defaults(&conn)
+            .iter()
             .map(|row| row.split_once('|').unwrap().1)
             .collect::<Vec<_>>(),
-        ["public.t|2|'a'::text"]
+        ["public.t|2|'b'::text", "public.t|3|2"]
     );
 }
 

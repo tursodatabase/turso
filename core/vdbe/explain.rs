@@ -2487,6 +2487,15 @@ fn insn_to_row(
                 0,
                 format!("add_constraint({})", data.table),
             ),
+            Insn::ChangeColumn { data } => (
+                "ChangeColumn",
+                0,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                format!("change_column({}, {})", data.table, data.column_index),
+            ),
             Insn::AlterColumn { data } => (
                 "AlterColumn",
                 0,

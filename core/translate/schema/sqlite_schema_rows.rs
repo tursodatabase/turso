@@ -14,8 +14,9 @@ use crate::translate::emitter::{
 };
 use crate::translate::index::canonical_create_index_sql;
 use crate::translate::schema::sqlite_schema_alter_rows::{
-    emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
-    emit_rename_column_rows, emit_rename_table_rows,
+    emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows,
+    emit_change_column_rows, emit_drop_column_rows, emit_rename_column_rows,
+    emit_rename_table_rows,
 };
 use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_table_sql};
@@ -54,6 +55,7 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::RenameTable(table) => emit_rename_table_rows(program, ctx, table),
             CatalogCmd::RenameColumn(column) => emit_rename_column_rows(program, ctx, column),
             CatalogCmd::AlterColumn(column) => emit_alter_column_rows(program, ctx, column),
+            CatalogCmd::ChangeColumn(column) => emit_change_column_rows(program, ctx, column),
             CatalogCmd::AddColumn(column) => emit_add_column_rows(program, ctx, column),
             CatalogCmd::DropColumn(column) => emit_drop_column_rows(program, ctx, column),
             CatalogCmd::AddConstraint(constraint) => {

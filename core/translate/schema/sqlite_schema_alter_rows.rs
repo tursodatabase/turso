@@ -3,7 +3,8 @@
 
 use crate::ast;
 use crate::dialect::{
-    AddColumn, AddConstraint, AlterColumn, CmdContext, DropColumn, RenameColumn, RenameTable,
+    AddColumn, AddConstraint, AlterColumn, ChangeColumn, CmdContext, DropColumn, RenameColumn,
+    RenameTable,
 };
 use crate::function::{AlterTableFunc, Func, FuncCtx};
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -188,16 +189,6 @@ pub(super) fn emit_alter_column_rows(
     ctx: &CmdContext<'_>,
     column: &AlterColumn<'_>,
 ) -> Result<()> {
-    if let Some(table) = column.dialect_table {
-        return emit_update_of_table_sql(
-            program,
-            ctx,
-            column.namespace,
-            column.table,
-            table,
-            column.statement,
-        );
-    }
     let namespace = NamespaceRef {
         database_id: ctx.database_id,
         id: column.namespace,
@@ -214,6 +205,22 @@ pub(super) fn emit_alter_column_rows(
         column.written_table_name,
     );
     Ok(())
+}
+
+/// Stores the `CREATE TABLE` text of a table with the change of its column.
+pub(super) fn emit_change_column_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &ChangeColumn<'_>,
+) -> Result<()> {
+    emit_update_of_table_sql(
+        program,
+        ctx,
+        column.namespace,
+        column.name,
+        column.table,
+        column.statement,
+    )
 }
 
 /// Stores the `CREATE TABLE` text of a table with its new column.

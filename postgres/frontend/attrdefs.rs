@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use turso_core::ast;
 use turso_core::schema::{BTreeTable, Column, GeneratedType, RelationKind, Schema};
 use turso_core::{
-    AlterColumn, CatalogApply, CmdContext, DropColumn, Insn, LimboError, NamespaceId, Numeric,
+    CatalogApply, ChangeColumn, CmdContext, DropColumn, Insn, LimboError, NamespaceId, Numeric,
     ProgramBuilder, Result, Value,
 };
 use turso_pg_catalog::{CatalogTable, PgAttrdef};
@@ -360,40 +360,25 @@ pub(crate) fn emit_dropped_column_defaults(
 }
 
 /// Emits the `pg_attrdef` change of `column`, an `ALTER COLUMN` of the table `table_oid`.
-/// A new default replaces the row with a row of a new oid, and DROP DEFAULT deletes it. A
-/// column that keeps its default expression keeps its row, as SET/DROP NOT NULL do.
-pub(crate) fn emit_altered_column_default(
+/// SET DEFAULT replaces the row with a row of a new oid, also for the default that the column
+/// has. DROP DEFAULT and SET DEFAULT NULL delete the row.
+pub(crate) fn emit_changed_column_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid: i64,
-    column: &AlterColumn<'_>,
+    column: &ChangeColumn<'_>,
 ) -> Result<()> {
-    let table = column
-        .dialect_table
-        .expect("the PostgreSQL frontend stores the text of each user table");
-    let (position, _) = table
-        .get_column(column.old_name)
-        .expect("ALTER COLUMN keeps the name of the column");
-    let column_number = position as i64 + 1;
-    let old_table = ctx
-        .schema
-        .get_btree_table(column.namespace, column.table)
-        .expect("the table of ALTER COLUMN is in the schema");
-    let new_expression = default_expression(table, column_number);
-    if default_expression(&old_table, column_number) == new_expression {
-        return Ok(());
-    }
+    let column_number = column.column_index as i64 + 1;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     let old = column_defaults(ctx.schema)
         .and_then(|defaults| defaults.of_column(table_oid, column_number));
-    let new = new_expression.is_some();
-    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     if let Some(oid) = old {
         let row = seek_default(program, &writer, oid);
         writer.delete(program, &row);
         emit_delete_default_dependencies(program, ctx.schema, &[oid])?;
         emit_catalog_apply(program, DefaultsChange::Removed { oid }, vec![]);
     }
-    if new {
+    if default_expression(column.table, column_number).is_some() {
         let table_oid_reg = program.alloc_register();
         program.emit_int(table_oid, table_oid_reg);
         emit_new_default(
@@ -402,11 +387,43 @@ pub(crate) fn emit_altered_column_default(
             &writer,
             table_oid_reg,
             column.namespace,
-            table,
+            column.table,
             column_number,
         )?;
     }
     Ok(())
+}
+
+/// Asserts that `ALTER COLUMN` does not give a new definition to a column
+/// that has a row in `pg_attrdef`, and that the new definition does not
+/// give the column one. The command does not write the rows of
+/// `pg_attrdef`. No statement of the PostgreSQL frontend gets here with
+/// such a change: the translator refuses `ALTER COLUMN ... TYPE`, and
+/// `SET/DROP DEFAULT` is a [`ChangeColumn`].
+pub(crate) fn assert_default_is_not_altered(
+    schema: &Schema,
+    namespace: NamespaceId,
+    table: &str,
+    old_name: &str,
+    definition: &ast::ColumnDefinition,
+) {
+    let had_default = schema
+        .get_btree_table(namespace, table)
+        .is_some_and(|table| {
+            table.get_column(old_name).is_some_and(|(position, _)| {
+                default_expression(&table, position as i64 + 1).is_some()
+            })
+        });
+    let has_default = definition.constraints.iter().any(|constraint| {
+        matches!(
+            constraint.constraint,
+            ast::ColumnConstraint::Default(_) | ast::ColumnConstraint::Generated { .. }
+        )
+    });
+    turso_core::turso_assert!(
+        !had_default && !has_default,
+        "the translator refuses ALTER COLUMN of a column with a default"
+    );
 }
 
 /// The table with the oid `table_oid` when it is a user table of `schema`,

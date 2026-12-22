@@ -416,55 +416,166 @@ expect {
     a
 }
 
-# FIXME(pg-alter-column): the cases below change one row of a catalog in
-# PostgreSQL, and give the column a new full definition in Turso, which a
-# key, a CHECK or a REFERENCES of the column, or a stored generated column
-# that reads the column, does not allow.
-
 @setup columns
-@compat-gap "syntax:alter-table"
 test set-default-of-a-primary-key-column {
     ALTER TABLE t ALTER COLUMN id SET DEFAULT 9;
+    INSERT INTO t DEFAULT VALUES;
+    SELECT id, g FROM t ORDER BY id;
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
     WHERE adrelid = 't'::regclass AND adnum = 1;
 }
 expect {
+    1|2
+    9|18
     9
 }
-@sqlstate 0A000
-expect @tursopg error {}
+
+# The column has the constraint, so it gets no second one.
+@setup columns
+test set-not-null-of-a-primary-key-column-and-an-identity-column {
+    ALTER TABLE t ALTER COLUMN id SET NOT NULL;
+    ALTER TABLE t ALTER COLUMN i SET NOT NULL;
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname;
+}
+expect {
+    t_i_not_null
+    t_id_not_null
+    t_pkey
+    t_sr_not_null
+}
 
 @setup columns
-@compat-gap "syntax:alter-table"
-test set-not-null-of-a-generated-column {
+test set-and-drop-not-null-of-a-generated-column {
     ALTER TABLE t ALTER COLUMN g SET NOT NULL;
     SELECT attnotnull FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'g';
+    ALTER TABLE t ALTER COLUMN g DROP NOT NULL;
+    SELECT attnotnull FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'g';
+    INSERT INTO t (id) VALUES (3);
+    SELECT id, g FROM t ORDER BY id;
 }
 expect {
     t
+    f
+    1|2
+    3|6
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:alter-table"
-test set-not-null-of-a-column-with-a-check {
-    CREATE TABLE t (id int, s text CHECK (s <> 'x'));
-    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+test set-not-null-of-a-generated-column-with-a-null {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (a) VALUES (NULL);
+    ALTER TABLE t ALTER COLUMN g SET NOT NULL;
+}
+@sqlstate 23502
+expect error {
+    column "g" of relation "t" contains null values
+}
+
+# The column keeps its UNIQUE, CHECK and REFERENCES.
+setup constraints {
+    CREATE TABLE p (id int PRIMARY KEY);
+    INSERT INTO p VALUES (3);
+    CREATE TABLE c (id int, u int UNIQUE, k int CHECK (k > 0), r int REFERENCES p);
+    ALTER TABLE c ALTER COLUMN u SET DEFAULT 1;
+    ALTER TABLE c ALTER COLUMN u SET NOT NULL;
+    ALTER TABLE c ALTER COLUMN k SET DEFAULT 2;
+    ALTER TABLE c ALTER COLUMN k SET NOT NULL;
+    ALTER TABLE c ALTER COLUMN r SET DEFAULT 3;
+    ALTER TABLE c ALTER COLUMN r SET NOT NULL;
+    INSERT INTO c (id) VALUES (1);
+}
+
+@setup constraints
+test set-default-and-set-not-null-of-columns-with-constraints {
+    SELECT * FROM c;
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'c'::regclass ORDER BY conname;
 }
 expect {
+    1|1|2|3
+    c_k_check|CHECK ((k > 0))
+    c_k_not_null|NOT NULL k
+    c_r_fkey|FOREIGN KEY (r) REFERENCES p(id)
+    c_r_not_null|NOT NULL r
+    c_u_key|UNIQUE (u)
+    c_u_not_null|NOT NULL u
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:alter-table"
-test set-default-of-a-unique-column {
-    CREATE TABLE t (id int, u int UNIQUE);
-    ALTER TABLE t ALTER COLUMN u SET DEFAULT 1;
+@setup constraints
+test a-unique-constraint-of-the-column-stays {
+    INSERT INTO c (id) VALUES (2);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "c_u_key"
+}
+
+@setup constraints
+test a-check-constraint-of-the-column-stays {
+    INSERT INTO c VALUES (2, 2, 0, 3);
+}
+@sqlstate 23514
+expect error {
+    new row for relation "c" violates check constraint "c_k_check"
+}
+
+@setup constraints
+test a-foreign-key-of-the-column-stays {
+    INSERT INTO c VALUES (2, 2, 2, 4);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_r_fkey"
+}
+
+# A policy depends on the column, but the change does not touch its name or its type.
+test alter-column-of-a-column-that-a-policy-uses {
+    CREATE TABLE t (id int, a int);
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY positive ON t USING (a > 0);
+    ALTER TABLE t ALTER COLUMN a SET DEFAULT 1;
+    ALTER TABLE t ALTER COLUMN a SET NOT NULL;
+    INSERT INTO t (id) VALUES (1);
+    ALTER TABLE t ALTER COLUMN a DROP NOT NULL;
+    ALTER TABLE t ALTER COLUMN a DROP DEFAULT;
+    INSERT INTO t (id) VALUES (2);
+    SELECT id, a FROM t ORDER BY id;
+    SELECT polname, pg_get_expr(polqual, polrelid) FROM pg_policy
+    WHERE polrelid = 't'::regclass;
 }
 expect {
+    1|1
+    2|
+    positive|(a > 0)
+}
+
+@setup columns
+test set-default-of-a-system-column {
+    ALTER TABLE t ALTER COLUMN ctid SET DEFAULT 1;
 }
 @sqlstate 0A000
-expect @tursopg error {}
+expect error {
+    cannot alter system column "ctid"
+}
+
+@setup columns
+test drop-not-null-of-a-system-column {
+    ALTER TABLE t ALTER COLUMN ctid DROP NOT NULL;
+}
+@sqlstate 0A000
+expect error {
+    cannot alter system column "ctid"
+}
+
+test set-default-to-the-default-that-the-column-has {
+    CREATE TABLE t (id int, d int DEFAULT 1);
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 1;
+    SELECT a.oid::bigint = s.o, pg_get_expr(a.adbin, a.adrelid)
+    FROM pg_attrdef a, saved s WHERE a.adrelid = 't'::regclass;
+}
+expect {
+    f|1
+}
 
 # FIXME(pg-catalog): PostgreSQL stores no default for a cast of NULL to the
 # type of the column. Turso cannot tell that type before it cooks the
@@ -480,19 +591,3 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {}
-
-# PostgreSQL gives each SET DEFAULT a new row in pg_attrdef. Turso keeps the
-# row when the column already has the default expression.
-@compat-gap "syntax:alter-table"
-test set-default-to-the-default-that-the-column-has {
-    CREATE TABLE t (id int, d int DEFAULT 1);
-    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
-    ALTER TABLE t ALTER COLUMN d SET DEFAULT 1;
-    SELECT a.oid::bigint = s.o FROM pg_attrdef a, saved s WHERE a.adrelid = 't'::regclass;
-}
-expect {
-    f
-}
-expect @tursopg {
-    t
-}

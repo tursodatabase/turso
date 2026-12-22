@@ -330,16 +330,11 @@ ALTER TABLE table-name ALTER COLUMN column-name SET NOT NULL;
 ALTER TABLE table-name ALTER COLUMN column-name DROP NOT NULL;
 ```
 
-A new default follows the rules of a default of `CREATE TABLE`: it is converted to the type of the column, and a value that does not convert fails with the error that PostgreSQL gives, such as SQLSTATE `22P02` or `42804`. `SET DEFAULT` with a new expression gives the default a new row in `pg_attrdef`, with a new oid. `SET DEFAULT` with the expression that the column already has keeps the row and its oid, where PostgreSQL gives the row a new oid. `DROP DEFAULT` and `SET DEFAULT NULL` delete the row. The sequence of a `serial` column stays when its default is dropped.
+A new default follows the rules of a default of `CREATE TABLE`: it is converted to the type of the column, and a value that does not convert fails with the error that PostgreSQL gives, such as SQLSTATE `22P02` or `42804`. `SET DEFAULT` gives the default a new row in `pg_attrdef`, with a new oid. `DROP DEFAULT` and `SET DEFAULT NULL` delete the row. The sequence of a `serial` column stays when its default is dropped.
 
 `SET NOT NULL` first reads the rows of the table. If a row has a NULL in the column, the statement fails with SQLSTATE `23502`, and the table does not change. `DROP NOT NULL` of a column of the primary key fails with SQLSTATE `42P16`. A change of the default of a generated column, a change of the default of an identity column, and `DROP NOT NULL` of an identity column fail with SQLSTATE `42601`, as in PostgreSQL.
 
-These cases fail with SQLSTATE `0A000` (feature not supported), where PostgreSQL accepts them:
-
-- A column of a `PRIMARY KEY` or `UNIQUE` constraint, a column with a `CHECK` or `REFERENCES` constraint of the column, and a column that a stored generated column reads
-- `SET NOT NULL` and `DROP NOT NULL` of a generated column, and `SET NOT NULL` of an identity column
-- `SET DEFAULT` with a cast of `NULL`, such as `NULL::int`
-- A prepared statement that runs after the schema changed, so that the engine prepares it again
+`SET DEFAULT` with a cast of `NULL`, such as `NULL::int`, fails with SQLSTATE `0A000` (feature not supported), where PostgreSQL accepts it.
 
 ## Examples
 

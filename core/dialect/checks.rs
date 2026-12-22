@@ -155,6 +155,16 @@ pub trait DialectChecks {
         index: &Index,
     ) -> Result<()>;
 
+    /// Checks that `ALTER COLUMN ... SET/DROP DEFAULT` or `SET/DROP NOT NULL` may make
+    /// `change` to the column `column` of `table`, which can be missing. PostgreSQL refuses,
+    /// for example, `DROP NOT NULL` of a primary key column. SQLite has no such statement.
+    fn check_column_change(
+        &self,
+        table: &BTreeTable,
+        column: &str,
+        change: &crate::ast::ColumnChange,
+    ) -> Result<()>;
+
     /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
     /// `column_index` of `table` in `namespace` when the parent key of a
     /// foreign key includes the column.

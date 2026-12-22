@@ -35,13 +35,14 @@ use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY,
+    ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType, PG_ATTRIBUTE};
 use turso_pg_parser::quote_identifier;
 
-use crate::error::{not_supported, sql_parse_error, sqlstate_error};
+use crate::error::{not_supported, sql_parse_error, sqlstate_error, sqlstate_error_with_hint};
 use crate::ruleutils::{print_stored_expression, PrintMode};
 
 use turso_pg_parser::translator::BOOTSTRAP_SUPERUSER_NAME;
@@ -1242,6 +1243,69 @@ impl DialectChecks for PostgresDialect {
                 .join("\n"),
             ),
         ))
+    }
+
+    /// The errors are those of ATExecColumnDefault, ATExecSetNotNull and ATExecDropNotNull
+    /// (tablecmds.c), in their order.
+    fn check_column_change(
+        &self,
+        table: &BTreeTable,
+        column: &str,
+        change: &ast::ColumnChange,
+    ) -> Result<()> {
+        use ast::ColumnChange;
+
+        if turso_pg_parser::translator::is_system_column(column) {
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!("cannot alter system column \"{column}\""),
+                None,
+            ));
+        }
+        let table_name = table.name.as_str();
+        let Some((_, definition)) = table.get_column(column) else {
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_COLUMN,
+                format!("column \"{column}\" of relation \"{table_name}\" does not exist"),
+                None,
+            ));
+        };
+        if definition.identity.is_some() && !matches!(change, ColumnChange::SetNotNull) {
+            let message =
+                format!("column \"{column}\" of relation \"{table_name}\" is an identity column");
+            return Err(match change {
+                ColumnChange::DropDefault => sqlstate_error_with_hint(
+                    ERRCODE_SYNTAX_ERROR,
+                    message,
+                    "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.",
+                ),
+                _ => sqlstate_error(ERRCODE_SYNTAX_ERROR, message, None),
+            });
+        }
+        let generated_column_hint = match change {
+            ColumnChange::SetDefault(_) => {
+                Some("Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.")
+            }
+            ColumnChange::DropDefault => {
+                Some("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.")
+            }
+            ColumnChange::SetNotNull | ColumnChange::DropNotNull => None,
+        };
+        if let (true, Some(hint)) = (definition.is_generated(), generated_column_hint) {
+            return Err(sqlstate_error_with_hint(
+                ERRCODE_SYNTAX_ERROR,
+                format!("column \"{column}\" of relation \"{table_name}\" is a generated column"),
+                hint,
+            ));
+        }
+        if definition.primary_key() && matches!(change, ColumnChange::DropNotNull) {
+            return Err(sqlstate_error(
+                ERRCODE_INVALID_TABLE_DEFINITION,
+                format!("column \"{column}\" is in a primary key"),
+                None,
+            ));
+        }
+        Ok(())
     }
 
     fn check_column_removal(

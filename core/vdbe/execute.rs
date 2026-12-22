@@ -17063,7 +17063,6 @@ pub(super) fn op_alter_column(
         rename,
         rewritten_triggers,
         renamed_index_methods,
-        dialect_sql,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -17217,12 +17216,10 @@ pub(super) fn op_alter_column(
                             .clone_from(&new_name);
                     }
                     Some(new_column) => {
-                        crate::turso_assert_eq!(
-                            btree.dialect_sql.is_some(),
-                            dialect_sql.is_some(),
-                            "ALTER COLUMN gives new text to the table whose text the dialect wrote"
+                        turso_assert!(
+                            btree.dialect_sql.is_none(),
+                            "ALTER COLUMN is refused for a table whose text the dialect wrote"
                         );
-                        btree.dialect_sql.clone_from(dialect_sql);
                         btree.columns_mut()[*column_index] = new_column.clone();
                     }
                 }
@@ -17492,6 +17489,33 @@ fn replace_trigger_sql(
     trigger.when_clause = when_clause.map(|expr| *expr);
     trigger.commands = commands;
     Ok(())
+}
+
+pub(super) fn op_change_column(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ChangeColumn { data }, insn);
+    let dialect = connection.dialect();
+    connection.with_database_schema_mut(data.db, |schema| {
+        schema.alter_table(
+            data.namespace,
+            &data.table,
+            &dialect,
+            &connection.syms.read(),
+            |btree, _| {
+                btree.dialect_sql.clone_from(&data.dialect_sql);
+                btree.columns_mut()[data.column_index] = data.column.clone();
+                btree.prepare_generated_columns()
+            },
+        )
+    })??;
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_add_constraint(

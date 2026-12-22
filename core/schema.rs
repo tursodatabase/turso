@@ -7980,6 +7980,30 @@ impl Column {
         Ok(col)
     }
 
+    /// Gives the column the default or the NOT NULL of `change`. A new default is not bound.
+    pub(crate) fn apply_change(&mut self, change: &ast::ColumnChange) {
+        match change {
+            ast::ColumnChange::SetDefault(expr) => {
+                self.default =
+                    Some(translate_ident_to_string_literal(expr).unwrap_or_else(|| expr.clone()));
+                self.default_bound = None;
+            }
+            ast::ColumnChange::DropDefault => {
+                self.default = None;
+                self.default_bound = None;
+            }
+            ast::ColumnChange::SetNotNull => {
+                self.set_notnull(true);
+                self.explicit_notnull = true;
+            }
+            ast::ColumnChange::DropNotNull => {
+                self.set_notnull(false);
+                self.explicit_notnull = false;
+                self.notnull_conflict_clause = None;
+            }
+        }
+    }
+
     fn apply_written_type(&mut self, written: &ast::Type) {
         if written.name != self.ty_str {
             self.written_ty_str = Some(written.name.as_str().into());

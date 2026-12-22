@@ -384,8 +384,17 @@ pub struct AlterColumnData {
     pub(crate) rewritten_triggers: Vec<(NamespaceRef, String, String)>,
     pub(crate) renamed_index_methods:
         Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
-    /// The new stored text of the table, when the dialect wrote it
-    /// ([`crate::schema::BTreeTable::dialect_sql`]).
+}
+
+/// Data for ChangeColumn instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct ChangeColumnData {
+    pub(crate) db: usize,
+    pub(crate) namespace: NamespaceId,
+    pub(crate) table: String,
+    pub(crate) column_index: usize,
+    pub(crate) column: Column,
+    /// The dialect's stored text with the change ([`crate::schema::BTreeTable::dialect_sql`]).
     pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
@@ -2186,6 +2195,10 @@ pub enum Insn {
     AlterColumn {
         data: Box<AlterColumnData>,
     },
+    /// Give a column of a table of the in-memory schema another default or NOT NULL.
+    ChangeColumn {
+        data: Box<ChangeColumnData>,
+    },
     /// Add a constraint to a table of the in-memory schema. For a UNIQUE
     /// constraint, also add its automatic index. The statement stores the
     /// constraint and the index before this instruction.
@@ -2675,6 +2688,7 @@ impl InsnVariants {
             InsnVariants::DropColumn => execute::op_drop_column,
             InsnVariants::AddColumn => execute::op_add_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
+            InsnVariants::ChangeColumn => execute::op_change_column,
             InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
@@ -2808,6 +2822,7 @@ impl Insn {
             | Self::DropColumn { .. }
             | Self::AddColumn { .. }
             | Self::AlterColumn { .. }
+            | Self::ChangeColumn { .. }
             | Self::AddConstraint { .. }
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,

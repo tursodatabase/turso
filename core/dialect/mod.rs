@@ -34,12 +34,12 @@ pub use crate::translate::schema::SqliteCatalog;
 pub use crate::translate::stored_names::StoredNames;
 pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, BoundExpressions,
-    Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex,
-    CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DialectCatalog, DropColumn, DropFunction,
-    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView, GrantedPrivilege,
-    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TableText, TempTriggerOfRenamedTable,
+    Catalog, CatalogApply, CatalogCmd, ChangeColumn, CmdContext, CmdOrigin, CreateFunction,
+    CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger,
+    CreateView, CreateVirtualTable, Dependent, DependentObject, DialectCatalog, DropColumn,
+    DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
 pub use funcs::{

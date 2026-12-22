@@ -688,23 +688,6 @@ fn translate_parsed<'a>(
                 })
         })
         .unwrap_or_default();
-    // The translator makes the new column definition of ALTER COLUMN from the stored text.
-    let altered_table_text = turso_pg_parser::alter_column_table(&parse_result)
-        .and_then(|(schema, table)| {
-            relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
-                .into_iter()
-                .find_map(|ns| {
-                    pg_conn.conn.with_schema(ns.database_id(), |s| {
-                        // The first table of the search path with the name is the
-                        // statement's table, with or without a stored text.
-                        let table = s.get_btree_table(ns.target.id, &table)?;
-                        Some(table.dialect_sql.as_deref().and_then(|text| {
-                            catalog::decode_stored_pg_schema_sql(text).map(str::to_string)
-                        }))
-                    })
-                })
-        })
-        .flatten();
     if let Some((schema, table)) = turso_pg_parser::positional_insert_table(&parse_result) {
         let has_generated = relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
             .into_iter()
@@ -751,7 +734,6 @@ fn translate_parsed<'a>(
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_existing_generated_columns(existing_generated)
-        .with_altered_table_text(altered_table_text)
         .with_constraint_name_check(move |_, table, name| {
             constraint_namespace
                 .as_ref()

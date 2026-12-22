@@ -70,12 +70,19 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
             | AlterTableType::AtSetNotNull
             | AlterTableType::AtDropNotNull),
         ) => {
-            let column = stored_column(&mut create, &cmd.name).ok_or_else(|| {
-                ParseError::internal_error(format!(
-                    "the stored text of the table has no column \"{}\"",
-                    cmd.name
-                ))
-            })?;
+            let column = create
+                .table_elts
+                .iter_mut()
+                .find_map(|element| match element.node.as_mut() {
+                    Some(NodeEnum::ColumnDef(column)) if column.colname == cmd.name => Some(column),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    ParseError::internal_error(format!(
+                        "the stored text of the table has no column \"{}\"",
+                        cmd.name
+                    ))
+                })?;
             alter_column_definition(column, subtype, cmd.def.take().map(|def| *def));
         }
         _ => {
@@ -87,29 +94,11 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
     print_create_table(create)
 }
 
-/// The column `name` of `create`, a `CREATE TABLE` statement.
-pub(crate) fn stored_column<'a>(
-    create: &'a mut CreateStmt,
-    name: &str,
-) -> Option<&'a mut ColumnDef> {
-    create
-        .table_elts
-        .iter_mut()
-        .find_map(|element| match element.node.as_mut() {
-            Some(NodeEnum::ColumnDef(column)) if column.colname == name => Some(column.as_mut()),
-            _ => None,
-        })
-}
-
 /// Gives `column`, a column of a stored `CREATE TABLE`, the change of the `ALTER COLUMN`
 /// command `subtype`: SET DEFAULT `default` (DROP DEFAULT when `default` is None), SET NOT
 /// NULL or DROP NOT NULL. The stored text keeps both as column constraints, as CREATE TABLE
 /// writes them, so that a load reads them.
-pub(crate) fn alter_column_definition(
-    column: &mut ColumnDef,
-    subtype: AlterTableType,
-    default: Option<Node>,
-) {
+fn alter_column_definition(column: &mut ColumnDef, subtype: AlterTableType, default: Option<Node>) {
     let is = |constraint: &Node, contype: ConstrType| {
         matches!(
             constraint.node.as_ref(),
@@ -348,7 +337,7 @@ pub fn unqualified_calls_of_table_statement(
 }
 
 /// Parses the stored text of a table as its `CREATE TABLE` statement.
-pub(crate) fn stored_create_table(stored: &str) -> Result<CreateStmt, ParseError> {
+fn stored_create_table(stored: &str) -> Result<CreateStmt, ParseError> {
     let mut parsed = parse_stored_table(stored)?;
     match parsed.protobuf.stmts.as_mut_slice() {
         [raw] => match raw.stmt.take().and_then(|stmt| stmt.node) {

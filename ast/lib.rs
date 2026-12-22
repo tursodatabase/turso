@@ -1738,6 +1738,10 @@ pub enum AlterTableBody {
     AddColumn(ColumnDefinition), // TODO distinction between ADD and ADD COLUMN
     /// `ALTER COLUMN`
     AlterColumn { old: Name, new: ColumnDefinition },
+    /// `ALTER COLUMN ... SET/DROP DEFAULT` or `SET/DROP NOT NULL`: the column keeps the rest
+    /// of its definition. Not SQLite syntax; a frontend translates its own ALTER COLUMN into
+    /// this, and refuses a default that no column can have.
+    ChangeColumn { column: Name, change: ColumnChange },
     /// `RENAME COLUMN`
     RenameColumn {
         /// old name
@@ -1764,6 +1768,16 @@ pub enum AlterTableBody {
     EnableRowSecurity,
     /// `DISABLE ROW LEVEL SECURITY`
     DisableRowSecurity,
+}
+
+/// The change of [`AlterTableBody::ChangeColumn`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ColumnChange {
+    SetDefault(Box<Expr>),
+    DropDefault,
+    SetNotNull,
+    DropNotNull,
 }
 
 /// What kind of relation a schema object is. `ALTER ... OWNER TO` names

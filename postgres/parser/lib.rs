@@ -692,35 +692,6 @@ pub fn altered_column_type(
 /// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
 /// t ADD CONSTRAINT`. Returns None for all other statements.
 pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
-    use pg_query::protobuf::AlterTableType;
-    altered_table(
-        parse_result,
-        &[AlterTableType::AtAddColumn, AlterTableType::AtAddConstraint],
-    )
-}
-
-/// The schema, if the statement names one, and name of the table being
-/// altered, when the statement is `ALTER TABLE t ALTER COLUMN` with SET
-/// DEFAULT, DROP DEFAULT, SET NOT NULL or DROP NOT NULL. Returns None for all
-/// other statements.
-pub fn alter_column_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
-    use pg_query::protobuf::AlterTableType;
-    altered_table(
-        parse_result,
-        &[
-            AlterTableType::AtColumnDefault,
-            AlterTableType::AtSetNotNull,
-            AlterTableType::AtDropNotNull,
-        ],
-    )
-}
-
-/// The schema, if the statement names one, and name of the table of an
-/// `ALTER TABLE` statement whose first command is one of `commands`.
-fn altered_table(
-    parse_result: &ParseResult,
-    commands: &[pg_query::protobuf::AlterTableType],
-) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
     use pg_query::NodeRef;
@@ -734,7 +705,10 @@ fn altered_table(
     let Some(Node::AlterTableCmd(cmd)) = &cmd.node else {
         return None;
     };
-    if !commands.contains(&AlterTableType::try_from(cmd.subtype).ok()?) {
+    if !matches!(
+        AlterTableType::try_from(cmd.subtype).ok()?,
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint
+    ) {
         return None;
     }
     Some((

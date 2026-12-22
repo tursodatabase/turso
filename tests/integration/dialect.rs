@@ -882,21 +882,15 @@ fn alter_table_changes_stored_text_that_the_dialect_wrote_through_the_dialect() 
             stored_sql(&conn, "other"),
             "own text: CREATE TABLE other (  b  TEXT )"
         );
-        conn.execute("ALTER TABLE u ALTER COLUMN e TO e INTEGER")
-            .unwrap();
-        assert_eq!(
-            stored_sql(&conn, "u"),
-            "own text: CREATE TABLE u (  a  INTEGER,  c  TEXT, d INTEGER, e INTEGER )"
-        );
+        let error = conn
+            .execute("ALTER TABLE u ALTER COLUMN e TO e INTEGER")
+            .unwrap_err();
+        assert!(matches!(error, LimboError::NotSupported(_)), "{error}");
         conn.execute("INSERT INTO u VALUES (1, 'x', 2, 'y')")
             .unwrap();
         conn.close().unwrap();
     }
     let conn = open();
-    assert_eq!(
-        stored_sql(&conn, "u"),
-        "own text: CREATE TABLE u (  a  INTEGER,  c  TEXT, d INTEGER, e INTEGER )"
-    );
     assert_eq!(
         conn.prepare("SELECT a, c, d, e FROM u")
             .unwrap()
@@ -986,18 +980,12 @@ impl Dialect for OwnTextDialect {
             TableChange::RenameTable { .. } | TableChange::RenameColumn { .. } => {
                 return Ok(StoredRewrite::Unchanged)
             }
-            TableChange::Alter { statement, .. } => match statement.split_once("ADD COLUMN ") {
-                Some((_, column)) => format!("{}, {column} )", own.strip_suffix(" )").unwrap()),
-                None => {
-                    // `ALTER COLUMN old TO new-definition` of the last column.
-                    let (_, change) = statement
-                        .split_once("ALTER COLUMN ")
-                        .expect("the test adds or alters columns only");
-                    let (old, definition) = change.split_once(" TO ").unwrap();
-                    let start = own.rfind(&format!(", {old} ")).unwrap();
-                    format!("{}, {definition} )", &own[..start])
-                }
-            },
+            TableChange::Alter { statement, .. } => {
+                let (_, column) = statement
+                    .split_once("ADD COLUMN ")
+                    .expect("the test adds columns only");
+                format!("{}, {column} )", own.strip_suffix(" )").unwrap())
+            }
         };
         Ok(StoredRewrite::Text(format!("{}{rewritten}", Self::PREFIX)))
     }

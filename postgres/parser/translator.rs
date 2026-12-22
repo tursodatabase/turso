@@ -90,10 +90,6 @@ pub struct PostgreSQLTranslator {
     relation_name_is_taken: Option<RelationNameCheck>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
     existing_generated_columns: Vec<String>,
-    /// The stored `CREATE TABLE` text of the table of an `ALTER COLUMN`: Some(None) when the
-    /// table has no such text, None when the session gave none (a prepare again after a
-    /// schema change).
-    altered_table_text: Option<Option<String>>,
     /// None when nothing is known about the schema, as in tests.
     constraint_name_use: Option<ConstraintNameCheck>,
     /// Whether the translator refuses a UNIQUE constraint that names a column
@@ -130,12 +126,6 @@ impl PostgreSQLTranslator {
     /// table with these generated columns.
     pub fn with_existing_generated_columns(mut self, columns: Vec<String>) -> Self {
         self.existing_generated_columns = columns;
-        self
-    }
-
-    /// Translate an `ALTER COLUMN` of a table with the stored `CREATE TABLE` text `text`.
-    pub fn with_altered_table_text(mut self, text: Option<String>) -> Self {
-        self.altered_table_text = Some(text);
         self
     }
 
@@ -1489,9 +1479,14 @@ impl PostgreSQLTranslator {
             }
             AlterTableType::AtColumnDefault
             | AlterTableType::AtSetNotNull
-            | AlterTableType::AtDropNotNull => {
-                self.translate_alter_column(relation, cmd, subtype)?
-            }
+            | AlterTableType::AtDropNotNull => ast::AlterTableBody::ChangeColumn {
+                column: exact_name(&cmd.name),
+                change: match subtype {
+                    AlterTableType::AtColumnDefault => self.translate_default_change(cmd)?,
+                    AlterTableType::AtSetNotNull => ast::ColumnChange::SetNotNull,
+                    _ => ast::ColumnChange::DropNotNull,
+                },
+            },
             AlterTableType::AtAddConstraint => {
                 let Some(Node::Constraint(constraint)) =
                     cmd.def.as_ref().and_then(|def| def.node.as_ref())
@@ -1862,130 +1857,24 @@ impl PostgreSQLTranslator {
         }
     }
 
-    /// Translates `ALTER COLUMN ... SET/DROP DEFAULT` or `SET/DROP NOT NULL` of `relation` to
-    /// the new column definition: the definition in the stored table text, with the change of
-    /// `cmd`. The errors are those of ATExecColumnDefault, ATExecSetNotNull and
-    /// ATExecDropNotNull (tablecmds.c), in their order.
-    fn translate_alter_column(
+    /// Translates `ALTER COLUMN ... SET DEFAULT` or `DROP DEFAULT`.
+    fn translate_default_change(
         &self,
-        relation: &pg_query::protobuf::RangeVar,
         cmd: &pg_query::protobuf::AlterTableCmd,
-        subtype: pg_query::protobuf::AlterTableType,
-    ) -> Result<ast::AlterTableBody, ParseError> {
-        use pg_query::protobuf::{AlterTableType, ConstrType};
-        use pg_query::NodeEnum;
-
-        let table = &relation.relname;
-        // FIXME(pg-stored-text): the session gives the translator the stored text of the
-        // table. When the engine prepares the statement again after a schema change, the
-        // translator gets no text. A copy of the text in the frontend's schema state
-        // replaces this refusal.
-        let Some(text) = &self.altered_table_text else {
-            return Err(ParseError::not_supported(
-                "ALTER COLUMN that is prepared again after a change of the schema",
-            ));
+    ) -> Result<ast::ColumnChange, ParseError> {
+        let Some(default) = cmd.def.as_deref() else {
+            return Ok(ast::ColumnChange::DropDefault);
         };
-        let Some(text) = text else {
-            return Err(ParseError::not_supported(format!(
-                "ALTER COLUMN of \"{table}\", a table that has no stored CREATE TABLE text"
-            )));
-        };
-        let mut create = crate::stored_table::stored_create_table(text)?;
-        let name = cmd.name.as_str();
-        let table_keys = table_key_columns(&create);
-        let read_by_stored_column = columns_of_stored_generated_columns(&mut create)?
-            .iter()
-            .any(|column| column == name);
-        let Some(column) = crate::stored_table::stored_column(&mut create, name) else {
-            return Err(ParseError::sqlstate(
-                ERRCODE_UNDEFINED_COLUMN,
-                format!("column \"{name}\" of relation \"{table}\" does not exist"),
-            ));
-        };
-        let has = |contype: ConstrType| {
-            column.constraints.iter().any(|constraint| {
-                matches!(&constraint.node, Some(NodeEnum::Constraint(constraint))
-                    if constraint.contype == contype as i32)
-            })
-        };
-        let is_identity = has(ConstrType::ConstrIdentity);
-        let is_generated = has(ConstrType::ConstrGenerated);
-        let in_table_key = |contype: ConstrType| {
-            table_keys
-                .iter()
-                .any(|(key_type, key)| *key_type == contype && key == name)
-        };
-        let is_primary_key =
-            has(ConstrType::ConstrPrimary) || in_table_key(ConstrType::ConstrPrimary);
-        let is_key = is_primary_key
-            || has(ConstrType::ConstrUnique)
-            || in_table_key(ConstrType::ConstrUnique);
-        let has_column_constraints = has(ConstrType::ConstrForeign) || has(ConstrType::ConstrCheck);
-        let drops_default = cmd.def.is_none();
-        if is_identity && subtype != AlterTableType::AtSetNotNull {
-            let error = ParseError::sqlstate(
-                ERRCODE_SYNTAX_ERROR,
-                format!("column \"{name}\" of relation \"{table}\" is an identity column"),
-            );
-            return Err(match (subtype, drops_default) {
-                (AlterTableType::AtColumnDefault, true) => {
-                    error.with_hint("Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.")
-                }
-                _ => error,
-            });
-        }
-        if is_generated && subtype == AlterTableType::AtColumnDefault {
-            return Err(ParseError::sqlstate(
-                ERRCODE_SYNTAX_ERROR,
-                format!("column \"{name}\" of relation \"{table}\" is a generated column"),
-            )
-            .with_hint(if drops_default {
-                "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead."
-            } else {
-                "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead."
-            }));
-        }
-        if is_primary_key && subtype == AlterTableType::AtDropNotNull {
-            return Err(ParseError::sqlstate(
-                ERRCODE_INVALID_TABLE_DEFINITION,
-                format!("column \"{name}\" is in a primary key"),
-            ));
-        }
-        // FIXME(pg-alter-column): PostgreSQL changes one pg_attrdef row or attnotnull and
-        // keeps the rest of the column. Core replaces the whole column definition, which
-        // cannot carry a key and whose CHECK and REFERENCES replace the column's. Core also
-        // refuses a generated column and a column that a stored generated column reads. A
-        // core change of only the default or the NOT NULL replaces this refusal.
-        if is_key || has_column_constraints || is_identity || is_generated || read_by_stored_column
-        {
-            let command = match subtype {
-                AlterTableType::AtColumnDefault if drops_default => "DROP DEFAULT",
-                AlterTableType::AtColumnDefault => "SET DEFAULT",
-                AlterTableType::AtSetNotNull => "SET NOT NULL",
-                _ => "DROP NOT NULL",
-            };
-            return Err(ParseError::not_supported(format!(
-                "ALTER COLUMN {command} of a key column, a column with CHECK or REFERENCES, \
-                 an identity or generated column, or a column that a stored generated column reads"
-            )));
-        }
         // FIXME(pg-catalog): PostgreSQL stores no default when the default, converted to the
         // column type, is a NULL constant (AddRelationNewConstraints of heap.c). A cast of
         // NULL is one only when its type converts to the column type. The type of the
         // converted default replaces this refusal. A plain NULL is no default for any type.
-        if cmd.def.as_deref().is_some_and(is_cast_of_null) {
+        if is_cast_of_null(default) {
             return Err(ParseError::not_supported("SET DEFAULT of a cast of NULL"));
         }
-        let mut changed = column.clone();
-        crate::stored_table::alter_column_definition(
-            &mut changed,
-            subtype,
-            cmd.def.as_deref().cloned(),
-        );
-        Ok(ast::AlterTableBody::AlterColumn {
-            old: exact_name(name),
-            new: self.translate_column_def(&changed)?,
-        })
+        Ok(ast::ColumnChange::SetDefault(Box::new(
+            self.translate_default_expr(default)?,
+        )))
     }
 
     /// Translate a PG ColumnDef to a Turso ColumnDefinition AST node.
@@ -7049,7 +6938,7 @@ fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
 }
 
 /// Whether `name` is a PostgreSQL system column.
-fn is_system_column(name: &str) -> bool {
+pub fn is_system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
@@ -9257,75 +9146,6 @@ fn node_ref_name(node: &NodeRef) -> String {
     camel_to_sql(variant.trim_end_matches("Stmt"))
 }
 
-/// The columns of the PRIMARY KEY and UNIQUE table constraints of `create`, each with the
-/// type of its constraint.
-fn table_key_columns(
-    create: &pg_query::protobuf::CreateStmt,
-) -> Vec<(pg_query::protobuf::ConstrType, String)> {
-    use pg_query::protobuf::ConstrType;
-    use pg_query::NodeEnum;
-
-    let mut keys = Vec::new();
-    for element in &create.table_elts {
-        let Some(NodeEnum::Constraint(constraint)) = &element.node else {
-            continue;
-        };
-        let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
-        if matches!(
-            contype,
-            ConstrType::ConstrPrimary | ConstrType::ConstrUnique
-        ) {
-            keys.extend(
-                constraint
-                    .keys
-                    .iter()
-                    .filter_map(string_value)
-                    .map(|key| (contype, key.to_string())),
-            );
-        }
-    }
-    keys
-}
-
-/// The columns that the stored generated columns of `create` read.
-fn columns_of_stored_generated_columns(
-    create: &mut pg_query::protobuf::CreateStmt,
-) -> Result<Vec<String>, ParseError> {
-    use pg_query::protobuf::ConstrType;
-    use pg_query::NodeEnum;
-
-    let mut columns = Vec::new();
-    for element in &mut create.table_elts {
-        let Some(NodeEnum::ColumnDef(column)) = element.node.as_mut() else {
-            continue;
-        };
-        for constraint in &mut column.constraints {
-            let Some(NodeEnum::Constraint(constraint)) = constraint.node.as_mut() else {
-                continue;
-            };
-            if constraint.contype != ConstrType::ConstrGenerated as i32
-                || constraint.generated_kind != "s"
-            {
-                continue;
-            }
-            if let Some(expression) = constraint.raw_expr.as_deref_mut() {
-                crate::policy_condition::for_each_node(expression, &mut |node| {
-                    if let NodeEnum::ColumnRef(reference) = node {
-                        columns.extend(
-                            reference
-                                .fields
-                                .last()
-                                .and_then(string_value)
-                                .map(str::to_string),
-                        );
-                    }
-                })?;
-            }
-        }
-    }
-    Ok(columns)
-}
-
 /// Whether `expression` is NULL with one or more casts.
 fn is_cast_of_null(expression: &pg_query::protobuf::Node) -> bool {
     use pg_query::NodeEnum;
@@ -11324,28 +11144,33 @@ mod tests {
         );
     }
 
+    /// The statement holds only the change, so the translator needs nothing of the table and
+    /// the engine can prepare the statement again from its text.
     #[test]
-    fn test_alter_table_set_not_null_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN name SET NOT NULL";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
+    fn alter_column_translates_to_only_the_change() {
+        let change_of = |change: &str| {
+            let sql = format!("ALTER TABLE users ALTER COLUMN name {change}");
+            let parsed = crate::parse(&sql).unwrap();
+            let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+            let ast::Stmt::AlterTable(ast::AlterTable {
+                body: ast::AlterTableBody::ChangeColumn { column, change },
+                ..
+            }) = translated
+            else {
+                panic!("{sql}: {translated:?}");
+            };
+            assert_eq!(column.as_str(), "name");
+            change
+        };
+        assert_eq!(
+            change_of("SET DEFAULT 1"),
+            ast::ColumnChange::SetDefault(Box::new(ast::Expr::Literal(ast::Literal::Numeric(
+                "1".into()
+            ))))
         );
-    }
-
-    #[test]
-    fn test_alter_table_set_default_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT now()";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
-        );
+        assert_eq!(change_of("DROP DEFAULT"), ast::ColumnChange::DropDefault);
+        assert_eq!(change_of("SET NOT NULL"), ast::ColumnChange::SetNotNull);
+        assert_eq!(change_of("DROP NOT NULL"), ast::ColumnChange::DropNotNull);
     }
 
     /// Extract the WHERE clause of a translated single SELECT.
