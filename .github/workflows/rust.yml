@@ -545,8 +545,14 @@ jobs:
   #         cargo run -p turso_stress -- --check-uncontrolled-nondeterminism
 
   clippy:
+    name: clippy (${{ matrix.suite }})
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
+    # Clippy of the workspace is the slowest check, so it has its own job.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [workspace, other checks]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -560,11 +566,13 @@ jobs:
         with:
           prefix-key: "v1-rust"
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'workspace' }}
       - name: Clippy
+        if: matrix.suite == 'workspace'
         run: |
           cargo clippy --workspace --all-features --all-targets --locked --exclude memory-benchmark -- --deny=warnings
       - name: Clippy with specs
+        if: matrix.suite == 'other checks'
         # A normal build does not compile the `turso_macros::spec` specs.
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ env.SPEC_RUSTFLAGS }}
@@ -572,6 +580,7 @@ jobs:
         run: |
           cargo clippy -p turso_core --all-targets --locked -- --deny=warnings
       - name: ast-grep rules
+        if: matrix.suite == 'other checks'
         run: |
           npm install --global @ast-grep/cli@0.51.3
           scripts/lint/gen-funnel-rules.sh --check
@@ -583,6 +592,7 @@ jobs:
       # pull requests. Thus a push to main also builds the tool when the cache
       # does not have it.
       - name: Restore the visibility tool
+        if: matrix.suite == 'other checks'
         id: visibility-tool
         uses: actions/cache@v4
         with:
@@ -592,7 +602,7 @@ jobs:
         # tools/visibility is not in the workspace, so the steps above do not
         # check it. The cache keeps the tool only when the job succeeds, so a
         # tool from the cache passed these checks.
-        if: steps.visibility-tool.outputs.cache-hit != 'true'
+        if: matrix.suite == 'other checks' && steps.visibility-tool.outputs.cache-hit != 'true'
         run: |
           rustup component add rustc-dev
           target_dir="$(scripts/cargo-target-dir)"
@@ -605,7 +615,7 @@ jobs:
           cp "$target_dir/debug/turso-visibility" ~/.cache/turso-visibility/
       - name: Visibility of changed items
         # Only a pull request has a base to compare with.
-        if: github.event_name == 'pull_request'
+        if: matrix.suite == 'other checks' && github.event_name == 'pull_request'
         run: |
           TURSO_VISIBILITY_BIN="$HOME/.cache/turso-visibility/turso-visibility" scripts/lint/visibility.sh --base HEAD^1
 
@@ -1187,7 +1197,7 @@ jobs:
       # and takes less time.
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 30
     strategy:
       fail-fast: false
