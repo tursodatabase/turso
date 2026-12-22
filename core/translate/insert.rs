@@ -333,11 +333,16 @@ pub(super) fn bind_insert_statement(
                 crate::util::table_name_for_error(&tbl_name)
             );
         }
-        if !overriding_system_value && !connection.writes_stored_values() {
-            ensure_no_always_identity_values(&table, &columns, &body)?;
-        }
         false
     };
+    let refuses_identity_values = !overriding_system_value && !connection.writes_stored_values();
+    if refuses_identity_values {
+        ensure_no_always_identity_values(&table, &columns, &body)?;
+    }
+    let gives_query_values = matches!(
+        &body,
+        InsertBody::Select(select, _) if matches!(select.body.select, OneSelect::Select { .. })
+    );
     let BoundInsertValues {
         values,
         mut upsert_actions,
@@ -487,6 +492,11 @@ pub(super) fn bind_insert_statement(
         _ => values.len(),
     };
     let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
+    if refuses_identity_values && gives_query_values {
+        for column in targets.iter().filter_map(|target| target.column(&table)) {
+            column.ensure_insert_value_allowed()?;
+        }
+    }
     if let InsertSource::Query(query) = &mut source {
         // The typer converts each value to its column's type, for any table.
         resolver
@@ -2334,8 +2344,9 @@ pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
     found_subquery
 }
 
-/// Returns an error if the INSERT writes a value other than DEFAULT to a
-/// `GENERATED ALWAYS AS IDENTITY` column.
+/// Returns an error if a VALUES list of the INSERT writes a value other than DEFAULT to a
+/// `GENERATED ALWAYS AS IDENTITY` column. A query is checked when its columns are known:
+/// `INSERT INTO t SELECT * FROM u`.
 fn ensure_no_always_identity_values(
     table: &Table,
     columns: &[ast::Name],
@@ -2369,16 +2380,7 @@ fn ensure_no_always_identity_values(
                     }
                 }
             }
-            OneSelect::Select { .. } => {
-                let value_count = if columns.is_empty() {
-                    table.columns().len()
-                } else {
-                    columns.len()
-                };
-                for position in 0..value_count {
-                    ensure_value_allowed_at(table, columns, position)?;
-                }
-            }
+            OneSelect::Select { .. } => {}
         }
     }
     Ok(())

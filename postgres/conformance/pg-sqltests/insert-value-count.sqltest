@@ -103,3 +103,53 @@ test rows-of-values-of-different-lengths {
 expect error {
     VALUES lists must all be the same length
 }
+
+# An identity column that gets no value from the query takes its sequence.
+setup identity {
+    CREATE TABLE i (a int, id int GENERATED ALWAYS AS IDENTITY, c text);
+}
+
+@setup identity
+test fewer-columns-of-select-before-an-identity-column {
+    INSERT INTO i SELECT 5;
+    INSERT INTO i SELECT DISTINCT 6;
+    INSERT INTO i SELECT 7 UNION SELECT 7;
+    INSERT INTO i VALUES (8), (9);
+    INSERT INTO i OVERRIDING SYSTEM VALUE SELECT 10;
+    SELECT a, id, c IS NULL FROM i ORDER BY id;
+}
+expect {
+    5|1|t
+    6|2|t
+    7|3|t
+    8|4|t
+    9|5|t
+    10|6|t
+}
+
+@setup identity
+test fewer-columns-of-select-with-an-identity-column {
+    INSERT INTO i SELECT 5, 6;
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "id"
+}
+
+@setup identity
+test fewer-columns-of-union-with-an-identity-column {
+    INSERT INTO i SELECT 5, 6 UNION SELECT 7, 8;
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "id"
+}
+
+@setup identity
+test fewer-columns-of-select-overriding-system-value {
+    INSERT INTO i OVERRIDING SYSTEM VALUE SELECT 5, 6;
+    SELECT a, id, c IS NULL FROM i;
+}
+expect {
+    5|6|t
+}
