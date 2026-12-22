@@ -1133,6 +1133,33 @@ expect error {
     permission denied for table t
 }
 
+test insert-fewer-values-into-granted-columns {
+    CREATE ROLE cp_ins_fewer;
+    CREATE TABLE t (id int, s text DEFAULT 'd');
+    GRANT INSERT (id) ON t TO cp_ins_fewer;
+    SET ROLE cp_ins_fewer;
+    INSERT INTO t VALUES (1);
+    INSERT INTO t SELECT 2;
+    RESET ROLE;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|d
+    2|d
+}
+
+test insert-fewer-values-into-another-column-fails {
+    CREATE ROLE cp_ins_fewer_other;
+    CREATE TABLE t (id int, s text DEFAULT 'd');
+    GRANT INSERT (s) ON t TO cp_ins_fewer_other;
+    SET ROLE cp_ins_fewer_other;
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
 test insert-without-a-column-list-when-every-column-is-granted {
     CREATE ROLE cp_ins_all;
     CREATE TABLE t (id int PRIMARY KEY, s text);

@@ -429,6 +429,10 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn insert_counts_generated_columns(&self) -> bool {
+        false
+    }
+
     fn converts_values_before_not_null(&self) -> bool {
         false
     }
@@ -546,6 +550,10 @@ impl DialectChecks for DialectThatCannotParse {
         _terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    fn check_insert_fewer_values(&self, refusal: Refusal<'_>) -> Result<()> {
+        Err(refusal.sqlite_error())
     }
 
     fn check_schema_expression_is_immutable(

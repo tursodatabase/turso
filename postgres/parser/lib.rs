@@ -717,25 +717,6 @@ pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<Strin
     ))
 }
 
-/// Returns the (schema, table) of a positional VALUES INSERT (no explicit column list).
-/// Returns None for any other statement, for INSERT with a column list, or for DEFAULT VALUES.
-pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
-    use pg_query::NodeRef;
-
-    let nodes = parse_result.protobuf.nodes();
-    let (NodeRef::InsertStmt(insert), ..) = nodes.first()? else {
-        return None;
-    };
-    if !insert.cols.is_empty() || insert.select_stmt.is_none() {
-        return None;
-    }
-    let relation = insert.relation.as_ref()?;
-    Some((
-        (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
-        relation.relname.clone(),
-    ))
-}
-
 /// The relations that the FROM list of an UPDATE, or the USING list of a
 /// DELETE, joins with the target: the schema each name has, if any, and the
 /// name itself, in the order they are written. It leaves out a relation that

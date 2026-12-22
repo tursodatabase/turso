@@ -565,10 +565,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
             && msg.contains(" after drop column: no such column"))
     {
         ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST
-    } else if msg.starts_with("cannot INSERT into generated column ")
-        || msg.starts_with("cannot UPDATE generated column ")
-        || is_identity_write_error(msg)
-    {
+    } else if msg.starts_with("cannot UPDATE generated column ") || is_identity_write_error(msg) {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -841,10 +838,6 @@ mod tests {
             (
                 "error in table t after drop column: no such column: a",
                 ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
-                "cannot INSERT into generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
             ),
             (
                 "cannot UPDATE generated column \"b\"",

@@ -786,6 +786,10 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn insert_counts_generated_columns(&self) -> bool {
+        true
+    }
+
     // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
     // byte order of their names: `tgname` has the collation C, so `"B"` and
     // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
@@ -962,6 +966,10 @@ impl DialectChecks for PostgresDialect {
                 "for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn check_insert_fewer_values(&self, _refusal: turso_core::dialect::Refusal<'_>) -> Result<()> {
         Ok(())
     }
 
