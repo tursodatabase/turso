@@ -1,15 +1,18 @@
 //! Edits the stored text of a user table, a PostgreSQL `CREATE TABLE` statement.
 //! An `ALTER TABLE` edits the parse tree of that text, and pg_query prints the new text.
 
-use pg_query::protobuf::{AlterTableType, ConstrType, CreateStmt, Node, RangeVar};
+use pg_query::protobuf::{
+    AlterTableType, ColumnDef, ConstrType, Constraint, CreateStmt, Node, RangeVar,
+};
 use pg_query::NodeEnum;
 
 use crate::policy_condition::for_each_node;
 use crate::translator::{bare_table_name, string_value};
 use crate::{parse_stored_table, ParseError};
 
-/// The stored table text after an `ALTER TABLE` with one `ADD COLUMN`, `DROP COLUMN` or
-/// `ADD CONSTRAINT`. New columns and constraints keep the session's spelling.
+/// The stored table text after an `ALTER TABLE` with one `ADD COLUMN`, `DROP COLUMN`,
+/// `ADD CONSTRAINT`, or `ALTER COLUMN` that changes a default or a NOT NULL. New columns and
+/// constraints keep the session's spelling.
 pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, ParseError> {
     let mut create = stored_create_table(stored)?;
     let mut parsed = parse_stored_table(statement)?;
@@ -62,6 +65,26 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
                 )));
             }
         }
+        Ok(
+            subtype @ (AlterTableType::AtColumnDefault
+            | AlterTableType::AtSetNotNull
+            | AlterTableType::AtDropNotNull),
+        ) => {
+            let column = create
+                .table_elts
+                .iter_mut()
+                .find_map(|element| match element.node.as_mut() {
+                    Some(NodeEnum::ColumnDef(column)) if column.colname == cmd.name => Some(column),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    ParseError::internal_error(format!(
+                        "the stored text of the table has no column \"{}\"",
+                        cmd.name
+                    ))
+                })?;
+            alter_column_definition(column, subtype, cmd.def.take().map(|def| *def));
+        }
         _ => {
             return Err(ParseError::not_supported(
                 "this ALTER TABLE command for the stored text of a table",
@@ -69,6 +92,55 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
         }
     }
     print_create_table(create)
+}
+
+/// Gives `column`, a column of a stored `CREATE TABLE`, the change of the `ALTER COLUMN`
+/// command `subtype`: SET DEFAULT `default` (DROP DEFAULT when `default` is None), SET NOT
+/// NULL or DROP NOT NULL. The stored text keeps both as column constraints, as CREATE TABLE
+/// writes them, so that a load reads them.
+fn alter_column_definition(column: &mut ColumnDef, subtype: AlterTableType, default: Option<Node>) {
+    let is = |constraint: &Node, contype: ConstrType| {
+        matches!(
+            constraint.node.as_ref(),
+            Some(NodeEnum::Constraint(constraint)) if constraint.contype == contype as i32
+        )
+    };
+    let constraints = &mut column.constraints;
+    let added = match subtype {
+        AlterTableType::AtColumnDefault => {
+            constraints.retain(|constraint| !is(constraint, ConstrType::ConstrDefault));
+            // PostgreSQL stores no default for a NULL default (AddRelationNewConstraints of
+            // heap.c).
+            default
+                .filter(|default| {
+                    !matches!(&default.node, Some(NodeEnum::AConst(constant)) if constant.isnull)
+                })
+                .map(|default| Constraint {
+                    contype: ConstrType::ConstrDefault as i32,
+                    raw_expr: Some(Box::new(default)),
+                    location: -1,
+                    ..Default::default()
+                })
+        }
+        // A NOT NULL that the column has keeps its name.
+        AlterTableType::AtSetNotNull => (!constraints
+            .iter()
+            .any(|constraint| is(constraint, ConstrType::ConstrNotnull)))
+        .then(|| Constraint {
+            contype: ConstrType::ConstrNotnull as i32,
+            location: -1,
+            ..Default::default()
+        }),
+        AlterTableType::AtDropNotNull => {
+            constraints.retain(|constraint| !is(constraint, ConstrType::ConstrNotnull));
+            column.is_not_null = false;
+            None
+        }
+        other => unreachable!("{other:?} is not a change of a default or of a NOT NULL"),
+    };
+    constraints.extend(added.map(|constraint| Node {
+        node: Some(NodeEnum::Constraint(Box::new(constraint))),
+    }));
 }
 
 /// The stored text after the table `from` is renamed to `to`. None when `stored` names
@@ -221,13 +293,19 @@ pub fn unqualified_calls_of_table_statement(
             });
         }
         Some(NodeEnum::AlterTableStmt(alter)) => {
-            let definitions = alter
-                .cmds
-                .iter_mut()
-                .filter_map(|cmd| match cmd.node.as_mut() {
-                    Some(NodeEnum::AlterTableCmd(cmd)) => cmd.def.as_deref_mut(),
-                    _ => None,
-                });
+            let mut definitions = Vec::new();
+            for cmd in &mut alter.cmds {
+                let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node.as_mut() else {
+                    continue;
+                };
+                let sets_default = cmd.subtype == AlterTableType::AtColumnDefault as i32;
+                match cmd.def.as_deref_mut() {
+                    // The definition of SET DEFAULT is the expression itself.
+                    Some(expression) if sets_default => read(expression, false),
+                    Some(definition) => definitions.push(definition),
+                    None => {}
+                }
+            }
             for_each_constraint(definitions, &mut |constraint| {
                 if let Some(expression) = constraint.raw_expr.as_deref_mut() {
                     read(expression, false);
@@ -581,10 +659,31 @@ mod tests {
     }
 
     #[test]
+    fn alter_column_changes_the_default_and_the_not_null_of_the_column() {
+        let stored = format!("CREATE TABLE {T} (id int, d int DEFAULT 5 NOT NULL)");
+        let changes = [
+            ("SET DEFAULT 7", "id int, d int NOT NULL DEFAULT 7"),
+            ("SET DEFAULT NULL", "id int, d int NOT NULL"),
+            ("DROP DEFAULT", "id int, d int NOT NULL"),
+            ("DROP NOT NULL", "id int, d int DEFAULT 5"),
+            ("SET NOT NULL", "id int, d int DEFAULT 5 NOT NULL"),
+        ];
+        for (change, columns) in changes {
+            assert_eq!(
+                alter_stored_table(&stored, &format!("ALTER TABLE t ALTER COLUMN d {change}"))
+                    .unwrap(),
+                format!("CREATE TABLE {T} ({columns})"),
+                "{change}"
+            );
+        }
+        assert!(alter_stored_table(&stored, "ALTER TABLE t ALTER COLUMN z DROP DEFAULT").is_err());
+    }
+
+    #[test]
     fn other_alter_table_commands_are_refused() {
         let stored = format!("CREATE TABLE {T} (id int)");
-        let error =
-            alter_stored_table(&stored, "ALTER TABLE t ALTER COLUMN id SET NOT NULL").unwrap_err();
+        let error = alter_stored_table(&stored, "ALTER TABLE t ALTER COLUMN id SET STORAGE PLAIN")
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -748,6 +847,10 @@ mod tests {
         assert_eq!(
             calls("ALTER TABLE t ADD CONSTRAINT c CHECK (pos(v))"),
             [("pos".to_string(), 1, "pos(v))")]
+        );
+        assert_eq!(
+            calls("ALTER TABLE t ALTER COLUMN v SET DEFAULT k(1)"),
+            [("k".to_string(), 1, "k(1)")]
         );
         assert_eq!(calls("ALTER TABLE t DROP COLUMN v"), []);
         assert_eq!(

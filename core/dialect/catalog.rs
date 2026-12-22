@@ -251,6 +251,7 @@ pub enum CatalogCmd<'a> {
     RenameTable(RenameTable<'a>),
     RenameColumn(RenameColumn<'a>),
     AlterColumn(AlterColumn<'a>),
+    ChangeColumn(ChangeColumn<'a>),
     AddColumn(AddColumn<'a>),
     DropColumn(DropColumn<'a>),
     AddConstraint(AddConstraint<'a>),
@@ -499,6 +500,18 @@ pub struct AlterColumn<'a> {
     pub old_name: &'a str,
     pub written_old_name: &'a str,
     pub definition: &'a ast::ColumnDefinition,
+}
+
+/// A column that gets or loses its default or its NOT NULL. `table` is the table with the
+/// change.
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeColumn<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table: &'a BTreeTable,
+    pub column_index: usize,
+    pub change: &'a ast::ColumnChange,
+    pub statement: &'a str,
 }
 
 /// A table that gets a new last column. `table` is the table with it.

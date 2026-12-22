@@ -1057,7 +1057,13 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         NodeEnum::CreateStmt(create) => nodes(&create.table_elts, stored),
         NodeEnum::AlterTableStmt(alter) => nodes(&alter.cmds, stored),
         NodeEnum::AlterTableCmd(cmd) => {
-            if let Some(def) = cmd.def.as_deref().and_then(|def| def.node.as_ref()) {
+            let Some(def) = cmd.def.as_deref().and_then(|def| def.node.as_ref()) else {
+                return;
+            };
+            // The definition of `ALTER COLUMN ... SET DEFAULT` is the default expression.
+            if cmd.subtype == pg_query::protobuf::AlterTableType::AtColumnDefault as i32 {
+                stored.expressions.push(def);
+            } else {
                 collect_stored_expressions(def, stored);
             }
         }

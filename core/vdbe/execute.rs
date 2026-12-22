@@ -11489,7 +11489,7 @@ fn normalize_table_change_record(
     for column in table.columns().iter().skip(values.len()) {
         let mut value = if column.is_rowid_alias() {
             Value::from_i64(rowid)
-        } else if let Some(default) = column.default.as_deref() {
+        } else if let Some(default) = column.default_of_older_rows() {
             crate::translate::alter::eval_constant_default_value(default)?
         } else {
             Value::Null
@@ -17489,6 +17489,33 @@ fn replace_trigger_sql(
     trigger.when_clause = when_clause.map(|expr| *expr);
     trigger.commands = commands;
     Ok(())
+}
+
+pub(super) fn op_change_column(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ChangeColumn { data }, insn);
+    let dialect = connection.dialect();
+    connection.with_database_schema_mut(data.db, |schema| {
+        schema.alter_table(
+            data.namespace,
+            &data.table,
+            &dialect,
+            &connection.syms.read(),
+            |btree, _| {
+                btree.dialect_sql.clone_from(&data.dialect_sql);
+                btree.columns_mut()[data.column_index] = data.column.clone();
+                btree.prepare_generated_columns()
+            },
+        )
+    })??;
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_add_constraint(

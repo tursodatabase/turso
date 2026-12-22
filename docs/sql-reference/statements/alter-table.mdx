@@ -319,6 +319,23 @@ ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners; -- pets_owner_id_
 ALTER TABLE pets ADD CONSTRAINT name_not_empty CHECK (name <> '');
 ```
 
+## ALTER COLUMN SET/DROP DEFAULT and SET/DROP NOT NULL (PostgreSQL frontend)
+
+The PostgreSQL frontend accepts these forms of PostgreSQL's `ALTER COLUMN`:
+
+```sql
+ALTER TABLE table-name ALTER COLUMN column-name SET DEFAULT expression;
+ALTER TABLE table-name ALTER COLUMN column-name DROP DEFAULT;
+ALTER TABLE table-name ALTER COLUMN column-name SET NOT NULL;
+ALTER TABLE table-name ALTER COLUMN column-name DROP NOT NULL;
+```
+
+A new default follows the rules of a default of `CREATE TABLE`: it is converted to the type of the column, and a value that does not convert fails with the error that PostgreSQL gives, such as SQLSTATE `22P02` or `42804`. `SET DEFAULT` gives the default a new row in `pg_attrdef`, with a new oid. `DROP DEFAULT` and `SET DEFAULT NULL` delete the row. The sequence of a `serial` column stays when its default is dropped.
+
+`SET NOT NULL` first reads the rows of the table. If a row has a NULL in the column, the statement fails with SQLSTATE `23502`, and the table does not change. `DROP NOT NULL` of a column of the primary key fails with SQLSTATE `42P16`. A change of the default of a generated column, a change of the default of an identity column, and `DROP NOT NULL` of an identity column fail with SQLSTATE `42601`, as in PostgreSQL.
+
+`SET DEFAULT` with a cast of `NULL`, such as `NULL::int`, fails with SQLSTATE `0A000` (feature not supported), where PostgreSQL accepts it.
+
 ## Examples
 
 ### Complete Schema Evolution

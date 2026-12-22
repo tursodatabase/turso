@@ -2,6 +2,7 @@
 //! each stored generated column. A reopen loads the rows and checks them
 //! against the tables, so the rows that DDL writes must match the tables.
 
+use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_pg::Connection;
 
@@ -107,6 +108,143 @@ fn stored_defaults_keep_their_oids_across_a_reopen_after_ddl(db: TempDatabase) {
     let db = db.reopen();
     let conn = db.connect_postgres();
     assert_eq!(defaults(&conn), after);
+}
+
+#[turso_macros::test(mvcc)]
+fn alter_column_defaults_and_not_null_are_kept_across_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, s text UNIQUE, d int DEFAULT 5 CHECK (d > 0), \
+         n int NOT NULL, c serial, g int GENERATED ALWAYS AS (id * 2) STORED)",
+        "INSERT INTO t (id, s, n) VALUES (1, 'a', 1)",
+        "ALTER TABLE t ALTER COLUMN s SET DEFAULT lower('X')",
+        "ALTER TABLE t ALTER COLUMN d SET DEFAULT 2.6",
+        "ALTER TABLE t ALTER COLUMN s SET NOT NULL",
+        "ALTER TABLE t ALTER COLUMN n DROP NOT NULL",
+        "ALTER TABLE t ALTER COLUMN c DROP DEFAULT",
+        "ALTER TABLE t ALTER COLUMN id SET NOT NULL",
+        "ALTER TABLE t ALTER COLUMN g SET NOT NULL",
+    ] {
+        conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A reload checks the rows against the tables.
+    conn.inner()
+        .force_reparse_schema_without_publish()
+        .expect("the rows that ALTER COLUMN wrote agree with the tables");
+    let before = defaults(&conn);
+    assert_eq!(
+        before
+            .iter()
+            .map(|row| row.split_once('|').unwrap().1)
+            .collect::<Vec<_>>(),
+        [
+            "public.t|6|(id * 2)",
+            "public.t|2|lower('X'::text)",
+            "public.t|3|2.6"
+        ]
+    );
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        defaults(&conn),
+        before,
+        "the rows and their oids load again"
+    );
+    conn.execute("INSERT INTO t (id, c) VALUES (2, 7)").unwrap();
+    let rows = conn
+        .query("SELECT s, d, n FROM t WHERE id = 2")
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let expected = conn
+        .query("SELECT 'x'::text, 3, NULL::int")
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(format!("{rows:?}"), format!("{expected:?}"));
+    let error = conn
+        .execute("INSERT INTO t (id, s, c) VALUES (3, NULL, 8)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23502");
+    let error = conn.execute("INSERT INTO t (id) VALUES (4)").unwrap_err();
+    assert_eq!(error.sqlstate, "23502", "the serial column has no default");
+}
+
+/// A row from before ADD COLUMN reads NULL after SET DEFAULT too, and its index entry matches.
+#[turso_macros::test(mvcc)]
+fn rows_from_before_add_column_stay_null_across_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t ADD COLUMN d int",
+        "CREATE INDEX i ON t(d)",
+        "ALTER TABLE t ALTER COLUMN d SET DEFAULT 7",
+    ] {
+        conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let count = |sql: &str| {
+        let rows = conn
+            .query(sql)
+            .unwrap()
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        rows[0][0].as_int().unwrap()
+    };
+    conn.execute("INSERT INTO t (a) VALUES (3)").unwrap();
+    assert_eq!(count("SELECT count(*) FROM t WHERE d IS NULL"), 2);
+    assert_eq!(count("SELECT count(*) FROM t WHERE d = 7"), 1);
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    conn.execute("UPDATE t SET d = 8 WHERE a = 1").unwrap();
+    conn.execute("DELETE FROM t WHERE a = 2").unwrap();
+    assert_eq!(count("SELECT count(*) FROM t WHERE d = 8"), 1);
+    assert_eq!(count("SELECT count(*) FROM t WHERE d IS NULL"), 0);
+}
+
+/// The engine prepares an ALTER COLUMN again when the schema changed: after another
+/// connection's CREATE TABLE, and after an ALTER TABLE that failed.
+#[turso_macros::test(mvcc)]
+fn alter_column_runs_after_a_schema_change(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int, s text DEFAULT 'a', d int)")
+        .unwrap();
+    let mut stmt = conn
+        .prepare("ALTER TABLE t ALTER COLUMN s SET DEFAULT 'b'")
+        .unwrap();
+    let other = db.connect_postgres();
+    other.execute("CREATE TABLE u (y int)").unwrap();
+    // The new default goes into the column as it is when the statement runs.
+    other
+        .execute("ALTER TABLE t ALTER COLUMN s SET NOT NULL")
+        .unwrap();
+    stmt.run_collect_rows().unwrap();
+    other.execute("CREATE TABLE v (y int)").unwrap();
+    conn.execute("ALTER TABLE t ALTER COLUMN d SET DEFAULT 1")
+        .unwrap();
+    let error = conn.execute("INSERT INTO t (s) VALUES (NULL)").unwrap_err();
+    assert_eq!(error.sqlstate, "23502", "{error:?}");
+    conn.execute("INSERT INTO t (d) VALUES (NULL)").unwrap();
+    let error = conn
+        .execute("ALTER TABLE t ALTER COLUMN d SET NOT NULL")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23502", "{error:?}");
+    conn.execute("ALTER TABLE t ALTER COLUMN d SET DEFAULT 2")
+        .unwrap();
+    assert_eq!(
+        defaults(&conn)
+            .iter()
+            .map(|row| row.split_once('|').unwrap().1)
+            .collect::<Vec<_>>(),
+        ["public.t|2|'b'::text", "public.t|3|2"]
+    );
 }
 
 /// The load of the schema state checks the rows against the tables in both

@@ -1566,6 +1566,32 @@ impl WriteSql for AlterTableBody {
                 s.keyword("TO")?;
                 new.write_sql(s, context)
             }
+            Self::ChangeColumn { column, change } => {
+                s.keyword("ALTER")?;
+                s.keyword("COLUMN")?;
+                column.write_sql(s, context)?;
+                match change {
+                    ColumnChange::SetDefault(expr) => {
+                        s.keyword("SET")?;
+                        s.keyword("DEFAULT")?;
+                        expr.write_sql(s, context)
+                    }
+                    ColumnChange::DropDefault => {
+                        s.keyword("DROP")?;
+                        s.keyword("DEFAULT")
+                    }
+                    ColumnChange::SetNotNull => {
+                        s.keyword("SET")?;
+                        s.keyword("NOT")?;
+                        s.keyword("NULL")
+                    }
+                    ColumnChange::DropNotNull => {
+                        s.keyword("DROP")?;
+                        s.keyword("NOT")?;
+                        s.keyword("NULL")
+                    }
+                }
+            }
             Self::RenameColumn { old, new } => {
                 s.keyword("RENAME")?;
                 s.keyword("COLUMN")?;

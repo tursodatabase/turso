@@ -536,6 +536,15 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_column_change(
+        &self,
+        _table: &BTreeTable,
+        _column: &str,
+        _change: &ast::ColumnChange,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_column_removal(
         &self,
         _connection: &Connection,

@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 use turso_core::ast;
 use turso_core::schema::{BTreeTable, Column, GeneratedType, RelationKind, Schema};
 use turso_core::{
-    CatalogApply, CmdContext, DropColumn, Insn, LimboError, NamespaceId, Numeric, ProgramBuilder,
-    Result, Value,
+    CatalogApply, ChangeColumn, CmdContext, DropColumn, Insn, LimboError, NamespaceId, Numeric,
+    ProgramBuilder, Result, Value,
 };
 use turso_pg_catalog::{CatalogTable, PgAttrdef};
 
@@ -173,6 +173,11 @@ impl ColumnDefaults {
                 table_oid,
                 column_number,
             })
+    }
+
+    /// The oid of the default of column `column_number` of the table `table_oid`.
+    fn of_column(&self, table_oid: i64, column_number: i64) -> Option<i64> {
+        self.by_column.get(&(table_oid, column_number)).copied()
     }
 
     /// Adds `default`. False when its oid or its column already has one.
@@ -354,12 +359,47 @@ pub(crate) fn emit_dropped_column_defaults(
     Ok(())
 }
 
+/// Emits the `pg_attrdef` change of `column`, an `ALTER COLUMN` of the table `table_oid`.
+/// SET DEFAULT replaces the row with a row of a new oid, also for the default that the column
+/// has. DROP DEFAULT and SET DEFAULT NULL delete the row.
+pub(crate) fn emit_changed_column_default(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    table_oid: i64,
+    column: &ChangeColumn<'_>,
+) -> Result<()> {
+    let column_number = column.column_index as i64 + 1;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
+    let old = column_defaults(ctx.schema)
+        .and_then(|defaults| defaults.of_column(table_oid, column_number));
+    if let Some(oid) = old {
+        let row = seek_default(program, &writer, oid);
+        writer.delete(program, &row);
+        emit_delete_default_dependencies(program, ctx.schema, &[oid])?;
+        emit_catalog_apply(program, DefaultsChange::Removed { oid }, vec![]);
+    }
+    if default_expression(column.table, column_number).is_some() {
+        let table_oid_reg = program.alloc_register();
+        program.emit_int(table_oid, table_oid_reg);
+        emit_new_default(
+            program,
+            ctx,
+            &writer,
+            table_oid_reg,
+            column.namespace,
+            column.table,
+            column_number,
+        )?;
+    }
+    Ok(())
+}
+
 /// Asserts that `ALTER COLUMN` does not give a new definition to a column
 /// that has a row in `pg_attrdef`, and that the new definition does not
 /// give the column one. The command does not write the rows of
 /// `pg_attrdef`. No statement of the PostgreSQL frontend gets here with
-/// such a change: the translator refuses `ALTER COLUMN ... SET DEFAULT`,
-/// `DROP DEFAULT` and `TYPE`, and builds no other `ALTER COLUMN`.
+/// such a change: the translator refuses `ALTER COLUMN ... TYPE`, and
+/// `SET/DROP DEFAULT` is a [`ChangeColumn`].
 pub(crate) fn assert_default_is_not_altered(
     schema: &Schema,
     namespace: NamespaceId,
@@ -515,6 +555,8 @@ enum DefaultsChange {
     /// A new row for column `column_number`. The values are the oid of the
     /// table and the oid of the default.
     Created { column_number: i64 },
+    /// The row of the default with the oid `oid` is gone.
+    Removed { oid: i64 },
     /// The rows of the defaults of a dropped table are gone.
     TableDropped { table_oid: i64 },
     /// The row of the dropped column `column_number` is gone, and each
@@ -540,6 +582,7 @@ impl DefaultsChange {
                 });
                 assert!(added, "the default {oid} is new");
             }
+            Self::Removed { oid } => defaults.remove(oid),
             Self::TableDropped { table_oid } => {
                 let oids: Vec<i64> = defaults
                     .of_table(table_oid)

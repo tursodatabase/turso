@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use turso_core::ast::{self, RefAct};
-use turso_core::dialect::{AddColumn, AddConstraint, CreateTable, DropColumn};
+use turso_core::dialect::{AddColumn, AddConstraint, ChangeColumn, CreateTable, DropColumn};
 use turso_core::schema::{BTreeTable, CheckConstraint, ForeignKey, Schema, Table};
 use turso_core::{
     AnalyzedExpression, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId,
@@ -373,8 +373,6 @@ pub(crate) fn emit_added_column_not_null(
     let Some(written) = not_null_of_definition(column.definition) else {
         return Ok(());
     };
-    let schema = ctx.connection.current_schema();
-    let schema_names = crate::catalog::constraint_names(&schema, column.namespace);
     let position = column.table.columns().len() - 1;
     let name = match written {
         Some(name) => {
@@ -386,17 +384,84 @@ pub(crate) fn emit_added_column_not_null(
             )?;
             name.to_string()
         }
-        None => available_object_name(
-            &class.relname,
-            Some(column.table.columns()[position].name.as_str()),
-            "not_null",
-            |name| Ok::<_, LimboError>(schema_names.contains_key(name)),
+        None => default_not_null_name(
+            ctx,
+            column.namespace,
+            class,
+            column.table.columns()[position].name.as_str(),
         )?,
     };
     let constraint = not_null_constraint(column.namespace, name, position);
     let table_oid_reg = emit_oid(program, class.oid);
     let regs = OidRegs::of_table(program, table_oid_reg);
     emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
+}
+
+/// Emits the new row of the NOT NULL constraint that SET NOT NULL gives `column` of the
+/// table `class`. A column that has the constraint keeps its row.
+pub(crate) fn emit_set_not_null(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &ChangeColumn<'_>,
+    class: &RelationClass,
+) -> Result<()> {
+    if not_null_of_column(ctx.schema, class, column.column_index).is_some() {
+        return Ok(());
+    }
+    let name = default_not_null_name(
+        ctx,
+        column.namespace,
+        class,
+        column.table.columns()[column.column_index].name.as_str(),
+    )?;
+    let constraint = not_null_constraint(column.namespace, name, column.column_index);
+    let table_oid_reg = emit_oid(program, class.oid);
+    let regs = OidRegs::of_table(program, table_oid_reg);
+    emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
+}
+
+/// Emits the delete of the row of the NOT NULL constraint that DROP NOT NULL takes from
+/// `column` of the table `class`, if it has one.
+pub(crate) fn emit_drop_not_null(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &ChangeColumn<'_>,
+    class: &RelationClass,
+) -> Result<()> {
+    match not_null_of_column(ctx.schema, class, column.column_index) {
+        Some(constraint) => emit_drop_constraints(program, ctx.schema, vec![constraint.oid]),
+        None => Ok(()),
+    }
+}
+
+/// The NOT NULL constraint of the column at `position` of the table `class`.
+fn not_null_of_column<'a>(
+    schema: &'a Schema,
+    class: &RelationClass,
+    position: usize,
+) -> Option<&'a Constraint> {
+    constraint_catalog(schema)
+        .expect("a table with a class row has its constraints in the schema state")
+        .of_table(class.oid)
+        .find(|constraint| {
+            constraint.kind == ConstraintKind::NotNull
+                && constraint.columns == [position as i64 + 1]
+        })
+}
+
+/// The name of a new NOT NULL constraint of the column `column` of the table `class` when the
+/// statement writes none, such as `t_s_not_null`. No constraint of the schema has the name.
+fn default_not_null_name(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    class: &RelationClass,
+    column: &str,
+) -> Result<String> {
+    let schema_names =
+        crate::catalog::constraint_names(&ctx.connection.current_schema(), namespace);
+    available_object_name(&class.relname, Some(column), "not_null", |name| {
+        Ok::<_, LimboError>(schema_names.contains_key(name))
+    })
 }
 
 /// Emits the row of the PRIMARY KEY or UNIQUE constraint with the name
