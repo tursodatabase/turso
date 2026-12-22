@@ -460,3 +460,76 @@ expect {
     positive_not_null|pg_type|positive|a
     0
 }
+
+# A domain over a domain has the constraints of each domain of the chain, as
+# load_domaintype_info collects them: the checks of the base domain run first.
+test domain-over-a-domain-accepts-a-value-that-passes-both-checks {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    SELECT 5::d2, pg_typeof(5::d2);
+}
+expect {
+    5|d2
+}
+
+test domain-over-a-domain-runs-the-check-of-the-base-domain-first {
+    CREATE DOMAIN d1 AS int CONSTRAINT z_low CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CONSTRAINT a_high CHECK (VALUE < 10);
+    SELECT (-20)::d2;
+}
+@sqlstate 23514
+expect error {
+    value for domain d2 violates check constraint "z_low"
+}
+
+test domain-over-a-domain-runs-its-own-check {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    CREATE TABLE t (a d2);
+    INSERT INTO t VALUES (11);
+}
+@sqlstate 23514
+expect error {
+    value for domain d2 violates check constraint "d2_check"
+}
+
+test domain-over-a-domain-takes-not-null-of-the-base-domain {
+    CREATE DOMAIN d1 AS int NOT NULL;
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    SELECT NULL::d2;
+}
+@sqlstate 23502
+expect error {
+    domain d2 does not allow null values
+}
+
+test domain-over-a-domain-takes-the-modifier-of-the-base-domain {
+    CREATE DOMAIN d1 AS varchar(3);
+    CREATE DOMAIN d2 AS d1;
+    SELECT 'abcdef'::d2, typbasetype::regtype, typtypmod FROM pg_type WHERE typname = 'd2';
+}
+expect {
+    abc|d1|-1
+}
+
+test domain-over-a-domain-over-a-domain-runs-each-check {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    CREATE DOMAIN d3 AS d2 CHECK (VALUE <> 5);
+    SELECT 4::d3;
+    SELECT 5::d3;
+}
+@sqlstate 23514
+expect error {
+    value for domain d3 violates check constraint "d3_check"
+}
+
+test drop-domain-under-a-domain-fails {
+    CREATE DOMAIN d1 AS int;
+    CREATE DOMAIN d2 AS d1;
+    DROP DOMAIN d1;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type d1 because other objects depend on it
+}

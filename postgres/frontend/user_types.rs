@@ -236,9 +236,16 @@ impl TypeCatalog {
 
     /// The types that DROP SCHEMA drops in `namespace`. Array types and row types are
     /// left out, because they go with their owner. Domains come first, because a
-    /// domain depends on its base type.
+    /// domain depends on its base type, and a domain over a domain comes before its base
+    /// domain.
     pub(crate) fn names_in_schema(&self, namespace: Oid) -> Vec<String> {
-        let mut names: Vec<(bool, String)> = self
+        // The number of domains in the chain of `stored`, itself included.
+        let depth = |stored: &StoredType| {
+            std::iter::successors(Some(stored), |domain| self.by_oid.get(&domain.typbasetype))
+                .take_while(|domain| domain.typtype == 'd')
+                .count()
+        };
+        let mut names: Vec<(bool, std::cmp::Reverse<usize>, String)> = self
             .by_oid
             .values()
             .filter(|stored| stored.typnamespace == namespace && stored.typrelid == 0)
@@ -247,10 +254,16 @@ impl TypeCatalog {
                     .get(&stored.typelem)
                     .is_none_or(|element| element.typarray != stored.oid)
             })
-            .map(|stored| (stored.typtype != 'd', stored.typname.clone()))
+            .map(|stored| {
+                (
+                    stored.typtype != 'd',
+                    std::cmp::Reverse(depth(stored)),
+                    stored.typname.clone(),
+                )
+            })
             .collect();
         names.sort();
-        names.into_iter().map(|(_, name)| name).collect()
+        names.into_iter().map(|(_, _, name)| name).collect()
     }
 
     pub(crate) fn by_name(&self, namespace: Oid, name: &str) -> Option<&StoredType> {
@@ -1261,10 +1274,9 @@ fn emit_create_domain(
             ))
         }
     }
-    // FIXME(pg-domains): PostgreSQL accepts a domain over a domain, an array, a
-    // composite type or a range. Each needs its own code here.
+    // FIXME(pg-domains): PostgreSQL accepts a domain over an array, a composite type or a
+    // range. Each needs its own code here.
     let refused_base = match base_row.typtype {
-        'd' => Some("another domain"),
         'c' => Some("a composite type"),
         'r' | 'm' => Some("a range type"),
         _ if base_row.typelem != 0 && base_row.typlen == -1 => Some("an array type"),
@@ -1517,8 +1529,10 @@ fn qualified_domain_check(conn: &Connection, condition: &str) -> turso_core::Res
         .to_string())
 }
 
-/// The domain's constraints for the typer. Checks are sorted by name, as in
-/// PostgreSQL's type cache.
+/// The domain's constraints for the typer, as `load_domaintype_info` collects them: those
+/// of each domain of the chain under it too. NOT NULL of any of them comes first, then the
+/// checks of the base domain before those of the domain over it, and the checks of one
+/// domain sorted by name.
 pub(crate) fn domain_constraints(
     types: &TypeCatalog,
     domain: Oid,
@@ -1530,29 +1544,32 @@ pub(crate) fn domain_constraints(
         .by_oid(domain)
         .filter(|stored| stored.typtype == 'd')
         .unwrap_or_else(|| panic!("a CoerceToDomain node names the domain {domain}"));
-    assert!(
-        types
-            .by_oid(stored.typbasetype)
-            .is_none_or(|base| base.typtype != 'd'),
-        "CREATE DOMAIN refuses a domain over a domain"
-    );
+    let base_is_domain = match types.by_oid(stored.typbasetype) {
+        Some(base) => base.typtype == 'd',
+        None => PgType::by_oid(stored.typbasetype).is_some_and(|base| base.typtype == 'd'),
+    };
+    let base = if base_is_domain {
+        domain_constraints(types, stored.typbasetype)?
+    } else {
+        turso_core::dialect::DomainConstraints {
+            not_null: false,
+            checks: Vec::new(),
+        }
+    };
     // FIXME(pg-catalog): PostgreSQL stores a check as a tree with oids. Here each
     // statement parses the text and binds the names again.
-    let checks = types
-        .domain_constraints(domain)
-        .iter()
-        .filter_map(|constraint| {
-            let condition = constraint.check.as_deref()?;
-            Some(domain_check_expr(condition, stored).map(|expr| {
-                turso_core::dialect::DomainCheck {
-                    name: constraint.name.clone(),
-                    expr,
-                }
-            }))
-        })
-        .collect::<turso_core::Result<_>>()?;
+    let mut checks = base.checks;
+    for constraint in types.domain_constraints(domain) {
+        let Some(condition) = constraint.check.as_deref() else {
+            continue;
+        };
+        checks.push(turso_core::dialect::DomainCheck {
+            name: constraint.name.clone(),
+            expr: domain_check_expr(condition, stored)?,
+        });
+    }
     Ok(turso_core::dialect::DomainConstraints {
-        not_null: stored.typnotnull,
+        not_null: base.not_null || stored.typnotnull,
         checks,
     })
 }

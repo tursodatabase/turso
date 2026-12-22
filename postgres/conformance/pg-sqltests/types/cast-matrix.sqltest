@@ -2593,7 +2593,6 @@ test assign-bigint-to-domain-over-date-column {
 @sqlstate 42804
 expect error {}
 
-@compat-gap "syntax:create-domain"
 test assign-timestamp-to-domain-with-check-over-domain-over-date {
     CREATE DOMAIN dd AS date;
     CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
@@ -2603,12 +2602,7 @@ test assign-timestamp-to-domain-with-check-over-domain-over-date {
 }
 @sqlstate 23514
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {
-    a domain over another domain is not supported
-}
 
-@compat-gap "syntax:create-domain"
 test assign-timestamp-that-passes-check-of-domain-over-domain-over-date {
     CREATE DOMAIN dd AS date;
     CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
@@ -2618,10 +2612,6 @@ test assign-timestamp-that-passes-check-of-domain-over-domain-over-date {
 }
 expect {
     2024-01-01
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a domain over another domain is not supported
 }
 
 test bool-default-of-domain-over-int4-column {
@@ -2672,7 +2662,7 @@ test int-default-of-domain-over-domain-over-date {
 expect error {column "dd2" is of type dd but default expression is of type integer}
 @sqlstate 0A000
 expect @tursopg error {
-    a domain over another domain is not supported
+    CREATE DOMAIN with DEFAULT is not supported
 }
 
 @compat-gap "syntax:create-domain"

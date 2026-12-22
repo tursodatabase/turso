@@ -3027,7 +3027,6 @@ expect {
     numbers|x
 }
 
-@compat-gap "syntax:create-domain"
 test pg-attribute-domain-storage {
     CREATE DOMAIN text_value AS TEXT;
     CREATE DOMAIN nested_text_value AS text_value;
@@ -3044,10 +3043,6 @@ expect {
     b|x|x
     c|p|p
     d|p|p
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a domain over another domain is not supported
 }
 
 test pg-dump-mixed-case-primary-key-and-reference {
