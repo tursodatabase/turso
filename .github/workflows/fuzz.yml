@@ -22,15 +22,15 @@ env:
 
 jobs:
   run-fuzz-tests:
-    name: run-fuzz-tests (part ${{ matrix.partition }}/2)
+    name: run-fuzz-tests (part ${{ matrix.partition }}/3)
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
-    # nextest splits the fuzz tests between the two jobs; every test runs in
+    # nextest splits the fuzz tests between the jobs; every test runs in
     # exactly one of them.
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2]
+        partition: [1, 2, 3]
 
     steps:
     - uses: actions/checkout@v4
@@ -55,7 +55,7 @@ jobs:
       env:
         RUST_BACKTRACE: 1
         FUZZ_MULTIPLIER: "0.5"
-      run: cargo nextest run --locked --no-fail-fast -E 'binary(fuzz_tests) | binary(pending_byte_tests)' --partition slice:${{ matrix.partition }}/2 --failure-output=final
+      run: cargo nextest run --locked --no-fail-fast -E 'binary(fuzz_tests) | binary(pending_byte_tests)' --partition slice:${{ matrix.partition }}/3 --failure-output=final
 
   run-long-fuzz-tests:
     runs-on: blacksmith-4vcpu-ubuntu-2404
