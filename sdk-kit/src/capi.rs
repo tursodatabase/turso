@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use turso_core::{types::AsValueRef, types::Text, IOResult};
+use turso_core::{types::AsValueRef, types::Text, IOResult, StatementStatusCounter};
 use turso_sdk_kit_macros::signature;
 
 use crate::rsapi::{
@@ -124,6 +124,62 @@ pub extern "C" fn turso_connection_set_busy_timeout_ms(
     if let Ok(connection) = unsafe { TursoConnection::ref_from_capi(connection) } {
         connection.set_busy_timeout(Duration::from_millis(timeout_ms as u64));
     }
+}
+
+#[no_mangle]
+#[signature(c)]
+#[turso_macros::keep_visibility("C API, declared in turso.h")]
+pub extern "C" fn turso_connection_interrupt(connection: *const c::turso_connection_t) {
+    if let Ok(connection) = unsafe { TursoConnection::ref_from_capi(connection) } {
+        connection.interrupt();
+    }
+}
+
+struct CallbackContext {
+    value: usize,
+    destructor: c::turso_context_destructor_t,
+}
+
+impl Drop for CallbackContext {
+    fn drop(&mut self) {
+        if let Some(destructor) = self.destructor {
+            unsafe { destructor(self.value) };
+        }
+    }
+}
+
+#[no_mangle]
+#[signature(c)]
+#[turso_macros::keep_visibility("C API, declared in turso.h")]
+pub extern "C" fn turso_connection_set_progress_handler(
+    connection: *const c::turso_connection_t,
+    n: u64,
+    context: usize,
+    callback: c::turso_progress_function_t,
+    context_destructor: c::turso_context_destructor_t,
+    error_opt_out: *mut *const std::ffi::c_char,
+) -> c::turso_status_code_t {
+    let connection = match unsafe { TursoConnection::ref_from_capi(connection) } {
+        Ok(connection) => connection,
+        Err(err) => return unsafe { err.to_capi(error_opt_out) },
+    };
+    let context = CallbackContext {
+        value: context,
+        destructor: context_destructor,
+    };
+    match callback {
+        Some(callback) => connection.set_progress_handler(
+            n,
+            Some(Box::new(move || {
+                // Capture the whole struct. Using only `context.value` would copy the field
+                // and run the destructor when this function returns.
+                let context = &context;
+                unsafe { callback(context.value) != 0 }
+            })),
+        ),
+        None => connection.set_progress_handler(0, None),
+    }
+    c::turso_status_code_t::TURSO_OK
 }
 
 #[no_mangle]
@@ -548,6 +604,41 @@ pub extern "C" fn turso_statement_n_change(statement: *const c::turso_statement_
         Err(_) => return 0,
     };
     statement.n_change()
+}
+
+#[no_mangle]
+#[signature(c)]
+#[turso_macros::keep_visibility("C API, declared in turso.h")]
+pub extern "C" fn turso_statement_status(
+    statement: *const c::turso_statement_t,
+    counter: c::turso_statement_status_t,
+    reset: bool,
+) -> i64 {
+    let counter = match counter {
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_FULLSCAN_STEP => {
+            StatementStatusCounter::FullscanStep
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_SORT => StatementStatusCounter::Sort,
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_VM_STEP => {
+            StatementStatusCounter::VmStep
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_REPREPARE => {
+            StatementStatusCounter::Reprepare
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_RUN => StatementStatusCounter::Run,
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_READ => {
+            StatementStatusCounter::RowsRead
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_WRITTEN => {
+            StatementStatusCounter::RowsWritten
+        }
+        _ => return 0,
+    };
+    let statement = match unsafe { TursoStatement::ref_from_capi(statement) } {
+        Ok(statement) => statement,
+        Err(_) => return 0,
+    };
+    statement.status(counter, reset).min(i64::MAX as u64) as i64
 }
 
 #[no_mangle]
@@ -1643,6 +1734,197 @@ mod tests {
             turso_statement_deinit(statement);
             turso_connection_deinit(connection);
             turso_database_deinit(db);
+        }
+    }
+
+    const LONG_QUERY: &CStr =
+        c"WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT count(*) FROM t";
+
+    struct MemoryConnection {
+        db: *const c::turso_database_t,
+        connection: *mut c::turso_connection_t,
+    }
+
+    impl MemoryConnection {
+        unsafe fn open() -> Self {
+            let config = c::turso_database_config_t {
+                path: c":memory:".as_ptr(),
+                ..Default::default()
+            };
+            let mut db = std::ptr::null();
+            let mut connection = std::ptr::null_mut();
+            assert_eq!(
+                turso_database_new(&config, &mut db, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(
+                turso_database_open(db, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(
+                turso_database_connect(db, &mut connection, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            Self { db, connection }
+        }
+
+        unsafe fn prepare(&self, sql: &CStr) -> *mut c::turso_statement_t {
+            let mut statement = std::ptr::null_mut();
+            assert_eq!(
+                turso_connection_prepare_single(
+                    self.connection,
+                    sql.as_ptr(),
+                    &mut statement,
+                    std::ptr::null_mut(),
+                ),
+                turso_status_code_t::TURSO_OK
+            );
+            statement
+        }
+
+        unsafe fn execute(&self, sql: &CStr) -> turso_status_code_t {
+            let statement = self.prepare(sql);
+            let status =
+                turso_statement_execute(statement, std::ptr::null_mut(), std::ptr::null_mut());
+            turso_statement_deinit(statement);
+            status
+        }
+    }
+
+    impl Drop for MemoryConnection {
+        fn drop(&mut self) {
+            unsafe {
+                turso_connection_deinit(self.connection);
+                turso_database_deinit(self.db);
+            }
+        }
+    }
+
+    #[test]
+    fn statement_status_counts_rows_and_resets() {
+        unsafe {
+            let db = MemoryConnection::open();
+            assert_eq!(
+                db.execute(c"CREATE TABLE t(x)"),
+                turso_status_code_t::TURSO_DONE
+            );
+
+            let insert = db.prepare(c"INSERT INTO t VALUES (1), (2), (3)");
+            turso_statement_execute(insert, std::ptr::null_mut(), std::ptr::null_mut());
+            let written = c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_WRITTEN;
+            assert_eq!(c::turso_statement_status(insert, written, false), 3);
+            assert_eq!(c::turso_statement_status(insert, written, true), 3);
+            assert_eq!(c::turso_statement_status(insert, written, false), 0);
+            turso_statement_deinit(insert);
+
+            let select = db.prepare(c"SELECT * FROM t");
+            while turso_statement_step(select, std::ptr::null_mut())
+                == turso_status_code_t::TURSO_ROW
+            {}
+            let read = c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_READ;
+            let vm_step = c::turso_statement_status_t_TURSO_STATEMENT_STATUS_VM_STEP;
+            assert_eq!(c::turso_statement_status(select, read, false), 3);
+            assert!(c::turso_statement_status(select, vm_step, false) > 0);
+            assert_eq!(c::turso_statement_status(select, 9999, false), 0);
+            turso_statement_deinit(select);
+        }
+    }
+
+    #[test]
+    fn interrupt_stops_a_statement_running_on_another_thread() {
+        unsafe {
+            let db = MemoryConnection::open();
+            let connection = db.connection as usize;
+            let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let interrupter = std::thread::spawn({
+                let finished = finished.clone();
+                move || {
+                    while !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                        c::turso_connection_interrupt(connection as *const c::turso_connection_t);
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            let status = db.execute(LONG_QUERY);
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            interrupter.join().unwrap();
+
+            assert_eq!(status, turso_status_code_t::TURSO_INTERRUPT);
+            assert_eq!(db.execute(c"SELECT 1"), turso_status_code_t::TURSO_DONE);
+        }
+    }
+
+    #[derive(Default)]
+    struct ProgressState {
+        calls: std::sync::atomic::AtomicUsize,
+        destroyed: std::sync::atomic::AtomicUsize,
+    }
+
+    unsafe extern "C" fn interrupt_on_third_call(context: usize) -> i32 {
+        let state = &*(context as *const ProgressState);
+        (state
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 2) as i32
+    }
+
+    unsafe extern "C" fn count_destroyed(context: usize) {
+        let state = &*(context as *const ProgressState);
+        state
+            .destroyed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe fn set_progress_handler(
+        db: &MemoryConnection,
+        n: u64,
+        state: &ProgressState,
+        callback: c::turso_progress_function_t,
+    ) {
+        assert_eq!(
+            c::turso_connection_set_progress_handler(
+                db.connection,
+                n,
+                state as *const ProgressState as usize,
+                callback,
+                Some(count_destroyed),
+                std::ptr::null_mut(),
+            ),
+            turso_status_code_t::TURSO_OK
+        );
+    }
+
+    #[test]
+    fn progress_handler_interrupts_the_statement() {
+        unsafe {
+            let state = ProgressState::default();
+            let db = MemoryConnection::open();
+            set_progress_handler(&db, 100, &state, Some(interrupt_on_third_call));
+
+            assert_eq!(db.execute(LONG_QUERY), turso_status_code_t::TURSO_INTERRUPT);
+            assert_eq!(state.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        }
+    }
+
+    #[test]
+    fn progress_handler_context_is_destroyed_once() {
+        unsafe {
+            let destroyed =
+                |state: &ProgressState| state.destroyed.load(std::sync::atomic::Ordering::SeqCst);
+            let states: [ProgressState; 4] = Default::default();
+            let db = MemoryConnection::open();
+
+            set_progress_handler(&db, 100, &states[0], Some(interrupt_on_third_call));
+            assert_eq!(destroyed(&states[0]), 0);
+            set_progress_handler(&db, 0, &states[1], Some(interrupt_on_third_call));
+            assert_eq!((destroyed(&states[0]), destroyed(&states[1])), (1, 1));
+            set_progress_handler(&db, 100, &states[2], None);
+            assert_eq!(destroyed(&states[2]), 1);
+            set_progress_handler(&db, 100, &states[3], Some(interrupt_on_third_call));
+            drop(db);
+
+            assert!(states.iter().all(|state| destroyed(state) == 1));
         }
     }
 }

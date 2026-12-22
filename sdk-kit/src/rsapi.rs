@@ -21,7 +21,7 @@ use turso_core::{
     storage::database::DatabaseFile, types::AsValueRef, ConnectOpts, Connection, Database,
     DatabaseOpts, DatabaseStorage, EncryptionKey, IOResult, LimboError, OpenDbAsyncState,
     OpenFlags, OpenOptions, PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId,
-    PageLocation, QueryMode, Statement, StepResult, IO,
+    PageLocation, QueryMode, Statement, StatementStatusCounter, StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -1594,6 +1594,18 @@ impl TursoStatement {
             Some(stmt) => stmt.n_change(),
             None => 0,
         }
+    }
+    /// Returns the value of a status counter, and sets it to zero if `reset` is true.
+    pub fn status(&self, counter: StatementStatusCounter, reset: bool) -> u64 {
+        let mut handle = self.handle.lock().unwrap();
+        let Some(stmt) = handle.as_mut() else {
+            return 0;
+        };
+        let value = stmt.stmt_status(counter);
+        if reset {
+            stmt.reset_stmt_status(counter);
+        }
+        value
     }
     /// returns parameters count for the statement
     pub fn parameters_count(&self) -> usize {

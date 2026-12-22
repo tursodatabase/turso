@@ -2,6 +2,7 @@ package turso
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -412,4 +413,68 @@ func TestColumnMetadata(t *testing.T) {
 	assert.Equal(t, int64(1), turso_statement_row_value_int(stmt, 0))
 	assert.Equal(t, "alice", turso_statement_row_value_text(stmt, 1))
 	require.False(t, stepRow(t, stmt))
+}
+
+const longQuery = "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT count(*) FROM t"
+
+func execError(t *testing.T, conn TursoConnection, sql string) error {
+	t.Helper()
+	stmt, err := turso_connection_prepare_single(conn, sql)
+	require.NoError(t, err)
+	defer turso_statement_deinit(stmt)
+	_, _, err = turso_statement_execute(stmt)
+	return err
+}
+
+func TestStatementStatus(t *testing.T) {
+	db, cleanup := openInMemory(t)
+	defer cleanup()
+	prepExec(t, db.conn, "CREATE TABLE t(x)")
+
+	stmt, err := turso_connection_prepare_single(db.conn, "INSERT INTO t VALUES (1), (2), (3)")
+	require.NoError(t, err)
+	defer turso_statement_deinit(stmt)
+	_, _, err = turso_statement_execute(stmt)
+	require.NoError(t, err)
+
+	require.Equal(t, int64(3), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, false))
+	require.Equal(t, int64(3), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, true))
+	require.Equal(t, int64(0), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, false))
+}
+
+func TestConnectionInterrupt(t *testing.T) {
+	db, cleanup := openInMemory(t)
+	defer cleanup()
+
+	result := make(chan error, 1)
+	go func() { result <- execError(t, db.conn, longQuery) }()
+	for {
+		turso_connection_interrupt(db.conn)
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, ErrTursoInterrupt)
+			return
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestProgressHandler(t *testing.T) {
+	db, cleanup := openInMemory(t)
+	defer cleanup()
+
+	calls := 0
+	require.NoError(t, turso_connection_set_progress_handler(db.conn, 100, func() bool {
+		calls++
+		return calls == 3
+	}))
+	context := lastProgressContext.Load()
+	require.ErrorIs(t, execError(t, db.conn, longQuery), ErrTursoInterrupt)
+	require.Equal(t, 3, calls)
+
+	require.NoError(t, turso_connection_set_progress_handler(db.conn, 0, nil))
+	_, registered := progressHandlers.Load(context)
+	require.False(t, registered)
+	prepExec(t, db.conn, "CREATE TABLE t(x)")
+	require.Equal(t, 3, calls)
 }

@@ -7580,6 +7580,7 @@ dependencies = [
  "tracing-subscriber",
  "turso_core",
  "turso_ext",
+ "turso_macros",
  "turso_sdk_kit_macros",
  "turso_sqlite",
 ]

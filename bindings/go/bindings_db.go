@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -57,6 +59,19 @@ const (
 	TURSO_TYPE_TEXT    TursoType = 3
 	TURSO_TYPE_BLOB    TursoType = 4
 	TURSO_TYPE_NULL    TursoType = 5
+)
+
+// TursoStatementStatus selects a counter of turso_statement_status.
+type TursoStatementStatus uint32
+
+const (
+	TURSO_STATEMENT_STATUS_FULLSCAN_STEP TursoStatementStatus = 1
+	TURSO_STATEMENT_STATUS_SORT          TursoStatementStatus = 2
+	TURSO_STATEMENT_STATUS_VM_STEP       TursoStatementStatus = 4
+	TURSO_STATEMENT_STATUS_REPREPARE     TursoStatementStatus = 5
+	TURSO_STATEMENT_STATUS_RUN           TursoStatementStatus = 6
+	TURSO_STATEMENT_STATUS_ROWS_READ     TursoStatementStatus = 1025
+	TURSO_STATEMENT_STATUS_ROWS_WRITTEN  TursoStatementStatus = 1026
 )
 
 type TursoTracingLevel int32
@@ -163,6 +178,8 @@ var (
 	c_turso_connection_get_autocommit        func(self TursoConnection) bool
 	c_turso_connection_set_busy_timeout_ms   func(self TursoConnection, timeout_ms int64)
 	c_turso_connection_last_insert_rowid     func(self TursoConnection) int64
+	c_turso_connection_interrupt             func(self TursoConnection)
+	c_turso_connection_set_progress_handler  func(self TursoConnection, n uint64, context uintptr, callback uintptr, context_destructor uintptr, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_prepare_single        func(self TursoConnection, sql string, statement **turso_statement_t, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_prepare_first         func(self TursoConnection, sql string, statement **turso_statement_t, tail_idx *uintptr, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_close                 func(self TursoConnection, error_opt_out **byte) turso_status_code_t
@@ -172,6 +189,7 @@ var (
 	c_turso_statement_reset                  func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_finalize               func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_n_change               func(self TursoStatement) int64
+	c_turso_statement_status                 func(self TursoStatement, counter TursoStatementStatus, reset bool) int64
 	c_turso_statement_column_count           func(self TursoStatement) int64
 	c_turso_statement_column_name            func(self TursoStatement, index uintptr) uintptr
 	c_turso_statement_column_decltype        func(self TursoStatement, index uintptr) uintptr
@@ -204,6 +222,8 @@ func registerTursoDb(handle uintptr) error {
 	purego.RegisterLibFunc(&c_turso_connection_get_autocommit, handle, "turso_connection_get_autocommit")
 	purego.RegisterLibFunc(&c_turso_connection_set_busy_timeout_ms, handle, "turso_connection_set_busy_timeout_ms")
 	purego.RegisterLibFunc(&c_turso_connection_last_insert_rowid, handle, "turso_connection_last_insert_rowid")
+	purego.RegisterLibFunc(&c_turso_connection_interrupt, handle, "turso_connection_interrupt")
+	purego.RegisterLibFunc(&c_turso_connection_set_progress_handler, handle, "turso_connection_set_progress_handler")
 	purego.RegisterLibFunc(&c_turso_connection_prepare_single, handle, "turso_connection_prepare_single")
 	purego.RegisterLibFunc(&c_turso_connection_prepare_first, handle, "turso_connection_prepare_first")
 	purego.RegisterLibFunc(&c_turso_connection_close, handle, "turso_connection_close")
@@ -213,6 +233,7 @@ func registerTursoDb(handle uintptr) error {
 	purego.RegisterLibFunc(&c_turso_statement_reset, handle, "turso_statement_reset")
 	purego.RegisterLibFunc(&c_turso_statement_finalize, handle, "turso_statement_finalize")
 	purego.RegisterLibFunc(&c_turso_statement_n_change, handle, "turso_statement_n_change")
+	purego.RegisterLibFunc(&c_turso_statement_status, handle, "turso_statement_status")
 	purego.RegisterLibFunc(&c_turso_statement_column_count, handle, "turso_statement_column_count")
 	purego.RegisterLibFunc(&c_turso_statement_column_name, handle, "turso_statement_column_name")
 	purego.RegisterLibFunc(&c_turso_statement_column_decltype, handle, "turso_statement_column_decltype")
@@ -346,6 +367,31 @@ func init() {
 	})
 }
 
+// ------- Progress handler plumbing --------
+
+// purego never frees callbacks and limits their number, so all connections
+// share one pair and the context selects the Go handler.
+var (
+	progressCallback          uintptr
+	progressContextDestructor uintptr
+	progressHandlers          sync.Map // uintptr -> func() bool
+	lastProgressContext       atomic.Uintptr
+)
+
+func init() {
+	progressCallback = purego.NewCallback(func(context uintptr) uintptr {
+		handler, ok := progressHandlers.Load(context)
+		if ok && handler.(func() bool)() {
+			return 1
+		}
+		return 0
+	})
+	progressContextDestructor = purego.NewCallback(func(context uintptr) uintptr {
+		progressHandlers.Delete(context)
+		return 0
+	})
+}
+
 // Go wrappers over imported C bindings
 
 // turso_setup sets up global database info.
@@ -447,6 +493,32 @@ func turso_connection_set_busy_timeout_ms(self TursoConnection, timeoutMs int64)
 // turso_connection_last_insert_rowid returns last insert rowid.
 func turso_connection_last_insert_rowid(self TursoConnection) int64 {
 	return c_turso_connection_last_insert_rowid(self)
+}
+
+// turso_connection_interrupt interrupts the statement running on the connection.
+// It is safe to call from another goroutine while a statement is running.
+func turso_connection_interrupt(self TursoConnection) {
+	c_turso_connection_interrupt(self)
+}
+
+// turso_connection_set_progress_handler sets or replaces the progress handler, invoked about every n VM steps.
+// The running statement is interrupted if the handler returns true. The handler must not use the connection.
+// A nil handler or n == 0 removes the current one.
+func turso_connection_set_progress_handler(self TursoConnection, n uint64, handler func() bool) error {
+	var context, callback, destructor uintptr
+	if handler != nil {
+		context = lastProgressContext.Add(1)
+		callback = progressCallback
+		destructor = progressContextDestructor
+		progressHandlers.Store(context, handler)
+	}
+	var errPtr *byte
+	status := c_turso_connection_set_progress_handler(self, n, context, callback, destructor, &errPtr)
+	if status != int32(TURSO_OK) {
+		progressHandlers.Delete(context)
+		return statusToError(TursoStatusCode(status), decodeAndFreeCString(errPtr))
+	}
+	return nil
 }
 
 // turso_connection_prepare_single prepares a single statement in a connection.
@@ -552,6 +624,11 @@ func turso_statement_finalize(self TursoStatement) error {
 // turso_statement_n_change returns amount of row modifications (insert/delete operations) made by the most recent executed statement.
 func turso_statement_n_change(self TursoStatement) int64 {
 	return c_turso_statement_n_change(self)
+}
+
+// turso_statement_status returns the value of a status counter, and sets it to zero if reset is true.
+func turso_statement_status(self TursoStatement, counter TursoStatementStatus, reset bool) int64 {
+	return c_turso_statement_status(self, counter, reset)
 }
 
 // turso_statement_column_count returns the number of columns.

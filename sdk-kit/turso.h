@@ -36,6 +36,18 @@ typedef enum
     TURSO_MISMATCH = 135,
 } turso_status_code_t;
 
+/** Statement status counters. Values match SQLITE_STMTSTATUS_* and LIBSQL_STMTSTATUS_*. */
+typedef enum
+{
+    TURSO_STATEMENT_STATUS_FULLSCAN_STEP = 1,
+    TURSO_STATEMENT_STATUS_SORT = 2,
+    TURSO_STATEMENT_STATUS_VM_STEP = 4,
+    TURSO_STATEMENT_STATUS_REPREPARE = 5,
+    TURSO_STATEMENT_STATUS_RUN = 6,
+    TURSO_STATEMENT_STATUS_ROWS_READ = 1025,
+    TURSO_STATEMENT_STATUS_ROWS_WRITTEN = 1026,
+} turso_statement_status_t;
+
 // enumeration of value types supported by the database
 typedef enum
 {
@@ -324,6 +336,27 @@ bool turso_connection_get_autocommit(const turso_connection_t *self);
 /** Get last insert rowid for the connection or 0 if no inserts happened before */
 int64_t turso_connection_last_insert_rowid(const turso_connection_t *self);
 
+/** Interrupt the statement running on the connection; its turso_statement_step/execute call then returns TURSO_INTERRUPT
+ * Does nothing if no statement is running
+ * Safe to call from another thread while a statement is running
+ */
+void turso_connection_interrupt(const turso_connection_t *self);
+
+/** Progress callback. Return non-zero to interrupt the running statement. Must not use the connection that invoked it. */
+typedef int32_t (*turso_progress_function_t)(uintptr_t context);
+
+/** Set or replace the progress handler of the connection, invoked about every `n` VM steps
+ * A NULL callback or n == 0 removes the handler
+ * If the result is TURSO_OK, turso owns the context and calls context_destructor (can be null) once it no longer needs it
+ */
+turso_status_code_t turso_connection_set_progress_handler(
+    const turso_connection_t *self,
+    uint64_t n,
+    uintptr_t context,
+    turso_progress_function_t callback,
+    turso_context_destructor_t context_destructor,
+    const char **error_opt_out);
+
 
 /** Register or replace a per-connection managed scalar function. */
 turso_status_code_t turso_connection_register_scalar_function(
@@ -453,6 +486,11 @@ turso_status_code_t turso_statement_finalize(const turso_statement_t *self, cons
 
 /** return amount of row modifications (insert/delete operations) made by the most recent executed statement */
 int64_t turso_statement_n_change(const turso_statement_t *self);
+
+/** Get the value of a statement status counter, or 0 if the counter is unknown
+ * The counter is set to zero after the read if `reset` is true
+ */
+int64_t turso_statement_status(const turso_statement_t *self, turso_statement_status_t counter, bool reset);
 
 /** Get column count */
 int64_t turso_statement_column_count(const turso_statement_t *self);
