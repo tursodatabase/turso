@@ -621,6 +621,30 @@ fn a_comparison_with_a_value_of_another_type_seeks_the_index_of_the_column() {
     assert_eq!(assert_seeks_index(&conn, sql, "cx_ts"), ids(&[2]), "{sql}");
 }
 
+/// PostgreSQL 18.7 has the Index Cond `a = 1 AND d = ANY (...)` here with `enable_seqscan` off.
+#[test]
+fn an_in_list_of_another_type_on_a_later_key_column_reads_only_its_rows() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE lk (a int, d date)",
+        "INSERT INTO lk SELECT 1, '2000-01-01'::date + n FROM generate_series(1, 1000) n",
+        "CREATE INDEX lk_ad ON lk (a, d)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for ty in ["date", "timestamp", "timestamptz"] {
+        let sql = format!(
+            "SELECT count(*) FROM lk \
+             WHERE a = 1 AND d IN ('2000-01-05'::{ty}, NULL, '2000-01-06'::{ty}, '2000-01-05'::{ty})"
+        );
+        let mut stmt = conn.inner().prepare(&sql).unwrap();
+        assert_eq!(stmt.run_collect_rows().unwrap(), [ids(&[2])], "{sql}");
+        let steps = stmt.stmt_status(turso_core::StatementStatusCounter::VmStep);
+        assert!(steps < 200, "{sql} took {steps} steps");
+    }
+}
+
 /// The search finds the rows in the B-tree and the rows that are only in the MVCC store.
 #[test]
 fn a_search_with_a_value_of_another_type_reads_checkpointed_and_new_rows() {

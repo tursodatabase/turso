@@ -211,6 +211,39 @@ expect {
     22
 }
 
+# An IN list on a later column of the index. The list can have the same value
+# twice, values in any order, NULL, and values that no date is equal to.
+test in-list-of-another-type-on-a-later-column {
+    CREATE TABLE m (id int PRIMARY KEY, a int, d date, f float4);
+    INSERT INTO m SELECT n, n % 2, '2000-01-01'::date + n / 4, n % 3 + 0.5 FROM generate_series(1, 40) n;
+    INSERT INTO m VALUES (41, 1, NULL, NULL), (42, 1, 'infinity', 'NaN'), (43, NULL, '2000-01-05', 0.5);
+    CREATE INDEX m_ad ON m (a, d);
+    CREATE INDEX m_afd ON m (a, f DESC, d);
+    SELECT id FROM m WHERE a = 1 AND d IN ('2000-01-06'::timestamp, '2000-01-05'::timestamp, NULL, '2000-01-06'::timestamp, '2000-01-05 12:00'::timestamp) ORDER BY id;
+    SELECT id, d FROM m WHERE a = 1 AND d IN ('infinity'::timestamptz, '2000-01-06'::timestamptz, '2000-01-03'::timestamptz) ORDER BY d, id;
+    SELECT id FROM m WHERE a = 1 AND d IN ('2000-01-06'::timestamp, '2000-01-03'::timestamp) ORDER BY d DESC, id LIMIT 3;
+    SELECT count(*) FROM m WHERE a = 1 AND d IN (NULL::timestamp, '1999-01-01'::timestamp);
+    SELECT id FROM m WHERE a = 1 AND f IN ('NaN'::float8, 2.5::float8, 7::float8, 2.5::float8) AND d > '2000-01-07'::timestamp ORDER BY id;
+}
+expect {
+    17
+    19
+    21
+    23
+    9|2000-01-03
+    11|2000-01-03
+    21|2000-01-06
+    23|2000-01-06
+    42|infinity
+    21
+    23
+    9
+    0
+    29
+    35
+    42
+}
+
 @setup times
 test update-and-delete-with-a-value-of-another-type {
     UPDATE t SET ts = ts + interval '1 day' WHERE ts >= '2000-01-05'::date AND ts < '2000-01-06'::date;

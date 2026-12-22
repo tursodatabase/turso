@@ -267,10 +267,6 @@ impl Constraint {
             && self.table_col_pos.is_some()
             && self.lhs_mask.is_empty()
             && !self.constraining_expr_is_volatile
-            // FIXME(pg-opfamily): SLOW. `a = 1 AND date_col IN ('2000-01-01'::timestamp, ..)`
-            // searches an index on (a, date_col) only for a. The loop over the values of a key
-            // with several columns assumes that they have the order of the column.
-            && self.cross_type.is_none()
             && in_list_operands(&where_clause[self.where_clause_pos.0].expr).is_some()
     }
 
@@ -1594,11 +1590,12 @@ impl RangeConstraintRef {
                 constraint.comparison_affinity.unwrap_or(Affinity::Blob),
                 Affinity::None,
             );
+            let cross_type = constraint.cross_type.as_deref().copied();
             return SeekRangeConstraint {
                 in_values: Some(InSeekSource::LiteralList {
                     values: rhs.into_iter().cloned().collect(),
                     affinity,
-                    cross_type: None,
+                    cross_type,
                 }),
                 ..SeekRangeConstraint::new_eq(
                     self.sort_order,
@@ -1607,7 +1604,7 @@ impl RangeConstraintRef {
                         operator: ast::Operator::Equals,
                         expr: lhs.clone(),
                         affinity,
-                        cross_type: None,
+                        cross_type,
                     },
                 )
             };
