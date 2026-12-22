@@ -709,9 +709,9 @@ fn pg_depend_stores_the_column_that_owns_a_sequence(db: TempDatabase) {
         .unwrap();
     assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 3 a"]);
 
-    // The columns after a dropped column get new numbers.
+    // The columns after a dropped column keep their numbers.
     pg.execute("ALTER TABLE t DROP COLUMN first").unwrap();
-    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 2 a"]);
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 3 a"]);
 
     pg.execute("ALTER SEQUENCE t_id_seq OWNED BY NONE").unwrap();
     assert!(sequence_owners(&pg, "t_id_seq").is_empty());
@@ -735,7 +735,7 @@ fn the_owner_of_a_sequence_is_the_same_after_a_reopen(db: TempDatabase) {
         ["t_id_seq", "u_id_seq", "free", "given"].map(|sequence| sequence_owners(pg, sequence))
     };
     let expected = [
-        vec!["t.id 1 a".to_string()],
+        vec!["t.id 2 a".to_string()],
         vec!["u.id 1 i".to_string()],
         vec![],
         vec!["u.x 2 a".to_string()],
@@ -1207,10 +1207,11 @@ fn ddl_updates_stored_class_columns(db: TempDatabase) {
         ]]
     );
     pg.execute("ALTER TABLE counts DROP COLUMN y").unwrap();
+    // The dropped column still counts.
     assert_eq!(
         read(),
         vec![vec![
-            Value::from_i64(2),
+            Value::from_i64(3),
             Value::from_i64(1),
             Value::from_i64(1)
         ]]

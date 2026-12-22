@@ -7,7 +7,6 @@ use std::sync::Arc;
 use crate::functions::lsyscache::{OIDOID, TEXTOID};
 use crate::typing::Oid;
 use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule};
-use turso_core::schema::{Column, ColumnTyping, FromDefinitionFlags};
 use turso_core::types::IOResultOr;
 use turso_core::{ast, Connection, IOResult, Numeric, Result, Value};
 use turso_ext::{ConstraintInfo, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode};
@@ -80,30 +79,6 @@ fn is_reg_type(ty: &str) -> bool {
 /// that does not read it works. Catalog code never writes a blob, so a blob marks it.
 pub(crate) fn unsupported_cell(what: &str) -> Value {
     Value::from_slice(what.as_bytes()).expect(turso_core::alloc::ALLOC_ERR_MSG)
-}
-
-/// The visible columns of a virtual table's `CREATE TABLE`, typed by the typer.
-pub(crate) fn typed_columns(schema: &str) -> Vec<Column> {
-    let typer = PgTyper::of_no_database();
-    visible_definitions(schema)
-        .iter()
-        .map(|definition| {
-            // Catalog columns have pg_catalog types, so no USAGE check is needed.
-            let usage_role = turso_core::UsageRole::none();
-            let typing = ColumnTyping {
-                typer: Some(typer),
-                search_order: &[],
-                usage_role: &usage_role,
-            };
-            Column::from_definition(definition, FromDefinitionFlags::empty(), typing)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "the catalog column {}: {error}",
-                        definition.col_name.as_str()
-                    )
-                })
-        })
-        .collect()
 }
 
 fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {

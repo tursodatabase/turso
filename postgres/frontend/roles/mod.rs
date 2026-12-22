@@ -515,20 +515,13 @@ fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Ve
             dependents.push((class.oid, format!("privileges for {kind} {name}")));
         }
         // PostgreSQL lists the columns in the order that the table has them.
-        if !class.attacls.is_empty() {
-            let table = schema.get_btree_table(class.relnamespace, &class.relname);
-            let columns = table.iter().flat_map(|table| table.columns());
-            for column in columns.map(|column| column.name.as_str()) {
-                let names_role = class
-                    .attacls
-                    .get(column)
-                    .is_some_and(|acl| acl.names_role(role_oid));
-                if names_role {
-                    dependents.push((
-                        class.oid,
-                        format!("privileges for column {column} of {kind} {name}"),
-                    ));
-                }
+        for column in class.columns.columns() {
+            let acl = column.acl.as_ref();
+            if acl.is_some_and(|acl| acl.names_role(role_oid)) {
+                dependents.push((
+                    class.oid,
+                    format!("privileges for column {} of {kind} {name}", column.name),
+                ));
             }
         }
         for (details, policy) in class.relpolicies.iter() {
