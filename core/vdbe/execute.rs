@@ -5054,7 +5054,7 @@ pub(super) fn op_savepoint(
                     let frame = crate::connection::NamedSavepointFrame {
                         name: name.clone(),
                         starts_transaction,
-                        deferred_fk_violations: conn.deferred_fk_violations(),
+                        rollback_state: conn.rollback_state(),
                         main_schema_snapshot,
                         temp_schema_snapshot,
                         staged_schema_snapshot,

@@ -1359,10 +1359,9 @@ pub struct ProgramState {
     /// None until the first bloom filter is made, because most programs have
     /// none.
     bloom_filters: Option<Box<FxHashMap<usize, BloomFilter>>>,
-    /// The deferred foreign key violations when the statement started.
-    /// When a statement subtransaction rolls back, the connection's deferred foreign key violations
-    /// are reset to this value.
-    fk_deferred_violations_when_stmt_started: crate::connection::DeferredFkViolations,
+    /// The state that the connection gets back when the statement subtransaction
+    /// rolls back.
+    rollback_state_when_stmt_started: crate::connection::RollbackState,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
@@ -1489,7 +1488,7 @@ impl ProgramState {
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
-            fk_deferred_violations_when_stmt_started: Default::default(),
+            rollback_state_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
             dialect_array_loops: None,
@@ -1734,7 +1733,7 @@ impl ProgramState {
         self.populate_matviews_state = None;
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
-        self.fk_deferred_violations_when_stmt_started = Default::default();
+        self.rollback_state_when_stmt_started = Default::default();
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
@@ -2185,10 +2184,9 @@ impl ProgramState {
     fn save_connection_state_for_stmt_rollback(&mut self, connection: &Connection) {
         self.has_stmt_transaction = true;
 
-        // Store the deferred foreign key violations at the start of the statement.
-        // This is used to ensure that if an interactive transaction had deferred FK violations and a statement subtransaction rolls back,
-        // the deferred FK violations are not lost.
-        self.fk_deferred_violations_when_stmt_started = connection.deferred_fk_violations();
+        // Earlier statements of an interactive transaction can have left deferred FK violations
+        // and CDC rows, which a rollback of this statement must not forget.
+        self.rollback_state_when_stmt_started = connection.rollback_state();
         // Reset immediate foreign key violations for this statement. If any
         // remain when the statement completes, the statement rolls back.
         self.fk_violations.clear();
@@ -2324,11 +2322,10 @@ impl ProgramState {
                     None
                 };
 
-                // Always restore FK violation counters on statement rollback,
+                // Always restore this state on statement rollback,
                 // regardless of whether a pager savepoint was opened.
                 // Mirrors SQLite's vdbeCloseStatement (vdbeaux.c:3243-3246).
-                connection
-                    .restore_deferred_fk_violations(self.fk_deferred_violations_when_stmt_started);
+                connection.restore_rollback_state(self.rollback_state_when_stmt_started);
 
                 match pager_err {
                     Some(e) => Err(e),
