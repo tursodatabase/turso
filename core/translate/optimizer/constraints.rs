@@ -988,7 +988,8 @@ pub(super) fn table_constraints_from_where_clause(
                     BinaryExprSide::Lhs,
                 ),
             ] {
-                // Look through a cast that keeps the stored value, such as varchar to text.
+                // Look through COLLATE and a cast that keeps the stored value, such as varchar to
+                // text.
                 let constrained = key_operand(constrained, resolver.catalog.typer_if_any());
                 let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
                     ast::Expr::Column {
@@ -1112,7 +1113,7 @@ pub(super) fn table_constraints_from_where_clause(
             // the term constrains no column of this table.
             comparison.collation(&context, &mut term_collations[i])?;
 
-            // Look through a cast that keeps the stored value, such as varchar to text.
+            // Look through COLLATE and a cast that keeps the stored value, such as varchar to text.
             let lhs = key_operand(comparison.lhs, resolver.catalog.typer_if_any());
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
@@ -1216,8 +1217,9 @@ pub(super) fn table_constraints_from_where_clause(
                     .flatten();
                 let cmp_collation = Some(in_subquery_collation(subquery)?);
 
+                let lhs = key_operand(lhs_expr, resolver.catalog.typer_if_any());
                 if let Some((table_col_pos, is_rowid)) =
-                    in_operand_column(lhs_expr, table_reference.internal_id, rowid_alias_column)
+                    in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
                 {
                     let value_selectivity = in_value_selectivity(
                         schema,
@@ -1385,9 +1387,9 @@ pub(super) fn table_constraints_from_where_clause(
     Ok(cs)
 }
 
-/// Returns the position of the index key that is a relabel node over a value that `is_key`
-/// accepts, such as `v::text` on a varchar column. As in PostgreSQL, a search ignores the
-/// relabel on both the index key and the term operand ([key_operand]).
+/// Returns the position of the index key that is a relabel node or a COLLATE over a value that
+/// `is_key` accepts, such as `v::text` on a varchar column. As in PostgreSQL, a search ignores
+/// both nodes on the index key and on the term operand ([key_operand]).
 fn relabeled_key_position(
     index: &Index,
     typer: Option<&dyn crate::dialect::DialectTyper>,

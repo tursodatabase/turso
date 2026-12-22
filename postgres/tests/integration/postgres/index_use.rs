@@ -116,13 +116,14 @@ fn a_comparison_with_a_bytea_seeks_the_index_of_the_bytea_column() {
 }
 
 /// `owner = current_user` runs `texteqname`, whose collation is C. PostgreSQL 18.7 seeks the
-/// index of a `text COLLATE "C"` column and scans for a default-collation column.
+/// index of a `text COLLATE "C"` column and scans for a default-collation column. We seek both,
+/// because our default collation has the order of C.
 #[test]
 fn a_policy_that_compares_a_column_with_the_role_seeks_the_index_of_the_column() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.execute("CREATE ROLE policy_role").unwrap();
-    for (table, collate, seeks) in [("docs", "COLLATE \"C\"", true), ("docs_default", "", false)] {
+    for (table, collate) in [("docs", "COLLATE \"C\""), ("docs_default", "")] {
         for sql in [
             format!(
                 "CREATE TABLE {table} (id int PRIMARY KEY, owner text {collate}, archived boolean)"
@@ -141,8 +142,8 @@ fn a_policy_that_compares_a_column_with_the_role_seeks_the_index_of_the_column()
         conn.execute("SET ROLE policy_role").unwrap();
         let sql = format!("SELECT id FROM {table}");
         assert_eq!(
-            seeks_index(&conn, &sql, &format!("{table}_owner")),
-            (seeks, ids(&[1])),
+            assert_seeks_index(&conn, &sql, &format!("{table}_owner")),
+            ids(&[1]),
             "{sql}"
         );
         conn.execute("RESET ROLE").unwrap();

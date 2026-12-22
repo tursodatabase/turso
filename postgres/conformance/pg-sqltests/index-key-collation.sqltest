@@ -6,6 +6,17 @@
 
 @database :memory:
 
+setup collated_table {
+    CREATE TABLE c(s text, c text COLLATE "C", v varchar COLLATE "C");
+    CREATE INDEX c_s ON c(s COLLATE "C");
+    CREATE INDEX c_c ON c(c);
+    CREATE INDEX c_v ON c(v);
+    CREATE INDEX c_lower ON c((lower(s)) COLLATE "C");
+    INSERT INTO c VALUES ('b', 'b', 'b'), ('B', 'B', 'B'), ('a', 'a', 'a'), (NULL, NULL, NULL), ('é', 'é', 'é');
+    CREATE TABLE d(s text);
+    INSERT INTO d VALUES ('a'), ('b'), ('x');
+}
+
 test column-key-with-collate-c {
     CREATE TABLE t(s text);
     CREATE INDEX a ON t(s COLLATE "C");
@@ -138,4 +149,101 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     a key that the engine cannot compare as the dialect does|collation "en_US" is not supported
+}
+
+# A query that writes the COLLATE of the key again uses the index.
+@setup collated_table
+@skip-if postgres "the plan text is the one of the engine"
+test collate-in-a-query-uses-the-index-of-that-collation {
+    CREATE TABLE e(s text);
+    CREATE INDEX e_lower ON e((lower(s)) COLLATE "C");
+    EXPLAIN SELECT s FROM e ORDER BY lower(s) COLLATE "C";
+    EXPLAIN SELECT s FROM e ORDER BY lower(s);
+    EXPLAIN SELECT s FROM c WHERE s COLLATE "C" = 'a';
+    EXPLAIN SELECT s FROM c WHERE s = 'a' COLLATE "C";
+    EXPLAIN SELECT s FROM c WHERE 'B' < s COLLATE "C";
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "C" = 'a';
+    EXPLAIN SELECT v FROM c WHERE v COLLATE "C" = 'a';
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "C" IN ('a', 'B');
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "C" IN (SELECT s COLLATE "C" FROM d);
+    EXPLAIN SELECT s FROM c WHERE lower(s) COLLATE "C" = 'a';
+    EXPLAIN SELECT s FROM c ORDER BY s COLLATE "C";
+    EXPLAIN SELECT c FROM c ORDER BY c COLLATE "C" DESC;
+}
+expect {
+    1|0|0|SCAN e USING INDEX e_lower
+    1|0|0|SCAN e USING INDEX e_lower
+    1|0|0|SEARCH c USING COVERING INDEX c_s (s=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_s (s=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_s (s>?)
+    1|0|0|SEARCH c USING COVERING INDEX c_c (c=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_v (v=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_c (c=?)
+    1|0|0|LIST SUBQUERY 1
+    4|1|0|SCAN d
+    11|0|0|SEARCH c USING COVERING INDEX c_c (c=?)
+    1|0|0|SEARCH c USING INDEX c_lower (lower (s) COLLATE C=?)
+    1|0|0|SCAN c USING COVERING INDEX c_s
+    1|0|0|SCAN c USING COVERING INDEX c_c
+}
+
+# "en_US" has another order, so an index in the order of "C" does not serve it.
+@setup collated_table
+@skip-if postgres "the plan text is the one of the engine"
+test collate-in-a-query-does-not-use-the-index-of-another-collation {
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "en_US" = 'a';
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "en_US" > 'a';
+    EXPLAIN SELECT c FROM c WHERE c > 'a' COLLATE "en_US";
+    EXPLAIN SELECT c FROM c ORDER BY c COLLATE "en_US";
+}
+expect {
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    10|0|0|USE SORTER FOR ORDER BY
+}
+
+@setup collated_table
+test rows-of-queries-that-write-the-collation-again {
+    SELECT 1, s FROM c WHERE s COLLATE "C" = 'a';
+    SELECT 2, s FROM c WHERE 'B' < s COLLATE "C" ORDER BY s COLLATE "C";
+    SELECT 3, c FROM c WHERE c COLLATE "POSIX" = 'a';
+    SELECT 4, v FROM c WHERE v COLLATE "C" >= 'b' ORDER BY v COLLATE "C" DESC;
+    SELECT 5, c FROM c WHERE c COLLATE "C" IN ('a', 'B') ORDER BY c COLLATE "C";
+    SELECT 6, c FROM c WHERE c COLLATE "C" IN (SELECT s COLLATE "C" FROM d) ORDER BY c;
+    SELECT 7, s FROM c WHERE lower(s) COLLATE "C" = 'b' ORDER BY s COLLATE "C";
+    SELECT 8, c.c FROM d LEFT JOIN c ON c.c COLLATE "C" = d.s ORDER BY c.c;
+    SELECT 9, s FROM c ORDER BY lower(s) COLLATE "C", s COLLATE "C" DESC;
+    SELECT 10, c COLLATE "C", count(*) FROM c GROUP BY c COLLATE "C" ORDER BY c COLLATE "C";
+    SELECT 11, min(c COLLATE "C"), max(s COLLATE "C") FROM c;
+}
+expect {
+    1|a
+    2|a
+    2|b
+    2|é
+    3|a
+    4|é
+    4|b
+    5|B
+    5|a
+    6|a
+    6|b
+    7|B
+    7|b
+    8|a
+    8|b
+    8|
+    9|a
+    9|b
+    9|B
+    9|é
+    9|
+    10|B|1
+    10|a|1
+    10|b|1
+    10|é|1
+    10||1
+    11|B|é
 }

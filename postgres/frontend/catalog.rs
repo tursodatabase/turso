@@ -4745,13 +4745,7 @@ fn key_collation(
     let (collation, own) = match index.bound_key_expr(key) {
         Some(bound) => {
             // The bound key is `x COLLATE name`, typed as PostgreSQL's CollateExpr.
-            let mut inner = bound;
-            while let ast::Expr::Typed(typed) = inner {
-                let ast::Typed::Collate { arg, .. } = &**typed else {
-                    break;
-                };
-                inner = arg;
-            }
+            let inner = bound.without_typed_collate();
             (
                 index_expression_type(schema, btree, bound).collation,
                 index_expression_type(schema, btree, inner).collation,

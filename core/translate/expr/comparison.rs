@@ -238,9 +238,14 @@ impl<'a> Comparison<'a> {
                 }
                 let typer = context.catalog().typer();
                 let key = key_operand(key, Some(typer));
-                let Some(key_type) = context.dialect_type(key)? else {
+                let Some(mut key_type) = context.dialect_type(key)? else {
                     unreachable!("a typed operator is in a typed statement");
                 };
+                // `s COLLATE "C" = 'a'` compares in the order of "C", whatever the collation of
+                // `s` is. Only an index in that order serves the term.
+                if key_type.collation != ast::CollationId::NONE {
+                    key_type.collation = input_collation;
+                }
                 let Some(search) =
                     typer.key_search(operator, input_collation, key_type, key_side)?
                 else {
@@ -409,11 +414,13 @@ impl<'a> Comparison<'a> {
 }
 
 /// The operand as an index search reads it: the value under each [ast::Typed::Relabel] that does
-/// not change the stored value, because an index key holds the stored value.
+/// not change the stored value, because an index key holds the stored value, and under each
+/// COLLATE, because the comparison has the collation ([KeyUse::collation]).
 pub(crate) fn key_operand<'a>(
     expr: &'a ast::Expr,
     typer: Option<&dyn DialectTyper>,
 ) -> &'a ast::Expr {
+    let expr = expr.without_typed_collate();
     let ast::Expr::Typed(typed) = expr else {
         return expr;
     };
