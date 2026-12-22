@@ -21,13 +21,23 @@ else
     FUZZER_TARGET_DIR := debug
 endif
 
+# A debug build of the runner is enough when the runner does not run Turso
+# itself, as against a PostgreSQL server. SQLTEST_RUNNER_DEBUG=1 selects it.
+ifdef SQLTEST_RUNNER_DEBUG
+    RUNNER_PROFILE :=
+    RUNNER_TARGET_DIR := debug
+else
+    RUNNER_PROFILE := $(CARGO_PROFILE)
+    RUNNER_TARGET_DIR := $(TARGET_DIR)
+endif
+
 # Honor a CARGO_TARGET_DIR override; default to the workspace target dir.
 TARGET_ROOT := $(or $(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
 TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
 FUZZ_ARGS ?= --cases 100
-SQLTEST := $(TARGET_ROOT)/$(TARGET_DIR)/sqltest-pg
+SQLTEST := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest-pg
 
 # Test corpora (relative to this directory)
 PG_TESTS := pg-sqltests
@@ -61,7 +71,7 @@ build-tursopg:
 
 # Build the sqltest runner
 build-runner:
-	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(CARGO_PROFILE)
+	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(RUNNER_PROFILE)
 endif
 
 # Check syntax of all test files

@@ -48,13 +48,14 @@ jobs:
         run: |
           make -C sqlite/conformance build-tursodb
           make -C sqlite/conformance build-runner SQLTEST_RUNNER_DEBUG=1
+          make -C postgres/conformance build-runner SQLTEST_RUNNER_DEBUG=1
           make -C postgres/conformance build-tursopg
           make -C postgres/conformance build
           cargo test --no-run --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
 
   sqltest-cli:
     name: Run SQL tests (CLI backend)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     env:
       # The runner only starts tursodb and compares the output.
@@ -91,7 +92,7 @@ jobs:
 
   sqltest-js:
     name: Run SQL tests (JS backend, ${{ matrix.mode }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     # The normal and MVCC passes run on separate machines at the same time.
     strategy:
@@ -139,7 +140,7 @@ jobs:
 
   sqltest-tursopg:
     name: Run SQL tests (tursopg backend)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -170,6 +171,10 @@ jobs:
     name: Run SQL tests (PostgreSQL)
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
+    env:
+      # The runner only sends the statements to PostgreSQL and compares the
+      # answers.
+      SQLTEST_RUNNER_DEBUG: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: "./.github/shared/shared-rust-cache"
@@ -189,7 +194,7 @@ jobs:
 
   pg-dump-fuzzer:
     name: PostgreSQL dump differential fuzzer
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -209,6 +214,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "postgresql-client-$pg_version"
           echo "/usr/lib/postgresql/$pg_version/bin" >> "$GITHUB_PATH"
+      # The two builds use different profiles, so they can run at the same time.
+      - name: Build tursopg and the fuzzer
+        run: make -C postgres/conformance -j2 build-tursopg build-dump-fuzzer
       - name: Check fuzzer and comparison logic
         run: cargo test --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
       - name: Run pg_dump against Turso and restore the dumps into PostgreSQL
@@ -228,6 +236,9 @@ jobs:
     name: Run SQL tests (SQLite)
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
+    env:
+      # The runner only starts sqlite3 and compares the output.
+      SQLTEST_RUNNER_DEBUG: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: "./.github/shared/shared-rust-cache"
