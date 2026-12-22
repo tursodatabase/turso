@@ -5,8 +5,8 @@
 
 use turso_ast::typed::{CallKind, CallResolution, CallTarget};
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, Distinctness, Expr, FunctionId, SortOrder, TypeId,
-    Typed, ValueType,
+    self as ast, CoercionForm, CollationId, Distinctness, Expr, FunctionId, SortKeyOrder,
+    SortOrder, SortedColumn, TypeId, Typed, ValueType,
 };
 use turso_pg_catalog::errcodes;
 
@@ -623,7 +623,7 @@ impl ParseState<'_> {
         }
         if kind == CallKind::Aggregate && !over {
             for sorted in order_by.iter_mut().chain(&mut within_group) {
-                self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
+                self.add_target_to_sort_list(sorted)?;
             }
             if agg_distinct {
                 // With DISTINCT, each sort key must be an argument. The typed tree has no text
@@ -1089,9 +1089,13 @@ impl ParseState<'_> {
     }
 
     /// The type rules of `addTargetToSortList` for an aggregate's sort key.
-    fn add_target_to_sort_list(&mut self, expr: &mut Expr, order: Option<SortOrder>) -> Result<()> {
-        let restype = self.coerce_unknown_to_text(expr)?;
-        let descending = matches!(order, Some(SortOrder::Desc));
+    fn add_target_to_sort_list(&mut self, sorted: &mut SortedColumn) -> Result<()> {
+        let restype = self.coerce_unknown_to_text(&mut sorted.expr)?;
+        if let Some(SortKeyOrder::UsingOperator(_)) = sorted.order {
+            // `StatementTyperState::sort_operator_order` checks the operator.
+            return Ok(());
+        }
+        let descending = sorted.expect_direction() == SortOrder::Desc;
         self.get_sort_group_operators(restype, !descending, true, descending)?;
         Ok(())
     }

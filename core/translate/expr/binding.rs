@@ -1973,12 +1973,13 @@ fn bind_typed_aggregate(
     let mut order_by = order_by;
     let mut within_group = within_group;
     for term in order_by.iter_mut().chain(&mut within_group) {
-        if term.using.is_some() {
-            let (order, nulls) =
+        if let Some(ast::SortKeyOrder::UsingOperator(_)) = term.order {
+            let (direction, nulls) =
                 resolver
                     .typing
                     .sort_order(term, &term.expr, binding.tables.as_deref())?;
-            (term.order, term.nulls, term.using) = (Some(order), nulls, None);
+            term.order = Some(ast::SortKeyOrder::Direction(direction));
+            term.nulls = nulls;
         }
     }
     if let ([arg], true, true) = (args.as_slice(), distinct, order_by.is_empty()) {
@@ -1988,7 +1989,6 @@ fn bind_typed_aggregate(
             expr: arg.clone(),
             order: None,
             nulls: Some(ast::NullsOrder::Last),
-            using: None,
         });
     }
     let crate::dialect::CallTarget::Function(function) = chosen.target else {

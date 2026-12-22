@@ -96,8 +96,8 @@ impl TyperHandle {
         key: &Expr,
         tables: Option<&TableReferences>,
     ) -> Result<(ast::SortOrder, Option<ast::NullsOrder>)> {
-        let Some(operator) = &column.using else {
-            return Ok((column.order.unwrap_or(ast::SortOrder::Asc), column.nulls));
+        let Some(ast::SortKeyOrder::UsingOperator(operator)) = &column.order else {
+            return Ok((column.expect_direction(), column.nulls));
         };
         let typing = self
             .0

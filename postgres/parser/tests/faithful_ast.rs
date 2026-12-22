@@ -684,7 +684,10 @@ fn a_function_call_keeps_its_name_and_its_arguments() {
     assert_eq!(distinctness, Some(ast::Distinctness::Distinct));
     assert_eq!(order_by.len(), 1);
     assert_eq!(*order_by[0].expr, id("a"));
-    assert_eq!(order_by[0].order, Some(ast::SortOrder::Desc));
+    assert_eq!(
+        order_by[0].order,
+        Some(ast::SortKeyOrder::Direction(ast::SortOrder::Desc))
+    );
     assert_eq!(
         filter_over.filter_clause,
         Some(Box::new(op(">", id("a"), string("m"))))
@@ -1287,19 +1290,23 @@ fn order_by_using_keeps_the_operator() {
     let keys: Vec<_> = select
         .order_by
         .iter()
-        .map(|key| (key.order, key.nulls, key.using.clone()))
+        .map(|key| (key.order.clone(), key.nulls))
         .collect();
     assert_eq!(
         keys,
         [
-            (None, None, Some(ast::OperatorName::unqualified(">"))),
             (
-                None,
-                Some(ast::NullsOrder::First),
-                Some(ast::OperatorName {
+                Some(ast::SortKeyOrder::UsingOperator(
+                    ast::OperatorName::unqualified(">")
+                )),
+                None
+            ),
+            (
+                Some(ast::SortKeyOrder::UsingOperator(ast::OperatorName {
                     schema: Some("pg_catalog".to_string()),
                     name: "<".to_string(),
-                })
+                })),
+                Some(ast::NullsOrder::First)
             ),
         ]
     );

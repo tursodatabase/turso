@@ -12,6 +12,7 @@ use turso_ast::{
     TypeId, Typed, ValueType,
 };
 use turso_pg_catalog::errcodes;
+use turso_pg_parser::translator::PostgreSQLTranslator;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
@@ -157,12 +158,8 @@ impl StatementTyperState {
         } else {
             SortOrder::Asc
         };
-        // With no NULLS clause, NULLs sort as the largest value.
-        let nulls = nulls.unwrap_or(if reverse {
-            NullsOrder::First
-        } else {
-            NullsOrder::Last
-        });
+        let nulls =
+            nulls.unwrap_or_else(|| PostgreSQLTranslator::postgres_default_nulls_order(order));
         Ok((order, nulls))
     }
 

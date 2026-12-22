@@ -6,7 +6,6 @@ use super::plan::{
     QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
-use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
 use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
 use crate::schema::{Column, Table};
@@ -1683,17 +1682,7 @@ fn bind_window_clause(
             .window
             .order_by
             .iter()
-            .map(|col| {
-                crate::turso_assert!(
-                    col.using.is_none(),
-                    "the parser refuses ORDER BY ... USING in a window"
-                );
-                (
-                    *col.expr.clone(),
-                    col.order.unwrap_or(SortOrder::Asc),
-                    col.nulls,
-                )
-            })
+            .map(|col| (*col.expr.clone(), col.expect_direction(), col.nulls))
             .collect();
         // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
         // (sqlite3WindowChain, window.c:1276). SQLite's grammar

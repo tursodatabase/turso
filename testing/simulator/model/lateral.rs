@@ -246,9 +246,8 @@ impl LateralSelect {
                 expr: Box::new(ast::Expr::Id(ast::Name::exact(lateral_column_name(
                     *column,
                 )))),
-                order: Some(*order),
+                order: Some(ast::SortKeyOrder::Direction(*order)),
                 nulls: None,
-                using: None,
             })
             .collect();
         select.limit = join.limit.map(|limit| ast::Limit {

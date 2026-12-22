@@ -1,5 +1,5 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
-use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
+use crate::ast::{self, Expr, QualifiedName, SortedColumn, TableInternalId};
 use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
 use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::index_method::IndexMethodConfiguration;
@@ -1166,7 +1166,7 @@ fn resolve_sorted_columns_with_catalog(
             cols.len(),
         )?;
     for sc in cols {
-        let order = sc.order.unwrap_or(SortOrder::Asc);
+        let order = sc.expect_direction();
         let nulls = sc.nulls;
         let (explicit_collation, base_expr) = extract_collation(sc.expr.as_ref(), resolver)?;
         // Unwrap parentheses for column resolution (SQLite treats (('col')) same as 'col')
@@ -1578,7 +1578,6 @@ mod tests {
                 expr: Box::new(ast::Expr::Id(name("name"))),
                 order: None,
                 nulls: None,
-                using: None,
             }],
             with_clause: vec![],
             where_clause: None,

@@ -2176,12 +2176,13 @@ impl_display_for_write_sql!(SortedColumn);
 impl WriteSql for SortedColumn {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
         self.expr.write_sql(s, context)?;
-        if let Some(ref order) = self.order {
-            order.write_sql(s, context)?;
-        }
-        if let Some(ref operator) = self.using {
-            s.keyword("USING")?;
-            write_operator_name(operator, s)?;
+        match &self.order {
+            None => {}
+            Some(SortKeyOrder::Direction(direction)) => direction.write_sql(s, context)?,
+            Some(SortKeyOrder::UsingOperator(operator)) => {
+                s.keyword("USING")?;
+                write_operator_name(operator, s)?;
+            }
         }
         if let Some(ref nulls) = self.nulls {
             nulls.write_sql(s, context)?;

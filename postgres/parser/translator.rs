@@ -567,7 +567,6 @@ impl PostgreSQLTranslator {
                                             expr: Box::new(ast::Expr::Id(exact_name(c))),
                                             order: None,
                                             nulls: None,
-                                            using: None,
                                         })
                                         .collect(),
                                     auto_increment: false,
@@ -1705,7 +1704,6 @@ impl PostgreSQLTranslator {
                     expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
                     order: None,
                     nulls: None,
-                    using: None,
                 })
                 .collect(),
             conflict_clause: None,
@@ -2068,9 +2066,8 @@ impl PostgreSQLTranslator {
             let nulls = Self::translate_nulls_order(elem.nulls_ordering, order);
             columns.push(ast::SortedColumn {
                 expr,
-                order,
+                order: order.map(ast::SortKeyOrder::Direction),
                 nulls,
-                using: None,
             });
         }
 
@@ -4348,7 +4345,10 @@ impl PostgreSQLTranslator {
         let order_by = self.translate_order_by(&window_def.order_clause)?;
         // FIXME(pg-window): PostgreSQL takes the order of `USING op` from the btree family of
         // `op`, as for the ORDER BY of a query. Typed window calls replace this refusal.
-        if order_by.iter().any(|column| column.using.is_some()) {
+        if order_by
+            .iter()
+            .any(|column| matches!(column.order, Some(ast::SortKeyOrder::UsingOperator(_))))
+        {
             return Err(ParseError::not_supported(
                 "ORDER BY ... USING operator in a window",
             ));
@@ -4952,7 +4952,6 @@ impl PostgreSQLTranslator {
                                 expr: Box::new(ast::Expr::Id(exact_name(&idx_elem.name))),
                                 order: None,
                                 nulls: None,
-                                using: None,
                             })
                         }
                         _ => Err(ParseError::internal_error(
@@ -5131,13 +5130,11 @@ impl PostgreSQLTranslator {
                         Ok(pg_query::protobuf::SortByDir::SortbyUsing) => {
                             // The operator's btree family decides the order and the default NULL
                             // order. The typer looks it up.
-                            let using = Some(operator_name(&sort_by.use_op)?);
-                            let nulls = Self::translate_written_nulls_order(sort_by.sortby_nulls);
+                            let operator = operator_name(&sort_by.use_op)?;
                             sorted_columns.push(ast::SortedColumn {
                                 expr,
-                                order: None,
-                                nulls,
-                                using,
+                                order: Some(ast::SortKeyOrder::UsingOperator(operator)),
+                                nulls: Self::translate_written_nulls_order(sort_by.sortby_nulls),
                             });
                             continue;
                         }
@@ -5147,9 +5144,8 @@ impl PostgreSQLTranslator {
                     let nulls = Self::translate_nulls_order(sort_by.sortby_nulls, order);
                     sorted_columns.push(ast::SortedColumn {
                         expr,
-                        order,
+                        order: order.map(ast::SortKeyOrder::Direction),
                         nulls,
-                        using: None,
                     });
                 }
                 other => unreachable!("the grammar gives no ORDER BY item {other:?}"),
