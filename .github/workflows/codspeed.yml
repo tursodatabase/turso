@@ -114,8 +114,7 @@ jobs:
     name: "Build benchmarks (stable)"
     # All benchmark jobs wait for this build. Most of it is the compilation of
     # more than 30 benchmark binaries, which can run at the same time.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    needs: discover
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 60
     # Allow this job to fail without failing the entire CI run
     continue-on-error: true
@@ -155,13 +154,18 @@ jobs:
       - name: Build benchmarks (excluding TPC-H)
         id: build_benchmarks
         env:
-          BENCHMARKS_JSON: ${{ needs.discover.outputs.benchmarks }}
           RUSTFLAGS: ${{ env.TOOLCHAIN_RUSTFLAGS }}
         shell: bash
         run: |
           set -euo pipefail
 
-          bench_args=$(jq -r '.[] | "--bench " + .' <<< "$BENCHMARKS_JSON" | tr '\n' ' ')
+          # The same list as in the discover job. This job does not wait for
+          # that one, because all benchmark jobs wait for this one.
+          bench_args=$(make --no-print-directory codspeed-benchmarks-exclude-tpc-h | sed 's/^/--bench /' | tr '\n' ' ')
+          if [ -z "$bench_args" ]; then
+            echo "No benchmarks found (excluding tpc_h_benchmark)." >&2
+            exit 1
+          fi
           cargo +${{ env.TOOLCHAIN_VERSION }} codspeed build -m simulation $bench_args --features codspeed
 
           # Every bench binary contains its own copy of turso_core, so the
