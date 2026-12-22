@@ -38,7 +38,7 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     // The frontend makes the rows of these catalogs that statements store
     // from the struct, so the struct owns the texts of such a row. Keep the
     // built-in rows static so a lookup does not have to copy their text.
-    let stored = matches!(name.as_str(), "pg_type" | "pg_attribute");
+    let stored = matches!(name.as_str(), "pg_type" | "pg_attribute" | "pg_class");
     let generic = stored.then(|| quote! { <S = &'static str> });
     let text = |field: &Field<'_>| stored && matches!(field.kind, crate::column::ColumnKind::Text);
     let field_types = fields.iter().map(|field| {

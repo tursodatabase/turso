@@ -5787,9 +5787,9 @@ impl CatalogTable for PgCast {
 
 /// A row of `pg_class`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgClass {
+pub struct PgClass<S = &'static str> {
     pub oid: Oid,
-    pub relname: &'static str,
+    pub relname: S,
     pub relnamespace: Oid,
     pub reltype: Oid,
     pub reloftype: Oid,
@@ -5821,7 +5821,47 @@ pub struct PgClass {
     pub relminmxid: u32,
     pub relacl: Option<&'static [&'static str]>,
     pub reloptions: Option<&'static [&'static str]>,
-    pub relpartbound: Option<&'static str>,
+    pub relpartbound: Option<S>,
+}
+impl PgClass<String> {
+    /// Writes the values of the row in column order, in the form of the
+    /// built-in rows.
+    pub fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.relname.as_str()));
+        put(out, self.relnamespace);
+        put(out, self.reltype);
+        put(out, self.reloftype);
+        put(out, self.relowner);
+        put(out, self.relam);
+        put(out, self.relfilenode);
+        put(out, self.reltablespace);
+        put(out, self.relpages);
+        put(out, self.reltuples);
+        put(out, self.relallvisible);
+        put(out, self.relallfrozen);
+        put(out, self.reltoastrelid);
+        put(out, self.relhasindex);
+        put(out, self.relisshared);
+        put(out, self.relpersistence);
+        put(out, self.relkind);
+        put(out, self.relnatts);
+        put(out, self.relchecks);
+        put(out, self.relhasrules);
+        put(out, self.relhastriggers);
+        put(out, self.relhassubclass);
+        put(out, self.relrowsecurity);
+        put(out, self.relforcerowsecurity);
+        put(out, self.relispopulated);
+        put(out, self.relreplident);
+        put(out, self.relispartition);
+        put(out, self.relrewrite);
+        put(out, self.relfrozenxid);
+        put(out, self.relminmxid);
+        put(out, self.relacl.map(Array));
+        put(out, self.reloptions.map(Array));
+        put(out, self.relpartbound.as_deref().map(Owned));
+    }
 }
 
 /// The built-in rows of `pg_class`, in the order of `oid`.
