@@ -811,6 +811,12 @@ subquery_comparisons	sublink	t IN (SELECT tc FROM t)		(in_sublink 98 950 (var 8)
 subquery_comparisons	sublink	i4 IN (SELECT t FROM t)		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
 subquery_comparisons	sublink	(i4, t) IN (SELECT i8 FROM t)		ERROR 42601: subquery has too few columns
 subquery_comparisons	sublink	i4 IN (SELECT i8, t FROM t)		ERROR 42601: subquery has too many columns
+subquery_comparisons	sublink	i4 < ANY (SELECT i8 FROM t)		(in_sublink 37 0 (var 2) (casetest 20 -1 0))
+subquery_comparisons	sublink	i4 <> ALL (SELECT i8 FROM t)		(all_sublink 36 0 (var 2) (casetest 20 -1 0))
+subquery_comparisons	sublink	i4 >= ALL (SELECT n FROM t)		(all_sublink 1757 0 (func 1740 1700 0 0 2 (var 2)) (casetest 1700 -1 0))
+subquery_comparisons	sublink	t < ANY (SELECT tc FROM t)		(in_sublink 664 950 (var 8) (casetest 25 -1 950))
+subquery_comparisons	sublink	i4 < ANY (SELECT i8, t FROM t)		ERROR 42601: subquery has too many columns
+subquery_comparisons	sublink	(i4, t) <> ALL (SELECT i8, vc FROM t)		(all_sublink_row (36 0 (var 2) (casetest 20 -1 0)) (531 100 (var 8) (relabel 25 -1 100 2 (casetest 1043 9 100))))
 sort_and_group_keys	orderby	i2		(var 1) :: 94 95 true
 sort_and_group_keys	orderby	i4		(var 2) :: 96 97 true
 sort_and_group_keys	orderby	i8		(var 3) :: 410 412 true
