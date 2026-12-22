@@ -34,7 +34,11 @@ pub(super) fn translate_create_function(
             argument_count,
             "the statement declares the type of each parameter"
         );
-        check_typed_sql_function_body(body, types, resolver)?;
+        // Each call types the text of the body again, so `SELECT 'today'::date` in it is the day
+        // of the call.
+        resolver.typing.with_clock(Some(connection), || {
+            check_typed_sql_function_body(body, types, resolver)
+        })?;
     }
     let cmd = CatalogCmd::CreateFunction(CreateFunction {
         or_replace,

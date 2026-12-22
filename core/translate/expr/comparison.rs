@@ -241,6 +241,9 @@ impl<'a> Comparison<'a> {
                 let Some(key_type) = context.dialect_type(key)? else {
                     unreachable!("a typed operator is in a typed statement");
                 };
+                // FIXME(pg-opfamily): SLOW. With an index on a timestamp column `ts`, None makes
+                // `ts = '2000-01-05'::date` and `ts > now()` read the whole index.
+                // See https://github.com/tursodatabase/turso/issues/14119
                 let Some(search) =
                     typer.key_search(operator, input_collation, key_type, key_side)?
                 else {

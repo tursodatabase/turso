@@ -156,7 +156,9 @@ jobs:
           echo "::group::Coverage Summary"
           cargo llvm-cov report | tee coverage/summary.txt
           echo "::endgroup::"
-        timeout-minutes: 20
+        # The step takes 15 to 20 minutes, and longer when the Rust cache
+        # is missing, because it then builds all crates again.
+        timeout-minutes: 30
       - name: Test (nextest)
         if: (runner.os != 'Linux' || github.event_name == 'pull_request') && startsWith(matrix.suite, 'nextest')
         shell: bash
