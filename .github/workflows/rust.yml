@@ -476,8 +476,14 @@ jobs:
         run: cargo nextest run -p turso_core --features conn_raw_api --locked --no-fail-fast --failure-output=final
 
   synctest:
+    name: synctest (${{ matrix.driver }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
+    # Each driver runs the same scenarios. The drivers do not need each other.
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [rust, js, go]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -487,17 +493,21 @@ jobs:
         with:
           name: dev
       - uses: useblacksmith/setup-node@v5
+        if: matrix.driver == 'js'
         with:
           node-version: 24
       - uses: actions/setup-go@v5
+        if: matrix.driver == 'go'
         with:
           go-version: "1.24"
           cache-dependency-path: testing/synctest/drivers/go/go.sum
       - name: Build tursodb and synctest
         run: cargo build --locked --bin tursodb --bin synctest
       - name: Run sync scenarios (rust)
+        if: matrix.driver == 'rust'
         run: target/debug/synctest run testing/synctest/tests
       - name: Build the JavaScript driver
+        if: matrix.driver == 'js'
         working-directory: bindings/javascript
         run: |
           node .yarn/releases/yarn-4.9.2.cjs install
@@ -507,12 +517,15 @@ jobs:
           npx napi build --platform --esm --manifest-path ../../Cargo.toml --output-dir .
           npm exec tsc
       - name: Run sync scenarios (js)
+        if: matrix.driver == 'js'
         run: target/debug/synctest run --runner js testing/synctest/tests
       - name: Build the Go driver
+        if: matrix.driver == 'go'
         run: |
           cargo build --locked -p turso_sync_sdk_kit
           go -C testing/synctest/drivers/go build -o ../../../../target/synctest-go-driver .
       - name: Run sync scenarios (go)
+        if: matrix.driver == 'go'
         run: target/debug/synctest run --runner go testing/synctest/tests
 
   # stress-nondeterminism-check:
