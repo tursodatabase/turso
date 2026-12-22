@@ -12,7 +12,7 @@ use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
     ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
-    ResolvedColumn, SubqueryOrigin,
+    Plan, ResolvedColumn, SelectPlan, SubqueryOrigin, SubqueryState,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -209,9 +209,9 @@ impl QueryBindContext {
         }
     }
 
-    /// Pairs each subquery with the first GROUP BY subquery that is written the same.
+    /// Pairs each subquery with the first GROUP BY subquery that is the same query.
     /// PostgreSQL treats the two as equal expressions, so it accepts
-    /// `SELECT (SELECT t.a) + 1 FROM t GROUP BY (SELECT t.a) + 1`.
+    /// `SELECT (SELECT t.a) + 1 FROM t GROUP BY (SELECT a) + 1`.
     pub(in crate::translate) fn subqueries_of_group_by(
         &self,
     ) -> Vec<(TableInternalId, TableInternalId)> {
@@ -223,7 +223,8 @@ impl QueryBindContext {
                 .find(|grouped| {
                     grouped.clause == SubqueryOrigin::SelectGroupBy
                         && grouped.kind == subquery.kind
-                        && grouped.select == subquery.select
+                        && (grouped.select == subquery.select
+                            || self.differ_only_in_column_names(grouped, subquery))
                 })
                 .map(|grouped| grouped.id)
         };
@@ -235,6 +236,79 @@ impl QueryBindContext {
                 Some((subquery.internal_id, written_in_group_by(first)?))
             })
             .collect()
+    }
+
+    /// Whether the select lists and the WHERE clauses of two bound subqueries read the same
+    /// columns, as in `(SELECT b)` and `(SELECT t.b)`, and the other clauses are written the same.
+    fn differ_only_in_column_names(&self, a: &WrittenSubquery, b: &WrittenSubquery) -> bool {
+        let mut b_as_a = b.select.clone();
+        let (
+            ast::OneSelect::Select {
+                columns,
+                where_clause,
+                ..
+            },
+            ast::OneSelect::Select {
+                columns: b_columns,
+                where_clause: b_where_clause,
+                ..
+            },
+        ) = (&a.select.body.select, &mut b_as_a.body.select)
+        else {
+            return false;
+        };
+        b_where_clause.clone_from(where_clause);
+        b_columns.clone_from(columns);
+        if a.select != b_as_a {
+            return false;
+        }
+        let subqueries = self.subqueries.borrow();
+        let plan_of = |written: &WrittenSubquery| {
+            let subquery = subqueries.iter().find(|s| s.internal_id == written.id)?;
+            match &subquery.state {
+                SubqueryState::Unevaluated { plan: Some(plan) } => match &**plan {
+                    Plan::Select(select) => Some(select),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let (Some(a), Some(b)) = (plan_of(a), plan_of(b)) else {
+            return false;
+        };
+        // The two FROM clauses are the same, but each has its own table ids.
+        let table_of_a = |id: TableInternalId| {
+            let position = b.joined_tables().iter().position(|t| t.internal_id == id);
+            position.map_or(id, |position| a.joined_tables()[position].internal_id)
+        };
+        let same_expr = |a: &Expr, b: &Expr| {
+            let mut b = b.clone();
+            let _ = walk_expr_mut(&mut b, &mut |e: &mut Expr| -> Result<WalkControl> {
+                if let Expr::Column { table, .. } | Expr::RowId { table, .. } = e {
+                    *table = table_of_a(*table);
+                }
+                Ok(WalkControl::Continue)
+            });
+            crate::util::exprs_are_equivalent_as_written(a, &b)
+        };
+        let same_names = a.result_columns.len() == b.result_columns.len()
+            && a.result_columns
+                .iter()
+                .zip(&b.result_columns)
+                .all(|(x, y)| x.name(&a.table_references) == y.name(&b.table_references));
+        let exprs = |select: &SelectPlan| -> Vec<Expr> {
+            let clauses = select.bound_clauses.iter();
+            // An EXISTS subquery keeps its select list only in `columns_as_written`.
+            (clauses.flat_map(|clauses| &clauses.columns_as_written))
+                .chain(select.result_columns.iter().map(|column| &column.expr))
+                .chain(select.where_clause.iter().map(|term| &term.expr))
+                .cloned()
+                .collect()
+        };
+        let (a_exprs, b_exprs) = (exprs(a), exprs(b));
+        same_names
+            && a_exprs.len() == b_exprs.len()
+            && a_exprs.iter().zip(&b_exprs).all(|(x, y)| same_expr(x, y))
     }
 }
 

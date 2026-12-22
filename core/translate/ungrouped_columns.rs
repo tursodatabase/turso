@@ -109,8 +109,9 @@ impl<'a> GroupingQuery<'a, '_> {
     ) -> Result<Option<crate::dialect::UngroupedColumn<'a>>> {
         let first = self.first_ungrouped_column(expr)?;
         // FIXME(pg-query-tree-equal): PostgreSQL compares two subqueries after it binds their
-        // names, so `(SELECT b)` equals `(SELECT t.b)`. Our comparison reads what the statement
-        // writes. An equality of bound plans would replace this refusal.
+        // names, so `(SELECT (SELECT b))` equals `(SELECT (SELECT t.b))`. We compare only the
+        // select list and WHERE that way, and not the subqueries in them. An equality of bound
+        // plans would replace this refusal.
         if first.is_some()
             && !self.subqueries_of_group_by.is_empty()
             && subquery_ids(std::slice::from_ref(expr))?
