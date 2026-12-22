@@ -1805,7 +1805,7 @@ fn emit_new_table_rows(
         // none in the schema.
         has_index: btree.get_rowid_alias_column().is_some() || !table.automatic_indexes.is_empty(),
     };
-    let columns = ColumnNumbers::of_new_relation(btree.columns().len());
+    let columns = ColumnNumbers::of_new_table(btree.columns().len())?;
     let Some(table_oid_reg) = rows.new_relation(
         program,
         NewRelation {

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use turso_core::ast;
 use turso_core::schema::{BTreeTable, Column, Schema};
 use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
-use turso_pg_catalog::errcodes::ERRCODE_DUPLICATE_COLUMN;
+use turso_pg_catalog::errcodes::{ERRCODE_DUPLICATE_COLUMN, ERRCODE_TOO_MANY_COLUMNS};
 use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgType, PG_ATTRIBUTE};
 
 use crate::acl::{Acl, ColumnAcls};
@@ -101,6 +101,17 @@ impl fmt::Display for AttrNumber {
     }
 }
 
+/// MaxHeapAttributeNumber of PostgreSQL.
+const MAX_TABLE_COLUMNS: i64 = 1600;
+
+fn too_many_columns() -> LimboError {
+    sqlstate_error(
+        ERRCODE_TOO_MANY_COLUMNS,
+        format!("tables can have at most {MAX_TABLE_COLUMNS} columns"),
+        None,
+    )
+}
+
 /// The numbers of the columns of a relation. The columns are in the order
 /// of their numbers, which is their order in the schema of the engine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,6 +135,15 @@ impl ColumnNumbers {
             last_number: numbers.last().copied(),
             numbers,
         }
+    }
+
+    /// The numbers of the `count` columns of a new table. Fails when the
+    /// table has more columns than PostgreSQL allows.
+    pub(crate) fn of_new_table(count: usize) -> Result<Self> {
+        if count as i64 > MAX_TABLE_COLUMNS {
+            return Err(too_many_columns());
+        }
+        Ok(Self::of_new_relation(count))
     }
 
     pub(crate) fn last_number(&self) -> Option<AttrNumber> {
@@ -167,6 +187,10 @@ impl ColumnNumbers {
     /// is the name of the table.
     pub(crate) fn with_added(&self, table: &str, name: &str) -> Result<Self> {
         let added = self.last_number.map_or(AttrNumber::FIRST, AttrNumber::next);
+        // The dropped columns count too, as in PostgreSQL.
+        if added.stored() > MAX_TABLE_COLUMNS {
+            return Err(too_many_columns());
+        }
         self.refuse_name_of_dropped_column(table, name)?;
         Ok(Self {
             numbers: self.numbers.iter().copied().chain([added]).collect(),
@@ -848,6 +872,24 @@ mod tests {
                 .number(0),
             number(1)
         );
+    }
+
+    #[test]
+    fn a_table_uses_at_most_1600_numbers() {
+        let full = ColumnNumbers::of_new_table(1600).unwrap();
+        // The dropped column keeps its number.
+        let with_a_drop = full.without(AttrNumber::FIRST);
+
+        for refused in [
+            ColumnNumbers::of_new_table(1601),
+            full.with_added("t", "more"),
+            with_a_drop.with_added("t", "more"),
+        ] {
+            let message = refused.unwrap_err().to_string();
+            assert!(message.contains("tables can have at most 1600 columns"));
+        }
+        let almost_full = ColumnNumbers::of_new_table(1599).unwrap();
+        assert!(almost_full.with_added("t", "last").is_ok());
     }
 
     #[test]
