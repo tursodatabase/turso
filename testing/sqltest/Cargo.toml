@@ -60,7 +60,9 @@ rand = { workspace = true }
 # PostgreSQL wire-protocol client (for the tursopg and postgres backends,
 # which drive a tursopg server or a real PostgreSQL server over TCP)
 turso_pg_client = { workspace = true }
-pg_query = { workspace = true }
+# The pg_query module of turso_pg_parser splits and reads the SQL of the
+# PostgreSQL backends.
+turso_pg_parser = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = "1"

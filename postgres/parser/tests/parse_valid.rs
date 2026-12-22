@@ -1,5 +1,6 @@
 //! Tests for valid PostgreSQL SQL that should parse successfully
 
+use turso_pg_parser::translator::{frontend_stmt, FrontendStmt};
 use turso_pg_parser::{parse, split_statements};
 
 #[test]
@@ -854,4 +855,29 @@ fn test_alter_table_attach_partition() {
     for sql in queries {
         assert!(parse(sql).is_ok(), "Failed to parse: {sql}");
     }
+}
+
+#[test]
+fn test_prepare_keeps_the_case_of_a_named_argument() {
+    // The kept query is parsed again at EXECUTE, so a mixed-case name must
+    // stay in quotes, as PostgreSQL writes it.
+    let sql = r#"PREPARE p(oid) AS SELECT f("Foo" := $1)"#;
+    let parsed = parse(sql).unwrap();
+    let Some(FrontendStmt::Prepare(prepared)) = frontend_stmt(sql, &parsed).unwrap() else {
+        panic!("PREPARE is not a statement that the frontend runs");
+    };
+    assert_eq!(prepared.query, r#"SELECT f("Foo" := $1::pg_catalog.oid)"#);
+}
+
+/// The vendored libpg_query must have the grammar of the PostgreSQL version
+/// that the tests compare tursopg with. See pg_query/VENDORED.md.
+#[test]
+fn test_vendored_libpg_query_has_the_reference_postgresql_version() {
+    let reference = include_str!("../../version").trim();
+    let header = include_str!("../pg_query/libpg_query/pg_query.h");
+    let expected = format!("#define PG_VERSION \"{reference}\"");
+    assert!(
+        header.lines().any(|line| line == expected),
+        "pg_query/libpg_query/pg_query.h does not have `{expected}`"
+    );
 }

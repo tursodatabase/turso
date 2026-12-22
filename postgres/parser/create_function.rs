@@ -8,6 +8,7 @@
 
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
+use crate::pg_query;
 use crate::{FunctionTypeUse, ParseError};
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode, TypeName,
