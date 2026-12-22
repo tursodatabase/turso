@@ -79,18 +79,23 @@ jobs:
           # benchmark, including ones added later, runs in exactly one job.
           #   fts_benchmark: last letter of the benchmark function's name;
           #     functions ending in "n" are split again on the character
-          #     before the final "]" (0-1 / anything else, incl. no "]").
+          #     before the final "]" (0-1 / anything else, incl. no "]");
+          #     functions that do not end in "n" or "e" are split again on the
+          #     third character from the end ("a" / anything else).
           #   prepare_benchmark: the character before the final "]".
           splits='{
             "fts_benchmark": [
               "^[^:]*::[^:]*::[^:]*n::.*[01]\\]$",
               "^[^:]*::[^:]*::[^:]*n(::(.*[^01]\\]|.*[^\\]]|\\]?))?$",
               "^[^:]*::[^:]*::[^:]*e(::|$)",
-              "^[^:]*::[^:]*::[^:]*[^ne:](::|$)"
+              "^[^:]*::[^:]*::[^:]*a[^:][^ne:](::|$)",
+              "^[^:]*::[^:]*::([^:]*[^a:][^:]|[^:]?)[^ne:](::|$)"
             ],
             "prepare_benchmark": [
-              "[0-9]\\]$",
-              "([^0-9]\\]|[^\\]])$"
+              "[0-4]\\]$",
+              "[5-9]\\]$",
+              "[ab]\\]$",
+              "([^0-9ab]\\]|[^\\]])$"
             ]
           }'
           shards=$(jq -c --argjson splits "$splits" '
