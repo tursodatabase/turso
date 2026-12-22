@@ -24,7 +24,13 @@
 //!   prevents lost updates by detecting the write-write conflict and letting the
 //!   first-writer win by aborting the later transaction.
 //!
-//! TODO: phantom reads, cursor lost updates, read skew, write skew.
+//! * *Write skew* occurs when transactions T_m and T_n each read a value that
+//!   the other one writes, write different values, and both commit. The MVCC
+//!   algorithm does not prevent write skew in general. It prevents it for the
+//!   reads of foreign key checks: COMMIT checks these reads again (see
+//!   `database::read_set`), so a child row does not lose its parent row.
+//!
+//! TODO: phantom reads, cursor lost updates, read skew.
 //!
 //! ## TODO
 //!
