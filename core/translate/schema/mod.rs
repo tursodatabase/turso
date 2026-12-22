@@ -743,8 +743,16 @@ fn validate(
             // Checked here rather than in `create_table` so that databases
             // where older Turso versions stored such tables still open.
             for constraint in constraints {
-                if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
-                    check_foreign_key_columns_exist(resolver.dialect.as_ref(), &table, columns)?;
+                if let ast::TableConstraint::ForeignKey {
+                    columns, clause, ..
+                } = &constraint.constraint
+                {
+                    check_foreign_key_columns_exist(
+                        resolver.dialect.as_ref(),
+                        &table,
+                        columns,
+                        clause,
+                    )?;
                 }
             }
             if !table.has_rowid {
@@ -918,21 +926,34 @@ pub(super) fn check_references_privilege(
 }
 
 /// Fails with the error of `dialect` when `columns`, the child columns of a
-/// FOREIGN KEY table constraint, name a column that `table` does not have.
+/// FOREIGN KEY table constraint, or the columns of its `ON DELETE SET NULL
+/// (..)` in `clause`, name a column that `table` does not have, or when such
+/// a SET column is not one of `columns`.
 pub(super) fn check_foreign_key_columns_exist(
     dialect: &dyn crate::dialect::Dialect,
     table: &BTreeTable,
     columns: &[ast::IndexedColumn],
+    clause: &ast::ForeignKeyClause,
 ) -> Result<()> {
-    if let Some(unknown) = columns
-        .iter()
-        .find(|c| table.get_column(c.col_name.as_str()).is_none())
+    use crate::dialect::Refusal;
+    let names = columns.iter().map(|c| &c.col_name);
+    if let Some(unknown) = names
+        .chain(clause.on_delete_set_columns())
+        .find(|name| table.get_column(name.as_str()).is_none())
     {
-        return Err(
-            dialect.refusal_error(crate::dialect::Refusal::MissingForeignKeyColumn {
-                column: unknown.col_name.as_str(),
-            }),
-        );
+        return Err(dialect.refusal_error(Refusal::MissingForeignKeyColumn {
+            column: unknown.as_str(),
+        }));
+    }
+    let rules = table.name.rules();
+    if let Some(outside) = clause.on_delete_set_columns().find(|set| {
+        !columns
+            .iter()
+            .any(|c| crate::schema::ident::same(rules, c.col_name.as_str(), set.as_str()))
+    }) {
+        return Err(dialect.refusal_error(Refusal::DeleteSetColumnNotInKey {
+            column: outside.as_str(),
+        }));
     }
     Ok(())
 }

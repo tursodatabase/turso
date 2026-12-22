@@ -566,7 +566,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | CREATE STATISTICS - "OR" and "IN/ANY" statistics | ❌ Not supported | |
 | Cross datatype hashing support | ❌ Not supported | |
 | Distributed checkpointing | ❌ Not supported | |
-| Foreign keys marked as NOT VALID | ❌ Not supported | NOT VALID rejected on every constraint; so are MATCH FULL/PARTIAL and ON DELETE SET NULL/DEFAULT (columns) |
+| Foreign keys marked as NOT VALID | ❌ Not supported | NOT VALID rejected on every constraint; so is MATCH FULL/PARTIAL. ON DELETE SET NULL/DEFAULT (columns) works |
 | Frozen page map | ❌ Not supported | |
 | Full text search | ❌ Not supported | A column or a value of tsvector or tsquery fails with 0A000 |
 | Hash aggregation can use disk | ❌ Not supported | |

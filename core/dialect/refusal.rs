@@ -70,6 +70,10 @@ pub enum Refusal<'a> {
     ReservedObjectName { name: &'a str },
     /// A FOREIGN KEY column list names `column`, which its table does not have.
     MissingForeignKeyColumn { column: &'a str },
+    /// The column list of an `ON DELETE SET NULL (..)` or `SET DEFAULT
+    /// (..)` names the column `column`, which is not a column of its
+    /// foreign key.
+    DeleteSetColumnNotInKey { column: &'a str },
 }
 
 impl Refusal<'_> {
@@ -91,7 +95,9 @@ impl Refusal<'_> {
             Self::AggregateOrWindowInSchemaExpr { window: true, .. } => {
                 LimboError::MisusedWindowFunction
             }
-            Self::PositionNotInSelectList { .. } => LimboError::InvalidColumnReference,
+            Self::PositionNotInSelectList { .. } | Self::DeleteSetColumnNotInKey { .. } => {
+                LimboError::InvalidColumnReference
+            }
             Self::CompoundColumnCount { .. }
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
@@ -173,6 +179,10 @@ impl Refusal<'_> {
             }
             Self::MissingForeignKeyColumn { column } => {
                 format!("unknown column \"{column}\" in foreign key definition")
+            }
+            // SQLite has no column list in an action. The text is the engine's.
+            Self::DeleteSetColumnNotInKey { column } => {
+                format!("column \"{column}\" of an ON DELETE SET action is not in its foreign key")
             }
         })
     }

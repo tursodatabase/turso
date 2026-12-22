@@ -2089,6 +2089,11 @@ impl WriteSql for RefArg {
                 s.keyword("MATCH")?;
                 name.write_sql(s, context)
             }
+            Self::OnDeleteSetColumns(ref columns) => {
+                s.punct("(")?;
+                comma(columns, s, context)?;
+                s.punct(")")
+            }
         }
     }
 }

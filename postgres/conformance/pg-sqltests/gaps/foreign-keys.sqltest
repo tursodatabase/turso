@@ -446,7 +446,6 @@ expect @tursopg error {
     VALIDATE CONSTRAINT is not supported
 }
 
-@compat-gap "syntax:foreign-key"
 test fk-on-delete-set-null-column-list-clears-only-listed-columns {
     CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
     CREATE TABLE c (id int PRIMARY KEY, tenant int, pid int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (pid));
@@ -458,12 +457,7 @@ test fk-on-delete-set-null-column-list-clears-only-listed-columns {
 expect {
     1|1|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    ON DELETE SET NULL / SET DEFAULT with a column list is not supported
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-on-delete-set-default-column-list-resets-only-listed-columns {
     CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
     CREATE TABLE c (id int PRIMARY KEY, tenant int, pid int DEFAULT 0, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET DEFAULT (pid));
@@ -475,7 +469,109 @@ test fk-on-delete-set-default-column-list-resets-only-listed-columns {
 expect {
     1|1|0
 }
+
+# PostgreSQL keeps each column of the list once.
+test fk-on-delete-set-null-column-list-is-in-the-catalog {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (tenant int, pid int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (pid, pid));
+    SELECT confdelsetcols, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'c_tenant_pid_fkey';
+}
+expect {
+    {2}|FOREIGN KEY (tenant, pid) REFERENCES p(tenant, id) ON DELETE SET NULL (pid)
+}
+
+test fk-on-delete-set-null-column-list-names-a-column-outside-the-key {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (tenant int, pid int, x int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (x));
+}
+@sqlstate 42P10
+expect error {
+    column "x" referenced in ON DELETE SET action must be part of foreign key
+}
+
+test fk-on-delete-set-null-column-list-names-a-missing-column {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (tenant int, pid int);
+    ALTER TABLE c ADD FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET DEFAULT (nosuch);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" referenced in foreign key constraint does not exist
+}
+
+test fk-on-update-set-null-column-list-is-refused {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (tenant int, pid int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON UPDATE SET NULL (pid));
+}
 @sqlstate 0A000
-expect @tursopg error {
-    ON DELETE SET NULL / SET DEFAULT with a column list is not supported
+expect error {
+    a column list with SET NULL is only supported for ON DELETE actions
+}
+
+# An UPDATE of the parent key does not use the column list: the list is only
+# for ON DELETE.
+test fk-on-delete-set-null-column-list-keeps-update-actions-whole {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (id int, tenant int, pid int,
+        FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (pid) ON UPDATE SET NULL);
+    INSERT INTO p VALUES (1, 10), (1, 11);
+    INSERT INTO c VALUES (1, 1, 10), (2, 1, 11);
+    DELETE FROM p WHERE id = 10;
+    UPDATE p SET id = 12 WHERE id = 11;
+    SELECT id, tenant IS NULL, pid IS NULL FROM c ORDER BY id;
+}
+expect {
+    1|f|t
+    2|t|t
+}
+
+test fk-on-delete-set-null-column-list-follows-a-renamed-column {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (tenant int, pid int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (pid));
+    INSERT INTO p VALUES (1, 10);
+    INSERT INTO c VALUES (1, 10);
+    ALTER TABLE c RENAME COLUMN pid TO parent;
+    DELETE FROM p;
+    SELECT tenant, parent IS NULL, pg_get_constraintdef(oid) FROM c, pg_constraint WHERE contype = 'f';
+}
+expect {
+    1|t|FOREIGN KEY (tenant, parent) REFERENCES p(tenant, id) ON DELETE SET NULL (parent)
+}
+
+# The list follows its columns when a column before them is dropped.
+test fk-on-delete-set-null-column-list-follows-a-dropped-column {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (x int, tenant int, pid int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (pid));
+    ALTER TABLE c DROP COLUMN x;
+    SELECT a.attname, pg_get_constraintdef(k.oid) FROM pg_constraint k
+    JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = ANY (k.confdelsetcols)
+    WHERE k.contype = 'f';
+}
+expect {
+    pid|FOREIGN KEY (tenant, pid) REFERENCES p(tenant, id) ON DELETE SET NULL (pid)
+}
+
+test fk-on-delete-set-null-column-list-of-one-column {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (a int REFERENCES p ON DELETE SET NULL (a), b int);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 2);
+    DELETE FROM p;
+    SELECT a IS NULL, b FROM c;
+}
+expect {
+    t|2
+}
+
+test fk-on-delete-set-null-column-list-in-create-schema-has-a-quoted-column {
+    CREATE SCHEMA s
+        CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id))
+        CREATE TABLE c (tenant int, "P d" int, FOREIGN KEY (tenant, "P d") REFERENCES s.p ON DELETE SET NULL ("P d"));
+    INSERT INTO s.p VALUES (1, 10);
+    INSERT INTO s.c VALUES (1, 10);
+    DELETE FROM s.p;
+    SELECT tenant, "P d" IS NULL FROM s.c;
+}
+expect {
+    1|t
 }

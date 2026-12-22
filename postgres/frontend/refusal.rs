@@ -138,6 +138,12 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             None,
         ),
         Refusal::MissingForeignKeyColumn { column } => missing_foreign_key_column(column),
+        // validateFkOnDeleteSetColumns (tablecmds.c).
+        Refusal::DeleteSetColumnNotInKey { column } => sqlstate_error(
+            ERRCODE_INVALID_COLUMN_REFERENCE,
+            format!("column \"{column}\" referenced in ON DELETE SET action must be part of foreign key"),
+            None,
+        ),
     }
 }
 
