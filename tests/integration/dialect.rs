@@ -2807,6 +2807,7 @@ mod typing {
         fn facts(&self) -> &DialectFacts {
             const FACTS: DialectFacts = DialectFacts {
                 names: NameFacts {
+                    plain_with_query_sees_itself_and_later_queries: false,
                     binding_stops_at_first_error: true,
                     ..SQLITE_FACTS.names
                 },
@@ -2840,10 +2841,6 @@ mod typing {
             } else {
                 &FACTS
             }
-        }
-
-        fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
-            false
         }
 
         fn typer<'a>(

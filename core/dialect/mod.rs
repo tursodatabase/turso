@@ -587,11 +587,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// every clause reads the enclosing queries.
     fn clause_scope(&self, clause: ClauseKind) -> Visibility;
 
-    /// Whether a WITH query without RECURSIVE sees its own name and later names.
-    /// Example: `WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3)
-    /// SELECT * FROM c` recurses in SQLite. PostgreSQL fails: relation "c" does not exist.
-    fn plain_with_query_sees_itself_and_later_queries(&self) -> bool;
-
     /// Whether EXISTS drops the result columns, the DISTINCT and the ORDER BY
     /// of `query`, so that it never evaluates them.
     ///

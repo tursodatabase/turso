@@ -14,6 +14,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         join_condition_reads_only_tables_since_comma: true,
         returning_uses_table_name: false,
         cte_body_sees_queries_around_its_use: false,
+        plain_with_query_sees_itself_and_later_queries: false,
         // `oid` is not a rowid name either. User tables have no `oid` column since PostgreSQL
         // 12, so `SELECT oid FROM t` fails with 42703.
         row_id_names: &[],

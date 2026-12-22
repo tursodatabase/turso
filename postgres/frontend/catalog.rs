@@ -481,10 +481,6 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
-        false
-    }
-
     /// simplify_EXISTS_query (subselect.c) keeps the target list of a query
     /// with set operations, aggregates, window functions, HAVING, OFFSET, or a
     /// LIMIT that is not a constant greater than 0 or NULL. It also keeps it

@@ -49,6 +49,11 @@ pub struct NameFacts {
     /// the queries around the query that has the WITH clause.
     pub cte_body_sees_queries_around_its_use: bool,
 
+    /// Whether a WITH query without RECURSIVE sees its own name and later names.
+    /// Example: `WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3)
+    /// SELECT * FROM c` recurses in SQLite. PostgreSQL fails: relation "c" does not exist.
+    pub plain_with_query_sees_itself_and_later_queries: bool,
+
     /// The names that read the rowid when no column has that name.
     /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
     /// with 42703.
@@ -224,6 +229,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         join_condition_reads_only_tables_since_comma: false,
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
+        plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &ROWID_STRS,
         binding_stops_at_first_error: false,
     },

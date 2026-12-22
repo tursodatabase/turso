@@ -313,10 +313,6 @@ impl Dialect for DialectThatCannotParse {
         }
     }
 
-    fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
-        true
-    }
-
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
     }

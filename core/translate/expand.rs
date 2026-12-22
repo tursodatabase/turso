@@ -240,7 +240,7 @@ fn parse_joins(
 pub(crate) struct CteScope<'a> {
     definitions: Vec<CteDefinition>,
     /// The body of a CTE can name every CTE of the clause, and not only the CTEs before it.
-    /// See [crate::dialect::Dialect::plain_with_query_sees_itself_and_later_queries].
+    /// See [crate::dialect::NameFacts::plain_with_query_sees_itself_and_later_queries].
     bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
     /// The tables of the queries around the query that has the WITH clause.
@@ -290,9 +290,9 @@ impl<'a> CteScope<'a> {
     ) -> Result<Self> {
         let bodies_see_all = with.recursive
             || resolver
-                .catalog
-                .dialect
-                .plain_with_query_sees_itself_and_later_queries();
+                .facts()
+                .names
+                .plain_with_query_sees_itself_and_later_queries;
         let mut definitions = Vec::with_capacity(with.ctes.len());
         for cte in with.ctes {
             let name = normalize_ident(binder.rules, cte.tbl_name.as_str());
