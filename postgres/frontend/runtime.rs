@@ -134,7 +134,7 @@ impl SessionState for ConnectionSession<'_> {
 impl CatalogLookup for ConnectionSession<'_> {}
 
 /// `time` as a `timestamptz`: microseconds since 2000-01-01 00:00:00 UTC.
-fn timestamptz_of(time: turso_core::WallClockInstant) -> i64 {
+pub(crate) fn timestamptz_of(time: turso_core::WallClockInstant) -> i64 {
     const POSTGRES_EPOCH_SECONDS: i64 = 946_684_800;
     (time.secs - POSTGRES_EPOCH_SECONDS) * 1_000_000 + i64::from(time.micros)
 }

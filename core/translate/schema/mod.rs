@@ -1179,13 +1179,16 @@ fn derive_ctas_schema(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<(CtasInfo, Vec<ColumnDefinition>)> {
-    let plan = prepare_select_plan(
-        select,
-        resolver,
-        program,
-        QueryDestination::ResultRows,
-        connection,
-    )?;
+    // CREATE TABLE AS runs the query and stores only its rows, so the query reads the clock.
+    let plan = resolver.typing.with_clock(Some(connection), || {
+        prepare_select_plan(
+            select,
+            resolver,
+            program,
+            QueryDestination::ResultRows,
+            connection,
+        )
+    })?;
 
     // For compound selects, use the leftmost select's columns for naming (matching SQLite).
     // The planner guarantees `left` is always non-empty in a CompoundSelect.

@@ -206,54 +206,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "type:clock-constant"
-test where-greater-than-now-string {
-    CREATE TABLE t (id int, created_at timestamptz);
-    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
-    SELECT id FROM t WHERE created_at > 'now' ORDER BY id;
-}
-expect {
-    6
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
-@compat-gap "type:clock-constant"
-test where-greater-than-today {
-    CREATE TABLE t (id int, created_at timestamptz);
-    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
-    SELECT id FROM t WHERE created_at > 'today' ORDER BY id;
-}
-expect {
-    6
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
-@compat-gap "type:clock-constant"
-test where-greater-than-tomorrow {
-    CREATE TABLE t (id int, created_at timestamptz);
-    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
-    SELECT id FROM t WHERE created_at > 'tomorrow' ORDER BY id;
-}
-expect {
-    6
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
-@compat-gap "type:clock-constant"
-test where-greater-than-yesterday {
-    CREATE TABLE t (id int, created_at timestamptz);
-    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
-    SELECT id FROM t WHERE created_at > 'yesterday' ORDER BY id;
-}
-expect {
-    6
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
 # PostgreSQL fills the missing trailing columns with their defaults.
 @compat-gap "syntax:insert"
 test insert-fewer-values-than-columns {

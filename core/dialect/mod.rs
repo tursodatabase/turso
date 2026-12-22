@@ -151,6 +151,51 @@ impl StatementTimes {
     }
 }
 
+/// The clock that a typer reads for a constant whose value depends on the time.
+/// Example: PostgreSQL reads `'now'::timestamptz` as the start of the transaction.
+/// Core and the statement's typer share one value, and clones share it too.
+#[derive(Clone)]
+pub struct StatementClock(Arc<crate::sync::Mutex<ClockState>>);
+
+/// The state of a [StatementClock].
+struct ClockState {
+    /// The connection whose times the clock reads. Core sets it only while it binds the text of
+    /// a query that runs at once, so it is None for a definition such as `DEFAULT 'today'`.
+    connection: Option<Arc<Connection>>,
+    /// The times of the first read. Each later read in the statement gets the same times.
+    times: Option<StatementTimes>,
+}
+
+impl StatementClock {
+    /// A clock with no connection: [StatementClock::times] returns None.
+    pub fn none() -> Self {
+        Self(Arc::new(crate::sync::Mutex::new(ClockState {
+            connection: None,
+            times: None,
+        })))
+    }
+
+    /// The start times of the statement and its transaction, or None when the clock has no
+    /// connection. The first call reads them, and each later call returns the same times.
+    pub fn times(&self) -> Option<StatementTimes> {
+        let mut state = self.0.lock();
+        let connection = state.connection.clone()?;
+        Some(*state.times.get_or_insert_with(|| {
+            StatementTimes::new(connection.current_time_wall_clock(), &connection)
+        }))
+    }
+
+    /// The times that [StatementClock::times] returned, or None when no one read them.
+    pub(crate) fn times_read(&self) -> Option<StatementTimes> {
+        self.0.lock().times
+    }
+
+    /// Sets the connection that the clock reads, and returns the previous one.
+    pub(crate) fn replace(&self, connection: Option<Arc<Connection>>) -> Option<Arc<Connection>> {
+        std::mem::replace(&mut self.0.lock().connection, connection)
+    }
+}
+
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are
     /// read from the file. Called when a database is opened and on every

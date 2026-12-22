@@ -11,8 +11,8 @@ use super::plan::{
 };
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
-    AssignKind, AssignTarget, CallResolution, ExprClauseKind, ResultListUse, StatementTyper,
-    UnifyKind, WrittenCall,
+    AssignKind, AssignTarget, CallResolution, ExprClauseKind, ResultListUse, StatementClock,
+    StatementTyper, UnifyKind, WrittenCall,
 };
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
@@ -26,12 +26,35 @@ pub(crate) struct TyperHandle(Option<Rc<StatementTypingState>>);
 
 impl TyperHandle {
     /// Creates the statement's typer, or None when the dialect of `catalog` has no typer.
+    /// The typer has no clock outside [Self::with_clock].
     pub(crate) fn start(catalog: &crate::translate::catalog::CatalogContext<'_>) -> Self {
         Self(catalog.typer_if_any().map(|typer| {
-            Rc::new(StatementTypingState::new(
-                typer.statement_typer(catalog.search_order(), catalog.usage_role()),
-            ))
+            let clock = StatementClock::none();
+            let typer = typer.statement_typer(catalog.search_order(), catalog.usage_role(), &clock);
+            Rc::new(StatementTypingState::new(typer, clock))
         }))
+    }
+
+    /// Runs `f` while the typer reads the clock of `connection`, or no clock for None. Without
+    /// a clock, the typer refuses a constant such as `'today'::date`.
+    pub(super) fn with_clock<T>(
+        &self,
+        connection: Option<&crate::sync::Arc<crate::Connection>>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let Some(typing) = &self.0 else {
+            return f();
+        };
+        let outer = typing.clock.replace(connection.cloned());
+        let result = f();
+        typing.clock.replace(outer);
+        result
+    }
+
+    /// The times that the typer read, or None when it read none.
+    /// Example: `SELECT 'now'::timestamptz` reads the start of the transaction.
+    pub(super) fn clock_times(&self) -> Option<crate::dialect::StatementTimes> {
+        self.0.as_ref().and_then(|typing| typing.clock.times_read())
     }
 
     /// True when the statement has a typer. Call it only where the SQLite path and the typed
@@ -570,6 +593,8 @@ pub(crate) struct StatementTypingState {
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
     /// The typed value of each column that a JOIN USING merges, in the order of the joins.
     merged_using_columns: RefCell<Vec<MergedUsingColumn>>,
+    /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
+    clock: StatementClock,
 }
 
 /// A column that a JOIN USING merges.
@@ -598,13 +623,14 @@ impl std::fmt::Debug for StatementTypingState {
 }
 
 impl StatementTypingState {
-    pub(crate) fn new(typer: Box<dyn StatementTyper>) -> Self {
+    pub(crate) fn new(typer: Box<dyn StatementTyper>, clock: StatementClock) -> Self {
         Self {
             typer: RefCell::new(typer),
             subquery_columns: RefCell::default(),
             aggregates: RefCell::default(),
             written_calls: RefCell::default(),
             merged_using_columns: RefCell::default(),
+            clock,
         }
     }
 
@@ -1040,27 +1066,32 @@ impl BoundNames<'_> {
 /// Panics when `expr` has a node that the typer must replace.
 fn assert_typed(expr: &Expr) {
     let checked = walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
-        let allowed = match node {
-            Expr::Typed(_)
-            | Expr::Column { .. }
-            | Expr::IsNull(_)
-            | Expr::NotNull(_)
-            | Expr::SubqueryResult { .. }
-            | Expr::Register { .. } => true,
-            Expr::Binary(_, operator, _) => {
-                matches!(operator, ast::Operator::And | ast::Operator::Or)
-            }
-            Expr::Unary(operator, _) => matches!(operator, ast::UnaryOperator::Not),
-            _ => false,
-        };
         let name: &'static str = node.into();
         assert!(
-            allowed,
+            is_typed_node(node),
             "the dialect's typer left the {name} node in a bound expression: {node}"
         );
         Ok(WalkControl::Continue)
     });
     assert!(checked.is_ok(), "the check of the nodes does not fail");
+}
+
+/// True when `node` is a kind of node that a typed expression can hold. The typer keeps some
+/// core nodes, with typed operands: `m IS NULL` stays an [Expr::IsNull].
+pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
+    match node {
+        Expr::Typed(_)
+        | Expr::Column { .. }
+        | Expr::IsNull(_)
+        | Expr::NotNull(_)
+        | Expr::SubqueryResult { .. }
+        | Expr::Register { .. } => true,
+        Expr::Binary(_, operator, _) => {
+            matches!(operator, ast::Operator::And | ast::Operator::Or)
+        }
+        Expr::Unary(operator, _) => matches!(operator, ast::UnaryOperator::Not),
+        _ => false,
+    }
 }
 
 /// Returns a copy of `call` with `levels_up` set to 0, so that the call matches when a subquery
