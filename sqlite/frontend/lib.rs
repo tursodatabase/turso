@@ -12,8 +12,9 @@ use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
-    Dependent, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal,
-    ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
+    Dependent, DialectFacts, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
+    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
+    SQLITE_FACTS,
 };
 use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
@@ -69,6 +70,10 @@ impl Dialect for SqliteDialect {
 
     fn name(&self) -> &'static str {
         "sqlite"
+    }
+
+    fn facts(&self) -> &DialectFacts {
+        &SQLITE_FACTS
     }
 
     fn enforces_foreign_keys_by_default(&self) -> bool {
@@ -209,18 +214,6 @@ impl Dialect for SqliteDialect {
         call_builtin_scalar(context, func, args)
     }
 
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        false
-    }
-
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        false
-    }
-
-    fn returning_uses_table_name(&self) -> bool {
-        true
-    }
-
     fn result_column_name_from_subquery(
         &self,
         _expr: &ast::Expr,
@@ -243,10 +236,6 @@ impl Dialect for SqliteDialect {
 
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
         refusal.sqlite_error()
-    }
-
-    fn row_id_names(&self) -> &'static [&'static str] {
-        &turso_core::dialect::ROWID_STRS
     }
 
     fn relation_name_in_messages(
@@ -397,10 +386,6 @@ impl Dialect for SqliteDialect {
         }
     }
 
-    fn cte_body_sees_queries_around_its_use(&self) -> bool {
-        true
-    }
-
     fn compound_order_by_terms(&self) -> CompoundOrderByTerms {
         CompoundOrderByTerms::AnyArm
     }
@@ -411,10 +396,6 @@ impl Dialect for SqliteDialect {
 
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
-    }
-
-    fn binding_stops_at_first_error(&self) -> bool {
-        false
     }
 
     fn update_from_set_computes_aggregates(&self) -> bool {

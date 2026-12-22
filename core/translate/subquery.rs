@@ -950,7 +950,7 @@ pub(super) fn bind_returning(
     // entry of the target. A statement without RETURNING binds no names, so
     // it needs no pseudo tables.
     let returned_row: Vec<_> =
-        if !returning.is_empty() && resolver.catalog.dialect.returning_uses_table_name() {
+        if !returning.is_empty() && resolver.facts().names.returning_uses_table_name {
             table_references
                 .joined_tables()
                 .iter()

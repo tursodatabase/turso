@@ -1,6 +1,7 @@
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
 use crate::depends::ExpressionUses;
+use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
 use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
@@ -16,9 +17,9 @@ use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
-        ClauseKind, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
-        ResultAliases, ScalarFuncContext, StoredNames, StoredRewrite, TableChange, Visibility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectFacts, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
+        ForeignKeyOrder, ResultAliases, ScalarFuncContext, StoredNames, StoredRewrite, TableChange,
+        Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{BTreeTable, ForeignKey, Index, IndexColumn, Schema, Table, UniqueSet},
@@ -63,6 +64,10 @@ pub struct PostgresDialect;
 impl Dialect for PostgresDialect {
     fn name(&self) -> &'static str {
         "postgres"
+    }
+
+    fn facts(&self) -> &DialectFacts {
+        &POSTGRES_FACTS
     }
 
     fn format_error(&self, error: LimboError) -> LimboError {
@@ -437,18 +442,6 @@ impl Dialect for PostgresDialect {
         turso_core::dialect::call_builtin_scalar(context, func, args)
     }
 
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        true
-    }
-
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        true
-    }
-
-    fn returning_uses_table_name(&self) -> bool {
-        false
-    }
-
     fn result_column_name_from_subquery(
         &self,
         expr: &ast::Expr,
@@ -497,10 +490,6 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    fn cte_body_sees_queries_around_its_use(&self) -> bool {
-        false
-    }
-
     fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
         turso_core::dialect::CompoundOrderByTerms::FirstArmName
     }
@@ -529,10 +518,6 @@ impl Dialect for PostgresDialect {
         let aggregates_or_windows = aggregates_or_windows.unwrap_or(true);
         let limit_not_positive_constant = limit_not_positive_constant.unwrap_or(true);
         !(set_operation || having || aggregates_or_windows || offset || limit_not_positive_constant)
-    }
-
-    fn binding_stops_at_first_error(&self) -> bool {
-        true
     }
 
     fn update_from_set_computes_aggregates(&self) -> bool {
@@ -578,12 +563,6 @@ impl Dialect for PostgresDialect {
 
     fn refusal_error(&self, refusal: turso_core::dialect::Refusal<'_>) -> LimboError {
         crate::refusal::refusal_error(refusal)
-    }
-
-    // `oid` is not a rowid name either. User tables have no `oid` column since PostgreSQL
-    // 12, so `SELECT oid FROM t` fails with 42703.
-    fn row_id_names(&self) -> &'static [&'static str] {
-        &[]
     }
 
     fn relation_name_in_messages(

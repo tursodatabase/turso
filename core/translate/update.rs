@@ -752,7 +752,7 @@ fn bind_update_clauses(
                 // SQLite resolves RETURNING of an aliased target by the table name, so
                 // `RETURNING t.col` works and `RETURNING alias.col` fails. PostgreSQL uses
                 // the alias.
-                if resolver.catalog.dialect.returning_uses_table_name() {
+                if resolver.facts().names.returning_uses_table_name {
                     returning_target.identifier = returning_target.table.name().into();
                     returning_target.has_alias = false;
                 }

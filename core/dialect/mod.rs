@@ -20,6 +20,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 pub mod checks;
+mod facts;
 pub mod funcs;
 mod refusal;
 pub mod typer;
@@ -28,7 +29,6 @@ pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
 pub use crate::translate::expr::SelfReference;
-pub use crate::translate::planner::ROWID_STRS;
 pub use crate::translate::schema::sqlite_column_type_check;
 pub use crate::translate::schema::SqliteCatalog;
 pub use crate::translate::stored_names::StoredNames;
@@ -42,6 +42,7 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use facts::{DialectFacts, NameFacts, SQLITE_FACTS};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
@@ -229,6 +230,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// reject an open whose dialect differs from the already-open instance.
     fn name(&self) -> &'static str;
 
+    /// The answers of this dialect that never change, such as whether a REAL can be NaN.
+    /// A difference between the dialects that needs no arguments is a field of [DialectFacts].
+    fn facts(&self) -> &DialectFacts;
+
     fn format_error(&self, error: LimboError) -> LimboError;
 
     /// Parse the first statement in `sql` into the engine AST.
@@ -392,33 +397,6 @@ pub trait Dialect: Send + Sync + 'static {
         args: &[Register],
     ) -> Result<Value>;
 
-    /// Whether `t.c` reads only the nearest query that has a table named `t`.
-    ///
-    /// SQLite keeps searching outer queries when that table has no column
-    /// `c`. PostgreSQL stops there and reports that the column does not
-    /// exist.
-    fn qualified_column_uses_nearest_table_only(&self) -> bool;
-
-    /// Whether the ON, USING or NATURAL condition of a join can only name the
-    /// tables listed since the last comma in FROM.
-    ///
-    /// In SQLite a comma is one more join operator, so the condition of
-    /// `a, b JOIN c ON ...` sees `a`. In PostgreSQL JOIN binds tighter than a
-    /// comma: the condition only sees `b` and `c`.
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool;
-
-    /// Whether RETURNING names the row that the statement wrote by the table
-    /// name of the target, instead of through the FROM entry of the target.
-    ///
-    /// SQLite resolves RETURNING through the table name, so with
-    /// `DELETE FROM t AS x` the term `t.a` works and `x.a` fails. The row is
-    /// a pseudo table (trigger.c, codeReturningTrigger, NC_UBaseReg), which
-    /// a name with a schema does not find (resolve.c, lookupName), so
-    /// `main.t.a` fails. PostgreSQL resolves it through the FROM entry of the
-    /// target: `x.a` works, `t.a` is an invalid reference to a FROM-clause
-    /// entry, and without an alias `public.t.a` works.
-    fn returning_uses_table_name(&self) -> bool;
-
     /// The name that a result column without a name takes from a scalar
     /// subquery in `expr`, the bound expression of the column. None leaves
     /// the column without a name. `first_column_name` gives the name of the
@@ -465,11 +443,6 @@ pub trait Dialect: Send + Sync + 'static {
         cause: &LimboError,
         malformed: LimboError,
     ) -> LimboError;
-
-    /// The names that read the rowid when no column has that name.
-    /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
-    /// with 42703.
-    fn row_id_names(&self) -> &'static [&'static str];
 
     /// Returns the error for a statement that every dialect refuses, in the dialect's form.
     /// Example: `INSERT INTO t (nope) VALUES (1)` is "table t has no column named nope" in
@@ -726,17 +699,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// every clause reads the enclosing queries.
     fn clause_scope(&self, clause: ClauseKind) -> Visibility;
 
-    /// Whether the body of a CTE can name the columns of the queries around
-    /// the FROM clause that uses the CTE.
-    ///
-    /// SQLite binds the body where a FROM clause names the CTE (select.c,
-    /// resolveFromTermToCte), so in
-    /// `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` the body reads
-    /// `t.a`. PostgreSQL binds the body where the WITH clause is: it sees
-    /// only the queries around the query that has the WITH clause, and
-    /// PostgreSQL 18 reports that `a` does not exist (42703).
-    fn cte_body_sees_queries_around_its_use(&self) -> bool;
-
     /// What a term of the ORDER BY of a compound SELECT can be.
     /// Example: `SELECT 1 AS a UNION SELECT 2 AS b ORDER BY b` works in SQLite. PostgreSQL
     /// fails with 42703, because only the first SELECT names the columns.
@@ -761,18 +723,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// (subselect.c) accepts the query, and it runs the other queries as
     /// they are. So `EXISTS (SELECT max(a), 1/0 FROM t)` fails.
     fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool;
-
-    /// Whether binding names stops at the first error.
-    /// - SQLite's resolver (resolve.c) goes on after an error, and each later
-    ///   error replaces the one before it (sqlite3ErrorMsg). It reports an
-    ///   aggregate that no query computes later, in the code that reads it
-    ///   (expr.c, TK_AGG_FUNCTION).
-    /// - PostgreSQL's parse analysis reports each error with ereport(ERROR),
-    ///   which leaves the statement at once (elog.c, errfinish), so the first
-    ///   error wins. A misused aggregate is one of these errors: 42803 from
-    ///   parse_agg.c, check_agglevels_and_constraints, when transformExpr
-    ///   reaches the call. Its planner never sees the statement.
-    fn binding_stops_at_first_error(&self) -> bool;
 
     /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
     /// an aggregate there aggregates over all the joined rows.

@@ -244,7 +244,7 @@ pub(crate) struct CteScope<'a> {
     bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
     /// The tables of the queries around the query that has the WITH clause.
-    /// See [crate::dialect::Dialect::cte_body_sees_queries_around_its_use].
+    /// See [crate::dialect::NameFacts::cte_body_sees_queries_around_its_use].
     outer_tables: Vec<TableInternalId>,
 }
 
@@ -626,11 +626,7 @@ fn bind_cte(
         ..*from_scope
     };
     let visible_outer_query_refs: Vec<OuterQueryReference>;
-    let outer_query_refs = if resolver
-        .catalog
-        .dialect
-        .cte_body_sees_queries_around_its_use()
-    {
+    let outer_query_refs = if resolver.facts().names.cte_body_sees_queries_around_its_use {
         outer_query_refs
     } else {
         visible_outer_query_refs = outer_query_refs
@@ -2772,9 +2768,9 @@ fn plan_join_constraint(
     // Ambiguity is detected later during column resolution.
     // The condition can name the tables from `first_visible_table` on.
     let first_visible_table = if resolver
-        .catalog
-        .dialect
-        .join_condition_reads_only_tables_since_comma()
+        .facts()
+        .names
+        .join_condition_reads_only_tables_since_comma
     {
         from_item_start
     } else {

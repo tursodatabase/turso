@@ -2786,6 +2786,16 @@ mod typing {
             "typing-test"
         }
 
+        fn facts(&self) -> &DialectFacts {
+            const FACTS: DialectFacts = DialectFacts {
+                names: NameFacts {
+                    binding_stops_at_first_error: true,
+                    ..SQLITE_FACTS.names
+                },
+            };
+            &FACTS
+        }
+
         // The typer's function checks each count (NodeOp::LimitOffsetCheck).
         fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
             turso_core::dialect::LimitOffsetEvaluation::ByDialect
@@ -2804,10 +2814,6 @@ mod typing {
             _schema: Option<&'a turso_core::schema::Schema>,
         ) -> Option<&'a dyn DialectTyper> {
             Some(&self.typer)
-        }
-
-        fn binding_stops_at_first_error(&self) -> bool {
-            true
         }
 
         // The dialect's float type has NaN.

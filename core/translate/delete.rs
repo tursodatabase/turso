@@ -481,7 +481,7 @@ fn bind_delete_clauses(
     // As for UPDATE, SQLite resolves RETURNING through the table name, not
     // through the alias of the target, so `RETURNING alias.col` fails.
     // PostgreSQL keeps the alias.
-    let uses_table_name = resolver.catalog.dialect.returning_uses_table_name();
+    let uses_table_name = resolver.facts().names.returning_uses_table_name;
     let target = &mut table_references.joined_tables_mut()[0];
     let alias = target.identifier.clone();
     let has_alias = target.has_alias;

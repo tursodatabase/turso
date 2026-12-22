@@ -1,0 +1,63 @@
+//! The answers of a dialect that never change, such as "can a REAL be NaN?".
+
+use crate::translate::planner::ROWID_STRS;
+
+/// The constant answers of a dialect: where SQLite and PostgreSQL differ, and which way
+/// this dialect takes. Core reads them through [crate::dialect::Dialect::facts].
+///
+/// The structs have no default, and a dialect lists every field. Thus a new field does not
+/// compile until each dialect gives its answer. Only a test dialect takes the other fields
+/// from [SQLITE_FACTS] with `..`.
+#[derive(Debug, Clone, Copy)]
+pub struct DialectFacts {
+    pub names: NameFacts,
+}
+
+/// How the names in a statement find what they name.
+#[derive(Debug, Clone, Copy)]
+pub struct NameFacts {
+    /// Whether `t.c` reads only the nearest query that has a table named `t`. If not, the
+    /// search goes on in the outer queries when that table has no column `c`. Example:
+    /// `SELECT (SELECT t.b FROM (SELECT 1 AS x) AS t) FROM t` reads the outer `t.b` in SQLite.
+    /// PostgreSQL fails with 42703.
+    pub qualified_column_uses_nearest_table_only: bool,
+
+    /// Whether the ON, USING or NATURAL condition of a join can name only the tables since the
+    /// last comma in FROM. Example: `SELECT * FROM a, b JOIN c ON a.x = c.x` works in SQLite.
+    /// PostgreSQL fails, because JOIN binds tighter than a comma there.
+    pub join_condition_reads_only_tables_since_comma: bool,
+
+    /// Whether RETURNING names the written row by the table name of the target, not by its
+    /// alias. Example: `DELETE FROM t AS x RETURNING t.a` works in SQLite and `x.a` fails. In
+    /// PostgreSQL `x.a` works and `t.a` fails. If true, a name with a schema, such as
+    /// `main.t.a`, fails too.
+    pub returning_uses_table_name: bool,
+
+    /// Whether the body of a CTE can name the columns of the queries around the FROM clause
+    /// that uses the CTE. Example: in `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t`,
+    /// the body reads `t.a` in SQLite. PostgreSQL fails with 42703, because the body sees only
+    /// the queries around the query that has the WITH clause.
+    pub cte_body_sees_queries_around_its_use: bool,
+
+    /// The names that read the rowid when no column has that name.
+    /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
+    /// with 42703.
+    pub row_id_names: &'static [&'static str],
+
+    /// Whether binding names stops at the first error. If not, a later error can replace it.
+    /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
+    /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
+    pub binding_stops_at_first_error: bool,
+}
+
+/// The answers of SQLite.
+pub const SQLITE_FACTS: DialectFacts = DialectFacts {
+    names: NameFacts {
+        qualified_column_uses_nearest_table_only: false,
+        join_condition_reads_only_tables_since_comma: false,
+        returning_uses_table_name: true,
+        cte_body_sees_queries_around_its_use: true,
+        row_id_names: &ROWID_STRS,
+        binding_stops_at_first_error: false,
+    },
+};

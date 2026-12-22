@@ -459,6 +459,11 @@ impl<'a> Resolver<'a> {
         self.catalog.schema()
     }
 
+    /// The constant answers of the statement's dialect.
+    pub(crate) fn facts(&self) -> &crate::dialect::DialectFacts {
+        self.catalog.dialect.facts()
+    }
+
     #[cfg(feature = "simulator")]
     pub(super) fn set_subquery_unnesting_mode(&mut self, mode: crate::SubqueryUnnestingMode) {
         self.subquery_unnesting_mode = mode;
