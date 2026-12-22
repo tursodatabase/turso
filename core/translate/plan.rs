@@ -901,6 +901,9 @@ pub(crate) enum QueryDestination {
         table: Arc<BTreeTable>,
         /// How to determine the rowid key for inserts.
         rowid_mode: EphemeralRowidMode,
+        /// Result column indexes whose text subtype is appended via
+        /// `Insn::GetSubtype` when writing the ephemeral row.
+        subtype_columns: Vec<usize>,
     },
     /// Insert rows produced by a recursive CTE into its work queue.
     RecursiveCteQueue {

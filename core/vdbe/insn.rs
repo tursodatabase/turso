@@ -283,7 +283,7 @@ pub struct HashBuildData {
     /// Starting register for payload columns to store in the hash entry.
     /// When Some: payload_start_reg..payload_start_reg+num_payload-1 contain values to cache.
     pub(crate) payload_start_reg: Option<usize>,
-    /// Number of payload columns to read
+    /// Number of payload registers to read: the values, then the saved subtypes.
     pub(crate) num_payload: usize,
     /// Whether to track which entries are matched (for FULL OUTER JOIN).
     pub(crate) track_matched: bool,
@@ -2535,7 +2535,7 @@ pub enum Insn {
         deferred_target_pc: BranchOffset,
         /// Starting register to write payload columns from hash entry.
         payload_dest_reg: Option<u32>,
-        /// Number of payload columns expected
+        /// Number of payload registers: the values, then the saved subtypes.
         num_payload: u32,
         /// Register containing probe-side rowid for grace hash join buffering.
         /// When Some and target partition is on disk, buffer the probe row
@@ -2555,7 +2555,7 @@ pub enum Insn {
         target_pc: BranchOffset,
         /// Starting register to write payload columns from hash entry, if we are caching payload.
         payload_dest_reg: Option<usize>,
-        /// Number of payload columns expected
+        /// Number of payload registers: the values, then the saved subtypes.
         num_payload: usize,
     },
 
