@@ -137,9 +137,6 @@ expect {
 }
 
 # PostgreSQL keeps the number of a column when an earlier column is dropped.
-# Turso gives the later columns new numbers in pg_attribute, and adnum
-# follows them.
-@compat-gap "syntax:alter-table"
 test pg-attrdef-adnum-follows-a-dropped-column {
     CREATE TABLE t (a int DEFAULT 1, b int DEFAULT 2, c int, d int DEFAULT 4);
     CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass AND adnum = 4;
@@ -151,10 +148,6 @@ test pg-attrdef-adnum-follows-a-dropped-column {
 expect {
     1|a|1|f
     4|d|4|t
-}
-expect @tursopg {
-    1|a|1|f
-    3|d|4|t
 }
 
 test pg-attrdef-drop-of-the-last-column-keeps-the-other-rows {

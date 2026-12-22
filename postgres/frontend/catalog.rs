@@ -1,3 +1,4 @@
+use crate::attributes::{AttrNumber, ColumnNumbers};
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
 use crate::depends::ExpressionUses;
@@ -2030,7 +2031,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
             .searching(crate::typer::session_search_path(conn));
 
         // PostgreSQL's view uses pg_get_expr, so an unprintable default fails its cell.
-        let defaults: HashMap<(i64, i64), Value> = attrdef_entries(conn)
+        let defaults: HashMap<(i64, AttrNumber), Value> = attrdef_entries(conn)
             .iter()
             .map(|entry| {
                 let text = entry
@@ -2042,7 +2043,14 @@ impl SnapshotRows for InformationSchemaColumnsTable {
 
         let mut rows = Vec::new();
         for relation in information_schema_relations(conn) {
-            for (ordinal, attribute) in (1..).zip(relation_attributes(&schema, &relation)) {
+            // ordinal_position is attnum, which a dropped column keeps.
+            let numbers = crate::classes::class_catalog(&schema)
+                .and_then(|classes| classes.get_by_oid(relation.oid))
+                .expect("a relation of information_schema has a class row")
+                .columns
+                .numbers();
+            for (number, attribute) in numbers.zip(relation_attributes(&schema, &relation)) {
+                let ordinal = number.stored();
                 let type_oid = attribute.ty.ty.id.0;
                 let column_type = column_type(&namespaces, user_types.as_deref(), &typer, type_oid);
                 // _pg_truetypmod: a domain column uses the domain's typtypmod.
@@ -2065,7 +2073,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
                     None => (Value::Null, Value::Null, Value::Null),
                 };
                 let generated = attribute.generated;
-                let definition = defaults.get(&(relation.oid, ordinal)).cloned();
+                let definition = defaults.get(&(relation.oid, number)).cloned();
                 let (column_default, generation_expression) = if generated {
                     (None, definition)
                 } else {
@@ -2846,9 +2854,11 @@ pub(crate) fn domain_check_text(
 /// A column default or generation expression.
 struct AttrdefEntry {
     table_oid: i64,
-    column_number: i64,
+    column_number: AttrNumber,
     default: ast::Expr,
     table: Arc<Table>,
+    /// The position of the column in `table`.
+    position: usize,
     namespace: NamespaceId,
     /// True for a generation expression.
     generated: bool,
@@ -2861,28 +2871,29 @@ impl AttrdefEntry {
     }
 
     fn what(&self) -> AnalyzedExpression<'_> {
-        let position =
-            usize::try_from(self.column_number - 1).expect("a column number is positive");
         if self.generated {
-            AnalyzedExpression::Generated(&self.table, position)
+            AnalyzedExpression::Generated(&self.table, self.position)
         } else {
-            AnalyzedExpression::Default(&self.table.columns()[position])
+            AnalyzedExpression::Default(&self.table.columns()[self.position])
         }
     }
 }
 
 /// What the default or generated expression of column `column_number` of
 /// `table` uses. pg_depend records it. `table` is the new form, which the
-/// schema does not have yet.
+/// schema does not have yet, and `columns` has the numbers of its columns.
 pub(crate) fn default_uses(
     ctx: &turso_core::CmdContext<'_>,
     namespace: NamespaceId,
     table: &BTreeTable,
-    column_number: i64,
+    columns: &ColumnNumbers,
+    column_number: AttrNumber,
 ) -> Result<ExpressionUses> {
-    let position = usize::try_from(column_number - 1).expect("a column number is positive");
+    let position = columns
+        .position(column_number)
+        .expect("a column with a default exists");
     let column = &table.columns()[position];
-    let Some(expr) = crate::attrdefs::default_expression(table, column_number) else {
+    let Some(expr) = crate::attrdefs::default_expression(table, columns, column_number) else {
         return Ok(ExpressionUses::default());
     };
     let table_of_column;
@@ -2892,23 +2903,23 @@ pub(crate) fn default_uses(
     } else {
         AnalyzedExpression::Default(column)
     };
-    ExpressionUses::of(ctx.analyze_new_expression(namespace, what, expr)?)
+    ExpressionUses::of(ctx.analyze_new_expression(namespace, what, expr)?, columns)
 }
 
 /// What the CHECK expression `expr` of `table` uses. `table` can be the
-/// new form, which the schema does not have yet.
+/// new form, which the schema does not have yet. `columns` has the numbers
+/// of its columns.
 pub(crate) fn check_uses(
     ctx: &turso_core::CmdContext<'_>,
     namespace: NamespaceId,
     table: &BTreeTable,
+    columns: &ColumnNumbers,
     expr: &ast::Expr,
 ) -> Result<ExpressionUses> {
     let table = named_as_in_schema(table);
-    ExpressionUses::of(ctx.analyze_new_expression(
-        namespace,
-        AnalyzedExpression::Check(&table),
-        expr,
-    )?)
+    let analyzed =
+        ctx.analyze_new_expression(namespace, AnalyzedExpression::Check(&table), expr)?;
+    ExpressionUses::of(analyzed, columns)
 }
 
 /// `table` with the name that the schema has for it. A table being created
@@ -2938,16 +2949,19 @@ fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
 /// the row runs: the row changes before the schema has the new table.
 fn attrdef_entry(schema: &Schema, default: crate::attrdefs::ColumnDefault) -> Option<AttrdefEntry> {
     let classes = crate::classes::class_catalog(schema)?;
-    let namespace = classes.get_by_oid(default.table_oid)?.relnamespace;
+    let class = classes.get_by_oid(default.table_oid)?;
+    let namespace = class.relnamespace;
     let table = crate::attrdefs::default_table(schema, classes, default.table_oid)?;
-    let expr = crate::attrdefs::default_expression(&table, default.column_number)?.clone();
-    let position = usize::try_from(default.column_number - 1).ok()?;
+    let expr =
+        crate::attrdefs::default_expression(&table, &class.columns, default.column_number)?.clone();
+    let position = class.columns.position(default.column_number)?;
     let generated = table.columns()[position].default.is_none();
     Some(AttrdefEntry {
         table_oid: default.table_oid,
         column_number: default.column_number,
         default: expr,
         table: Arc::new(Table::BTree(table)),
+        position,
         namespace,
         generated,
     })
@@ -3614,22 +3628,31 @@ pub(crate) fn referenced_columns<'a>(
     }
 }
 
-/// The conkey of a CHECK constraint with expression `expr` on `table`: the
-/// 1-based numbers of the columns that `expr` uses, each once, in the order
+/// The conkey of a CHECK constraint with expression `expr` on `table`, whose
+/// columns have the numbers `columns`: the numbers of the columns that
+/// `expr` uses, each once, in the order
 /// that they first appear. PostgreSQL's StoreRelCheck sets conkey this way,
 /// so a CHECK written on one column but that uses others lists them all.
 /// `turso_core::schema::collect_column_dependencies_of_expr` does not fit:
 /// it returns a set, which loses the order of first use.
-pub(crate) fn check_column_numbers(expr: &ast::Expr, table: &BTreeTable) -> Vec<i64> {
+pub(crate) fn check_column_numbers(
+    expr: &ast::Expr,
+    table: &BTreeTable,
+    columns: &ColumnNumbers,
+) -> Vec<AttrNumber> {
     let mut numbers = Vec::new();
-    push_check_column_numbers(expr, table, &mut numbers);
+    push_check_column_numbers(expr, (table, columns), &mut numbers);
     numbers
 }
 
-/// Adds to `numbers` the 1-based number of each column of `table` that
+/// Adds to `numbers` the number of each column of `table` that
 /// `expr` uses and that `numbers` does not hold yet, in the order in which
 /// PostgreSQL's analyzed expression tree holds them.
-fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut Vec<i64>) {
+fn push_check_column_numbers(
+    expr: &ast::Expr,
+    (table, columns): (&BTreeTable, &ColumnNumbers),
+    numbers: &mut Vec<AttrNumber>,
+) {
     // FIXME(pg-catalog): PostgreSQL's make_row_comparison_op turns a row =
     // or <>, and make_row_distinct_op a row IS [NOT] DISTINCT FROM, into one
     // comparison per pair of fields. transformAExprIn does the same for each
@@ -3637,7 +3660,7 @@ fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut
     // conkey follows that order. A row <, <=, > or >= stays a RowCompareExpr
     // with the rows as written, and a row in a pair stays one record. An
     // expression tree with PostgreSQL types would give this order directly.
-    let push_pairs = |lhs: &ast::Expr, rhs: &ast::Expr, numbers: &mut Vec<i64>| {
+    let push_pairs = |lhs: &ast::Expr, rhs: &ast::Expr, numbers: &mut Vec<AttrNumber>| {
         let (ast::Expr::Parenthesized(lhs), ast::Expr::Parenthesized(rhs)) = (lhs, rhs) else {
             return false;
         };
@@ -3645,8 +3668,8 @@ fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut
             return false;
         }
         for (lhs, rhs) in lhs.iter().zip(rhs) {
-            push_check_column_numbers(lhs, table, numbers);
-            push_check_column_numbers(rhs, table, numbers);
+            push_check_column_numbers(lhs, (table, columns), numbers);
+            push_check_column_numbers(rhs, (table, columns), numbers);
         }
         true
     };
@@ -3656,7 +3679,7 @@ fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut
             | ast::Expr::Qualified(_, name)
             | ast::Expr::DoublyQualified(_, _, name) => {
                 if let Some((pos, _)) = table.get_column(name.as_str()) {
-                    let number = pos as i64 + 1;
+                    let number = columns.number(pos);
                     if !numbers.contains(&number) {
                         numbers.push(number);
                     }
@@ -3675,8 +3698,8 @@ fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut
             {
                 for row in rhs {
                     if !push_pairs(lhs, row, numbers) {
-                        push_check_column_numbers(lhs, table, numbers);
-                        push_check_column_numbers(row, table, numbers);
+                        push_check_column_numbers(lhs, (table, columns), numbers);
+                        push_check_column_numbers(row, (table, columns), numbers);
                     }
                 }
                 return Ok(WalkControl::SkipChildren);
@@ -4395,11 +4418,15 @@ mod tests {
                 .unwrap()
         };
         let class_rows = rows(&crate::classes::schema_state_query(&schema).unwrap());
+        let column_rows = rows(&crate::attributes::schema_state_query(&schema).unwrap());
         let index_rows = rows(&crate::indexes::schema_state_query(&schema).unwrap());
         let mut catalog =
             crate::classes::ClassCatalog::from_rows(&class_rows, schema_roles(&schema)).unwrap();
+        let columns = catalog
+            .set_columns(&column_rows, schema_roles(&schema))
+            .unwrap();
         let index_keys = catalog.set_index_tables(&index_rows).unwrap();
-        let catalog = catalog.complete(&schema, &index_keys).unwrap();
+        let catalog = catalog.complete(&schema, &index_keys, &columns).unwrap();
         let engine_name = |relname: &str| {
             catalog
                 .classes()
