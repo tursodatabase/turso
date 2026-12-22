@@ -1,0 +1,94 @@
+# The subqueries of an INSERT, UPDATE or DELETE read each table as it was
+# before the statement. The expected rows are PostgreSQL 18's.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+}
+
+# A SET value.
+
+@setup rows
+test update-set-to-the-value-of-the-row-before {
+    UPDATE t SET a = (SELECT p.a FROM t p WHERE p.id = t.id - 1);
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|1
+    3|2
+}
+
+@setup rows
+test update-set-with-exists-on-the-same-table {
+    UPDATE t SET a = CASE WHEN EXISTS (SELECT 1 FROM t p WHERE p.a = t.a - 1) THEN 100 ELSE 0 END;
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|0
+    2|100
+    3|100
+}
+
+@setup rows
+test update-set-with-in-on-the-same-table {
+    UPDATE t SET a = CASE WHEN a IN (SELECT p.a + 1 FROM t p WHERE p.id < t.id) THEN 9 ELSE 8 END;
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|8
+    2|9
+    3|9
+}
+
+@setup rows
+test update-set-with-cte-on-the-same-table {
+    WITH s AS (SELECT id, a FROM t) UPDATE t SET a = (SELECT s.a FROM s WHERE s.id = t.id - 1);
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|1
+    3|2
+}
+
+@setup rows
+test update-two-columns-from-the-same-table {
+    UPDATE t SET a = (SELECT p.a FROM t p WHERE p.id = t.id - 1), id = id + (SELECT max(id) FROM t);
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    4|
+    5|1
+    6|2
+}
+
+test update-set-an-indexed-column-from-the-same-table {
+    CREATE TABLE t (id int PRIMARY KEY, k text);
+    CREATE INDEX t_k ON t (k);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+    UPDATE t SET k = (SELECT max(p.k) FROM t p WHERE p.k < t.k) WHERE k >= 'a';
+    SELECT id, k FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|a
+    3|b
+}
+
+# ON UPDATE CASCADE changes c, and SET reads c.
+test update-set-reads-a-table-that-a-foreign-key-changes {
+    CREATE TABLE p (k int PRIMARY KEY, a int);
+    CREATE TABLE c (pk int REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 0), (2, 0), (3, 0);
+    INSERT INTO c VALUES (1), (2), (3), (3);
+    UPDATE p SET k = k + 10, a = (SELECT count(*) FROM c WHERE c.pk = p.k OR c.pk > 10);
+    SELECT k, a FROM p ORDER BY k;
+}
+expect {
+    11|1
+    12|1
+    13|2
+}

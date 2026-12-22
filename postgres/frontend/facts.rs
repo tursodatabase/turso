@@ -80,6 +80,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         ],
         update_from_set_computes_aggregates: false,
         upsert_rejects_row_written_by_same_statement: true,
+        subqueries_read_tables_before_statement: true,
         upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
