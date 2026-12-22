@@ -1049,7 +1049,6 @@ expect {
     0
 }
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-joins-using-integer-column {
     SELECT count(*) FROM t JOIN t2 USING (o);
@@ -1057,22 +1056,13 @@ test oid-joins-using-integer-column {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
-}
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-natural-joins-integer-column {
     SELECT count(*) FROM t NATURAL JOIN t2;
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
 }
 
 @setup oid_paths

@@ -758,10 +758,10 @@ expect {
     2|2
 }
 
-# The index on b.tz makes the join a seek, and the IN forms compare the two
-# types through an ephemeral index.
+# The index on b.tz makes the join a seek. No index search can run
+# `timestamp = timestamptz`, so the IN subquery forms call it on each value of
+# the subquery.
 @setup datetime-compare-ts-tz
-@compat-gap "syntax:in-subquery"
 test datetime-compare-timestamp-timestamptz-seek-and-in {
     CREATE INDEX b_tz ON b (tz);
     SELECT a.id, b.id FROM a, b WHERE a.ts = b.tz ORDER BY a.id, b.id;
@@ -778,8 +778,6 @@ expect {
     2|1
     2|2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # PostgreSQL refuses the comparison of a timestamp with a timestamptz in a
 # generated column, an index expression and a partial index predicate, because
@@ -884,7 +882,6 @@ expect {
     2024-01-05 11:00:00+00
 }
 
-@compat-gap "operator:timestamp JOIN USING timestamptz"
 @setup datetime-compare-ts-tz
 test datetime-result-join-using {
     CREATE TABLE u1 (k timestamp, v int);
@@ -895,10 +892,6 @@ test datetime-result-join-using {
 }
 expect {
     2024-01-05 10:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
 }
 
 # PostgreSQL has no operator that compares a timestamptz with a varchar.

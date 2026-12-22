@@ -1722,6 +1722,7 @@ impl JoinInfo {
 ///
 /// The source list lets the planner keep each required table column available.
 /// This is necessary when FULL JOIN produces a value from several sources.
+#[derive(Clone)]
 pub struct ResolvedColumn {
     /// The expression that returns the visible column value.
     pub expr: Expr,

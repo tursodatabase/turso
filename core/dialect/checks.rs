@@ -61,6 +61,18 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
+    /// Checks a column name in the USING list of a join. A NATURAL JOIN has a USING list too: the
+    /// names that both sides have.
+    /// - `problem`: finds the first problem of the name. Call it only if needed.
+    ///
+    /// Example: `(t CROSS JOIN (SELECT 1 AS a) x) JOIN u USING (a)`, where `t` has a column `a`.
+    /// SQLite joins on `t.a`. PostgreSQL fails with 42702.
+    fn check_join_using_column(
+        &self,
+        column: &str,
+        problem: &dyn Fn() -> Option<UsingColumnProblem>,
+    ) -> Result<()>;
+
     /// Checks a statement that names `table`.
     /// - `is_stored_root_table`: whether it is a schema table or a root namespace table.
     ///   It looks up the schema, so call it only if needed.
@@ -74,6 +86,14 @@ pub trait DialectChecks {
         table: &str,
         is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()>;
+
+    /// Called when a statement gives a relation the name `name`, and another relation of the
+    /// schema (table, index, view or sequence) already has it.
+    ///
+    /// PostgreSQL fails with [crate::LimboError::DuplicateTable]. Example: `CREATE SEQUENCE s`,
+    /// then `CREATE TABLE s (a int)`. SQLite accepts it here, and has its own checks for tables,
+    /// views and indexes in core.
+    fn check_taken_relation_name(&self, name: &str) -> Result<()>;
 
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
     /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
@@ -170,6 +190,12 @@ pub trait DialectChecks {
         column_index: usize,
     ) -> Result<()>;
 
+    /// Called when `ALTER TABLE table DROP COLUMN column` drops a column that a
+    /// `FOREIGN KEY (...)` table constraint of the same table names.
+    ///
+    /// SQLite fails. PostgreSQL accepts it, and core drops the constraint with the column.
+    fn check_drop_of_foreign_key_column(&self, table: &str, column: &str) -> Result<()>;
+
     /// Checks the ORDER BY of a SELECT DISTINCT.
     /// - `terms_are_result_columns`: whether each ORDER BY term is a result column.
     ///
@@ -237,4 +263,15 @@ pub fn sqlite_column_list_length_check(
         crate::bail_parse_error!("table {name} has {columns} values for {names} columns");
     }
     Ok(())
+}
+
+/// A problem of a column name in the USING list of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsingColumnProblem {
+    /// The USING list has the name earlier too. Example: `USING (a, a)`.
+    RepeatedInList,
+    /// The tables on the left of the join give two columns with the name.
+    TwiceOnLeft,
+    /// The table on the right of the join gives two columns with the name.
+    TwiceOnRight,
 }

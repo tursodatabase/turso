@@ -505,7 +505,7 @@ fn bind_policy_expr(
     resolver: &Resolver,
 ) -> Result<ast::Expr> {
     let mut expr = expr.clone();
-    resolver.catalog.without_usage_checks(|| {
+    resolver.in_stored_expression(|| {
         let mut typed_selects = Vec::new();
         bind_scalar_selects(&mut expr, table, resolver, &mut typed_selects)?;
         bind_self_reference(
@@ -610,7 +610,7 @@ fn compute_scalar_selects_once(
         compute_scalar_selects_once(value, program, resolver)?;
         let value_type = resolver.typing.bound_value_type(value, None, || None)?;
         let register = program.alloc_register();
-        resolver.catalog.without_usage_checks(|| {
+        resolver.in_stored_expression(|| {
             program.emit_once_per_statement(|program| {
                 super::expr::translate_expr(program, None, value, register, resolver)
             })

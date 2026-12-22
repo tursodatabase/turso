@@ -691,28 +691,18 @@ expect {
     t|t
 }
 
-@compat-gap "syntax:in-subquery"
 test in-subquery-item-float4-float8 {
     SELECT 0.1::float4 IN ((SELECT 0.1::float8), 0.1::float8), 0.1::float4 IN ((SELECT 0.1::float8));
 }
 expect {
     f|f
 }
-@sqlstate 0A000
-expect @tursopg error {
-    IN \(subquery\) on values that the engine cannot compare as the dialect does
-}
 
-@compat-gap "syntax:in-subquery"
 test in-subquery-item-float8-float4 {
     SELECT 0.1::float8 IN ((SELECT 0.1::float4), 0.1::float4), 0.1::float8 IN ((SELECT 0.1::float4));
 }
 expect {
     f|f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    IN \(subquery\) on values that the engine cannot compare as the dialect does
 }
 
 test in-subquery-item-text-char {
@@ -772,28 +762,18 @@ expect {
     t|t
 }
 
-@compat-gap "syntax:in-subquery"
 test in-subquery-item-date-timestamptz {
     SELECT '2024-01-02'::date IN ((SELECT '2024-01-02 00:00+00'::timestamptz), '2024-01-02 00:00+00'::timestamptz), '2024-01-02'::date IN ((SELECT '2024-01-02 00:00+00'::timestamptz));
 }
 expect {
     t|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    IN \(subquery\) on values that the engine cannot compare as the dialect does
-}
 
-@compat-gap "syntax:in-subquery"
 test in-subquery-item-timestamptz-date {
     SELECT '2024-01-02 00:00+00'::timestamptz IN ((SELECT '2024-01-02'::date), '2024-01-02'::date), '2024-01-02 00:00+00'::timestamptz IN ((SELECT '2024-01-02'::date));
 }
 expect {
     t|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    IN \(subquery\) on values that the engine cannot compare as the dialect does
 }
 
 test in-subquery-item-oid-int4 {

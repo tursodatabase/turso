@@ -16,7 +16,7 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
-use crate::translate::typing::StatementTypingState;
+use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
 use crate::AggregateClause;
 
@@ -1159,15 +1159,12 @@ fn bind_and_type(
                     "the row id of a table has no type in this dialect".to_string(),
                 ));
             }
-            // FIXME(pg-typer-hooks): see typed_using_equality. The merged
-            // column of a FULL or RIGHT JOIN needs a typed COALESCE.
             Expr::MergedColumn(_) => {
-                return Err(crate::dialect::typer::typer_gap_error(
-                    "a column that JOIN USING merges from several tables",
-                ));
+                unreachable!("a typed statement gives the typed value of a merged column")
             }
-            // A result column alias, already replaced with the column's typed value: `ORDER BY m`.
-            Expr::Typed(_) | Expr::SubqueryResult { .. } => return Ok(()),
+            // A result column alias, already replaced with a copy of the column's typed value:
+            // `SELECT m IS NULL AS g FROM t ORDER BY g`.
+            other if is_typed_node(other) => return Ok(()),
             other => {
                 let node: &'static str = (&*other).into();
                 return Err(crate::dialect::typer::typer_gap_error(&format!(
@@ -2623,6 +2620,17 @@ fn bind_id(
             excluded,
             Some(&*resolver.catalog.dialect),
         )? {
+            let resolved_column = resolver
+                .typing
+                .merged_using_value(
+                    joined_tables
+                        .iter()
+                        .map(|table| table.internal_id)
+                        .filter(|table_id| !excluded.contains(table_id)),
+                    referenced_tables.ident_rules(),
+                    id.as_str(),
+                )
+                .unwrap_or(resolved_column);
             *expr = resolved_column.expr;
             // FULL JOIN can make the merged value read several table columns.
             for (table_id, column_index) in resolved_column.source_columns {
@@ -3379,7 +3387,12 @@ fn add_aggregate_of_query<'s>(
         // (analyze.c, parseCheckAggregates). tursopg does not compute such an
         // aggregate, so the code that reads it reports the misuse (42803).
         // Adding the aggregate to this query would replace this arm.
-        SubqueryOrigin::SelectOrderBy if resolver.catalog.dialect.sort_term_allows_aggregate() => {
+        SubqueryOrigin::SelectOrderBy
+            if resolver
+                .catalog
+                .dialect
+                .having_or_sort_aggregate_makes_query_grouped() =>
+        {
             return Ok(owner_clause);
         }
         _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
@@ -3593,6 +3606,7 @@ fn bind_subquery(
                 affinity_str: Arc::default(),
                 // The typer writes the comparison when it types the node.
                 tests: Vec::new(),
+                scan: false,
             }
         } else {
             SubqueryType::RowValue {
@@ -3607,6 +3621,7 @@ fn bind_subquery(
             cursor_id: 0,
             affinity_str: Arc::default(),
             tests: Vec::new(),
+            scan: false,
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.
@@ -3989,12 +4004,19 @@ fn resolve_unqualified_outer_name<'s>(
             ));
         }
         if !found.sources.is_empty() {
-            let column = merge_columns(found.sources.into_iter().map(
+            let mut column = merge_columns(found.sources.into_iter().map(
                 |(table_index, column_index)| {
                     let outer_ref = tables[table_index];
                     (outer_ref.internal_id, &outer_ref.table, column_index)
                 },
             ));
+            if let Some(merged) = resolver.typing.merged_using_value(
+                tables.iter().map(|outer_ref| outer_ref.internal_id),
+                table_references.ident_rules(),
+                column_name,
+            ) {
+                column = merged;
+            }
             return Ok(Some((column, None)));
         }
         if let Some(clause) = enclosing_clause {

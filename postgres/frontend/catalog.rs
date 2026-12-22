@@ -16,9 +16,9 @@ use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
-        ClauseKind, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
-        ForeignKeyColumnCountCheck, ForeignKeyOrder, ResultAliases, ScalarFuncContext, StoredNames,
-        StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+        ResultAliases, ScalarFuncContext, StoredNames, StoredRewrite, TableChange,
+        UsingColumnProblem, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
@@ -34,9 +34,10 @@ use turso_core::{
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_DUPLICATE_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
+    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType, PG_ATTRIBUTE};
 use turso_pg_parser::quote_identifier;
@@ -444,11 +445,11 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
+    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         true
     }
 
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
+    fn using_makes_new_column(&self) -> bool {
         true
     }
 
@@ -538,10 +539,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn sort_term_allows_aggregate(&self) -> bool {
-        true
-    }
-
     fn update_from_set_computes_aggregates(&self) -> bool {
         false
     }
@@ -552,7 +549,7 @@ impl Dialect for PostgresDialect {
         [Where, Returning, Set]
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
         true
     }
 
@@ -663,10 +660,6 @@ impl Dialect for PostgresDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
-    }
-
-    fn relation_names_unique_across_kinds(&self) -> bool {
-        true
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -807,20 +800,11 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    /// CREATE TABLE AS gives each column its result column's type, as PostgreSQL does.
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::DropConstraint
-    }
-
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
         ForeignKeyColumnCountCheck::AfterTargetLookup
     }
 
     fn nan_is_a_value(&self) -> bool {
-        true
-    }
-
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
         true
     }
 
@@ -970,6 +954,10 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
+        Ok(())
+    }
+
     fn check_distinct_order_by(
         &self,
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
@@ -1116,6 +1104,29 @@ impl DialectChecks for PostgresDialect {
             )),
             None => Ok(()),
         }
+    }
+
+    fn check_join_using_column(
+        &self,
+        column: &str,
+        problem: &dyn Fn() -> Option<UsingColumnProblem>,
+    ) -> Result<()> {
+        let (sqlstate, message) = match problem() {
+            None => return Ok(()),
+            Some(UsingColumnProblem::RepeatedInList) => (
+                ERRCODE_DUPLICATE_COLUMN,
+                format!("column name \"{column}\" appears more than once in USING clause"),
+            ),
+            Some(UsingColumnProblem::TwiceOnLeft) => (
+                ERRCODE_AMBIGUOUS_COLUMN,
+                format!("common column name \"{column}\" appears more than once in left table"),
+            ),
+            Some(UsingColumnProblem::TwiceOnRight) => (
+                ERRCODE_AMBIGUOUS_COLUMN,
+                format!("common column name \"{column}\" appears more than once in right table"),
+            ),
+        };
+        Err(sqlstate_error(sqlstate, message, None))
     }
 
     fn check_qualified_name_in_schema_expression(&self, _place: &str) -> Result<()> {
@@ -1358,6 +1369,12 @@ impl DialectChecks for PostgresDialect {
             format!("relation \"{relation}\" does not exist"),
             None,
         ))
+    }
+
+    fn check_taken_relation_name(&self, name: &str) -> Result<()> {
+        Err(LimboError::DuplicateTable(format!(
+            "relation \"{name}\" already exists"
+        )))
     }
 }
 

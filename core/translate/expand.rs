@@ -11,6 +11,7 @@
 //! [bind_select]. The ON terms become WHERE terms here, and their
 //! names are bound later with the other clauses of the SELECT core.
 
+use crate::dialect::UsingColumnProblem;
 use crate::namespace::NamespaceRef;
 use crate::sync::{Arc, Mutex};
 use crate::translate::bind::BindContext;
@@ -904,15 +905,20 @@ fn set_recursive_input_table(
     Ok(input_table_id)
 }
 
-/// The typed `left = right` condition of a JOIN USING.
-/// Example: `a JOIN b USING (x)` compares `a.x = b.x`.
+/// The typed `left = right` condition of a JOIN USING, and the typed value of the column that
+/// the join merges. The value has the common type of both sides. As in PostgreSQL's
+/// `buildMergedJoinVar`, it is the left side for a left join, the right side for a right join,
+/// and `COALESCE(left, right)` for a full join. An inner join takes the side that needs no cast,
+/// and the left side when both need one.
+/// Example: `a JOIN b USING (x)` compares `a.x = b.x`. With an int4 `a.x` and an int8 `b.x`,
+/// `x` is `b.x`.
 pub(super) fn typed_using_equality(
     mut left: Expr,
     mut right: Expr,
+    join_type: PlanJoinType,
     table_references: &TableReferences,
     typing: &crate::translate::typing::StatementTypingState,
-) -> Result<Expr> {
-    let is_column = |expr: &Expr| matches!(expr, Expr::Column { .. });
+) -> Result<(Expr, Expr)> {
     let tables = Some(table_references);
     // Name binding did not see these columns, so it did not check that they have types.
     for side in [&left, &right] {
@@ -925,16 +931,6 @@ pub(super) fn typed_using_equality(
         {
             check_column_has_type(*table, *column, tables)?;
         }
-    }
-    // FIXME(pg-typer-hooks): name binding does not cast the merged USING column to the common
-    // type. Example: in `a JOIN b USING (x)` of int4 and int8, PostgreSQL's `x` is int8.
-    let merged_column_gap = || {
-        crate::dialect::typer::typer_gap_error(
-            "a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged",
-        )
-    };
-    if !is_column(&left) || !is_column(&right) {
-        return Err(merged_column_gap());
     }
     // The `=` is typed before the common type, as PostgreSQL does. Example: for an int4 `x`
     // and a text `x`, PostgreSQL fails with "operator does not exist: integer = text", and
@@ -952,15 +948,31 @@ pub(super) fn typed_using_equality(
         },
         tables,
     )?;
+    let written_left = left.clone();
     typing.unify(
         &mut [&mut left, &mut right],
         &[tables, tables],
         crate::dialect::UnifyKind::JoinUsing,
     )?;
-    if !is_column(&left) || !is_column(&right) {
-        return Err(merged_column_gap());
-    }
-    Ok(equality)
+    let value = match join_type {
+        // Example: with an int4 `a.i` and a numeric `n.i`, `i` in `a JOIN n USING (i)` is
+        // `n.i`, so a row with `n.i` 1.0 gives 1.0 and not 1.
+        PlanJoinType::Inner if left != written_left && matches!(right, Expr::Column { .. }) => {
+            right
+        }
+        PlanJoinType::Inner | PlanJoinType::LeftOuter => left,
+        PlanJoinType::RightOuter => right,
+        PlanJoinType::FullOuter => {
+            let mut coalesce =
+                Expr::Unresolved(Box::new(ast::Unresolved::Coalesce(vec![left, right])));
+            typing.type_node(&mut coalesce, tables)?;
+            coalesce
+        }
+        PlanJoinType::Semi | PlanJoinType::Anti => {
+            unreachable!("only EXISTS makes a semi-join or an anti-join, and it has no USING")
+        }
+    };
+    Ok((equality, value))
 }
 
 /// In a typed dialect, sets the column types of a recursive CTE's initial query, which the
@@ -1828,6 +1840,7 @@ fn parenthesized_join_output_columns(
         unreachable!("a parenthesized join must produce one SELECT plan");
     };
     let source_tables = select_plan.table_references.joined_tables();
+    let using_makes_new_column = resolver.catalog.dialect.using_makes_new_column();
     let mut result_columns = Vec::new();
     let mut join_columns = crate::alloc::vec![];
     let mut used_columns = Vec::new();
@@ -1841,21 +1854,43 @@ fn parenthesized_join_output_columns(
 
         // SQLite stores one canonical value before the source columns on both
         // sides of `USING`. Outer unqualified names find this value first.
-        for using_name in next_using {
-            let column_name = using_name.as_str();
-            let resolved = resolve_unqualified_column(source_tables, column_name)?
-                .expect("USING already proved that the column exists");
+        let merged_columns = if using_makes_new_column {
+            resolver.typing.merged_using_columns_before(
+                source_table.internal_id,
+                resolver.schema().ident_rules(),
+            )
+        } else {
+            next_using
+                .iter()
+                .map(|name| {
+                    let resolved = resolve_unqualified_column(source_tables, name.as_str())?
+                        .expect("USING already proved that the column exists");
+                    Ok((name.clone(), resolved))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (name, resolved) in merged_columns {
             used_columns.extend(resolved.source_columns);
-            result_columns.push(parenthesized_join_result_column(resolved.expr, column_name));
+            result_columns.push(parenthesized_join_result_column(
+                resolved.expr,
+                name.as_str(),
+            ));
             join_columns.push(ParenthesizedJoinColumn {
                 source: ParenthesizedJoinColumnSource::Using {
-                    column_name: column_name.to_string(),
+                    column_name: name.as_str().to_string(),
                 },
                 visibility: ParenthesizedJoinColumnVisibility::Visible,
             });
         }
 
         let hidden_by_using = |column_name: &str| {
+            if using_makes_new_column {
+                return resolver.typing.using_merges_table_column(
+                    source_tables,
+                    table_index,
+                    column_name,
+                );
+            }
             source_table.join_info.as_ref().is_some_and(|join| {
                 join.merges_column(source_table.table.ident_rules(), column_name)
             }) || next_using.iter().any(|name| {
@@ -1962,7 +1997,7 @@ fn parenthesized_join_output_columns(
             // SQLite omits every later collision from `*`. It also hides a
             // repeated merged value from bare-name lookup. An unrelated source
             // column stays visible to lookup and makes the bare name ambiguous.
-            if join_columns[previous_index].source.is_using() {
+            if !using_makes_new_column && join_columns[previous_index].source.is_using() {
                 let join_column = &mut join_columns[column_index];
                 if join_column.source.is_using() {
                     join_column.visibility = ParenthesizedJoinColumnVisibility::QualifiedOnly;
@@ -2808,29 +2843,7 @@ fn plan_join_constraint(
     let constraint = if natural {
         turso_assert!(!visible_left_tables.is_empty());
         // NATURAL JOIN is first transformed into a USING join with the common columns
-        let mut distinct_names: Vec<ast::Name> = vec![];
-        // TODO: O(n^2) maybe not great for large tables or big multiway joins
-        // SQLite doesn't use HIDDEN columns for NATURAL joins: https://www3.sqlite.org/src/info/ab09ef427181130b
-        for right_col in rightmost_table.columns().iter().filter(|col| !col.hidden()) {
-            let mut found_match = false;
-            for left_table in visible_left_tables {
-                for left_col in left_table.columns().iter().filter(|col| !col.hidden()) {
-                    if crate::schema::ident::same(
-                        resolver.schema().ident_rules(),
-                        &left_col.name,
-                        &right_col.name,
-                    ) {
-                        // SQLite keeps the right column's spelling in the generated USING list.
-                        distinct_names.push(ast::Name::exact_str(&right_col.name));
-                        found_match = true;
-                        break;
-                    }
-                }
-                if found_match {
-                    break;
-                }
-            }
-        }
+        let distinct_names = natural_join_names(visible_left_tables, rightmost_table, resolver);
         if distinct_names.is_empty() {
             None // No common columns = cross join
         } else {
@@ -2852,13 +2865,34 @@ fn plan_join_constraint(
                 }
             }
             ast::JoinConstraint::Using(distinct_names) => {
+                // The names that `*` gives for the two sides. They are built once for the whole
+                // USING list, because a NATURAL JOIN can have hundreds of names.
+                let side_names = std::cell::OnceCell::new();
                 // USING join is replaced with a list of equality predicates
-                for distinct_name in distinct_names.iter() {
+                for (name_index, distinct_name) in distinct_names.iter().enumerate() {
                     let cur_table_idx = table_references.joined_tables().len() - 1;
                     let left_tables =
                         &table_references.joined_tables()[first_visible_table..cur_table_idx];
                     turso_assert!(!left_tables.is_empty());
                     let right_table = table_references.joined_tables().last().unwrap();
+                    resolver.catalog.dialect.checks().check_join_using_column(
+                        distinct_name.as_str(),
+                        &|| {
+                            let (left_names, right_names) = side_names.get_or_init(|| {
+                                (
+                                    names_of_star(left_tables, resolver),
+                                    names_of_star(std::slice::from_ref(right_table), resolver),
+                                )
+                            });
+                            using_column_problem(
+                                distinct_name,
+                                &distinct_names[..name_index],
+                                left_names,
+                                right_names,
+                                resolver.schema().ident_rules(),
+                            )
+                        },
+                    )?;
                     // SQLite checks the right side before it checks ambiguity on the left.
                     // This order decides which error an invalid USING clause reports.
                     let Some((right_col_idx, right_col)) =
@@ -2904,9 +2938,13 @@ fn plan_join_constraint(
                         ast::Operator::Equals,
                         Box::new(right_column_expr),
                     );
-                    resolver
-                        .typing
-                        .type_using_equality(&mut expr, table_references)?;
+                    resolver.typing.type_using_equality(
+                        &mut expr,
+                        plan_join_type,
+                        first_visible_table,
+                        distinct_name.as_str(),
+                        table_references,
+                    )?;
 
                     for (left_table_id, left_col_idx) in left_column.source_columns {
                         table_references.mark_column_used(left_table_id, left_col_idx);
@@ -2943,6 +2981,92 @@ fn plan_join_constraint(
     });
 
     Ok(())
+}
+
+/// The names in the USING list that a NATURAL JOIN stands for.
+fn natural_join_names(
+    left_tables: &[JoinedTable],
+    right_table: &JoinedTable,
+    resolver: &Resolver,
+) -> Vec<ast::Name> {
+    let rules = resolver.schema().ident_rules();
+    if resolver.catalog.dialect.using_makes_new_column() {
+        // The new columns have the order of the left side. Example: with `a (x, y)` and
+        // `b (y, x)`, `*` of `a NATURAL JOIN b` gives `x, y`.
+        let right_names = names_of_star(std::slice::from_ref(right_table), resolver);
+        let mut names = names_of_star(left_tables, resolver);
+        names.retain(|left| {
+            right_names
+                .iter()
+                .any(|right| crate::schema::ident::same(rules, left.as_str(), right.as_str()))
+        });
+        return names;
+    }
+    // TODO: O(n^2) maybe not great for large tables or big multiway joins
+    // SQLite doesn't use HIDDEN columns for NATURAL joins: https://www3.sqlite.org/src/info/ab09ef427181130b
+    let is_in_left_table = |name: &str| {
+        left_tables
+            .iter()
+            .flat_map(|table| table.columns())
+            .any(|column| !column.hidden() && crate::schema::ident::same(rules, &column.name, name))
+    };
+    right_table
+        .columns()
+        .iter()
+        .filter(|column| !column.hidden() && is_in_left_table(&column.name))
+        // SQLite keeps the right column's spelling in the generated USING list.
+        .map(|column| ast::Name::exact_str(&column.name))
+        .collect()
+}
+
+/// The first problem of `name` in the USING list of a join, in the order in which PostgreSQL's
+/// `transformFromClauseItem` looks for them.
+/// - `earlier_names`: the names before `name` in the list.
+/// - `left_names`, `right_names`: the names that `*` gives for each side of the join.
+fn using_column_problem(
+    name: &ast::Name,
+    earlier_names: &[ast::Name],
+    left_names: &[ast::Name],
+    right_names: &[ast::Name],
+    rules: &dyn crate::schema::ident::IdentRules,
+) -> Option<UsingColumnProblem> {
+    let count = |names: &[ast::Name]| {
+        names
+            .iter()
+            .filter(|other| crate::schema::ident::same(rules, other.as_str(), name.as_str()))
+            .count()
+    };
+    if count(earlier_names) > 0 {
+        return Some(UsingColumnProblem::RepeatedInList);
+    }
+    match count(left_names) {
+        // The caller fails, because the left side does not have the column.
+        0 => None,
+        1 => (count(right_names) > 1).then_some(UsingColumnProblem::TwiceOnRight),
+        _ => Some(UsingColumnProblem::TwiceOnLeft),
+    }
+}
+
+/// The names of the columns that `*` gives for `tables`, in a dialect where USING makes a new
+/// column.
+fn names_of_star(tables: &[JoinedTable], resolver: &Resolver) -> Vec<ast::Name> {
+    let mut names = Vec::new();
+    for (table_index, joined) in tables.iter().enumerate() {
+        let merged_columns = resolver
+            .typing
+            .merged_using_columns_before(joined.internal_id, joined.table.ident_rules());
+        names.extend(merged_columns.into_iter().map(|(name, _)| name));
+        for (column_index, _) in joined.columns_for_star() {
+            let name = joined.table.column_name_in_query(column_index);
+            if !resolver
+                .typing
+                .using_merges_table_column(tables, table_index, name)
+            {
+                names.push(ast::Name::exact_str(name));
+            }
+        }
+    }
+    names
 }
 
 /// Find the left operand for one USING equality term.
@@ -3054,7 +3178,7 @@ fn expand_result_columns(
                 expand_star(table_references, &mut expanded, long_names, resolver)?
             }
             ResultColumn::TableStar(name) => expand_table_star(
-                resolver.schema().ident_rules(),
+                resolver,
                 table_references,
                 &mut expanded,
                 name.as_str(),
@@ -3066,9 +3190,6 @@ fn expand_result_columns(
     resolver
         .typing
         .check_star_columns_have_types(&expanded, table_references)?;
-    resolver
-        .typing
-        .reject_join_using_merged_columns(&expanded)?;
     Ok(expanded)
 }
 
@@ -3084,6 +3205,7 @@ pub(super) fn expand_star(
     // always one read. Reserve the space once, not once per doubling.
     let column_count = tables.iter().map(|table| table.columns().len()).sum();
     out_columns.reserve(column_count);
+    let using_makes_new_column = resolver.catalog.dialect.using_makes_new_column();
     // Most tables have few columns, so the reads of 8 columns are inline.
     let mut used_columns: SmallVec<[(TableInternalId, usize); 8]> =
         SmallVec::with_capacity(column_count);
@@ -3137,22 +3259,41 @@ pub(super) fn expand_star(
             }
         }
         let join_columns = table.table.parenthesized_join_columns();
-        for join_column in join_columns.unwrap_or_default() {
-            if let ParenthesizedJoinColumnSource::Using { column_name } = &join_column.source {
-                find_unqualified_column(&table.table, column_name)?;
+        if using_makes_new_column {
+            for (name, resolved_column) in resolver
+                .typing
+                .merged_using_columns_before(table.internal_id, table.table.ident_rules())
+            {
+                used_columns.extend(resolved_column.source_columns);
+                out_columns.push(ResultColumn::Expr(
+                    Box::new(resolved_column.expr),
+                    Some(ast::As::As(name)),
+                ));
+            }
+        } else {
+            for join_column in join_columns.unwrap_or_default() {
+                if let ParenthesizedJoinColumnSource::Using { column_name } = &join_column.source {
+                    find_unqualified_column(&table.table, column_name)?;
+                }
             }
         }
         for (mut column_index, column) in table.columns_for_star() {
             let column_name = column.name.as_str();
-            if table
-                .join_info
-                .as_ref()
-                .is_some_and(|join| join.merges_column(table.table.ident_rules(), column_name))
-            {
+            let is_merged = if using_makes_new_column {
+                resolver
+                    .typing
+                    .using_merges_table_column(tables, table_index, column_name)
+            } else {
+                table
+                    .join_info
+                    .as_ref()
+                    .is_some_and(|join| join.merges_column(table.table.ident_rules(), column_name))
+            };
+            if is_merged {
                 continue;
             }
             if join_columns.is_some() {
-                if tables.len() == 1 {
+                if tables.len() == 1 && !using_makes_new_column {
                     column_index = rebind_parenthesized_star_column(table, column_name)?;
                 }
             } else if parenthesized_star_source_match(tables, table_index, column_name)
@@ -3177,8 +3318,13 @@ pub(super) fn expand_star(
                     column_name
                 );
             }
-            let resolved_column =
-                resolve_star_column(tables, table_index, column_index, column_name)?;
+            let resolved_column = resolve_star_column(
+                &*resolver.catalog.dialect,
+                tables,
+                table_index,
+                column_index,
+                column_name,
+            )?;
             used_columns.extend(resolved_column.source_columns);
             out_columns.push(star_result_column(
                 table,
@@ -3196,13 +3342,19 @@ pub(super) fn expand_star(
 
 /// Add the columns selected by `<table>.*` and record each column read.
 fn expand_table_star(
-    rules: &dyn crate::schema::ident::IdentRules,
+    resolver: &Resolver<'_>,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
     table_name: &str,
     long_names: bool,
 ) -> crate::Result<()> {
-    if !append_table_star(rules, table_references, out_columns, table_name, long_names)? {
+    if !append_table_star(
+        resolver,
+        table_references,
+        out_columns,
+        table_name,
+        long_names,
+    )? {
         crate::bail_error!(UndefinedTable, "no such table: {}", table_name);
     }
     Ok(())
@@ -3211,14 +3363,15 @@ fn expand_table_star(
 /// Appends the columns of `<table_name>.*` to `out_columns`, as
 /// [expand_table_star] does, and returns false when no table of the query
 /// has that name.
-pub(super) fn append_table_star(
-    rules: &dyn crate::schema::ident::IdentRules,
+fn append_table_star(
+    resolver: &Resolver<'_>,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
     table_name: &str,
     long_names: bool,
 ) -> crate::Result<bool> {
-    let normalized_name = crate::util::normalize_ident(rules, table_name);
+    let dialect = &*resolver.catalog.dialect;
+    let normalized_name = crate::util::normalize_ident(resolver.schema().ident_rules(), table_name);
     let tables = table_references.joined_tables();
 
     let mut direct_matches = tables.iter().enumerate().filter(|(_, table)| {
@@ -3297,14 +3450,19 @@ pub(super) fn append_table_star(
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         let column_name = table.columns()[column_index].name.as_str();
-        if tables.len() == 1 && table.table.parenthesized_join_columns().is_some() {
+        if tables.len() == 1
+            && table.table.parenthesized_join_columns().is_some()
+            && !dialect.using_makes_new_column()
+        {
             // SQLite emits a bare generated name in this case. Rebinding that
             // name can find several sources, or none after a numeric suffix.
             column_index = rebind_parenthesized_star_column(table, column_name)?;
         }
         let mut resolved_column =
-            resolve_star_column(tables, table_index, column_index, column_name)?;
-        if let Some((direct_index, _)) = first_direct_match {
+            resolve_star_column(dialect, tables, table_index, column_index, column_name)?;
+        if let Some((direct_index, _)) =
+            first_direct_match.filter(|_| !dialect.using_makes_new_column())
+        {
             if let StarSourceMatch::Merged { first_table_index } =
                 parenthesized_star_source_match(tables, direct_index, column_name)
             {
@@ -3388,6 +3546,7 @@ fn rebind_parenthesized_star_column(table: &JoinedTable, column_name: &str) -> R
 
 /// Bind one column from `*` or `table.*`.
 fn resolve_star_column(
+    dialect: &dyn crate::Dialect,
     tables: &[JoinedTable],
     table_index: usize,
     column_index: usize,
@@ -3396,11 +3555,13 @@ fn resolve_star_column(
     let later_joins = tables[table_index + 1..]
         .iter()
         .filter_map(|table| table.join_info.as_ref());
-    if star_column_uses_merged_value(
-        tables[table_index].table.ident_rules(),
-        later_joins,
-        column_name,
-    ) {
+    if !dialect.using_makes_new_column()
+        && star_column_uses_merged_value(
+            tables[table_index].table.ident_rules(),
+            later_joins,
+            column_name,
+        )
+    {
         // SQLite emits an unqualified name here, so normal USING binding merges its value.
         return Ok(resolve_unqualified_column(tables, column_name)?
             .expect("star expansion found this column"));

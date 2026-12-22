@@ -1813,9 +1813,11 @@ fn find_in_term(where_clause: &[WhereTerm], subquery_id: TableInternalId) -> Opt
         if term.origin.is_outer_join() {
             return None;
         }
-        // FIXME(pg-opfamily): the join term of the rewrite is SQLite's `=`, so a typed IN, which
-        // compares with the typer's operator (`tests`), stays a subquery. A typed join term
-        // needs the operator's function, which the test does not have.
+        // FIXME(pg-hash-join): the join term of the rewrite is SQLite's `=`, so a typed IN, which
+        // compares with the typer's operator, stays a subquery. Build the join term from the
+        // operator and the function in `tests`, and also rewrite an IN whose subquery reads no
+        // outer column. Then `float8_col IN (SELECT float4_col ..)` can use a hash join.
+        // See https://github.com/tursodatabase/turso/issues/14119
         let Expr::SubqueryResult {
             subquery_id: id,
             lhs: Some(left),

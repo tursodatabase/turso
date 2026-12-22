@@ -4990,8 +4990,18 @@ impl Table {
 
     /// The name that the query gave column `index`. It differs from the name
     /// of the column when the column is one of two columns of a subquery with
-    /// the same name: the later one is renamed, to `a:1` for `a`.
+    /// the same name: the later one is renamed, to `a:1` for `a`. A column of a
+    /// parenthesized join has the name of its source column.
     pub(crate) fn column_name_in_query(&self, index: usize) -> &str {
+        if let Some(
+            ParenthesizedJoinColumnSource::Using { column_name }
+            | ParenthesizedJoinColumnSource::Table { column_name, .. },
+        ) = self
+            .parenthesized_join_columns()
+            .map(|join_columns| &join_columns[index].source)
+        {
+            return column_name;
+        }
         let renamed_columns = match self {
             Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
             Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
