@@ -2121,7 +2121,7 @@ expect {
 @setup settings
 test timezone-2037 {
     SELECT timezone('UTC'::text COLLATE "C", '12:34:56.789+02'::time with time zone);
-    SELECT timezone('America/New_York'::text COLLATE "C", '12:34:56.789+02'::time with time zone);
+    SELECT timezone('Asia/Tokyo'::text COLLATE "C", '12:34:56.789+02'::time with time zone);
     SELECT timezone('UTC'::text COLLATE "C", '00:00:00-05'::time with time zone);
     SELECT timezone('+05'::text COLLATE "C", '12:34:56.789+02'::time with time zone);
     SELECT timezone('UTC'::text COLLATE "C", '24:00:00+15:59'::time with time zone);
@@ -2131,7 +2131,7 @@ test timezone-2037 {
 }
 expect {
     10:34:56.789+00
-    05:34:56.789-05
+    19:34:56.789+09
     05:00:00+00
     05:34:56.789-05
     08:01:00+00

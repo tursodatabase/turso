@@ -328,6 +328,9 @@ for _name in ["float8_regr_accum", "float8_regr_combine", "float8_regr_sxx", "fl
 # array_agg of arrays accepts only arrays of one length, so its ordinary rows have that.
 ARGUMENTS["array_agg(integer[])"] = {0: ["{1,2,3}", "{4,5,6}"]}
 ARGUMENTS["array_agg(text[])"] = {0: ["{a,b,c}", "{d,e,f}"]}
+# A time with time zone has no date, so timezone() uses the UTC offset of the
+# zone on the day of the call. Tokyo has no daylight saving time.
+ARGUMENTS["timezone(text, time with time zone)"] = {0: ["UTC", "Asia/Tokyo", "+05", "EST"]}
 # The ordinary text values are not elements of the ordinary text[] values, so the functions
 # that search an array get an element that is in it.
 for _name in ["array_position(text[], text)", "array_position(text[], text, integer)",
