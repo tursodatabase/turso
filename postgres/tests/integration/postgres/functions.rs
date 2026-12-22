@@ -1,4 +1,5 @@
 use super::descriptions::integrity_check;
+use super::index_use::seeks_index;
 use crate::common::{output_texts, TempDatabase};
 use turso_core::{Numeric, StepResult, Value};
 use turso_pg::PgConnection;
@@ -1008,37 +1009,60 @@ fn test_pg_jsonb_delete_with_parameters(db: TempDatabase) {
 }
 
 /// The PostgreSQL dialect chooses the function of `-` each time a statement
-/// is translated. An index on jsonb is refused with 0A000 (no jsonb_ops order), so the
-/// statements run without it, also after a reopen.
+/// is translated. The index stores `data - 'a'` as text, so each statement that
+/// writes or reads the index chooses the function again, also after a reopen.
 #[turso_macros::test]
 fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
         .unwrap();
-    let error = conn
-        .execute("CREATE INDEX items_rest ON items ((data - 'a'))")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "0A000", "{error}");
     conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '{"a":3,"c":4}')"#)
         .unwrap();
+    conn.execute("CREATE INDEX items_rest ON items ((data - 'a'))")
+        .unwrap();
+    // jsonb sorts {"z": 1} before {"c": 4, "d": 5}, because it has fewer keys. Text does not.
+    conn.execute(
+        r#"INSERT INTO items VALUES (3, '{"a":1,"b":10}'), (4, NULL), (5, '{"a":1,"z":1}')"#,
+    )
+    .unwrap();
     conn.execute(r#"UPDATE items SET data = '{"a":3,"c":4,"d":5}' WHERE id = 2"#)
         .unwrap();
     conn.execute("DELETE FROM items WHERE id = 1").unwrap();
-    assert_eq!(integrity_check(&conn), ["ok"]);
+
+    let check = |conn: &PgConnection| {
+        assert_eq!(
+            query_integer(conn, "SELECT id FROM items ORDER BY data - 'a'"),
+            [3, 5, 2, 4]
+        );
+        for (sql, expected) in [
+            (
+                r#"SELECT id FROM items WHERE data - 'a' = '{"c":4,"d":5}'"#,
+                vec![Value::from_i64(2)],
+            ),
+            (
+                r#"SELECT id FROM items WHERE data - 'a' > '{"b":11}'"#,
+                vec![Value::from_i64(5), Value::from_i64(2)],
+            ),
+        ] {
+            assert_eq!(
+                seeks_index(conn, sql, "items_rest"),
+                (true, expected),
+                "{sql}"
+            );
+        }
+        assert_eq!(integrity_check(conn), ["ok"]);
+    };
+    check(&conn);
     drop(conn);
 
     let db = db.reopen();
     let conn = db.connect_postgres();
+    check(&conn);
+    conn.execute(r#"INSERT INTO items VALUES (6, '{"b":9}')"#)
+        .unwrap();
     assert_eq!(
-        query_integer(
-            &conn,
-            r#"SELECT id FROM items WHERE data - 'a' = '{"c":4,"d":5}'"#
-        ),
-        vec![2]
-    );
-    assert_eq!(
-        query_text(&conn, "SELECT (data - 'c')::text FROM items"),
-        vec![r#"{"a": 3, "d": 5}"#.to_string()]
+        query_integer(&conn, "SELECT id FROM items ORDER BY data - 'a'"),
+        [6, 3, 5, 2, 4]
     );
     assert_eq!(integrity_check(&conn), ["ok"]);
 }

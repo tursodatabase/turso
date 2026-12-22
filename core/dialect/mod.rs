@@ -359,6 +359,15 @@ pub trait Dialect: Send + Sync + 'static {
     /// empty.
     fn apply_schema_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
 
+    /// The part of the dialect's state of `schema` that [`Dialect::apply_schema_state_rows`]
+    /// gives: what an MVCC log replay knows. CREATE INDEX uses it to refuse a key that the
+    /// replay could not sort. None for SQLite.
+    // FIXME(pg-schema-load): goes away when a load has the whole state before the replay.
+    fn schema_state_of_state_tables(
+        &self,
+        schema: &Schema,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>>;
+
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
 
     /// Whether core registers its built-in table-valued function modules, such as

@@ -274,7 +274,11 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
     // which a step of the catalog reads.
     steps.extend(dialect.catalog().load_steps());
     if StoredBindFailure::of_load(dialect.as_ref()).is_none() {
-        steps.push(Box::new(StoredExpressions::new(conn.clone())));
+        let sorted_before = !reads_schema_rows && conn.mvcc_enabled();
+        steps.push(Box::new(StoredExpressions::new(
+            conn.clone(),
+            sorted_before,
+        )));
     }
     steps
 }
@@ -619,22 +623,32 @@ impl LoadStep for ViewsAndIndexes {
 /// its catalog steps ([`crate::dialect::Dialect::binds_names_at_create`]).
 pub(crate) struct StoredExpressions {
     conn: Arc<Connection>,
+    /// Whether a replay of the MVCC log sorted index rows before this step
+    /// ([`Schema::set_expression_key_orders`]).
+    sorted_before: bool,
 }
 
 impl StoredExpressions {
-    pub(crate) fn new(conn: Arc<Connection>) -> Self {
-        Self { conn }
+    pub(crate) fn new(conn: Arc<Connection>, sorted_before: bool) -> Self {
+        Self {
+            conn,
+            sorted_before,
+        }
     }
 }
 
 impl LoadStep for StoredExpressions {
     fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
+        let before = self.sorted_before.then(|| load.schema.clone());
         Schema::try_make_mut(&mut load.schema)?.bind_schema_expressions(
             &self.conn.db.dialect(),
             &self.conn.syms.read(),
             None,
             StoredBindFailure::OfLoad,
         )?;
+        if let Some(before) = before {
+            load.schema.check_same_key_orders(&before)?;
+        }
         Ok(None)
     }
 

@@ -425,7 +425,6 @@ expect {
 }
 
 @setup letters
-@compat-gap "type:mood"
 test index-on-an-expression-of-an-enum-type {
     CREATE INDEX ti ON t ((coalesce(m, 'a')));
     SELECT id FROM t WHERE coalesce(m, 'a') = 'b';
@@ -433,8 +432,6 @@ test index-on-an-expression-of-an-enum-type {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 setup letters {
     CREATE TYPE mood AS ENUM ('a', 'b', 'c');

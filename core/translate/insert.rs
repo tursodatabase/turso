@@ -31,9 +31,10 @@ use crate::{
         expand::CteScope,
         expr::{
             bind_and_rewrite_expr, emit_returning_results, emit_returning_scan_back,
-            emit_typed_constraint_values_output, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, BindScope, NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            emit_typed_constraint_values_output, emit_typed_index_key_output,
+            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
+            NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -3657,13 +3658,7 @@ fn emit_unique_index_check(
             index,
             idx_start_reg..idx_start_reg + num_cols,
         );
-        emit_typed_constraint_values_output(
-            program,
-            resolver,
-            ctx.table,
-            &mut constraint_info,
-            &[],
-        )?;
+        emit_typed_index_key_output(program, resolver, ctx.table, index, &mut constraint_info)?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(constraint_info)),

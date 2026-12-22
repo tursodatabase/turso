@@ -227,29 +227,19 @@ fn foreign_key_of_an_array_and_a_scalar_names_the_types_in_the_detail() {
 #[test]
 fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it() {
     let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE plain (id int, c text[] COLLATE \"en_US\", o oidvector, n numeric)")
+        .unwrap();
     conn.execute(
-        "CREATE TABLE plain (id int, a text[], z timetz, m money, b bit(3), v varbit(5), \
-         l pg_lsn, m8 macaddr8, o oidvector)",
+        "CREATE FUNCTION twice(numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2'",
     )
     .unwrap();
     for sql in [
-        "CREATE TABLE t_pk2 (id int, a text[], PRIMARY KEY (id, a))",
-        "CREATE TABLE t_z (z timetz PRIMARY KEY)",
-        "CREATE TABLE t_m (m money UNIQUE)",
-        "CREATE TABLE t_b (b bit(3) UNIQUE)",
-        "CREATE TABLE t_v (v varbit(5) UNIQUE)",
-        "CREATE TABLE t_l (l pg_lsn PRIMARY KEY)",
-        "CREATE TABLE t_m8 (m8 macaddr8 PRIMARY KEY)",
+        "CREATE TABLE t_pk2 (id int, c text[] COLLATE \"en_US\", PRIMARY KEY (id, c))",
         "CREATE TABLE t_o (o oidvector UNIQUE)",
-        "CREATE UNIQUE INDEX plain_a ON plain (id, a)",
-        "CREATE INDEX plain_z ON plain (id, z)",
-        "CREATE INDEX plain_m ON plain (m)",
-        "CREATE INDEX plain_b ON plain (b)",
-        "CREATE INDEX plain_v ON plain (v)",
-        "CREATE INDEX plain_l ON plain (l)",
-        "CREATE INDEX plain_m8 ON plain (m8)",
+        "CREATE UNIQUE INDEX plain_c ON plain (id, c)",
         "CREATE INDEX plain_o ON plain (o)",
-        "ALTER TABLE plain ADD UNIQUE (id, a)",
+        "CREATE INDEX plain_n ON plain (twice(n))",
+        "ALTER TABLE plain ADD UNIQUE (id, c)",
     ] {
         let e = exec_err(&conn, sql);
         assert_eq!(e.sqlstate, "0A000", "{sql}");
@@ -264,8 +254,32 @@ fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it(
         )
         .unwrap();
     assert!(stmt.run_collect_rows().unwrap().is_empty());
-    conn.execute("INSERT INTO plain (id, a) VALUES (1, '{a,b}')")
+    conn.execute("INSERT INTO plain (id, c, n) VALUES (1, '{a,b}', 1)")
         .unwrap();
+}
+
+/// The DETAIL shows the value of an expression key as its type writes it.
+#[test]
+fn constraint_details_show_the_value_of_an_expression_key() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (n numeric, d date)",
+        "CREATE UNIQUE INDEX t_n ON t ((n * 2))",
+        "CREATE UNIQUE INDEX t_d ON t ((d + 1), n)",
+        "INSERT INTO t VALUES (1.0, '2024-01-01')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "INSERT INTO t VALUES (1.00, NULL)");
+    let detail = constraint_violation(&e).detail.clone().unwrap();
+    assert!(detail.ends_with("=(2.00) already exists."), "{detail}");
+    conn.execute("DROP INDEX t_n").unwrap();
+    let e = exec_err(&conn, "INSERT INTO t VALUES (1.0, '2024-01-01')");
+    let detail = constraint_violation(&e).detail.clone().unwrap();
+    assert!(
+        detail.ends_with("=(2024-01-02, 1.0) already exists."),
+        "{detail}"
+    );
 }
 
 #[test]

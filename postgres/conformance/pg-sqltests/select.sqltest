@@ -2645,7 +2645,6 @@ expect {
     0
 }
 
-@compat-gap "type:timetz"
 test where-in-on-indexed-columns-returns-a-row-once-for-two-spellings-of-its-value {
     CREATE TABLE in_spellings(id int, t time, tz timetz, ts timestamp, u uuid, b boolean);
     INSERT INTO in_spellings VALUES
@@ -2673,10 +2672,6 @@ expect {
     1
     1
     2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a key that the engine cannot compare as the dialect does
 }
 
 @compat-gap "syntax:RANGE offset over numeric"

@@ -41,7 +41,7 @@ use crate::{
         expression_index::single_table_column_usage,
         fkeys::{emit_fk_restrict_halt, fk_constraint_info},
         foreign_key_check::emit_check_of_child,
-        index::{check_index_key_column_type, check_typed_index_key},
+        index::{check_index_key_column_type, expression_key_order},
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
@@ -2608,8 +2608,6 @@ fn reject_change_of_indexed_column_order(
                     }
                 }
             } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
-                // Only a key that sorts by its stored value is accepted, so the order does not
-                // change.
                 let mut key = key.clone();
                 bind_self_reference(
                     &mut key,
@@ -2619,8 +2617,8 @@ fn reject_change_of_indexed_column_order(
                     SelfReference::IndexExpression,
                     resolver,
                 )?;
-                check_typed_index_key(index_column, Some(&key), rewritten_table, resolver)?;
-                false
+                expression_key_order(&key, rewritten_table, resolver)?
+                    .is_some_and(|order| order != index_column.collation)
             } else {
                 false
             };

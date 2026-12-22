@@ -128,6 +128,19 @@ fn check_passive_checkpoint_then_reopen(statements: &[&str], expected: &str) {
     assert_eq!(integrity_check(&conn), ["ok"], "{statements:?}");
 }
 
+/// The checkpoint knows the order of a key that is an expression.
+#[test]
+fn passive_checkpoint_orders_an_index_on_an_expression() {
+    check_passive_checkpoint_then_reopen(
+        &[
+            "CREATE TABLE t (m numeric)",
+            "CREATE INDEX t_m ON t ((m * 2))",
+            "INSERT INTO t VALUES (10), (9), (-1), (100)",
+        ],
+        "-1 ; 9 ; 10 ; 100",
+    );
+}
+
 /// GRANT ON SCHEMA public stores a row for the built-in schema `public`.
 #[test]
 fn passive_checkpoint_reads_an_enum_of_public_after_grant_on_public() {

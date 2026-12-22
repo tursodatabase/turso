@@ -59,6 +59,32 @@ impl SchemaState {
         &self.typer
     }
 
+    /// The schemas and types of this state: what the rows of [`RECOVERED_TABLES`] give.
+    pub(crate) fn of_recovered_tables(&self) -> SchemaState {
+        let mut state = SchemaState {
+            types: self.types.clone(),
+            namespaces: self.namespaces.clone(),
+            ..SchemaState::empty()
+        };
+        state.make_typer_of_namespaces();
+        state
+    }
+
+    fn empty() -> SchemaState {
+        SchemaState {
+            classes: Arc::default(),
+            defaults: Arc::default(),
+            constraints: Arc::default(),
+            roles: Arc::default(),
+            functions: Arc::default(),
+            namespace_acls: Arc::default(),
+            types: Arc::default(),
+            depends: Arc::default(),
+            namespaces: Arc::default(),
+            typer: Arc::new(PgTyper::new(PgCatalog::default())),
+        }
+    }
+
     /// Rebuilds the typer from `namespaces` and the rows of this state.
     fn make_typer<'a>(&mut self, namespaces: impl Iterator<Item = (NamespaceId, &'a str)>) {
         self.namespaces = namespaces
@@ -292,18 +318,7 @@ pub(crate) fn apply_recovered_rows(
     let mut state = match schema_state(schema) {
         Some(state) => state.clone(),
         None => {
-            let mut state = SchemaState {
-                classes: Arc::default(),
-                defaults: Arc::default(),
-                constraints: Arc::default(),
-                roles: Arc::default(),
-                functions: Arc::default(),
-                namespace_acls: Arc::default(),
-                types: Arc::default(),
-                depends: Arc::default(),
-                namespaces: Arc::default(),
-                typer: Arc::new(PgTyper::new(PgCatalog::default())),
-            };
+            let mut state = SchemaState::empty();
             state.make_typer(PostgresDialect.default_namespaces().iter().copied());
             state
         }

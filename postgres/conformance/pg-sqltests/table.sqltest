@@ -335,7 +335,6 @@ test table-check-of-a-text-value {
 @sqlstate 42804
 expect error {argument of CHECK must be type boolean, not type text}
 
-@compat-gap "syntax:index-key-order"
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));
@@ -345,10 +344,6 @@ test table-delete-row-with-numeric-expression-index {
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a key that the engine cannot compare as the dialect does
 }
 
 test table-expression-index-with-qualified-column {

@@ -538,14 +538,16 @@ pub(crate) fn comparison_cannot_fail(
     match compare.0 {
         // These compute a number from the two values and raise no error.
         NUMERIC_CMP | BTFLOAT4CMP | BTFLOAT8CMP | INTERVAL_CMP | NETWORK_CMP => true,
-        BTINT2CMP | BTINT4CMP | BTINT8CMP | BTOIDCMP | BTCHARCMP => true,
+        BTINT2CMP | BTINT4CMP | BTINT8CMP | BTOIDCMP | BTCHARCMP | BTBOOLCMP => true,
+        DATE_CMP | TIME_CMP | TIMETZ_CMP | TIMESTAMP_CMP | TIMESTAMPTZ_CMP => true,
+        BYTEACMP | UUID_CMP | CASH_CMP | BITCMP | VARBITCMP | PG_LSN_CMP => true,
         // Odd-oid labels read the catalog and can fail, but ADD VALUE refuses an odd oid while an
         // index has the type (check_no_index_key_of_enum), so an index key never hits that path.
         ENUM_CMP => true,
-        MACADDR_CMP => true,
+        MACADDR_CMP | MACADDR8_CMP => true,
         // With no collation the comparison fails. The port has only the C order, and fails for
         // any other collation.
-        BPCHARCMP => {
+        BTTEXTCMP | BTNAMECMP | BPCHARCMP => {
             collation != ast::CollationId::NONE
                 && matches!(
                     crate::functions::pg_locale::pg_newlocale_from_collation(collation.0),
@@ -617,7 +619,13 @@ mod comparison_functions {
     pub(super) const BTINT42CMP: Oid = 2191;
     pub(super) const BTINT28CMP: Oid = 2192;
     pub(super) const BTINT82CMP: Oid = 2193;
+    pub(super) const CASH_CMP: Oid = 377;
     pub(super) const BTARRAYCMP: Oid = 382;
+    pub(super) const TIMETZ_CMP: Oid = 1358;
+    pub(super) const BITCMP: Oid = 1596;
+    pub(super) const VARBITCMP: Oid = 1672;
+    pub(super) const PG_LSN_CMP: Oid = 3251;
+    pub(super) const MACADDR8_CMP: Oid = 4119;
     pub(super) const JSONB_CMP: Oid = 4044;
 }
 

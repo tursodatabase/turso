@@ -28,10 +28,9 @@ use crate::{
         eqp::eqp_detail_for_table_op,
         expr::{
             emit_dml_partial_index_where, emit_returning_results, emit_returning_scan_back,
-            emit_table_column, emit_typed_constraint_values_output,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, NoConstantOptReason,
-            ReturningBufferCtx, WalkControl,
+            emit_table_column, emit_typed_index_key_output, restore_returning_row_image_in_cache,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
@@ -2794,7 +2793,7 @@ fn emit_unique_conflict_halt(
         index,
         idx_start_reg..idx_start_reg + num_cols,
     );
-    emit_typed_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
+    emit_typed_index_key_output(program, resolver, btree_table, index, &mut constraint_info)?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(constraint_info)),

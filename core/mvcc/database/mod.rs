@@ -10696,6 +10696,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // Recovery is part of an open, and the open's load steps run after it.
             crate::schema::StoredBindFailure::of_load(connection.dialect().as_ref()),
         )?;
+        if crate::schema::StoredBindFailure::of_load(dialect.as_ref()).is_none() {
+            fresh.set_expression_key_orders(&dialect, &syms)?;
+        }
 
         Ok(Arc::new(fresh))
     }

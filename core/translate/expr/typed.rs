@@ -1130,12 +1130,48 @@ pub(crate) fn emit_typed_constraint_values_output(
     } else {
         either::Either::Right(info.column_names.iter().map(ast::Name::as_str))
     };
-    for (i, name) in names.enumerate() {
-        let Some((_, column)) = table.get_column(name) else {
-            continue;
-        };
-        // SQLite tables have no dialect types. Their values are shown as stored.
-        let Some(ty) = column.value_type() else {
+    // SQLite tables have no dialect types. Their values are shown as stored.
+    let types: Vec<Option<ast::ValueType>> = names
+        .map(|name| table.get_column(name)?.1.value_type())
+        .collect();
+    emit_values_output(program, resolver, info, &types)
+}
+
+/// [emit_typed_constraint_values_output] for a key of the unique index `index` of `table`.
+/// The key can have expressions.
+pub(crate) fn emit_typed_index_key_output(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &BTreeTable,
+    index: &crate::schema::Index,
+    info: &mut ConstraintInfo,
+) -> Result<()> {
+    if !resolver.catalog.dialect.constraint_errors_show_values() {
+        return Ok(());
+    }
+    let context = ExprContext::over_schema_table(table, resolver);
+    let types = index
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| match index.bound_key_expr(i) {
+            Some(expr) => context.dialect_type(expr),
+            None => Ok(table.columns()[column.pos_in_table].value_type()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    emit_values_output(program, resolver, info, &types)
+}
+
+/// Replaces each value of `info` with the text that the output function of its type gives.
+/// `types` has the type of each value, and None for a value that is shown as stored.
+fn emit_values_output(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    info: &mut ConstraintInfo,
+    types: &[Option<ast::ValueType>],
+) -> Result<()> {
+    for (i, ty) in types.iter().enumerate() {
+        let Some(ty) = ty else {
             continue;
         };
         let (output, text) = resolver.catalog.typer().output_function(ty.ty.id);
