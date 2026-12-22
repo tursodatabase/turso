@@ -102,8 +102,31 @@ impl ViewColumnSchema {
     }
 
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`,
-    /// or of a CTE `c(x, y)`.
+    /// or of a CTE `c(x, y)`. As in SQLite, the view then has the columns of
+    /// the list. When the body has another number of columns, as after a
+    /// table that it reads is made again with other columns, the columns of
+    /// the list have no type, as in SQLite's sqlite3ViewGetColumnNames.
     pub(crate) fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
+        if !names.is_empty() && names.len() != self.columns.len() {
+            let (ty, _) = type_from_name("");
+            self.columns = names
+                .iter()
+                .map(|name| ViewColumn {
+                    table_index: usize::MAX,
+                    column: Column::new(
+                        name.col_name.as_str().to_string(),
+                        String::new(),
+                        None,
+                        None,
+                        ty,
+                        None,
+                        ColDef::default(),
+                    ),
+                    named_by_source: false,
+                })
+                .collect();
+            return;
+        }
         for (view_column, name) in self.columns.iter_mut().zip(names) {
             // as_str: Display would render the quoted form, embedding literal
             // quote characters in the name

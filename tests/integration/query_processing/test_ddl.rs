@@ -993,3 +993,46 @@ fn view_that_cannot_be_read_does_not_stop_the_open_of_a_sqlite_file() {
         conn.execute(format!("DROP VIEW {view}")).unwrap();
     }
 }
+
+/// As in SQLite, a view with a column list has the columns of the list, also
+/// when its body gives another number of columns, as after a table that the
+/// view reads gets more or fewer columns. Then the columns of the list have
+/// no type. Before, the view lost names of the list or got columns of the
+/// body that are not in the list.
+#[test]
+fn view_with_a_column_list_has_the_columns_of_the_list_at_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_with_a_column_list.db");
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        for sql in [
+            "CREATE TABLE t(a INTEGER)",
+            "CREATE VIEW more(x) AS SELECT * FROM t",
+            "CREATE TABLE u(a INTEGER, b TEXT)",
+            "CREATE VIEW fewer(x, y) AS SELECT * FROM u",
+            "CREATE TABLE s(a INTEGER)",
+            "CREATE VIEW kept(x) AS SELECT * FROM s",
+            "ALTER TABLE t ADD COLUMN b TEXT",
+            "DROP TABLE u",
+            "CREATE TABLE u(a INTEGER)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let columns = |view: &str| -> Vec<(String, String)> {
+        conn.exec_rows(&format!(
+            "SELECT name, type FROM pragma_table_info('{view}')"
+        ))
+    };
+    assert_eq!(columns("more"), vec![("x".into(), "".into())]);
+    assert_eq!(
+        columns("fewer"),
+        vec![("x".into(), "".into()), ("y".into(), "".into())]
+    );
+    assert_eq!(columns("kept"), vec![("x".into(), "INTEGER".into())]);
+}
