@@ -879,6 +879,7 @@ pub enum SubqueryType {
     Array { result_reg: usize },
     /// IN subquery; result is stored in an ephemeral index.
     /// Example: `x <NOT> IN (SELECT ...)`
+    /// A typed `x op ANY (subquery)` is an IN whose tests use `op`.
     In {
         cursor_id: usize,
         /// Affinity string used by the IN operator probe and ephemeral materialization.
@@ -891,6 +892,9 @@ pub enum SubqueryType {
         /// a search of the ephemeral index cannot run the operator. No other index is searched
         /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
         scan: bool,
+        /// True when a stored row matches if its tests are false. `x op ALL (subquery)` is a
+        /// NOT IN of this kind: it is false when the test of a row is false.
+        match_false: bool,
     },
 }
 
