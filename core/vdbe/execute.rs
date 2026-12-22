@@ -5790,7 +5790,7 @@ pub(super) fn op_real(
     let value = Double::non_nan(*value).unwrap_or_else(|| {
         // Only a dialect whose floats have NaN can have a NaN constant.
         turso_assert!(
-            connection.dialect_ref().nan_is_a_value(),
+            connection.dialect_ref().facts().values.nan_is_a_value,
             "f64 passed to op_real should be a valid Double"
         );
         Double::new(*value)

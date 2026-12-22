@@ -394,14 +394,6 @@ impl Dialect for SqliteDialect {
         [Set, Returning, Where]
     }
 
-    fn evaluates_failing_constants_when_reached(&self) -> bool {
-        true
-    }
-
-    fn nan_is_a_value(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }

@@ -13,6 +13,7 @@ use crate::translate::planner::ROWID_STRS;
 pub struct DialectFacts {
     pub names: NameFacts,
     pub queries: QueryFacts,
+    pub values: ValueFacts,
 }
 
 /// How the names in a statement find what they name.
@@ -76,6 +77,20 @@ pub struct QueryFacts {
     pub rejects_scalar_subquery_with_several_rows: bool,
 }
 
+/// What values exist, and when they are computed.
+#[derive(Debug, Clone, Copy)]
+pub struct ValueFacts {
+    /// Whether a REAL can be NaN. Example: `SELECT 'NaN'::float8` returns NaN in PostgreSQL. In
+    /// SQLite a result that is not a number is NULL, such as `9e999 - 9e999`. If false, no NaN
+    /// is written to a record, and a NaN in a record is read as NULL.
+    pub nan_is_a_value: bool,
+
+    /// Whether a constant expression that can fail is computed only when the statement reaches
+    /// it. Example: `SELECT abs(-9223372036854775808) FROM t` returns no rows in SQLite when `t`
+    /// is empty. PostgreSQL computes constants when it plans the statement, and fails.
+    pub evaluates_failing_constants_when_reached: bool,
+}
+
 /// The answers of SQLite.
 pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
@@ -91,5 +106,9 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
         rejects_scalar_subquery_with_several_rows: false,
+    },
+    values: ValueFacts {
+        nan_is_a_value: false,
+        evaluates_failing_constants_when_reached: true,
     },
 };

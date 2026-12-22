@@ -1652,8 +1652,15 @@ impl Dialect for DialectThatKeepsNan {
         "nan-test"
     }
 
-    fn nan_is_a_value(&self) -> bool {
-        true
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            values: ValueFacts {
+                nan_is_a_value: true,
+                ..SQLITE_FACTS.values
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 }
 
@@ -2798,6 +2805,11 @@ mod typing {
                     limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
                     ..SQLITE_FACTS.queries
                 },
+                values: ValueFacts {
+                    // The dialect's float type has NaN.
+                    nan_is_a_value: true,
+                    ..SQLITE_FACTS.values
+                },
             };
             &FACTS
         }
@@ -2811,11 +2823,6 @@ mod typing {
             _schema: Option<&'a turso_core::schema::Schema>,
         ) -> Option<&'a dyn DialectTyper> {
             Some(&self.typer)
-        }
-
-        // The dialect's float type has NaN.
-        fn nan_is_a_value(&self) -> bool {
-            true
         }
 
         // The typer converts a DEFAULT to the type of its column.

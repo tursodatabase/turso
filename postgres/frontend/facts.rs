@@ -1,7 +1,7 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
 use turso_core::dialect::{
-    CompoundOrderByTerms, DialectFacts, LimitOffsetEvaluation, NameFacts, QueryFacts,
+    CompoundOrderByTerms, DialectFacts, LimitOffsetEvaluation, NameFacts, QueryFacts, ValueFacts,
 };
 
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
@@ -20,5 +20,9 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         having_or_sort_aggregate_makes_query_grouped: true,
         limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
         rejects_scalar_subquery_with_several_rows: true,
+    },
+    values: ValueFacts {
+        nan_is_a_value: true,
+        evaluates_failing_constants_when_reached: false,
     },
 };

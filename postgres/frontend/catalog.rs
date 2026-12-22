@@ -734,10 +734,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn evaluates_failing_constants_when_reached(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         true
     }
@@ -757,10 +753,6 @@ impl Dialect for PostgresDialect {
 
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
         ForeignKeyColumnCountCheck::AfterTargetLookup
-    }
-
-    fn nan_is_a_value(&self) -> bool {
-        true
     }
 
     fn converts_values_before_not_null(&self) -> bool {

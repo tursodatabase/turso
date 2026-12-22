@@ -42,7 +42,7 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
-pub use facts::{DialectFacts, NameFacts, QueryFacts, SQLITE_FACTS};
+pub use facts::{DialectFacts, NameFacts, QueryFacts, ValueFacts, SQLITE_FACTS};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
@@ -724,22 +724,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// parameter types it, and which error comes first. Example: for
     /// `UPDATE t SET a = nope1 WHERE nope2`, SQLite reports `nope1` and PostgreSQL `nope2`.
     fn update_clause_order(&self) -> [UpdateClause; 3];
-
-    /// Whether a constant expression that can raise an error, such as
-    /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
-    ///
-    /// SQLite evaluates it the first time it is reached, so
-    /// `SELECT abs(-9223372036854775808) FROM t` returns no rows when t is empty.
-    /// PostgreSQL evaluates constants when it plans the statement and raises the error.
-    fn evaluates_failing_constants_when_reached(&self) -> bool;
-
-    /// Whether a REAL can be NaN.
-    ///
-    /// SQLite cannot: a result that is not a number is NULL, and the bits of a
-    /// NaN in a database file are read as NULL. So the SQLite dialect never
-    /// writes a NaN to a record, and reads one from a record as NULL.
-    /// PostgreSQL's float4 and float8 have NaN as a value.
-    fn nan_is_a_value(&self) -> bool;
 
     /// Whether constraint errors report the values that broke the constraint.
     ///
