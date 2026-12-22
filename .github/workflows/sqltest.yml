@@ -54,6 +54,9 @@ jobs:
     name: Check .sqltest syntax
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
+    env:
+      # The runner only parses the test files.
+      SQLTEST_RUNNER_DEBUG: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: "./.github/shared/shared-rust-cache"
