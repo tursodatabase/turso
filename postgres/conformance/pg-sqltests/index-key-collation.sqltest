@@ -125,6 +125,27 @@ expect error {
     collations are not supported by type integer
 }
 
+# DefineIndex runs with only pg_catalog on the search path, so the type has its schema.
+test collate-on-a-key-of-a-domain {
+    CREATE DOMAIN di AS int;
+    CREATE TABLE t(n di);
+    CREATE INDEX a ON t(n COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type public.di
+}
+
+test collate-on-an-expression-key-of-a-domain {
+    CREATE DOMAIN di AS int;
+    CREATE TABLE t(n int);
+    CREATE INDEX a ON t((n::di) COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type public.di
+}
+
 test collate-that-does-not-exist {
     CREATE TABLE t(s text);
     CREATE INDEX a ON t(s COLLATE "nosuch");

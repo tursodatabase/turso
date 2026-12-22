@@ -242,7 +242,11 @@ pub(super) fn translate_create_index(
             Expr::Literal(ast::Literal::String(name)) => {
                 Expr::Id(ast::Name::exact(crate::util::dequote(name)))
             }
-            _ => term.expr.as_ref().clone(),
+            // The key's own COLLATE is no part of the expression, as in PostgreSQL's IndexElem.
+            _ => match term.expr.as_ref() {
+                Expr::Collate(key, _) => key.as_ref().clone(),
+                key => key.clone(),
+            },
         };
         bind_self_reference(
             &mut expr,
@@ -421,7 +425,7 @@ pub(super) fn translate_create_index(
 }
 
 /// Fails when the expression key `key` of an index on `table` does not sort by its stored value
-/// in the typed dialect. `bound` is the bound key expression.
+/// in the typed dialect. `bound` is the bound key expression, without the key's COLLATE.
 // FIXME(pg-opfamily): an expression key is in stored-value order. PostgreSQL orders it with
 // its type's default btree comparison function. The index would need to keep the type.
 pub(crate) fn check_typed_index_key(
@@ -440,11 +444,15 @@ pub(crate) fn check_typed_index_key(
     };
     let context = crate::translate::expr_context::ExprContext::over_schema_table(table, resolver);
     // An untyped key sorts by its stored value.
-    let Some(ty) = context.dialect_type(bound)? else {
+    let Some(mut ty) = context.dialect_type(bound)? else {
         return Ok(());
     };
+    let typer = resolver.catalog.typer();
+    if let Some(collation) = key.explicit_collation() {
+        ty = typer.type_with_collation(ty, collation)?;
+    }
     crate::translate::collate::engine_order_collation(
-        resolver.catalog.typer(),
+        typer,
         ty,
         crate::dialect::KeyRequirement::Order,
     )?;
