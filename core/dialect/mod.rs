@@ -798,10 +798,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `a`.
     fn fires_triggers_in_name_order(&self) -> bool;
 
-    /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
-    /// constraint that names the dropped column.
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey;
-
     /// Whether a statement converts the new values of a row to the types of
     /// their columns before it checks NOT NULL.
     ///
@@ -938,17 +934,6 @@ pub enum ForeignKeyComparison {
     /// Cast the child value to `to` (schema-qualified, no type modifiers) before the
     /// compare. A child row search then cannot use an index on the child key.
     CastChildToType { to: ast::Type },
-}
-
-/// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
-/// constraint that names the dropped column. A `REFERENCES` clause in the
-/// definition of the column always goes away with the column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropColumnInTableForeignKey {
-    /// The statement fails, as in SQLite.
-    Refuse,
-    /// The constraint goes away with the column, as in PostgreSQL.
-    DropConstraint,
 }
 
 /// When CREATE TABLE refuses a foreign key that has a different number of

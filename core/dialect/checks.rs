@@ -178,6 +178,12 @@ pub trait DialectChecks {
         column_index: usize,
     ) -> Result<()>;
 
+    /// Called when `ALTER TABLE table DROP COLUMN column` drops a column that a
+    /// `FOREIGN KEY (...)` table constraint of the same table names.
+    ///
+    /// SQLite fails. PostgreSQL accepts it, and core drops the constraint with the column.
+    fn check_drop_of_foreign_key_column(&self, table: &str, column: &str) -> Result<()>;
+
     /// Checks the ORDER BY of a SELECT DISTINCT.
     /// - `terms_are_result_columns`: whether each ORDER BY term is a result column.
     ///

@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, StoredNames, TableChange, TempTriggerOfRenamedTable,
+    DropColumn, NewOwner, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames,
+    TableChange, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -690,28 +690,20 @@ pub(super) fn translate_alter_table(
             // A REFERENCES clause of the dropped column goes away with the
             // column. A FOREIGN KEY table constraint on it refuses the drop or
             // goes away too, as the dialect says.
-            match resolver.catalog.dialect.drop_column_in_table_foreign_key() {
-                DropColumnInTableForeignKey::Refuse => {
-                    if let Some(child) = btree
-                        .foreign_keys
-                        .iter()
-                        .filter(|fk| fk.placement == ConstraintPlacement::Table)
-                        .find_map(|fk| {
-                            fk.child_columns.iter().find(|c| {
-                                crate::schema::ident::same(
-                                    resolver.schema().ident_rules(),
-                                    c,
-                                    column_name,
-                                )
-                            })
-                        })
-                    {
-                        return Err(LimboError::UndefinedColumn(format!(
-                            "error in table {table_name} after drop column: unknown column \"{child}\" in foreign key definition"
-                        )));
-                    }
-                }
-                DropColumnInTableForeignKey::DropConstraint => {}
+            let foreign_key_column = btree
+                .foreign_keys
+                .iter()
+                .filter(|fk| fk.placement == ConstraintPlacement::Table)
+                .flat_map(|fk| &fk.child_columns)
+                .find(|c| {
+                    crate::schema::ident::same(resolver.schema().ident_rules(), c, column_name)
+                });
+            if let Some(column) = foreign_key_column {
+                resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_drop_of_foreign_key_column(table_name, column)?;
             }
             btree.drop_foreign_keys_of_column(column_name);
 

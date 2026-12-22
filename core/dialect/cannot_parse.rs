@@ -8,9 +8,8 @@ use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
-    Dependent, Dialect, DialectChecks, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
-    ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, Visibility,
+    Dependent, Dialect, DialectChecks, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
+    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -426,10 +425,6 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::Refuse
-    }
-
     fn converts_values_before_not_null(&self) -> bool {
         false
     }
@@ -535,6 +530,10 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
         Ok(())
     }
 

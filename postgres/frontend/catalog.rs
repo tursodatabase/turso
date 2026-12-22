@@ -16,9 +16,9 @@ use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
-        ClauseKind, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
-        ForeignKeyColumnCountCheck, ForeignKeyOrder, ResultAliases, ScalarFuncContext, StoredNames,
-        StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+        ResultAliases, ScalarFuncContext, StoredNames, StoredRewrite, TableChange, Visibility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
@@ -791,11 +791,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    /// CREATE TABLE AS gives each column its result column's type, as PostgreSQL does.
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::DropConstraint
-    }
-
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
         ForeignKeyColumnCountCheck::AfterTargetLookup
     }
@@ -948,6 +943,10 @@ impl DialectChecks for PostgresDialect {
         Err(turso_core::LimboError::NotSupported(
             "reading a sequence as a relation is not supported".to_string(),
         ))
+    }
+
+    fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
+        Ok(())
     }
 
     fn check_distinct_order_by(
