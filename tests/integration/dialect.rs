@@ -5778,14 +5778,22 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
             "SELECT c_of((SELECT 1))",
             "that reads an argument with an aggregate call or a subquery in a subquery of its body",
         ),
-        (
-            "CREATE TABLE d (x INTEGER, y TEXT DEFAULT (c_of(1)))",
-            "whose body has a subquery, in an expression that cannot have a subquery,",
-        ),
     ] {
         let err = conn.prepare(sql).unwrap_err();
         assert!(err.to_string().contains(message), "{sql}: {err}");
     }
+    // CREATE TABLE keeps the call of a DEFAULT, and only a statement that computes the DEFAULT
+    // reads the body.
+    conn.execute("CREATE TABLE d (x INTEGER, y TEXT DEFAULT (c_of(1)))")
+        .unwrap();
+    conn.execute("INSERT INTO d VALUES (1, 'given')").unwrap();
+    let err = conn.prepare("INSERT INTO d (x) VALUES (2)").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("whose body has a subquery, in an expression that cannot have a subquery,"),
+        "{err}"
+    );
+    check("SELECT x, y FROM d", &["1|'given'"]);
     conn.close().unwrap();
 }
 

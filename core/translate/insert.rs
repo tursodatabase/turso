@@ -30,11 +30,10 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_and_rewrite_expr, bind_function_bodies, emit_returning_results,
-            emit_returning_scan_back, emit_typed_constraint_values_output,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
-            NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            bind_and_rewrite_expr, emit_returning_results, emit_returning_scan_back,
+            emit_typed_constraint_values_output, restore_returning_row_image_in_cache,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, BindScope, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -2450,7 +2449,7 @@ pub(super) fn bound_column_default<'a>(
     resolver: &Resolver,
 ) -> Result<Option<Cow<'a, Expr>>> {
     if let Some(default) = column.default_bound.as_deref() {
-        let with_bodies = bind_function_bodies(default, resolver)?;
+        let with_bodies = resolver.typing.bind_function_bodies(default, resolver)?;
         return Ok(Some(with_bodies.map_or(Cow::Borrowed(default), Cow::Owned)));
     }
     if let Some(default) = column.default.as_deref() {

@@ -2557,11 +2557,29 @@ expect @tursopg error {
     function row_number\(\) is not supported
 }
 
-@compat-gap "function:obj_description"
 test obj-description-in-a-column-default {
     CREATE TABLE description_default (x int, y text DEFAULT obj_description(1, 'pg_class'));
 }
 expect {}
+
+test insert-that-does-not-need-a-column-default-with-obj-description {
+    CREATE TABLE description_default (x int, y text DEFAULT obj_description(1, 'pg_class'));
+    INSERT INTO description_default VALUES (1, 'given');
+    SELECT * FROM description_default;
+}
+expect {
+    1|given
+}
+
+@compat-gap "function:obj_description"
+test insert-with-a-column-default-that-calls-obj-description {
+    CREATE TABLE description_default (x int, y text DEFAULT obj_description(1, 'pg_class'));
+    INSERT INTO description_default (x) VALUES (1);
+    SELECT x, y IS NULL FROM description_default;
+}
+expect {
+    1|t
+}
 @sqlstate 0A000
 expect @tursopg error {
     a call of the SQL function obj_description whose body has a subquery, in an expression that cannot have a subquery, is not supported

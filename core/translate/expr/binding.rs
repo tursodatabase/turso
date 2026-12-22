@@ -721,6 +721,7 @@ fn analyze_column_default(
 pub(crate) fn bind_function_bodies(
     default: &Expr,
     resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
 ) -> Result<Option<Expr>> {
     let typer = resolver.catalog.typer();
     let mut calls_sql_function = false;
@@ -748,7 +749,6 @@ pub(crate) fn bind_function_bodies(
         completion: FinishMode::ByCaller,
         ..BindScope::default()
     };
-    let typing = resolver.typing.typer();
     let mut default = default.clone();
     bind_bodies_of_calls(&mut binding, &mut default, &scope, resolver, typing)?;
     // The bodies need collations.
