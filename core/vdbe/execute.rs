@@ -16955,27 +16955,30 @@ pub(super) fn op_drop_column(
                 &normalized_table_name
             )
         );
-        let dependents = views_broken_by_dropped_column(
-            &conn,
-            schema,
-            *db,
-            *namespace,
-            &normalized_table_name,
-            &dropped,
-        );
-        if !dependents.is_empty() {
-            return Err(LimboError::dependent_objects(dropped, dependents));
-        }
-        for (view_name, view) in schema.views(*namespace) {
-            let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
-            let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                LimboError::ParseError(format!(
-                    "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                    column_name, view.sql,
-                ))
-            })?;
-        }
-        Ok(())
+        conn.check_views(|| -> crate::Result<()> {
+            let dependents = views_broken_by_dropped_column(
+                &conn,
+                schema,
+                *db,
+                *namespace,
+                &normalized_table_name,
+                &dropped,
+            );
+            if !dependents.is_empty() {
+                return Err(LimboError::dependent_objects(dropped, dependents));
+            }
+            for (view_name, view) in schema.views(*namespace) {
+                let view_select_sql =
+                    select_from_view_sql(&conn, *db, schema, *namespace, view_name);
+                let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
+                    LimboError::ParseError(format!(
+                        "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
+                        column_name, view.sql,
+                    ))
+                })?;
+            }
+            Ok(())
+        })
     })?;
 
     state.pc += 1;
@@ -17472,17 +17475,19 @@ pub(super) fn op_alter_column(
                 let _column = table
                     .get_column_at(*column_index)
                     .expect("column being ALTERed should be in schema");
-                for (view_name, view) in schema.views(NamespaceId::ROOT) {
-                    let view_select_sql =
-                        select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
-                    let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                        LimboError::ParseError(format!(
+                conn.check_views(|| -> crate::Result<()> {
+                    for (view_name, view) in schema.views(NamespaceId::ROOT) {
+                        let view_select_sql =
+                            select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
+                        let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
+                            LimboError::ParseError(format!(
                             "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
                             old_column_name, view.sql,
                         ))
-                    })?;
-                }
-                Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })
             })?;
         }
     }

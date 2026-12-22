@@ -1036,3 +1036,33 @@ fn view_with_a_column_list_has_the_columns_of_the_list_at_open() {
     );
     assert_eq!(columns("kept"), vec![("x".into(), "INTEGER".into())]);
 }
+
+/// A file that SQLite made can have a view with a column list whose body has
+/// another number of columns, and a view that joins it on a column outside
+/// the list. As in SQLite, the file opens, and only a statement that reads
+/// such a view fails.
+#[test]
+fn view_that_joins_a_view_on_a_column_outside_its_list_does_not_stop_the_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_joins_outside_list.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a, b);
+             CREATE VIEW v(x) AS SELECT * FROM t;
+             CREATE VIEW w AS SELECT * FROM v JOIN t USING (b);",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
+    assert_eq!(rows, vec![(0,)]);
+    let Err(error) = conn.execute("SELECT * FROM v") else {
+        panic!("SELECT * FROM v must fail");
+    };
+    assert_eq!(error.to_string(), "expected 1 columns for 'v' but got 2");
+    assert!(conn.execute("SELECT * FROM w").is_err());
+    conn.execute("DROP VIEW w").unwrap();
+}
