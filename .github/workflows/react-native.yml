@@ -323,52 +323,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-
-      - name: Update npm
-        run: npm install -g npm@11
-
-      - name: Download iOS artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: ios-libs
-          path: bindings/react-native/libs/ios/
-
-      # One artifact per architecture; each holds libs/android/<abi>/ plus the
-      # same two headers, so merging them rebuilds the full libs/android.
-      - name: Download Android artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: android-libs-*
-          merge-multiple: true
-          path: bindings/react-native/libs/android/
-
-      - name: Download TypeScript build
-        uses: actions/download-artifact@v4
-        with:
-          name: typescript-build
-          path: bindings/react-native/lib/
-
-      - name: Install dependencies
-        run: npm install
-        working-directory: ${{ env.working-directory }}
-
-      - name: List package contents
-        run: |
-          echo "=== Package contents ==="
-          ls -la
-          echo "=== libs/ios ==="
-          ls -laR libs/ios/ || echo "No iOS libs"
-          echo "=== libs/android ==="
-          ls -laR libs/android/ || echo "No Android libs"
-          echo "=== lib (TypeScript) ==="
-          ls -laR lib/ || echo "No lib"
-        working-directory: ${{ env.working-directory }}
-
+      - uses: "./.github/shared/prepare-react-native-package"
       - name: Pack
         run: npm pack
         working-directory: ${{ env.working-directory }}
@@ -394,52 +349,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-
-      - name: Update npm
-        run: npm install -g npm@11
-
-      - name: Download iOS artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: ios-libs
-          path: bindings/react-native/libs/ios/
-
-      # One artifact per architecture; each holds libs/android/<abi>/ plus the
-      # same two headers, so merging them rebuilds the full libs/android.
-      - name: Download Android artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: android-libs-*
-          merge-multiple: true
-          path: bindings/react-native/libs/android/
-
-      - name: Download TypeScript build
-        uses: actions/download-artifact@v4
-        with:
-          name: typescript-build
-          path: bindings/react-native/lib/
-
-      - name: Install dependencies
-        run: npm install
-        working-directory: ${{ env.working-directory }}
-
-      - name: List package contents
-        run: |
-          echo "=== Package contents ==="
-          ls -la
-          echo "=== libs/ios ==="
-          ls -laR libs/ios/ || echo "No iOS libs"
-          echo "=== libs/android ==="
-          ls -laR libs/android/ || echo "No Android libs"
-          echo "=== lib (TypeScript) ==="
-          ls -laR lib/ || echo "No lib"
-        working-directory: ${{ env.working-directory }}
-
+      - uses: "./.github/shared/prepare-react-native-package"
       - name: Publish
         run: |
           if git log -1 --pretty=%B | grep "^Turso [0-9]\+\.[0-9]\+\.[0-9]\+$";

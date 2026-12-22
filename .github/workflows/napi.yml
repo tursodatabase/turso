@@ -543,31 +543,7 @@ jobs:
       - build
     steps:
       - uses: actions/checkout@v4
-      - name: Setup node
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-      - name: Update npm
-        run: npm install -g npm@11
-      - name: Download all DB artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: bindings/javascript
-          merge-multiple: true
-          pattern: 'db*'
-      - name: Download all sync artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: bindings/javascript
-          merge-multiple: true
-          pattern: 'sync*'
-      - name: List packages
-        run: ls -R .
-        shell: bash
-      - name: Install dependencies
-        run: yarn install
-      - name: Install dependencies
-        run: yarn tsc-build
+      - uses: "./.github/shared/prepare-npm-packages"
       - name: Pack
         run: |
           npm pack --workspaces
@@ -589,31 +565,7 @@ jobs:
       - test-sync-wasm-binding
     steps:
       - uses: actions/checkout@v4
-      - name: Setup node
-        uses: actions/setup-node@v5
-        with:
-          node-version: 24
-      - name: Update npm
-        run: npm install -g npm@11
-      - name: Download all DB artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: bindings/javascript
-          merge-multiple: true
-          pattern: 'db*'
-      - name: Download all sync artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: bindings/javascript
-          merge-multiple: true
-          pattern: 'sync*'
-      - name: List packages
-        run: ls -R .
-        shell: bash
-      - name: Install dependencies
-        run: yarn install
-      - name: Install dependencies
-        run: yarn tsc-build
+      - uses: "./.github/shared/prepare-npm-packages"
       - name: Publish
         run: |
           if git log -1 --pretty=%B | grep "^Turso [0-9]\+\.[0-9]\+\.[0-9]\+$";
