@@ -1391,11 +1391,11 @@ impl T {
         left: Expr,
         columns: &[&str],
     ) {
-        let expr = unresolved(Unresolved::Quantified {
+        let expr = unresolved(Unresolved::QuantifiedSubLink {
             name: OperatorName::unqualified(name),
             all,
             left,
-            right: row_value_subquery(),
+            subquery: row_value_subquery(),
         });
         self.sublink_case(sql, expr, columns);
     }

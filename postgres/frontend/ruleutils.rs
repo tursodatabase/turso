@@ -358,10 +358,7 @@ fn replace_sublinks(
             }
             Expr::Exists(_) => return Err(unprintable("EXISTS (subquery)")),
             Expr::Unresolved(node) => match &**node {
-                ast::Unresolved::Quantified {
-                    right: Expr::Subquery(_),
-                    ..
-                } => {
+                ast::Unresolved::QuantifiedSubLink { .. } => {
                     return Err(unprintable("a comparison with ANY or ALL of a subquery"));
                 }
                 ast::Unresolved::ArraySubLink(_) => {

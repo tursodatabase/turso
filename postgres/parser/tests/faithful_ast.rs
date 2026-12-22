@@ -335,6 +335,14 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
             right,
         })
     };
+    let sublink = |operator: &str, all: bool, left: Expr, subquery: Expr| {
+        unresolved(Unresolved::QuantifiedSubLink {
+            name: OperatorName::unqualified(operator),
+            all,
+            left,
+            subquery,
+        })
+    };
     assert_eq!(
         expr("a = ANY (b)"),
         quantified("=", false, id("a"), id("b"))
@@ -363,11 +371,11 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
     );
     assert_eq!(
         expr("a > ANY (SELECT b FROM t)"),
-        quantified(">", false, id("a"), subquery("SELECT b FROM t"))
+        sublink(">", false, id("a"), subquery("SELECT b FROM t"))
     );
     assert_eq!(
         expr("a <= ALL (SELECT b FROM t)"),
-        quantified("<=", true, id("a"), subquery("SELECT b FROM t"))
+        sublink("<=", true, id("a"), subquery("SELECT b FROM t"))
     );
     // After parse analysis, `x = ANY (subquery)` and `x IN (subquery)` are the same sublink.
     assert_eq!(
@@ -389,14 +397,14 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
     // A schema on the operator name is kept.
     assert_eq!(
         expr("a OPERATOR(pg_catalog.=) ANY (SELECT b FROM t)"),
-        unresolved(Unresolved::Quantified {
+        unresolved(Unresolved::QuantifiedSubLink {
             name: OperatorName {
                 schema: Some("pg_catalog".to_string()),
                 name: "=".to_string(),
             },
             all: false,
             left: id("a"),
-            right: subquery("SELECT b FROM t"),
+            subquery: subquery("SELECT b FROM t"),
         })
     );
 }

@@ -305,6 +305,56 @@ expect error {
     row comparison operator must yield type boolean, not type integer
 }
 
+setup arrays {
+    CREATE TABLE g (tags text[], nums int[]);
+    INSERT INTO g VALUES ('{a,b}', '{1,2}');
+}
+
+# With a cast around it, the subquery is one value, and that value is the array.
+@setup arrays
+test any-and-all-of-an-array-from-a-subquery-with-a-cast {
+    SELECT 1 = ANY ((SELECT ARRAY[1, 2])::int[]), 1 = SOME ((SELECT ARRAY[1, 2])::int[]),
+        3 > ALL ((SELECT nums FROM g)::int[]), 1 <> ALL ((SELECT nums FROM g)::int[]),
+        'a' = ANY ((SELECT tags FROM g)::text[]), 1 = ANY ((VALUES (ARRAY[1, 2]))::int[]),
+        'ab' LIKE ANY ((SELECT ARRAY['a%'])::text[]);
+}
+expect {
+    t|t|t|f|t|t|t
+}
+
+@setup arrays
+test any-of-an-array-from-a-subquery-reads-text-as-an-element {
+    SELECT '{1,2}' = ANY ((SELECT nums FROM g)::int[]) FROM g;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "{1,2}"
+}
+
+test any-of-a-subquery-with-a-cast-that-is-not-an-array {
+    SELECT 1 < ANY ((SELECT 2)::int);
+}
+@sqlstate 42809
+expect error {
+    op ANY/ALL (array) requires array on right side
+}
+
+# Parentheses alone do not make the subquery one value.
+test any-of-a-subquery-in-more-parentheses {
+    SELECT 1 < ANY (((SELECT 2)));
+}
+expect {
+    t
+}
+
+test any-of-a-subquery-that-returns-an-array {
+    SELECT 1 = ANY ((SELECT ARRAY[1, 2]));
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer = integer[]
+}
+
 # A row compares each field with one column. `= ANY` is IN, and `<> ALL` is
 # NOT IN.
 test row-with-equals-any-and-not-equals-all {
