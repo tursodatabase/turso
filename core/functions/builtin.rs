@@ -1013,8 +1013,6 @@ pub fn call_builtin_scalar(
     }
 }
 
-/// LIKE with an operand that is not TEXT: both are converted to TEXT first.
-#[inline(never)]
 /// The stored form of a boolean: 1 or 0 for an integer or a text that is a
 /// boolean, and an error for another value.
 fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
@@ -1049,6 +1047,8 @@ fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
     })
 }
 
+/// LIKE with an operand that is not TEXT: both are converted to TEXT first.
+#[inline(never)]
 fn exec_like_converted(
     pattern_value: &Value,
     match_value: &Value,
