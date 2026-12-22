@@ -683,14 +683,24 @@ impl<'a> Resolver<'a> {
     /// the same way `fork_for_trigger_body` does for triggers: a persistent
     /// view's unqualified table names resolve within the database the view
     /// lives in, never through a TEMP table that happens to share a source
-    /// table's name, matching SQLite's view schema fixer.
+    /// table's name, matching SQLite's view schema fixer. The body is a stored
+    /// definition, so the typer has no clock.
     pub(crate) fn with_view_scope<T>(
         &self,
         namespace: NamespaceRef,
         view_name: String,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.catalog.with_view_scope(namespace, view_name, f)
+        self.typing.with_clock(None, || {
+            self.catalog.with_view_scope(namespace, view_name, f)
+        })
+    }
+
+    /// Runs `f`, which compiles a stored expression inside a statement that uses it. Example: a
+    /// policy of a table that a SELECT reads. The lookups need no USAGE and the typer has no clock.
+    pub(super) fn in_stored_expression<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.typing
+            .with_clock(None, || self.catalog.without_usage_checks(f))
     }
 
     pub(super) fn resolve_function(
