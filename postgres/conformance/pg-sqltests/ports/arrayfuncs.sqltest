@@ -1893,12 +1893,12 @@ test array_remove-3167 {
     SELECT array_remove('{1,2,3}'::integer[], NULL::integer);
     SELECT array_remove('{}'::integer[], '0'::integer);
     SELECT array_remove('{NULL,1}'::integer[], '-7'::integer);
+    SELECT array_remove('{a,b,c}'::text[] COLLATE "C", 'b'::text);
+    SELECT array_remove('{"hello world"}'::text[] COLLATE "C", 'b'::text);
     SELECT array_remove('{a,b,c}'::text[] COLLATE "C", 'abc'::text);
-    SELECT array_remove('{"hello world"}'::text[] COLLATE "C", 'abc'::text);
-    SELECT array_remove('{a,b,c}'::text[] COLLATE "C", 'Hello World'::text);
-    SELECT array_remove('{}'::text[] COLLATE "C", 'abc'::text);
+    SELECT array_remove('{}'::text[] COLLATE "C", 'b'::text);
     SELECT array_remove('{a,b,c}'::text[] COLLATE "C", ''::text);
-    SELECT (array_remove(NULL::text[] COLLATE "C", 'abc'::text)) IS NULL;
+    SELECT (array_remove(NULL::text[] COLLATE "C", 'b'::text)) IS NULL;
     SELECT array_remove('{a,b,c}'::text[] COLLATE "C", NULL::text);
     SELECT array_remove('{}'::text[] COLLATE "C", ''::text);
     SELECT array_remove('{NULL,""}'::text[] COLLATE "C", 'héllo wörld'::text);
@@ -1913,7 +1913,7 @@ expect {
     {1,2,3}
     {}
     {NULL,1}
-    {a,b,c}
+    {a,c}
     {"hello world"}
     {a,b,c}
     {}
@@ -1935,12 +1935,12 @@ test array_replace-3168 {
     SELECT array_replace('{1,2,3}'::integer[], NULL::integer, '1'::integer);
     SELECT array_replace('{}'::integer[], '0'::integer, '0'::integer);
     SELECT array_replace('{NULL,1}'::integer[], '-7'::integer, '-7'::integer);
+    SELECT array_replace('{a,b,c}'::text[] COLLATE "C", 'b'::text, 'abc'::text);
+    SELECT array_replace('{"hello world"}'::text[] COLLATE "C", 'b'::text, 'abc'::text);
     SELECT array_replace('{a,b,c}'::text[] COLLATE "C", 'abc'::text, 'abc'::text);
-    SELECT array_replace('{"hello world"}'::text[] COLLATE "C", 'abc'::text, 'abc'::text);
-    SELECT array_replace('{a,b,c}'::text[] COLLATE "C", 'Hello World'::text, 'abc'::text);
-    SELECT array_replace('{a,b,c}'::text[] COLLATE "C", 'abc'::text, 'Hello World'::text);
-    SELECT array_replace('{}'::text[] COLLATE "C", 'abc'::text, 'abc'::text);
-    SELECT (array_replace(NULL::text[] COLLATE "C", 'abc'::text, 'abc'::text)) IS NULL;
+    SELECT array_replace('{a,b,c}'::text[] COLLATE "C", 'b'::text, 'Hello World'::text);
+    SELECT array_replace('{}'::text[] COLLATE "C", 'b'::text, 'abc'::text);
+    SELECT (array_replace(NULL::text[] COLLATE "C", 'b'::text, 'abc'::text)) IS NULL;
     SELECT array_replace('{a,b,c}'::text[] COLLATE "C", NULL::text, 'abc'::text);
     SELECT array_replace('{}'::text[] COLLATE "C", ''::text, ''::text);
     SELECT array_replace('{NULL,""}'::text[] COLLATE "C", 'héllo wörld'::text, 'héllo wörld'::text);
@@ -1955,10 +1955,10 @@ expect {
     {1,2,3}
     {}
     {NULL,1}
-    {a,b,c}
+    {a,abc,c}
     {"hello world"}
     {a,b,c}
-    {a,b,c}
+    {a,"Hello World",c}
     {}
     t
     {a,b,c}

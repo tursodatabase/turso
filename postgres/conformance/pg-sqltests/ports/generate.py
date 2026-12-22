@@ -325,6 +325,16 @@ for _name in ["float8_regr_accum", "float8_regr_combine", "float8_regr_sxx", "fl
     if _name == "float8_regr_combine":
         ARGUMENTS[_name][1] = ["{2,3,0.5,4,2,1}"]
 
+# array_agg of arrays accepts only arrays of one length, so its ordinary rows have that.
+ARGUMENTS["array_agg(integer[])"] = {0: ["{1,2,3}", "{4,5,6}"]}
+ARGUMENTS["array_agg(text[])"] = {0: ["{a,b,c}", "{d,e,f}"]}
+# The ordinary text values are not elements of the ordinary text[] values, so the functions
+# that search an array get an element that is in it.
+for _name in ["array_position(text[], text)", "array_position(text[], text, integer)",
+              "array_positions(text[], text)", "array_remove(text[], text)",
+              "array_replace(text[], text, text)"]:
+    ARGUMENTS[_name] = {1: ["b", "abc"]}
+
 # Arguments that get only the given values and no boundary values: a large
 # count would make PostgreSQL write a large result.
 NO_BOUNDARIES = {
@@ -1100,9 +1110,13 @@ def aggregate_groups(catalog, ports, covered, uncovered):  # noqa: C901
             if all(boundary):
                 datasets.append(rows_of([o[:1] + b for o, b in zip(ordinary, boundary)]))
             source = " FROM (VALUES {rows}) v(" + ", ".join(columns) + ")"
+            select = name + "(" + ", ".join(args) + ")"
+            if agg["name"] == "array_agg" and sig[0].endswith("[]"):
+                # The result is an array of arrays. Its text has `{{`, which a block of a
+                # .sqltest file cannot hold, so the test reads its dimensions and elements.
+                select = "array_dims({0}), array_to_string({0}, ',')".format(select)
             for rows in datasets:
-                group.calls.append(Call(name + "(" + ", ".join(args) + ")",
-                                        source.format(rows=", ".join(rows))))
+                group.calls.append(Call(select, source.format(rows=", ".join(rows))))
             group.calls.append(Call(name + "(" + ", ".join(args) + ")",
                                     source.format(rows=", ".join(datasets[0][:1])) + " WHERE false"))
         if catalog.type_name(agg["rettype"]) in FEWER_DIGITS_TYPES:

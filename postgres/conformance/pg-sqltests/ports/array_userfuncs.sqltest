@@ -46,25 +46,29 @@ expect {
 
 @setup settings
 test agg-array_agg-4053 {
+    SELECT array_dims(array_agg(c0)), array_to_string(array_agg(c0), ',') FROM (VALUES ('{1,2,3}'::integer[]), ('{4,5,6}'::integer[]), ('{1,2,3}'::integer[])) v(c0);
     SELECT (array_agg(c0)) IS NULL FROM (VALUES ('{1,2,3}'::integer[])) v(c0) WHERE false;
+    SELECT array_dims(array_agg(c0 COLLATE "C")), array_to_string(array_agg(c0 COLLATE "C"), ',') FROM (VALUES ('{a,b,c}'::text[]), ('{d,e,f}'::text[]), ('{a,b,c}'::text[])) v(c0);
     SELECT (array_agg(c0 COLLATE "C")) IS NULL FROM (VALUES ('{a,b,c}'::text[])) v(c0) WHERE false;
 }
 expect {
+    [1:3][1:3]|1,2,3,4,5,6,1,2,3
     t
+    [1:3][1:3]|a,b,c,d,e,f,a,b,c
     t
 }
 
 @setup settings
 test agg-array_agg-4053-error-0 {
-    SELECT array_agg(c0) FROM (VALUES ('{1,2,3}'::integer[]), ('{42}'::integer[]), ('{1,2,3}'::integer[])) v(c0);
+    SELECT array_dims(array_agg(c0)), array_to_string(array_agg(c0), ',') FROM (VALUES ('{1,2,3}'::integer[]), (NULL::integer[])) v(c0);
 }
-@sqlstate 2202E
+@sqlstate 22004
 expect error {
 }
 
 @setup settings
 test agg-array_agg-4053-error-1 {
-    SELECT array_agg(c0) FROM (VALUES ('{1,2,3}'::integer[]), (NULL::integer[])) v(c0);
+    SELECT array_dims(array_agg(c0)), array_to_string(array_agg(c0), ',') FROM (VALUES (NULL::integer[])) v(c0);
 }
 @sqlstate 22004
 expect error {
@@ -72,47 +76,31 @@ expect error {
 
 @setup settings
 test agg-array_agg-4053-error-2 {
-    SELECT array_agg(c0) FROM (VALUES (NULL::integer[])) v(c0);
+    SELECT array_dims(array_agg(c0)), array_to_string(array_agg(c0), ',') FROM (VALUES ('{1,2,3}'::integer[]), ('{}'::integer[]), ('{NULL,1}'::integer[]), ('[0:1]={7,8}'::integer[]), ('{-2147483648,2147483647}'::integer[])) v(c0);
 }
-@sqlstate 22004
+@sqlstate 2202E
 expect error {
 }
 
 @setup settings
 test agg-array_agg-4053-error-3 {
-    SELECT array_agg(c0) FROM (VALUES ('{1,2,3}'::integer[]), ('{}'::integer[]), ('{NULL,1}'::integer[]), ('[0:1]={7,8}'::integer[]), ('{-2147483648,2147483647}'::integer[])) v(c0);
+    SELECT array_dims(array_agg(c0 COLLATE "C")), array_to_string(array_agg(c0 COLLATE "C"), ',') FROM (VALUES ('{a,b,c}'::text[]), (NULL::text[])) v(c0);
 }
-@sqlstate 2202E
+@sqlstate 22004
 expect error {
 }
 
 @setup settings
 test agg-array_agg-4053-error-4 {
-    SELECT array_agg(c0 COLLATE "C") FROM (VALUES ('{a,b,c}'::text[]), ('{"hello world"}'::text[]), ('{a,b,c}'::text[])) v(c0);
+    SELECT array_dims(array_agg(c0 COLLATE "C")), array_to_string(array_agg(c0 COLLATE "C"), ',') FROM (VALUES (NULL::text[])) v(c0);
 }
-@sqlstate 2202E
+@sqlstate 22004
 expect error {
 }
 
 @setup settings
 test agg-array_agg-4053-error-5 {
-    SELECT array_agg(c0 COLLATE "C") FROM (VALUES ('{a,b,c}'::text[]), (NULL::text[])) v(c0);
-}
-@sqlstate 22004
-expect error {
-}
-
-@setup settings
-test agg-array_agg-4053-error-6 {
-    SELECT array_agg(c0 COLLATE "C") FROM (VALUES (NULL::text[])) v(c0);
-}
-@sqlstate 22004
-expect error {
-}
-
-@setup settings
-test agg-array_agg-4053-error-7 {
-    SELECT array_agg(c0 COLLATE "C") FROM (VALUES ('{a,b,c}'::text[]), ('{}'::text[]), ('{NULL,""}'::text[]), ('{héllo,日本}'::text[])) v(c0);
+    SELECT array_dims(array_agg(c0 COLLATE "C")), array_to_string(array_agg(c0 COLLATE "C"), ',') FROM (VALUES ('{a,b,c}'::text[]), ('{}'::text[]), ('{NULL,""}'::text[]), ('{héllo,日本}'::text[])) v(c0);
 }
 @sqlstate 2202E
 expect error {
@@ -255,12 +243,12 @@ test array_position-3277 {
     SELECT (array_position('{1,2,3}'::integer[], NULL::integer)) IS NULL;
     SELECT (array_position('{}'::integer[], '0'::integer)) IS NULL;
     SELECT (array_position('{NULL,1}'::integer[], '-7'::integer)) IS NULL;
+    SELECT array_position('{a,b,c}'::text[] COLLATE "C", 'b'::text);
+    SELECT (array_position('{"hello world"}'::text[] COLLATE "C", 'b'::text)) IS NULL;
     SELECT (array_position('{a,b,c}'::text[] COLLATE "C", 'abc'::text)) IS NULL;
-    SELECT (array_position('{"hello world"}'::text[] COLLATE "C", 'abc'::text)) IS NULL;
-    SELECT (array_position('{a,b,c}'::text[] COLLATE "C", 'Hello World'::text)) IS NULL;
-    SELECT (array_position('{}'::text[] COLLATE "C", 'abc'::text)) IS NULL;
+    SELECT (array_position('{}'::text[] COLLATE "C", 'b'::text)) IS NULL;
     SELECT (array_position('{a,b,c}'::text[] COLLATE "C", ''::text)) IS NULL;
-    SELECT (array_position(NULL::text[] COLLATE "C", 'abc'::text)) IS NULL;
+    SELECT (array_position(NULL::text[] COLLATE "C", 'b'::text)) IS NULL;
     SELECT (array_position('{a,b,c}'::text[] COLLATE "C", NULL::text)) IS NULL;
     SELECT (array_position('{}'::text[] COLLATE "C", ''::text)) IS NULL;
     SELECT (array_position('{NULL,""}'::text[] COLLATE "C", 'héllo wörld'::text)) IS NULL;
@@ -275,7 +263,7 @@ expect {
     t
     t
     t
-    t
+    2
     t
     t
     t
@@ -297,12 +285,12 @@ test array_position-3278 {
     SELECT (array_position('{1,2,3}'::integer[], NULL::integer, '1'::integer)) IS NULL;
     SELECT (array_position('{}'::integer[], '0'::integer, '0'::integer)) IS NULL;
     SELECT (array_position('{NULL,1}'::integer[], '-7'::integer, '-7'::integer)) IS NULL;
+    SELECT array_position('{a,b,c}'::text[] COLLATE "C", 'b'::text, '1'::integer);
+    SELECT (array_position('{"hello world"}'::text[] COLLATE "C", 'b'::text, '1'::integer)) IS NULL;
     SELECT (array_position('{a,b,c}'::text[] COLLATE "C", 'abc'::text, '1'::integer)) IS NULL;
-    SELECT (array_position('{"hello world"}'::text[] COLLATE "C", 'abc'::text, '1'::integer)) IS NULL;
-    SELECT (array_position('{a,b,c}'::text[] COLLATE "C", 'Hello World'::text, '1'::integer)) IS NULL;
-    SELECT (array_position('{a,b,c}'::text[] COLLATE "C", 'abc'::text, '42'::integer)) IS NULL;
-    SELECT (array_position('{}'::text[] COLLATE "C", 'abc'::text, '1'::integer)) IS NULL;
-    SELECT (array_position(NULL::text[] COLLATE "C", 'abc'::text, '1'::integer)) IS NULL;
+    SELECT (array_position('{a,b,c}'::text[] COLLATE "C", 'b'::text, '42'::integer)) IS NULL;
+    SELECT (array_position('{}'::text[] COLLATE "C", 'b'::text, '1'::integer)) IS NULL;
+    SELECT (array_position(NULL::text[] COLLATE "C", 'b'::text, '1'::integer)) IS NULL;
     SELECT (array_position('{a,b,c}'::text[] COLLATE "C", NULL::text, '1'::integer)) IS NULL;
     SELECT (array_position('{}'::text[] COLLATE "C", ''::text, '0'::integer)) IS NULL;
     SELECT (array_position('{NULL,""}'::text[] COLLATE "C", 'héllo wörld'::text, '-7'::integer)) IS NULL;
@@ -317,7 +305,7 @@ expect {
     t
     t
     t
-    t
+    2
     t
     t
     t
@@ -339,12 +327,12 @@ test array_positions-3279 {
     SELECT array_positions('{1,2,3}'::integer[], NULL::integer);
     SELECT array_positions('{}'::integer[], '0'::integer);
     SELECT array_positions('{NULL,1}'::integer[], '-7'::integer);
+    SELECT array_positions('{a,b,c}'::text[] COLLATE "C", 'b'::text);
+    SELECT array_positions('{"hello world"}'::text[] COLLATE "C", 'b'::text);
     SELECT array_positions('{a,b,c}'::text[] COLLATE "C", 'abc'::text);
-    SELECT array_positions('{"hello world"}'::text[] COLLATE "C", 'abc'::text);
-    SELECT array_positions('{a,b,c}'::text[] COLLATE "C", 'Hello World'::text);
-    SELECT array_positions('{}'::text[] COLLATE "C", 'abc'::text);
+    SELECT array_positions('{}'::text[] COLLATE "C", 'b'::text);
     SELECT array_positions('{a,b,c}'::text[] COLLATE "C", ''::text);
-    SELECT (array_positions(NULL::text[] COLLATE "C", 'abc'::text)) IS NULL;
+    SELECT (array_positions(NULL::text[] COLLATE "C", 'b'::text)) IS NULL;
     SELECT array_positions('{a,b,c}'::text[] COLLATE "C", NULL::text);
     SELECT array_positions('{}'::text[] COLLATE "C", ''::text);
     SELECT array_positions('{NULL,""}'::text[] COLLATE "C", 'héllo wörld'::text);
@@ -359,7 +347,7 @@ expect {
     {}
     {}
     {}
-    {}
+    {2}
     {}
     {}
     {}
