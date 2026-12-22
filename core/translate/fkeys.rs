@@ -5,7 +5,7 @@ use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::alloc::StatementAllocationSite;
-use crate::mvcc::database::read_set::FkRead;
+use crate::mvcc::database::read_set::{FkRead, KeyScanColumn, KeyScanSource};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
     delete::{
@@ -484,7 +484,21 @@ where
         .iter()
         .any(|column| child_tbl.columns()[column.child_pos].is_virtual_generated());
 
-    let ccur = open_read_table(program, child_tbl, database_id, Some(FkRead::Scan))?;
+    // With a key scan, COMMIT checks the new rows of the child table that can
+    // have the key, and the cursor records nothing. Without one, the cursor
+    // records that the scan read the whole table.
+    let key_scan = key_scan_columns(program, fk_ref, search, database_id)?;
+    let cursor_read = key_scan.is_none().then_some(FkRead::Scan);
+    let ccur = open_read_table(program, child_tbl, database_id, cursor_read)?;
+
+    if let Some(columns) = key_scan {
+        program.emit_insn(Insn::FkKeyScan {
+            cursor_id: ccur,
+            key_start_reg: parent_key_start,
+            columns,
+        });
+    }
+
     let done = program.allocate_label();
     program.emit_insn(Insn::Rewind {
         cursor_id: ccur,
@@ -2250,6 +2264,68 @@ fn fire_fk_action(
         fk_ref.fk.clone(),
         description,
     )
+}
+
+/// The foreign key columns of `fk_ref` for an [Insn::FkKeyScan] of the child
+/// rows of a key, or None when COMMIT cannot check these rows one by one.
+/// `search` selects how a child key and the key compare. Without a key scan, a
+/// scan of the child table records that it read the whole table.
+///
+/// COMMIT compares the stored values of a new child row with the key, as the
+/// comparison opcodes do without a conversion. So each child column must be the
+/// rowid or a stored column, the key must compare stored values, and the
+/// comparison must have the SQLite order of values: the comparison function of
+/// a typed dialect can compare stored values in another way.
+fn key_scan_columns(
+    program: &ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
+    database_id: usize,
+) -> Result<Option<Box<[KeyScanColumn]>>> {
+    // Only an MVCC transaction checks its reads. The attached databases have
+    // the journal mode of the main database, and the temp database never uses
+    // MVCC.
+    if !program.is_mvcc_enabled() || database_id == crate::TEMP_DB_ID {
+        return Ok(None);
+    }
+
+    let child_table = &fk_ref.child_table;
+
+    if !child_table.has_rowid {
+        return Ok(None);
+    }
+
+    let mut columns = Vec::new();
+    columns.try_reserve_exact(fk_ref.columns.len())?;
+
+    for column in fk_ref.columns.iter() {
+        match &column.comparison {
+            ForeignKeyComparison::StoredValues => {}
+            ForeignKeyComparison::CastChildToType { .. } => return Ok(None),
+        }
+
+        // A child key matches a parent key when they compare equal under the
+        // collation of the parent column.
+        let collation = match &column.parent.collation {
+            CollationSeq::Text(collation) => *collation,
+            CollationSeq::Dialect(_) => return Ok(None),
+        };
+        let child_column = &child_table.columns()[column.child_pos];
+        let source = if child_column.is_rowid_alias() {
+            KeyScanSource::Rowid
+        } else if child_column.is_virtual_generated() {
+            return Ok(None);
+        } else {
+            KeyScanSource::Field(child_table.logical_to_physical_column(column.child_pos))
+        };
+        columns.push(KeyScanColumn {
+            source,
+            affinity: search.affinity(column),
+            collation,
+        });
+    }
+
+    Ok(Some(columns.into_boxed_slice()))
 }
 
 /// A prepared foreign key step to run after a parent row is deleted: either

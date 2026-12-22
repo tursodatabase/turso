@@ -2935,45 +2935,43 @@ fn test_fk_action_adds_no_read_to_its_checks() {
 }
 
 /// A foreign key check that scans a child table without an index on its foreign
-/// key columns compares the values of those columns. An UPDATE of such a value
-/// keeps each rowid, so a check of the existence of keys cannot see it, and the
-/// scan records with `RangeCheck::Versions`. A probe of an index on the foreign
-/// key columns reads keys that hold the values, so it records with
-/// `RangeCheck::Existence`. PRAGMA foreign_key_check is not a check of a write,
-/// so it records nothing.
+/// key columns compares the values of those columns. It records a key scan: the
+/// key whose child rows it reads. A probe of an index on the foreign key
+/// columns reads keys that hold the values, so it records with
+/// `RangeCheck::Existence`. The transaction keeps each key once. PRAGMA
+/// foreign_key_check is not a check of a write, so it records nothing.
 #[test]
-fn test_fk_child_scan_records_versions_and_probe_records_existence() {
-    for (on_delete, child_index, sql, versions, existence) in [
+fn test_fk_child_scan_records_a_key_scan_and_probe_records_existence() {
+    for (on_delete, child_index, sql, key_scans, existence) in [
         ("NO ACTION", false, "DELETE FROM p WHERE id = 1", 1, 0),
         ("NO ACTION", true, "DELETE FROM p WHERE id = 1", 0, 1),
         ("CASCADE", false, "DELETE FROM p WHERE id = 1", 1, 0),
         ("SET NULL", false, "DELETE FROM p WHERE id = 1", 1, 0),
+        ("NO ACTION", false, "DELETE FROM p", 2, 0),
+        (
+            "NO ACTION",
+            false,
+            "REPLACE INTO p VALUES (1), (2), (1), (2)",
+            2,
+            0,
+        ),
         ("NO ACTION", false, "PRAGMA foreign_key_check", 0, 0),
     ] {
-        let db = MvccTestDbNoConn::new_with_random_db();
-        let conn = db.connect();
-        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
-        run(&conn, "PRAGMA foreign_keys = ON");
-        run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
-        run(
-            &conn,
-            &format!(
-                "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE {on_delete})"
-            ),
-        );
+        let (db, conn) = fk_scan_db(&format!(
+            "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE {on_delete})"
+        ));
 
         if child_index {
             run(&conn, "CREATE INDEX c_pid ON c(pid)");
         }
 
-        run(&conn, "INSERT INTO p VALUES (1), (2)");
-        run(&conn, "INSERT INTO c VALUES (10, 2)");
         run(&conn, "BEGIN CONCURRENT");
         run_measured(&conn, sql, &[]);
         let case = format!("ON DELETE {on_delete}, child index {child_index}, `{sql}`");
+        assert_eq!(tx_key_scan_count(&db, &conn), key_scans, "{case}");
         assert_eq!(
             tx_read_range_count(&db, &conn, RangeCheck::Versions),
-            versions,
+            0,
             "{case}"
         );
         assert_eq!(
@@ -2981,8 +2979,69 @@ fn test_fk_child_scan_records_versions_and_probe_records_existence() {
             existence,
             "{case}"
         );
-        run(&conn, "COMMIT");
+        run(&conn, "ROLLBACK");
     }
+}
+
+/// A row does not store a virtual generated column, so COMMIT cannot compare a
+/// new row with the key of a scan. A scan of a child table whose foreign key
+/// column is such a column records that it read the whole table, with
+/// `RangeCheck::Versions`.
+#[test]
+fn test_fk_child_scan_of_a_virtual_column_records_versions() {
+    let (db, conn) = fk_scan_db(
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, a INTEGER, \
+         pid INTEGER GENERATED ALWAYS AS (a) VIRTUAL REFERENCES p(id))",
+    );
+    run(&conn, "BEGIN CONCURRENT");
+    run_measured(&conn, "DELETE FROM p WHERE id = 1", &[]);
+    assert_eq!(tx_key_scan_count(&db, &conn), 0);
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
+    run(&conn, "ROLLBACK");
+}
+
+/// COMMIT compares each new row of the child table with each key of a key scan.
+/// So a transaction keeps a limited number of keys for one table. Past the
+/// limit, it keeps one key scan that each new row matches.
+#[test]
+fn test_fk_child_scan_of_many_keys_records_one_scan_of_each_row() {
+    let (db, conn) =
+        fk_scan_db("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))");
+    run(
+        &conn,
+        "INSERT INTO p SELECT value FROM generate_series(3, 5000)",
+    );
+    run(&conn, "BEGIN CONCURRENT");
+    run_measured(&conn, "DELETE FROM p WHERE id <= 100", &[]);
+    assert_eq!(tx_key_scan_count(&db, &conn), 100);
+
+    run_measured(&conn, "DELETE FROM p", &[]);
+    assert_eq!(tx_key_scan_count(&db, &conn), 1);
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
+    run(&conn, "ROLLBACK");
+}
+
+/// A database with foreign keys on, the parents 1 and 2 in `p`, and the child
+/// table that `child_table` creates.
+fn fk_scan_db(child_table: &str) -> (MvccTestDbNoConn, Arc<Connection>) {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "PRAGMA foreign_keys = ON");
+    run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    run(&conn, child_table);
+    run(&conn, "INSERT INTO p VALUES (1), (2)");
+    (db, conn)
+}
+
+/// The number of keys of which the transaction of `conn` read the child rows
+/// with a scan.
+fn tx_key_scan_count(db: &MvccTestDbNoConn, conn: &Arc<Connection>) -> usize {
+    let (tx_id, _) = conn
+        .get_mv_tx()
+        .expect("the connection has an MVCC transaction");
+
+    db.get_mvcc_store().tx_key_scan_count(tx_id).unwrap()
 }
 
 /// Runs `sql` at state size N and 4N with `build`, and returns the work of each run.

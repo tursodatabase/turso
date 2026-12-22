@@ -5,7 +5,9 @@ use crate::types::IOResultOr;
 use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
-use crate::mvcc::database::read_set::{CursorReadRanges, FkRead, OpenRange};
+use crate::mvcc::database::read_set::{
+    CursorReadRanges, FkRead, KeyScanColumn, OpenRange, ReadTracking,
+};
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
     RowKey, RowVersions, SortableIndexKey, TxSharedState,
@@ -886,6 +888,23 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     fn tx_should_abort(&self) -> bool {
         self.tx_shared.abort_now.load(AtomicOrdering::Acquire)
             && self.db.tx_should_abort(self.tx_id)
+    }
+
+    /// Whether the transaction of the cursor records the reads of foreign key
+    /// checks.
+    pub(crate) fn records_foreign_key_reads(&self) -> bool {
+        self.tx_shared.read_tracking == ReadTracking::FkOnly
+    }
+
+    /// Records that the transaction of the cursor reads the rows of the table
+    /// of the cursor whose `columns` are equal to `key`: the child rows of a
+    /// parent key.
+    #[turso_macros::spec(requires: self.records_foreign_key_reads())]
+    pub(crate) fn record_key_scan(&mut self, columns: &[KeyScanColumn], key: Box<[Value]>) {
+        self.tx_shared
+            .read_set
+            .lock()
+            .record_key_scan(self.table_id, columns, key);
     }
 
     pub fn read_mvcc_current_row(&self) -> Result<Option<Row>> {

@@ -2884,6 +2884,22 @@ fn insn_to_row(
                 "r[{dest}]=array like r[{source_reg}] with the elements of loop r[{loop_reg}]"
             ),
         ),
+        Insn::FkKeyScan {
+            cursor_id,
+            key_start_reg,
+            columns,
+        } => (
+            "FkKeyScan",
+            *cursor_id as i64,
+            *key_start_reg as i64,
+            columns.len() as i64,
+            Value::build_text(""),
+            0,
+            format!(
+                "COMMIT checks the new rows of cursor {cursor_id} with the key r[{key_start_reg}..{}]",
+                key_start_reg + columns.len() - 1
+            ),
+        ),
     }
 }
 

@@ -78,7 +78,7 @@ mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 pub(crate) mod read_set;
 pub use read_set::RangeCheck;
-use read_set::{ReadTracking, TxReadSet};
+use read_set::{KeyScan, ReadTracking, TxReadSet};
 
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
@@ -9395,6 +9395,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .range_count(check))
     }
 
+    /// The number of keys of which transaction `tx_id` read the child rows with
+    /// a scan, for its COMMIT check.
+    #[cfg(any(test, debug_assertions))]
+    pub fn tx_key_scan_count(&self, tx_id: TxID) -> Result<usize> {
+        Ok(self
+            .tx_shared_state(tx_id)?
+            .read_set
+            .lock()
+            .key_scan_count())
+    }
+
     /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
     pub(super) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
         self.txs
@@ -11114,9 +11125,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// [`LimboError::ReadWriteConflict`] when another transaction changed a
     /// range after `tx.begin_ts` and before `end_ts`, the end_ts of `tx`. A
     /// writer that is Preparing with an end_ts in that window can commit before
-    /// `tx` does, or abort, so the check looks at both outcomes.
-    /// `stamps_of_others` has the commit stamps of the tables that `tx` wrote
-    /// (see [`CommitState::Commit`]).
+    /// `tx` does, or abort, so the check looks at both outcomes. It also fails
+    /// when another transaction added a row that a key scan of `tx` would read
+    /// (see [`KeyScan`]). `stamps_of_others` has the commit stamps of the
+    /// tables that `tx` wrote (see [`CommitState::Commit`]).
     ///
     /// It reads only the versions in memory: while `tx` is Preparing, the
     /// low-water mark is at or below `tx.begin_ts`, and GC keeps each version
@@ -11153,6 +11165,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 && ranges
                     .bounds()
                     .any(|(lo, hi)| self.range_changed(tx, end_ts, table_id, check, lo, hi))
+            {
+                return Err(LimboError::ReadWriteConflict);
+            }
+        }
+
+        for (table_id, scans) in read_set.key_scans() {
+            if has_new_writer(table_id) && self.key_scans_have_new_row(tx, end_ts, table_id, scans)
             {
                 return Err(LimboError::ReadWriteConflict);
             }
@@ -11240,6 +11259,62 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         false
     }
 
+    /// Whether another transaction added, in the window of `tx`, a row of
+    /// `table_id` that can have a key of one of `scans` and that is still there
+    /// when `tx` commits. Only a new version of a row can give the row such a
+    /// key. A row that lost the key, or that went away, leaves no child row
+    /// without its parent row.
+    fn key_scans_have_new_row(
+        &self,
+        tx: &Transaction<A>,
+        end_ts: u64,
+        table_id: MVTableId,
+        scans: &[KeyScan],
+    ) -> bool {
+        let effect = |ts_or_id: Option<TxTimestampOrID>| {
+            ts_or_id.map(|ts_or_id| self.version_effect(ts_or_id, tx.tx_id))
+        };
+        // All tables share one map, so the range is the rows of this table.
+        let rows = (
+            Bound::Included(RowID::new(table_id, RowKey::Int(i64::MIN))),
+            Bound::Included(RowID::new(table_id, RowKey::Int(i64::MAX))),
+        );
+
+        self.rows.range(rows).any(|entry| {
+            #[cfg(any(test, debug_assertions))]
+            self.read_check_chains.fetch_add(1, Ordering::Relaxed);
+            let row_id = entry.key();
+            let rowid = row_id.row_id.to_int_or_panic();
+            let is_new_child = |version: &RowVersion| {
+                if !in_window(tx.begin_ts, end_ts, effect(version.begin())) {
+                    return false;
+                }
+
+                // A version that a committed transaction ended before `end_ts`
+                // is not a row when `tx` commits. Each other end can still not
+                // take effect.
+                if matches!(effect(version.end()), Some(VersionEffect::At(ts)) if ts < end_ts) {
+                    return false;
+                }
+
+                let record = ImmutableRecordRef::from_bin_record(version.payload(row_id));
+                scans.iter().any(|scan| scan.may_match(rowid, &record))
+            };
+            let has_new_child = entry.value().read().iter().any(is_new_child);
+
+            if has_new_child {
+                tracing::debug!(
+                    tx_id = tx.tx_id,
+                    ?table_id,
+                    rowid,
+                    "another transaction added a child row of a key that a foreign key check read"
+                );
+            }
+
+            has_new_child
+        })
+    }
+
     /// Whether another transaction changed the key of the version chain
     /// `versions` in the window of `tx`, as `check` sees it. A begin or an end
     /// that cannot be resolved is a change, because the check cannot prove that
@@ -11254,13 +11329,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let effect = |ts_or_id: Option<TxTimestampOrID>| {
             ts_or_id.map(|ts_or_id| self.version_effect(ts_or_id, tx.tx_id))
         };
-        let in_window = |effect: Option<VersionEffect>| match effect {
-            Some(VersionEffect::At(ts) | VersionEffect::Preparing { end_ts: ts, .. }) => {
-                tx.begin_ts < ts && ts < end_ts
-            }
-            Some(VersionEffect::Unknown) => true,
-            Some(VersionEffect::Own | VersionEffect::Never) | None => false,
-        };
+        let in_window = |effect| in_window(tx.begin_ts, end_ts, effect);
 
         // Most chains have no change in the window.
         if !versions
@@ -11714,6 +11783,19 @@ enum VersionEffect {
     Never,
     /// The state of the writer is not known.
     Unknown,
+}
+
+/// Whether `effect`, the begin or the end of a version, is after `begin_ts` and
+/// before `end_ts`, the window of the checking transaction, or can be. An
+/// effect that is not known can be in the window.
+fn in_window(begin_ts: u64, end_ts: u64, effect: Option<VersionEffect>) -> bool {
+    match effect {
+        Some(VersionEffect::At(ts) | VersionEffect::Preparing { end_ts: ts, .. }) => {
+            begin_ts < ts && ts < end_ts
+        }
+        Some(VersionEffect::Unknown) => true,
+        Some(VersionEffect::Own | VersionEffect::Never) | None => false,
+    }
 }
 
 /// A version of a key, for the COMMIT check of read ranges of one transaction.

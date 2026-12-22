@@ -17813,6 +17813,43 @@ pub(super) fn op_dialect_array_close(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub(super) fn op_fk_key_scan(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        FkKeyScan {
+            cursor_id,
+            key_start_reg,
+            columns,
+        },
+        insn
+    );
+    // Only an MVCC cursor of a transaction that checks its reads at COMMIT
+    // records the scan.
+    let cursor = get_cursor!(state, *cursor_id).as_btree_mut() as &mut dyn Any;
+
+    if let Some(cursor) = cursor
+        .downcast_mut::<MvCursor>()
+        .filter(|cursor| cursor.records_foreign_key_reads())
+    {
+        let mut key = Vec::new();
+        key.try_reserve_exact(columns.len())?;
+
+        for reg in *key_start_reg..*key_start_reg + columns.len() {
+            key.push(state.registers[reg].get_value().try_clone()?);
+        }
+
+        cursor.record_key_scan(columns, key.into_boxed_slice());
+    }
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 fn handle_text_sum(
     acc: &mut Value,
     sum_state: &mut SumAggState,

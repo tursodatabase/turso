@@ -11,7 +11,9 @@
 use super::checkpoint::FixedYieldInjector;
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::step_until_done;
-use crate::common::rng_from_time_or_env;
+use crate::assertions::{AssertColumn, Cell};
+use crate::common::{limbo_exec_rows, rng_from_time_or_env, TempDatabase};
+use asserting::prelude::*;
 use rand::Rng;
 use std::sync::Arc;
 use turso_core::mvcc::database::{CommitYieldPoint, TransactionState};
@@ -73,14 +75,25 @@ fn fk_connect(db: &MvccTestDbNoConn, foreign_keys: bool) -> Arc<Connection> {
 /// commit and the child row is an orphan.
 #[test]
 fn fk_child_insert_against_preparing_parent_delete() {
-    let db = commit_while_other_is_preparing(
-        "DELETE FROM p WHERE id = 1",
-        "INSERT INTO c VALUES (1, 1)",
-    );
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        let db = commit_while_other_is_preparing(
+            "DELETE FROM p WHERE id = 1",
+            "INSERT INTO c VALUES (1, 1)",
+            child_indexes,
+        );
 
-    let observer = db.connect();
-    assert_eq!(ints(&observer, "SELECT count(*) FROM c"), vec![0]);
-    assert_eq!(ints(&observer, "SELECT count(*) FROM p"), vec![0]);
+        let observer = db.connect();
+        assert_eq!(
+            ints(&observer, "SELECT count(*) FROM c"),
+            vec![0],
+            "{child_indexes:?}"
+        );
+        assert_eq!(
+            ints(&observer, "SELECT count(*) FROM p"),
+            vec![0],
+            "{child_indexes:?}"
+        );
+    }
 }
 
 /// What this test checks: A parent delete fails at COMMIT when a child insert
@@ -89,22 +102,37 @@ fn fk_child_insert_against_preparing_parent_delete() {
 /// commit and the child row is an orphan.
 #[test]
 fn fk_parent_delete_against_preparing_child_insert() {
-    let db = commit_while_other_is_preparing(
-        "INSERT INTO c VALUES (1, 1)",
-        "DELETE FROM p WHERE id = 1",
-    );
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        let db = commit_while_other_is_preparing(
+            "INSERT INTO c VALUES (1, 1)",
+            "DELETE FROM p WHERE id = 1",
+            child_indexes,
+        );
 
-    let observer = db.connect();
-    assert_eq!(ints(&observer, "SELECT count(*) FROM c"), vec![1]);
-    assert_eq!(ints(&observer, "SELECT count(*) FROM p"), vec![1]);
+        let observer = db.connect();
+        assert_eq!(
+            ints(&observer, "SELECT count(*) FROM c"),
+            vec![1],
+            "{child_indexes:?}"
+        );
+        assert_eq!(
+            ints(&observer, "SELECT count(*) FROM p"),
+            vec![1],
+            "{child_indexes:?}"
+        );
+    }
 }
 
 /// Runs `preparing` and `other` in two `BEGIN CONCURRENT` transactions of the
-/// schema of `fk_setup`. The COMMIT of `preparing` stops when it is Preparing,
-/// before it checks its reads. Then the COMMIT of `other` fails with
+/// schema of `fk_setup_with`. The COMMIT of `preparing` stops when it is
+/// Preparing, before it checks its reads. Then the COMMIT of `other` fails with
 /// `ReadWriteConflict`, and the COMMIT of `preparing` ends.
-fn commit_while_other_is_preparing(preparing: &str, other: &str) -> MvccTestDbNoConn {
-    let db = fk_setup("");
+fn commit_while_other_is_preparing(
+    preparing: &str,
+    other: &str,
+    child_indexes: ChildIndexes,
+) -> MvccTestDbNoConn {
+    let db = fk_setup_with(child_indexes);
     let first = fk_connect(&db, true);
     let second = fk_connect(&db, true);
 
@@ -137,42 +165,59 @@ fn commit_while_other_is_preparing(preparing: &str, other: &str) -> MvccTestDbNo
 /// be an orphan.
 #[test]
 fn fk_child_insert_against_parent_reinsert_that_aborts() {
-    let db = commit_against_aborting_writer(
-        "INSERT INTO c VALUES (1, 1)",
-        "DELETE FROM p WHERE id = 1",
-        "INSERT INTO p VALUES (1, 'again')",
-    );
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        let db = commit_against_aborting_writer(
+            "INSERT INTO c VALUES (1, 1)",
+            "DELETE FROM p WHERE id = 1",
+            "INSERT INTO p VALUES (1, 'again')",
+            child_indexes,
+        );
 
-    let observer = db.connect();
-    assert_eq!(
-        ints(&observer, "SELECT id FROM c ORDER BY id"),
-        Vec::<i64>::new()
-    );
-    assert_eq!(
-        ints(&observer, "SELECT id FROM p ORDER BY id"),
-        Vec::<i64>::new()
-    );
+        let observer = db.connect();
+        assert_eq!(
+            ints(&observer, "SELECT id FROM c ORDER BY id"),
+            Vec::<i64>::new(),
+            "{child_indexes:?}"
+        );
+        assert_eq!(
+            ints(&observer, "SELECT id FROM p ORDER BY id"),
+            Vec::<i64>::new(),
+            "{child_indexes:?}"
+        );
+    }
 }
 
 /// What this test checks: A parent delete fails at COMMIT when a child of the
 /// parent was inserted after the snapshot and a Preparing writer deletes the
 /// child, and that writer then aborts. Why this matters: The child is gone at
 /// the end of the window only if the Preparing writer commits. If the check
-/// took that as given, the child row would be an orphan.
+/// took that as given, the child row would be an orphan. Without an index on
+/// the child key, the check of a key scan must not take it as given either.
 #[test]
 fn fk_parent_delete_against_child_delete_that_aborts() {
-    let db = commit_against_aborting_writer(
-        "DELETE FROM p WHERE id = 1",
-        "INSERT INTO c VALUES (1, 1)",
-        "DELETE FROM c WHERE id = 1",
-    );
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        let db = commit_against_aborting_writer(
+            "DELETE FROM p WHERE id = 1",
+            "INSERT INTO c VALUES (1, 1)",
+            "DELETE FROM c WHERE id = 1",
+            child_indexes,
+        );
 
-    let observer = db.connect();
-    assert_eq!(ints(&observer, "SELECT id FROM c ORDER BY id"), vec![1]);
-    assert_eq!(ints(&observer, "SELECT id FROM p ORDER BY id"), vec![1]);
+        let observer = db.connect();
+        assert_eq!(
+            ints(&observer, "SELECT id FROM c ORDER BY id"),
+            vec![1],
+            "{child_indexes:?}"
+        );
+        assert_eq!(
+            ints(&observer, "SELECT id FROM p ORDER BY id"),
+            vec![1],
+            "{child_indexes:?}"
+        );
+    }
 }
 
-/// Runs the schema of `fk_setup` with a second parent, 2. The checker runs
+/// Runs the schema of `fk_setup_with` with a second parent, 2. The checker runs
 /// `checked` in `BEGIN CONCURRENT`. Then a writer runs `changed` in `BEGIN
 /// CONCURRENT` and commits. Then a third writer runs `hides` in `BEGIN
 /// CONCURRENT`, which puts back the key that `changed` changed, and inserts a
@@ -180,8 +225,13 @@ fn fk_parent_delete_against_child_delete_that_aborts() {
 /// of the third writer stops when it is Preparing, the COMMIT of the checker
 /// fails with `ReadWriteConflict`, and then the COMMIT of the third writer
 /// fails too.
-fn commit_against_aborting_writer(checked: &str, changed: &str, hides: &str) -> MvccTestDbNoConn {
-    let db = fk_setup("");
+fn commit_against_aborting_writer(
+    checked: &str,
+    changed: &str,
+    hides: &str,
+    child_indexes: ChildIndexes,
+) -> MvccTestDbNoConn {
+    let db = fk_setup_with(child_indexes);
     let checker = fk_connect(&db, true);
     let changer = fk_connect(&db, true);
     let hider = fk_connect(&db, true);
@@ -216,6 +266,19 @@ fn commit_against_aborting_writer(checked: &str, changed: &str, hides: &str) -> 
         commit.run_ignore_rows(),
         Err(LimboError::ReadWriteConflict)
     ));
+
+    db
+}
+
+/// The schema of `fk_setup("")`, with or without the index on the foreign key
+/// column of `c`. Without it, a write to a parent row scans `c` and records a
+/// key scan.
+fn fk_setup_with(child_indexes: ChildIndexes) -> MvccTestDbNoConn {
+    let db = fk_setup("");
+
+    if child_indexes == ChildIndexes::No {
+        db.connect().execute("DROP INDEX c_pid").unwrap();
+    }
 
     db
 }
@@ -711,35 +774,80 @@ fn rolled_back_child_insert_does_not_fail_a_parent_delete() {
 }
 
 #[test]
-fn failed_child_insert_statement_does_not_fail_a_parent_delete() {
-    for failing_insert in [
-        // The second row fails the primary key, so the statement takes back the
-        // first row, a child of parent 2.
-        "INSERT INTO child VALUES (20, 2, NULL), (10, 1, NULL)",
-        // The check of `parent_id` finds parent 2, and then the check of
-        // `parent_code` finds no parent.
-        "INSERT INTO child VALUES (20, 2, 'no parent has this code')",
-    ] {
-        // Without an index on the foreign key columns of the child table, the
-        // DELETE reads the whole child table, and child 30 is a change of it.
-        let db = parents_and_children("", ChildIndexes::Yes);
+fn rollback_to_a_savepoint_undoes_the_child_row_and_keeps_earlier_checks() {
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        // The child of parent 2 is undone, so its parent can go.
+        let db = parents_and_children("", child_indexes);
         let parent_deleter = begin(&db);
         let child_writer = begin(&db);
-        // A write that stays, so that the COMMIT of `child_writer` is not
-        // read-only.
-        child_writer
-            .execute("INSERT INTO child VALUES (30, 1, NULL)")
-            .unwrap();
-        assert!(child_writer.execute(failing_insert).is_err());
-        child_writer.execute("COMMIT").unwrap();
+
+        for sql in [
+            "SAVEPOINT s",
+            "INSERT INTO child VALUES (20, 2, NULL)",
+            "ROLLBACK TO s",
+            "INSERT INTO child VALUES (30, 1, NULL)",
+            "COMMIT",
+        ] {
+            child_writer.execute(sql).unwrap();
+        }
 
         parent_deleter
             .execute("DELETE FROM parent WHERE id = 2")
             .unwrap();
-        parent_deleter
-            .execute("COMMIT")
-            .unwrap_or_else(|error| panic!("{failing_insert}: {error}"));
+        parent_deleter.execute("COMMIT").unwrap();
         assert_eq!(orphans(&db), Vec::<i64>::new());
+
+        // The child of parent 2 is from before the savepoint, so it stays.
+        let db = parents_and_children("", child_indexes);
+        let child_writer = begin(&db);
+
+        for sql in [
+            "INSERT INTO child VALUES (20, 2, NULL)",
+            "SAVEPOINT s",
+            "INSERT INTO child VALUES (30, 1, NULL)",
+            "ROLLBACK TO s",
+        ] {
+            child_writer.execute(sql).unwrap();
+        }
+
+        connect(&db)
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        assert_conflict(child_writer.execute("COMMIT"), child_indexes);
+        assert_eq!(orphans(&db), Vec::<i64>::new());
+    }
+}
+
+#[test]
+fn failed_child_insert_statement_does_not_fail_a_parent_delete() {
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for failing_insert in [
+            // The second row fails the primary key, so the statement takes back
+            // the first row, a child of parent 2.
+            "INSERT INTO child VALUES (20, 2, NULL), (10, 1, NULL)",
+            // The check of `parent_id` finds parent 2, and then the check of
+            // `parent_code` finds no parent.
+            "INSERT INTO child VALUES (20, 2, 'no parent has this code')",
+        ] {
+            let db = parents_and_children("", child_indexes);
+            let parent_deleter = begin(&db);
+            let child_writer = begin(&db);
+            // A write that stays, so that the COMMIT of `child_writer` is not
+            // read-only.
+            child_writer
+                .execute("INSERT INTO child VALUES (30, 1, NULL)")
+                .unwrap();
+            assert!(child_writer.execute(failing_insert).is_err());
+            child_writer.execute("COMMIT").unwrap();
+
+            parent_deleter
+                .execute("DELETE FROM parent WHERE id = 2")
+                .unwrap();
+            parent_deleter
+                .execute("COMMIT")
+                .unwrap_or_else(|error| panic!("{child_indexes:?}, {failing_insert}: {error}"));
+            assert_eq!(orphans(&db), Vec::<i64>::new());
+        }
     }
 }
 
@@ -1404,6 +1512,86 @@ fn cascade_from_a_grandparent_conflicts_with_a_child_insert() {
     }
 }
 
+/// A cascade from a grandparent row deletes parent rows. The check or the
+/// action of each deleted parent row reads the child rows of its key, so the
+/// cascade conflicts only with a new child row of a parent row that it deletes.
+#[test]
+fn cascade_from_a_grandparent_conflicts_only_with_a_child_of_a_parent_that_it_deletes() {
+    // The cascade deletes parent 2 and keeps parent 3.
+    let children = [(3, false), (2, true)];
+
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        // The rest of the foreign key of `child.parent_id`.
+        for child_action in ["", "ON DELETE CASCADE", "ON DELETE SET NULL"] {
+            for (parent_of_child, parent_is_deleted) in children {
+                let db = MvccTestDbNoConn::new_with_random_db();
+                let setup = connect(&db);
+                setup
+                    .execute("CREATE TABLE grandparent(id INTEGER PRIMARY KEY)")
+                    .unwrap();
+                setup
+                    .execute(
+                        "CREATE TABLE parent(id INTEGER PRIMARY KEY, \
+                         grandparent_id INTEGER REFERENCES grandparent(id) ON DELETE CASCADE)",
+                    )
+                    .unwrap();
+                setup
+                    .execute(format!(
+                        "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+                         parent_id INTEGER REFERENCES parent(id) {child_action})"
+                    ))
+                    .unwrap();
+
+                if child_indexes == ChildIndexes::Yes {
+                    setup
+                        .execute("CREATE INDEX parent_grandparent_id ON parent(grandparent_id)")
+                        .unwrap();
+                    setup
+                        .execute("CREATE INDEX child_parent_id ON child(parent_id)")
+                        .unwrap();
+                }
+
+                setup
+                    .execute("INSERT INTO grandparent VALUES (1), (9)")
+                    .unwrap();
+                setup
+                    .execute("INSERT INTO parent VALUES (2, 1), (3, 9)")
+                    .unwrap();
+
+                let grandparent_deleter = begin(&db);
+                grandparent_deleter
+                    .execute("DELETE FROM grandparent WHERE id = 1")
+                    .unwrap();
+                connect(&db)
+                    .execute(format!("INSERT INTO child VALUES (20, {parent_of_child})"))
+                    .unwrap();
+
+                let case = format!("{child_indexes:?}, {child_action}, child of {parent_of_child}");
+                let committed = grandparent_deleter.execute("COMMIT");
+
+                if parent_is_deleted {
+                    assert!(
+                        matches!(committed, Err(LimboError::ReadWriteConflict)),
+                        "{case}: expected ReadWriteConflict, got {committed:?}"
+                    );
+                } else {
+                    committed.unwrap_or_else(|error| panic!("{case}: {error}"));
+                }
+
+                assert_eq!(
+                    count(
+                        &db,
+                        "SELECT count(*) FROM child WHERE parent_id IS NOT NULL \
+                         AND parent_id NOT IN (SELECT id FROM parent)"
+                    ),
+                    0,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn passive_checkpoint_between_the_commits_keeps_the_conflict() {
     for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
@@ -1723,39 +1911,640 @@ fn delete_of_many_parents_does_not_conflict_with_a_child_of_another_parent() {
 }
 
 #[test]
-fn delete_of_a_parent_without_children_does_not_conflict_with_a_child_of_another_parent() {
-    // Without an index on the foreign key columns of the child table, the
-    // DELETE reads the whole child table, and child 20 is a change of it.
-    let db = parents_and_children("", ChildIndexes::Yes);
-    let parent_deleter = begin(&db);
-    parent_deleter
-        .execute("DELETE FROM parent WHERE id = 2")
-        .unwrap();
-    connect(&db)
-        .execute("INSERT INTO child VALUES (20, 1, 'a')")
-        .unwrap();
+fn write_to_a_parent_conflicts_only_with_a_new_child_of_a_key_that_it_removes() {
+    // The rest of the foreign key of `child.parent_id`, a write to parent 2,
+    // which has no child row, and whether the write removes the rowid key 2 and
+    // the code 'b'.
+    let parent_writes = [
+        ("", "DELETE FROM parent WHERE id = 2", true, true),
+        (
+            "ON DELETE CASCADE",
+            "DELETE FROM parent WHERE id = 2",
+            true,
+            true,
+        ),
+        (
+            "ON DELETE SET NULL",
+            "DELETE FROM parent WHERE id = 2",
+            true,
+            true,
+        ),
+        (
+            "ON UPDATE CASCADE",
+            "UPDATE parent SET id = 3 WHERE id = 2",
+            true,
+            false,
+        ),
+        (
+            "",
+            "UPDATE parent SET id = 3, code = 'c' WHERE id = 2",
+            true,
+            true,
+        ),
+        ("", "UPDATE parent SET code = 'c' WHERE id = 2", false, true),
+    ];
+    // A write to the child table that another transaction commits, and whether
+    // it gives a child row the rowid key 2 and the code 'b'.
+    let child_writes = [
+        ("INSERT INTO child VALUES (20, 1, 'a')", false, false),
+        ("INSERT INTO child VALUES (20, NULL, NULL)", false, false),
+        (
+            "UPDATE child SET parent_code = NULL WHERE id = 10",
+            false,
+            false,
+        ),
+        ("DELETE FROM child WHERE id = 10", false, false),
+        ("INSERT INTO child VALUES (20, 2, NULL)", true, false),
+        ("INSERT INTO child VALUES (20, NULL, 'b')", false, true),
+        ("UPDATE child SET parent_id = 2 WHERE id = 10", true, false),
+        (
+            "UPDATE child SET parent_code = 'b' WHERE id = 10",
+            false,
+            true,
+        ),
+    ];
 
-    parent_deleter.execute("COMMIT").unwrap();
-    assert_eq!(orphans(&db), Vec::<i64>::new());
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for (options, parent_write, removes_id, removes_code) in parent_writes {
+            for (child_write, has_id, has_code) in child_writes {
+                let db = parents_and_children(options, child_indexes);
+                let parent_writer = begin(&db);
+                parent_writer.execute(parent_write).unwrap();
+                connect(&db).execute(child_write).unwrap();
+
+                let case = format!("{child_indexes:?}, {options}, {parent_write}, {child_write}");
+                let committed = parent_writer.execute("COMMIT");
+
+                if (removes_id && has_id) || (removes_code && has_code) {
+                    assert!(
+                        matches!(committed, Err(LimboError::ReadWriteConflict)),
+                        "{case}: expected ReadWriteConflict, got {committed:?}"
+                    );
+                } else {
+                    committed.unwrap_or_else(|error| panic!("{case}: {error}"));
+                }
+
+                assert_eq!(orphans(&db), Vec::<i64>::new(), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn child_key_of_another_type_that_is_equal_to_the_parent_key_conflicts() {
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for child_commits_first in [true, false] {
+            let db = MvccTestDbNoConn::new_with_random_db();
+            let setup = connect(&db);
+            setup
+                .execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE)")
+                .unwrap();
+            setup
+                .execute(
+                    "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_code INTEGER REFERENCES parent(code))",
+                )
+                .unwrap();
+
+            if child_indexes == ChildIndexes::Yes {
+                setup
+                    .execute("CREATE INDEX child_parent_code ON child(parent_code)")
+                    .unwrap();
+            }
+
+            setup
+                .execute("INSERT INTO parent VALUES (1, '5'), (2, '7')")
+                .unwrap();
+
+            let child_writer = begin(&db);
+            let parent_deleter = begin(&db);
+            // The child row stores the integer 7, and the parent row stores the
+            // text '7'. The foreign key takes them as equal.
+            child_writer
+                .execute("INSERT INTO child VALUES (20, 7)")
+                .unwrap();
+            parent_deleter
+                .execute("DELETE FROM parent WHERE id = 2")
+                .unwrap();
+
+            assert_second_commit_conflicts(&child_writer, &parent_deleter, child_commits_first);
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM child \
+                     WHERE NOT EXISTS (SELECT 1 FROM parent WHERE code = child.parent_code)"
+                ),
+                0,
+                "{child_indexes:?}, child commits first: {child_commits_first}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delete_of_a_parent_with_a_key_of_two_columns_conflicts_only_with_a_child_of_both() {
+    // The child row that another transaction commits, and whether it has the
+    // key of the deleted parent, ('x', 2).
+    let children = [
+        ("(20, 'x', 1)", false),
+        ("(20, 'y', 2)", false),
+        ("(20, 'x', NULL)", false),
+        ("(20, 'x', 2)", true),
+    ];
+
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for (child, has_the_key) in children {
+            let db = MvccTestDbNoConn::new_with_random_db();
+            let setup = connect(&db);
+            setup
+                .execute(
+                    "CREATE TABLE parent(id INTEGER PRIMARY KEY, a TEXT, b INTEGER, UNIQUE (a, b))",
+                )
+                .unwrap();
+            setup
+                .execute(
+                    "CREATE TABLE child(id INTEGER PRIMARY KEY, a TEXT, b INTEGER, \
+                     FOREIGN KEY (a, b) REFERENCES parent(a, b))",
+                )
+                .unwrap();
+
+            if child_indexes == ChildIndexes::Yes {
+                setup
+                    .execute("CREATE INDEX child_a_b ON child(a, b)")
+                    .unwrap();
+            }
+
+            setup
+                .execute("INSERT INTO parent VALUES (1, 'x', 1), (2, 'x', 2), (3, 'y', 2)")
+                .unwrap();
+
+            let parent_deleter = begin(&db);
+            parent_deleter
+                .execute("DELETE FROM parent WHERE id = 2")
+                .unwrap();
+            connect(&db)
+                .execute(format!("INSERT INTO child VALUES {child}"))
+                .unwrap();
+
+            let case = format!("{child_indexes:?}, {child}");
+            let committed = parent_deleter.execute("COMMIT");
+
+            if has_the_key {
+                assert!(
+                    matches!(committed, Err(LimboError::ReadWriteConflict)),
+                    "{case}: expected ReadWriteConflict, got {committed:?}"
+                );
+            } else {
+                committed.unwrap_or_else(|error| panic!("{case}: {error}"));
+            }
+
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM child WHERE a IS NOT NULL AND b IS NOT NULL AND NOT EXISTS \
+                     (SELECT 1 FROM parent WHERE parent.a = child.a AND parent.b = child.b)"
+                ),
+                0,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delete_of_a_parent_conflicts_with_a_child_whose_key_is_its_rowid() {
+    // The rowid of the child row that another transaction commits, and whether
+    // it is the key of the deleted parent, 2.
+    for (child, has_the_key) in [(1, false), (2, true)] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        setup
+            .execute("CREATE TABLE child(id INTEGER PRIMARY KEY REFERENCES parent(id), v TEXT)")
+            .unwrap();
+        setup.execute("INSERT INTO parent VALUES (1), (2)").unwrap();
+
+        let parent_deleter = begin(&db);
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        connect(&db)
+            .execute(format!("INSERT INTO child VALUES ({child}, 'v')"))
+            .unwrap();
+
+        let committed = parent_deleter.execute("COMMIT");
+
+        if has_the_key {
+            assert!(
+                matches!(committed, Err(LimboError::ReadWriteConflict)),
+                "child {child}: expected ReadWriteConflict, got {committed:?}"
+            );
+        } else {
+            committed.unwrap_or_else(|error| panic!("child {child}: {error}"));
+        }
+
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM child WHERE id NOT IN (SELECT id FROM parent)"
+            ),
+            0,
+            "child {child}"
+        );
+    }
+}
+
+/// A transaction that reads the child rows of very many keys without a child
+/// index keeps no key: each new child row matches. It must still fail when
+/// another transaction adds a child row of one of the keys, and it must not
+/// fail when one deletes a child row.
+#[test]
+fn delete_of_many_parents_conflicts_with_a_new_child_of_one_of_them() {
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = connect(&db);
+        setup
+            .execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+                 parent_id INTEGER REFERENCES parent(id))",
+            )
+            .unwrap();
+
+        if child_indexes == ChildIndexes::Yes {
+            setup
+                .execute("CREATE INDEX child_parent_id ON child(parent_id)")
+                .unwrap();
+        }
+
+        setup
+            .execute("INSERT INTO parent SELECT value FROM generate_series(1, 5000)")
+            .unwrap();
+
+        let parent_deleter = begin(&db);
+        parent_deleter.execute("DELETE FROM parent").unwrap();
+        connect(&db)
+            .execute("INSERT INTO child VALUES (1, 4321)")
+            .unwrap();
+
+        assert_conflict(parent_deleter.execute("COMMIT"), child_indexes);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM child WHERE parent_id NOT IN (SELECT id FROM parent)"
+            ),
+            0,
+            "{child_indexes:?}"
+        );
+
+        // Child 1 is of parent 4321, which stays.
+        let parent_deleter = begin(&db);
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id < 4000")
+            .unwrap();
+        connect(&db).execute("DELETE FROM child").unwrap();
+        parent_deleter
+            .execute("COMMIT")
+            .unwrap_or_else(|error| panic!("{child_indexes:?}: {error}"));
+    }
+}
+
+/// A child row that other transactions added and then removed, or moved to
+/// another parent row, is not a child row of the key when the parent writer
+/// commits.
+#[test]
+fn parent_delete_does_not_conflict_with_a_child_that_is_gone_at_its_commit() {
+    let later_writes = [
+        "DELETE FROM child WHERE id = 20",
+        "UPDATE child SET parent_id = 1, parent_code = 'a' WHERE id = 20",
+    ];
+
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for later_write in later_writes {
+            let db = parents_and_children("", child_indexes);
+            let parent_deleter = begin(&db);
+            parent_deleter
+                .execute("DELETE FROM parent WHERE id = 2")
+                .unwrap();
+            let other = connect(&db);
+            other
+                .execute("INSERT INTO child VALUES (20, 2, 'b')")
+                .unwrap();
+            other.execute(later_write).unwrap();
+
+            let case = format!("{child_indexes:?}, {later_write}");
+            parent_deleter
+                .execute("COMMIT")
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(orphans(&db), Vec::<i64>::new(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn delete_of_a_parent_conflicts_only_with_a_child_of_its_key_for_each_key_type() {
+    // The types of the parent key column and of the child key column, and the
+    // keys of the parents 1, 2 and 3. The child row stores each key in the form
+    // of its column, so an INTEGER child column stores the integer 2 for the
+    // REAL key 2.0.
+    let key_types = [
+        ("BLOB", "BLOB", ["x'01'", "x'02'", "x'0200'"]),
+        ("TEXT", "TEXT", ["'a'", "'b'", "'B'"]),
+        ("REAL", "REAL", ["1.5", "2.5", "2.25"]),
+        ("REAL", "INTEGER", ["1.0", "2.0", "3.0"]),
+        ("TEXT COLLATE NOCASE", "TEXT", ["'a'", "'b'", "'Bb'"]),
+        ("TEXT COLLATE RTRIM", "TEXT", ["'a'", "'b'", "' b'"]),
+    ];
+
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for (parent_type, child_type, keys) in key_types {
+            // Another transaction commits a child row of parent 1, 2 or 3. Only
+            // parent 2 is deleted.
+            for (child_key, has_the_key) in [(keys[0], false), (keys[2], false), (keys[1], true)] {
+                let db = MvccTestDbNoConn::new_with_random_db();
+                let setup = connect(&db);
+                setup
+                    .execute(format!(
+                        "CREATE TABLE parent(id INTEGER PRIMARY KEY, k {parent_type} UNIQUE)"
+                    ))
+                    .unwrap();
+                setup
+                    .execute(format!(
+                        "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+                         k {child_type} REFERENCES parent(k))"
+                    ))
+                    .unwrap();
+
+                if child_indexes == ChildIndexes::Yes {
+                    setup.execute("CREATE INDEX child_k ON child(k)").unwrap();
+                }
+
+                setup
+                    .execute(format!(
+                        "INSERT INTO parent VALUES (1, {}), (2, {}), (3, {})",
+                        keys[0], keys[1], keys[2]
+                    ))
+                    .unwrap();
+
+                let parent_deleter = begin(&db);
+                parent_deleter
+                    .execute("DELETE FROM parent WHERE id = 2")
+                    .unwrap();
+                connect(&db)
+                    .execute(format!("INSERT INTO child VALUES (20, {child_key})"))
+                    .unwrap();
+
+                let case = format!("{child_indexes:?}, {parent_type}, {child_type}, {child_key}");
+                let committed = parent_deleter.execute("COMMIT");
+
+                if has_the_key {
+                    assert!(
+                        matches!(committed, Err(LimboError::ReadWriteConflict)),
+                        "{case}: expected ReadWriteConflict, got {committed:?}"
+                    );
+                } else {
+                    committed.unwrap_or_else(|error| panic!("{case}: {error}"));
+                }
+
+                assert_eq!(
+                    count(
+                        &db,
+                        "SELECT count(*) FROM child \
+                         WHERE NOT EXISTS (SELECT 1 FROM parent WHERE parent.k = child.k)"
+                    ),
+                    0,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// COMMIT compares the key of a deleted parent row with the new child rows in
+/// memory, and not with the opcodes of the foreign key check. When it finds
+/// fewer equal pairs than the check does, a child row loses its parent. So each
+/// child row that stops the delete of a parent row in one transaction must fail
+/// a concurrent delete at COMMIT.
+#[test]
+fn concurrent_parent_delete_fails_for_each_child_that_stops_a_serial_delete() {
+    const PARENT_TYPES: [&str; 6] = [
+        "INTEGER",
+        "REAL",
+        "BLOB",
+        "TEXT",
+        "TEXT COLLATE NOCASE",
+        "TEXT COLLATE RTRIM",
+    ];
+    const CHILD_TYPES: [&str; 4] = ["INTEGER", "REAL", "TEXT", "BLOB"];
+    const KEYS: [&str; 12] = [
+        "0",
+        "-0.0",
+        "1",
+        "1.5",
+        "'1'",
+        "'1.0'",
+        "'a'",
+        "'A'",
+        "'a '",
+        "x'61'",
+        "9007199254740993",
+        "9007199254740992.0",
+    ];
+
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for (parent_type, child_type) in PARENT_TYPES
+            .iter()
+            .flat_map(|parent| CHILD_TYPES.map(|child| (parent, child)))
+        {
+            let db = MvccTestDbNoConn::new_with_random_db();
+            let child_writer = connect(&db);
+            let parent_deleter = connect(&db);
+
+            for sql in [
+                &format!("CREATE TABLE parent(id INTEGER PRIMARY KEY, k {parent_type} UNIQUE)"),
+                &format!("CREATE TABLE child(k {child_type} REFERENCES parent(k))"),
+                &format!("CREATE TABLE deleted(id INTEGER PRIMARY KEY, k {parent_type})"),
+            ] {
+                child_writer.execute(sql).unwrap();
+            }
+
+            if child_indexes == ChildIndexes::Yes {
+                child_writer
+                    .execute("CREATE INDEX child_k ON child(k)")
+                    .unwrap();
+            }
+
+            for key in KEYS {
+                child_writer
+                    .execute(format!("INSERT OR IGNORE INTO parent(k) VALUES ({key})"))
+                    .unwrap();
+            }
+
+            child_writer
+                .execute("INSERT INTO deleted SELECT * FROM parent")
+                .unwrap();
+
+            let mut children_of_the_deleted_parent = 0;
+
+            for parent in ints(&child_writer, "SELECT id FROM parent") {
+                let delete_parent = format!("DELETE FROM parent WHERE id = {parent}");
+
+                for key in KEYS {
+                    let insert_child = format!("INSERT INTO child VALUES ({key})");
+                    child_writer.execute("BEGIN").unwrap();
+                    let has_a_parent = child_writer.execute(&insert_child).is_ok();
+                    let stops_the_delete =
+                        has_a_parent && child_writer.execute(&delete_parent).is_err();
+                    child_writer.execute("ROLLBACK").unwrap();
+
+                    if !has_a_parent {
+                        continue;
+                    }
+
+                    children_of_the_deleted_parent += usize::from(stops_the_delete);
+
+                    parent_deleter.execute("BEGIN CONCURRENT").unwrap();
+                    parent_deleter.execute(&delete_parent).unwrap();
+                    child_writer.execute(&insert_child).unwrap();
+
+                    match parent_deleter.execute("COMMIT") {
+                        Err(LimboError::ReadWriteConflict) => {}
+                        Ok(()) => assert!(
+                            !stops_the_delete,
+                            "{child_indexes:?}, parent {parent} of type {parent_type}, \
+                             child {key} of type {child_type}: both transactions committed"
+                        ),
+                        Err(error) => panic!("{delete_parent}: {error}"),
+                    }
+
+                    child_writer.execute("DELETE FROM child").unwrap();
+                    child_writer
+                        .execute(format!(
+                            "INSERT OR IGNORE INTO parent SELECT * FROM deleted WHERE id = {parent}"
+                        ))
+                        .unwrap();
+                }
+            }
+
+            assert!(
+                children_of_the_deleted_parent > 0,
+                "{parent_type}, {child_type}: no child row had the deleted parent"
+            );
+        }
+    }
+}
+
+/// A record does not store a virtual generated column, so the columns after it
+/// have a lower index in the record than in the table. COMMIT must read the key
+/// from the record.
+#[test]
+fn generated_column_before_the_child_key_does_not_hide_a_new_child() {
+    for (new_child_of, conflicts) in [(2, true), (1, false)] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let child_writer = connect(&db);
+
+        for sql in [
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE child(id INTEGER PRIMARY KEY, a INTEGER, \
+             g INTEGER GENERATED ALWAYS AS (a + 1) VIRTUAL, \
+             parent_id INTEGER REFERENCES parent(id), b INTEGER)",
+            "INSERT INTO parent VALUES (1), (2)",
+        ] {
+            child_writer.execute(sql).unwrap();
+        }
+
+        let parent_deleter = begin(&db);
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        child_writer
+            .execute(format!(
+                "INSERT INTO child(id, a, parent_id, b) VALUES (20, 7, {new_child_of}, 7)"
+            ))
+            .unwrap();
+        let committed = parent_deleter.execute("COMMIT");
+
+        if conflicts {
+            assert_conflict(committed, ChildIndexes::No);
+        } else {
+            committed.unwrap();
+        }
+    }
+}
+
+#[test]
+fn only_a_parent_write_in_mvcc_without_a_child_index_records_a_key_scan() {
+    let parent_delete = "EXPLAIN DELETE FROM parent WHERE id = 2";
+
+    let without_index = parents_and_children("", ChildIndexes::No);
+    assert_that!(limbo_exec_rows(&connect(&without_index), parent_delete))
+        .named("opcodes of a parent delete in the MVCC journal mode without a child index")
+        .column(1)
+        .contains_any_of([Cell::from("FkKeyScan")]);
+
+    let with_index = parents_and_children("", ChildIndexes::Yes);
+    assert_that!(limbo_exec_rows(&connect(&with_index), parent_delete))
+        .named("opcodes of a parent delete in the MVCC journal mode with child indexes")
+        .column(1)
+        .does_not_contain_any_of([Cell::from("FkKeyScan")]);
+
+    let wal_db = TempDatabase::new_empty();
+    let conn = wal_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    create_parents_and_children(&conn, "", ChildIndexes::No);
+    assert_that!(limbo_exec_rows(&conn, parent_delete))
+        .named("opcodes of a parent delete in the WAL journal mode")
+        .column(1)
+        .does_not_contain_any_of([Cell::from("FkKeyScan")]);
 }
 
 #[test]
 fn statement_that_is_not_reset_does_not_widen_the_check_of_its_transaction() {
-    let db = parents_and_children("", ChildIndexes::Yes);
-    let child_writer = begin(&db);
-    let mut insert = child_writer
-        .prepare("INSERT INTO child VALUES (20, 2, NULL) RETURNING id")
-        .unwrap();
-    assert!(matches!(insert.step().unwrap(), StepResult::Row));
-    step_until_done(&mut insert).unwrap();
-    connect(&db)
-        .execute("INSERT INTO parent VALUES (5, 'e', 'five')")
-        .unwrap();
+    const CHILD_OF_PARENT_1: &str = "INSERT INTO child VALUES (21, 1, NULL)";
+    // The options of the foreign key, a statement that writes a row of the key
+    // 2, and a write of another transaction that does not concern this key.
+    let cases = [
+        (
+            "",
+            "INSERT INTO child VALUES (20, 2, NULL) RETURNING id",
+            "INSERT INTO parent VALUES (5, 'e', 'five')",
+        ),
+        (
+            "ON DELETE CASCADE",
+            "DELETE FROM parent WHERE id = 2",
+            CHILD_OF_PARENT_1,
+        ),
+        (
+            "ON DELETE SET NULL",
+            "DELETE FROM parent WHERE id = 2",
+            CHILD_OF_PARENT_1,
+        ),
+        (
+            "ON UPDATE CASCADE",
+            "UPDATE parent SET id = 3 WHERE id = 2",
+            CHILD_OF_PARENT_1,
+        ),
+    ];
 
-    // The statement is done, but the application did not reset or drop it yet.
-    child_writer.execute("COMMIT").unwrap();
-    drop(insert);
-    assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 1);
+    for child_indexes in WITH_AND_WITHOUT_CHILD_INDEXES {
+        for (options, sql, unrelated_write) in cases {
+            let db = parents_and_children(options, child_indexes);
+            let conn = begin(&db);
+            let mut statement = conn.prepare(sql).unwrap();
+            step_until_done(&mut statement).unwrap();
+            connect(&db).execute(unrelated_write).unwrap();
+
+            // The statement is done, but the application did not reset or drop
+            // it yet.
+            conn.execute("COMMIT")
+                .unwrap_or_else(|error| panic!("{child_indexes:?}, {options}, {sql}: {error}"));
+            drop(statement);
+            assert_eq!(orphans(&db), Vec::<i64>::new());
+        }
+    }
 }
 
 /// Commits the transaction `reader`, whose foreign key check read a key, and
