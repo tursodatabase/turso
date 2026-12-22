@@ -19790,6 +19790,12 @@ fn op_vacuum_into_inner(
                     }
                 }
 
+                // SQLite refuses VACUUM INTO in query_only mode, because the copy
+                // needs a write transaction on the connection.
+                if connection.is_query_only() {
+                    return Err(LimboError::ReadOnly.into());
+                }
+
                 // Pin source metadata before building the output database. The
                 // BEGIN and pragma helpers here are blocking convenience wrappers;
                 // async work starts with the schema scan in vacuum_target_build_step.

@@ -271,7 +271,6 @@ pub(super) fn translate_pragma(
     };
 
     let schema_was_explicit = name.namespace.is_some();
-    let query_only = connection.get_query_only();
 
     let mode = match body {
         None => query_pragma(
@@ -325,9 +324,6 @@ pub(super) fn translate_pragma(
             program.begin_read_operation()?;
         }
         TransactionMode::Write => {
-            if query_only {
-                bail_parse_error!("Cannot execute write statement in query_only mode")
-            }
             program.begin_write_on_database(database_id, resolver)?;
             program.begin_write_operation()?;
         }

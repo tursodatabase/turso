@@ -589,8 +589,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
-    } else if msg.contains("query_only mode") {
-        ERRCODE_READ_ONLY_SQL_TRANSACTION
     } else {
         // FIXME(pg-engine-errors): no rule matched. When core raises typed errors, this gets
         // 0A000.
@@ -855,10 +853,6 @@ mod tests {
                 ERRCODE_SYNTAX_ERROR,
             ),
             ("unexpected token", ERRCODE_SYNTAX_ERROR),
-            (
-                "Cannot execute write statement in query_only mode",
-                ERRCODE_READ_ONLY_SQL_TRANSACTION,
-            ),
         ] {
             let e = LimboError::ParseError(msg.to_string());
             assert_eq!(

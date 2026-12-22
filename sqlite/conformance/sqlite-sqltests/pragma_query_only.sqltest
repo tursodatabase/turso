@@ -20,3 +20,28 @@ test pragma-query-only-float-disable {
 expect {
     0
 }
+
+# SQLite refuses a write in query_only mode when the write transaction starts,
+# with the error of a read-only database.
+setup one_table {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+}
+
+@setup one_table
+test pragma-query-only-refuses-a-write-as-read-only {
+    PRAGMA query_only = 1;
+    INSERT INTO t VALUES (2);
+}
+expect error {
+    readonly
+}
+
+@setup one_table
+test pragma-query-only-refuses-a-pragma-write-as-read-only {
+    PRAGMA query_only = 1;
+    PRAGMA user_version = 5;
+}
+expect error {
+    readonly
+}
