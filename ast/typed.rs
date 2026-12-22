@@ -74,6 +74,8 @@ pub struct ValueType {
 pub struct InSubqueryColumnTest {
     /// The `=` operator.
     pub operator: OperatorId,
+    /// The function of `operator`.
+    pub function: FunctionId,
     pub input_collation: CollationId,
     /// The subquery's column, read as a [Typed::CaseTest], with any conversion around it.
     pub value: Expr,

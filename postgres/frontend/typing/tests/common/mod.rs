@@ -1778,6 +1778,7 @@ fn in_subquery(left: Expr) -> Expr {
             cursor_id: 0,
             affinity_str: Arc::new(String::new()),
             tests: Vec::new(),
+            scan: false,
         },
     }
 }
