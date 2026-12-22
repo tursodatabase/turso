@@ -133,8 +133,9 @@ enum Table {
     Memberships,
     /// `pg_class`, for the relations.
     Classes,
-    /// `pg_attribute`, for the privileges on columns.
-    ColumnAcls,
+    /// `pg_attribute`, for the numbers of the columns and the privileges
+    /// on them.
+    Columns,
     /// `pg_index`, for the table and the key of each index.
     Indexes,
     /// `pg_policy`, for the policies of each table.
@@ -157,7 +158,7 @@ impl Table {
         Table::Roles,
         Table::Memberships,
         Table::Classes,
-        Table::ColumnAcls,
+        Table::Columns,
         Table::Indexes,
         Table::Policies,
         Table::Depends,
@@ -173,7 +174,7 @@ impl Table {
     fn query(self, schema: &Schema) -> Option<String> {
         match self {
             Table::Classes => classes::schema_state_query(schema),
-            Table::ColumnAcls => attributes::column_acls_query(schema),
+            Table::Columns => attributes::schema_state_query(schema),
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
             Table::Depends => depends::schema_state_query(schema),
@@ -221,7 +222,7 @@ impl LoadStep for SchemaStateLoad {
         let TableRows { table, rows } = self.reading.as_ref().expect("rows belong to a statement");
         match table {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows, &self.roles)?,
-            Table::ColumnAcls => self.classes.set_column_acls(rows, &self.roles)?,
+            Table::Columns => self.classes.set_columns(rows, &self.roles)?,
             Table::Indexes => self.index_keys = self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
             Table::Depends => self.classes.set_sequence_owners(rows)?,

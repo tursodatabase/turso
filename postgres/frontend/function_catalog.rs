@@ -28,7 +28,7 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{CatalogTable as _, PgProc};
 
-use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
+use crate::catalog_writer::{CatalogWriter, RowRegs};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::sqlstate_error;
@@ -227,7 +227,6 @@ pub(crate) fn emit_create_function(
                 program,
                 &row,
                 &[SQL_COLUMN, PROARGTYPES_COLUMN, PRORETTYPE_COLUMN],
-                Duplicates::Refuse,
                 |program| emit_definition_columns(program, &row, create.sql, &definition),
             );
             // As ProcedureCreate does, the new definition replaces the dependencies.

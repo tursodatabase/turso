@@ -141,10 +141,8 @@ expect {
     pa_t|2|c
 }
 
-# PostgreSQL keeps the row of a dropped column, with attisdropped, and the
-# numbers of the later columns. Turso deletes the row and gives the later
-# columns new numbers.
-@compat-gap "syntax:alter-table"
+# The row of a dropped column stays, with attisdropped, and the later
+# columns keep their numbers.
 test pg-attribute-drop-column-deletes-the-row {
     CREATE TABLE pa_t (a int, b text, c int);
     ALTER TABLE pa_t DROP COLUMN b;
@@ -155,10 +153,6 @@ expect {
     1|a|f
     2|........pg.dropped.2........|t
     3|c|f
-}
-expect @tursopg {
-    1|a|f
-    2|c|f
 }
 
 test pg-attribute-add-constraint-writes-the-rows-of-its-index {
@@ -263,4 +257,104 @@ expect {
     b|{pa_reader=r/postgres}
     c|{pa_reader=r/postgres}
     0
+}
+
+test pg-attribute-a-dropped-column-keeps-its-row-and-its-number {
+    CREATE TABLE t (a int NOT NULL DEFAULT 1, b varchar(5), c numeric(6,2), d int[]);
+    ALTER TABLE t DROP COLUMN a;
+    SELECT attnum, attname, atttypid, atttypmod, attnotnull, atthasdef, attndims, attisdropped
+    FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+    SELECT relnatts FROM pg_class WHERE oid = 't'::regclass;
+}
+expect {
+    1|........pg.dropped.1........|0|-1|f|f|0|t
+    2|b|1043|9|f|f|0|f
+    3|c|1700|393222|f|f|0|f
+    4|d|1007|-1|f|f|1|f
+    4
+}
+
+test pg-attribute-a-new-column-does-not-get-the-number-of-a-dropped-one {
+    CREATE TABLE t (a int, b int);
+    ALTER TABLE t DROP COLUMN b;
+    ALTER TABLE t ADD COLUMN b text DEFAULT 'x';
+    SELECT attnum, attname FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+    SELECT adnum FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    SELECT ordinal_position, column_name FROM information_schema.columns
+    WHERE table_name = 't' ORDER BY ordinal_position;
+}
+expect {
+    1|a
+    2|........pg.dropped.2........
+    3|b
+    3
+    1|a
+    3|b
+}
+
+test pg-attribute-constraints-made-after-a-drop-have-the-permanent-numbers {
+    CREATE TABLE p (x int, a int PRIMARY KEY);
+    CREATE TABLE t (x int, a int, b int);
+    ALTER TABLE p DROP COLUMN x;
+    ALTER TABLE t DROP COLUMN x;
+    ALTER TABLE t ADD CONSTRAINT t_check CHECK (b > a);
+    ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b) REFERENCES p (a);
+    ALTER TABLE t ADD CONSTRAINT t_key UNIQUE (b, a);
+    SELECT conname, conkey, confkey, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 't'::regclass ORDER BY conname;
+    SELECT indkey FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_check|{3,2}||CHECK ((b > a))
+    t_fk|{3}|{2}|FOREIGN KEY (b) REFERENCES p(a)
+    t_key|{3,2}||UNIQUE (b, a)
+    3 2
+}
+
+test pg-attribute-a-rolled-back-drop-changes-nothing {
+    CREATE TABLE t (a int, b int DEFAULT 5);
+    BEGIN;
+    ALTER TABLE t DROP COLUMN a;
+    ALTER TABLE t ADD COLUMN c int;
+    ROLLBACK;
+    SELECT attnum, attname FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, b FROM t;
+}
+expect {
+    1|a
+    2|b
+    1|5
+}
+
+test pg-attribute-dropping-a-table-deletes-the-rows-of-its-dropped-columns {
+    CREATE TABLE t (a int, b int UNIQUE);
+    ALTER TABLE t DROP COLUMN a;
+    DROP TABLE t;
+    SELECT count(*) FROM pg_attribute WHERE attrelid >= 16384;
+}
+expect {
+    0
+}
+
+test pg-attribute-a-new-column-cannot-have-the-name-of-a-dropped-one {
+    CREATE TABLE t (a int, b int);
+    ALTER TABLE t DROP COLUMN a;
+    ALTER TABLE t ADD COLUMN "........pg.dropped.1........" int;
+}
+@sqlstate 42701
+expect error {
+    column "........pg.dropped.1........" of relation "t" already exists
+}
+
+test pg-attribute-a-renamed-column-cannot-have-the-name-of-a-dropped-one {
+    CREATE TABLE t (a int, b int);
+    ALTER TABLE t DROP COLUMN a;
+    ALTER TABLE t RENAME COLUMN b TO "........pg.dropped.1........";
+}
+@sqlstate 42701
+expect error {
+    column "........pg.dropped.1........" of relation "t" already exists
 }

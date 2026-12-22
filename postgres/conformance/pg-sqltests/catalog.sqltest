@@ -2789,8 +2789,7 @@ expect {
     0
 }
 
-# pg_attribute of tursopg has no row for a system column and none for a
-# dropped column.
+# pg_attribute of tursopg has no row for a system column.
 @compat-gap "syntax:catalog"
 test dropping-a-column-deletes-its-comment-and-keeps-the-others {
     CREATE TABLE comment_column_dropped (a int, b int, c int);
@@ -2821,6 +2820,7 @@ expect {
 }
 expect @tursopg {
     a|the a
+    ........pg.dropped.2........|
     c|the c
     the table
     0

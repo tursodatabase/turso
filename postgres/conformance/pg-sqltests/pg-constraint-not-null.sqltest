@@ -398,11 +398,10 @@ expect {
     r2_c_not_null
 }
 
-# conkey is not compared: tursopg gives the later columns new numbers.
 test not-null-row-goes-away-with-its-column {
     CREATE TABLE t (a int NOT NULL, b int NOT NULL, c int NOT NULL, d int PRIMARY KEY);
     ALTER TABLE t DROP COLUMN b;
-    SELECT c.conname, a.attname, pg_get_constraintdef(c.oid) FROM pg_constraint c
+    SELECT c.conname, c.conkey[1], a.attname, pg_get_constraintdef(c.oid) FROM pg_constraint c
     JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
     WHERE c.conrelid = 't'::regclass AND c.contype = 'n' ORDER BY c.oid;
     SELECT count(*) FROM pg_depend WHERE classid = 'pg_constraint'::regclass
@@ -411,9 +410,9 @@ test not-null-row-goes-away-with-its-column {
     SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'n' ORDER BY oid;
 }
 expect {
-    t_a_not_null|a|NOT NULL a
-    t_c_not_null|c|NOT NULL c
-    t_d_not_null|d|NOT NULL d
+    t_a_not_null|1|a|NOT NULL a
+    t_c_not_null|3|c|NOT NULL c
+    t_d_not_null|4|d|NOT NULL d
     0
     t_a_not_null
     t_c_not_null

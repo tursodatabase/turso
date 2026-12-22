@@ -10,10 +10,14 @@
 //! statements that add, drop or rename a column of a table, and those that
 //! give a table a constraint, write the rows that they change.
 //!
-//! `attnum` is the number of the column, which is its position in the
-//! relation. A statement that drops a column of a table gives the later
-//! columns new numbers. PostgreSQL keeps a dropped column and its number
-//! instead, with `attisdropped` set.
+//! `attnum` is the number of the column, an [`AttrNumber`]. It is
+//! permanent. `ALTER TABLE ... DROP COLUMN` keeps the row of the column and
+//! marks it as dropped, so no later column gets its number. Example: after
+//! `t (a, b)` loses `a`, the column `b` is the first column of the table in
+//! the schema of the engine and still has the number 2. The relation
+//! catalog of [`crate::classes`] keeps the numbers of the columns of each
+//! relation in memory as its [`ColumnNumbers`], which converts between a
+//! number and a position.
 //!
 //! `attacl` holds the privileges on the column, with role names, as
 //! `relacl` of `pg_class` does. The relation catalog of [`crate::classes`]
@@ -23,36 +27,286 @@
 //! A statement sees only those of the relations that `pg_class` shows, and
 //! not the system columns, see [`hides_builtin_row`].
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
 use turso_core::ast;
 use turso_core::schema::{BTreeTable, Column, Schema};
-use turso_core::{CmpInsFlags, CollationSeq, Insn, ProgramBuilder, Result, Value};
-use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgType};
+use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
+use turso_pg_catalog::errcodes::ERRCODE_DUPLICATE_COLUMN;
+use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgType, PG_ATTRIBUTE};
 
+use crate::acl::{Acl, ColumnAcls};
+use crate::catalog::role_oid_by_name;
 use crate::catalog_columns::PrintedRow;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{
-    emit_int_new_reg, emit_skip_row_unless_equal, emit_stored_value, CatalogWriter, Duplicates,
+    emit_int_new_reg, emit_skip_row_unless_equal, emit_stored_value, CatalogWriter,
 };
 use crate::classes::{class_catalog, is_unfinished_table};
-use crate::error::not_supported;
+use crate::error::{not_supported, sqlstate_error};
+use crate::indexes::NewIndex;
+use crate::roles::RoleCatalog;
 use crate::schema_state::schema_state;
+
+/// The number of a column in its relation: `attnum`. It is not the position
+/// of the column in the table, because a dropped column keeps its number.
+/// Only [`ColumnNumbers`] converts one into the other. Where a catalog can
+/// also name a whole object or an expression, which it stores as 0, the
+/// code has an `Option` of this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct AttrNumber(i64);
+
+impl AttrNumber {
+    pub(crate) const FIRST: Self = Self(1);
+    const LAST: Self = Self(i16::MAX as i64);
+
+    /// The number that a catalog row has as `stored`. None when no column of
+    /// a user has that number.
+    pub(crate) fn from_stored(stored: i64) -> Option<Self> {
+        let number = Self(stored);
+        (Self::FIRST..=Self::LAST)
+            .contains(&number)
+            .then_some(number)
+    }
+
+    /// As [`AttrNumber::from_stored`], for a catalog column where 0 is the
+    /// whole object or an expression. The outer None is an invalid number.
+    pub(crate) fn from_stored_or_zero(stored: i64) -> Option<Option<Self>> {
+        match stored {
+            0 => Some(None),
+            _ => Self::from_stored(stored).map(Some),
+        }
+    }
+
+    /// The number as a catalog row has it.
+    pub(crate) fn stored(self) -> i64 {
+        self.0
+    }
+
+    /// The number as a catalog row has it, 0 for None.
+    pub(crate) fn stored_or_zero(number: Option<Self>) -> i64 {
+        number.map_or(0, Self::stored)
+    }
+
+    fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+impl fmt::Display for AttrNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The numbers of the columns of a relation. The columns are in the order
+/// of their numbers, which is their order in the schema of the engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ColumnNumbers {
+    /// The number of each column that the relation has now.
+    numbers: Arc<[AttrNumber]>,
+    /// The highest number that a column of the relation has or had:
+    /// `relnatts`. None for a relation that never had a column.
+    last_number: Option<AttrNumber>,
+}
+
+impl ColumnNumbers {
+    /// The numbers of the `count` columns of a new relation, which start
+    /// at 1.
+    pub(crate) fn of_new_relation(count: usize) -> Self {
+        let numbers: Arc<[AttrNumber]> = (AttrNumber::FIRST.0..)
+            .take(count)
+            .map(|number| AttrNumber::from_stored(number).expect("a relation has few columns"))
+            .collect();
+        Self {
+            last_number: numbers.last().copied(),
+            numbers,
+        }
+    }
+
+    pub(crate) fn last_number(&self) -> Option<AttrNumber> {
+        self.last_number
+    }
+
+    /// The number of each column that the relation has now, in the order
+    /// of the schema.
+    pub(crate) fn numbers(&self) -> impl Iterator<Item = AttrNumber> + '_ {
+        self.numbers.iter().copied()
+    }
+
+    /// The number of the column at `position` in the schema.
+    pub(crate) fn number(&self, position: usize) -> AttrNumber {
+        self.numbers[position]
+    }
+
+    /// The position in the schema of the column with the number `number`.
+    /// None when the relation has no such column.
+    pub(crate) fn position(&self, number: AttrNumber) -> Option<usize> {
+        self.numbers.binary_search(&number).ok()
+    }
+
+    /// The number of an index key: that of the column at `position` in the
+    /// schema, and None for an expression, which has no position.
+    pub(crate) fn key_number(&self, position: Option<usize>) -> Option<AttrNumber> {
+        position.map(|position| self.number(position))
+    }
+
+    /// `indkey` of the new index `index` of the table with these columns.
+    pub(crate) fn key_numbers(&self, index: &NewIndex) -> Vec<Option<AttrNumber>> {
+        index
+            .columns
+            .iter()
+            .map(|column| self.key_number(column.position))
+            .collect()
+    }
+
+    /// The numbers after the statement adds a column with the name `name`,
+    /// which gets the next number that no column of the table had. `table`
+    /// is the name of the table.
+    pub(crate) fn with_added(&self, table: &str, name: &str) -> Result<Self> {
+        let added = self.last_number.map_or(AttrNumber::FIRST, AttrNumber::next);
+        self.refuse_name_of_dropped_column(table, name)?;
+        Ok(Self {
+            numbers: self.numbers.iter().copied().chain([added]).collect(),
+            last_number: Some(added),
+        })
+    }
+
+    /// The numbers after the statement drops the column `number`.
+    pub(crate) fn without(&self, number: AttrNumber) -> Self {
+        Self {
+            numbers: self
+                .numbers
+                .iter()
+                .copied()
+                .filter(|kept| *kept != number)
+                .collect(),
+            last_number: self.last_number,
+        }
+    }
+
+    /// Fails when `name`, the new name of a column of the table `table`, is
+    /// the name that the row of a dropped column has. PostgreSQL finds the
+    /// row of the dropped column in check_for_column_name_collision.
+    pub(crate) fn refuse_name_of_dropped_column(&self, table: &str, name: &str) -> Result<()> {
+        let is_dropped =
+            |number| self.position(number).is_none() && dropped_column_name(number) == name;
+        if self.all_numbers().any(is_dropped) {
+            return Err(sqlstate_error(
+                ERRCODE_DUPLICATE_COLUMN,
+                format!("column \"{name}\" of relation \"{table}\" already exists"),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The numbers of the columns that the relation has or had.
+    fn all_numbers(&self) -> impl Iterator<Item = AttrNumber> + '_ {
+        let last = AttrNumber::stored_or_zero(self.last_number);
+        (AttrNumber::FIRST.0..=last).map(AttrNumber)
+    }
+}
+
+/// The name in the row of the dropped column `number`.
+fn dropped_column_name(number: AttrNumber) -> String {
+    format!("........pg.dropped.{number}........")
+}
 
 const ATTRELID_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attrelid");
 const ATTNAME_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attname");
 const ATTNUM_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attnum");
 const ATTACL_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attacl");
 
-/// The query that reads the privileges on columns from the stored table of
-/// `pg_attribute`, or None when the database has no such table.
-pub(crate) fn column_acls_query(schema: &Schema) -> Option<String> {
+/// The query that reads the number and the privileges of each column from
+/// the stored table of `pg_attribute`, in the order of the keys, or None
+/// when the database has no such table.
+pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(turso_core::NamespaceId::ROOT, PgAttribute::NAME)
         .then(|| {
             format!(
-                "SELECT attrelid, attname, attacl FROM {} WHERE attacl IS NOT NULL",
+                "SELECT attrelid, attnum, attname, attisdropped, attacl FROM {} \
+                 ORDER BY attrelid, attnum",
                 PgAttribute::NAME
             )
         })
+}
+
+/// What the rows of the columns of one relation say to the schema state.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoredColumns {
+    pub(crate) numbers: ColumnNumbers,
+    /// The privileges on the columns that have some: `attacl`.
+    pub(crate) acls: ColumnAcls,
+}
+
+/// The columns of each relation, by the oid of the relation, from `rows`,
+/// the rows that [`schema_state_query`] read. `roles` has the roles that
+/// the privileges name. Stored rows are input from disk, so an invalid row
+/// is corruption.
+pub(crate) fn columns_of_relations(
+    rows: &[Vec<Value>],
+    roles: &RoleCatalog,
+) -> Result<BTreeMap<i64, StoredColumns>> {
+    let mut relations: BTreeMap<i64, StoredColumns> = BTreeMap::new();
+    let mut numbers: Vec<AttrNumber> = Vec::new();
+    let mut rows = rows.iter().peekable();
+    while let Some(row) = rows.next() {
+        let corrupt =
+            || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgAttribute::NAME));
+        let [Value::Numeric(Numeric::Integer(relation_oid)), Value::Numeric(Numeric::Integer(number)), Value::Text(name), Value::Numeric(Numeric::Integer(dropped)), acl] =
+            row.as_slice()
+        else {
+            return Err(corrupt());
+        };
+        let columns = relations.entry(*relation_oid).or_default();
+        // The row of a dropped column stays, so the numbers have no gap.
+        let expected = columns
+            .numbers
+            .last_number
+            .map_or(AttrNumber::FIRST, AttrNumber::next);
+        if AttrNumber::from_stored(*number) != Some(expected) {
+            return Err(LimboError::Corrupt(format!(
+                "{} has no row for the column {expected} of the relation {relation_oid}",
+                PgAttribute::NAME
+            )));
+        }
+        columns.numbers.last_number = Some(expected);
+        match (dropped, acl) {
+            (1, Value::Null) => {}
+            (0, Value::Null) => numbers.push(expected),
+            (0, Value::Text(acl)) => {
+                numbers.push(expected);
+                let acl = Acl::parse_display(acl.as_str(), &|name| role_oid_by_name(roles, name))
+                    .ok_or_else(corrupt)?;
+                if !columns.acls.set(name.as_str(), acl) {
+                    return Err(corrupt());
+                }
+            }
+            _ => return Err(corrupt()),
+        }
+        let is_last_of_relation = rows.peek().is_none_or(|next| next.first() != row.first());
+        if is_last_of_relation {
+            columns.numbers.numbers = std::mem::take(&mut numbers).into();
+        }
+    }
+    Ok(relations)
+}
+
+/// The numbers of the columns of the built-in relation with the oid `oid`.
+pub(crate) fn numbers_of_builtin_relation(oid: u32) -> ColumnNumbers {
+    // PG_ATTRIBUTE is in the order of attrelid. The system columns have
+    // negative numbers.
+    let first = PG_ATTRIBUTE.partition_point(|row| row.attrelid < oid);
+    let count = PG_ATTRIBUTE[first..]
+        .iter()
+        .take_while(|row| row.attrelid == oid)
+        .filter(|row| row.attnum > 0)
+        .count();
+    ColumnNumbers::of_new_relation(count)
 }
 
 /// Whether a statement does not see `row`, a built-in row of
@@ -142,7 +396,7 @@ impl Attribute {
     /// `attrelid` is 0: the statement that writes the row has the oid of
     /// the relation in a register. `attlen`, `attbyval`, `attalign` and
     /// `attstorage` are those of the row of the type in `pg_type`.
-    fn row(&self, schema: &Schema, number: i64) -> PgAttribute<String> {
+    fn row(&self, schema: &Schema, number: AttrNumber) -> PgAttribute<String> {
         let oid = self.ty.ty.id.0;
         // Without the frontend state, there are no user types.
         let user_types = schema_state(schema).map(|state| &state.types);
@@ -155,7 +409,7 @@ impl Attribute {
             attname: self.name.clone(),
             atttypid: oid,
             attlen: ty.typlen,
-            attnum: i16::try_from(number).expect("the number of a column fits an int2"),
+            attnum: i16::try_from(number.stored()).expect("the number of a column fits an int2"),
             atttypmod: self.ty.ty.modifier.0,
             attndims: i16::try_from(self.dimensions)
                 .expect("the dimensions of a column fit an int2"),
@@ -186,12 +440,27 @@ impl Attribute {
 
     /// The values of [`Attribute::row`] in column order, in the form of the
     /// stored table. The types of the fields of the row decide the form.
-    fn stored_values(&self, schema: &Schema, number: i64) -> Vec<Value> {
-        let mut values = Vec::new();
-        self.row(schema, number)
-            .write_values(&mut PrintedRow(&mut values));
-        values
+    fn stored_values(&self, schema: &Schema, number: AttrNumber) -> Vec<Value> {
+        row_values(&self.row(schema, number))
     }
+}
+
+/// The values of `row` in column order, in the form of the stored table.
+fn row_values(row: &PgAttribute<String>) -> Vec<Value> {
+    let mut values = Vec::new();
+    row.write_values(&mut PrintedRow(&mut values));
+    values
+}
+
+/// The values of `new` that differ from those of `old`, each with the
+/// position of its column.
+fn changed_values(old: Vec<Value>, new: Vec<Value>) -> Vec<(usize, Value)> {
+    old.into_iter()
+        .zip(new)
+        .enumerate()
+        .filter(|(_, (old, new))| old != new)
+        .map(|(column, (_, new))| (column, new))
+        .collect()
 }
 
 /// The attributes of the columns of `table`, in order.
@@ -335,14 +604,15 @@ pub(crate) fn emit_new_attributes(
     program: &mut ProgramBuilder,
     schema: &Schema,
     relation_oid_reg: usize,
-    first_number: i64,
+    first_number: AttrNumber,
     attributes: &[Attribute],
 ) -> Result<()> {
     if attributes.is_empty() {
         return Ok(());
     }
     let writer = CatalogWriter::open_existing(program, schema, catalog::<PgAttribute>())?;
-    for (number, attribute) in (first_number..).zip(attributes) {
+    let numbers = std::iter::successors(Some(first_number), |number| Some(number.next()));
+    for (number, attribute) in numbers.zip(attributes) {
         let row = writer.alloc_row(program);
         program.emit_insn(Insn::NewRowid {
             cursor: writer.table_cursor(),
@@ -384,65 +654,44 @@ pub(crate) fn emit_drop_attributes(
     Ok(())
 }
 
-/// Emits the changes of the rows of the table with the oid `table_oid`
-/// after the statement drops its column with the number `column_number`:
-/// the row of that column goes away, and each later column gets the number
-/// before its own.
+/// Emits the change of the row of `column`, the column `number` of the
+/// table with the oid `table_oid`, which the statement drops, as
+/// RemoveAttributeById of PostgreSQL makes it. The row stays, so each other
+/// column keeps its number.
 pub(crate) fn emit_dropped_column(
     program: &mut ProgramBuilder,
     schema: &Schema,
     table_oid: i64,
-    column_number: i64,
+    number: AttrNumber,
+    column: &Column,
 ) -> Result<()> {
-    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgAttribute>())?;
-    let table_reg = emit_int_new_reg(program, table_oid);
-    let number_reg = emit_int_new_reg(program, column_number);
-    writer.for_each_row(program, |program, row, next| {
-        emit_skip_row_unless_equal(program, row.column(ATTRELID_COLUMN), table_reg, next);
-        let number_of_row_reg = row.column(ATTNUM_COLUMN);
-        program.emit_insn(Insn::Lt {
-            lhs: number_of_row_reg,
-            rhs: number_reg,
-            target_pc: next,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        let later_column = program.allocate_label();
-        program.emit_insn(Insn::Gt {
-            lhs: number_of_row_reg,
-            rhs: number_reg,
-            target_pc: later_column,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        writer.delete(program, row);
-        program.emit_insn(Insn::Goto { target_pc: next });
-
-        // The new key can be equal to the key of a row that the loop has
-        // not reached. That row gets a new key too before the statement
-        // ends, so the new key is added without a check for a duplicate.
-        program.preassign_label_to_next_insn(later_column);
-        writer.update(
-            program,
-            row,
-            &[ATTNUM_COLUMN],
-            Duplicates::Allow,
-            |program| {
-                program.emit_insn(Insn::AddImm {
-                    register: number_of_row_reg,
-                    value: -1,
-                });
-            },
-        );
-    });
-    Ok(())
+    let row = Attribute::of_table_column(column)?.row(schema, number);
+    let live = row_values(&row);
+    let dropped = PgAttribute {
+        attname: dropped_column_name(number),
+        atttypid: 0,
+        attnotnull: false,
+        // RemoveAttrDefault clears the flag when the default goes away
+        // with the column.
+        atthasdef: false,
+        atthasmissing: false,
+        attgenerated: '\0',
+        attisdropped: true,
+        ..row
+    };
+    let mut values = changed_values(live, row_values(&dropped));
+    // The struct holds no list of a user column, so the row loses its
+    // privileges here.
+    values.push((ATTACL_COLUMN, Value::Null));
+    let changes = vec![(ColumnRef::Number(number), values)];
+    emit_update_attributes(program, schema, table_oid, changes)
 }
 
 /// The column of a relation that a change of its row names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ColumnRef {
     /// The column with this number.
-    Number(i64),
+    Number(AttrNumber),
     /// The column with this name.
     Name(String),
 }
@@ -494,7 +743,9 @@ pub(crate) fn emit_update_attributes(
         .into_iter()
         .map(|(column, values)| {
             let (key_column, key_reg) = match column {
-                ColumnRef::Number(number) => (ATTNUM_COLUMN, emit_int_new_reg(program, number)),
+                ColumnRef::Number(number) => {
+                    (ATTNUM_COLUMN, emit_int_new_reg(program, number.stored()))
+                }
                 ColumnRef::Name(name) => (ATTNAME_COLUMN, program.emit_string8_new_reg(name)),
             };
             (key_column, key_reg, values)
@@ -508,7 +759,7 @@ pub(crate) fn emit_update_attributes(
             let changed: Vec<usize> = values.iter().map(|(column, _)| *column).collect();
             // A statement that gives a column the name of another column
             // of its relation does not get here: the engine refuses it.
-            writer.update(program, row, &changed, Duplicates::Refuse, |program| {
+            writer.update(program, row, &changed, |program| {
                 for (column, value) in values {
                     emit_stored_value(program, value, row.column(column));
                 }
@@ -524,27 +775,27 @@ pub(crate) fn emit_update_attributes(
 /// `table_oid` for a statement that changes `old`, the table as the schema
 /// has it, into `new`, without a change of the place of a column: a column
 /// that differs gets its new values, and a column that `old` does not have
-/// gets a row.
+/// gets a row. `numbers` has the numbers of the columns of `new`.
 pub(crate) fn emit_changed_table(
     program: &mut ProgramBuilder,
     schema: &Schema,
     table_oid: i64,
     old: &BTreeTable,
     new: &BTreeTable,
+    numbers: &ColumnNumbers,
 ) -> Result<()> {
     let old_attributes = table_attributes(old)?;
     let new_attributes = table_attributes(new)?;
-    let changes = (1..)
-        .zip(old_attributes.iter().zip(&new_attributes))
-        .map(|(number, (old, new))| {
-            let values = old
-                .stored_values(schema, number)
-                .into_iter()
-                .zip(new.stored_values(schema, number))
-                .enumerate()
-                .filter(|(_, (old, new))| old != new)
-                .map(|(column, (_, new))| (column, new))
-                .collect();
+    let changes = old_attributes
+        .iter()
+        .zip(&new_attributes)
+        .enumerate()
+        .map(|(position, (old, new))| {
+            let number = numbers.number(position);
+            let values = changed_values(
+                old.stored_values(schema, number),
+                new.stored_values(schema, number),
+            );
             (ColumnRef::Number(number), values)
         })
         .collect();
@@ -555,9 +806,95 @@ pub(crate) fn emit_changed_table(
             program,
             schema,
             table_reg,
-            old_attributes.len() as i64 + 1,
+            numbers.number(old_attributes.len()),
             &new_attributes[old_attributes.len()..],
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn number(stored: i64) -> AttrNumber {
+        AttrNumber::from_stored(stored).unwrap()
+    }
+
+    #[test]
+    fn a_dropped_column_leaves_the_numbers_of_the_others() {
+        let columns = ColumnNumbers::of_new_relation(3).without(AttrNumber::FIRST);
+
+        assert_eq!(columns.number(0), number(2));
+        assert_eq!(columns.position(number(3)), Some(1));
+        assert_eq!(columns.position(AttrNumber::FIRST), None);
+        assert_eq!(columns.key_number(Some(1)), Some(number(3)));
+        assert_eq!(columns.key_number(None), None);
+        assert_eq!(columns.without(number(3)).last_number(), Some(number(3)));
+    }
+
+    #[test]
+    fn an_added_column_gets_a_number_that_the_table_never_used() {
+        let columns = ColumnNumbers::of_new_relation(2).without(number(2));
+
+        let added = columns.with_added("t", "c").unwrap();
+
+        assert_eq!(added.number(1), number(3));
+        assert_eq!(added.last_number(), Some(number(3)));
+        assert_eq!(
+            ColumnNumbers::default()
+                .with_added("t", "a")
+                .unwrap()
+                .number(0),
+            number(1)
+        );
+    }
+
+    #[test]
+    fn the_name_of_the_row_of_a_dropped_column_is_taken() {
+        let columns = ColumnNumbers::of_new_relation(2).without(number(2));
+
+        let refused = columns.with_added("t", "........pg.dropped.2........");
+
+        assert!(refused.unwrap_err().to_string().contains("already exists"));
+        assert!(columns
+            .with_added("t", "........pg.dropped.1........")
+            .is_ok());
+    }
+
+    #[test]
+    fn the_stored_rows_give_the_numbers_of_the_columns() {
+        let row = |relation: i64, number: i64, name: &str, dropped: i64| {
+            vec![
+                Value::from_i64(relation),
+                Value::from_i64(number),
+                Value::build_text(name.to_string()),
+                Value::from_i64(dropped),
+                Value::Null,
+            ]
+        };
+        let roles = RoleCatalog::default();
+        let rows = [
+            row(16384, 1, "........pg.dropped.1........", 1),
+            row(16384, 2, "b", 0),
+            row(16390, 1, "a", 0),
+        ];
+
+        let relations = columns_of_relations(&rows, &roles).unwrap();
+
+        let table = &relations[&16384].numbers;
+        assert_eq!(*table, ColumnNumbers::of_new_relation(2).without(number(1)));
+        assert_eq!(relations[&16390].numbers, ColumnNumbers::of_new_relation(1));
+
+        let with_a_gap = [row(16384, 1, "a", 0), row(16384, 3, "c", 0)];
+        assert!(matches!(
+            columns_of_relations(&with_a_gap, &roles),
+            Err(LimboError::Corrupt(_))
+        ));
+        let from_two = [row(16384, 2, "b", 0)];
+        assert!(matches!(
+            columns_of_relations(&from_two, &roles),
+            Err(LimboError::Corrupt(_))
+        ));
+    }
 }

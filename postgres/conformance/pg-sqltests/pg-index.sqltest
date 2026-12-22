@@ -168,9 +168,6 @@ expect {
 }
 
 # PostgreSQL keeps the number of a column when an earlier column is dropped.
-# Turso gives the later columns new numbers in pg_attribute, and indkey
-# follows them.
-@compat-gap "syntax:alter-table"
 test pg-index-indkey-follows-a-dropped-column {
     CREATE TABLE t (a int, b int, c int);
     CREATE INDEX t_c_idx ON t (c);
@@ -185,10 +182,6 @@ test pg-index-indkey-follows-a-dropped-column {
 expect {
     t_c_idx|3|c
     t_cb_idx|3 0 2|c
-}
-expect @tursopg {
-    t_c_idx|2|c
-    t_cb_idx|2 0 1|c
 }
 
 test pg-index-row-of-an-added-constraint {

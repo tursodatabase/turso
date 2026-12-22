@@ -335,11 +335,18 @@ fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_rea
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE docs (id int)").unwrap();
-    conn.inner()
-        .prepare_engine_schema_statement("DELETE FROM pg_class WHERE relname = 'docs'")
-        .unwrap()
-        .run_ignore_rows()
-        .unwrap();
+    // The rows of the columns go too, so that only the class row is missing.
+    for sql in [
+        "DELETE FROM pg_attribute WHERE attrelid = \
+         (SELECT oid FROM pg_class WHERE relname = 'docs')",
+        "DELETE FROM pg_class WHERE relname = 'docs'",
+    ] {
+        conn.inner()
+            .prepare_engine_schema_statement(sql)
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+    }
     let expected = format!(
         "relation \"docs\" of namespace {} has no row in pg_class",
         public_namespace(&conn)
