@@ -42,20 +42,11 @@ jobs:
         name: dev
     - name: Install cargo-nextest
       uses: taiki-e/install-action@nextest
-    - name: Set up Python 3.10
-      uses: useblacksmith/setup-python@v6
-      with:
-        python-version: "3.10"
-    # Needed: nextest compiles every workspace package's test binaries
-    # before filtering, and one of them links the turso_sqlite3 library
-    # this step builds ("library not found: turso_sqlite3" without it).
-    - name: Build
-      run: cargo build --verbose --locked --all-features
     - name: Run fuzz tests
       env:
         RUST_BACKTRACE: 1
         FUZZ_MULTIPLIER: "0.5"
-      run: cargo nextest run --locked --no-fail-fast -E 'binary(fuzz_tests) | binary(pending_byte_tests)' --partition slice:${{ matrix.partition }}/3 --failure-output=final
+      run: cargo nextest run --locked --no-fail-fast -p core_tester --test fuzz_tests --test pending_byte_tests --partition slice:${{ matrix.partition }}/3 --failure-output=final
 
   run-long-fuzz-tests:
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -71,18 +62,11 @@ jobs:
         name: dev
     - name: Install cargo-nextest
       uses: taiki-e/install-action@nextest
-    - name: Set up Python 3.10
-      uses: useblacksmith/setup-python@v6
-      with:
-        python-version: "3.10"
-    # Needed for the same reason as in run-fuzz-tests.
-    - name: Build
-      run: cargo build --verbose --locked --all-features
     - name: Run ignored long fuzz tests
       env:
         RUST_BACKTRACE: 1
         FUZZ_MULTIPLIER: "0.5"
-      run: cargo nextest run --locked --no-fail-fast --run-ignored ignored-only -E 'test(/fuzz_long/)' --failure-output=final
+      run: cargo nextest run --locked --no-fail-fast -p turso_core -p core_tester --run-ignored ignored-only -E 'test(/fuzz_long/)' --failure-output=final
 
   simple-stress-test:
     runs-on: blacksmith-4vcpu-ubuntu-2404
