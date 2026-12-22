@@ -21,6 +21,7 @@ env:
   # Makes the builds and the Rust cache entry smaller. A panic message has its
   # file and line. A backtrace has function names but no line numbers.
   CARGO_PROFILE_RELEASE_DEBUG: "false"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   sqltest-check:
@@ -46,6 +47,7 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         run: |
           make -C sqlite/conformance build-tursodb
+          make -C sqlite/conformance build-runner SQLTEST_RUNNER_DEBUG=1
           make -C postgres/conformance build-tursopg
           make -C postgres/conformance build
           cargo test --no-run --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
@@ -54,20 +56,22 @@ jobs:
     name: Run SQL tests (CLI backend)
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
+    env:
+      # The runner only starts tursodb and compares the output.
+      SQLTEST_RUNNER_DEBUG: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: "./.github/shared/shared-rust-cache"
         with:
           name: sqltest
       - uses: "./.github/shared/install_sqlite"
-      - name: Build tursodb
-        run: make -C sqlite/conformance build-tursodb
-      - name: Build test runner
-        run: make -C sqlite/conformance build-runner
+      # The two builds use different profiles, so they can run at the same time.
+      - name: Build tursodb and the test runner
+        run: make -C sqlite/conformance -j2 build-tursodb build-runner
       - name: Run tests
-        run: make -C sqlite/conformance run-cli CROSS_CHECK_BINARY=sqlite3
+        run: make -C sqlite/conformance run-cli CROSS_CHECK_BINARY=sqlite3 PREBUILT=1
       - name: Run tests (MVCC)
-        run: make -C sqlite/conformance run-cli MVCC=1
+        run: make -C sqlite/conformance run-cli MVCC=1 PREBUILT=1
 
   sqltest-rust:
     name: Run SQL tests (Rust backend)
@@ -101,7 +105,6 @@ jobs:
       CARGO_PROFILE_RELEASE_OFFICIAL_LTO: "false"
       CARGO_PROFILE_RELEASE_OFFICIAL_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OFFICIAL_DEBUG: "false"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # The runner only starts Node.js and compares the output.
       SQLTEST_RUNNER_DEBUG: "1"
     defaults:
