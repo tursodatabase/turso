@@ -14,7 +14,7 @@ use super::{
     plan::{Operation, QueryDestination, Search, SelectPlan},
     planner::TableMask,
 };
-use crate::dialect::{BinaryExprSide, KeyOrder, Strategy};
+use crate::dialect::{BinaryExprSide, Strategy};
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::comparison_affinity;
 use crate::translate::result_row::emit_columns_to_destination;
@@ -707,13 +707,13 @@ fn finish_in_subquery_plan(
 ) -> Result<SubqueryType> {
     // The column types come from the typer. Without a typer they are None.
     let types = plan.result_value_types();
-    let typed_key_collation = match &types {
+    let typed_search = match &types {
         Some(types) => {
             turso_assert!(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            Some(typed_in_subquery_collation(
+            Some(typed_in_subquery_search(
                 lhs,
                 referenced_tables,
                 &tests,
@@ -727,7 +727,7 @@ fn finish_in_subquery_plan(
             None
         }
     };
-    let typed = typed_key_collation.is_some();
+    let typed = typed_search.is_some();
     let lhs = &*lhs;
     let result_columns = plan.select_result_columns();
     let table_references = plan.select_table_references();
@@ -776,9 +776,8 @@ fn finish_in_subquery_plan(
         .enumerate()
         .map(|(i, c)| {
             // The typer refuses a row on the left side, so a typed IN has one column.
-            // A scan reads every stored value, so the order of the index does not matter.
-            let collation = if let Some(collation) = &typed_key_collation {
-                collation.clone().unwrap_or(CollationSeq::BINARY)
+            let collation = if let Some((collation, _)) = &typed_search {
+                collation.clone()
             } else {
                 in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?
             };
@@ -823,44 +822,59 @@ fn finish_in_subquery_plan(
         cursor_id,
         affinity_str: in_affinity_str,
         tests,
-        scan: matches!(typed_key_collation, Some(None)),
+        probe: typed_search.map_or(ast::InSubqueryProbe::OwnOrder, |(_, probe)| probe),
     })
 }
 
-/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`, or None when an index
-/// search cannot run the typer's `=` and the probe must call it on each stored value.
-// FIXME(pg-opfamily): SLOW. None makes `date_col IN (SELECT timestamp_col ..)` read every stored
-// value for each left value. An index search compares the left value with the stored values as if
-// both had one type. It must use PostgreSQL's comparison function for the two types, such as
-// `date_cmp_timestamp`. See https://github.com/tursodatabase/turso/issues/14119
-fn typed_in_subquery_collation(
+/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`, and how the probe finds
+/// the left value in that index.
+fn typed_in_subquery_search(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
     tests: &[ast::InSubqueryColumnTest],
     resolver: &Resolver,
-) -> Result<Option<CollationSeq>> {
+) -> Result<(CollationSeq, ast::InSubqueryProbe)> {
     let typing = resolver.typing.typer();
-    let typer = resolver.catalog.typer();
     let [test] = tests else {
         unreachable!("the typer refuses a row on the left side of IN (subquery)");
-    };
-    let search = |key: ast::ValueType, key_side: BinaryExprSide| -> Result<Option<KeyOrder>> {
-        Ok(typer
-            .key_search(test.operator, test.input_collation, key, key_side)?
-            .filter(|search| search.strategy == Strategy::Equal && search.cross_type.is_none())
-            .map(|search| search.order))
     };
     // The optimizer can also search an index on the left side with each stored value,
     // so a search keyed on the left side must run the operator too.
     let stored = typing.value_type(&test.value, None);
     let left = typing.value_type(lhs, Some(referenced_tables));
-    let (Some(order), Some(_)) = (
-        search(stored, BinaryExprSide::Rhs)?,
-        search(left, BinaryExprSide::Lhs)?,
+    let (Some((collation, cross_type)), Some(_)) = (
+        in_test_key_search(test, stored, BinaryExprSide::Rhs, resolver)?,
+        in_test_key_search(test, left, BinaryExprSide::Lhs, resolver)?,
     ) else {
+        // The probe reads every stored value, so the order of the index does not matter.
+        return Ok((CollationSeq::BINARY, ast::InSubqueryProbe::EachValue));
+    };
+    let probe = match cross_type {
+        Some(order) => ast::InSubqueryProbe::CrossType(order),
+        None => ast::InSubqueryProbe::OwnOrder,
+    };
+    Ok((collation, probe))
+}
+
+/// How to search an index with the `=` of `x IN (SELECT y ...)`: the collation that the index
+/// key must have, and the cross-type order when x and y have different types. None when no
+/// search can run the operator.
+/// - `key`, `key_side`: the type of the operand that the index has as its key, and its side.
+pub(super) fn in_test_key_search(
+    test: &ast::InSubqueryColumnTest,
+    key: ast::ValueType,
+    key_side: BinaryExprSide,
+    resolver: &Resolver,
+) -> Result<Option<(CollationSeq, Option<ast::CrossTypeOrder>)>> {
+    let typer = resolver.catalog.typer();
+    let search = typer
+        .key_search(test.operator, test.input_collation, key, key_side)?
+        .filter(|search| search.strategy == Strategy::Equal);
+    let Some(search) = search else {
         return Ok(None);
     };
-    crate::translate::collate::key_order_collation(typer, stored, order).map(Some)
+    let collation = crate::translate::collate::key_order_collation(typer, key, search.order)?;
+    Ok(Some((collation, search.cross_type)))
 }
 
 /// Assigns registers and cursors to the bound subqueries of a statement clause.

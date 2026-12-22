@@ -3935,7 +3935,7 @@ mod typing {
                             cursor_id,
                             affinity_str,
                             tests: _tests,
-                            scan,
+                            probe,
                         },
                 } => {
                     let [column] = context.subquery_columns(subquery_id)[..] else {
@@ -3975,7 +3975,7 @@ mod typing {
                                 input_collation,
                                 value,
                             }],
-                            scan,
+                            probe,
                         },
                     };
                 }

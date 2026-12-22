@@ -658,6 +658,52 @@ fn a_search_with_a_value_of_another_type_reads_checkpointed_and_new_rows() {
     }
 }
 
+/// The probe searches the values of the subquery, so the work grows with the number of left
+/// values and not with the product: 300 x 300 calls are 90000.
+#[test]
+fn an_in_subquery_of_another_type_does_not_read_each_value_for_each_row() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for (left, right) in [
+        ("date", "timestamp"),
+        ("timestamp", "date"),
+        ("timestamp", "timestamptz"),
+        ("timestamptz", "timestamp"),
+        ("date", "timestamptz"),
+        ("timestamptz", "date"),
+    ] {
+        let day = "('2000-01-01'::timestamp + n * interval '1 day')";
+        in_subquery_steps(&conn, left, right, day);
+    }
+    in_subquery_steps(&conn, "float4", "float8", "n");
+    in_subquery_steps(&conn, "float8", "float4", "n");
+}
+
+/// Runs `IN` and `NOT IN` with 300 values of each type and asserts that they take few steps.
+/// - `value`: the value of row n.
+fn in_subquery_steps(conn: &Connection, left: &str, right: &str, value: &str) {
+    for (table, ty) in [("sl", left), ("sr", right)] {
+        conn.execute(format!("CREATE TABLE {table} (k {ty})"))
+            .unwrap();
+        conn.execute(format!(
+            "INSERT INTO {table} SELECT {value}::{ty} FROM generate_series(1, 300) n"
+        ))
+        .unwrap();
+    }
+    for (operator, expected) in [("IN", 300), ("NOT IN", 0)] {
+        let sql = format!("SELECT count(*) FROM sl WHERE k {operator} (SELECT k FROM sr)");
+        let mut stmt = conn.inner().prepare(&sql).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            [ids(&[expected])],
+            "{sql}"
+        );
+        let steps = stmt.stmt_status(turso_core::StatementStatusCounter::VmStep);
+        assert!(steps < 10_000, "{left} {sql} took {steps} steps");
+    }
+    conn.execute("DROP TABLE sl, sr").unwrap();
+}
+
 /// A set-returning call in a select list runs inside the FROM loops, like ProjectSet. psql's
 /// `\d` foreign key query has one in an IN subquery, which runs once into one ephemeral index.
 #[test]

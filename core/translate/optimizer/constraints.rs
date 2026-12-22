@@ -27,6 +27,7 @@ use crate::{
             break_predicate_at_and_boundaries, rewrite_between_exprs, table_mask_from_expr,
             TableMask,
         },
+        subquery::in_test_key_search,
         Resolver,
     },
     types::Value,
@@ -1174,10 +1175,7 @@ pub(super) fn table_constraints_from_where_clause(
         }
 
         // Handle IN subquery: col IN (SELECT ...)
-        // With `scan`, a search of an index on the left column would not run the operator of the
-        // IN, as in `float8_col IN (SELECT float4_col ..)`.
-        // FIXME(pg-opfamily): SLOW. The index on the left column is not used for such an IN.
-        // See https://github.com/tursodatabase/turso/issues/14119
+        // An [ast::InSubqueryProbe::EachValue] probe has no common order with the left column.
         if let ast::Expr::SubqueryResult {
             subquery_id,
             lhs: Some(lhs_expr),
@@ -1185,7 +1183,8 @@ pub(super) fn table_constraints_from_where_clause(
             query_type:
                 ast::SubqueryType::In {
                     affinity_str,
-                    scan: false,
+                    probe: ast::InSubqueryProbe::OwnOrder | ast::InSubqueryProbe::CrossType(_),
+                    tests,
                     ..
                 },
         } = &term.expr
@@ -1234,7 +1233,17 @@ pub(super) fn table_constraints_from_where_clause(
                 let cmp_aff = (!is_row_value)
                     .then(|| affinity_str.chars().next().map(Affinity::from_char))
                     .flatten();
-                let cmp_collation = Some(in_subquery_collation(subquery)?);
+                let (cmp_collation, cross_type) = match tests.as_slice() {
+                    [] => (in_subquery_collation(subquery)?, None),
+                    [test] => {
+                        let left = ExprContext::new(Some(table_references), resolver)
+                            .dialect_type(lhs_expr)?
+                            .expect("a typed IN has a typed left side");
+                        in_test_key_search(test, left, BinaryExprSide::Lhs, resolver)?
+                            .expect("the probe of the IN searches in the order of the types")
+                    }
+                    _ => unreachable!("the typer refuses a row on the left side of IN (subquery)"),
+                };
 
                 if let Some((table_col_pos, is_rowid)) =
                     in_operand_column(lhs_expr, table_reference.internal_id, rowid_alias_column)
@@ -1264,11 +1273,11 @@ pub(super) fn table_constraints_from_where_clause(
                         is_rowid,
                         comparison_affinity: cmp_aff,
                         null_matching: false,
-                        collation: cmp_collation,
+                        collation: Some(cmp_collation),
                         // The typer does not choose the operator of
                         // `x IN (SELECT y ...)`.
                         typed: false,
-                        cross_type: None,
+                        cross_type: cross_type.map(Box::new),
                         constraining_expr_is_volatile: false,
                     });
                 }

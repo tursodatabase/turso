@@ -1041,11 +1041,8 @@ pub(super) struct InScanTargets {
 /// Emits the probe of a typed `lhs IN (subquery)` that calls the function of `test` on the
 /// value in `lhs_reg` and each value in the ephemeral index `cursor_id`. It jumps to `found` at
 /// the first true result, else to `null` after a NULL result, else to `not_found`. Example:
-/// `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
-// FIXME(pg-opfamily): SLOW. This reads the values of the subquery again for each left value, so
-// 3000 rows against 3000 values is up to 9 million calls. Search the temporary index with
-// PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`.
-// See https://github.com/tursodatabase/turso/issues/14119
+/// `xid_col IN (SELECT int4_col ..)` calls `xideqint4`, which no index search can run, because
+/// xid has no order. It reads the values again for each left value.
 pub(super) fn emit_in_subquery_scan(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
