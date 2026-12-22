@@ -13,7 +13,8 @@ use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
     Dependent, DialectTyper, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
+    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, UsingColumnProblem,
+    Visibility,
 };
 use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
@@ -502,6 +503,14 @@ impl DialectChecks for SqliteDialect {
         sequence_uses: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         sequence_uses()
+    }
+
+    fn check_join_using_column(
+        &self,
+        _column: &str,
+        _problem: &dyn Fn() -> Option<UsingColumnProblem>,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// User tables are in the root namespace, and a statement may read the schema table.

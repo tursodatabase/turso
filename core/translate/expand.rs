@@ -11,6 +11,7 @@
 //! [bind_select]. The ON terms become WHERE terms here, and their
 //! names are bound later with the other clauses of the SELECT core.
 
+use crate::dialect::UsingColumnProblem;
 use crate::namespace::NamespaceRef;
 use crate::sync::{Arc, Mutex};
 use crate::translate::bind::BindContext;
@@ -2852,12 +2853,24 @@ fn plan_join_constraint(
             }
             ast::JoinConstraint::Using(distinct_names) => {
                 // USING join is replaced with a list of equality predicates
-                for distinct_name in distinct_names.iter() {
+                for (name_index, distinct_name) in distinct_names.iter().enumerate() {
                     let cur_table_idx = table_references.joined_tables().len() - 1;
                     let left_tables =
                         &table_references.joined_tables()[first_visible_table..cur_table_idx];
                     turso_assert!(!left_tables.is_empty());
                     let right_table = table_references.joined_tables().last().unwrap();
+                    resolver.catalog.dialect.checks().check_join_using_column(
+                        distinct_name.as_str(),
+                        &|| {
+                            using_column_problem(
+                                distinct_name,
+                                &distinct_names[..name_index],
+                                left_tables,
+                                right_table,
+                                resolver,
+                            )
+                        },
+                    )?;
                     // SQLite checks the right side before it checks ambiguity on the left.
                     // This order decides which error an invalid USING clause reports.
                     let Some((right_col_idx, right_col)) =
@@ -2982,6 +2995,35 @@ fn natural_join_names(
         // SQLite keeps the right column's spelling in the generated USING list.
         .map(|column| ast::Name::exact_str(&column.name))
         .collect()
+}
+
+/// The first problem of `name` in the USING list of a join, in the order in which PostgreSQL's
+/// `transformFromClauseItem` looks for them.
+/// - `earlier_names`: the names before `name` in the list.
+fn using_column_problem(
+    name: &ast::Name,
+    earlier_names: &[ast::Name],
+    left_tables: &[JoinedTable],
+    right_table: &JoinedTable,
+    resolver: &Resolver,
+) -> Option<UsingColumnProblem> {
+    let rules = resolver.schema().ident_rules();
+    let count = |names: &[ast::Name]| {
+        names
+            .iter()
+            .filter(|other| crate::schema::ident::same(rules, other.as_str(), name.as_str()))
+            .count()
+    };
+    if count(earlier_names) > 0 {
+        return Some(UsingColumnProblem::RepeatedInList);
+    }
+    match count(&names_of_star(left_tables, resolver)) {
+        // The caller fails, because the left side does not have the column.
+        0 => None,
+        1 => (count(&names_of_star(std::slice::from_ref(right_table), resolver)) > 1)
+            .then_some(UsingColumnProblem::TwiceOnRight),
+        _ => Some(UsingColumnProblem::TwiceOnLeft),
+    }
 }
 
 /// The names of the columns that `*` gives for `tables`, in a dialect where USING makes a new

@@ -10,7 +10,7 @@ use crate::dialect::{
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
     Dependent, Dialect, DialectChecks, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
     ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, Visibility,
+    SqliteCatalog, UsingColumnProblem, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -486,6 +486,14 @@ impl DialectChecks for DialectThatCannotParse {
         sequence_uses: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         sequence_uses()
+    }
+
+    fn check_join_using_column(
+        &self,
+        _column: &str,
+        _problem: &dyn Fn() -> Option<UsingColumnProblem>,
+    ) -> Result<()> {
+        Ok(())
     }
 
     fn check_names_stored_root_table(
