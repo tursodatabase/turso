@@ -515,16 +515,6 @@ impl Dialect for PostgresDialect {
         !(set_operation || having || aggregates_or_windows || offset || limit_not_positive_constant)
     }
 
-    fn update_from_set_computes_aggregates(&self) -> bool {
-        false
-    }
-
-    // PostgreSQL's transformUpdateStmt binds WHERE first, then RETURNING, then SET.
-    fn update_clause_order(&self) -> [turso_core::dialect::UpdateClause; 3] {
-        use turso_core::dialect::UpdateClause::*;
-        [Where, Returning, Set]
-    }
-
     fn binds_names_at_create(&self) -> bool {
         true
     }
@@ -686,31 +676,6 @@ impl Dialect for PostgresDialect {
 
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
         &[(crate::namespace::PUBLIC_NAMESPACE, "public")]
-    }
-
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
-        true
-    }
-
-    fn constraint_errors_show_values(&self) -> bool {
-        true
-    }
-
-    fn generates_integer_primary_keys(&self) -> bool {
-        false
-    }
-
-    // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
-    // byte order of their names: `tgname` has the collation C, so `"B"` and
-    // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
-    // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
-    // quoted name, as PostgreSQL does, makes this order the same.
-    fn fires_triggers_in_name_order(&self) -> bool {
-        true
-    }
-
-    fn converts_values_before_not_null(&self) -> bool {
-        true
     }
 
     fn checks(&self) -> &dyn DialectChecks {

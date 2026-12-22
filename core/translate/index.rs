@@ -786,7 +786,7 @@ pub(super) fn emit_refill_index(
             });
             // SQLite's message names only the columns, so the program reads the
             // key only for a dialect that shows the values.
-            let constraint_info = if resolver.catalog.dialect.constraint_errors_show_values() {
+            let constraint_info = if resolver.facts().writes.constraint_errors_show_values {
                 // The pseudo cursor still reads the previous record, which has
                 // the same key as the current record.
                 let key_start = program.alloc_registers(columns.len());

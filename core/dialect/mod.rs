@@ -42,7 +42,9 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
-pub use facts::{DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, ValueFacts, SQLITE_FACTS};
+pub use facts::{
+    DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, ValueFacts, WriteFacts, SQLITE_FACTS,
+};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
@@ -79,7 +81,7 @@ use std::{cell::Cell, sync::Arc};
 // prefix and the SQLite fallbacks in parse_table_sql, parse_table_sql_ast and replay.
 pub const POSTGRES_TABLE_SQL_PREFIX: &str = "/* turso_frontend:postgres */ ";
 
-/// A clause of UPDATE that [Dialect::update_clause_order] orders.
+/// A clause of UPDATE that [WriteFacts::update_clause_order] orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateClause {
     Set,
@@ -614,13 +616,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL has the schema public. SQLite has no namespaces.
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)];
 
-    /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
-    /// row was already inserted or updated by the same statement.
-    ///
-    /// PostgreSQL raises an error so that the result does not depend on the
-    /// order of the proposed rows. SQLite updates the row again.
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
-
     /// Which names a clause of a SELECT can read besides the tables of its
     /// own FROM clause.
     ///
@@ -657,51 +652,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// (subselect.c) accepts the query, and it runs the other queries as
     /// they are. So `EXISTS (SELECT max(a), 1/0 FROM t)` fails.
     fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool;
-
-    /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
-    /// an aggregate there aggregates over all the joined rows.
-    /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
-    ///   columns are the SET values (update.c, updateFromSelect), so an
-    ///   aggregate in SET makes that SELECT an aggregate query.
-    /// - In PostgreSQL they are not. An aggregate in SET is an error, with
-    ///   or without FROM (parse_agg.c, check_agglevels_and_constraints,
-    ///   EXPR_KIND_UPDATE_SOURCE).
-    fn update_from_set_computes_aggregates(&self) -> bool;
-
-    /// The order in which UPDATE binds SET, RETURNING and WHERE. It decides which use of a
-    /// parameter types it, and which error comes first. Example: for
-    /// `UPDATE t SET a = nope1 WHERE nope2`, SQLite reports `nope1` and PostgreSQL `nope2`.
-    fn update_clause_order(&self) -> [UpdateClause; 3];
-
-    /// Whether constraint errors report the values that broke the constraint.
-    ///
-    /// PostgreSQL shows them in the error DETAIL. SQLite names only the columns.
-    fn constraint_errors_show_values(&self) -> bool;
-
-    /// Whether INSERT generates a rowid for an `INTEGER PRIMARY KEY` that is
-    /// NULL or not given.
-    ///
-    /// SQLite does. PostgreSQL gives a key that is not given the column
-    /// DEFAULT, and rejects a NULL key.
-    fn generates_integer_primary_keys(&self) -> bool;
-
-    /// Whether the triggers that a statement fires at the same time run in
-    /// the order of their names.
-    ///
-    /// PostgreSQL runs them in the byte order of their names. SQLite runs the
-    /// triggers of a table from the newest to the oldest. The schema keeps a
-    /// quoted name of tursopg in lower case, so the order is the order of
-    /// PostgreSQL only for names in lower case: PostgreSQL runs `"B"` before
-    /// `a`.
-    fn fires_triggers_in_name_order(&self) -> bool;
-
-    /// Whether a statement converts the new values of a row to the types of
-    /// their columns before it checks NOT NULL.
-    ///
-    /// PostgreSQL does, so a value that its conversion turns into NULL fails
-    /// the check. SQLite checks NOT NULL first, unless the table is STRICT
-    /// and has generated columns.
-    fn converts_values_before_not_null(&self) -> bool;
 
     /// Writes the body of `trigger` with `builder`: the subprogram that runs
     /// each time the trigger fires for a row. Core calls this when it

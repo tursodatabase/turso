@@ -2547,7 +2547,7 @@ fn emit_check_constraint_bytecode(
                 );
                 // Only an error that shows its values reads the names.
                 if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
-                    if resolver.catalog.dialect.constraint_errors_show_values() {
+                    if resolver.facts().writes.constraint_errors_show_values {
                         let row_names: Vec<&str> =
                             column_mappings.iter().map(|(name, _)| *name).collect();
                         emit_typed_constraint_values_output(

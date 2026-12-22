@@ -2812,7 +2812,18 @@ mod typing {
                 },
                 ..SQLITE_FACTS
             };
-            &FACTS
+            const WITHOUT_GENERATED_KEYS: DialectFacts = DialectFacts {
+                writes: WriteFacts {
+                    generates_integer_primary_keys: false,
+                    ..FACTS.writes
+                },
+                ..FACTS
+            };
+            if self.generates_no_keys {
+                &WITHOUT_GENERATED_KEYS
+            } else {
+                &FACTS
+            }
         }
 
         fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
@@ -2829,10 +2840,6 @@ mod typing {
         // The typer converts a DEFAULT to the type of its column.
         fn binds_names_at_create(&self) -> bool {
             true
-        }
-
-        fn generates_integer_primary_keys(&self) -> bool {
-            !self.generates_no_keys
         }
 
         // The test typer gives no call a schema.

@@ -1122,7 +1122,7 @@ pub(crate) fn emit_typed_constraint_values_output(
     info: &mut ConstraintInfo,
     row_names: &[&str],
 ) -> Result<()> {
-    if !resolver.catalog.dialect.constraint_errors_show_values() {
+    if !resolver.facts().writes.constraint_errors_show_values {
         return Ok(());
     }
     let names = if info.row_values {

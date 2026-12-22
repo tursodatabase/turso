@@ -2,7 +2,7 @@
 
 use super::{
     CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, LimitOffsetEvaluation,
-    UnchangedChildKeyCheck,
+    UnchangedChildKeyCheck, UpdateClause,
 };
 use crate::translate::planner::ROWID_STRS;
 
@@ -18,6 +18,7 @@ pub struct DialectFacts {
     pub queries: QueryFacts,
     pub values: ValueFacts,
     pub foreign_keys: ForeignKeyFacts,
+    pub writes: WriteFacts,
 }
 
 /// How the names in a statement find what they name.
@@ -136,6 +137,47 @@ pub struct ForeignKeyFacts {
     pub unchanged_child_key_check: UnchangedChildKeyCheck,
 }
 
+/// What INSERT, UPDATE and DELETE do, and the triggers that they fire.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteFacts {
+    /// The order in which UPDATE binds SET, RETURNING and WHERE. It decides which use of a
+    /// parameter types it, and which error comes first. Example: for
+    /// `UPDATE t SET a = nope1 WHERE nope2`, SQLite reports `nope1` and PostgreSQL `nope2`.
+    pub update_clause_order: [UpdateClause; 3],
+
+    /// Whether an aggregate in the SET of `UPDATE ... FROM` aggregates over all the joined rows.
+    /// Example: `UPDATE t SET a = count(*) FROM u` works in SQLite. PostgreSQL fails: aggregate
+    /// functions are not allowed in UPDATE.
+    pub update_from_set_computes_aggregates: bool,
+
+    /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the same statement already inserted
+    /// or updated the conflicting row. Example: `INSERT INTO t VALUES (1, 5), (1, 6)
+    /// ON CONFLICT (a) DO UPDATE SET b = excluded.b` fails in PostgreSQL. SQLite updates the row
+    /// again.
+    pub upsert_rejects_row_written_by_same_statement: bool,
+
+    /// Whether INSERT generates a rowid for an `INTEGER PRIMARY KEY` that is NULL or not given.
+    /// Example: `INSERT INTO t (id) VALUES (NULL)` writes a new id in SQLite. PostgreSQL refuses
+    /// the NULL, and gives a key that is not given the column DEFAULT.
+    pub generates_integer_primary_keys: bool,
+
+    /// Whether a statement converts the new values of a row to the types of their columns before
+    /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
+    /// the check. SQLite checks NOT NULL first, unless the table is STRICT and has generated
+    /// columns.
+    pub converts_values_before_not_null: bool,
+
+    /// Whether constraint errors report the values that broke the constraint. Example: for a
+    /// duplicate key, PostgreSQL adds `Key (a)=(1) already exists.` SQLite names only the
+    /// column: `UNIQUE constraint failed: t.a`.
+    pub constraint_errors_show_values: bool,
+
+    /// Whether the triggers that a statement fires at the same time run in the order of their
+    /// names. Example: after `CREATE TRIGGER a` and `CREATE TRIGGER b` on one table, PostgreSQL
+    /// runs `a` first. SQLite runs the newest trigger first, so `b`.
+    pub fires_triggers_in_name_order: bool,
+}
+
 /// The answers of SQLite.
 pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
@@ -163,5 +205,18 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         checks_restrict_before_actions: false,
         table_removal_runs_actions: true,
         unchanged_child_key_check: UnchangedChildKeyCheck::Always,
+    },
+    writes: WriteFacts {
+        update_clause_order: [
+            UpdateClause::Set,
+            UpdateClause::Returning,
+            UpdateClause::Where,
+        ],
+        update_from_set_computes_aggregates: true,
+        upsert_rejects_row_written_by_same_statement: false,
+        generates_integer_primary_keys: true,
+        converts_values_before_not_null: false,
+        constraint_errors_show_values: false,
+        fires_triggers_in_name_order: false,
     },
 };

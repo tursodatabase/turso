@@ -23,10 +23,6 @@ use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 pub(crate) struct DialectThatCannotParse;
 
 impl Dialect for DialectThatCannotParse {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
@@ -330,10 +326,6 @@ impl Dialect for DialectThatCannotParse {
         &[]
     }
 
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
-        false
-    }
-
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
@@ -347,27 +339,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
-    }
-
-    fn update_from_set_computes_aggregates(&self) -> bool {
-        true
-    }
-
-    fn update_clause_order(&self) -> [crate::dialect::UpdateClause; 3] {
-        use crate::dialect::UpdateClause::*;
-        [Set, Returning, Where]
-    }
-
-    fn constraint_errors_show_values(&self) -> bool {
-        false
-    }
-
-    fn generates_integer_primary_keys(&self) -> bool {
-        true
-    }
-
-    fn converts_values_before_not_null(&self) -> bool {
-        false
     }
 }
 

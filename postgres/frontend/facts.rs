@@ -3,7 +3,7 @@
 use turso_core::dialect::{
     CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
     ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, UnchangedChildKeyCheck,
-    ValueFacts,
+    UpdateClause, ValueFacts, WriteFacts,
 };
 
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
@@ -55,5 +55,24 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         checks_restrict_before_actions: true,
         table_removal_runs_actions: false,
         unchanged_child_key_check: UnchangedChildKeyCheck::RowsOfThisTransaction,
+    },
+    writes: WriteFacts {
+        // PostgreSQL's transformUpdateStmt binds WHERE first, then RETURNING, then SET.
+        update_clause_order: [
+            UpdateClause::Where,
+            UpdateClause::Returning,
+            UpdateClause::Set,
+        ],
+        update_from_set_computes_aggregates: false,
+        upsert_rejects_row_written_by_same_statement: true,
+        generates_integer_primary_keys: false,
+        converts_values_before_not_null: true,
+        constraint_errors_show_values: true,
+        // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
+        // byte order of their names: `tgname` has the collation C, so `"B"` and
+        // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
+        // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
+        // quoted name, as PostgreSQL does, makes this order the same.
+        fires_triggers_in_name_order: true,
     },
 };
