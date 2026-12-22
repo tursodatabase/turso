@@ -1711,12 +1711,11 @@ fn emit_drop_types(
             dropped.push(stored);
         }
     }
-    for stored in &dropped {
-        check_no_dependents(ctx.connection, state, stored, cascade)?;
-    }
     if dropped.is_empty() {
         return Ok(());
     }
+    let domains = dependent_domains(ctx.connection, state, &dropped, cascade)?;
+    dropped.extend(domains);
     let types = open_writer::<PgType>(program, ctx.schema)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     for stored in dropped {
@@ -2221,45 +2220,86 @@ fn check_owner(
     ))
 }
 
-/// Fails as PostgreSQL does when the rows of pg_depend say that another
-/// object depends on the type `stored` or on its array type: with 2BP01, or
-/// with 0A000 for CASCADE, which would drop the other objects too.
-fn check_no_dependents(
+/// `findDependentObjects` and `reportDependentObjects` for DROP TYPE of the types `dropped`,
+/// as the rows of pg_depend give the objects that depend on them. Without CASCADE, fails
+/// with 2BP01 when another object depends on one of them. With CASCADE, returns the domains
+/// that depend on them, which the statement drops too, and fails with 0A000 when another
+/// kind of object depends on them.
+fn dependent_domains<'a>(
     conn: &Connection,
-    state: &SchemaState,
-    stored: &StoredType,
+    state: &'a SchemaState,
+    dropped: &[&StoredType],
     cascade: bool,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<Vec<&'a StoredType>> {
     let type_address = |oid: Oid| Address::whole(i64::from(PgType::OID), i64::from(oid));
-    let dependents = state.depends.dependents(&[type_address(stored.oid)]);
-    let name = format_type(conn, state, stored.oid)?;
-    if dependents.normal.is_empty() {
-        let constraints = state.types.domain_constraints(stored.oid);
-        assert!(
-            dependents.parts.iter().all(|part| {
-                *part == type_address(stored.typarray)
-                    || part.catalog_oid == i64::from(PgConstraint::OID)
-                        && constraints
-                            .iter()
-                            .any(|constraint| i64::from(constraint.oid) == part.oid)
-            }),
-            "only the array type and the constraints of a domain go with it: {:?}",
-            dependents.parts
-        );
+    let targets: Vec<Address> = dropped
+        .iter()
+        .map(|stored| type_address(stored.oid))
+        .collect();
+    let dependents = state.depends.dependents(&targets);
+    if !cascade {
+        // performMultipleDeletions names the object only when it drops one.
+        let name = match dropped {
+            [stored] => Some(format!("type {}", format_type(conn, state, stored.oid)?)),
+            _ => None,
+        };
+        crate::depends::refuse_drop_with_dependents(conn, state, name.as_deref(), &dependents)?;
     }
-    if cascade && !dependents.normal.is_empty() {
+    let domains = dependents
+        .normal
+        .iter()
+        .map(|(object, _)| {
+            (*object == Address::whole(i64::from(PgType::OID), object.oid))
+                .then(|| Oid::try_from(object.oid).ok())
+                .flatten()
+                .and_then(|oid| state.types.by_oid(oid))
+                .filter(|stored| stored.typtype == 'd')
+        })
+        .collect::<Option<Vec<&StoredType>>>();
+    let Some(domains) = domains else {
+        // FIXME(pg-depend): PostgreSQL drops each object that depends on the type. Here
+        // CASCADE drops only domains. The drop of a column, a default, a constraint and the
+        // other kinds of objects replaces this refusal.
         let objects = dependents
             .normal
             .iter()
             .map(|(object, _)| crate::depends::object_description(conn, state, *object))
             .collect::<turso_core::Result<Vec<_>>>()?;
+        let names = dropped
+            .iter()
+            .map(|stored| format_type(conn, state, stored.oid))
+            .collect::<turso_core::Result<Vec<_>>>()?;
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!("DROP TYPE {name} of a type that other objects may depend on is not supported"),
+            format!(
+                "DROP TYPE {} of a type that other objects may depend on is not supported",
+                names.join(", ")
+            ),
             Some(objects.join("\n")),
         ));
-    }
-    crate::depends::refuse_drop_with_dependents(conn, state, &format!("type {name}"), &dependents)
+    };
+    // The other objects that go: the array type and the constraints of each dropped type.
+    let all: Vec<&StoredType> = dropped
+        .iter()
+        .copied()
+        .chain(domains.iter().copied())
+        .collect();
+    assert!(
+        dependents.parts.iter().all(|part| {
+            all.iter().any(|stored| {
+                *part == type_address(stored.typarray)
+                    || part.catalog_oid == i64::from(PgConstraint::OID)
+                        && state
+                            .types
+                            .domain_constraints(stored.oid)
+                            .iter()
+                            .any(|constraint| i64::from(constraint.oid) == part.oid)
+            })
+        }),
+        "only the array types and the constraints of the domains go with them: {:?}",
+        dependents.parts
+    );
+    Ok(domains)
 }
 
 /// The `count` oids that `statement` wrote, from the values of its
