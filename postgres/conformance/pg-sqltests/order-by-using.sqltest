@@ -135,6 +135,43 @@ expect error {
     operator does not exist: json < json
 }
 
+# The operator of a sort key is checked before the other rules of the aggregate call.
+@setup rows
+test order-by-using-in-distinct-aggregate-operator-that-does-not-order-errors {
+    SELECT array_agg(DISTINCT x ORDER BY s USING <=) FROM t;
+}
+@sqlstate 42809
+expect error {
+    operator <= is not a valid ordering operator
+}
+
+@setup rows
+test order-by-using-in-distinct-aggregate-key-that-is-no-argument-errors {
+    SELECT array_agg(DISTINCT x ORDER BY s USING <) FROM t;
+}
+@sqlstate 42P10
+expect error {
+    in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list
+}
+
+@setup rows
+test order-by-using-in-aggregate-in-where-operator-that-does-not-order-errors {
+    SELECT x FROM t WHERE array_agg(x ORDER BY x USING <=) IS NULL;
+}
+@sqlstate 42809
+expect error {
+    operator <= is not a valid ordering operator
+}
+
+@setup rows
+test order-by-using-in-nested-aggregate-operator-that-does-not-order-errors {
+    SELECT array_agg(x ORDER BY sum(x) USING <=) FROM t;
+}
+@sqlstate 42809
+expect error {
+    operator <= is not a valid ordering operator
+}
+
 @setup rows
 test order-by-using-in-subquery {
     SELECT (SELECT x FROM t ORDER BY x USING > NULLS LAST LIMIT 1);

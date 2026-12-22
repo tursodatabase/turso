@@ -1971,17 +1971,6 @@ fn bind_typed_aggregate(
     let is_within_group = !within_group.is_empty();
     let distinct = matches!(distinctness, Some(ast::Distinctness::Distinct));
     let mut order_by = order_by;
-    let mut within_group = within_group;
-    for term in order_by.iter_mut().chain(&mut within_group) {
-        if let Some(ast::SortKeyOrder::UsingOperator(_)) = term.order {
-            let (direction, nulls) =
-                resolver
-                    .typing
-                    .sort_order(term, &term.expr, binding.tables.as_deref())?;
-            term.order = Some(ast::SortKeyOrder::Direction(direction));
-            term.nulls = nulls;
-        }
-    }
     if let ([arg], true, true) = (args.as_slice(), distinct, order_by.is_empty()) {
         // PostgreSQL sorts a DISTINCT aggregate's input by the argument, NULLs last:
         // `array_agg(DISTINCT x)` returns `{1,3,NULL}`. Core sorts so for this ORDER BY.

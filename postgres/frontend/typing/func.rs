@@ -5,15 +5,17 @@
 
 use turso_ast::typed::{CallKind, CallResolution, CallTarget};
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, Distinctness, Expr, FunctionId, SortKeyOrder,
-    SortOrder, SortedColumn, TypeId, Typed, ValueType,
+    self as ast, CoercionForm, CollationId, Distinctness, Expr, FunctionId, NullsOrder,
+    OperatorName, SortKeyOrder, SortOrder, SortedColumn, TypeId, Typed, ValueType,
 };
 use turso_pg_catalog::errcodes;
+use turso_pg_parser::translator::PostgreSQLTranslator;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    existing_type_row, format_type_be, get_array_type, get_base_type, is_preferred_type, ANYOID,
-    RECORDOID, TYPCATEGORY_INVALID, UNKNOWNOID,
+    existing_type_row, format_type_be, get_array_type, get_base_type,
+    get_equality_op_for_ordering_op, is_preferred_type, lookup_type_cache, ANYOID, RECORDOID,
+    TYPCATEGORY_INVALID, UNKNOWNOID,
 };
 use crate::functions::regproc::FUNC_MAX_ARGS;
 use crate::functions::ruleutils::{
@@ -26,6 +28,7 @@ use crate::typing::coerce::{CoercionContext, CoercionPath};
 use crate::typing::namespace::{funcname_get_candidates, Candidate, QualifiedName};
 use crate::typing::nodes::{dialect_type, is_const, is_param, select_common_typmod, typed};
 use crate::typing::oids::*;
+use crate::typing::oper::operator_name;
 use crate::typing::typer::{ParseState, TyperState};
 use turso_core::{LimboError, Result};
 
@@ -1091,13 +1094,67 @@ impl ParseState<'_> {
     /// The type rules of `addTargetToSortList` for an aggregate's sort key.
     fn add_target_to_sort_list(&mut self, sorted: &mut SortedColumn) -> Result<()> {
         let restype = self.coerce_unknown_to_text(&mut sorted.expr)?;
-        if let Some(SortKeyOrder::UsingOperator(_)) = sorted.order {
-            // `StatementTyperState::sort_operator_order` checks the operator.
+        if let Some(SortKeyOrder::UsingOperator(operator)) = &sorted.order {
+            let (order, nulls) = self.sort_operator_order(&sorted.expr, operator, sorted.nulls)?;
+            sorted.order = Some(SortKeyOrder::Direction(order));
+            sorted.nulls = Some(nulls);
             return Ok(());
         }
         let descending = sorted.expect_direction() == SortOrder::Desc;
         self.get_sort_group_operators(restype, !descending, true, descending)?;
         Ok(())
+    }
+
+    /// Port of the `SORTBY_USING` case of `addTargetToSortList`: the order and the NULL order of
+    /// the sort key `key USING operator`. `nulls` is the key's NULLS FIRST or NULLS LAST, if any.
+    /// Example: `ORDER BY x USING >` on an int4 column sorts as `ORDER BY x DESC NULLS FIRST`.
+    pub(super) fn sort_operator_order(
+        &self,
+        key: &Expr,
+        operator: &OperatorName,
+        nulls: Option<NullsOrder>,
+    ) -> Result<(SortOrder, NullsOrder)> {
+        // The caller made an untyped key text.
+        let restype = self.expr_type(key)?;
+        let sortop = self.compatible_oper_opid(operator_name(operator), restype, restype)?;
+        let Some((_eqop, reverse)) = get_equality_op_for_ordering_op(sortop) else {
+            return Err(Report::new(
+                errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+                format!(
+                    "operator {} is not a valid ordering operator",
+                    operator.name
+                ),
+            )
+            .hint("Ordering operators must be \"<\" or \">\" members of btree operator families.")
+            .into());
+        };
+        // Core sorts a key with the btree family of its type's default operator class, in the
+        // order of that family's `<` (ASC) or `>` (DESC).
+        // FIXME(pg-opfamily): an operator of another family, such as `~<~` of text_pattern_ops,
+        // needs a sort with that family's comparison function. A sort key that carries its
+        // family replaces this refusal.
+        let typentry = lookup_type_cache(self, restype)?;
+        let default_operator = if reverse {
+            typentry.gt_opr
+        } else {
+            typentry.lt_opr
+        };
+        if sortop != default_operator {
+            return Err(LimboError::NotSupported(format!(
+                "ORDER BY ... USING {}, which is not an operator of the default btree operator \
+                 class of type {}, is not supported",
+                operator.name,
+                format_type_be(self, restype)?
+            )));
+        }
+        let order = if reverse {
+            SortOrder::Desc
+        } else {
+            SortOrder::Asc
+        };
+        let nulls =
+            nulls.unwrap_or_else(|| PostgreSQLTranslator::postgres_default_nulls_order(order));
+        Ok((order, nulls))
     }
 
     /// The type rules of `transformDistinctClause` for an argument of `agg(DISTINCT ..)`.
