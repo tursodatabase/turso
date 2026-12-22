@@ -982,6 +982,13 @@ impl<'a> Printer<'a> {
         match position.and_then(|position| names.columns().get(position)) {
             Some(named) => Ok((names.name(), &named.name)),
             // pg_get_expr's relation has no column with the number.
+            // FIXME(pg-ruleutils): get_variable of PostgreSQL prints the name
+            // `?dropped?column?` when the number is that of a dropped column
+            // of the relation, and fails only for a number above the last
+            // column. Here both cases fail. Example: CHECK (b > 0) of t(a, b)
+            // printed with o(x, y, z) after o drops y. A check of the number
+            // against `ColumnNumbers::last_number` of the relation would
+            // replace this.
             None => Err(ereport(
                 ERRCODE_INTERNAL_ERROR,
                 format!("invalid attnum {attnum} for relation \"{}\"", names.name()),
