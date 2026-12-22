@@ -640,6 +640,16 @@ impl StatementTyper for PgStatementTyper {
         self.0.finish_expr(expr, place, context)
     }
 
+    fn sort_operator_order(
+        &mut self,
+        key: &ast::Expr,
+        operator: &ast::OperatorName,
+        nulls: Option<ast::NullsOrder>,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<(ast::SortOrder, ast::NullsOrder)> {
+        self.0.sort_operator_order(key, operator, nulls, context)
+    }
+
     fn coerce_to_column(
         &mut self,
         expr: &mut ast::Expr,

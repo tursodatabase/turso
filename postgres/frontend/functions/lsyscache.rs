@@ -720,6 +720,16 @@ fn opclass_row(opclass: Oid) -> &'static PgOpclass {
         .unwrap_or_else(|| panic!("cache lookup failed for opclass {opclass}"))
 }
 
+/// `get_equality_op_for_ordering_op`: the `=` of the B-tree family in which the operator
+/// `opno` is `<` or `>`, and whether `opno` is the `>` (it sorts in reverse). None when the
+/// operator orders nothing, or when the family has no `=` for the type.
+/// Example: `>(integer,integer)` gives `=(integer,integer)` and true.
+pub(crate) fn get_equality_op_for_ordering_op(opno: Oid) -> Option<(Oid, bool)> {
+    let (opfamily, opcintype, strategy) = get_ordering_op_properties(opno)?;
+    let eqop = get_opfamily_member(opfamily, opcintype, opcintype, BT_EQUAL_STRATEGY_NUMBER);
+    (eqop != INVALID_OID).then_some((eqop, strategy == BT_GREATER_STRATEGY_NUMBER))
+}
+
 /// `get_opfamily_member`: the operator of the family `opfamily` that has
 /// the strategy number `strategy` for the two types, or `InvalidOid`.
 fn get_opfamily_member(opfamily: Oid, lefttype: Oid, righttype: Oid, strategy: i16) -> Oid {

@@ -725,6 +725,7 @@ fn exprs_match(
                         && columns1.iter().zip(columns2).all(|(c1, c2)| {
                             c1.order == c2.order
                                 && c1.nulls == c2.nulls
+                                && c1.using == c2.using
                                 && exprs_match(&c1.expr, &c2.expr, operands_can_swap, self_table)
                         })
                 };

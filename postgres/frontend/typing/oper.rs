@@ -8,7 +8,8 @@ use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_array_type, get_base_element_type, get_base_type, BOOLOID, UNKNOWNOID,
+    format_type_be, get_array_type, get_base_element_type, get_base_type, is_binary_coercible,
+    BOOLOID, UNKNOWNOID,
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{Oid, OperatorRow};
@@ -70,6 +71,33 @@ impl TyperState {
             Some(candidate) => Ok((FuncDetailCode::Normal, candidate.oid)),
             None => Ok((FuncDetailCode::Multiple, INVALID_OID)),
         }
+    }
+
+    /// Port of `compatible_oper_opid` with `noError` false: the operator that `oper` finds,
+    /// which must take values of `arg1` and `arg2` as they are, with no conversion.
+    /// Example: `>` for two int4 values is `>(integer,integer)`.
+    pub(super) fn compatible_oper_opid(
+        &self,
+        op: QualifiedName<'_>,
+        arg1: Oid,
+        arg2: Oid,
+    ) -> Result<Oid> {
+        let opform = self
+            .oper(op, arg1, arg2, false)?
+            .expect("oper fails when it finds no operator");
+        if is_binary_coercible(self, arg1, opform.oprleft)?
+            && is_binary_coercible(self, arg2, opform.oprright)?
+        {
+            return Ok(opform.oid);
+        }
+        Err(Report::new(
+            errcodes::ERRCODE_UNDEFINED_FUNCTION,
+            format!(
+                "operator requires run-time type coercion: {}",
+                self.op_signature_string(op, arg1, arg2)?
+            ),
+        )
+        .into())
     }
 
     /// Port of `oper`. With `no_error`, returns None when there is no such operator.
@@ -353,7 +381,7 @@ impl ParseState<'_> {
     }
 }
 
-fn operator_name(name: &OperatorName) -> QualifiedName<'_> {
+pub(super) fn operator_name(name: &OperatorName) -> QualifiedName<'_> {
     QualifiedName {
         schema: name.schema.as_deref(),
         name: &name.name,

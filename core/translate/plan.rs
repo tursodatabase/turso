@@ -4802,6 +4802,10 @@ impl Window {
                 .order_by
                 .iter()
                 .map(|col| {
+                    crate::turso_assert!(
+                        col.using.is_none(),
+                        "the parser refuses ORDER BY ... USING in a window"
+                    );
                     (
                         *col.expr.clone(),
                         col.order.unwrap_or(Self::DEFAULT_SORT_ORDER),

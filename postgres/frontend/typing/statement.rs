@@ -8,14 +8,16 @@ use turso_ast::typed::{
     FunctionVolatility, ResultListUse, UnifyKind,
 };
 use turso_ast::{
-    CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, TypeId, Typed, ValueType,
+    CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, NullsOrder, OperatorName, SortOrder,
+    TypeId, Typed, ValueType,
 };
 use turso_pg_catalog::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_typtype, type_is_rowtype, BOOLOID, INT8OID, TEXTOID, TYPTYPE_BASE,
-    TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE, TYPTYPE_RANGE, UNKNOWNOID,
+    format_type_be, get_equality_op_for_ordering_op, get_typtype, lookup_type_cache,
+    type_is_rowtype, BOOLOID, INT8OID, TEXTOID, TYPTYPE_BASE, TYPTYPE_DOMAIN, TYPTYPE_ENUM,
+    TYPTYPE_MULTIRANGE, TYPTYPE_RANGE, UNKNOWNOID,
 };
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
 use crate::functions::INVALID_OID;
@@ -25,8 +27,9 @@ use crate::typing::collate::CollationState;
 use crate::typing::namespace::get_collation_name;
 use crate::typing::nodes::{self, dialect_type, select_common_typmod, typed};
 use crate::typing::oids::*;
+use crate::typing::oper::operator_name;
 use crate::typing::typer::{StatementTyperState, TyperState};
-use turso_core::Result;
+use turso_core::{LimboError, Result};
 
 impl TyperState {
     /// Returns the type id of boolean, the type that WHERE, HAVING and CHECK require.
@@ -103,6 +106,64 @@ impl StatementTyperState {
             | ExprClauseKind::ValuesRow => {}
         }
         parse.assign_expr_collations(expr)
+    }
+
+    /// Port of the `SORTBY_USING` case of `addTargetToSortList`: the order and the NULL order of
+    /// the sort key `key USING operator`. `nulls` is the key's NULLS FIRST or NULLS LAST, if any.
+    /// Example: `ORDER BY x USING >` on an int4 column sorts as `ORDER BY x DESC NULLS FIRST`.
+    pub(crate) fn sort_operator_order(
+        &mut self,
+        key: &Expr,
+        operator: &OperatorName,
+        nulls: Option<NullsOrder>,
+        context: &dyn ColumnTypes,
+    ) -> Result<(SortOrder, NullsOrder)> {
+        let parse = self.parse_state(context);
+        // The finish of the key made an untyped key text.
+        let restype = parse.expr_type(key)?;
+        let sortop = parse.compatible_oper_opid(operator_name(operator), restype, restype)?;
+        let Some((_eqop, reverse)) = get_equality_op_for_ordering_op(sortop) else {
+            return Err(Report::new(
+                errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+                format!(
+                    "operator {} is not a valid ordering operator",
+                    operator.name
+                ),
+            )
+            .hint("Ordering operators must be \"<\" or \">\" members of btree operator families.")
+            .into());
+        };
+        // Core sorts a key with the btree family of its type's default operator class, in the
+        // order of that family's `<` (ASC) or `>` (DESC).
+        // FIXME(pg-opfamily): an operator of another family, such as `~<~` of text_pattern_ops,
+        // needs a sort with that family's comparison function. A sort key that carries its
+        // family replaces this refusal.
+        let typentry = lookup_type_cache(&*parse, restype)?;
+        let default_operator = if reverse {
+            typentry.gt_opr
+        } else {
+            typentry.lt_opr
+        };
+        if sortop != default_operator {
+            return Err(LimboError::NotSupported(format!(
+                "ORDER BY ... USING {}, which is not an operator of the default btree operator \
+                 class of type {}, is not supported",
+                operator.name,
+                format_type_be(&*parse, restype)?
+            )));
+        }
+        let order = if reverse {
+            SortOrder::Desc
+        } else {
+            SortOrder::Asc
+        };
+        // With no NULLS clause, NULLs sort as the largest value.
+        let nulls = nulls.unwrap_or(if reverse {
+            NullsOrder::First
+        } else {
+            NullsOrder::Last
+        });
+        Ok((order, nulls))
     }
 
     /// Converts `expr` to the type of the column `target`.

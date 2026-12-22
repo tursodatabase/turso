@@ -1063,7 +1063,11 @@ fn bind_select_clauses(
                 binder,
                 connection,
             )?;
-            key.push((o.expr, o.order.unwrap_or(ast::SortOrder::Asc), o.nulls));
+            let (order, nulls) =
+                resolver
+                    .typing
+                    .sort_order(&o, &o.expr, Some(&plan.table_references))?;
+            key.push((o.expr, order, nulls));
             order_by_errors.push(order_by_codegen_error.take());
         }
         if let Some(ast::SelectDistinctness::DistinctOn(distinct_on)) = &mut distinctness {
@@ -1680,6 +1684,10 @@ fn bind_window_clause(
             .order_by
             .iter()
             .map(|col| {
+                crate::turso_assert!(
+                    col.using.is_none(),
+                    "the parser refuses ORDER BY ... USING in a window"
+                );
                 (
                     *col.expr.clone(),
                     col.order.unwrap_or(SortOrder::Asc),
@@ -2752,12 +2760,13 @@ fn resolve_compound_order_by(
         .map(|(index, term)| {
             let (column, collation) =
                 resolve_compound_order_by_expr(&term.expr, plans, root, resolver, index + 1)?;
-            Ok((
-                column,
-                term.order.unwrap_or(ast::SortOrder::Asc),
-                term.nulls,
-                collation,
-            ))
+            // Each arm's result column has the same type, so the first arm decides the order.
+            let (order, nulls) = resolver.typing.sort_order(
+                term,
+                &plans[0].result_columns[column].expr,
+                Some(&plans[0].table_references),
+            )?;
+            Ok((column, order, nulls, collation))
         })
         .collect::<Result<Vec<_>>>()
         .map(Some)
