@@ -370,6 +370,10 @@ impl Dialect for SqliteDialect {
         ForeignKeyOrder::NewestFirst
     }
 
+    fn referenced_key_change(&self) -> turso_core::dialect::ReferencedKeyChange {
+        turso_core::dialect::ReferencedKeyChange::UnequalValue
+    }
+
     fn checks_restrict_before_actions(&self) -> bool {
         false
     }

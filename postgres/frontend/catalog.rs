@@ -621,6 +621,13 @@ impl Dialect for PostgresDialect {
         ForeignKeyOrder::OldestFirst
     }
 
+    // FIXME(pg-triggers): PostgreSQL's FK triggers act only when the key's stored bytes
+    // change (RI_FKey_pk_upd_check_required). Core compares the keys as records.
+    // A port of those triggers would replace this.
+    fn referenced_key_change(&self) -> turso_core::dialect::ReferencedKeyChange {
+        turso_core::dialect::ReferencedKeyChange::OtherStoredBytes
+    }
+
     // FIXME(pg-triggers): PostgreSQL puts the triggers of the keys that
     // reference a deleted or updated row in a queue, and the triggers that an
     // action fires go to the end of that queue. So `ON DELETE RESTRICT` and

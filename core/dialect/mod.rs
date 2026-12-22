@@ -652,6 +652,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// the keys were created.
     fn foreign_key_order(&self) -> ForeignKeyOrder;
 
+    /// How an UPDATE decides that it changed a referenced key, so that the foreign key's
+    /// ON UPDATE action and checks run. Example: with a numeric key 1.0 and ON UPDATE
+    /// CASCADE, `UPDATE p SET k = 1.00` changes the child row to 1.00 in PostgreSQL.
+    fn referenced_key_change(&self) -> ReferencedKeyChange;
+
     /// Whether a new connection checks foreign keys. The connection can
     /// change it later with [crate::Connection::set_foreign_keys_enabled].
     ///
@@ -942,6 +947,15 @@ pub enum ForeignKeyOrder {
     NewestFirst,
     /// The oldest key comes first, as in PostgreSQL.
     OldestFirst,
+}
+
+/// When an UPDATE changes a referenced key ([Dialect::referenced_key_change]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferencedKeyChange {
+    /// The new value is not equal to the old one under the column's comparison. SQLite.
+    UnequalValue,
+    /// The stored bytes differ, even if the values are equal (1.0 and 1.00). PostgreSQL.
+    OtherStoredBytes,
 }
 
 /// How the counts of LIMIT and OFFSET are computed

@@ -353,6 +353,10 @@ impl Dialect for DialectThatCannotParse {
         ForeignKeyOrder::NewestFirst
     }
 
+    fn referenced_key_change(&self) -> super::ReferencedKeyChange {
+        super::ReferencedKeyChange::UnequalValue
+    }
+
     fn checks_restrict_before_actions(&self) -> bool {
         false
     }

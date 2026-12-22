@@ -7509,8 +7509,14 @@ pub enum FkCheckParent {
 impl ResolvedFkRef {
     /// Whether this foreign key's child table is the same table as its parent.
     pub(crate) fn is_self_referencing(&self) -> bool {
-        self.child_namespace == self.fk.parent_namespace
-            && self.child_table.name.is(self.fk.parent_table.as_str())
+        self.child_is_parent_of(&self.fk)
+    }
+
+    /// Whether this foreign key's child table is the table that `fk`, a foreign key of the
+    /// same database, references.
+    pub(crate) fn child_is_parent_of(&self, fk: &ForeignKey) -> bool {
+        self.child_namespace == fk.parent_namespace
+            && self.child_table.name.is(fk.parent_table.as_str())
     }
 
     /// The parent key: the parent key column of each key column, in order.

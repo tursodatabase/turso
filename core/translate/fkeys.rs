@@ -19,7 +19,7 @@ use crate::translate::expr::{
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
-    dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
+    dialect::{ForeignKeyComparison, ReferencedKeyChange, UnchangedChildKeyCheck},
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
     schema::{
         BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
@@ -29,7 +29,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
+        insn::{to_u32, CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -109,6 +109,16 @@ impl FkActionCompileStack {
             shared: Rc::clone(shared),
             slot,
         }
+    }
+
+    /// Whether one of the action programs being compiled runs inside a statement that
+    /// writes to the child table of `fk_ref`. The first program runs inside the user's
+    /// statement, and each other program inside the program before it.
+    fn runs_inside_a_write_to_child_of(&self, fk_ref: &ResolvedFkRef) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .any(|entry| fk_ref.child_is_parent_of(&entry.foreign_key))
     }
 
     /// Whether the innermost action program being compiled is the SET
@@ -567,11 +577,12 @@ struct PreparedParentUpdateKeys<'a> {
 }
 
 /// Consecutive foreign keys, in `affected_parent_fks` order, that reference
-/// the same parent key.
+/// the same parent key and have the same [referenced_key_change].
 #[derive(Clone, Copy)]
 struct ParentKeyRun<'a> {
     /// The index of the parent key in `PreparedParentUpdateKeys::keys`.
     key_idx: usize,
+    key_change: ReferencedKeyChange,
     fks: &'a [ResolvedFkRef],
 }
 
@@ -713,12 +724,18 @@ pub(super) fn emit_fk_update_checks(
     )?;
 
     // Phase 2: Parent OLD checks, in dialect.foreign_key_order().
-    for &ParentKeyRun { key_idx, fks } in &prepared.runs {
+    for &ParentKeyRun {
+        key_idx,
+        key_change,
+        fks,
+    } in &prepared.runs
+    {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
         let changed = program.allocate_label();
         emit_key_change_check(
             program,
+            key_change,
             key.old_key_start,
             key.new_key_start,
             key.parent_key.iter().map(|parent| &parent.collation),
@@ -762,7 +779,12 @@ pub(super) fn emit_fk_update_checks(
     }
 
     // Phase 4: Parent NEW repair decrements.
-    for &ParentKeyRun { key_idx, fks } in &prepared.runs {
+    for &ParentKeyRun {
+        key_idx,
+        key_change,
+        fks,
+    } in &prepared.runs
+    {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
         // The run skips its probes only when all its keys count in one
@@ -780,6 +802,7 @@ pub(super) fn emit_fk_update_checks(
         let changed = program.allocate_label();
         emit_key_change_check(
             program,
+            key_change,
             key.old_key_start,
             key.new_key_start,
             key.parent_key.iter().map(|parent| &parent.collation),
@@ -908,12 +931,17 @@ fn prepare_parent_update_keys<'a>(
     let mut run_start = 0;
     while run_start < key_indices.len() {
         let key_idx = key_indices[run_start];
+        let key_change = referenced_key_change(resolver, &affected_parent_fks[run_start]);
         let mut run_end = run_start + 1;
-        while run_end < key_indices.len() && key_indices[run_end] == key_idx {
+        while run_end < key_indices.len()
+            && key_indices[run_end] == key_idx
+            && referenced_key_change(resolver, &affected_parent_fks[run_end]) == key_change
+        {
             run_end += 1;
         }
         runs.push(ParentKeyRun {
             key_idx,
+            key_change,
             fks: &affected_parent_fks[run_start..run_end],
         });
         run_start = run_end;
@@ -1774,13 +1802,78 @@ fn copy_key_from_values(
     Ok(())
 }
 
+/// When an UPDATE changes the parent key of `fk_ref`.
+fn referenced_key_change(resolver: &Resolver, fk_ref: &ResolvedFkRef) -> ReferencedKeyChange {
+    // FIXME(pg-triggers): PostgreSQL runs the triggers of a foreign key after the whole
+    // statement. We run them after each row. When the statement also updates the child table,
+    // a later child row still has its old key, so RESTRICT would fail for
+    // `UPDATE t SET a = 1.00, b = NULL`, where b references a. Until we have a queue of
+    // triggers, such a key changes only when its value does.
+    let statement_writes_to_child = fk_ref.is_self_referencing()
+        || resolver
+            .fork_shared
+            .fk_action_compile_stack
+            .runs_inside_a_write_to_child_of(fk_ref);
+    if statement_writes_to_child {
+        return ReferencedKeyChange::UnequalValue;
+    }
+    resolver.catalog.dialect.referenced_key_change()
+}
+
+/// Emit instructions that jump to `skip_label` when the parent key did not change by `rule`
+/// and to `changed_label` when it did.
+fn emit_key_change_check<'a>(
+    program: &mut ProgramBuilder,
+    rule: ReferencedKeyChange,
+    old_key_start: usize,
+    new_key_start: usize,
+    parent_collations: impl ExactSizeIterator<Item = &'a CollationSeq>,
+    skip_label: BranchOffset,
+    changed_label: BranchOffset,
+) {
+    match rule {
+        ReferencedKeyChange::UnequalValue => emit_unequal_key_check(
+            program,
+            old_key_start,
+            new_key_start,
+            parent_collations,
+            skip_label,
+            changed_label,
+        ),
+        ReferencedKeyChange::OtherStoredBytes => {
+            // Two keys have the same record only when every column has the same stored
+            // bytes. Two NULLs have the same bytes.
+            let records = program.alloc_registers(2);
+            for (key_start, record) in [(old_key_start, records), (new_key_start, records + 1)] {
+                program.emit_insn(Insn::MakeRecord {
+                    start_reg: to_u32(key_start),
+                    count: to_u32(parent_collations.len()),
+                    dest_reg: to_u32(record),
+                    index_name: None,
+                    affinity_str: None,
+                });
+            }
+            program.emit_insn(Insn::Eq {
+                lhs: records,
+                rhs: records + 1,
+                target_pc: skip_label,
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            program.emit_insn(Insn::Goto {
+                target_pc: changed_label,
+            });
+        }
+    }
+}
+
 /// Emit instructions to detect if key values have changed between old and new
 /// registers. NULL values compare equal here, and each key column compares with
 /// the collation of its parent column, matching SQLite's FK action WHEN guard
 /// (`old.k IS new.k`, where old.k has the parent column's collation). Jumps to
 /// `skip_label` if all values are equal, falls through to `changed_label` if
 /// any differ.
-fn emit_key_change_check<'a>(
+fn emit_unequal_key_check<'a>(
     program: &mut ProgramBuilder,
     old_key_start: usize,
     new_key_start: usize,
@@ -2537,6 +2630,7 @@ pub(super) fn fire_fk_update_actions(
         let key_changed = program.allocate_label();
         emit_key_change_check(
             program,
+            referenced_key_change(resolver, fk_ref),
             old_key_start,
             new_key_start,
             fk_ref.parent_key().map(|parent| &parent.collation),
@@ -2766,7 +2860,7 @@ mod tests {
         let changed = program.allocate_label();
 
         let binary = CollationSeq::BINARY;
-        emit_key_change_check(&mut program, 1, 2, std::iter::once(&binary), skip, changed);
+        emit_unequal_key_check(&mut program, 1, 2, std::iter::once(&binary), skip, changed);
 
         assert!(
             program.insns.iter().any(|insn| matches!(
