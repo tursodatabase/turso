@@ -654,6 +654,14 @@ impl<'a> Printer<'a> {
                 self.buf
                     .push_str(&format!(" {opname} {} (", if *any { "ANY" } else { "ALL" }));
                 self.get_rule_expr_paren(array, true, node)?;
+                // `i = ANY ((SELECT ARRAY[5]))` reads back as ANY over the rows of the subquery.
+                // A cast makes it an array: `i = ANY ((SELECT ARRAY[5])::integer[])`.
+                if matches!(array, Expr::Typed(typed) if matches!(**typed, Typed::ExecParam { .. }))
+                {
+                    let (ty, modifier) = self.expr_type(array)?;
+                    let name = self.typer.format_type_with_typemod(ty, modifier)?;
+                    self.buf.push_str(&format!("::{name}"));
+                }
                 self.buf.push(')');
                 self.close_paren();
                 Ok(())
@@ -1880,6 +1888,44 @@ mod tests {
                 PrintMode::PLAIN,
             );
             assert_eq!(printed.unwrap(), expected, "{written}");
+        }
+    }
+
+    /// Each pair is a policy condition and PostgreSQL 18's pg_get_expr text. That text is
+    /// read and printed again, as a restore of a dump does.
+    #[test]
+    fn any_and_all_of_an_array_subquery_read_back() {
+        let conn = connection();
+        conn.execute("CREATE TABLE p (team int)").unwrap();
+        let (namespace, table) = table(&conn, "p");
+        for (written, expected) in [
+            (
+                "team = ANY ((SELECT ARRAY[5])::int[])",
+                "(team = ANY (( SELECT ARRAY[5] AS \"array\")::integer[]))",
+            ),
+            (
+                "team < ALL ((SELECT ARRAY[5, 6])::int[])",
+                "(team < ALL (( SELECT ARRAY[5, 6] AS \"array\")::integer[]))",
+            ),
+            (
+                "team = ANY ((SELECT ARRAY[5::int8])::int[])",
+                "(team = ANY ((( SELECT ARRAY[(5)::bigint] AS \"array\"))::integer[]))",
+            ),
+            (
+                "team = ANY ((SELECT ARRAY[5]) || 6)",
+                "(team = ANY ((( SELECT ARRAY[5] AS \"array\") || 6)))",
+            ),
+        ] {
+            for text in [written, expected] {
+                let printed = print_stored_expression(
+                    conn.inner(),
+                    namespace,
+                    AnalyzedExpression::Policy(&table),
+                    &condition("p", text),
+                    PrintMode::PLAIN,
+                );
+                assert_eq!(printed.unwrap(), expected, "{text}");
+            }
         }
     }
 

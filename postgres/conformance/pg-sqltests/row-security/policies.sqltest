@@ -689,6 +689,30 @@ expect @tursopg error {
     subqueries in policies are not supported
 }
 
+# Policies q and s are made from the text that p and r print, as a restore of a dump does.
+test policy-with-any-and-all-of-an-array-subquery-reads-back {
+    CREATE ROLE rp_alice_94;
+    CREATE TABLE rp_docs_94 (id INT PRIMARY KEY);
+    INSERT INTO rp_docs_94 VALUES (1), (5), (9);
+    ALTER TABLE rp_docs_94 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_docs_94 USING (id = ANY ((SELECT ARRAY[5])::int[]));
+    CREATE POLICY q ON rp_docs_94 USING ((id = ANY (( SELECT ARRAY[5] AS "array")::integer[])));
+    CREATE POLICY r ON rp_docs_94 USING (id < ALL ((SELECT ARRAY[5, 6])::int[]));
+    CREATE POLICY s ON rp_docs_94 USING ((id < ALL (( SELECT ARRAY[5, 6] AS "array")::integer[])));
+    GRANT SELECT ON rp_docs_94 TO rp_alice_94;
+    SELECT policyname, qual FROM pg_policies WHERE tablename = 'rp_docs_94' ORDER BY policyname;
+    SET ROLE rp_alice_94;
+    SELECT id FROM rp_docs_94 ORDER BY id;
+}
+expect {
+    p|(id = ANY (( SELECT ARRAY[5] AS "array")::integer[]))
+    q|(id = ANY (( SELECT ARRAY[5] AS "array")::integer[]))
+    r|(id < ALL (( SELECT ARRAY[5, 6] AS "array")::integer[]))
+    s|(id < ALL (( SELECT ARRAY[5, 6] AS "array")::integer[]))
+    1
+    5
+}
+
 test policy-with-plus-any-of-a-subquery-is-rejected {
     CREATE TABLE rp_docs_93 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_93 USING ((id + ANY (SELECT 5)) = 6);
