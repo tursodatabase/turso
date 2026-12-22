@@ -4406,6 +4406,7 @@ pub mod tests {
                             expr: Box::new(id("b")),
                             order: None,
                             nulls: None,
+                            using: None,
                         }],
                         where_clause: Some(Box::new(id("c"))),
                     }),

@@ -2333,6 +2333,8 @@ pub struct SortedColumn {
     pub order: Option<SortOrder>,
     /// `NULLS FIRST` / `NULLS LAST`
     pub nulls: Option<NullsOrder>,
+    /// `USING operator`. The operator decides the order, so `order` is None.
+    pub using: Option<OperatorName>,
 }
 
 /// `LIMIT`

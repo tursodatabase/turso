@@ -1578,6 +1578,7 @@ mod tests {
                 expr: Box::new(ast::Expr::Id(name("name"))),
                 order: None,
                 nulls: None,
+                using: None,
             }],
             with_clause: vec![],
             where_clause: None,

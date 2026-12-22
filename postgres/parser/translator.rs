@@ -567,6 +567,7 @@ impl PostgreSQLTranslator {
                                             expr: Box::new(ast::Expr::Id(exact_name(c))),
                                             order: None,
                                             nulls: None,
+                                            using: None,
                                         })
                                         .collect(),
                                     auto_increment: false,
@@ -1704,6 +1705,7 @@ impl PostgreSQLTranslator {
                     expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
                     order: None,
                     nulls: None,
+                    using: None,
                 })
                 .collect(),
             conflict_clause: None,
@@ -2064,7 +2066,12 @@ impl PostgreSQLTranslator {
             };
 
             let nulls = Self::translate_nulls_order(elem.nulls_ordering, order);
-            columns.push(ast::SortedColumn { expr, order, nulls });
+            columns.push(ast::SortedColumn {
+                expr,
+                order,
+                nulls,
+                using: None,
+            });
         }
 
         let where_clause = if let Some(ref wc) = idx.where_clause {
@@ -4938,6 +4945,7 @@ impl PostgreSQLTranslator {
                                 expr: Box::new(ast::Expr::Id(exact_name(&idx_elem.name))),
                                 order: None,
                                 nulls: None,
+                                using: None,
                             })
                         }
                         _ => Err(ParseError::internal_error(
@@ -5122,7 +5130,12 @@ impl PostgreSQLTranslator {
                     };
 
                     let nulls = Self::translate_nulls_order(sort_by.sortby_nulls, order);
-                    sorted_columns.push(ast::SortedColumn { expr, order, nulls });
+                    sorted_columns.push(ast::SortedColumn {
+                        expr,
+                        order,
+                        nulls,
+                        using: None,
+                    });
                 }
                 other => unreachable!("the grammar gives no ORDER BY item {other:?}"),
             }

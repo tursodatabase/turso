@@ -439,6 +439,7 @@ fn sorted(terms: Vec<(Expr, bool)>) -> Vec<SortedColumn> {
             expr: Box::new(expr),
             order: descending.then_some(SortOrder::Desc),
             nulls: None,
+            using: None,
         })
         .collect()
 }

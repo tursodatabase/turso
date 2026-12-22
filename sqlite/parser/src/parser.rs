@@ -3244,6 +3244,7 @@ impl<'a> Parser<'a> {
             expr,
             order: sort_order,
             nulls,
+            using: None,
         })
     }
 
@@ -6771,7 +6772,7 @@ mod tests {
                                                 SortedColumn {
                                                     expr: Box::new(Expr::Id(Name::exact("test".to_owned()))),
                                                     order: Some(SortOrder::Asc),
-                                                    nulls: Some(NullsOrder::Last),
+                                                    nulls: Some(NullsOrder::Last), using: None,
                                                 }
                                             ],
                                             frame_clause: None,
@@ -8955,7 +8956,7 @@ mod tests {
                         SortedColumn {
                             expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                             order: None,
-                            nulls: None,
+                            nulls: None, using: None,
                         },
                     ],
                     limit: None,
@@ -8983,7 +8984,7 @@ mod tests {
                         SortedColumn {
                             expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                             order: Some(SortOrder::Desc),
-                            nulls: Some(NullsOrder::First),
+                            nulls: Some(NullsOrder::First), using: None,
                         },
                     ],
                     limit: None,
@@ -9011,7 +9012,7 @@ mod tests {
                         SortedColumn {
                             expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                             order: Some(SortOrder::Asc),
-                            nulls: Some(NullsOrder::Last),
+                            nulls: Some(NullsOrder::Last), using: None,
                         },
                     ],
                     limit: None,
@@ -11513,7 +11514,7 @@ mod tests {
                     columns: vec![SortedColumn {
                         expr: Box::new(Expr::Id(Name::exact("bar".to_owned()))),
                         order: None,
-                        nulls: None,
+                        nulls: None, using: None,
                     }],
                     where_clause: None,
                     using: None,
@@ -11534,7 +11535,7 @@ mod tests {
                     columns: vec![SortedColumn {
                         expr: Box::new(Expr::Id(Name::exact("bar".to_owned()))),
                         order: None,
-                        nulls: None,
+                        nulls: None, using: None,
                     }],
                     where_clause: Some(Box::new(
                         Expr::Literal(Literal::Numeric("1".to_owned()))
@@ -11669,7 +11670,7 @@ mod tests {
                                         SortedColumn {
                                             expr: Box::new(Expr::Id(Name::exact("bar".to_owned()))),
                                             order: None,
-                                            nulls: None,
+                                            nulls: None, using: None,
                                         },
                                     ],
                                     auto_increment: true,
@@ -11729,7 +11730,7 @@ mod tests {
                                         SortedColumn {
                                             expr: Box::new(Expr::Id(Name::exact("bar".to_owned()))),
                                             order: None,
-                                            nulls: None,
+                                            nulls: None, using: None,
                                         },
                                     ],
                                     conflict_clause:  Some(ResolveType::Rollback)
@@ -12151,12 +12152,12 @@ mod tests {
                                         SortedColumn {
                                             expr: Box::new(Expr::Id(Name::exact("bar".to_owned()))),
                                             order: None,
-                                            nulls: None
+                                            nulls: None, using: None
                                         },
                                         SortedColumn {
                                             expr: Box::new(Expr::Id(Name::exact("baz".to_owned()))),
                                             order: None,
-                                            nulls: None
+                                            nulls: None, using: None
                                         },
                                     ],
                                     where_clause: None,
@@ -12981,7 +12982,7 @@ mod tests {
                     columns: vec![SortedColumn {
                         expr: Box::new(Expr::Id(Name::exact("x".to_owned()))),
                         order: None,
-                        nulls: None,
+                        nulls: None, using: None,
                     }],
                     where_clause: None,
                     using: Some(Name::exact("custom_index".to_owned())),

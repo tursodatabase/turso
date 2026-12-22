@@ -458,6 +458,7 @@ fn chain_inline_window_base(
                 expr: Box::new(expr),
                 order: Some(order),
                 nulls,
+                using: None,
             })
             .collect();
     }

@@ -1978,6 +1978,7 @@ fn bind_typed_aggregate(
             expr: arg.clone(),
             order: None,
             nulls: Some(ast::NullsOrder::Last),
+            using: None,
         });
     }
     let crate::dialect::CallTarget::Function(function) = chosen.target else {

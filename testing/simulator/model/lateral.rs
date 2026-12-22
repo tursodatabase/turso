@@ -248,6 +248,7 @@ impl LateralSelect {
                 )))),
                 order: Some(*order),
                 nulls: None,
+                using: None,
             })
             .collect();
         select.limit = join.limit.map(|limit| ast::Limit {

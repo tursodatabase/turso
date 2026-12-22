@@ -402,6 +402,7 @@ impl Select {
                                 SortOrder::Desc => Some(ast::SortOrder::Desc),
                             },
                             nulls: None,
+                            using: None,
                         })
                         .collect()
                 })
