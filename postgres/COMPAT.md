@@ -523,7 +523,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | TABLE statement | ✅ Supported | |
 | Underscores (_) for thousands separators | ✅ Supported | |
 | unnest/array_agg | 🟡 Partial | array_agg works; unnest of one array works in FROM and as a whole item of a select list; unnest of several arrays, `unnest(a, b)`, fails with 0A000 |
-| Upsert (INSERT ... ON CONFLICT DO ...) | ✅ Supported | DO NOTHING and DO UPDATE SET ... (with EXCLUDED and conflict targets) |
+| Upsert (INSERT ... ON CONFLICT DO ...) | ✅ Supported | DO NOTHING and DO UPDATE SET ... (with EXCLUDED and conflict targets); to use a partial unique index, the target must repeat the WHERE of the index as CREATE INDEX has it, and a different WHERE is rejected |
 | Window functions | ❌ Not supported | Each call with an OVER clause fails with 0A000 |
 | WITHIN GROUP clause | ❌ Not supported | mode(), percentile_cont() and percentile_disc() fail with 0A000 |
 | WITH ORDINALITY clause | 🟡 Partial | Works on generate_series(), unnest(), json_each(), current_schema(), current_database(), version(), and on json_to_record / json_to_recordset and their jsonb_ variants in `ROWS FROM (f(...) AS (...))`; rejected on other functions and on ROWS FROM with several functions. Two columns with the same name, as in `generate_series(1, 2) WITH ORDINALITY AS ordinality`, are rejected. The ordinality column has type `bigint`, as in PostgreSQL |

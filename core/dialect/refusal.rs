@@ -64,7 +64,10 @@ pub enum Refusal<'a> {
         in_result_list: bool,
     },
     /// No unique index matches the ON CONFLICT target.
-    NoConflictTarget,
+    /// - `partial_index_has_other_where`: a partial unique index has the target's columns, but
+    ///   its WHERE is written differently. With the index `(a) WHERE b > 0`, PostgreSQL accepts
+    ///   `ON CONFLICT (a) WHERE b > 5`. Turso fails with 0A000.
+    NoConflictTarget { partial_index_has_other_where: bool },
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
@@ -162,7 +165,7 @@ impl Refusal<'_> {
                 columns,
                 in_result_list: false,
             } => format!("sub-select returns {columns} columns - expected 1"),
-            Self::NoConflictTarget => {
+            Self::NoConflictTarget { .. } => {
                 "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_string()
             }
             Self::ReservedObjectName { name } => {

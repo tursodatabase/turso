@@ -1,6 +1,6 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
-use crate::error::sqlstate_error;
+use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use turso_core::dialect::{Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
@@ -117,7 +117,20 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             format!("relation \"{name}\" does not exist"),
             None,
         ),
-        Refusal::NoConflictTarget => sqlstate_error(
+        // FIXME(pg-predtest): PostgreSQL uses a partial index when the target's WHERE implies
+        // the index's WHERE (predicate_implied_by in predtest.c). Core only compares the two
+        // as written. It also fails here with 0A000 when PostgreSQL finds no index: for the
+        // index `(a) WHERE b > 0`, PostgreSQL fails `ON CONFLICT (a) WHERE b < 0` with 42P10.
+        Refusal::NoConflictTarget {
+            partial_index_has_other_where: true,
+        } => sqlstate_error_with_hint(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "ON CONFLICT with a WHERE that is not written as the WHERE of the partial index is not supported",
+            "Use the same WHERE as in CREATE UNIQUE INDEX.",
+        ),
+        Refusal::NoConflictTarget {
+            partial_index_has_other_where: false,
+        } => sqlstate_error(
             ERRCODE_INVALID_COLUMN_REFERENCE,
             "there is no unique or exclusion constraint matching the ON CONFLICT specification",
             None,
