@@ -151,10 +151,6 @@ impl Dialect for DialectThatCannotParse {
         Ok(crate::dialect::StoredRewrite::ByEngine)
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        &[]
-    }
-
     fn apply_schema_state_rows(
         &self,
         _schema: &mut Schema,
@@ -166,10 +162,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
-    }
-
-    fn registers_engine_table_modules(&self) -> bool {
-        true
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -191,10 +183,6 @@ impl Dialect for DialectThatCannotParse {
         _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
     ) -> Option<String> {
         None
-    }
-
-    fn binds_names_at_create(&self) -> bool {
-        false
     }
 
     fn stored_expression_bind_failure(
@@ -226,10 +214,6 @@ impl Dialect for DialectThatCannotParse {
         _name: &str,
     ) -> Vec<Dependent> {
         Vec::new()
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        false
     }
 
     fn catalog(&self) -> &dyn Catalog {
@@ -319,10 +303,6 @@ impl Dialect for DialectThatCannotParse {
         _namespace: NamespaceId,
         _name: &str,
     ) -> &'a [RowPolicy] {
-        &[]
-    }
-
-    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
         &[]
     }
 

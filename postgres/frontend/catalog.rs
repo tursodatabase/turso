@@ -314,10 +314,6 @@ impl Dialect for PostgresDialect {
         Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        crate::schema_state::RECOVERED_TABLES
-    }
-
     fn apply_schema_state_rows(
         &self,
         schema: &mut Schema,
@@ -418,10 +414,6 @@ impl Dialect for PostgresDialect {
         register_catalog_modules(options)
     }
 
-    fn registers_engine_table_modules(&self) -> bool {
-        false
-    }
-
     /// None: the typer chooses each call's function from pg_proc.
     fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
         Ok(None)
@@ -515,10 +507,6 @@ impl Dialect for PostgresDialect {
         !(set_operation || having || aggregates_or_windows || offset || limit_not_positive_constant)
     }
 
-    fn binds_names_at_create(&self) -> bool {
-        true
-    }
-
     // FIXME(pg-search-path): a load binds stored text without a session's search_path,
     // so an unqualified name that the statement found is missing (for example a
     // sequence in a function body). Internal errors stay schema load errors.
@@ -563,10 +551,6 @@ impl Dialect for PostgresDialect {
         name: &str,
     ) -> Vec<Dependent> {
         relation_dependents(schema, namespace, name)
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        true
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -674,16 +658,12 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
-    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
-        &[(crate::namespace::PUBLIC_NAMESPACE, "public")]
-    }
-
     fn checks(&self) -> &dyn DialectChecks {
         self
     }
 
     /// The typer of `schema`'s frontend state, or the built-in typer before that state loads.
-    /// A load builds only the state tables before the state ([`Dialect::schema_state_tables`]).
+    /// A load builds only the state tables before the state ([`crate::dialect::SchemaFacts::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
             Some(state) => state.typer(),
@@ -695,7 +675,7 @@ impl Dialect for PostgresDialect {
 impl PostgresDialect {
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
-    /// ([`Dialect::schema_state_tables`]) before the state, and they use no other types.
+    /// ([`crate::dialect::SchemaFacts::state_tables`]) before the state, and they use no other types.
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,

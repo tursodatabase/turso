@@ -1305,12 +1305,23 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         "catalog-test"
     }
 
-    fn catalog(&self) -> &dyn turso_core::Catalog {
-        &self.catalog
+    fn facts(&self) -> &DialectFacts {
+        const WITH_NAMESPACES: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                supports_namespaces: true,
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        if self.namespaces {
+            &WITH_NAMESPACES
+        } else {
+            &SQLITE_FACTS
+        }
     }
 
-    fn supports_namespaces(&self) -> bool {
-        self.namespaces
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &self.catalog
     }
 }
 
@@ -2810,6 +2821,11 @@ mod typing {
                     nan_is_a_value: true,
                     ..SQLITE_FACTS.values
                 },
+                schema: SchemaFacts {
+                    // The typer converts a DEFAULT to the type of its column.
+                    binds_names_at_create: true,
+                    ..SQLITE_FACTS.schema
+                },
                 ..SQLITE_FACTS
             };
             const WITHOUT_GENERATED_KEYS: DialectFacts = DialectFacts {
@@ -2835,11 +2851,6 @@ mod typing {
             _schema: Option<&'a turso_core::schema::Schema>,
         ) -> Option<&'a dyn DialectTyper> {
             Some(&self.typer)
-        }
-
-        // The typer converts a DEFAULT to the type of its column.
-        fn binds_names_at_create(&self) -> bool {
-            true
         }
 
         // The test typer gives no call a schema.
@@ -9240,8 +9251,15 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        &["st"]
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                state_tables: &["st"],
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 
     fn apply_schema_state_rows(

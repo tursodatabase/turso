@@ -4,6 +4,7 @@ use super::{
     CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, LimitOffsetEvaluation,
     UnchangedChildKeyCheck, UpdateClause,
 };
+use crate::namespace::NamespaceId;
 use crate::translate::planner::ROWID_STRS;
 
 /// The constant answers of a dialect: where SQLite and PostgreSQL differ, and which way
@@ -19,6 +20,7 @@ pub struct DialectFacts {
     pub values: ValueFacts,
     pub foreign_keys: ForeignKeyFacts,
     pub writes: WriteFacts,
+    pub schema: SchemaFacts,
 }
 
 /// How the names in a statement find what they name.
@@ -178,6 +180,43 @@ pub struct WriteFacts {
     pub fires_triggers_in_name_order: bool,
 }
 
+/// What a database contains, and how its schema is loaded.
+#[derive(Debug, Clone, Copy)]
+pub struct SchemaFacts {
+    /// Whether a database supports namespaces. If true, the objects of a namespace are kept in
+    /// the schema rows of the main database under names that contain the id of the namespace,
+    /// such as `__turso_ns16384_users`, and no user object can have such a name. PostgreSQL
+    /// stores its schemas this way. In SQLite such a name is an ordinary name.
+    pub supports_namespaces: bool,
+
+    /// The namespaces that a new database has. PostgreSQL has the schema `public`. The catalog
+    /// stores no row for them. When DROP SCHEMA drops one, the catalog records that, and gives
+    /// its id to [crate::schema::Schema::load_namespace_names] when the schema is loaded.
+    pub default_namespaces: &'static [(NamespaceId, &'static str)],
+
+    /// The tables that hold the dialect's catalog rows, such as PostgreSQL's `pg_type` and
+    /// `pg_enum` rows for `CREATE TYPE`. Empty for SQLite. A schema load builds these tables and
+    /// gives their rows to [crate::dialect::Dialect::apply_schema_state_rows] before it builds
+    /// the other tables ([crate::schema::SchemaRowsPart]).
+    pub state_tables: &'static [&'static str],
+
+    /// Whether core registers its built-in table-valued function modules, such as
+    /// `generate_series`. `json_each` is in every dialect's schema. PostgreSQL has its own
+    /// functions in FROM: `SELECT * FROM generate_series(1, 3)` calls the `pg_proc` function.
+    pub registers_engine_table_modules: bool,
+
+    /// Whether an expression stored in the schema is bound when it is created. Example:
+    /// `CREATE TABLE t (a DEFAULT (nope(1)))` works in SQLite and fails when an INSERT uses the
+    /// default. PostgreSQL refuses the CREATE TABLE.
+    ///
+    /// Workaround: true also binds stored expressions (DEFAULT, CHECK, generated columns, index
+    /// expressions) in a last load step, after the dialect state that they name. Example:
+    /// `DEFAULT 'sad'::mood` needs the type `mood` from `CREATE TYPE`.
+    // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
+    // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
+    pub binds_names_at_create: bool,
+}
+
 /// The answers of SQLite.
 pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
@@ -218,5 +257,12 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
+    },
+    schema: SchemaFacts {
+        supports_namespaces: false,
+        default_namespaces: &[],
+        state_tables: &[],
+        registers_engine_table_modules: true,
+        binds_names_at_create: false,
     },
 };

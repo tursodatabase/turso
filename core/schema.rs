@@ -215,7 +215,7 @@ type StoredView = (NamespaceId, String, i64);
 
 /// Which rows of `sqlite_schema` a read of it builds.
 ///
-/// Workaround: a dialect with state tables ([crate::dialect::Dialect::schema_state_tables])
+/// Workaround: a dialect with state tables ([crate::dialect::SchemaFacts::state_tables])
 /// reads `sqlite_schema` twice. The first read builds the state tables, the dialect
 /// then gets its state from their rows, and the second read builds the rest. The stored
 /// text of a table names types that only the state has, such as `mood` from
@@ -232,7 +232,7 @@ pub(crate) enum SchemaRowsPart {
 impl SchemaRowsPart {
     /// The part that the first read of `sqlite_schema` builds.
     pub(crate) fn first(dialect: &dyn crate::dialect::Dialect) -> Self {
-        if dialect.schema_state_tables().is_empty() {
+        if dialect.facts().schema.state_tables.is_empty() {
             Self::All
         } else {
             Self::StateTables
@@ -241,7 +241,8 @@ impl SchemaRowsPart {
 
     /// Whether this part builds the row of type `ty` named `name`.
     fn has(self, dialect: &dyn crate::dialect::Dialect, ty: &str, name: &str) -> bool {
-        let is_state_table = || ty == "table" && dialect.schema_state_tables().contains(&name);
+        let is_state_table =
+            || ty == "table" && dialect.facts().schema.state_tables.contains(&name);
         match self {
             Self::All => true,
             Self::StateTables => is_state_table(),
@@ -294,9 +295,9 @@ impl StoredBindFailure {
     /// Workaround: how a schema load for `dialect` binds stored expressions. None when the
     /// last load step binds them ([load::StoredExpressions]), not
     /// [Schema::populate_views_then_indices].
-    /// See [crate::dialect::Dialect::binds_names_at_create].
+    /// See [crate::dialect::SchemaFacts::binds_names_at_create].
     pub(crate) fn of_load(dialect: &dyn crate::dialect::Dialect) -> Option<Self> {
-        (!dialect.binds_names_at_create()).then_some(Self::OfLoad)
+        (!dialect.facts().schema.binds_names_at_create).then_some(Self::OfLoad)
     }
 }
 
@@ -3128,7 +3129,7 @@ impl Schema {
                 .map_err(|err| malformed(name, err))?;
                 Ok(expr)
             };
-            let binds_defaults = resolver.catalog.dialect.binds_names_at_create();
+            let binds_defaults = resolver.facts().schema.binds_names_at_create;
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
                 for (name, table) in &namespace.tables {
@@ -3414,7 +3415,9 @@ impl Schema {
     /// rows in the file: MVCC recovery gives its rows to the dialect.
     fn state_table_sources(&self, dialect: &dyn crate::dialect::Dialect) -> Vec<StateTableSource> {
         dialect
-            .schema_state_tables()
+            .facts()
+            .schema
+            .state_tables
             .iter()
             .filter_map(|&table| {
                 let bt = self.get_btree_table(NamespaceId::ROOT, table)?;

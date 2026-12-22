@@ -43,7 +43,8 @@ pub use catalog::{
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
 pub use facts::{
-    DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, ValueFacts, WriteFacts, SQLITE_FACTS,
+    DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
+    SQLITE_FACTS,
 };
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
@@ -205,8 +206,8 @@ impl dyn Dialect {
     /// schema rebuild.
     pub fn new_schema(&self) -> Result<Schema> {
         Ok(crate::schema::builtin::schema_builder(self.ident_rules())?
-            .supports_namespaces(self.supports_namespaces())
-            .default_namespaces(self.default_namespaces())
+            .supports_namespaces(self.facts().schema.supports_namespaces)
+            .default_namespaces(self.facts().schema.default_namespaces)
             .foreign_key_order(self.facts().foreign_keys.order)
             .build())
     }
@@ -354,27 +355,13 @@ pub trait Dialect: Send + Sync + 'static {
         change: &TableChange<'_>,
     ) -> Result<StoredRewrite>;
 
-    /// The tables that hold the dialect's catalog rows, such as PostgreSQL's `pg_type` and
-    /// `pg_enum` rows for `CREATE TYPE`. Empty for SQLite. A schema load builds these
-    /// tables and gives their rows to [`Dialect::apply_schema_state_rows`] before it builds
-    /// the other tables ([crate::schema::SchemaRowsPart]).
-    fn schema_state_tables(&self) -> &'static [&'static str];
-
-    /// Applies rows of [`Dialect::schema_state_tables`] to the dialect's state of `schema`.
+    /// Applies rows of [`SchemaFacts::state_tables`] to the dialect's state of `schema`.
     /// A schema load gives it all rows of these tables. MVCC log recovery cannot run
     /// statements, so it gives it the changed rows of the log. SQLite asserts that `rows` is
     /// empty.
     fn apply_schema_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
-
-    /// Whether core registers its built-in table-valued function modules, such as
-    /// `generate_series`. `json_each` is in every dialect's schema.
-    ///
-    /// SQLite does. PostgreSQL does not, because it has its own functions in FROM:
-    /// `FROM generate_series(1, 3)` calls the pg_proc function and gives one column
-    /// named `generate_series`, and core's module declares SQLite column types.
-    fn registers_engine_table_modules(&self) -> bool;
 
     /// Resolve a function name in user SQL to the engine's function IR.
     ///
@@ -421,22 +408,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
-    /// Whether an expression stored in the schema is bound when it is
-    /// created. A sequence, or an SQL function of the dialect, named without
-    /// a schema is bound to the schema it is found in, and a call in a
-    /// column DEFAULT is chosen and checked.
-    ///
-    /// SQLite stores such an expression as written and resolves it when a
-    /// statement uses it, so a database can hold a DEFAULT that names no
-    /// function and must still open.
-    ///
-    /// Workaround: true also binds stored expressions (DEFAULT, CHECK, generated
-    /// columns, index expressions) in a last load step, after the dialect state that
-    /// they name. Example: `DEFAULT 'sad'::mood` needs the type `mood` from `CREATE TYPE`.
-    // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
-    // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
-    fn binds_names_at_create(&self) -> bool;
-
     /// Returns the error for a schema change after which a stored expression does not bind.
     /// SQLite returns `malformed`, a corrupt schema error. PostgreSQL fails with 0A000,
     /// because the database is not corrupt: the load only lacks the session's search path.
@@ -476,15 +447,6 @@ pub trait Dialect: Send + Sync + 'static {
         namespace: NamespaceId,
         name: &str,
     ) -> Vec<Dependent>;
-
-    /// Whether a database of this dialect supports namespaces: the objects of
-    /// a namespace are kept in the schema rows of the main database
-    /// under names that encode the namespace's id, which the loader decodes
-    /// and which no user object may be named.
-    ///
-    /// PostgreSQL stores its schemas this way. SQLite has no namespaces, so
-    /// a name that looks like a mangled name is an ordinary name.
-    fn supports_namespaces(&self) -> bool;
 
     /// Where the dialect stores the objects of a database. SQLite stores them
     /// as rows of `sqlite_schema`, with [`SqliteCatalog`].
@@ -607,14 +569,6 @@ pub trait Dialect: Send + Sync + 'static {
         namespace: NamespaceId,
         name: &str,
     ) -> &'a [RowPolicy];
-
-    /// The namespaces that a new database has. The catalog stores no row
-    /// for them. When DROP SCHEMA drops one, the catalog records that, and
-    /// gives its id to [`Schema::load_namespace_names`] when the schema is
-    /// loaded.
-    ///
-    /// PostgreSQL has the schema public. SQLite has no namespaces.
-    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)];
 
     /// Which names a clause of a SELECT can read besides the tables of its
     /// own FROM clause.
@@ -823,7 +777,7 @@ pub struct WrittenCall {
     pub target: CallTarget,
 }
 
-/// A changed row of a [`Dialect::schema_state_tables`] table.
+/// A changed row of a [`SchemaFacts::state_tables`] table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaStateRow {
     pub table: &'static str,

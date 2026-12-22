@@ -10303,7 +10303,8 @@ pub(super) fn op_function(
                     };
                     let rename_to =
                         normalize_ident(connection.ident_rules(), original_rename_to.as_str());
-                    let supports_namespaces = connection.dialect().supports_namespaces();
+                    let supports_namespaces =
+                        connection.dialect().facts().schema.supports_namespaces;
                     let row_namespace =
                         crate::namespace::demangle_name(supports_namespaces, &name).0;
 
@@ -17327,7 +17328,7 @@ pub(super) fn op_alter_column(
                     btree.replace_column_foreign_keys(
                         &new_name,
                         &definition.constraints,
-                        conn.dialect().supports_namespaces(),
+                        conn.dialect().facts().schema.supports_namespaces,
                     )?;
                 }
 

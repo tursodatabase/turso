@@ -3893,7 +3893,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
 /// checkpoint: scans the on-disk `sqlite_schema` B-tree (root page 1) and overlays the
 /// MVCC delta visible at `snapshot_ts`, matching exactly the rows the checkpoint
 /// collects. The live schema would include post-snapshot objects and mis-map index ids.
-/// It then reads the dialect's state tables ([crate::dialect::Dialect::schema_state_tables])
+/// It then reads the dialect's state tables ([crate::dialect::SchemaFacts::state_tables])
 /// the same way, because indexes take their columns' types, such as a domain or an enum,
 /// from the dialect state. The connection that runs the checkpoint can have older types.
 enum BuildLocalSchemaViewState {
@@ -3970,12 +3970,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
     }
 
     /// The state tables in the snapshot's `sqlite_schema` rows, in the order of
-    /// [crate::dialect::Dialect::schema_state_tables], the first one last.
+    /// [crate::dialect::SchemaFacts::state_tables], the first one last.
     fn state_table_scans(
         &self,
         schema_rows: &HashMap<i64, ImmutableRecordRef<'static>>,
     ) -> Result<std::vec::Vec<StateTableScan>> {
-        let state_tables = self.connection.dialect().schema_state_tables();
+        let state_tables = self.connection.dialect().facts().schema.state_tables;
         let mut scans = std::vec::Vec::new();
         let records = schema_rows.values().map(|record| record.get_payload());
         for (table, root_page) in state_table_root_pages(state_tables, records)? {

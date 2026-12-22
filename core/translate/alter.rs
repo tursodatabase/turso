@@ -526,7 +526,7 @@ pub(super) fn translate_alter_table(
     validate(
         &alter_table,
         table_name,
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.facts().schema.supports_namespaces,
         connection,
     )?;
     reject_alter_of_view(&alter_table, table_name, resolver, namespace)?;
@@ -1041,7 +1041,7 @@ pub(super) fn translate_alter_table(
             btree.replace_column_foreign_keys(
                 &new_column_name,
                 &constraints,
-                resolver.catalog.dialect.supports_namespaces(),
+                resolver.facts().schema.supports_namespaces,
             )?;
 
             for constraint in &constraints {
@@ -1598,7 +1598,7 @@ pub(super) fn translate_alter_table(
                 table.replace_column_foreign_keys(
                     col_name,
                     &definition.constraints,
-                    resolver.catalog.dialect.supports_namespaces(),
+                    resolver.facts().schema.supports_namespaces,
                 )?;
                 table.prepare_generated_columns()?;
                 table.bind_expressions(namespace, resolver)?;
@@ -1995,7 +1995,7 @@ fn translate_add_constraint(
                 btree.name.as_str(),
                 &constraint,
                 next_foreign_key_decl_order(&btree),
-                dialect.supports_namespaces(),
+                dialect.facts().schema.supports_namespaces,
                 btree.name.rules(),
                 dialect.facts().foreign_keys.column_count_check,
             )?);

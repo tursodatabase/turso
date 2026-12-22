@@ -659,7 +659,7 @@ fn analyze_statement(
         return bind_statement(stmt, resolver, binder, connection, root).map(Statement::Query);
     }
     let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
-    if resolver.catalog.dialect.binds_names_at_create() {
+    if resolver.facts().schema.binds_names_at_create {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
         }

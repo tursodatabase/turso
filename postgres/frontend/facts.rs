@@ -1,9 +1,11 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
+use crate::namespace::PUBLIC_NAMESPACE;
+use crate::schema_state::RECOVERED_TABLES;
 use turso_core::dialect::{
     CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
-    ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, UnchangedChildKeyCheck,
-    UpdateClause, ValueFacts, WriteFacts,
+    ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
+    UnchangedChildKeyCheck, UpdateClause, ValueFacts, WriteFacts,
 };
 
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
@@ -74,5 +76,12 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
         // quoted name, as PostgreSQL does, makes this order the same.
         fires_triggers_in_name_order: true,
+    },
+    schema: SchemaFacts {
+        supports_namespaces: true,
+        default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
+        state_tables: RECOVERED_TABLES,
+        registers_engine_table_modules: false,
+        binds_names_at_create: true,
     },
 };

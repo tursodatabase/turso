@@ -686,7 +686,7 @@ fn analyze_column_default(
     column: &Column,
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
-    if !resolver.catalog.dialect.binds_names_at_create() {
+    if !resolver.facts().schema.binds_names_at_create {
         resolver.typing.assert_no_typer(
             "a typed dialect binds a column DEFAULT to convert it to the column's type",
         );
