@@ -771,7 +771,7 @@ jobs:
         with:
           name: differential-fuzzer
       - name: Build differential_fuzzer
-        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
       - name: Run differential_fuzzer on ${{ github.event_name == 'pull_request' && 'fixed' || 'random' }} seeds
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -798,7 +798,7 @@ jobs:
             exit_code=0
             # One slow statement must not consume the complete CI job.
             timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
-              target/debug/differential_fuzzer \
+              target/simulator/differential_fuzzer \
                 --seed "$seed" --profile ${{ matrix.profile }} ${{ matrix.flags }} -n 1000 2>&1 \
               | tee "$log" \
               || exit_code=$?
@@ -856,7 +856,7 @@ jobs:
         with:
           name: differential-fuzzer
       - name: Build differential_fuzzer
-        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
       - name: Run differential_fuzzer in IVM mode on a fixed set of seeds
         run: |
           # Reproduce a failure locally with:
@@ -866,7 +866,7 @@ jobs:
             exit_code=0
             # One slow statement must not consume the complete CI job.
             timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
-              target/debug/differential_fuzzer \
+              target/simulator/differential_fuzzer \
                 --seed "$seed" --profile ${{ matrix.profile }} -n 1000 --ivm \
               || exit_code=$?
             if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
@@ -919,15 +919,15 @@ jobs:
           name: differential-fuzzer
           save: ${{ github.ref == 'refs/heads/main' }}
       - name: Build differential_fuzzer
-        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
       # The sql_gen tests check that the generator writes type-correct
       # PostgreSQL; they skip without a server (PG_DSN), as in the workspace
       # test jobs.
       - name: Check the PostgreSQL mode comparison logic, smoke test and generator
         run: |
           postgres/conformance/with-postgres.sh bash -c '
-            cargo test -p differential-fuzzer pg &&
-              cargo test -p sql_gen --test postgres_dialect type_correct
+            cargo test --profile simulator -p differential-fuzzer pg &&
+              cargo test --profile simulator -p sql_gen --test postgres_dialect type_correct
           '
       - name: Run differential_fuzzer in PostgreSQL mode on ${{ github.event_name == 'pull_request' && 'fixed' || 'random' }} seeds
         run: |
@@ -954,7 +954,7 @@ jobs:
               # One slow statement must not consume the complete CI job.
               # $2 is unquoted so that it splits into flags, or none.
               timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
-                target/debug/differential_fuzzer --dialect postgres \
+                target/simulator/differential_fuzzer --dialect postgres \
                   --seed "$seed" --profile "$1" -n 1000 $2 \
                 || exit_code=$?
               if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
@@ -1007,7 +1007,7 @@ jobs:
         with:
           name: differential-fuzzer
       - name: Build differential_fuzzer
-        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
       - name: Report which known gaps reproduce
         run: |
           # Reproduce one gap locally with:
@@ -1025,7 +1025,7 @@ jobs:
             log="$RUNNER_TEMP/known-gap-run.log"
             run() {
               timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
-                target/debug/differential_fuzzer --dialect "$dialect" \
+                target/simulator/differential_fuzzer --dialect "$dialect" \
                   --profile foreign-keys -n 800 "$@" >"$log" 2>&1
             }
             # tursopg always uses MVCC and refuses --mvcc.
@@ -1039,7 +1039,7 @@ jobs:
                 if run $mode --seed "$seed"; then passing="$passing $seed"; fi
               done
               echo "Seeds that pass with every gap avoided${mode:+ ($mode)}:$passing"
-              for gap in $(target/debug/differential_fuzzer --dialect "$dialect" $mode --list-known-gaps); do
+              for gap in $(target/simulator/differential_fuzzer --dialect "$dialect" $mode --list-known-gaps); do
                 # The --mvcc pass lists every gap; check only the new ones.
                 case "$checked" in *" $gap "*) continue ;; esac
                 checked="$checked$gap "
