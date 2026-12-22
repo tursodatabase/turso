@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use turso_core::ast::{self, RefAct};
-use turso_core::dialect::{AddColumn, AddConstraint, CreateTable, DropColumn};
+use turso_core::dialect::{AddColumn, AddConstraint, AlterColumn, CreateTable, DropColumn};
 use turso_core::schema::{BTreeTable, CheckConstraint, ForeignKey, Schema, Table};
 use turso_core::{
     AnalyzedExpression, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId,
@@ -373,8 +373,6 @@ pub(crate) fn emit_added_column_not_null(
     let Some(written) = not_null_of_definition(column.definition) else {
         return Ok(());
     };
-    let schema = ctx.connection.current_schema();
-    let schema_names = crate::catalog::constraint_names(&schema, column.namespace);
     let position = column.table.columns().len() - 1;
     let name = match written {
         Some(name) => {
@@ -386,17 +384,67 @@ pub(crate) fn emit_added_column_not_null(
             )?;
             name.to_string()
         }
-        None => available_object_name(
-            &class.relname,
-            Some(column.table.columns()[position].name.as_str()),
-            "not_null",
-            |name| Ok::<_, LimboError>(schema_names.contains_key(name)),
+        None => default_not_null_name(
+            ctx,
+            column.namespace,
+            class,
+            column.table.columns()[position].name.as_str(),
         )?,
     };
     let constraint = not_null_constraint(column.namespace, name, position);
     let table_oid_reg = emit_oid(program, class.oid);
     let regs = OidRegs::of_table(program, table_oid_reg);
     emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
+}
+
+/// Emits the change of the NOT NULL constraint of `column`, an `ALTER COLUMN` of the table
+/// `class`: a new row for SET NOT NULL and the deletion of the row for DROP NOT NULL. SET NOT
+/// NULL of a column that has the constraint keeps its row.
+pub(crate) fn emit_altered_column_not_null(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &AlterColumn<'_>,
+    class: &RelationClass,
+) -> Result<()> {
+    let table = column
+        .dialect_table
+        .expect("the PostgreSQL frontend stores the text of each user table");
+    let (position, _) = table
+        .get_column(column.old_name)
+        .expect("ALTER COLUMN keeps the name of the column");
+    let old = constraint_catalog(ctx.schema)
+        .expect("a table with a class row has its constraints in the schema state")
+        .of_table(class.oid)
+        .find(|constraint| {
+            constraint.kind == ConstraintKind::NotNull
+                && constraint.columns == [position as i64 + 1]
+        });
+    match (old, not_null_of_definition(column.definition)) {
+        (Some(_), Some(_)) | (None, None) => Ok(()),
+        (Some(old), None) => emit_drop_constraints(program, ctx.schema, vec![old.oid]),
+        (None, Some(_)) => {
+            let name = default_not_null_name(ctx, column.namespace, class, column.old_name)?;
+            let constraint = not_null_constraint(column.namespace, name, position);
+            let table_oid_reg = emit_oid(program, class.oid);
+            let regs = OidRegs::of_table(program, table_oid_reg);
+            emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
+        }
+    }
+}
+
+/// The name of a new NOT NULL constraint of the column `column` of the table `class` when the
+/// statement writes none, such as `t_s_not_null`. No constraint of the schema has the name.
+fn default_not_null_name(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    class: &RelationClass,
+    column: &str,
+) -> Result<String> {
+    let schema_names =
+        crate::catalog::constraint_names(&ctx.connection.current_schema(), namespace);
+    available_object_name(&class.relname, Some(column), "not_null", |name| {
+        Ok::<_, LimboError>(schema_names.contains_key(name))
+    })
 }
 
 /// Emits the row of the PRIMARY KEY or UNIQUE constraint with the name

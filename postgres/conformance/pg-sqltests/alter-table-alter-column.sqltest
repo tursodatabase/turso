@@ -1,0 +1,498 @@
+# ALTER TABLE ... ALTER COLUMN with SET DEFAULT, DROP DEFAULT, SET NOT NULL
+# and DROP NOT NULL. PostgreSQL changes the row of the default in
+# pg_attrdef or pg_attribute.attnotnull (ATExecColumnDefault,
+# ATExecSetNotNull and ATExecDropNotNull of tablecmds.c). SET NOT NULL first
+# reads the rows of the table.
+
+@database :memory:
+
+setup columns {
+    CREATE TABLE t (
+        id int PRIMARY KEY,
+        s text,
+        i int GENERATED ALWAYS AS IDENTITY,
+        sr serial,
+        g int GENERATED ALWAYS AS (id * 2) STORED,
+        d int DEFAULT 5
+    );
+    INSERT INTO t (id) VALUES (1);
+}
+
+@setup columns
+test set-not-null-fails-on-a-row-with-null {
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+}
+@sqlstate 23502
+expect error {
+    column "s" of relation "t" contains null values
+}
+
+@setup columns
+test set-not-null-sets-attnotnull {
+    UPDATE t SET s = 'a';
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    SELECT attnotnull FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 's';
+}
+expect {
+    t
+}
+
+@setup columns
+test set-not-null-makes-inserts-of-null-fail {
+    UPDATE t SET s = 'a';
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    INSERT INTO t (id) VALUES (2);
+}
+@sqlstate 23502
+expect error {
+    null value in column "s" of relation "t" violates not-null constraint
+}
+
+test drop-not-null-allows-null {
+    CREATE TABLE t (id int, s text NOT NULL);
+    ALTER TABLE t ALTER COLUMN s DROP NOT NULL;
+    INSERT INTO t VALUES (1, NULL);
+    SELECT id, s IS NULL, (SELECT attnotnull FROM pg_attribute
+        WHERE attrelid = 't'::regclass AND attname = 's') FROM t;
+}
+expect {
+    1|t|f
+}
+
+# PostgreSQL 18 stores each NOT NULL constraint of a table as a row of
+# pg_constraint.
+test set-not-null-adds-the-row-of-pg-constraint {
+    CREATE TABLE t (id int, s text, d int DEFAULT 5);
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    ALTER TABLE t ALTER COLUMN d SET NOT NULL;
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 6;
+    SELECT conname, contype, conkey, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 't'::regclass ORDER BY conname;
+}
+expect {
+    t_d_not_null|n|{3}|NOT NULL d
+    t_s_not_null|n|{2}|NOT NULL s
+}
+
+test drop-not-null-deletes-the-row-of-pg-constraint {
+    CREATE TABLE t (id int NOT NULL, s text CONSTRAINT filled NOT NULL, c serial);
+    ALTER TABLE t ALTER COLUMN s DROP NOT NULL;
+    ALTER TABLE t ALTER COLUMN c DROP NOT NULL;
+    INSERT INTO t VALUES (1, NULL, NULL);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    t_id_not_null
+}
+
+# SET NOT NULL of a column that is NOT NULL changes nothing.
+test set-not-null-keeps-a-not-null-constraint-and-its-name {
+    CREATE TABLE t (id int, s text CONSTRAINT filled NOT NULL);
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_constraint WHERE conname = 'filled';
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    SELECT c.conname, c.oid::bigint = s.o FROM pg_constraint c, saved s
+    WHERE c.conrelid = 't'::regclass;
+}
+expect {
+    filled|t
+}
+
+# The name of the new constraint is a name that no constraint of the schema has.
+test set-not-null-avoids-the-name-of-another-constraint {
+    CREATE TABLE u (id int, CONSTRAINT t_s_not_null CHECK (id > 0));
+    CREATE TABLE t (id int, s text);
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    t_s_not_null1
+}
+
+test set-not-null-and-drop-not-null-twice {
+    CREATE TABLE t (id int, s text NOT NULL);
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    ALTER TABLE t ALTER COLUMN id DROP NOT NULL;
+    INSERT INTO t VALUES (NULL, 'a');
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+
+@setup columns
+test drop-not-null-of-a-primary-key-column {
+    ALTER TABLE t ALTER COLUMN id DROP NOT NULL;
+}
+@sqlstate 42P16
+expect error {
+    column "id" is in a primary key
+}
+
+test drop-not-null-of-a-column-of-a-table-primary-key {
+    CREATE TABLE t (a int, b int, PRIMARY KEY (a, b));
+    ALTER TABLE t ALTER COLUMN b DROP NOT NULL;
+}
+@sqlstate 42P16
+expect error {
+    column "b" is in a primary key
+}
+
+@setup columns
+test drop-not-null-of-an-identity-column {
+    ALTER TABLE t ALTER COLUMN i DROP NOT NULL;
+}
+@sqlstate 42601
+expect error {
+    column "i" of relation "t" is an identity column
+}
+
+@setup columns
+test set-default-of-an-identity-column {
+    ALTER TABLE t ALTER COLUMN i SET DEFAULT 1;
+}
+@sqlstate 42601
+expect error {
+    column "i" of relation "t" is an identity column
+}
+
+@setup columns
+test drop-default-of-an-identity-column {
+    ALTER TABLE t ALTER COLUMN i DROP DEFAULT;
+}
+@sqlstate 42601
+expect error {
+    column "i" of relation "t" is an identity column
+}
+
+@setup columns
+test set-default-of-a-generated-column {
+    ALTER TABLE t ALTER COLUMN g SET DEFAULT 1;
+}
+@sqlstate 42601
+expect error {
+    column "g" of relation "t" is a generated column
+}
+
+@setup columns
+test drop-default-of-a-generated-column {
+    ALTER TABLE t ALTER COLUMN g DROP DEFAULT;
+}
+@sqlstate 42601
+expect error {
+    column "g" of relation "t" is a generated column
+}
+
+@setup columns
+test set-default-of-a-missing-column {
+    ALTER TABLE t ALTER COLUMN nosuch SET DEFAULT 1;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+@setup columns
+test drop-not-null-of-a-missing-column {
+    ALTER TABLE t ALTER COLUMN nosuch DROP NOT NULL;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+@setup columns
+test set-default-with-a-value-of-the-wrong-type {
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 'abc';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "abc"
+}
+
+@setup columns
+test set-default-with-an-expression-of-the-wrong-type {
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT now();
+}
+@sqlstate 42804
+expect error {
+    column "d" is of type integer but default expression is of type timestamp with time zone
+}
+
+test set-default-with-a-subquery {
+    CREATE TABLE t (id int, d int);
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT (SELECT 1);
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in DEFAULT expression
+}
+
+test set-default-with-a-column {
+    CREATE TABLE t (id int, s text);
+    ALTER TABLE t ALTER COLUMN s SET DEFAULT id;
+}
+@sqlstate 0A000
+expect error {
+    cannot use column reference in DEFAULT expression
+}
+
+# The default is converted to the type of the column, as in CREATE TABLE.
+# pg_get_expr prints the default as the statement wrote it.
+test set-default-converts-to-the-type-of-the-column {
+    CREATE TABLE t (id int, s text, d int);
+    ALTER TABLE t ALTER COLUMN s SET DEFAULT 1.5;
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 2.6;
+    INSERT INTO t (id) VALUES (1);
+    SELECT id, s, d FROM t;
+    SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef
+    WHERE adrelid = 't'::regclass ORDER BY adnum;
+}
+expect {
+    1|1.5|3
+    2|1.5
+    3|2.6
+}
+
+test set-default-of-a-quoted-number-on-an-integer-column {
+    CREATE TABLE t (id int, d int);
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT '7';
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    7
+}
+
+test set-default-with-a-function-call {
+    CREATE TABLE t (id int, s text);
+    ALTER TABLE t ALTER COLUMN s SET DEFAULT lower('X');
+    INSERT INTO t (id) VALUES (1);
+    SELECT s, pg_get_expr(adbin, adrelid) FROM t, pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    x|lower('X'::text)
+}
+
+test set-default-null-deletes-the-row-of-the-default {
+    CREATE TABLE t (id int, d int DEFAULT 5);
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT NULL;
+    INSERT INTO t (id) VALUES (1);
+    SELECT d IS NULL, (SELECT count(*) FROM pg_attrdef WHERE adrelid = 't'::regclass) FROM t;
+}
+expect {
+    t|0
+}
+
+test drop-default-of-a-column-without-a-default {
+    CREATE TABLE t (id int, s text);
+    ALTER TABLE t ALTER COLUMN s DROP DEFAULT;
+    SELECT count(*) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    0
+}
+
+# The rows of pg_depend follow the row of the default. The new default has
+# its rows, and no row stays for a default that is gone.
+test set-and-drop-default-write-the-rows-of-pg-depend {
+    CREATE SEQUENCE counter;
+    CREATE TABLE t (id int, n bigint DEFAULT 7);
+    ALTER TABLE t ALTER COLUMN n SET DEFAULT nextval('public.counter');
+    SELECT d.refobjid::regclass, d.refobjsubid, d.deptype FROM pg_depend d
+    JOIN pg_attrdef a ON a.oid = d.objid AND d.classid = 'pg_attrdef'::regclass
+    WHERE a.adrelid = 't'::regclass ORDER BY d.refobjsubid;
+    ALTER TABLE t ALTER COLUMN n DROP DEFAULT;
+    SELECT count(*) FROM pg_depend d WHERE d.classid = 'pg_attrdef'::regclass
+        AND NOT EXISTS (SELECT 1 FROM pg_attrdef a WHERE a.oid = d.objid);
+}
+expect {
+    counter|0|n
+    t|2|a
+    0
+}
+
+# The default keeps the sequence that its name found when the statement ran,
+# also after the search path finds another sequence of that name.
+test set-default-keeps-its-sequence-after-a-change-of-the-search-path {
+    CREATE SCHEMA other;
+    CREATE SEQUENCE counter;
+    CREATE TABLE t (id int, n bigint);
+    ALTER TABLE t ALTER COLUMN n SET DEFAULT nextval('counter');
+    SET search_path = other;
+    CREATE SEQUENCE counter START 100;
+    INSERT INTO public.t (id) VALUES (1);
+    SELECT n FROM public.t;
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.t'::regclass;
+}
+expect {
+    1
+    nextval('public.counter'::regclass)
+}
+
+# The sequence of the serial column stays. The column keeps its NOT NULL.
+@setup columns
+test drop-default-of-a-serial-column {
+    ALTER TABLE t ALTER COLUMN sr DROP DEFAULT;
+    INSERT INTO t (id, sr) VALUES (2, 7);
+    SELECT id, sr FROM t ORDER BY id;
+    SELECT adnum FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum;
+    SELECT count(*) FROM pg_class WHERE relname = 't_sr_seq';
+}
+expect {
+    1|1
+    2|7
+    5
+    6
+    1
+}
+
+@setup columns
+test drop-default-of-a-serial-column-keeps-its-not-null {
+    ALTER TABLE t ALTER COLUMN sr DROP DEFAULT;
+    INSERT INTO t (id) VALUES (3);
+}
+@sqlstate 23502
+expect error {
+    null value in column "sr" of relation "t" violates not-null constraint
+}
+
+test set-not-null-keeps-the-row-of-the-default {
+    CREATE TABLE t (id int, d int DEFAULT 5);
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    ALTER TABLE t ALTER COLUMN d SET NOT NULL;
+    ALTER TABLE t ALTER COLUMN d DROP NOT NULL;
+    SELECT d.oid::bigint = s.o, pg_get_expr(d.adbin, d.adrelid)
+    FROM pg_attrdef d, saved s WHERE d.adrelid = 't'::regclass;
+}
+expect {
+    t|5
+}
+
+test set-default-in-a-rolled-back-transaction {
+    CREATE TABLE t (id int, s text DEFAULT 'a');
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    BEGIN;
+    ALTER TABLE t ALTER COLUMN s SET DEFAULT 'b';
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    ROLLBACK;
+    INSERT INTO t (id) VALUES (1);
+    INSERT INTO t VALUES (2, NULL);
+    SELECT id, s, (SELECT d.oid::bigint = s.o FROM pg_attrdef d, saved s
+        WHERE d.adrelid = 't'::regclass) FROM t ORDER BY id;
+}
+expect {
+    1|a|t
+    2||t
+}
+
+test a-table-check-constraint-stays {
+    CREATE TABLE t (id int, s text, CHECK (s <> 'x'));
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+    INSERT INTO t VALUES (1, 'x');
+}
+@sqlstate 23514
+expect error {
+    new row for relation "t" violates check constraint "t_s_check"
+}
+
+test a-table-foreign-key-stays {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (id int, s int, FOREIGN KEY (s) REFERENCES p);
+    ALTER TABLE t ALTER COLUMN s SET DEFAULT 3;
+    INSERT INTO t (id) VALUES (1);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_s_fkey"
+}
+
+test set-default-on-a-table-of-another-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (id int, s text);
+    ALTER TABLE app.t ALTER COLUMN s SET DEFAULT 'a';
+    INSERT INTO app.t (id) VALUES (1);
+    SELECT s FROM app.t;
+}
+expect {
+    a
+}
+
+# FIXME(pg-alter-column): the cases below change one row of a catalog in
+# PostgreSQL, and give the column a new full definition in Turso, which a
+# key, a CHECK or a REFERENCES of the column, or a stored generated column
+# that reads the column, does not allow.
+
+@setup columns
+@compat-gap "syntax:alter-table"
+test set-default-of-a-primary-key-column {
+    ALTER TABLE t ALTER COLUMN id SET DEFAULT 9;
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+    WHERE adrelid = 't'::regclass AND adnum = 1;
+}
+expect {
+    9
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup columns
+@compat-gap "syntax:alter-table"
+test set-not-null-of-a-generated-column {
+    ALTER TABLE t ALTER COLUMN g SET NOT NULL;
+    SELECT attnotnull FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'g';
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-table"
+test set-not-null-of-a-column-with-a-check {
+    CREATE TABLE t (id int, s text CHECK (s <> 'x'));
+    ALTER TABLE t ALTER COLUMN s SET NOT NULL;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-table"
+test set-default-of-a-unique-column {
+    CREATE TABLE t (id int, u int UNIQUE);
+    ALTER TABLE t ALTER COLUMN u SET DEFAULT 1;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# FIXME(pg-catalog): PostgreSQL stores no default for a cast of NULL to the
+# type of the column. Turso cannot tell that type before it cooks the
+# default.
+@compat-gap "syntax:alter-table"
+test set-default-of-a-cast-of-null {
+    CREATE TABLE t (id int, d int DEFAULT 5);
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT NULL::int;
+    SELECT count(*) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL gives each SET DEFAULT a new row in pg_attrdef. Turso keeps the
+# row when the column already has the default expression.
+@compat-gap "syntax:alter-table"
+test set-default-to-the-default-that-the-column-has {
+    CREATE TABLE t (id int, d int DEFAULT 1);
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 1;
+    SELECT a.oid::bigint = s.o FROM pg_attrdef a, saved s WHERE a.adrelid = 't'::regclass;
+}
+expect {
+    f
+}
+expect @tursopg {
+    t
+}

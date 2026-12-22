@@ -109,6 +109,86 @@ fn stored_defaults_keep_their_oids_across_a_reopen_after_ddl(db: TempDatabase) {
     assert_eq!(defaults(&conn), after);
 }
 
+#[turso_macros::test(mvcc)]
+fn alter_column_defaults_and_not_null_are_kept_across_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, s text, d int DEFAULT 5, n int NOT NULL, c serial)",
+        "INSERT INTO t (id, s, n) VALUES (1, 'a', 1)",
+        "ALTER TABLE t ALTER COLUMN s SET DEFAULT lower('X')",
+        "ALTER TABLE t ALTER COLUMN d SET DEFAULT 2.6",
+        "ALTER TABLE t ALTER COLUMN s SET NOT NULL",
+        "ALTER TABLE t ALTER COLUMN n DROP NOT NULL",
+        "ALTER TABLE t ALTER COLUMN c DROP DEFAULT",
+    ] {
+        conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A reload checks the rows against the tables.
+    conn.inner()
+        .force_reparse_schema_without_publish()
+        .expect("the rows that ALTER COLUMN wrote agree with the tables");
+    let before = defaults(&conn);
+    assert_eq!(
+        before
+            .iter()
+            .map(|row| row.split_once('|').unwrap().1)
+            .collect::<Vec<_>>(),
+        ["public.t|2|lower('X'::text)", "public.t|3|2.6"]
+    );
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        defaults(&conn),
+        before,
+        "the rows and their oids load again"
+    );
+    conn.execute("INSERT INTO t (id, c) VALUES (2, 7)").unwrap();
+    let rows = conn
+        .query("SELECT s, d, n FROM t WHERE id = 2")
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let expected = conn
+        .query("SELECT 'x'::text, 3, NULL::int")
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(format!("{rows:?}"), format!("{expected:?}"));
+    let error = conn
+        .execute("INSERT INTO t (id, s, c) VALUES (3, NULL, 8)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23502");
+    let error = conn.execute("INSERT INTO t (id) VALUES (4)").unwrap_err();
+    assert_eq!(error.sqlstate, "23502", "the serial column has no default");
+}
+
+/// An ALTER COLUMN that the engine prepares again after a schema change fails with 0A000,
+/// and the table keeps its default.
+#[turso_macros::test(mvcc)]
+fn alter_column_prepared_again_after_a_schema_change_fails(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int, s text DEFAULT 'a')")
+        .unwrap();
+    let mut stmt = conn
+        .prepare("ALTER TABLE t ALTER COLUMN s SET DEFAULT 'b'")
+        .unwrap();
+    let other = db.connect_postgres();
+    other.execute("CREATE TABLE u (y int)").unwrap();
+    let error = stmt.run_collect_rows().unwrap_err();
+    assert_eq!(error.sqlstate, "0A000", "{error:?}");
+    let rows = defaults(&conn);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.split_once('|').unwrap().1)
+            .collect::<Vec<_>>(),
+        ["public.t|2|'a'::text"]
+    );
+}
+
 /// The load of the schema state checks the rows against the tables in both
 /// directions. `change` is an engine statement that makes them differ.
 fn assert_reload_reports_corruption(setup: &[&str], change: &str, expected: &str) {

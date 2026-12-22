@@ -1314,14 +1314,12 @@ impl Catalog for PostgresCatalog {
                 )?;
             }
             CatalogCmd::AlterColumn(column) => {
-                if writes_class_rows(ctx)? {
-                    crate::attrdefs::assert_default_is_not_altered(
-                        ctx.schema,
-                        column.namespace,
-                        column.table,
-                        column.old_name,
-                        column.definition,
-                    );
+                // An engine table has no class row, no defaults and no constraints.
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(column.namespace, column.table));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    crate::attrdefs::emit_altered_column_default(program, ctx, class.oid, column)?;
+                    crate::constraints::emit_altered_column_not_null(program, ctx, column, class)?;
                 }
                 rename_column_in_class_rows(
                     program,
@@ -1402,7 +1400,7 @@ impl Catalog for PostgresCatalog {
                         column.table,
                     )?;
                 }
-                // An engine table has no class row and no defaults.
+                // An engine table has no class row, no defaults and no constraints.
                 let class = class_catalog(ctx.schema)
                     .and_then(|classes| classes.get_by_name(column.namespace, column.name));
                 if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {

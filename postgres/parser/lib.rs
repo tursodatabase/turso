@@ -692,6 +692,35 @@ pub fn altered_column_type(
 /// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
 /// t ADD CONSTRAINT`. Returns None for all other statements.
 pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
+    use pg_query::protobuf::AlterTableType;
+    altered_table(
+        parse_result,
+        &[AlterTableType::AtAddColumn, AlterTableType::AtAddConstraint],
+    )
+}
+
+/// The schema, if the statement names one, and name of the table being
+/// altered, when the statement is `ALTER TABLE t ALTER COLUMN` with SET
+/// DEFAULT, DROP DEFAULT, SET NOT NULL or DROP NOT NULL. Returns None for all
+/// other statements.
+pub fn alter_column_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
+    use pg_query::protobuf::AlterTableType;
+    altered_table(
+        parse_result,
+        &[
+            AlterTableType::AtColumnDefault,
+            AlterTableType::AtSetNotNull,
+            AlterTableType::AtDropNotNull,
+        ],
+    )
+}
+
+/// The schema, if the statement names one, and name of the table of an
+/// `ALTER TABLE` statement whose first command is one of `commands`.
+fn altered_table(
+    parse_result: &ParseResult,
+    commands: &[pg_query::protobuf::AlterTableType],
+) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
     use pg_query::NodeRef;
@@ -705,10 +734,7 @@ pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<Strin
     let Some(Node::AlterTableCmd(cmd)) = &cmd.node else {
         return None;
     };
-    if !matches!(
-        AlterTableType::try_from(cmd.subtype).ok()?,
-        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint
-    ) {
+    if !commands.contains(&AlterTableType::try_from(cmd.subtype).ok()?) {
         return None;
     }
     Some((
@@ -1057,7 +1083,13 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         NodeEnum::CreateStmt(create) => nodes(&create.table_elts, stored),
         NodeEnum::AlterTableStmt(alter) => nodes(&alter.cmds, stored),
         NodeEnum::AlterTableCmd(cmd) => {
-            if let Some(def) = cmd.def.as_deref().and_then(|def| def.node.as_ref()) {
+            let Some(def) = cmd.def.as_deref().and_then(|def| def.node.as_ref()) else {
+                return;
+            };
+            // The definition of `ALTER COLUMN ... SET DEFAULT` is the default expression.
+            if cmd.subtype == pg_query::protobuf::AlterTableType::AtColumnDefault as i32 {
+                stored.expressions.push(def);
+            } else {
                 collect_stored_expressions(def, stored);
             }
         }
