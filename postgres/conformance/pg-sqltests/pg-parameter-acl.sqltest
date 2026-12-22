@@ -25,8 +25,6 @@ expect {
     6243|pg_parameter_acl|pg_catalog|r|t|3
 }
 
-# In tursopg pg_attribute.attnotnull is f for every column of a catalog.
-@compat-gap "syntax:catalog"
 test pg-parameter-acl-has-the-columns-of-postgresql {
     SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
     FROM pg_attribute
@@ -36,10 +34,6 @@ test pg-parameter-acl-has-the-columns-of-postgresql {
 expect {
     1|oid|oid|t
     2|parname|text|t
-}
-expect @tursopg {
-    1|oid|oid|f
-    2|parname|text|f
 }
 
 test pg-parameter-acl-paracl-is-an-array-of-aclitem {

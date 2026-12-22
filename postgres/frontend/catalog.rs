@@ -38,7 +38,7 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
+use turso_pg_catalog::{CatalogTable, PgDatabase, PgType, PG_ATTRIBUTE};
 use turso_pg_parser::quote_identifier;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -2415,6 +2415,11 @@ impl SnapshotRows for PgAttributeTable {
             let column_acls = classes
                 .and_then(|catalog| catalog.get_by_oid(oid))
                 .map(|class| &class.attacls);
+            // PG_ATTRIBUTE is in the order of attrelid.
+            let first = PG_ATTRIBUTE.partition_point(|row| i64::from(row.attrelid) < oid);
+            let builtin_rows = PG_ATTRIBUTE[first..]
+                .iter()
+                .take_while(|row| i64::from(row.attrelid) == oid);
             for (position, column) in builtin_catalog_columns(&schema, name).iter().enumerate() {
                 let extras = AttributeExtras {
                     acl: column_acl(column_acls, &column.name),
@@ -2422,6 +2427,13 @@ impl SnapshotRows for PgAttributeTable {
                 };
                 let column = AttributeColumn {
                     dimensions: bootstrap_dimensions(column),
+                    // The overlay of a catalog declares no NOT NULL, so
+                    // the flag comes from PostgreSQL's row of the column.
+                    not_null: builtin_rows
+                        .clone()
+                        .find(|row| row.attname == column.name)
+                        .expect("a column of a built-in relation is a column of PostgreSQL")
+                        .attnotnull,
                     ..column.into()
                 };
                 rows.push(attribute_row(oid, position, column, &extras));
