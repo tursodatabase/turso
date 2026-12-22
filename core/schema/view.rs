@@ -37,6 +37,11 @@ pub struct ViewColumn {
     pub table_index: usize,
     /// The actual column definition
     pub column: Column,
+    /// Whether the column has the name of the column that it reads, so that
+    /// RENAME COLUMN of that column renames it too. An alias or a column
+    /// list gives the column its own name, as `x` in `SELECT a AS x FROM t`,
+    /// also when that name is the same, as in `SELECT a AS a FROM t`.
+    named_by_source: bool,
 }
 
 impl ViewColumn {
@@ -46,6 +51,7 @@ impl ViewColumn {
         ViewColumn {
             table_index: usize::MAX,
             column: Column::new_default_text("*".to_string(), "TEXT".to_string(), None),
+            named_by_source: false,
         }
     }
 }
@@ -79,12 +85,14 @@ impl ViewColumnSchema {
             .collect()
     }
 
-    /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`.
+    /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`,
+    /// or of a CTE `c(x, y)`.
     pub(crate) fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
         for (view_column, name) in self.columns.iter_mut().zip(names) {
             // as_str: Display would render the quoted form, embedding literal
             // quote characters in the name
             view_column.column.name = name.col_name.as_str().to_string();
+            view_column.named_by_source = false;
         }
     }
 }
@@ -153,7 +161,11 @@ fn view_source_from_select_table(
                     .map(|db| normalize_ident(schema.ident_rules(), db.as_str())),
                 alias: table_alias,
             });
-            let table_namespace = view_source_namespace(schema, namespace, name);
+            let table_namespace = view_source_namespace(
+                schema,
+                namespace,
+                name.namespace.as_ref().map(|q| q.as_str()),
+            );
             let mut table = schema.get_table(table_namespace, &table_name);
             let mut view = table
                 .is_none()
@@ -181,6 +193,7 @@ fn view_source_from_select_table(
                 .map(|column| ViewColumn {
                     table_index,
                     column,
+                    named_by_source: true,
                 })
                 .collect();
             Ok(ViewSource {
@@ -254,6 +267,7 @@ fn view_source_from_select_table(
                         .map(|column| ViewColumn {
                             table_index,
                             column,
+                            named_by_source: true,
                         })
                         .collect()
                 })
@@ -268,26 +282,27 @@ fn view_source_from_select_table(
     }
 }
 
-/// The namespace a FROM item of a view body is looked up in: the one it
-/// is written with, else the view's own. A namespace is named by
+/// The namespace a FROM item of a view body is looked up in: `qualifier`,
+/// the one it is written with, else the view's own. A namespace is named by
 /// its name. Any other qualifier names a database, and since a view only
 /// reads its own database, that is the root namespace of this schema.
 fn view_source_namespace(
     schema: &Schema,
     view_namespace: NamespaceId,
-    name: &ast::QualifiedName,
+    qualifier: Option<&str>,
 ) -> NamespaceId {
-    let Some(qualifier) = name.namespace.as_ref() else {
+    let Some(qualifier) = qualifier else {
         return view_namespace;
     };
     schema
-        .namespace_named(&normalize_ident(schema.ident_rules(), qualifier.as_str()))
+        .namespace_named(&normalize_ident(schema.ident_rules(), qualifier))
         .unwrap_or(NamespaceId::ROOT)
 }
 
 fn view_output_column(source: &ViewColumn) -> ViewColumn {
     ViewColumn {
         table_index: source.table_index,
+        named_by_source: source.named_by_source,
         column: Column::new(
             source.column.name.clone(),
             source.column.ty_str.clone(),
@@ -501,6 +516,7 @@ fn resolve_view_column(sources: &[ViewSource], column_name: &str) -> Option<View
 fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     ViewColumn {
         table_index: first_column.table_index,
+        named_by_source: first_column.named_by_source,
         column: Column::new(
             first_column.column.name.clone(),
             String::new(),
@@ -542,13 +558,19 @@ fn extract_view_columns_inner(
     for result_column in select_columns {
         match result_column {
             ast::ResultColumn::Expr(expr, alias) => {
-                let name = alias
+                let alias = alias
                     .as_ref()
                     .filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_)))
-                    .map(|alias| alias.name().as_str().to_string())
+                    .map(|alias| alias.name().as_str().to_string());
+                let named_by_alias = alias.is_some();
+                let name = alias
                     .or_else(|| view_column_reference_name(schema.ident_rules(), expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
-                columns.push(view_result_column(expr, &sources, name));
+                let mut column = view_result_column(expr, &sources, name);
+                if named_by_alias {
+                    column.named_by_source = false;
+                }
+                columns.push(column);
             }
             ast::ResultColumn::Star => {
                 let mut expanded = expand_view_star(&sources);
@@ -597,9 +619,7 @@ pub(crate) fn extract_cte_columns(
     let mut ctes = outer_ctes.clone();
     for cte in with.iter().flat_map(|with| &with.ctes) {
         let mut derived = extract_view_columns_inner(namespace, &cte.select, schema, &ctes)?;
-        for (column, explicit_name) in derived.columns.iter_mut().zip(&cte.columns) {
-            column.column.name = explicit_name.col_name.as_str().to_string();
-        }
+        derived.rename_columns(&cte.columns);
         ctes.insert(
             normalize_ident(schema.ident_rules(), cte.tbl_name.as_str()),
             derived,
@@ -622,6 +642,64 @@ pub(crate) fn select_table_column_names(
         .iter()
         .map(|column| column.column.name.clone())
         .collect())
+}
+
+/// Whether RENAME COLUMN of the column `old_column` of a table for which
+/// `is_target` is true gives `column` a new name. `column` is a column of a
+/// [ViewColumnSchema] with the tables `tables`, whose names are looked up in
+/// `namespace`. A column takes the new name when it has the name of the
+/// column that it reads (see [ViewColumn::named_by_source]), and that column
+/// is the renamed column, or a column of a view that takes the new name.
+pub(super) fn takes_renamed_column_name(
+    schema: &Schema,
+    namespace: NamespaceId,
+    tables: &[ViewTable],
+    column: &ViewColumn,
+    old_column: &str,
+    is_target: &dyn Fn(&ViewTable) -> bool,
+) -> bool {
+    let rules = schema.ident_rules();
+    // The table that `column` reads, when the column has the old name and
+    // has it from that table.
+    let read_table = |tables: &[ViewTable], column: &ViewColumn| {
+        (column.named_by_source
+            && column.table_index != usize::MAX
+            && same(rules, &column.column.name, old_column))
+        .then(|| tables[column.table_index].clone())
+    };
+    let Some(mut table) = read_table(tables, column) else {
+        return false;
+    };
+    let mut namespace = namespace;
+    let mut views_seen = HashSet::default();
+    loop {
+        if is_target(&table) {
+            return true;
+        }
+        namespace = view_source_namespace(schema, namespace, table.db_name.as_deref());
+        let Some(view) = schema.get_view(namespace, &table.name) else {
+            return false;
+        };
+        // A column list names each column of the view. A view that is
+        // defined through itself has no column to follow.
+        if !view.explicit_columns.is_empty() || !views_seen.insert((namespace, table.name.clone()))
+        {
+            return false;
+        }
+        // A view whose columns cannot be found has no column to follow.
+        let Ok(view_columns) = extract_view_columns(namespace, &view.select_stmt, schema) else {
+            return false;
+        };
+        let next = view_columns
+            .columns
+            .iter()
+            .find(|column| same(rules, &column.column.name, old_column))
+            .and_then(|column| read_table(&view_columns.tables, column));
+        match next {
+            Some(next) => table = next,
+            None => return false,
+        }
+    }
 }
 
 /// The name of `expr` if it is a column reference, which
@@ -663,6 +741,7 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource], name: String) ->
     let (ty, _) = type_from_name(ty_str);
     ViewColumn {
         table_index: usize::MAX,
+        named_by_source: false,
         column: Column::new(
             name,
             ty_str.to_string(),
