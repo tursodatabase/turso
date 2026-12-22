@@ -17633,13 +17633,16 @@ pub(super) fn op_dialect_array_open(
     let elements = array
         .ops
         .elements(&context, state.registers[*array_reg].get_value())?;
-    state.dialect_array_loops.insert(
-        *loop_reg,
-        DialectArrayLoop {
-            elements: elements.into_iter(),
-            kept: Vec::new(),
-        },
-    );
+    state
+        .dialect_array_loops
+        .get_or_insert_with(Box::default)
+        .insert(
+            *loop_reg,
+            DialectArrayLoop {
+                elements: elements.into_iter(),
+                kept: Vec::new(),
+            },
+        );
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -17661,7 +17664,8 @@ pub(super) fn op_dialect_array_next(
     );
     let array_loop = state
         .dialect_array_loops
-        .get_mut(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.get_mut(loop_reg))
         .expect("DialectArrayOpen starts the loop");
     match array_loop.elements.next() {
         Some(element) => {
@@ -17690,7 +17694,8 @@ pub(super) fn op_dialect_array_push(
     let value = state.registers[*value_reg].get_value().clone();
     state
         .dialect_array_loops
-        .get_mut(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.get_mut(loop_reg))
         .expect("DialectArrayOpen starts the loop")
         .kept
         .push(value);
@@ -17716,7 +17721,8 @@ pub(super) fn op_dialect_array_close(
     );
     let array_loop = state
         .dialect_array_loops
-        .remove(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.remove(loop_reg))
         .expect("DialectArrayOpen starts the loop");
     let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
