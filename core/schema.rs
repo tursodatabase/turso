@@ -4975,6 +4975,19 @@ impl Table {
         }
     }
 
+    /// Whether a later column of the table has the name of column `index`.
+    /// Example: both columns of `(SELECT 1 AS a, 2 AS a)` are named `a` in PostgreSQL.
+    pub(crate) fn later_column_has_name_of(&self, index: usize) -> bool {
+        // The names of a stored table are unique.
+        if matches!(self, Self::BTree(_)) {
+            return false;
+        }
+        let (column, later) = (&self.columns()[index], &self.columns()[index + 1..]);
+        later
+            .iter()
+            .any(|other| crate::schema::ident::same(self.ident_rules(), &other.name, &column.name))
+    }
+
     /// The name that the query gave column `index`. It differs from the name
     /// of the column when the column is one of two columns of a subquery with
     /// the same name: the later one is renamed, to `a:1` for `a`.

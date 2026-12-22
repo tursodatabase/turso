@@ -233,6 +233,10 @@ impl Dialect for SqliteDialect {
         None
     }
 
+    fn renames_repeated_columns(&self) -> bool {
+        true
+    }
+
     fn binds_names_at_create(&self) -> bool {
         false
     }
@@ -593,12 +597,12 @@ impl DialectChecks for SqliteDialect {
         turso_core::dialect::sqlite_column_type_check(column, table_name, is_strict)
     }
 
-    fn check_cte_column_names(
+    fn check_column_list_length(
         &self,
-        cte: &str,
-        names: &[String],
-        query_names: &[Option<&str>],
+        query: turso_core::dialect::NamedQuery<'_>,
+        names: usize,
+        columns: usize,
     ) -> Result<()> {
-        turso_core::dialect::sqlite_cte_column_names_check(cte, names, query_names)
+        turso_core::dialect::sqlite_column_list_length_check(query, names, columns)
     }
 }

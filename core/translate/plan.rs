@@ -3695,10 +3695,12 @@ fn subquery_output_columns(
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<RenamedColumn>)> {
     let mut columns = query_output_columns(plan, explicit_columns, names, resolver)?;
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
-    make_column_names_unique(
-        resolver.schema().ident_rules(),
-        columns.iter_mut().map(|column| &mut column.name),
-    );
+    if resolver.catalog.dialect.renames_repeated_columns() {
+        make_column_names_unique(
+            resolver.schema().ident_rules(),
+            columns.iter_mut().map(|column| &mut column.name),
+        );
+    }
     let renamed_columns = names_in_query
         .into_iter()
         .zip(&columns)
@@ -3796,15 +3798,6 @@ pub(super) fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReference
             unreachable!("DELETE/UPDATE plans cannot define query output columns")
         }
     }
-}
-
-/// The names that `plan` gives its columns in a FROM subquery or a CTE.
-pub(super) fn subquery_column_names(plan: &Plan) -> Vec<Option<&str>> {
-    let (result_columns, tables) = naming_select(plan);
-    result_columns
-        .iter()
-        .map(|column| column.subquery_column_name(tables))
-        .collect()
 }
 
 /// The dialect type of each result column, or None when the statement has no typer.

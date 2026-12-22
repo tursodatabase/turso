@@ -556,6 +556,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn renames_repeated_columns(&self) -> bool {
+        false
+    }
+
     fn binds_names_at_create(&self) -> bool {
         true
     }
@@ -1138,35 +1142,26 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
-    fn check_cte_column_names(
+    fn check_column_list_length(
         &self,
-        cte: &str,
-        names: &[String],
-        query_names: &[Option<&str>],
+        query: turso_core::dialect::NamedQuery<'_>,
+        names: usize,
+        columns: usize,
     ) -> Result<()> {
-        let Some(kept_names) = query_names.get(names.len()..) else {
-            // Port of the check in analyzeCTETargetList (parse_cte.c).
-            return Err(sqlstate_error(
-                ERRCODE_INVALID_COLUMN_REFERENCE,
-                format!(
-                    "WITH query \"{cte}\" has {} columns available but {} columns specified",
-                    query_names.len(),
-                    names.len()
-                ),
-                None,
-            ));
-        };
-        // FIXME(pg-ambiguous-column): core reads the first of two subquery columns with one name.
-        // In PostgreSQL, `SELECT b` from `WITH q(b) AS (SELECT 1 AS a, 2 AS b)` fails with 42702.
-        if let Some(name) = names
-            .iter()
-            .find(|name| kept_names.contains(&Some(name.as_str())))
-        {
-            return Err(not_supported(format!(
-                "a column list of WITH query \"{cte}\" that repeats the column name \"{name}\""
-            )));
+        if names <= columns {
+            return Ok(());
         }
-        Ok(())
+        // The texts are from analyzeCTETargetList (parse_cte.c) and
+        // addRangeTableEntryForSubquery (parse_relation.c).
+        let query = match query {
+            turso_core::dialect::NamedQuery::Cte(name) => format!("WITH query \"{name}\""),
+            turso_core::dialect::NamedQuery::Subquery(name) => format!("table \"{name}\""),
+        };
+        Err(sqlstate_error(
+            ERRCODE_INVALID_COLUMN_REFERENCE,
+            format!("{query} has {columns} columns available but {names} columns specified"),
+            None,
+        ))
     }
 
     fn check_truncate(

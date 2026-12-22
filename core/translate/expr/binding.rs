@@ -4120,6 +4120,9 @@ pub(in crate::translate) fn lookup_unqualified_column(
 ) -> ColumnLookup {
     let Some(join_columns) = table.parenthesized_join_columns() else {
         return match table.get_column_by_name(column_name) {
+            Some((column_index, _)) if table.later_column_has_name_of(column_index) => {
+                ColumnLookup::Ambiguous
+            }
             Some((column_index, _)) => ColumnLookup::Found(column_index),
             None => ColumnLookup::Missing,
         };
@@ -4375,6 +4378,11 @@ fn match_qualified_name_in_table(
     }
     Ok(
         match resolve_qualified_on_ref(dialect, table, table_id, column_name)? {
+            Some(QualifiedMatch::Column { col_idx, .. })
+                if table.later_column_has_name_of(col_idx) =>
+            {
+                QualifiedTableMatch::Ambiguous
+            }
             Some(column) => QualifiedTableMatch::Found(column),
             None => QualifiedTableMatch::NoColumn,
         },

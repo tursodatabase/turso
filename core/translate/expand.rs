@@ -24,10 +24,10 @@ use super::{
     },
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
-        resolve_unqualified_column, subquery_column_names, ColumnUsedMask, IterationDirection,
-        JoinInfo, JoinOrigin, JoinType as PlanJoinType, JoinedTable, NameSource, Operation,
-        OuterQueryReference, OutputColumnNames, Plan, QueryDestination, ResolvedColumn,
-        ResultSetColumn, Scan, TableReferences, WhereTerm, WhereTermOrigin,
+        resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
+        JoinType as PlanJoinType, JoinedTable, NameSource, Operation, OuterQueryReference,
+        OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
+        TableReferences, WhereTerm, WhereTermOrigin,
     },
     planner::{break_predicate_at_and_boundaries, parse_limit},
     select::{bind_select, bind_select_arms},
@@ -669,11 +669,10 @@ fn cte_table_from_plan(
     };
 
     if let Some(columns) = explicit_columns {
-        let query_names = subquery_column_names(&cte_query_plan);
-        resolver.catalog.dialect.checks().check_cte_column_names(
-            &cte_definition.name,
-            columns,
-            &query_names,
+        resolver.catalog.dialect.checks().check_column_list_length(
+            crate::dialect::NamedQuery::Cte(&cte_definition.name),
+            columns.len(),
+            cte_query_plan.select_result_columns().len(),
         )?;
     }
 
@@ -884,11 +883,10 @@ fn set_recursive_input_table(
     let explicit_columns = (!cte_definition.explicit_columns.is_empty())
         .then_some(cte_definition.explicit_columns.as_slice());
     if let Some(columns) = explicit_columns {
-        let query_names = subquery_column_names(initial_query);
-        resolver.catalog.dialect.checks().check_cte_column_names(
-            &cte_definition.name,
-            columns,
-            &query_names,
+        resolver.catalog.dialect.checks().check_column_list_length(
+            crate::dialect::NamedQuery::Cte(&cte_definition.name),
+            columns.len(),
+            initial_query.select_result_columns().len(),
         )?;
     }
 

@@ -94,7 +94,6 @@ expect error {
     WITH query "q" has 1 columns available but 2 columns specified
 }
 
-@compat-gap "syntax:with-column-list"
 test cte-with-a-new-name-that-a-later-column-has {
     WITH q(b) AS (SELECT 1 AS a, 2 AS b) SELECT b FROM q;
 }
@@ -102,19 +101,32 @@ test cte-with-a-new-name-that-a-later-column-has {
 expect error {
     column reference "b" is ambiguous
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a column list of WITH query "q" that repeats the column name "b" is not supported
+
+test cte-with-one-name-twice-in-its-list {
+    WITH q(x, x) AS (SELECT 1 AS a, 2 AS b, 3 AS c) SELECT x FROM q;
+}
+@sqlstate 42702
+expect error {
+    column reference "x" is ambiguous
 }
 
-@compat-gap "syntax:with-column-list"
-test recursive-cte-with-a-new-name-that-a-later-column-has {
+test recursive-cte-that-reads-a-name-of-two-columns {
+    WITH RECURSIVE q(b) AS (SELECT 1 AS a, 2 AS b UNION ALL SELECT b, 4 FROM q WHERE false) SELECT * FROM q;
+}
+@sqlstate 42702
+expect error {
+    column reference "b" is ambiguous
+}
+
+test star-of-a-cte-with-two-columns-with-one-name {
+    WITH q(b) AS (SELECT 1 AS a, 2 AS b) SELECT * FROM q;
+    WITH q(x, x) AS (SELECT 1 AS a, 2 AS b, 3 AS c) SELECT *, c FROM q;
+    WITH q(b) AS MATERIALIZED (SELECT 1 AS a, 2 AS b) SELECT x.*, y.* FROM q x, q y;
     WITH RECURSIVE q(b) AS (SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4 FROM q WHERE false) SELECT * FROM q;
 }
 expect {
     1|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a column list of WITH query "q" that repeats the column name "b" is not supported
+    1|2|3|3
+    1|2|1|2
+    1|2
 }
