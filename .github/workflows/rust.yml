@@ -119,22 +119,19 @@ jobs:
         # - "nextest" is both in one job. Main uses it so that coverage and the
         #   flaky test report have the full run.
         # - "sync" and "doctests" are the smaller suites.
-        # "core 1/2" runs part 1 of 2 (nextest --partition). Each test runs in
-        # exactly one job.
+        # A nextest suite is not split into halves, because each half would
+        # compile all of the suite.
         include: >-
           ${{ github.event_name == 'pull_request' && fromJSON('[
-            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "core 1/2"},
-            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "core 2/2"},
-            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "rest 1/2"},
-            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "rest 2/2"},
-            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "sync"},
-            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "doctests"},
+            {"os": "blacksmith-16vcpu-ubuntu-2404", "suite": "core"},
+            {"os": "blacksmith-16vcpu-ubuntu-2404", "suite": "rest"},
+            {"os": "blacksmith-8vcpu-ubuntu-2404", "suite": "sync"},
+            {"os": "blacksmith-8vcpu-ubuntu-2404", "suite": "doctests"},
             {"os": "blacksmith-6vcpu-macos-latest", "suite": "core"},
             {"os": "blacksmith-6vcpu-macos-latest", "suite": "rest"},
             {"os": "blacksmith-6vcpu-macos-latest", "suite": "doctests"},
-            {"os": "blacksmith-8vcpu-windows-2025", "suite": "core 1/2"},
-            {"os": "blacksmith-8vcpu-windows-2025", "suite": "core 2/2"},
-            {"os": "blacksmith-8vcpu-windows-2025", "suite": "rest"},
+            {"os": "blacksmith-16vcpu-windows-2025", "suite": "core"},
+            {"os": "blacksmith-16vcpu-windows-2025", "suite": "rest"},
             {"os": "blacksmith-8vcpu-windows-2025", "suite": "doctests"}
           ]') || fromJSON('[
             {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "nextest"},
@@ -184,8 +181,9 @@ jobs:
       # Unpack just those from the LLVM installer instead of running it: the
       # installer writes ~3 GB and took ~42 s. libclang finds the headers in
       # ../lib/clang next to itself, so the layout is kept.
+      # The packages of the core suite do not need it.
       - name: Install LLVM (libclang for bindgen)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suite != 'core'
         run: |
           $version = "22.1.8"
           $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/LLVM-$version-win64.exe"
@@ -203,19 +201,24 @@ jobs:
           }
           echo "LIBCLANG_PATH=$dest\bin" >> $env:GITHUB_ENV
       - name: Set up Python 3.10
+        if: matrix.suite != 'core'
         uses: useblacksmith/setup-python@v6
         with:
           python-version: "3.10"
       - name: Install SQLite (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suite != 'core'
         shell: pwsh
         run: |
           echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:x64-windows-static-md
-      # The tests of turso_core and core_tester use no binary of this build.
+      # Tests of the packages in these suites run tursodb or link the
+      # turso_sqlite3 library.
       - name: Build
-        if: ${{ !startsWith(matrix.suite, 'core') }}
-        run: cargo build --verbose --locked --all-features
+        if: matrix.suite == 'rest' || matrix.suite == 'nextest'
+        run: cargo build --locked --all-features
+      - name: Build the sync server
+        if: matrix.suite == 'sync'
+        run: cargo build --locked --all-features -p turso_cli
       - name: Test (nextest with coverage)
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && matrix.suite == 'nextest'
         env:
@@ -233,7 +236,7 @@ jobs:
         # is missing, because it then builds all crates again.
         timeout-minutes: 30
       - name: Test (nextest)
-        if: (runner.os != 'Linux' && matrix.suite == 'nextest') || startsWith(matrix.suite, 'core') || startsWith(matrix.suite, 'rest')
+        if: (runner.os != 'Linux' && matrix.suite == 'nextest') || matrix.suite == 'core' || matrix.suite == 'rest'
         shell: bash
         env:
           RUST_LOG: ${{ runner.debug && 'turso_core::storage=trace' || '' }}
@@ -242,19 +245,16 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           case "$SUITE" in
-            core*) packages=(-p turso_core -p core_tester) ;;
-            rest*) packages=(--workspace --exclude memory-benchmark --exclude turso_core --exclude core_tester) ;;
+            core) packages=(-p turso_core -p core_tester) ;;
+            rest) packages=(--workspace --exclude memory-benchmark --exclude turso_core --exclude core_tester) ;;
             nextest) packages=(--workspace --exclude memory-benchmark) ;;
             *) echo "unknown suite: $SUITE" >&2; exit 1 ;;
           esac
           args=()
-          if [[ "$SUITE" == *" "* ]]; then
-            args+=(--partition "slice:${SUITE#* }")
-          fi
           # core_tester has the binaries fuzz_tests and pending_byte_tests. The
           # fuzz workflow runs them. nextest refuses a filter that names a
           # binary which the selected packages do not have.
-          if [[ "$SUITE" != rest* ]]; then
+          if [[ "$SUITE" != rest ]]; then
             args+=(-E 'not binary(fuzz_tests) and not binary(pending_byte_tests)')
           fi
           cargo nextest run "${packages[@]}" --all-features --locked --no-fail-fast "${args[@]}" --failure-output=final
@@ -293,8 +293,6 @@ jobs:
         timeout-minutes: 10
       - name: Test doctests
         if: matrix.suite == 'doctests'
-        env:
-          LOCAL_SYNC_SERVER: "../../target/debug/tursodb"
         run: cargo test --workspace --all-features --doc --locked --exclude memory-benchmark
       - name: Upload coverage report
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && matrix.suite == 'nextest'
