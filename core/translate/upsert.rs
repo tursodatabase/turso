@@ -653,9 +653,8 @@ pub(super) fn emit_upsert(
     }
 
     let set_pairs = &do_update.assignments;
-    let converts_values_before_not_null =
-        resolver.catalog.dialect.converts_values_before_not_null();
-    let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
+    let converts_values_before_not_null = resolver.facts().writes.converts_values_before_not_null;
+    let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
     let upsert_namespace: NamespaceRef = ctx.namespace;
     let upsert_database_id = upsert_namespace.database_id;
     let table_btree = table.btree();

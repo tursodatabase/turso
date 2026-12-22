@@ -6,7 +6,8 @@
 #   (plan::result_value_types);
 # - it calls a step of crate::translate::typing::TyperHandle, which does nothing
 #   for a statement with no typer;
-# - it asks the dialect one named rule (a method of Dialect or DialectChecks).
+# - it asks the dialect one named rule (a field of DialectFacts, or a method of
+#   Dialect or DialectChecks).
 #
 # core/translate/typing.rs holds the one type that knows that a statement can
 # have no typer, so the rule does not read it.
@@ -166,7 +167,7 @@ rule:
 # PostgreSQL parser writes a node of its own.
 # parenthesized_join_output_columns: the row id column of a parenthesized
 # join. The row id has no type in a statement with a typer.
-# Dialect::row_id_names does not say the same thing: a dialect that types
+# NameFacts::row_id_names does not say the same thing: a dialect that types
 # can have such names (the typing mock has them), and its name binding
 # refuses the name.
 id: no-typing-mode-test-from

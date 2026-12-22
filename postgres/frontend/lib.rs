@@ -19,6 +19,7 @@ mod depends;
 mod descriptions;
 mod environment;
 mod error;
+mod facts;
 mod function_body;
 mod function_catalog;
 mod functions;

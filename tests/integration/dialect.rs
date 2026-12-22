@@ -1305,12 +1305,23 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         "catalog-test"
     }
 
-    fn catalog(&self) -> &dyn turso_core::Catalog {
-        &self.catalog
+    fn facts(&self) -> &DialectFacts {
+        const WITH_NAMESPACES: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                supports_namespaces: true,
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        if self.namespaces {
+            &WITH_NAMESPACES
+        } else {
+            &SQLITE_FACTS
+        }
     }
 
-    fn supports_namespaces(&self) -> bool {
-        self.namespaces
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &self.catalog
     }
 }
 
@@ -1652,8 +1663,15 @@ impl Dialect for DialectThatKeepsNan {
         "nan-test"
     }
 
-    fn nan_is_a_value(&self) -> bool {
-        true
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            values: ValueFacts {
+                nan_is_a_value: true,
+                ..SQLITE_FACTS.values
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 }
 
@@ -2786,17 +2804,43 @@ mod typing {
             "typing-test"
         }
 
-        // The typer's function checks each count (NodeOp::LimitOffsetCheck).
-        fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
-            turso_core::dialect::LimitOffsetEvaluation::ByDialect
-        }
-
-        fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
-            turso_core::dialect::CompoundOrderByTerms::FirstArmName
-        }
-
-        fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
-            false
+        fn facts(&self) -> &DialectFacts {
+            const FACTS: DialectFacts = DialectFacts {
+                names: NameFacts {
+                    plain_with_query_sees_itself_and_later_queries: false,
+                    binding_stops_at_first_error: true,
+                    ..SQLITE_FACTS.names
+                },
+                queries: QueryFacts {
+                    compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
+                    // The typer's function checks each count (NodeOp::LimitOffsetCheck).
+                    limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+                    ..SQLITE_FACTS.queries
+                },
+                values: ValueFacts {
+                    // The dialect's float type has NaN.
+                    nan_is_a_value: true,
+                    ..SQLITE_FACTS.values
+                },
+                schema: SchemaFacts {
+                    // The typer converts a DEFAULT to the type of its column.
+                    binds_names_at_create: true,
+                    ..SQLITE_FACTS.schema
+                },
+                ..SQLITE_FACTS
+            };
+            const WITHOUT_GENERATED_KEYS: DialectFacts = DialectFacts {
+                writes: WriteFacts {
+                    generates_integer_primary_keys: false,
+                    ..FACTS.writes
+                },
+                ..FACTS
+            };
+            if self.generates_no_keys {
+                &WITHOUT_GENERATED_KEYS
+            } else {
+                &FACTS
+            }
         }
 
         fn typer<'a>(
@@ -2804,24 +2848,6 @@ mod typing {
             _schema: Option<&'a turso_core::schema::Schema>,
         ) -> Option<&'a dyn DialectTyper> {
             Some(&self.typer)
-        }
-
-        fn binding_stops_at_first_error(&self) -> bool {
-            true
-        }
-
-        // The dialect's float type has NaN.
-        fn nan_is_a_value(&self) -> bool {
-            true
-        }
-
-        // The typer converts a DEFAULT to the type of its column.
-        fn binds_names_at_create(&self) -> bool {
-            true
-        }
-
-        fn generates_integer_primary_keys(&self) -> bool {
-            !self.generates_no_keys
         }
 
         // The test typer gives no call a schema.
@@ -9222,8 +9248,15 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        &["st"]
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                state_tables: &["st"],
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 
     fn apply_schema_state_rows(

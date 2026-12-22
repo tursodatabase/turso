@@ -686,7 +686,7 @@ fn analyze_column_default(
     column: &Column,
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
-    if !resolver.catalog.dialect.binds_names_at_create() {
+    if !resolver.facts().schema.binds_names_at_create {
         resolver.typing.assert_no_typer(
             "a typed dialect binds a column DEFAULT to convert it to the column's type",
         );
@@ -1085,7 +1085,7 @@ fn analyze_names(
     if resolver.typing.has_typer() {
         let typing = resolver.typing.typer();
         crate::turso_assert!(
-            resolver.catalog.dialect.binding_stops_at_first_error(),
+            resolver.facts().names.binding_stops_at_first_error,
             "a typed dialect stops name binding at the first error"
         );
         bind_and_type(&mut binding, top_level_expr, scope, resolver, typing)?;
@@ -2225,7 +2225,7 @@ fn bind_call(
     }
     if let Some(error) = error {
         let (arguments, _) = function_call_parts(expr);
-        if resolver.catalog.dialect.binding_stops_at_first_error() {
+        if resolver.facts().names.binding_stops_at_first_error {
             // PostgreSQL transforms the arguments before it looks up the
             // function (transformFuncCall, then ParseFuncOrColumn), so an
             // error in an argument comes first.
@@ -2481,7 +2481,7 @@ fn report_error(
     error: LimboError,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.catalog.dialect.binding_stops_at_first_error() {
+    if resolver.facts().names.binding_stops_at_first_error {
         return Err(error);
     }
     binding.error = Some(error);
@@ -3382,13 +3382,13 @@ fn add_aggregate_of_query<'s>(
         // Adding the aggregate to this query would replace this arm.
         SubqueryOrigin::SelectOrderBy
             if resolver
-                .catalog
-                .dialect
-                .having_or_sort_aggregate_makes_query_grouped() =>
+                .facts()
+                .queries
+                .having_or_sort_aggregate_makes_query_grouped =>
         {
             return Ok(owner_clause);
         }
-        _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
+        _ if resolver.facts().names.binding_stops_at_first_error => {
             crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name)
         }
         _ => {
@@ -4160,9 +4160,9 @@ fn resolve_qualified_name(
 ) -> Result<QualifiedNameMatch> {
     let excluded = scope.hidden_tables;
     let use_nearest_table_only = resolver
-        .catalog
-        .dialect
-        .qualified_column_uses_nearest_table_only();
+        .facts()
+        .names
+        .qualified_column_uses_nearest_table_only;
     let mut table_found = false;
     let mut found = None;
     for joined_table in table_references.joined_tables() {

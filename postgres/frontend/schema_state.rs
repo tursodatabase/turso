@@ -17,19 +17,19 @@ use turso_core::dialect::{BoundExpressions, SchemaStateRow};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    CatalogApply, Dialect, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder, Row, SchemaLoad,
-    Value, MAIN_DB_ID,
+    CatalogApply, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder, Row, SchemaLoad, Value,
+    MAIN_DB_ID,
 };
 use turso_pg_catalog::{CatalogTable, PgConstraint, PgEnum, PgNamespace, PgType};
 
 use crate::attrdefs::{self, ColumnDefaults};
 use crate::attributes;
 use crate::auth_members;
-use crate::catalog::PostgresDialect;
 use crate::catalog_table::TOMBSTONE_TABLE_NAME;
 use crate::classes::{self, ClassCatalog};
 use crate::constraints::{self, ConstraintCatalog};
 use crate::depends::{self, DependCatalog};
+use crate::facts::POSTGRES_FACTS;
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes::{self, IndexKey};
 use crate::namespace::{self, acl::NamespaceAcls};
@@ -305,7 +305,7 @@ pub(crate) fn apply_recovered_rows(
                 namespaces: Arc::default(),
                 typer: Arc::new(PgTyper::new(PgCatalog::default())),
             };
-            state.make_typer(PostgresDialect.default_namespaces().iter().copied());
+            state.make_typer(POSTGRES_FACTS.schema.default_namespaces.iter().copied());
             state
         }
     };

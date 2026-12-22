@@ -1,6 +1,7 @@
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
 use crate::depends::ExpressionUses;
+use crate::facts::POSTGRES_FACTS;
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
 use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
@@ -16,9 +17,8 @@ use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
-        ClauseKind, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
-        ResultAliases, ScalarFuncContext, StoredNames, StoredRewrite, TableChange, Visibility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectFacts, DialectTyper, ExistsQuery, ResultAliases, ScalarFuncContext,
+        StoredNames, StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{BTreeTable, ForeignKey, Index, IndexColumn, Schema, Table, UniqueSet},
@@ -63,6 +63,10 @@ pub struct PostgresDialect;
 impl Dialect for PostgresDialect {
     fn name(&self) -> &'static str {
         "postgres"
+    }
+
+    fn facts(&self) -> &DialectFacts {
+        &POSTGRES_FACTS
     }
 
     fn format_error(&self, error: LimboError) -> LimboError {
@@ -310,10 +314,6 @@ impl Dialect for PostgresDialect {
         Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        crate::schema_state::RECOVERED_TABLES
-    }
-
     fn apply_schema_state_rows(
         &self,
         schema: &mut Schema,
@@ -414,10 +414,6 @@ impl Dialect for PostgresDialect {
         register_catalog_modules(options)
     }
 
-    fn registers_engine_table_modules(&self) -> bool {
-        false
-    }
-
     /// None: the typer chooses each call's function from pg_proc.
     fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
         Ok(None)
@@ -435,18 +431,6 @@ impl Dialect for PostgresDialect {
             "a typed statement calls no engine function but setval"
         );
         turso_core::dialect::call_builtin_scalar(context, func, args)
-    }
-
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        true
-    }
-
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        true
-    }
-
-    fn returning_uses_table_name(&self) -> bool {
-        false
     }
 
     fn result_column_name_from_subquery(
@@ -497,18 +481,6 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    fn cte_body_sees_queries_around_its_use(&self) -> bool {
-        false
-    }
-
-    fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
-        turso_core::dialect::CompoundOrderByTerms::FirstArmName
-    }
-
-    fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
-        false
-    }
-
     /// simplify_EXISTS_query (subselect.c) keeps the target list of a query
     /// with set operations, aggregates, window functions, HAVING, OFFSET, or a
     /// LIMIT that is not a constant greater than 0 or NULL. It also keeps it
@@ -529,28 +501,6 @@ impl Dialect for PostgresDialect {
         let aggregates_or_windows = aggregates_or_windows.unwrap_or(true);
         let limit_not_positive_constant = limit_not_positive_constant.unwrap_or(true);
         !(set_operation || having || aggregates_or_windows || offset || limit_not_positive_constant)
-    }
-
-    fn binding_stops_at_first_error(&self) -> bool {
-        true
-    }
-
-    fn update_from_set_computes_aggregates(&self) -> bool {
-        false
-    }
-
-    // PostgreSQL's transformUpdateStmt binds WHERE first, then RETURNING, then SET.
-    fn update_clause_order(&self) -> [turso_core::dialect::UpdateClause; 3] {
-        use turso_core::dialect::UpdateClause::*;
-        [Where, Returning, Set]
-    }
-
-    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
-        true
-    }
-
-    fn binds_names_at_create(&self) -> bool {
-        true
     }
 
     // FIXME(pg-search-path): a load binds stored text without a session's search_path,
@@ -580,12 +530,6 @@ impl Dialect for PostgresDialect {
         crate::refusal::refusal_error(refusal)
     }
 
-    // `oid` is not a rowid name either. User tables have no `oid` column since PostgreSQL
-    // 12, so `SELECT oid FROM t` fails with 42703.
-    fn row_id_names(&self) -> &'static [&'static str] {
-        &[]
-    }
-
     fn relation_name_in_messages(
         &self,
         connection: &Connection,
@@ -603,51 +547,6 @@ impl Dialect for PostgresDialect {
         name: &str,
     ) -> Vec<Dependent> {
         relation_dependents(schema, namespace, name)
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        true
-    }
-
-    // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
-    // the order of their names. The trigger that a foreign key has on its
-    // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
-    // the trigger. PostgreSQL compares the names as text, so the keys apply
-    // in the order in which they were created only while the OIDs have the
-    // same number of digits. Turso has no such triggers. It orders the keys
-    // by the place of the child table in the schema rows, and then by the
-    // place of the key in the table. A pg_trigger row for each foreign key
-    // would replace this.
-    fn foreign_key_order(&self) -> ForeignKeyOrder {
-        ForeignKeyOrder::OldestFirst
-    }
-
-    // FIXME(pg-triggers): PostgreSQL puts the triggers of the keys that
-    // reference a deleted or updated row in a queue, and the triggers that an
-    // action fires go to the end of that queue. So `ON DELETE RESTRICT` and
-    // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
-    // not the changes that those actions cascade to. Turso runs an action
-    // together with all that it causes. RESTRICT at its turn would then pass
-    // where PostgreSQL fails, so the check comes first. It fails where
-    // PostgreSQL passes when the action of an older key changes the same
-    // child row first: PostgreSQL 18.6 updates the child row of
-    // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
-    // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
-    // trigger events for each statement would replace this.
-    fn checks_restrict_before_actions(&self) -> bool {
-        true
-    }
-
-    fn table_removal_runs_foreign_key_actions(&self) -> bool {
-        false
-    }
-
-    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
-        turso_core::dialect::UnchangedChildKeyCheck::RowsOfThisTransaction
-    }
-
-    fn enforces_foreign_keys_by_default(&self) -> bool {
-        true
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -755,61 +654,12 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
-    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
-        &[(crate::namespace::PUBLIC_NAMESPACE, "public")]
-    }
-
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
-        true
-    }
-
-    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
-        turso_core::dialect::LimitOffsetEvaluation::ByDialect
-    }
-
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
-        true
-    }
-
-    fn evaluates_failing_constants_when_reached(&self) -> bool {
-        false
-    }
-
-    fn constraint_errors_show_values(&self) -> bool {
-        true
-    }
-
-    fn generates_integer_primary_keys(&self) -> bool {
-        false
-    }
-
-    // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
-    // byte order of their names: `tgname` has the collation C, so `"B"` and
-    // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
-    // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
-    // quoted name, as PostgreSQL does, makes this order the same.
-    fn fires_triggers_in_name_order(&self) -> bool {
-        true
-    }
-
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
-        ForeignKeyColumnCountCheck::AfterTargetLookup
-    }
-
-    fn nan_is_a_value(&self) -> bool {
-        true
-    }
-
-    fn converts_values_before_not_null(&self) -> bool {
-        true
-    }
-
     fn checks(&self) -> &dyn DialectChecks {
         self
     }
 
     /// The typer of `schema`'s frontend state, or the built-in typer before that state loads.
-    /// A load builds only the state tables before the state ([`Dialect::schema_state_tables`]).
+    /// A load builds only the state tables before the state ([`crate::dialect::SchemaFacts::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
             Some(state) => state.typer(),
@@ -821,7 +671,7 @@ impl Dialect for PostgresDialect {
 impl PostgresDialect {
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
-    /// ([`Dialect::schema_state_tables`]) before the state, and they use no other types.
+    /// ([`crate::dialect::SchemaFacts::state_tables`]) before the state, and they use no other types.
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,

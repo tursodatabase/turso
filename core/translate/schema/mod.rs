@@ -678,9 +678,9 @@ fn validate(
             table_name,
             body,
             0,
-            resolver.dialect.supports_namespaces(),
+            resolver.dialect.facts().schema.supports_namespaces,
             resolver.schema().ident_rules(),
-            resolver.dialect.foreign_key_column_count_check(),
+            resolver.dialect.facts().foreign_keys.column_count_check,
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
                 search_order: resolver.search_order(),
@@ -1395,7 +1395,7 @@ fn emit_ctas_insert(
         table_name,
         body,
         0,
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.facts().schema.supports_namespaces,
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
@@ -1697,9 +1697,9 @@ pub(super) fn translate_create_table(
         &mangled_tbl_name,
         &body,
         0,
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.facts().schema.supports_namespaces,
         resolver.schema().ident_rules(),
-        resolver.catalog.dialect.foreign_key_column_count_check(),
+        resolver.facts().foreign_keys.column_count_check,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
@@ -1887,7 +1887,7 @@ pub(super) fn table_name_is_taken(
 ) -> Result<bool> {
     if !connection.is_mvcc_bootstrap_connection()
         && is_reserved_object_name(
-            connection.dialect().supports_namespaces(),
+            connection.dialect().facts().schema.supports_namespaces,
             normalized_tbl_name,
         )
         && !connection.is_nested_stmt()
@@ -1940,7 +1940,7 @@ pub(super) fn translate_create_schema(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.supports_namespaces() {
+    if !resolver.facts().schema.supports_namespaces {
         bail_parse_error!("CREATE SCHEMA is not supported");
     }
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
@@ -1986,7 +1986,7 @@ pub(super) fn translate_drop_schema(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.supports_namespaces() {
+    if !resolver.facts().schema.supports_namespaces {
         bail_parse_error!("DROP SCHEMA is not supported");
     }
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());

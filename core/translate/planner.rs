@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Valid ways to refer to the rowid of a btree table.
-pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
+pub(crate) const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
 /// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
 /// an equivalent call is there, as SQLite's analyzeAggregate adds it to the
@@ -686,9 +686,9 @@ pub(super) fn bind_join_conditions(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
-        .catalog
-        .dialect
-        .join_condition_reads_only_tables_since_comma();
+        .facts()
+        .names
+        .join_condition_reads_only_tables_since_comma;
     let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
         table
             .join_info
@@ -1350,7 +1350,9 @@ where
 /// Whether `name` reads the rowid of a table that has no column with that name.
 pub(super) fn names_row_id(dialect: &dyn crate::Dialect, name: &str) -> bool {
     dialect
-        .row_id_names()
+        .facts()
+        .names
+        .row_id_names
         .iter()
         .any(|row_id_name| row_id_name.eq_ignore_ascii_case(name))
 }

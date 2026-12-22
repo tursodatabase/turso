@@ -700,7 +700,7 @@ fn bind_update_clauses(
         let dialect = &resolver.catalog.dialect;
         (
             SubqueryOrigin::SelectList,
-            dialect.update_from_set_computes_aggregates(),
+            dialect.facts().writes.update_from_set_computes_aggregates,
         )
     } else {
         (SubqueryOrigin::DmlSet, false)
@@ -711,7 +711,7 @@ fn bind_update_clauses(
     let mut returning = None;
     let mut where_terms_from_on = where_clause.len();
     let mut where_queries = Vec::new();
-    for clause in resolver.catalog.dialect.update_clause_order() {
+    for clause in resolver.facts().writes.update_clause_order {
         match clause {
             UpdateClause::Set => {
                 let set_scope = BindScope {
@@ -752,7 +752,7 @@ fn bind_update_clauses(
                 // SQLite resolves RETURNING of an aliased target by the table name, so
                 // `RETURNING t.col` works and `RETURNING alias.col` fails. PostgreSQL uses
                 // the alias.
-                if resolver.catalog.dialect.returning_uses_table_name() {
+                if resolver.facts().names.returning_uses_table_name {
                     returning_target.identifier = returning_target.table.name().into();
                     returning_target.has_alias = false;
                 }

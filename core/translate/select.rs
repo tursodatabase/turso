@@ -906,9 +906,9 @@ fn bind_select_clauses(
         let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
         let having_makes_query_grouped = has_having
             && resolver
-                .catalog
-                .dialect
-                .having_or_sort_aggregate_makes_query_grouped();
+                .facts()
+                .queries
+                .having_or_sort_aggregate_makes_query_grouped;
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !query.aggregates.borrow().is_empty()
             || having_makes_query_grouped;
@@ -2545,7 +2545,7 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
-    let first_arm_name = match resolver.catalog.dialect.compound_order_by_terms() {
+    let first_arm_name = match resolver.facts().queries.compound_order_by_terms {
         crate::dialect::CompoundOrderByTerms::AnyArm => false,
         crate::dialect::CompoundOrderByTerms::FirstArmName => true,
     };
