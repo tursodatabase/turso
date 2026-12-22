@@ -97,7 +97,7 @@ jobs:
           cargo test --no-run --locked -p turso_core -p core_tester
           # test-limbo
           cargo build --locked
-          # synctest, sync tests of the JavaScript bindings
+          # synctest
           cargo build --locked --bin tursodb --bin synctest
           cargo build --locked --bin tursodb
           cargo build --locked -p turso_sync_sdk_kit

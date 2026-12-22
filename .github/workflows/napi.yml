@@ -42,12 +42,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: sync-bindings-x86_64-pc-windows-msvc
             build: yarn workspace @tursodatabase/sync napi-build --target x86_64-pc-windows-msvc
-          - host: blacksmith-4vcpu-ubuntu-2404
+          - host: blacksmith-8vcpu-ubuntu-2404
             target: x86_64-unknown-linux-gnu
             artifact: db-bindings-x86_64-unknown-linux-gnu
             docker: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-debian
             build: yarn workspace @tursodatabase/database napi-build --target x86_64-unknown-linux-gnu
-          - host: blacksmith-4vcpu-ubuntu-2404
+          - host: blacksmith-8vcpu-ubuntu-2404
             target: x86_64-unknown-linux-gnu
             artifact: sync-bindings-x86_64-unknown-linux-gnu
             docker: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-debian
@@ -68,7 +68,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             artifact: sync-bindings-aarch64-unknown-linux-gnu
             build: yarn workspace @tursodatabase/sync napi-build --target aarch64-unknown-linux-gnu
-          - host: blacksmith-4vcpu-ubuntu-2404
+          - host: blacksmith-8vcpu-ubuntu-2404
             target: wasm32-wasip1-threads
             artifact: db-bindings-wasm32-wasip1-threads
             setup: |
@@ -83,7 +83,7 @@ jobs:
               yarn workspace @tursodatabase/database-common build
               yarn workspace @tursodatabase/database-wasm-common build
               yarn workspace @tursodatabase/database-wasm build
-          - host: blacksmith-4vcpu-ubuntu-2404
+          - host: blacksmith-8vcpu-ubuntu-2404
             target: wasm32-wasip1-threads
             artifact: sync-bindings-wasm32-wasip1-threads
             setup: |
@@ -331,11 +331,53 @@ jobs:
         shell: bash
       - name: Test bindings
         run: yarn workspace @tursodatabase/database-wasm test
+  # Builds tursodb, the server of the sync tests, while the bindings build.
+  sync-server:
+    name: Build the sync server (${{ matrix.name }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The browser tests run in an Ubuntu 22.04 container. A binary from a
+          # later Ubuntu needs a later glibc than the container has.
+          - name: linux
+            os: blacksmith-8vcpu-ubuntu-2204
+            binary: tursodb
+          - name: windows
+            os: blacksmith-8vcpu-windows-2025
+            binary: tursodb.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Setup MSVC
+        if: runner.os == 'Windows'
+        uses: "./.github/shared/setup-msvc"
+      - name: Setup mold linker
+        if: runner.os == 'Linux'
+        uses: rui314/setup-mold@v1
+      # This job has no cache, because the tests wait longer for the bindings.
+      - name: Build tursodb
+        run: cargo build --bin tursodb --locked
+      - name: Upload tursodb
+        uses: actions/upload-artifact@v4
+        with:
+          name: tursodb-${{ matrix.name }}
+          path: target/debug/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 1
+
   test-sync-linux-x64-gnu-binding:
     name: Test sync bindings on Linux-x64-gnu - node@${{ matrix.node }}
     timeout-minutes: 30
     needs:
       - build
+      - sync-server
     strategy:
       fail-fast: false
       matrix:
@@ -343,27 +385,20 @@ jobs:
           - "22"
           - "24"
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    # The same profile settings as in rust.yml, so that this job can use its
-    # "dev" cache entry.
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Setup node
         uses: useblacksmith/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Setup mold linker
-        uses: rui314/setup-mold@v1
-      - name: Rust cache
-        uses: "./.github/shared/shared-rust-cache"
+      - name: Download tursodb
+        uses: actions/download-artifact@v4
         with:
-          name: dev
-      - name: Build tursodb
+          name: tursodb-linux
+          path: target/debug
+      - name: Make tursodb executable
         working-directory: .
-        run: cargo build --bin tursodb --locked
+        run: chmod +x target/debug/tursodb
       - name: Install dependencies
         run: yarn install
       - name: Build common
@@ -394,15 +429,14 @@ jobs:
     timeout-minutes: 45
     needs:
       - build
+      - sync-server
     strategy:
       fail-fast: false
       matrix:
         node:
           - "22"
           - "24"
-    # Each job builds tursodb (the local sync server) before testing; the
-    # larger runner shortens that build, which set the end of the workflow.
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: blacksmith-4vcpu-windows-2025
     steps:
       - uses: actions/checkout@v4
       - name: Setup node
@@ -410,19 +444,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           architecture: x64
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Setup MSVC
-        uses: "./.github/shared/setup-msvc"
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+      - name: Download tursodb
+        uses: actions/download-artifact@v4
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build tursodb
-        working-directory: .
-        run: cargo build --bin tursodb --locked
+          name: tursodb-windows
+          path: target/debug
       - name: Install dependencies
         run: yarn install
       - name: Build common
@@ -453,6 +479,7 @@ jobs:
     timeout-minutes: 30
     needs:
       - build
+      - sync-server
     runs-on: blacksmith-4vcpu-ubuntu-2404
     # Image ships node 20 + chromium + firefox + system deps. Bump the tag
     # whenever the `playwright` dep in bindings/javascript/yarn.lock changes.
@@ -464,21 +491,14 @@ jobs:
       HOME: /root
     steps:
       - uses: actions/checkout@v4
-      - name: Install build toolchain
-        run: apt-get update && apt-get install -y --no-install-recommends build-essential
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Setup mold linker
-        uses: rui314/setup-mold@v1
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+      - name: Download tursodb
+        uses: actions/download-artifact@v4
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build tursodb
+          name: tursodb-linux
+          path: target/debug
+      - name: Make tursodb executable
         working-directory: .
-        run: cargo build --bin tursodb --locked
+        run: chmod +x target/debug/tursodb
       - name: Install dependencies
         run: yarn install
       - name: Build common
