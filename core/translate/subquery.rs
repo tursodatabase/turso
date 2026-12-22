@@ -1288,24 +1288,8 @@ fn pre_materialize_multi_ref_ctes_in_tables(
                         identifier = %table_reference.identifier,
                         "pre-materializing shared CTE"
                     );
-                    let (result_columns_start, cursor_id, shared_table) = program
-                        .with_materialization_eqp(
-                            Some(cte_id),
-                            &from_clause_subquery.name,
-                            |program| {
-                                emit_materialized_subquery_table(
-                                    program,
-                                    from_clause_subquery.plan.as_mut(),
-                                    t_ctx,
-                                    &from_clause_subquery.columns,
-                                )
-                            },
-                        )?;
-                    let cte_info =
-                        shared_table.expect("an uncorrelated CTE is filled by a subroutine");
-                    from_clause_subquery.materialized_cursor_id = Some(cursor_id);
-                    program.register_materialized_cte(cte_id, cte_info);
-                    from_clause_subquery.result_columns_start_reg = Some(result_columns_start);
+                    let result_columns_start =
+                        materialize_shared_cte(program, from_clause_subquery, t_ctx)?;
                     program
                         .set_subquery_result_reg(table_reference.internal_id, result_columns_start);
                 }
@@ -1313,6 +1297,23 @@ fn pre_materialize_multi_ref_ctes_in_tables(
         }
     }
     Ok(())
+}
+
+/// Fills a table with the rows of an uncorrelated CTE. The later references to
+/// the CTE read that table. Returns the first register of the result columns.
+pub(super) fn materialize_shared_cte(
+    program: &mut ProgramBuilder,
+    cte: &mut FromClauseSubquery,
+    t_ctx: &mut TranslateCtx,
+) -> Result<usize> {
+    let result_columns_start = emit_materialized_table_rows(program, t_ctx, cte)?;
+    turso_assert!(
+        cte.cte_id()
+            .is_some_and(|id| program.get_materialized_cte(id).is_some()),
+        "an uncorrelated CTE is filled by a subroutine"
+    );
+    cte.result_columns_start_reg = Some(result_columns_start);
+    Ok(result_columns_start)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2887,7 +2888,7 @@ pub(super) fn columns_read_by_subqueries(
 }
 
 /// True when `expr` reads one of the given subqueries.
-fn expr_reads_subquery(expr: &ast::Expr, subquery_ids: &[ast::TableInternalId]) -> bool {
+pub(super) fn expr_reads_subquery(expr: &ast::Expr, subquery_ids: &[ast::TableInternalId]) -> bool {
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
         if let ast::Expr::SubqueryResult { subquery_id, .. } = e {

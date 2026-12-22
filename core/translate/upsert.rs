@@ -44,6 +44,7 @@ use crate::{
     error::SQLITE_CONSTRAINT_NOTNULL,
     schema::{Index, Table},
     translate::{
+        before_statement::TablesBeforeStatement,
         emitter::{
             emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
         },
@@ -331,6 +332,29 @@ pub(super) struct BoundDoUpdate {
 }
 
 impl BoundDoUpdate {
+    /// The positions of the columns that SET names.
+    pub(super) fn updated_columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.assignments.iter().map(|(column, _)| *column)
+    }
+
+    /// Makes the subqueries of the arm read tables as they were before the
+    /// statement.
+    pub(super) fn read_copies(
+        &mut self,
+        before_statement: &mut TablesBeforeStatement,
+        program: &mut ProgramBuilder,
+        resolver: &Resolver,
+    ) -> crate::Result<()> {
+        before_statement.refuse_old_keys(
+            self.assignments
+                .iter()
+                .map(|(column, value)| (*column, value.as_ref())),
+            &self.subqueries,
+        )?;
+        before_statement.read_copies(&mut self.subqueries, program, resolver)?;
+        before_statement.read_copies(&mut self.returning.subqueries, program, resolver)
+    }
+
     pub(super) fn plan(
         &mut self,
         program: &mut ProgramBuilder,

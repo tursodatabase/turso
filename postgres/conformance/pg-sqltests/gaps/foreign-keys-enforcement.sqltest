@@ -567,3 +567,34 @@ test fk-upsert-reports-unique-violation-before-foreign-key {
 expect error {
     duplicate key value violates unique constraint "c_u_key"
 }
+
+# PostgreSQL runs ON UPDATE CASCADE after the last write, so the subquery can
+# give `up` the old key 1, which then becomes 11. tursopg runs it after each
+# row, when no row has the key 1 any more, so it refuses the statement.
+@compat-gap "syntax:foreign-key"
+test fk-update-set-a-self-reference-to-a-lookup-in-its-table {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + 10, up = (SELECT x.up FROM t x WHERE x.id = t.id);
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    11|
+    12|11
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:foreign-key"
+test fk-on-conflict-set-a-self-reference-to-a-lookup-in-its-table {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    INSERT INTO t VALUES (1, NULL), (2, NULL) ON CONFLICT (id) DO UPDATE SET id = t.id + 10, up = (SELECT x.up FROM t x WHERE x.id = excluded.id);
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    11|
+    12|11
+}
+@sqlstate 0A000
+expect @tursopg error {}

@@ -15,7 +15,7 @@ use crate::ast::{RefAct, ResolveType};
 use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
-use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
+use crate::translate::plan::{default_join_order, BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
@@ -1774,10 +1774,11 @@ fn optimize_update_plan(
     resolver: &Resolver,
     connection: &crate::Connection,
 ) -> Result<()> {
-    // Prepare built the write-set SELECT of UPDATE ... FROM. It is optimized
-    // as any SELECT, also when its WHERE is false.
+    // Prepare built the write-set SELECT of an UPDATE that computes its SET
+    // values before the first write. It is optimized as any SELECT, also when
+    // its WHERE is false.
     if let Some(write_set_plan) = plan.write_set_plan.as_mut() {
-        plan.safety.require(DmlSafetyReason::UpdateFrom);
+        plan.safety.require(DmlSafetyReason::SetValuesBeforeWrites);
         optimize_select_plan(&mut write_set_plan.select, resolver)?;
         plan.contains_constant_false_condition =
             write_set_plan.select.contains_constant_false_condition;
@@ -2083,53 +2084,23 @@ pub(super) fn write_set_plan(
         name_source: NameSource::Expression,
     });
     let select = SelectPlan {
-        join_order: default_join_order(&table_references),
-        table_references,
-        result_columns,
         where_clause,
-        group_by: None,
-        order_by: vec![],
         aggregates,
-        limit: None,
-        query_destination: QueryDestination::EphemeralTable {
-            cursor_id,
-            table: scratch_table,
-            rowid_mode: EphemeralRowidMode::FromResultColumns { skip_null_key },
-        },
-        offset: None,
-        contains_constant_false_condition: false,
-        distinctness: super::plan::Distinctness::NonDistinct,
-        values: vec![],
-        window: None,
-        input_cardinality_hint: None,
-        estimated_output_rows: None,
-        estimated_cost: None,
         non_from_clause_subqueries,
-        simple_aggregate: None,
-        codegen_error: None,
-        bound_clauses: None,
+        ..SelectPlan::of_tables(
+            table_references,
+            result_columns,
+            QueryDestination::EphemeralTable {
+                cursor_id,
+                table: scratch_table,
+                rowid_mode: EphemeralRowidMode::FromResultColumns { skip_null_key },
+            },
+        )
     };
     WriteSetPlan {
         select,
         scratch_table_id,
     }
-}
-
-/// The join order of the tables in the order of the FROM clause.
-fn default_join_order(table_references: &TableReferences) -> JoinOrder {
-    table_references
-        .joined_tables()
-        .iter()
-        .enumerate()
-        .map(|(i, t)| JoinOrderMember {
-            table_id: t.internal_id,
-            original_idx: i,
-            is_outer: t
-                .join_info
-                .as_ref()
-                .is_some_and(|join_info| join_info.is_outer()),
-        })
-        .collect()
 }
 
 fn optimize_subqueries(

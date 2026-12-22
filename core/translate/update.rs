@@ -10,6 +10,7 @@ use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
+use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
@@ -38,7 +39,7 @@ use super::plan::{
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::select::first_aggregate_without_over_clause;
 use super::subquery::{
-    assign_select_subquery_eval_phases, bind_returning,
+    assign_select_subquery_eval_phases, bind_returning, expr_reads_subquery,
     mark_shared_cte_materialization_requirements, plan_clause_subqueries,
     plan_from_clause_subqueries, BoundReturning,
 };
@@ -444,10 +445,10 @@ fn prepare_update_plan(
         mut where_clause,
         where_terms_from_on,
         on_queries,
-        set_queries,
+        mut set_queries,
         where_queries,
         set_aggregates,
-        returning,
+        mut returning,
     } = bound;
     let target = &read_scope_tables.joined_tables()[0];
     let namespace = target.namespace;
@@ -455,6 +456,63 @@ fn prepare_update_plan(
     let table_name = table.legacy_name_ref();
     program.begin_write_on_database(namespace.database_id, resolver)?;
     let is_update_from = read_scope_tables.joined_tables().len() > 1;
+    let mut before_statement = if set_queries.is_empty()
+        && returning
+            .as_ref()
+            .is_none_or(|(_, returning)| returning.subqueries.is_empty())
+    {
+        None
+    } else {
+        let changes = RowChanges {
+            updates: assignments
+                .iter()
+                .map(|set| set.column_index)
+                .try_collect()?,
+            ..RowChanges::default()
+        };
+        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
+    };
+    // A SELECT computes the SET values before the first write.
+    let mut selects_set_values = is_update_from;
+    // FIXME(pg-ri-triggers): UPDATE ... FROM computes all values first, because the row
+    // that it writes cannot read the FROM tables. So `SET up = up` undoes a CASCADE that
+    // an earlier row of the statement made.
+    let mut set_at_the_write = ColumnMask::default();
+    let mut queries_at_the_write = vec![];
+    if let Some(before_statement) = &before_statement {
+        if !is_update_from && before_statement.is_read_by(&set_queries) {
+            before_statement.refuse_old_keys(
+                assignments
+                    .iter()
+                    .map(|set| (set.column_index, set.expr.as_ref())),
+                &set_queries,
+            )?;
+            set_at_the_write = before_statement.columns_set_at_the_write().clone();
+            let is_read_by = |query: &NonFromClauseSubquery, at_the_write: bool| {
+                assignments.iter().any(|set| {
+                    set_at_the_write.get(set.column_index) == at_the_write
+                        && expr_reads_subquery(&set.expr, &[query.internal_id])
+                })
+            };
+            queries_at_the_write = set_queries
+                .extract_if(.., |query| is_read_by(query, true))
+                .collect();
+            turso_assert!(
+                !queries_at_the_write.iter().any(|query| is_read_by(query, false)),
+                "two columns read one subquery only in SET (a, b) = (SELECT ..), which the typer refuses"
+            );
+            selects_set_values = before_statement.is_read_by(&set_queries);
+        }
+    }
+    if selects_set_values {
+        for query in &mut set_queries {
+            query.origin = SubqueryOrigin::SelectList;
+        }
+    }
+    if let (Some(before_statement), Some((_, returning))) = (&mut before_statement, &mut returning)
+    {
+        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
+    }
     let mut non_from_clause_subqueries = vec![];
     let mut select_subqueries = vec![];
     if is_update_from {
@@ -475,16 +533,32 @@ fn prepare_update_plan(
     }
     plan_clause_subqueries(
         program,
-        if is_update_from {
+        if selects_set_values {
             &mut select_subqueries
         } else {
             &mut non_from_clause_subqueries
         },
         &mut read_scope_tables,
-        assignments.iter_mut().map(|set| set.expr.as_mut()),
+        assignments
+            .iter_mut()
+            .filter(|set| !set_at_the_write.get(set.column_index))
+            .map(|set| set.expr.as_mut()),
         set_queries,
         resolver,
     )?;
+    if !queries_at_the_write.is_empty() {
+        plan_clause_subqueries(
+            program,
+            &mut non_from_clause_subqueries,
+            &mut read_scope_tables,
+            assignments
+                .iter_mut()
+                .filter(|set| set_at_the_write.get(set.column_index))
+                .map(|set| set.expr.as_mut()),
+            queries_at_the_write,
+            resolver,
+        )?;
+    }
 
     // Plan every written value before a later assignment can replace it.
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(assignments.len());
@@ -512,7 +586,7 @@ fn prepare_update_plan(
     let columns = table.columns();
     plan_clause_subqueries(
         program,
-        if is_update_from {
+        if selects_set_values {
             &mut select_subqueries
         } else {
             &mut non_from_clause_subqueries
@@ -558,13 +632,16 @@ fn prepare_update_plan(
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
     let from_tables = read_scope_tables;
 
-    let write_set_plan = if is_update_from {
-        Some(build_update_from_select(
+    let write_set_plan = if selects_set_values {
+        Some(build_set_values_select(
             program,
             resolver,
             &target_table,
             &from_tables,
-            &mut set_clauses,
+            set_clauses
+                .iter_mut()
+                .filter(|set| !set_at_the_write.get(set.column_index))
+                .collect(),
             std::mem::take(&mut where_clause),
             set_aggregates,
             select_subqueries,
@@ -572,7 +649,7 @@ fn prepare_update_plan(
     } else {
         turso_assert!(
             set_aggregates.is_empty() && select_subqueries.is_empty(),
-            "a plain UPDATE has no SELECT to compute aggregates or run subqueries"
+            "this UPDATE has no SELECT to compute aggregates or run subqueries"
         );
         None
     };
@@ -592,6 +669,7 @@ fn prepare_update_plan(
         non_from_clause_subqueries,
         safety: DmlSafety::default(),
         row_checks,
+        before_statement,
     })
 }
 
@@ -881,18 +959,18 @@ fn apply_update_policies(
     Ok(row_checks)
 }
 
-/// Builds the SELECT of `UPDATE ... FROM`, as SQLite's updateFromSelect does
-/// (update.c). Its result columns are the SET values and then the rowid of
-/// the target. It reads the FROM tables joined with the target, and it writes
-/// each row to a scratch table. Each SET value then reads its column of the
-/// scratch table.
+/// Builds the SELECT that computes the SET values before the first write, as
+/// SQLite's updateFromSelect does for `UPDATE ... FROM` (update.c). Its result
+/// columns are the SET values and then the rowid of the target. It reads the
+/// FROM tables, if any, joined with the target, and it writes each row to a
+/// scratch table. Each SET value then reads its column of the scratch table.
 #[expect(clippy::too_many_arguments)]
-fn build_update_from_select(
+fn build_set_values_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     target_table: &JoinedTable,
     from_tables: &TableReferences,
-    set_clauses: &mut [UpdateSetClause],
+    set_clauses: Vec<&mut UpdateSetClause>,
     where_clause: Vec<WhereTerm>,
     aggregates: Vec<Aggregate>,
     subqueries: Vec<NonFromClauseSubquery>,
@@ -915,7 +993,7 @@ fn build_update_from_select(
         })
         .try_collect()?;
     let mut result_columns = Vec::with_capacity(set_clauses.len() + 1);
-    for (idx, set_clause) in set_clauses.iter_mut().enumerate() {
+    for (idx, set_clause) in set_clauses.into_iter().enumerate() {
         let scratch_column = Box::new(Expr::Column {
             database: None,
             table: scratch_table_id,

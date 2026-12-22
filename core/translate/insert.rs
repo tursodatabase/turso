@@ -6,6 +6,7 @@ use crate::ast::{
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
+use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -618,6 +619,26 @@ pub(super) fn compile_insert(
 
     program.begin_write_on_database(database_id, resolver)?;
 
+    let has_do_update = do_updates.iter().any(Option::is_some);
+    let mut before_statement = if returning.subqueries.is_empty() && !has_do_update {
+        None
+    } else {
+        let changes = RowChanges {
+            updates: do_updates
+                .iter()
+                .flatten()
+                .flat_map(BoundDoUpdate::updated_columns)
+                .try_collect()?,
+            ..RowChanges::default()
+        };
+        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
+    };
+    if let Some(before_statement) = &mut before_statement {
+        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
+        for update in do_updates.iter_mut().flatten() {
+            update.read_copies(before_statement, program, resolver)?;
+        }
+    }
     returning.plan(program, &mut table_references, resolver)?;
     let BoundReturning {
         columns: result_columns,
@@ -736,6 +757,12 @@ pub(super) fn compile_insert(
         init_autoincrement(program, &mut ctx, resolver)?;
     }
 
+    let changes_other_tables = before_statement
+        .as_ref()
+        .is_some_and(TablesBeforeStatement::changes_other_tables);
+    if let Some(before_statement) = before_statement {
+        before_statement.emit_copies(program, resolver, connection)?;
+    }
     init_source_emission(
         program,
         &table,
@@ -746,6 +773,7 @@ pub(super) fn compile_insert(
         &columns.targets,
         &table_references,
         namespace,
+        has_do_update && changes_other_tables,
     )?;
     let has_upsert = !upsert_actions.is_empty();
 
@@ -1366,15 +1394,14 @@ fn emit_returning_subqueries(
             .iter_mut()
             .filter(|s| !s.has_been_evaluated())
         {
-            let rerun_for_target_scan =
-                subquery.reads_table(target_table.namespace, target_table.table.name());
+            let runs_for_each_row = subquery.runs_for_each_returned_row(target_table, resolver);
             let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
             emit_non_from_clause_subquery(
                 program,
                 resolver,
                 *subquery_plan,
                 &subquery.query_type,
-                subquery.correlated || rerun_for_target_scan,
+                runs_for_each_row,
             )?;
         }
         Ok(())
@@ -2623,6 +2650,7 @@ fn init_source_emission<'a>(
     columns: &[InsertTarget],
     table_references: &TableReferences,
     namespace: NamespaceRef,
+    do_update_changes_other_tables: bool,
 ) -> Result<()> {
     // Check if INSERT triggers exist - if so, we need to use ephemeral table for VALUES with more than one row
     let has_insert_triggers = has_triggers_including_temp(
@@ -2663,7 +2691,8 @@ fn init_source_emission<'a>(
              ** of the tables being read by the SELECT statement.  Also use a
              ** temp table in the case of row triggers.
              */
-            if program.is_table_open(table) || has_insert_triggers {
+            if program.is_table_open(table) || has_insert_triggers || do_update_changes_other_tables
+            {
                 let temp_table = insert_select_temp_table(table, columns)?;
                 ctx.temp_table_ctx = Some(emit_insert_select_into_temp_table(
                     program,

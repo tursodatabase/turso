@@ -365,6 +365,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn subqueries_read_tables_before_statement(&self) -> bool {
+        false
+    }
+
     fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
         crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }

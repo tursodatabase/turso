@@ -700,6 +700,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
+    /// Whether the subqueries of an INSERT, UPDATE or DELETE read every table
+    /// as it was before the statement. Example, with one row in `t`:
+    /// `INSERT INTO t VALUES (2) RETURNING (SELECT count(*) FROM t)` returns 1.
+    /// If false, a subquery sees the rows that the statement already changed,
+    /// so this INSERT returns 2.
+    ///
+    /// PostgreSQL runs the whole statement on the snapshot that it takes at
+    /// the start. SQLite has no such snapshot.
+    fn subqueries_read_tables_before_statement(&self) -> bool;
+
     /// How LIMIT and OFFSET values are computed and checked.
     fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
 

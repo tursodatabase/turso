@@ -13,6 +13,7 @@ use crate::{
         Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
+        before_statement::TablesBeforeStatement,
         collate::{expr_text_collation, CollationSeq},
         emitter::{Resolver, UpdateRowSource},
         expr::{
@@ -1363,6 +1364,38 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// The query `SELECT result_columns FROM table_references`, which joins the
+    /// tables in the order of the FROM clause.
+    pub(super) fn of_tables(
+        table_references: TableReferences,
+        result_columns: Vec<ResultSetColumn>,
+        query_destination: QueryDestination,
+    ) -> Self {
+        Self {
+            join_order: default_join_order(&table_references),
+            table_references,
+            result_columns,
+            where_clause: vec![],
+            group_by: None,
+            order_by: vec![],
+            aggregates: vec![],
+            limit: None,
+            offset: None,
+            contains_constant_false_condition: false,
+            query_destination,
+            distinctness: Distinctness::NonDistinct,
+            values: vec![],
+            window: None,
+            non_from_clause_subqueries: vec![],
+            input_cardinality_hint: None,
+            estimated_output_rows: None,
+            estimated_cost: None,
+            simple_aggregate: None,
+            codegen_error: None,
+            bound_clauses: None,
+        }
+    }
+
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.
@@ -1416,11 +1449,29 @@ impl SelectPlan {
     }
 }
 
+/// The join order of the tables in the order of the FROM clause.
+pub(super) fn default_join_order(table_references: &TableReferences) -> JoinOrder {
+    table_references
+        .joined_tables()
+        .iter()
+        .enumerate()
+        .map(|(i, t)| JoinOrderMember {
+            table_id: t.internal_id,
+            original_idx: i,
+            is_outer: t
+                .join_info
+                .as_ref()
+                .is_some_and(|join_info| join_info.is_outer()),
+        })
+        .collect()
+}
+
 /// Why an UPDATE/DELETE must gather target rowids first, then apply writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DmlSafetyReason {
-    /// UPDATE ... FROM computes writes from the materialized result of the FROM clause.
-    UpdateFrom,
+    /// The SET values are computed before the first write: in UPDATE ... FROM, and when a
+    /// subquery in SET must read a table as it was before the statement.
+    SetValuesBeforeWrites,
     /// Triggers exist, so we lock in target rows before writing.
     Trigger,
     /// The statement has a RETURNING clause. SQLite implements RETURNING as a
@@ -1497,6 +1548,9 @@ pub(crate) struct DeletePlan {
     /// DELETE emitter emits foreign key instructions for the deleted rows only
     /// when this is true.
     pub(super) checks_fks: bool,
+    /// The copies that the RETURNING subqueries read, in a dialect whose
+    /// subqueries read tables as they were before the statement.
+    pub(super) before_statement: Option<TablesBeforeStatement>,
 }
 
 #[derive(Debug, Clone)]
@@ -1507,8 +1561,8 @@ pub struct UpdateSetClause {
     /// the INTEGER PRIMARY KEY. Most columns are named once, so the list keeps
     /// one name inline.
     pub(super) column_names: smallvec::SmallVec<[ast::Name; 1]>,
-    /// The SET value. In UPDATE ... FROM, this reads the column of the
-    /// scratch table that the write-set SELECT fills with the value.
+    /// The SET value. If a write-set SELECT computes the value, this reads the
+    /// column of the scratch table that the SELECT fills.
     pub expr: Box<ast::Expr>,
 }
 
@@ -1522,7 +1576,8 @@ impl UpdateSetClause {
     }
 }
 
-/// The SELECT plan that is used for either a) UPDATE...FROM or b) a normal UPDATE where the write set must be prematerialized;
+/// The SELECT plan that is used for either a) an UPDATE whose SET values must be computed before
+/// the first write, as in UPDATE...FROM, or b) a normal UPDATE where the write set must be prematerialized;
 /// see [crate::translate::plan::DmlSafety].
 #[derive(Debug, Clone)]
 pub(super) struct WriteSetPlan {
@@ -1568,6 +1623,9 @@ pub(crate) struct UpdatePlan {
     pub(super) safety: DmlSafety,
     /// The checks of row-level security that each new row must pass.
     pub(super) row_checks: Vec<crate::translate::row_security::RowCheck>,
+    /// The copies that the RETURNING subqueries read, in a dialect whose
+    /// subqueries read tables as they were before the statement.
+    pub(super) before_statement: Option<TablesBeforeStatement>,
 }
 
 impl UpdatePlan {
@@ -2491,6 +2549,11 @@ impl TableReferences {
                     only_proves_partial_index: proves_partial_index,
                 });
         }
+    }
+
+    /// Returns a mutable reference to the [OuterQueryReference]s in the query plan.
+    pub(super) fn outer_query_refs_mut(&mut self) -> &mut [OuterQueryReference] {
+        &mut self.outer_query_refs
     }
 
     /// Returns an immutable reference to the [OuterQueryReference]s in the query plan.
@@ -3865,7 +3928,7 @@ impl JoinedTable {
         }
     }
 
-    fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
+    pub(super) fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
             && crate::schema::ident::same(self.table.ident_rules(), self.table.name(), table_name)
@@ -5134,6 +5197,22 @@ impl NonFromClauseSubquery {
             }
             _ => false,
         }
+    }
+
+    /// Whether this RETURNING subquery runs again for each row that the
+    /// statement writes to `target`, and not only for the first row. It does
+    /// when its result can change between the rows.
+    pub(super) fn runs_for_each_returned_row(
+        &self,
+        target: &JoinedTable,
+        resolver: &Resolver,
+    ) -> bool {
+        self.correlated
+            || (!resolver
+                .catalog
+                .dialect
+                .subqueries_read_tables_before_statement()
+                && self.reads_table(target.namespace, target.table.name()))
     }
 
     /// Returns the loop index where the subquery should be evaluated in this join order.

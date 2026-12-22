@@ -4,6 +4,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
+use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
@@ -11,8 +12,8 @@ use crate::translate::expr::{BindScope, QueryBindContext};
 use crate::translate::fkeys::{emit_fk_restrict_halt, open_read_table};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
-    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, NameSource,
-    Operation, Plan, QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
+    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, NameSource, Operation, Plan,
+    QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
 };
 use crate::translate::planner::parse_where;
 use crate::translate::stmt_journal::table_has_fks;
@@ -529,6 +530,18 @@ fn prepare_delete_plan(
     let namespace = target.namespace;
     let btree_table_for_triggers = target.table.btree();
     let indexes = indexes_written_by_delete(program, resolver, namespace, target.table.name());
+    let mut before_statement = if returning.subqueries.is_empty() {
+        None
+    } else {
+        let changes = RowChanges {
+            deletes: true,
+            ..RowChanges::default()
+        };
+        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
+    };
+    if let Some(before_statement) = &mut before_statement {
+        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
+    }
     returning.plan(program, &mut table_references, resolver)?;
     let BoundReturning {
         columns: result_columns,
@@ -589,6 +602,7 @@ fn prepare_delete_plan(
         non_from_clause_subqueries,
         safety,
         checks_fks,
+        before_statement,
     };
 
     if delete_plan.safety.requires_stable_write_set() {
@@ -745,48 +759,23 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
     });
 
     let rowset_plan = SelectPlan {
-        table_references: plan.table_references.clone(),
-        result_columns: vec![ResultSetColumn {
-            expr: Expr::RowId {
-                database: None,
-                table: rowid_internal_id,
-            },
-            alias: None,
-            implicit_column_name: None,
-            written_name: None,
-            contains_aggregates: false,
-            value_type: None,
-            name_source: NameSource::Expression,
-        }],
         where_clause: std::mem::take(&mut plan.where_clause),
-        group_by: None,
-        order_by: vec![],
-        aggregates: vec![],
-        limit: None,
-        query_destination: QueryDestination::RowSet { rowset_reg },
-        join_order: plan
-            .table_references
-            .joined_tables()
-            .iter()
-            .enumerate()
-            .map(|(i, t)| JoinOrderMember {
-                table_id: t.internal_id,
-                original_idx: i,
-                is_outer: false,
-            })
-            .collect(),
-        offset: None,
-        contains_constant_false_condition: false,
-        distinctness: super::plan::Distinctness::NonDistinct,
-        values: vec![],
-        window: None,
-        non_from_clause_subqueries: vec![],
-        input_cardinality_hint: None,
-        estimated_output_rows: None,
-        estimated_cost: None,
-        simple_aggregate: None,
-        codegen_error: None,
-        bound_clauses: None,
+        ..SelectPlan::of_tables(
+            plan.table_references.clone(),
+            vec![ResultSetColumn {
+                expr: Expr::RowId {
+                    database: None,
+                    table: rowid_internal_id,
+                },
+                alias: None,
+                implicit_column_name: None,
+                written_name: None,
+                contains_aggregates: false,
+                value_type: None,
+                name_source: NameSource::Expression,
+            }],
+            QueryDestination::RowSet { rowset_reg },
+        )
     };
     plan.rowset_plan = Some(rowset_plan);
 }

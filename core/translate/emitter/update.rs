@@ -192,6 +192,10 @@ fn open_update_loop<'a>(
         });
     }
 
+    if let Some(before_statement) = plan.before_statement.take() {
+        before_statement.emit_copies(program, resolver, connection)?;
+    }
+
     let mode = OperationMode::UPDATE(if uses_write_set {
         UpdateRowSource::PrebuiltEphemeralTable {
             ephemeral_table_cursor_id: temp_cursor_id.expect(
@@ -1185,10 +1189,8 @@ fn emit_update_insns<'a>(
     }
 
     // Emit any remaining SET-clause subqueries inside the loop, after the write cursor
-    // is positioned via NotExists. This only applies to the non-FROM ephemeral path:
-    // UPDATE ... FROM moves SET expressions into the ephemeral SELECT payload, but
-    // trigger/REPLACE/FK-driven ephemeral updates still keep SET subqueries in the
-    // main plan so correlated references resolve against the positioned write cursor.
+    // is positioned via NotExists. An UPDATE that computes its SET values before the
+    // first write, such as UPDATE ... FROM, has none: its write-set SELECT runs them.
     // RETURNING subqueries are skipped here and emitted after Insert so that
     // correlated column references read post-UPDATE values from the cursor.
     for subquery in non_from_clause_subqueries
@@ -2040,15 +2042,15 @@ fn emit_update_insns<'a>(
                         .iter_mut()
                         .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
                     {
-                        let rerun_for_target_scan =
-                            subquery.reads_table(target_table.namespace, target_table.table.name());
+                        let runs_for_each_row =
+                            subquery.runs_for_each_returned_row(&target_table, &t_ctx.resolver);
                         let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
                         emit_non_from_clause_subquery(
                             program,
                             &t_ctx.resolver,
                             *subquery_plan,
                             &subquery.query_type,
-                            subquery.correlated || rerun_for_target_scan,
+                            runs_for_each_row,
                         )?;
                     }
                     Ok(())

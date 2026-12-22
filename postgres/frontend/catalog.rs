@@ -766,6 +766,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn subqueries_read_tables_before_statement(&self) -> bool {
+        true
+    }
+
     fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
         turso_core::dialect::LimitOffsetEvaluation::ByDialect
     }
