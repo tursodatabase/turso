@@ -6,7 +6,7 @@ use crate::ast::SortOrder;
 use crate::connection::DeferredFkViolations;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
-use crate::mvcc::sqlite_schema_row::SqliteSchemaRow;
+use crate::mvcc::sqlite_schema_row::{state_table_root_pages, SqliteSchemaRow};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -10121,14 +10121,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let mut state_rows = Vec::new();
             if !state_tables.is_empty() {
                 if ctx.state_table_ids.is_none() || schema_rows_after.is_some() {
-                    let mut ids = Vec::new();
-                    for record in schema_rows_after.as_ref().unwrap_or(&schema_rows).values() {
-                        let row = SqliteSchemaRow::from_record_bytes(record.get_payload())?;
-                        let table = state_tables.iter().find(|table| **table == row.name);
-                        if let Some(table) = table.filter(|_| row.row_type == "table") {
-                            ids.push((self.get_table_id_from_root_page(row.root_page), *table));
-                        }
-                    }
+                    let records = schema_rows_after
+                        .as_ref()
+                        .unwrap_or(&schema_rows)
+                        .values()
+                        .map(|record| record.get_payload());
+                    let ids = state_table_root_pages(state_tables, records)?
+                        .into_iter()
+                        .map(|(table, root_page)| {
+                            (self.get_table_id_from_root_page(root_page), table)
+                        })
+                        .collect();
                     ctx.state_table_ids = Some(ids);
                 }
                 let ids = ctx

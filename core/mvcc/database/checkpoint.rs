@@ -8,7 +8,9 @@ use crate::mvcc::database::{
     RowVersion, RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
-use crate::mvcc::sqlite_schema_row::{SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT};
+use crate::mvcc::sqlite_schema_row::{
+    state_table_root_pages, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
+};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -3975,19 +3977,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
     ) -> Result<std::vec::Vec<StateTableScan>> {
         let state_tables = self.connection.dialect().schema_state_tables();
         let mut scans = std::vec::Vec::new();
-        for record in schema_rows.values() {
-            let row = SqliteSchemaRow::from_record_bytes(record.get_payload())?;
-            if row.row_type != "table" {
-                continue;
-            }
-            let Some(table) = state_tables.iter().find(|table| **table == row.name) else {
-                continue;
-            };
+        let records = schema_rows.values().map(|record| record.get_payload());
+        for (table, root_page) in state_table_root_pages(state_tables, records)? {
             let table_id = self
                 .mvstore
-                .try_get_table_id_from_root_page_at(row.root_page, self.snapshot_ts)
+                .try_get_table_id_from_root_page_at(root_page, self.snapshot_ts)
                 .expect("a state table in the snapshot's sqlite_schema must have a table id");
-            let btree_root_page = self.mvstore.resolve_root_page(row.root_page);
+            let btree_root_page = self.mvstore.resolve_root_page(root_page);
             scans.push(StateTableScan {
                 table,
                 table_id,

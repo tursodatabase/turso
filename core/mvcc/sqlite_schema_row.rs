@@ -21,6 +21,25 @@ pub(crate) struct SqliteSchemaRow<'a> {
     pub(super) sql: Option<&'a str>,
 }
 
+/// The name and the root page of each table of `state_tables` that the `sqlite_schema`
+/// records `records` have, in the order of `records`.
+pub(super) fn state_table_root_pages<'r>(
+    state_tables: &[&'static str],
+    records: impl IntoIterator<Item = &'r [u8]>,
+) -> Result<std::vec::Vec<(&'static str, i64)>> {
+    let mut tables = std::vec::Vec::new();
+    for record in records {
+        let row = SqliteSchemaRow::from_record_bytes(record)?;
+        if row.row_type != "table" {
+            continue;
+        }
+        if let Some(table) = state_tables.iter().find(|table| **table == row.name) {
+            tables.push((*table, row.root_page));
+        }
+    }
+    Ok(tables)
+}
+
 impl<'a> SqliteSchemaRow<'a> {
     pub(super) fn from_record_bytes(record: &'a [u8]) -> Result<Self> {
         let column_count = ImmutableRecordRef::from_bin_record(record).column_count();
