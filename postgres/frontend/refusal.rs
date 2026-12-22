@@ -137,5 +137,30 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             ),
             None,
         ),
+        Refusal::MissingForeignKeyColumn { column } => missing_foreign_key_column(column),
+        // validateFkOnDeleteSetColumns (tablecmds.c).
+        Refusal::DeleteSetColumnNotInKey { column } => sqlstate_error(
+            ERRCODE_INVALID_COLUMN_REFERENCE,
+            format!("column \"{column}\" referenced in ON DELETE SET action must be part of foreign key"),
+            None,
+        ),
     }
+}
+
+/// PostgreSQL's error for `column`, a foreign key column that its table does not have
+/// (transformColumnNameList in tablecmds.c). Every table has the system columns, and a
+/// foreign key cannot use one.
+pub(crate) fn missing_foreign_key_column(column: &str) -> LimboError {
+    if turso_pg_parser::translator::is_system_column(column) {
+        return sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "system columns cannot be used in foreign keys",
+            None,
+        );
+    }
+    sqlstate_error(
+        ERRCODE_UNDEFINED_COLUMN,
+        format!("column \"{column}\" referenced in foreign key constraint does not exist"),
+        None,
+    )
 }

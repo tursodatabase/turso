@@ -1185,6 +1185,14 @@ impl PostgreSQLTranslator {
                 args.push(ast::RefArg::OnDelete(act));
             }
         }
+        if !fk.on_delete_set_columns.is_empty() {
+            args.push(ast::RefArg::OnDeleteSetColumns(
+                fk.on_delete_set_columns
+                    .iter()
+                    .map(|column| exact_name(column.clone()))
+                    .collect(),
+            ));
+        }
         if let Some(ref action) = fk.on_update {
             if let Some(act) = parse_ref_act(action) {
                 args.push(ast::RefArg::OnUpdate(act));
@@ -6368,6 +6376,8 @@ struct PgForeignKey {
     ref_columns: Vec<String>,
     on_delete: Option<String>,
     on_update: Option<String>,
+    /// The columns of `ON DELETE SET NULL (..)` or `SET DEFAULT (..)`.
+    on_delete_set_columns: Vec<String>,
 }
 
 /// The name of the superuser that PostgreSQL creates with every database
@@ -6898,7 +6908,7 @@ fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
 }
 
 /// Whether `name` is a PostgreSQL system column.
-fn is_system_column(name: &str) -> bool {
+pub fn is_system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
@@ -7050,6 +7060,7 @@ fn extract_foreign_key(
         ref_columns,
         on_delete,
         on_update,
+        on_delete_set_columns: extract_key_columns(&constraint.fk_del_set_cols)?,
     })
 }
 
@@ -7705,9 +7716,16 @@ fn create_schema_elements(
                         )));
                 }
             }
-            let sql = element
-                .deparse(pg_query::DeparseOptions::default())
-                .map_err(|e| ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
+            let sql = match element {
+                NodeEnum::CreateStmt(create) => {
+                    crate::stored_table::print_create_table(create)?
+                }
+                element => element
+                    .deparse(pg_query::DeparseOptions::default())
+                    .map_err(|e| {
+                        ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string())
+                    })?,
+            };
             Ok((order, sql))
         })
         .collect::<Result<Vec<_>, ParseError>>()?;
@@ -9179,11 +9197,6 @@ fn reject_constraint_attributes(
     }
     if constraint.nulls_not_distinct {
         return Err(ParseError::not_supported("NULLS NOT DISTINCT"));
-    }
-    if !constraint.fk_del_set_cols.is_empty() {
-        return Err(ParseError::not_supported(
-            "ON DELETE SET NULL / SET DEFAULT with a column list",
-        ));
     }
     // FIXME(pg-ri-triggers): MATCH FULL refuses a key with some NULL and some non-NULL
     // columns (RI_FKey_check, RI_Initial_Check). A core foreign key has no match type and
@@ -11987,17 +12000,6 @@ mod tests {
             "MATCH FULL",
         );
         assert_translates("CREATE TABLE c (a int REFERENCES p(x) MATCH SIMPLE)");
-    }
-
-    #[test]
-    fn fail_closed_fk_delete_set_columns() {
-        assert_not_supported(
-            "CREATE TABLE c (t int, a int, FOREIGN KEY (t, a) REFERENCES p(t, a) ON DELETE SET NULL (a))",
-            "column list",
-        );
-        assert_translates(
-            "CREATE TABLE c (t int, a int, FOREIGN KEY (t, a) REFERENCES p(t, a) ON DELETE SET NULL)",
-        );
     }
 
     #[test]

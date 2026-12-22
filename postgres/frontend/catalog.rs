@@ -35,8 +35,8 @@ use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType, PG_ATTRIBUTE};
 use turso_pg_parser::quote_identifier;
@@ -1034,11 +1034,9 @@ impl DialectChecks for PostgresDialect {
                 format!("there is no primary key for referenced table \"{table}\""),
                 None,
             ),
-            ForeignKeyTargetProblem::MissingColumn { column } => sqlstate_error(
-                ERRCODE_UNDEFINED_COLUMN,
-                format!("column \"{column}\" referenced in foreign key constraint does not exist"),
-                None,
-            ),
+            ForeignKeyTargetProblem::MissingColumn { column } => {
+                crate::refusal::missing_foreign_key_column(column)
+            }
             ForeignKeyTargetProblem::RepeatedColumn => sqlstate_error(
                 ERRCODE_INVALID_FOREIGN_KEY,
                 "foreign key referenced-columns list must not contain duplicates",

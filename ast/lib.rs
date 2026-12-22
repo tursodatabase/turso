@@ -2254,6 +2254,19 @@ pub struct ForeignKeyClause {
     pub args: Vec<RefArg>,
 }
 
+impl ForeignKeyClause {
+    /// The columns of `ON DELETE SET NULL (..)` or `ON DELETE SET DEFAULT (..)`.
+    pub fn on_delete_set_columns(&self) -> impl Iterator<Item = &Name> {
+        self.args
+            .iter()
+            .filter_map(|arg| match arg {
+                RefArg::OnDeleteSetColumns(columns) => Some(columns),
+                _ => None,
+            })
+            .flatten()
+    }
+}
+
 /// foreign-key reference args
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2266,6 +2279,11 @@ pub enum RefArg {
     OnUpdate(RefAct),
     /// `MATCH`
     Match(Name),
+    /// The columns of `ON DELETE SET NULL (..)` or `ON DELETE SET DEFAULT
+    /// (..)`: the action sets only these columns of the key. Not SQLite
+    /// syntax: a frontend with such column lists puts this argument after
+    /// the [RefArg::OnDelete] that it belongs to.
+    OnDeleteSetColumns(Vec<Name>),
 }
 
 /// foreign-key reference actions

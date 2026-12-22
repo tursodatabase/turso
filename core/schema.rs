@@ -5440,7 +5440,9 @@ impl BTreeTable {
                 .any(|name| crate::schema::ident::same(rules, name, old_name))
             {
                 let foreign_key = Arc::make_mut(foreign_key);
-                for name in foreign_key.child_columns.iter_mut() {
+                // The SET columns of the key are some of its child columns.
+                let set_columns = foreign_key.on_delete_set_columns.iter_mut();
+                for name in foreign_key.child_columns.iter_mut().chain(set_columns) {
                     if crate::schema::ident::same(rules, &*name, old_name) {
                         *name = new_name.to_string();
                     }
@@ -7203,6 +7205,10 @@ pub struct ForeignKey {
     pub parent_columns: Box<[String]>,
     pub on_delete: RefAct,
     pub on_update: RefAct,
+    /// The child columns that the SET NULL or SET DEFAULT action of
+    /// `on_delete` sets, each once, as `ON DELETE SET NULL (a)` writes them.
+    /// Empty when the action sets every child column.
+    pub on_delete_set_columns: Box<[String]>,
     /// DEFERRABLE INITIALLY DEFERRED
     pub deferred: bool,
     /// Declaration order among this table's foreign key constraints.
@@ -7405,6 +7411,16 @@ impl ForeignKey {
                 .try_collect()?,
             on_delete: find_action(true),
             on_update: find_action(false),
+            on_delete_set_columns: clause
+                .on_delete_set_columns()
+                .map(|column| column.as_str().to_owned())
+                .fold(Vec::new(), |mut columns, column| {
+                    if !columns.iter().any(|seen| ident::same(rules, seen, &column)) {
+                        columns.push(column);
+                    }
+                    columns
+                })
+                .into_boxed_slice(),
             child_columns,
             deferred: defer_clause.is_some_and(|d| {
                 d.deferrable && matches!(d.init_deferred, Some(InitDeferredPred::InitiallyDeferred))
@@ -7452,6 +7468,24 @@ pub enum ForeignKeyTargetProblem<'a> {
     /// A unique key of the referenced table has the referenced columns, but
     /// only in another order, which foreign key enforcement cannot use.
     ColumnsInOtherOrder { table: &'a str },
+}
+
+impl ForeignKeyTargetProblem<'_> {
+    /// Whether the foreign key cannot reference the relation at all, whatever its columns are.
+    pub(crate) fn is_of_the_relation(&self) -> bool {
+        match self {
+            Self::MissingRelation { .. }
+            | Self::ViewOrSequence { .. }
+            | Self::Index { .. }
+            | Self::VirtualTable { .. } => true,
+            Self::NoPrimaryKey { .. }
+            | Self::MissingColumn { .. }
+            | Self::RepeatedColumn
+            | Self::ColumnCountMismatch
+            | Self::NoMatchingUniqueKey { .. }
+            | Self::ColumnsInOtherOrder { .. } => false,
+        }
+    }
 }
 
 /// A single resolved foreign key where `parent_table == target`.

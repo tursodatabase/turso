@@ -2001,9 +2001,25 @@ fn generate_fk_action_stmt(
             unreachable!("NO ACTION and RESTRICT foreign keys have no action program")
         }
     };
+    // `ON DELETE SET NULL (a)` sets only the columns that it lists.
+    let set_columns = match parent_change {
+        FkActionParentChange::Delete => &fk_ref.fk.on_delete_set_columns,
+        FkActionParentChange::Update => &[][..],
+    };
+    let rules = fk_ref.child_table.name.rules();
+    let is_same = |a: &String, b: &String| crate::schema::ident::same(rules, a, b);
+    turso_assert!(
+        set_columns
+            .iter()
+            .all(|set| child_cols.iter().any(|col| is_same(set, col))),
+        "each column of ON DELETE SET NULL (..) is a column of the foreign key"
+    );
     let sets = child_cols
         .iter()
         .enumerate()
+        .filter(|(_, col)| {
+            set_columns.is_empty() || set_columns.iter().any(|set| is_same(set, col))
+        })
         .map(|(i, col)| {
             let value = match action {
                 RefAct::Cascade => {

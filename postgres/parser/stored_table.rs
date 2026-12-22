@@ -6,7 +6,7 @@ use pg_query::NodeEnum;
 
 use crate::policy_condition::for_each_node;
 use crate::translator::{bare_table_name, string_value};
-use crate::{parse_stored_table, ParseError};
+use crate::{parse_stored_table, quote_identifier, ParseError};
 
 /// The stored table text after an `ALTER TABLE` with one `ADD COLUMN`, `DROP COLUMN` or
 /// `ADD CONSTRAINT`. New columns and constraints keep the session's spelling.
@@ -387,7 +387,15 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
     removed
 }
 
-pub(crate) fn print_create_table(create: CreateStmt) -> Result<String, ParseError> {
+pub(crate) fn print_create_table(mut create: CreateStmt) -> Result<String, ParseError> {
+    // pg_query prints the columns of `ON DELETE SET NULL ("Pid")` as they are, without quotes.
+    for_each_constraint(&mut create.table_elts, &mut |constraint| {
+        for column in &mut constraint.fk_del_set_cols {
+            if let Some(NodeEnum::String(name)) = column.node.as_mut() {
+                name.sval = quote_identifier(&name.sval);
+            }
+        }
+    });
     NodeEnum::CreateStmt(create)
         .deparse(pg_query::DeparseOptions::default())
         .map_err(|error| ParseError::not_supported(format!("this table definition: {error}")))
@@ -458,6 +466,19 @@ mod tests {
     /// The text that the schema stores for `sql`, which creates `t`.
     fn stored(sql: &str) -> String {
         crate::name_create_table(sql, T).unwrap()
+    }
+
+    #[test]
+    fn stored_text_quotes_the_columns_of_on_delete_set_null() {
+        let table = "CREATE TABLE t (x int, a int, \"P d\" int, \
+                     FOREIGN KEY (a, \"P d\") REFERENCES p ON DELETE SET NULL (\"P d\", a))";
+        assert_eq!(
+            alter_stored_table(&stored(table), "ALTER TABLE t DROP COLUMN x").unwrap(),
+            format!(
+                "CREATE TABLE {T} (a int, \"P d\" int, \
+                 FOREIGN KEY (a, \"P d\") REFERENCES p ON DELETE SET NULL (\"P d\", a))"
+            )
+        );
     }
 
     #[test]

@@ -1464,10 +1464,6 @@ test foreign-key-on-a-column-the-table-does-not-have {
 expect error {
     column "nosuch" referenced in foreign key constraint does not exist
 }
-@sqlstate 42703
-expect @tursopg error {
-    unknown column "nosuch" in foreign key definition
-}
 
 test drop-column-drops-its-references-clause {
     CREATE TABLE fk_drop_parent (a int PRIMARY KEY);

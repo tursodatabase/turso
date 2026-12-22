@@ -10,10 +10,10 @@
 //! `pg_get_constraintdef`, `pg_depend` and the statements that change a
 //! table read.
 //!
-//! A row says all that the catalog shows of a constraint. `conkey` and
-//! `confkey` have the numbers of the columns. The number of a column is its
-//! position in the table, so a statement that drops a column writes the new
-//! numbers.
+//! A row says all that the catalog shows of a constraint. `conkey`,
+//! `confkey` and `confdelsetcols` have the numbers of the columns. The number
+//! of a column is its position in the table, so a statement that drops a
+//! column writes the new numbers.
 //!
 //! `conbin` is of the type `pg_node_tree` in PostgreSQL: a form that only
 //! the server reads, and that `pg_get_expr` prints. The engine keeps the
@@ -82,6 +82,7 @@ const CONNOINHERIT_COLUMN: usize = 18;
 const CONPERIOD_COLUMN: usize = 19;
 const CONKEY_COLUMN: usize = 20;
 const CONFKEY_COLUMN: usize = 21;
+const CONFDELSETCOLS_COLUMN: usize = 25;
 const CONBIN_COLUMN: usize = 27;
 
 /// `contype`: what a constraint is.
@@ -149,6 +150,11 @@ struct Reference {
     /// `confupdtype` and `confdeltype`: the letters of the actions.
     on_update: u8,
     on_delete: u8,
+    /// `confdelsetcols`: the numbers of the columns that the action of
+    /// `ON DELETE SET NULL (..)` or `ON DELETE SET DEFAULT (..)` sets, in
+    /// the order of the list. Empty when the action has no list, which is
+    /// NULL in the row, as in PostgreSQL.
+    delete_set_columns: Vec<i64>,
     /// `condeferrable` and `condeferred`: the engine has only DEFERRABLE
     /// INITIALLY DEFERRED.
     deferred: bool,
@@ -202,7 +208,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .has_table(NamespaceId::ROOT, PgConstraint::NAME)
         .then(|| {
             format!(
-                "SELECT oid, conname, connamespace, contype, condeferred, conrelid, conindid, confrelid, confupdtype, confdeltype, conkey, confkey FROM {} WHERE contypid = 0",
+                "SELECT oid, conname, connamespace, contype, condeferred, conrelid, conindid, confrelid, confupdtype, confdeltype, conkey, confkey, confdelsetcols FROM {} WHERE contypid = 0",
                 PgConstraint::NAME
             )
         })
@@ -229,7 +235,7 @@ fn constraint_from_row(row: &[Value]) -> Result<Constraint> {
             .collect(),
         _ => None,
     };
-    let [oid, Value::Text(name), namespace_oid, kind, deferred, table_oid, index_oid, referenced_table_oid, on_update, on_delete, columns, referenced_columns] =
+    let [oid, Value::Text(name), namespace_oid, kind, deferred, table_oid, index_oid, referenced_table_oid, on_update, on_delete, columns, referenced_columns, delete_set_columns] =
         row
     else {
         return Err(corrupt());
@@ -254,6 +260,7 @@ fn constraint_from_row(row: &[Value]) -> Result<Constraint> {
             columns: numbers(referenced_columns).ok_or_else(corrupt)?,
             on_update: letter(on_update).ok_or_else(corrupt)?,
             on_delete: letter(on_delete).ok_or_else(corrupt)?,
+            delete_set_columns: numbers(delete_set_columns).ok_or_else(corrupt)?,
             deferred: integer(deferred).ok_or_else(corrupt)? != 0,
         })
     } else {
@@ -581,8 +588,8 @@ pub(crate) fn emit_dropped_table(
 /// constraints that the engine dropped with the column go away, and so does
 /// the row of the NOT NULL constraint of the column. The columns
 /// after the dropped one have new numbers, so the constraints of the table,
-/// and the foreign keys that reference it, get their new `conkey` and
-/// `confkey`.
+/// and the foreign keys that reference it, get their new `conkey`,
+/// `confkey` and `confdelsetcols`.
 pub(crate) fn emit_dropped_column(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -645,6 +652,9 @@ pub(crate) fn emit_dropped_column(
         let mut new = constraint.clone();
         if of_table {
             new.columns = new_numbers(&constraint.columns);
+            if let Some(reference) = &mut new.reference {
+                reference.delete_set_columns = new_numbers(&reference.delete_set_columns);
+            }
         }
         if let Some(reference) = new.reference.as_mut().filter(|_| references_table) {
             reference.columns = new_numbers(&reference.columns);
@@ -664,12 +674,17 @@ pub(crate) fn emit_dropped_column(
         writer.update(
             program,
             &row,
-            &[CONKEY_COLUMN, CONFKEY_COLUMN],
+            &[CONKEY_COLUMN, CONFKEY_COLUMN, CONFDELSETCOLS_COLUMN],
             Duplicates::Refuse,
             |program| {
                 emit_numbers(program, &constraint.columns, row.column(CONKEY_COLUMN));
                 if let Some(reference) = &constraint.reference {
                     emit_numbers(program, &reference.columns, row.column(CONFKEY_COLUMN));
+                    emit_numbers(
+                        program,
+                        &reference.delete_set_columns,
+                        row.column(CONFDELSETCOLS_COLUMN),
+                    );
                 }
             },
         );
@@ -764,6 +779,10 @@ pub(crate) fn constraint_definition(
                 if let Some(action) = action_sql(action) {
                     definition.push_str(&format!(" {clause} {action}"));
                 }
+            }
+            if !reference.delete_set_columns.is_empty() {
+                let set_columns = column_list(&table, &reference.delete_set_columns);
+                definition.push_str(&format!(" ({set_columns})"));
             }
             definition
         }
@@ -970,6 +989,11 @@ fn emit_constraint_row(
     emit_numbers(program, constraint.columns, row.column(CONKEY_COLUMN));
     if let Some(reference) = reference {
         emit_numbers(program, &reference.columns, row.column(CONFKEY_COLUMN));
+        emit_numbers(
+            program,
+            &reference.delete_set_columns,
+            row.column(CONFDELSETCOLS_COLUMN),
+        );
     }
     // FIXME(pg-catalog): conpfeqop, conppeqop and conffeqop of a foreign
     // key have the oids of the equality operators of its columns in
@@ -1091,8 +1115,8 @@ fn emit_oid(program: &mut ProgramBuilder, oid: i64) -> usize {
     reg
 }
 
-/// Emits `numbers`, a value of `conkey` or `confkey`, into the register
-/// `dest`: NULL when there is no number, as in PostgreSQL.
+/// Emits `numbers`, a value of `conkey`, `confkey` or `confdelsetcols`, into
+/// the register `dest`: NULL when there is no number, as in PostgreSQL.
 fn emit_numbers(program: &mut ProgramBuilder, numbers: &[i64], dest: usize) {
     if numbers.is_empty() {
         program.emit_insn(Insn::Null {
@@ -1127,7 +1151,8 @@ struct ConstraintsDropped {
     oids: Vec<i64>,
 }
 
-/// A constraint whose `conkey` or `confkey` the statement changed.
+/// A constraint whose `conkey`, `confkey` or `confdelsetcols` the statement
+/// changed.
 #[derive(Debug)]
 struct ConstraintColumnsSet {
     constraint: Constraint,
@@ -1325,6 +1350,10 @@ fn foreign_key_constraint(
             ),
             on_update: action(&fk.on_update),
             on_delete: action(&fk.on_delete),
+            delete_set_columns: numbers(
+                table,
+                &mut fk.on_delete_set_columns.iter().map(String::as_str),
+            ),
             deferred: fk.deferred,
         }),
     }
@@ -1480,6 +1509,7 @@ mod tests {
             Value::build_text("a"),
             columns,
             referenced_columns,
+            Value::Null,
         ]
     }
 
@@ -1497,6 +1527,7 @@ mod tests {
                 columns: vec![1, 3],
                 on_update: b'c',
                 on_delete: b'a',
+                delete_set_columns: vec![],
                 deferred: false,
             }),
         }
@@ -1506,6 +1537,12 @@ mod tests {
     fn a_row_reads_back_as_the_constraint_that_was_written() {
         let stored = row(b'f', Value::build_text("{2,1}"), Value::build_text("{1,3}"));
         assert_eq!(constraint_from_row(&stored).unwrap(), foreign_key());
+
+        // The row of `ON DELETE SET NULL (..)` has the columns of the list.
+        let mut with_list = stored;
+        *with_list.last_mut().unwrap() = Value::build_text("{1}");
+        let reference = constraint_from_row(&with_list).unwrap().reference.unwrap();
+        assert_eq!(reference.delete_set_columns, vec![1]);
 
         // A CHECK that names no column has NULL in conkey.
         let check = constraint_from_row(&row(b'c', Value::Null, Value::Null)).unwrap();
@@ -1536,7 +1573,7 @@ mod tests {
             row(b'f', Value::build_text("2"), Value::build_text("{1}")),
             row(b'f', Value::build_text("{2}"), Value::build_text("{x}")),
             row(b'p', Value::from_i64(2), Value::Null),
-            valid()[..11].to_vec(),
+            valid()[..12].to_vec(),
         ] {
             assert!(
                 matches!(constraint_from_row(&invalid), Err(LimboError::Corrupt(_))),

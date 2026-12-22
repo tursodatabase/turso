@@ -1988,8 +1988,7 @@ fn translate_add_constraint(
             automatic_index_data = Some((index, automatic.root_reg));
             automatic_index = Some(automatic);
         }
-        ast::TableConstraint::ForeignKey { columns, .. } => {
-            schema::check_foreign_key_columns_exist(&btree, columns)?;
+        ast::TableConstraint::ForeignKey { .. } => {
             let dialect = &resolver.catalog.dialect;
             let fk = Arc::new(ForeignKey::from_table_constraint(
                 btree.name.as_str(),
@@ -2001,9 +2000,7 @@ fn translate_add_constraint(
             )?);
             // As for CREATE TABLE, the dialect decides what to do with a
             // foreign key if its parent table or columns cannot be its key.
-            dialect.checks().check_foreign_key_target(&|| {
-                schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
-            })?;
+            schema::check_foreign_key_columns(&fk, &btree, false, namespace, resolver)?;
             schema::check_references_privilege(&fk, database_id, resolver, connection)?;
             // PostgreSQL checks the privilege before the types.
             resolver.with_schema(database_id, |s| {

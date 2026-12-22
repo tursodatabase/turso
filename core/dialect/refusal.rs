@@ -68,6 +68,12 @@ pub enum Refusal<'a> {
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
+    /// A FOREIGN KEY column list names `column`, which its table does not have.
+    MissingForeignKeyColumn { column: &'a str },
+    /// The column list of an `ON DELETE SET NULL (..)` or `SET DEFAULT
+    /// (..)` names the column `column`, which is not a column of its
+    /// foreign key.
+    DeleteSetColumnNotInKey { column: &'a str },
 }
 
 impl Refusal<'_> {
@@ -78,6 +84,7 @@ impl Refusal<'_> {
             | Self::MissingUpdateColumn { .. }
             | Self::MissingUpsertColumn { .. }
             | Self::MissingColumn { .. }
+            | Self::MissingForeignKeyColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
             Self::AmbiguousColumn { .. } => LimboError::AmbiguousColumn,
@@ -88,7 +95,9 @@ impl Refusal<'_> {
             Self::AggregateOrWindowInSchemaExpr { window: true, .. } => {
                 LimboError::MisusedWindowFunction
             }
-            Self::PositionNotInSelectList { .. } => LimboError::InvalidColumnReference,
+            Self::PositionNotInSelectList { .. } | Self::DeleteSetColumnNotInKey { .. } => {
+                LimboError::InvalidColumnReference
+            }
             Self::CompoundColumnCount { .. }
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
@@ -167,6 +176,13 @@ impl Refusal<'_> {
             }
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
+            }
+            Self::MissingForeignKeyColumn { column } => {
+                format!("unknown column \"{column}\" in foreign key definition")
+            }
+            // SQLite has no column list in an action. The text is the engine's.
+            Self::DeleteSetColumnNotInKey { column } => {
+                format!("column \"{column}\" of an ON DELETE SET action is not in its foreign key")
             }
         })
     }
