@@ -93,6 +93,85 @@ expect {
     13|2
 }
 
+# The first row gets a new key, and ON UPDATE CASCADE changes `up` of a later
+# row. SET up = up keeps that change.
+test update-set-keeps-the-key-that-a-cascade-wrote {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (2, NULL), (3, NULL), (4, 2);
+    UPDATE t SET id = CASE id WHEN 2 THEN 12 WHEN 3 THEN 2 ELSE (SELECT max(id) FROM t) END, up = up;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    2|
+    4|12
+    12|
+}
+
+test update-set-keeps-the-null-that-set-null-wrote {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE SET NULL);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + (SELECT max(id) FROM t), up = up;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    3|
+    4|
+}
+
+# `a` gets the old value of `up`.
+test update-set-another-column-to-the-key-before-a-cascade {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE, a int);
+    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0), (3, 2, 0);
+    UPDATE t SET id = id + (SELECT count(*) FROM t p WHERE p.id > t.id - 9), up = up, a = up;
+    SELECT id, up, a FROM t ORDER BY id;
+}
+expect {
+    4||
+    5|4|1
+    6|5|2
+}
+
+# The subquery of `up` does not read the updated row, so it runs once.
+test update-set-a-missing-key-to-a-subquery-of-its-table {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, NULL);
+    UPDATE t SET id = id + (SELECT max(id) FROM t), up = coalesce(up, (SELECT min(id) + 5 FROM t));
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    4|6
+    5|4
+    6|6
+}
+
+# A key that is also a column of the foreign key.
+test update-set-a-shared-key-column-to-a-subquery-of-its-table {
+    CREATE TABLE t (n int, id int, up int, PRIMARY KEY (n, id), FOREIGN KEY (n, up) REFERENCES t (n, id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, 1, NULL), (1, 2, 1), (1, 3, 2);
+    UPDATE t SET n = (SELECT max(n) FROM t) + 1;
+    SELECT n, id, up FROM t ORDER BY id;
+}
+expect {
+    2|1|
+    2|2|1
+    2|3|2
+}
+
+# a.id changes b.aid, and b.aid changes a.bk.
+test update-set-keeps-the-key-that-a-cascade-through-another-table-wrote {
+    CREATE TABLE a (id int PRIMARY KEY, bk int);
+    CREATE TABLE b (aid int PRIMARY KEY REFERENCES a (id) ON UPDATE CASCADE);
+    INSERT INTO a VALUES (1, NULL), (2, 1);
+    INSERT INTO b VALUES (1), (2);
+    ALTER TABLE a ADD FOREIGN KEY (bk) REFERENCES b (aid) ON UPDATE CASCADE;
+    UPDATE a SET id = id + (SELECT max(id) FROM a), bk = bk;
+    SELECT id, bk FROM a ORDER BY id;
+}
+expect {
+    3|
+    4|3
+}
+
 # RETURNING.
 
 @setup rows
@@ -322,6 +401,17 @@ test on-conflict-returning-subqueries-of-its-table {
 expect {
     7|100|6|
     1|50|6|1
+}
+
+test on-conflict-set-keeps-the-key-that-a-cascade-wrote {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t (id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    INSERT INTO t VALUES (1, NULL), (2, NULL) ON CONFLICT (id) DO UPDATE SET id = t.id + (SELECT max(id) FROM t), up = t.up;
+    SELECT id, up FROM t ORDER BY id;
+}
+expect {
+    3|
+    4|3
 }
 
 # The first conflict changes k from 1 to 11, and ON UPDATE CASCADE changes c.
