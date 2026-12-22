@@ -512,7 +512,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | ORDER BY a signed integer constant | ❌ Not supported | `ORDER BY +1` and `ORDER BY -(+1)`, also as a DISTINCT ON expression, are rejected. PostgreSQL sorts by the constant, where the engine would read a position in the select list |
 | ORDER BY USING operator | 🟡 Partial | Built-in `<` and `>` (including `pg_catalog` qualification) are translated to ascending and descending order; other operators are rejected |
 | range_agg range type aggregation function | ❌ Not supported | |
-| Recursive queries | 🟡 Partial | WITH RECURSIVE works with SQLite semantics (row-at-a-time recursive term, so e.g. DISTINCT in the recursive term over a multi-row anchor can differ from PG); SEARCH/CYCLE clauses are rejected; a recursive query whose top-level set operation is not UNION or UNION ALL raises 42P19, and ORDER BY, LIMIT, OFFSET and FOR UPDATE/SHARE on it raise 0A000, as in PostgreSQL |
+| Recursive queries | 🟡 Partial | WITH RECURSIVE works; GROUP BY, ORDER BY, LIMIT, OFFSET, a set operation, DISTINCT ON, or DISTINCT after UNION ALL in the recursive term is rejected, because the recursive term runs once for each row and not once for each iteration; SEARCH/CYCLE clauses are rejected; a recursive query whose top-level set operation is not UNION or UNION ALL raises 42P19, and ORDER BY, LIMIT, OFFSET and FOR UPDATE/SHARE on it raise 0A000, as in PostgreSQL |
 | regexp_count, regexp_instr, regexp_like | 🟡 Partial | The functions work; no conformance test covers them yet |
 | Return OLD and NEW values from modified rows | ❌ Not supported | |
 | Row-wise comparison | 🟡 Partial | `=`, `<>`, `IS DISTINCT FROM` and `IN` of row constructors work; `<`, `<=`, `>`, `>=` and BETWEEN of rows fail with 0A000 |

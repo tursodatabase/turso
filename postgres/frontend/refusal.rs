@@ -5,8 +5,8 @@ use turso_core::dialect::{Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
     ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -32,6 +32,19 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 None,
             )
         }
+        // PostgreSQL checks this in parseCheckAggregates (parse_agg.c).
+        Refusal::GroupedRecursiveTerm { aggregates: true } => sqlstate_error(
+            ERRCODE_INVALID_RECURSION,
+            "aggregate functions are not allowed in a recursive query's recursive term",
+            None,
+        ),
+        // FIXME(pg-recursive-union): core runs the recursive term once for each row, so GROUP BY
+        // would see one row. In PostgreSQL it groups all rows of an iteration.
+        Refusal::GroupedRecursiveTerm { aggregates: false } => sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "GROUP BY in the recursive term of a recursive query is not supported",
+            None,
+        ),
         Refusal::PositionNotInSelectList {
             clause, position, ..
         } => sqlstate_error(

@@ -1085,7 +1085,7 @@ fn finish_recursive_cte_binding(
             },
         ));
     }
-    reject_aggregates_and_windows_in_recursive_query(&recursive_query)?;
+    reject_aggregates_and_windows_in_recursive_query(&mut recursive_query, resolver)?;
     resolver.typing.unify_recursive_cte_columns(
         &cte_definition.name,
         &mut initial_query,
@@ -1136,44 +1136,28 @@ fn finish_recursive_cte_binding(
     )))
 }
 
-fn reject_aggregates_and_windows_in_recursive_query(query: &Plan) -> Result<()> {
-    let has_windows = |arm: &super::plan::SelectPlan| {
-        arm.bound_clauses.as_ref().is_some_and(|clauses| {
+fn reject_aggregates_and_windows_in_recursive_query(
+    query: &mut Plan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let selects = selects_of_recursive_cte_query(query);
+    let aggregates = selects.iter().any(|select| !select.aggregates.is_empty());
+    if aggregates || selects.iter().any(|select| select.group_by.is_some()) {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::GroupedRecursiveTerm { aggregates }));
+    }
+    let has_windows = selects.iter().any(|select| {
+        select.bound_clauses.as_ref().is_some_and(|clauses| {
             clauses
                 .windows
                 .iter()
                 .any(|window| !window.functions.is_empty())
         })
-    };
-    match query {
-        Plan::Select(select) => {
-            if !select.aggregates.is_empty() || select.group_by.is_some() {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if has_windows(select) {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            if left
-                .iter()
-                .any(|(select, _)| !select.aggregates.is_empty() || select.group_by.is_some())
-                || !right_most.aggregates.is_empty()
-                || right_most.group_by.is_some()
-            {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if left.iter().any(|(select, _)| has_windows(select)) || has_windows(right_most) {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
-        Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => {
-            return Err(crate::LimboError::InternalError(
-                "recursive CTE query is not a SELECT".to_string(),
-            ));
-        }
+    });
+    if has_windows {
+        crate::bail_parse_error!("cannot use window functions in recursive queries");
     }
     Ok(())
 }
