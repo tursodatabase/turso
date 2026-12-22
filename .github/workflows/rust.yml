@@ -475,7 +475,7 @@ jobs:
 
   synctest:
     name: synctest (${{ matrix.driver }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     # Each driver runs the same scenarios. The drivers do not need each other.
     strategy:
@@ -545,7 +545,7 @@ jobs:
   #         cargo run -p turso_stress -- --check-uncontrolled-nondeterminism
 
   clippy:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -1135,8 +1135,14 @@ jobs:
           ' ${{ matrix.dialect }}
 
   test-limbo:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    name: test-limbo (${{ matrix.suite }})
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
+    # Together the suites are `make test-without-sqltest`.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tcl, python]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -1156,13 +1162,13 @@ jobs:
 
       - uses: "./.github/shared/install_sqlite"
       - name: Test
-        run: make test-without-sqltest
+        run: make test-cli-${{ matrix.suite }}
 
   # Builds turso_whopper once per toolchain. The concurrent-simulator jobs
   # below download the binary instead of each compiling it again.
   concurrent-simulator-build:
     name: "Concurrent simulator build (${{ matrix.toolchain.label }})"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1377,7 +1383,7 @@ jobs:
           ' _
 
   concurrent-simulator-windows:
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
