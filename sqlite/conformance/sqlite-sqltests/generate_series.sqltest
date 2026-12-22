@@ -144,6 +144,51 @@ expect {
     3|4294967294|4294967295
 }
 
+# Like SQLite, a =, >=, or > bound on value counts as the start argument.
+# Start defaults to i64::MIN when there is no start and no step argument, and
+# to 0 when step is given.
+test generate-series-value-lower-bound-without-start {
+    SELECT group_concat(value) FROM generate_series WHERE value BETWEEN 1 AND 5;
+    SELECT start, stop, step, value FROM generate_series WHERE value = 7;
+    SELECT group_concat(value) FROM generate_series WHERE stop = 5 AND value >= 3;
+    SELECT group_concat(value) FROM generate_series WHERE stop = 5 AND value > 3;
+    SELECT start, stop, step, value FROM generate_series WHERE stop = 5 AND value >= 4;
+    SELECT group_concat(value) FROM generate_series WHERE value >= 4294967293;
+    SELECT group_concat(value) FROM generate_series WHERE value BETWEEN -2 AND 2;
+    SELECT value FROM generate_series WHERE value = -9223372036854775808;
+    SELECT value FROM generate_series WHERE value = 9223372036854775807;
+}
+expect {
+    1,2,3,4,5
+    -9223372036854775808|9223372036854775807|1|7
+    3,4,5
+    4,5
+    -9223372036854775808|5|1|4
+    -9223372036854775808|5|1|5
+    4294967293,4294967294,4294967295
+    -2,-1,0,1,2
+    -9223372036854775808
+    9223372036854775807
+}
+
+test generate-series-value-lower-bound-with-step-and-no-start {
+    SELECT start, stop, step, value FROM generate_series WHERE step = 2 AND value BETWEEN 1 AND 5;
+    SELECT group_concat(value) FROM generate_series WHERE step = -2 AND stop = -10 AND value >= -5;
+    SELECT count(*) FROM generate_series WHERE step = 2 AND value = 5;
+}
+expect {
+    0|4294967295|2|2
+    0|4294967295|2|4
+    0,-2,-4
+    0
+}
+
+test generate-series-value-upper-bound-only-requires-start {
+    SELECT value FROM generate_series WHERE value <= 5;
+}
+expect error {
+}
+
 test generate-series-hidden-columns-have-no-hidden-type {
     SELECT name, instr(upper(type), 'HIDDEN') FROM pragma_table_xinfo('generate_series') WHERE hidden = 1;
 }

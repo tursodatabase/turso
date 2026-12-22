@@ -130,7 +130,9 @@ impl VTable for GenerateSeriesTable {
             }
         }
 
-        if !start_exists {
+        // Like SQLite's seriesBestIndex, a `=`, `>=`, or `>` constraint on the value
+        // column counts as the start argument.
+        if !start_exists && idx_num & (VALUE_EQ | VALUE_GE | VALUE_GT) == 0 {
             return Err(ResultCode::InvalidArgs);
         }
         if !usable {
@@ -225,6 +227,10 @@ impl VTabCursor for GenerateSeriesCursor {
             if idx_num & 1 != 0 {
                 start = extract_arg_integer!(args, arg_idx);
                 arg_idx += 1;
+            } else if idx_num & (VALUE_EQ | VALUE_GE | VALUE_GT) != 0 {
+                // Like SQLite, start defaults to i64::MIN when there is no start and no
+                // step argument, and to 0 when step is given.
+                start = Some(if idx_num & 4 == 0 { i64::MIN } else { 0 });
             }
             if idx_num & 2 != 0 {
                 stop = extract_arg_integer!(args, arg_idx);
