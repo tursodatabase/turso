@@ -577,6 +577,19 @@ jobs:
         run: yarn install
       - name: Install dependencies
         run: yarn tsc-build
+      # Enable only after both musl packages trust napi.yml on npm. NAPI needs
+      # a target for each binary and adds every target as an optional dependency.
+      - name: Exclude musl packages until trusted publishing is ready
+        if: vars.NPM_MUSL_ENABLED != 'true'
+        working-directory: bindings/javascript/packages/native
+        run: |
+          rm turso.linux-{x64,arm64}-musl.node
+          node --input-type=commonjs <<'JS'
+          const fs = require('node:fs');
+          const pkg = require('./package.json');
+          pkg.napi.targets = pkg.napi.targets.filter(target => !target.endsWith('-linux-musl'));
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          JS
       - name: Publish
         if: "startsWith(github.ref, 'refs/tags/v')"
         run: |
