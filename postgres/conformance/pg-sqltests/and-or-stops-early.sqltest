@@ -253,11 +253,24 @@ expect {
 }
 
 # PostgreSQL computes the constants of each CASE branch and COALESCE argument
-# that it does not drop. tursopg computes only those of the first operand.
+# that it does not drop. tursopg computes only those that run for every row.
 @compat-gap "syntax:constant-folding"
 @setup false_and_zero
 test constant-error-in-a-later-branch-of-a-case-on-the-right {
     SELECT a AND CASE WHEN b = 0 THEN 1 / 0 = 1 END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+    f
+}
+
+@compat-gap "syntax:constant-folding"
+@setup false_and_zero
+test constant-error-in-a-later-value-of-a-case-on-the-right {
+    SELECT a AND CASE b WHEN 5 THEN true WHEN 1 / 0 THEN true END FROM z;
 }
 @sqlstate 22012
 expect error {
@@ -303,6 +316,55 @@ test constant-error-after-an-or-that-is-true-in-case-or-coalesce {
 }
 expect {
     f|f|f|f
+}
+
+# The operands after a written constant that decides do not run.
+@setup false_and_zero
+test constant-error-after-a-written-constant-in-case-or-coalesce {
+    SELECT a AND coalesce(true, b = 1 / 0),
+        a AND CASE WHEN true THEN b = 0 ELSE b = 1 / 0 END,
+        a AND CASE WHEN false THEN b = 1 / 0 END,
+        a AND CASE b = 0 OR true WHEN true THEN true WHEN 1 / 0 = 1 THEN true END FROM z;
+}
+expect {
+    f|f|f|f
+}
+
+# CASE always compares its argument with the first WHEN value.
+@setup false_and_zero
+test constant-error-in-the-first-value-of-a-case-on-the-right {
+    SELECT a AND CASE b WHEN 1 / 0 THEN true END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-after-a-written-null-in-a-coalesce-on-the-right {
+    SELECT a AND coalesce(NULL, b = 1 / 0) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-after-a-written-false-in-a-case-on-the-right {
+    SELECT a AND CASE WHEN false THEN true WHEN NULL THEN true ELSE b = 1 / 0 END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-in-the-result-of-a-written-true-in-a-case-on-the-right {
+    SELECT a AND CASE WHEN true THEN b = 1 / 0 END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
 }
 
 @setup false_and_zero
@@ -459,6 +521,20 @@ test and-in-a-result-column-with-a-subquery-on-the-right {
 }
 expect {
     f
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@compat-gap "syntax:constant-folding"
+@setup false_and_zero
+test error-after-a-parameter-comparison-that-is-true {
+    PREPARE q(int) AS SELECT $1 = 0 OR 10 / $1 = b FROM z;
+    EXECUTE q(0);
+}
+expect {
+    t
 }
 @sqlstate 22012
 expect @tursopg error {

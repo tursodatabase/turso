@@ -858,8 +858,7 @@ pub(super) fn translate_and_or(
 
 /// Computes the constants in `expr` that PostgreSQL computes when it plans the statement, and
 /// drops the values. In `b = 1 / 0`, this is `1 / 0`.
-/// Of a CASE or COALESCE, it reads only the operand that always runs, because PostgreSQL drops an
-/// operand after it when a constant decides: `coalesce(b = 0 OR true, 1 / 0 = 1)` is true.
+/// Of a CASE or COALESCE, it reads only the [operands_that_always_run].
 // FIXME(pg-const-fold): hand-codes that eval_const_expressions computes a constant even where the
 // row does not need it. A constant folder in the planner replaces this, and also finds the
 // constants that this skips: `CASE WHEN a THEN 1 / 0 END` fails in PostgreSQL.
@@ -888,20 +887,72 @@ fn emit_constant_parts(
                     .push(operand_address(rhs));
                 Ok(WalkControl::Continue)
             }
-            ast::Expr::Typed(typed) => {
-                let first = match typed.as_ref() {
-                    ast::Typed::Case { arg: Some(arg), .. } => arg,
-                    ast::Typed::Case { whens, .. } => &whens[0].0,
-                    ast::Typed::Coalesce { args, .. } => &args[0],
-                    _ => return Ok(WalkControl::Continue),
-                };
-                emit_constant_parts(program, referenced_tables, first, resolver)?;
+            ast::Expr::Typed(typed)
+                if matches!(
+                    typed.as_ref(),
+                    ast::Typed::Case { .. } | ast::Typed::Coalesce { .. }
+                ) =>
+            {
+                for operand in operands_that_always_run(typed, resolver)? {
+                    emit_constant_parts(program, referenced_tables, operand, resolver)?;
+                }
                 Ok(WalkControl::SkipChildren)
             }
             _ => Ok(WalkControl::Continue),
         }
     })?;
     Ok(())
+}
+
+/// The operands of a CASE or COALESCE that run for every row, whatever the row holds:
+/// - `CASE x WHEN y THEN ..` always compares `x` with `y`, and `coalesce(x, y)` computes `x`.
+/// - After a written FALSE condition or NULL argument, the next one always runs too, and so does
+///   the result of a written TRUE condition.
+///
+/// PostgreSQL may drop any other operand. In `coalesce(b = 0 OR true, 1 / 0 = 1)`, the first
+/// argument is always true, so `1 / 0` does not fail.
+fn operands_that_always_run<'a>(
+    typed: &'a ast::Typed,
+    resolver: &Resolver,
+) -> Result<Vec<&'a ast::Expr>> {
+    let is_null = |expr: &ast::Expr| {
+        matches!(expr, ast::Expr::Typed(typed)
+            if matches!(typed.as_ref(), ast::Typed::Const { value, .. } if value.is_null()))
+    };
+    let mut operands = Vec::new();
+    match typed {
+        ast::Typed::Case {
+            arg: Some(arg),
+            whens,
+            ..
+        } => operands.extend([arg, &whens[0].0]),
+        ast::Typed::Case {
+            arg: None,
+            whens,
+            default,
+            ..
+        } => {
+            for (condition, result) in whens {
+                operands.push(condition);
+                match known_boolean(condition, resolver)? {
+                    Some(true) => {
+                        operands.push(result);
+                        return Ok(operands);
+                    }
+                    Some(false) => {}
+                    None if is_null(condition) => {}
+                    None => return Ok(operands),
+                }
+            }
+            operands.extend(default);
+        }
+        ast::Typed::Coalesce { args, .. } => {
+            let nulls = args.iter().take_while(|arg| is_null(arg)).count();
+            operands.extend(args.iter().take(nulls + 1));
+        }
+        _ => unreachable!("only a CASE or COALESCE has operands that may not run"),
+    }
+    Ok(operands)
 }
 
 /// The value of an AND or OR of typed operands that a written TRUE or FALSE decides, so that no
