@@ -79,23 +79,38 @@ jobs:
           # benchmark, including ones added later, runs in exactly one job.
           #   fts_benchmark: last letter of the benchmark function's name;
           #     functions ending in "n" are split again on the character
-          #     before the final "]" (0-1 / anything else, incl. no "]");
-          #     functions that do not end in "n" or "e" are split again on the
-          #     third character from the end ("a" / anything else).
+          #     before the final "]" (0-1 / anything else, incl. no "]"), and
+          #     then on the character after the last "[" (2 / anything else);
+          #     functions ending in "e" are split again on the character
+          #     before the final "]" (2 / anything else);
+          #     the other functions are split again on the third character from
+          #     the end ("a" / anything else), and those with an "a" also on
+          #     the character before the final "]" (2 / anything else).
           #   prepare_benchmark: the character before the final "]".
+          #   hash_join_sql_benchmark: the first letter of the last part of the
+          #     name ("j" / anything else).
           splits='{
             "fts_benchmark": [
-              "^[^:]*::[^:]*::[^:]*n::.*[01]\\]$",
-              "^[^:]*::[^:]*::[^:]*n(::(.*[^01]\\]|.*[^\\]]|\\]?))?$",
-              "^[^:]*::[^:]*::[^:]*e(::|$)",
-              "^[^:]*::[^:]*::[^:]*a[^:][^ne:](::|$)",
+              "^[^:]*::[^:]*::[^:]*n::.*\\[2[^\\[]*[01]\\]$",
+              "^[^:]*::[^:]*::[^:]*n::([^\\[]*|.*\\[([^2\\[][^\\[]*)?)[01]\\]$",
+              "^[^:]*::[^:]*::[^:]*n::.*\\[2([^\\[]*[^01\\[])?\\]$",
+              "^[^:]*::[^:]*::[^:]*n(::([^\\[]*[^01\\[]\\]|.*\\[([^012\\[]|[^2\\[][^\\[]*[^01\\[])?\\]|.*[^\\]]|\\]?))?$",
+              "^[^:]*::[^:]*::[^:]*e::.*2\\]$",
+              "^[^:]*::[^:]*::[^:]*e(::(.*[^2]\\]|.*[^\\]]|\\]?))?$",
+              "^[^:]*::[^:]*::[^:]*a[^:][^ne:]::.*2\\]$",
+              "^[^:]*::[^:]*::[^:]*a[^:][^ne:](::(.*[^2]\\]|.*[^\\]]|\\]?))?$",
               "^[^:]*::[^:]*::([^:]*[^a:][^:]|[^:]?)[^ne:](::|$)"
             ],
             "prepare_benchmark": [
-              "[0-4]\\]$",
+              "[01]\\]$",
+              "[2-4]\\]$",
               "[5-9]\\]$",
               "[ab]\\]$",
               "([^0-9ab]\\]|[^\\]])$"
+            ],
+            "hash_join_sql_benchmark": [
+              "(^|:)j[^:]*$",
+              "(^|:)([^j:][^:]*)?$"
             ]
           }'
           shards=$(jq -c --argjson splits "$splits" '
