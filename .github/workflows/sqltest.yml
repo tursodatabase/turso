@@ -40,15 +40,7 @@ jobs:
           save: true
       - name: Build the dependencies
         if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          make -C sqlite/conformance build-tursodb
-          make -C sqlite/conformance build-runner
-          make -C sqlite/conformance build-runner SQLTEST_RUNNER_DEBUG=1
-          make -C postgres/conformance build-runner
-          make -C postgres/conformance build-runner SQLTEST_RUNNER_DEBUG=1
-          make -C postgres/conformance build-tursopg
-          make -C postgres/conformance build
-          cargo test --no-run --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
+        run: .github/shared/shared-rust-cache/build-sqltest.sh
 
   sqltest-check:
     name: Check .sqltest syntax

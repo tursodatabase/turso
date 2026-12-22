@@ -4,8 +4,9 @@ description: "Restores a Rust build cache that several jobs share"
 # Blacksmith deletes old cache entries when a repository has more than 25 GB.
 # If each job had its own entry, the entries would not fit, and many jobs would
 # build all dependencies again. Thus jobs that build the same dependencies use
-# one entry. One job on main saves it, and that
-# job builds what all the other jobs need.
+# one entry. One job on main saves it, and that job builds what all the other
+# jobs need. If this takes several builds, build-<name>.sh has them, and a
+# change to that script gives a new entry.
 
 inputs:
   name:
@@ -28,7 +29,8 @@ runs:
       uses: Swatinem/rust-cache@v2
       with:
         prefix-key: "v2-rust"
-        shared-key: ${{ inputs.name }}
+        # The hash is empty when no script fills the entry.
+        shared-key: ${{ inputs.name }}-${{ hashFiles(format('.github/shared/shared-rust-cache/build-{0}.sh', inputs.name)) }}
         cache-on-failure: true
         save-if: ${{ inputs.save }}
       # The key contains each variable whose name starts with CARGO, CC, CXX or

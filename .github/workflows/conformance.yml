@@ -35,20 +35,10 @@ jobs:
           node-version: 24
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      # Only main saves this cache (see the last step), so that pull requests
-      # do not push the entries of main out of the cache.
-      - name: Restore cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@v4
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: conformance-js-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            conformance-js-cargo-v2-
+          name: conformance-js
+          save: ${{ github.ref == 'refs/heads/main' }}
       - name: Install JS binding dependencies
         working-directory: bindings/javascript
         run: yarn install
@@ -64,16 +54,6 @@ jobs:
       - name: Run conformance tests against better-sqlite3
         working-directory: testing/conformance/javascript
         run: npm run test:better-sqlite3
-      - name: Save cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   sqlite-tcl:
     name: SQLite TCL conformance tests (part ${{ matrix.part }}/3)
@@ -90,20 +70,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      # Only main saves this cache (see the last step), so that pull requests
-      # do not push the entries of main out of the cache.
-      - name: Restore cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@v4
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: conformance-sqlite-tcl-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            conformance-sqlite-tcl-cargo-v2-
+          name: conformance-sqlite-tcl
+          save: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
       - name: Install TCL dev headers
         run: sudo apt-get update && sudo apt-get install -y tcl-dev tcl
       - name: Build libturso_tcl
@@ -119,13 +89,3 @@ jobs:
           name: sqlite-tcl-logs-part-${{ matrix.part }}
           path: sqlite/conformance/upstream/logs/
           if-no-files-found: ignore
-      - name: Save cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' && matrix.part == 1
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

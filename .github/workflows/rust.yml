@@ -67,8 +67,9 @@ jobs:
           fi
 
   # Builds the dependencies of all jobs that restore the "dev" cache entry and
-  # saves the entry. The builds run only when Cargo.lock or the toolchain
-  # changed; at other times the entry exists and the job ends after the lookup.
+  # saves the entry. The builds run only when Cargo.lock, the toolchain or
+  # the script changed; at other times the entry exists and the job ends after
+  # the lookup.
   dev-cache:
     if: github.ref == 'refs/heads/main'
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -83,29 +84,9 @@ jobs:
         with:
           name: dev
           save: true
-      # Cargo builds a dependency again when a job turns on other features of
-      # it. Thus each command here is a build that one of the jobs runs.
       - name: Build the dependencies
         if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          # build-native
-          cargo build --locked --all-features
-          cargo test --no-run --locked --workspace --all-features --exclude memory-benchmark
-          cargo test --no-run --locked --all-features -p turso_core -p core_tester
-          cargo test --no-run --locked
-          # run-long-fuzz-tests
-          cargo test --no-run --locked -p turso_core -p core_tester
-          # test-limbo
-          cargo build --locked
-          # synctest
-          cargo build --locked --bin tursodb --bin synctest
-          cargo build --locked --bin tursodb
-          cargo build --locked -p turso_sync_sdk_kit
-          # integrity-corruption-tests, run-fuzz-tests, conn-raw-api-tests
-          cargo test --no-run --locked -p core_tester
-          cargo test --no-run --locked -p turso_core --features conn_raw_api
-          # Elle
-          cargo build --locked -p turso_whopper
+        run: .github/shared/shared-rust-cache/build-dev.sh
 
   build-native:
     timeout-minutes: 60
@@ -1425,11 +1406,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup MSVC
         uses: "./.github/shared/setup-msvc"
+      # The suites restore the same entry. Only one of them saves it, and that
+      # one also builds the dependencies of the others.
       - uses: Swatinem/rust-cache@v2
+        id: cache
         with:
-          prefix-key: "v1-rust"
+          prefix-key: "v2-rust"
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'core' }}
+      - name: Build the dependencies of the other suites
+        if: github.ref == 'refs/heads/main' && matrix.suite == 'core' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo test --no-run -p turso_whopper
+          cargo test --no-run -p turso_cli
       - name: Run Windows concurrent simulator multiprocess regressions
         if: matrix.suite == 'simulator'
         run: cargo test -q -p turso_whopper --test regression_tests
