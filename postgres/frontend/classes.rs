@@ -62,7 +62,7 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_UNDEFINED_TABLE,
 };
-use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite};
+use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
 
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
 use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef, StoredColumns};

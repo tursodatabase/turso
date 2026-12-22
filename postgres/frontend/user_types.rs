@@ -26,8 +26,8 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
-    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredValue, PG_CATALOG_NAMESPACE,
-    PG_PROC,
+    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
+    PG_CATALOG_NAMESPACE, PG_PROC,
 };
 use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
 

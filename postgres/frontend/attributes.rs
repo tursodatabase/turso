@@ -35,7 +35,9 @@ use turso_core::ast;
 use turso_core::schema::{BTreeTable, Column, Schema};
 use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
 use turso_pg_catalog::errcodes::{ERRCODE_DUPLICATE_COLUMN, ERRCODE_TOO_MANY_COLUMNS};
-use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgType, PG_ATTRIBUTE};
+use turso_pg_catalog::{
+    column_position, CatalogTable, PgAttribute, PgType, StoredRow, PG_ATTRIBUTE,
+};
 
 use crate::acl::{Acl, ColumnAcls};
 use crate::catalog::role_oid_by_name;
