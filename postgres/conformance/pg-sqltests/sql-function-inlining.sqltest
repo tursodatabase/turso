@@ -31,6 +31,19 @@ expect {
     6|bigint
 }
 
+# A parameter of the body has the collation of the call, as in PostgreSQL.
+# The two arguments have different collations, so the call has none, and the
+# body compares with the default collation. `x < y` itself fails.
+test parameters-of-the-body-have-the-collation-of-the-call {
+    CREATE TABLE t (x text COLLATE "C", y text COLLATE "POSIX");
+    INSERT INTO t VALUES ('a', 'b');
+    CREATE FUNCTION before(a text, b text) RETURNS bool LANGUAGE sql AS 'SELECT a < b';
+    SELECT x FROM t WHERE before(x, y);
+}
+expect {
+    a
+}
+
 test sql-function-reads-its-parameter-twice {
     CREATE FUNCTION twice(t text) RETURNS text AS $$ SELECT t || t $$ LANGUAGE sql;
     SELECT twice('ab'), twice(NULL) IS NULL;

@@ -1004,17 +1004,60 @@ fn inline_calls(expr: &mut Expr, analyzed: Analyzed) -> Result<()> {
     crate::translate::catalog::check_inlined_depth(expr)
 }
 
-/// Inlines the body of each [ast::Typed::InlinableCall] of `expr`.
+/// Inlines the body of each [ast::Typed::InlinableCall] of `expr`: puts argument n in place of
+/// each `$n` of the body, and the body in place of the call.
 fn inline_sql_function_bodies(expr: &mut Expr) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
-        // A body can be an inlinable call itself, as when `f(x)` is `SELECT g(x)`.
+        // A body can be an inlinable call or a parameter itself, as when `f(x)` is `SELECT g(x)`
+        // or `SELECT x`. The walk then goes into the arguments, which can hold calls too.
         while let Expr::Typed(typed) = node {
-            let ast::Typed::InlinableCall { call: _, body } = &mut **typed else {
+            let ast::Typed::InlinableCall { call, body } = &mut **typed else {
                 break;
             };
-            *node = std::mem::take(body);
+            let mut body = std::mem::take(body);
+            put_arguments_in_body(&mut body, std::mem::take(call_arguments_mut(call)))?;
+            *node = body;
         }
         Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// The arguments of the `call` of an [ast::Typed::InlinableCall].
+fn call_arguments_mut(call: &mut Expr) -> &mut Vec<Expr> {
+    match call {
+        Expr::Typed(typed) => match &mut **typed {
+            ast::Typed::Func { args, .. } | ast::Typed::Op { args, .. } => args,
+            _ => unreachable!("the call of an inlinable call is a function or an operator"),
+        },
+        _ => unreachable!("the call of an inlinable call is a typed node"),
+    }
+}
+
+/// Puts argument n in place of each `$n` of an SQL function's `body`. An argument that the body
+/// reads more than once is copied.
+fn put_arguments_in_body(body: &mut Expr, args: Vec<Expr>) -> Result<()> {
+    let mut reads_left = vec![0usize; args.len()];
+    walk_expr(body, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Some(position) = parameter_position(node) {
+            reads_left[position] += 1;
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    let mut args: Vec<Option<Expr>> = args.into_iter().map(Some).collect();
+    walk_expr_mut(body, &mut |node: &mut Expr| -> Result<WalkControl> {
+        let Some(position) = parameter_position(node) else {
+            return Ok(WalkControl::Continue);
+        };
+        reads_left[position] -= 1;
+        let arg = if reads_left[position] == 0 {
+            args[position].take()
+        } else {
+            args[position].clone()
+        };
+        *node = arg.expect("the last read of an argument is the only one that takes it");
+        // The argument can have parameters of a statement, which are not the body's.
+        Ok(WalkControl::SkipChildren)
     })?;
     Ok(())
 }
@@ -1253,8 +1296,9 @@ fn wrap_as_inlinable_call(
     }
     let call_type = typing.value_type(expr, binding.tables.as_deref());
     let info = typer.function_info(function);
-    // Each body parameter becomes a Param of its argument's type. Collations are assigned after
-    // inlining, which matches PostgreSQL unless the body has a COLLATE, refused below.
+    // Each body parameter becomes a Param of its argument's type. When the typer assigns
+    // collations before stage 2, it gives each Param the call's input collation, as PostgreSQL
+    // does.
     let parameters: Vec<ast::DialectType> = args
         .iter()
         .map(|arg| ast::DialectType::plain(typing.value_type(arg, binding.tables.as_deref()).ty.id))
@@ -1356,23 +1400,15 @@ fn wrap_as_inlinable_call(
             return Err(not_inlined("that reads a volatile argument more than once"));
         }
     }
-    walk_expr_mut(&mut body, &mut |node: &mut Expr| -> Result<WalkControl> {
-        let Expr::Typed(typed) = node else {
-            return Ok(WalkControl::Continue);
-        };
-        let ast::Typed::Param { parameter, .. } = &**typed else {
-            return Ok(WalkControl::Continue);
-        };
-        *node = args[parameter.index.get() as usize - 1].clone();
-        Ok(WalkControl::SkipChildren)
-    })?;
-    // Stage 2 leaves only the body of an inlinable call argument, so the call node is not counted.
-    let mut nodes = 0;
-    walk_expr(&body, &mut |node: &Expr| -> Result<WalkControl> {
-        let is_call = matches!(node, Expr::Typed(typed) if matches!(**typed, ast::Typed::InlinableCall { .. }));
-        nodes += usize::from(!is_call);
-        Ok(WalkControl::Continue)
-    })?;
+    // The body keeps each `$n`, and stage 2 puts the arguments in. So the node holds each
+    // argument one time, also when the argument is a call itself. The count is what stage 2
+    // makes of the call: the body with a copy of an argument for each `$n`, and the copies of
+    // the arguments in the body's subqueries.
+    let argument_sizes = args.iter().map(inlined_size).collect::<Result<Vec<_>>>()?;
+    let mut nodes = inlined_body_size(&body, &argument_sizes)?;
+    for (size, reads) in argument_sizes.iter().zip(&subquery_reads) {
+        nodes = nodes.saturating_add(size.saturating_mul(*reads));
+    }
     crate::translate::catalog::count_added_expressions(
         &mut binding.inlined_expressions,
         nodes,
@@ -1382,6 +1418,58 @@ fn wrap_as_inlinable_call(
     let call = std::mem::take(expr);
     *expr = Expr::Typed(Box::new(ast::Typed::InlinableCall { call, body }));
     Ok(())
+}
+
+/// The number of expressions that `expr` holds after stage 2 inlines each call in it.
+fn inlined_size(expr: &Expr) -> Result<usize> {
+    let mut size = 0usize;
+    walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Expr::Typed(typed) = node {
+            if let ast::Typed::InlinableCall { call, body } = &**typed {
+                let Expr::Typed(call) = call else {
+                    unreachable!("the call of an inlinable call is a typed node");
+                };
+                let mut argument_sizes = Vec::new();
+                call.for_each_child(&mut |arg| argument_sizes.push(inlined_size(arg)));
+                let argument_sizes = argument_sizes.into_iter().collect::<Result<Vec<_>>>()?;
+                size = size.saturating_add(inlined_body_size(body, &argument_sizes)?);
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
+        size = size.saturating_add(1);
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(size)
+}
+
+/// The number of expressions of an SQL function's `body` after stage 2 puts argument n, of
+/// `argument_sizes[n - 1]` expressions, in place of each `$n`.
+fn inlined_body_size(body: &Expr, argument_sizes: &[usize]) -> Result<usize> {
+    let mut size = 0usize;
+    walk_expr(body, &mut |node: &Expr| -> Result<WalkControl> {
+        crate::turso_assert!(
+            !matches!(node, Expr::Typed(typed) if matches!(**typed, ast::Typed::InlinableCall { .. })),
+            "the calls in a body are inlined before the call of the body is wrapped"
+        );
+        let added = match parameter_position(node) {
+            Some(position) => argument_sizes[position],
+            None => 1,
+        };
+        size = size.saturating_add(added);
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(size)
+}
+
+/// The position in the argument list of the `$n` that `node` is, in an SQL function body.
+fn parameter_position(node: &Expr) -> Option<usize> {
+    match node {
+        Expr::Typed(typed) => match &**typed {
+            ast::Typed::Param { parameter, .. } => Some(parameter.index.get() as usize - 1),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Replaces each `$n` in a SQL function body with a typed Param of type `parameters[n - 1]`.

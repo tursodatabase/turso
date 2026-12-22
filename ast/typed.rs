@@ -640,8 +640,12 @@ pub enum Typed {
         collation: CollationId,
     },
     /// A call of an SQL function before it is inlined. Example: `add1(x)` with the body `$1 + 1`.
-    /// `call` is the [Typed::Func] or [Typed::Op], which a printer shows.
-    /// `body` is the bound function body, which replaces the node.
+    /// `call` is the [Typed::Func] or [Typed::Op], which a printer shows. It holds the only copy
+    /// of the arguments.
+    /// `body` is the bound function body. Each `$n` in it is a [Typed::Param]. Inlining puts
+    /// argument n in place of each `$n` and the body in place of the node. The body does not
+    /// hold copies of the arguments, so that a call nested in an argument is kept one time and
+    /// not one time for each level of calls around it.
     InlinableCall { call: Expr, body: Expr },
 }
 
@@ -700,10 +704,7 @@ impl Typed {
             | Typed::ScalarArrayOp { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. } => plain(boolean, CollationId::NONE),
-            Typed::InlinableCall { call, body: _ } => match call {
-                Expr::Typed(call) => call.value_type(boolean),
-                _ => unreachable!("the call of an inlinable call is a typed node"),
-            },
+            Typed::InlinableCall { call, body: _ } => inlinable_call_node(call).value_type(boolean),
         }
     }
 
@@ -1226,8 +1227,13 @@ impl Typed {
             | Typed::Collate { arg, .. }
             | Typed::BooleanTest { arg, .. }
             | Typed::RowNullTest { arg, .. }
-            | Typed::ArraySubLink { subquery: arg, .. }
-            | Typed::InlinableCall { call: _, body: arg } => visit(arg),
+            | Typed::ArraySubLink { subquery: arg, .. } => visit(arg),
+            Typed::InlinableCall { call, body } => {
+                // The arguments and the body, which reads them as `$n`. The call node itself
+                // is not a child, because the body is what runs.
+                inlinable_call_node(call).for_each_child(&mut *visit);
+                visit(body);
+            }
             Typed::SubscriptingRef {
                 container,
                 upper,
@@ -1320,8 +1326,11 @@ impl Typed {
             | Typed::Collate { arg, .. }
             | Typed::BooleanTest { arg, .. }
             | Typed::RowNullTest { arg, .. }
-            | Typed::ArraySubLink { subquery: arg, .. }
-            | Typed::InlinableCall { call: _, body: arg } => visit(arg)?,
+            | Typed::ArraySubLink { subquery: arg, .. } => visit(arg)?,
+            Typed::InlinableCall { call, body } => {
+                inlinable_call_node_mut(call).for_each_child_mut(&mut *visit)?;
+                visit(body)?;
+            }
             Typed::SubscriptingRef {
                 container,
                 upper,
@@ -1352,6 +1361,22 @@ impl Typed {
             }
         }
         Ok(())
+    }
+}
+
+/// The [Typed::Func] or [Typed::Op] of the `call` of a [Typed::InlinableCall].
+fn inlinable_call_node(call: &Expr) -> &Typed {
+    match call {
+        Expr::Typed(call) => call,
+        _ => unreachable!("the call of an inlinable call is a typed node"),
+    }
+}
+
+/// [inlinable_call_node] for a mutable call.
+fn inlinable_call_node_mut(call: &mut Expr) -> &mut Typed {
+    match call {
+        Expr::Typed(call) => call,
+        _ => unreachable!("the call of an inlinable call is a typed node"),
     }
 }
 

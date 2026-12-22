@@ -3563,6 +3563,23 @@ expect @tursopg error {
     function d2 stands for more than 10000 expressions with the bodies of its functions in place of the calls, which is not supported
 }
 
+# Each call reads its argument twice, so the expression doubles at each of
+# the 20 levels. PostgreSQL does not inline such a call and runs the
+# function. tursopg refuses it with the error of the size limit, before it
+# makes the expression.
+@compat-gap "syntax:create-function"
+test nested-calls-of-a-function-that-reads-its-argument-twice {
+    CREATE FUNCTION twice(x int) RETURNS int LANGUAGE sql AS 'SELECT x + x';
+    SELECT {{repeat:20:twice(}}1{{repeat:20:)}};
+}
+expect {
+    1048576
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function twice stands for more than 10000 expressions with the bodies of its functions in place of the calls, which is not supported
+}
+
 # The condition is a chain of 60 OR terms. Without the call, tursopg runs
 # the same condition.
 @compat-gap "syntax:create-function"

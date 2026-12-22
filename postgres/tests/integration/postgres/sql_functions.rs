@@ -394,6 +394,67 @@ fn a_call_stands_for_a_limited_number_of_expressions() {
     );
 }
 
+/// A call whose argument is a call keeps the argument one time, so the size of `f(f(...))`
+/// grows by the same amount for each level. When the call and the body each kept a copy of
+/// the argument, the size doubled for each level, and 22 levels took 6 GB of memory.
+#[test]
+fn nested_calls_keep_each_argument_one_time() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'")
+        .unwrap();
+    let nested = |levels: usize| format!("{}1{}", "f(".repeat(levels), ")".repeat(levels));
+
+    // A DEFAULT keeps the calls in the form that a printer reads, before the bodies are put in
+    // place of the calls. With a doubled argument, 12 levels have more than 4096 expressions.
+    // This check stops the test before the 30 levels below can take all the memory.
+    conn.execute(format!("CREATE TABLE t (v int DEFAULT {})", nested(12)))
+        .unwrap();
+    let schema = conn.inner().current_schema();
+    let public = schema.namespace_named("public").unwrap();
+    let table = schema.get_table(public, "t").unwrap();
+    let column = &table.columns()[0];
+    let analyzed = conn
+        .inner()
+        .analyze_stored_expression(
+            &schema,
+            public,
+            turso_core::AnalyzedExpression::Default(column),
+            column.default.as_deref().unwrap(),
+        )
+        .unwrap();
+    let size = expressions_with_both_halves_of_calls(&analyzed);
+    assert!(size <= 12 * 8, "12 levels of calls hold {size} expressions");
+
+    // PostgreSQL 18.7 gives the same values.
+    assert_eq!(
+        query(&conn, &format!("SELECT {}", nested(30))),
+        [[Value::from_i64(31)]]
+    );
+    conn.execute("INSERT INTO t DEFAULT VALUES").unwrap();
+    assert_eq!(query(&conn, "SELECT v FROM t"), [[Value::from_i64(13)]]);
+}
+
+/// The number of expressions in `expr`. A call of an SQL function that is not inlined counts its
+/// call and its body.
+fn expressions_with_both_halves_of_calls(expr: &turso_core::ast::Expr) -> usize {
+    use turso_core::ast::{Expr, Typed};
+    let mut size = 0;
+    turso_core::walk_expr(expr, &mut |node: &Expr| {
+        size += 1;
+        if let Expr::Typed(typed) = node {
+            if let Typed::InlinableCall { call, body } = &**typed {
+                size += expressions_with_both_halves_of_calls(call)
+                    + expressions_with_both_halves_of_calls(body);
+                return Ok(turso_core::WalkControl::SkipChildren);
+            }
+        }
+        Ok(turso_core::WalkControl::Continue)
+    })
+    .unwrap();
+    size
+}
+
 #[test]
 fn a_statement_calls_a_function_any_number_of_times() {
     let db = TempDatabase::builder().build();
