@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
@@ -36,6 +37,20 @@ pub(crate) struct PgSessionState {
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
     /// The domains whose CHECK constraints run now for a value that a function reads.
     checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
+    backend_pid: BackendPid,
+}
+
+/// The number of a session. PostgreSQL uses the id of the server process of the session.
+/// tursopg runs all sessions in one process, so it counts the sessions.
+struct BackendPid(i32);
+
+impl Default for BackendPid {
+    fn default() -> Self {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let earlier_sessions = SESSIONS.fetch_add(1, Ordering::Relaxed);
+        // From 1 to i32::MAX, and then from 1 again.
+        Self((earlier_sessions % i32::MAX as u32) as i32 + 1)
+    }
 }
 
 /// The run of a domain's CHECK constraints ([`PgSessionState::start_domain_check`]).
@@ -48,6 +63,11 @@ impl Drop for DomainCheckRun<'_> {
 }
 
 impl PgSessionState {
+    /// See [`crate::PgConnection::backend_pid`].
+    pub(crate) fn backend_pid(&self) -> i32 {
+        self.backend_pid.0
+    }
+
     /// Says that the CHECK constraints of `domain` run until the result is dropped. None when
     /// they already run.
     pub(crate) fn start_domain_check(

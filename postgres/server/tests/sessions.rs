@@ -43,6 +43,19 @@ fn search_path_of_one_client_does_not_change_another() {
 }
 
 #[test]
+fn backend_pid_is_the_number_that_the_server_sent_at_connection() {
+    let server = TestServer::start();
+    let mut client1 = server.connect();
+    let mut client2 = server.connect();
+
+    for client in [&mut client1, &mut client2] {
+        let sent = client.backend_pid().to_string();
+        assert_eq!(query(client, "SELECT pg_backend_pid()"), vec![sent]);
+    }
+    assert_ne!(client1.backend_pid(), client2.backend_pid());
+}
+
+#[test]
 fn schema_created_by_one_client_is_visible_to_another() {
     let server = TestServer::start();
     let mut client1 = server.connect();

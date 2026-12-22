@@ -129,6 +129,7 @@ impl ConnParams {
 pub struct PgConn {
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
+    backend_pid: u32,
 }
 
 impl PgConn {
@@ -139,7 +140,11 @@ impl PgConn {
         let stream = TcpStream::connect((params.host.as_str(), params.port))?;
         let reader = BufReader::new(stream.try_clone()?);
         let writer = BufWriter::new(stream);
-        let mut conn = PgConn { reader, writer };
+        let mut conn = PgConn {
+            reader,
+            writer,
+            backend_pid: 0,
+        };
 
         let mut startup = Vec::new();
         startup.extend_from_slice(&196608u32.to_be_bytes()); // protocol 3.0
@@ -184,7 +189,8 @@ impl PgConn {
                         }
                     }
                 }
-                b'S' | b'K' | b'N' => {} // ParameterStatus, BackendKeyData, notices
+                b'S' | b'N' => {} // ParameterStatus, notices
+                b'K' => conn.backend_pid = Reader::new(&body).u32()?, // BackendKeyData
                 b'Z' => return Ok(conn),
                 b'E' => {
                     let fields = parse_error_fields(&body)?;
@@ -202,6 +208,11 @@ impl PgConn {
                 }
             }
         }
+    }
+
+    /// The process id of BackendKeyData, which `pg_backend_pid()` gives too.
+    pub fn backend_pid(&self) -> u32 {
+        self.backend_pid
     }
 
     /// Sets a read timeout on the underlying socket. Blocking reads past the

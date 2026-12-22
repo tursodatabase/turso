@@ -349,8 +349,8 @@ mod tests {
         let catalog = PgCatalog::default();
         // int4pl has a port.
         assert!(has_implementation(&catalog, 177));
-        // pg_backend_pid reads the server process, and has none.
-        assert!(!has_implementation(&catalog, 2026));
+        // pg_postmaster_start_time has none.
+        assert!(!has_implementation(&catalog, 2560));
         // No pg_proc row.
         assert!(!has_implementation(&catalog, 1));
     }

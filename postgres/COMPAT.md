@@ -312,7 +312,7 @@ with 22023. The units `timezone`, `timezone_h` and `timezone_m` fail with 0A000,
 Session information functions: `version()`, `current_database()` /
 `current_catalog`, `current_schema` (call, bare-keyword, and FROM-position
 forms; the first schema of `search_path` that exists and that the current role has `USAGE` on), `current_schemas(boolean)`
-(existing schemas with `USAGE` in search order, optionally including implicit `pg_catalog`), `pg_backend_pid()`, `quote_ident()`, `quote_literal()`;
+(existing schemas with `USAGE` in search order, optionally including implicit `pg_catalog`), `pg_backend_pid()` (a number of the session, because tursopg has one process for all sessions; the server sends the same number in BackendKeyData), `quote_ident()`, `quote_literal()`;
 `has_schema_privilege()` in its six forms, with the role and the schema each given by name or oid, and `USAGE`, `CREATE` and their `WITH GRANT OPTION` forms, which only the owner and superusers have;
 `obj_description()`, `col_description()` and `shobj_description()`: PostgreSQL writes them in SQL with a `BEGIN ATOMIC` body that is one `SELECT` from a catalog table, and runs that body for each call. tursopg puts the body in place of the call as a scalar subquery, with the arguments in it. A call fails with 0A000 where tursopg cannot plan a subquery (a column `DEFAULT`, a `CHECK` constraint, an index expression, the row of `INSERT ... VALUES`), and with an argument that has an aggregate function, a subquery or a volatile function;
 `pg_table_is_visible(oid)` checks the current search path and name shadowing,
