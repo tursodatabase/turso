@@ -567,7 +567,7 @@ impl PostgreSQLTranslator {
                                 } else {
                                     Some(exact_name(constraint.conname.clone()))
                                 },
-                                constraint: unique_constraint(&extract_key_columns(
+                                constraint: Self::unique_constraint(&extract_key_columns(
                                     &constraint.keys,
                                 )?),
                             });
@@ -1565,7 +1565,11 @@ impl PostgreSQLTranslator {
         let (table_constraint, columns, label) = match contype {
             ConstrType::ConstrUnique => {
                 let columns = extract_key_columns(&constraint.keys)?;
-                (unique_constraint(&columns), Some(columns.join("_")), "key")
+                (
+                    Self::unique_constraint(&columns),
+                    Some(columns.join("_")),
+                    "key",
+                )
             }
             ConstrType::ConstrForeign => {
                 let fk = extract_foreign_key(constraint)?;
@@ -1664,6 +1668,21 @@ impl PostgreSQLTranslator {
         names.checks.insert(name.clone());
         names.used.insert(name.clone());
         name
+    }
+
+    /// The engine's UNIQUE table constraint on `columns`.
+    fn unique_constraint(columns: &[String]) -> ast::TableConstraint {
+        ast::TableConstraint::Unique {
+            columns: columns
+                .iter()
+                .map(|column| ast::SortedColumn {
+                    expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
+                    order: None,
+                    nulls: None,
+                })
+                .collect(),
+            conflict_clause: None,
+        }
     }
 
     /// The name of the constraint of type `contype` that ALTER TABLE ADD
@@ -5349,21 +5368,6 @@ fn result_column_names(select: &ast::Select) -> Option<Vec<Option<String>>> {
     }
 }
 
-/// The engine's UNIQUE table constraint on `columns`.
-fn unique_constraint(columns: &[String]) -> ast::TableConstraint {
-    ast::TableConstraint::Unique {
-        columns: columns
-            .iter()
-            .map(|column| ast::SortedColumn {
-                expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
-                order: None,
-                nulls: None,
-            })
-            .collect(),
-        conflict_clause: None,
-    }
-}
-
 /// The column that the expression of the CHECK constraint `constraint` names,
 /// if the expression names exactly one column. PostgreSQL puts that column in
 /// the name that it chooses for a CHECK constraint without a name.
@@ -6878,7 +6882,7 @@ fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
 }
 
 /// Whether `name` is a PostgreSQL system column.
-fn is_system_column(name: &str) -> bool {
+pub fn is_system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"

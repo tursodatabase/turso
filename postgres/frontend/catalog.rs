@@ -1324,6 +1324,21 @@ impl DialectChecks for PostgresDialect {
         )))
     }
 
+    fn check_missing_key_column(&self, column: &str) -> Result<()> {
+        // FIXME(pg-system-columns): PostgreSQL finds a system column in each
+        // table, and refuses an index on it later with 0A000, "index creation
+        // on system columns is not supported". A table of tursopg has no such
+        // columns, so core fails with 42703 after the check of the repeated
+        // columns. Tables with the system columns of PostgreSQL would replace
+        // this test of the name.
+        if turso_pg_parser::translator::is_system_column(column) {
+            return Ok(());
+        }
+        Err(LimboError::UndefinedColumn(format!(
+            "column \"{column}\" named in key does not exist"
+        )))
+    }
+
     fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()> {
         let constraint = if is_primary_key {
             "primary key"

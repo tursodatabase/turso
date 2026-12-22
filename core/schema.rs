@@ -7222,14 +7222,22 @@ fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
 }
 
 impl UniqueSet {
-    /// Builds the set of a table constraint such as `UNIQUE (a, b)`.
+    /// Builds the set of a table constraint such as `UNIQUE (a, b)` or
+    /// `PRIMARY KEY (a, b)`.
     pub(crate) fn from_table_constraint(constraint: &ast::NamedTableConstraint) -> Result<Self> {
-        let ast::TableConstraint::Unique {
-            columns,
-            conflict_clause,
-        } = &constraint.constraint
-        else {
-            unreachable!("from_table_constraint called with a constraint that is not UNIQUE");
+        let (columns, conflict_clause, is_primary_key) = match &constraint.constraint {
+            ast::TableConstraint::Unique {
+                columns,
+                conflict_clause,
+            } => (columns, conflict_clause, false),
+            ast::TableConstraint::PrimaryKey {
+                columns,
+                conflict_clause,
+                ..
+            } => (columns, conflict_clause, true),
+            _ => unreachable!(
+                "from_table_constraint called with a constraint that is not a key constraint"
+            ),
         };
         let mut unique_columns = Vec::try_with_capacity_ext(columns.len())?;
         for column in columns {
@@ -7252,7 +7260,7 @@ impl UniqueSet {
         }
         Ok(UniqueSet {
             columns: unique_columns,
-            is_primary_key: false,
+            is_primary_key,
             placement: ConstraintPlacement::Table,
             conflict_clause: *conflict_clause,
             constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),

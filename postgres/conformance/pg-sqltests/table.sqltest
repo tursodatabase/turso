@@ -330,13 +330,13 @@ test table-primary-key-with-a-missing-column-named-twice {
     CREATE TABLE t (a int, PRIMARY KEY (z, z));
 }
 @sqlstate 42703
-expect error {}
+expect error {column "z" named in key does not exist}
 
 test table-unique-with-a-missing-column-named-twice {
     CREATE TABLE t (a int, UNIQUE (z, z));
 }
 @sqlstate 42703
-expect error {}
+expect error {column "z" named in key does not exist}
 
 # PostgreSQL takes the keys in order. It looks for the key in the table
 # before it compares the key with the earlier keys.
@@ -344,13 +344,13 @@ test table-unique-with-a-missing-column-before-the-repeated-column {
     CREATE TABLE t (a int, UNIQUE (a, b, a, b));
 }
 @sqlstate 42703
-expect error {}
+expect error {column "b" named in key does not exist}
 
 test table-primary-key-with-a-missing-column-before-the-repeated-column {
     CREATE TABLE t (a int, PRIMARY KEY (a, b, a, b));
 }
 @sqlstate 42703
-expect error {}
+expect error {column "b" named in key does not exist}
 
 test table-unique-with-a-repeated-column-before-the-missing-column {
     CREATE TABLE t (a int, UNIQUE (a, a, z));
@@ -363,6 +363,50 @@ test table-primary-key-with-a-repeated-column-before-the-missing-column {
 }
 @sqlstate 42701
 expect error {column "a" appears twice in primary key constraint}
+
+# PostgreSQL checks the key columns before the other parts of the statement.
+test table-unique-with-a-column-named-twice-and-a-missing-foreign-key-table {
+    CREATE TABLE t (a int REFERENCES nope, UNIQUE (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-unique-with-a-column-named-twice-and-a-check-of-a-missing-column {
+    CREATE TABLE t (a int, UNIQUE (a, a), CHECK (zz > 0));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL finds a system column in each table.
+test table-unique-with-a-system-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (ctid, ctid));
+}
+@sqlstate 42701
+expect error {column "ctid" appears twice in unique constraint}
+
+test table-unique-with-a-system-column-before-the-repeated-column {
+    CREATE TABLE t (a int, UNIQUE (a, ctid, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL takes the constraints in the order of the statement. tursopg
+# drops a UNIQUE constraint with the columns of the PRIMARY KEY before it
+# checks the keys, so it does not check the keys of that constraint.
+@compat-gap "syntax:primary-key"
+test table-unique-with-a-column-named-twice-before-a-missing-column-of-a-later-constraint {
+    CREATE TABLE t (a int, UNIQUE (a, a), UNIQUE (z), PRIMARY KEY (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+@sqlstate 42703
+expect @tursopg error {column "z" named in key does not exist}
+
+test table-two-unique-constraints-with-the-same-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (a, a), UNIQUE (z), UNIQUE (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
 
 # PostgreSQL does not check the constraints of a table that it does not create.
 test table-if-not-exists-skips-a-unique-with-a-column-named-twice {
