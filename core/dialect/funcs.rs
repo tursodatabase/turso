@@ -191,6 +191,9 @@ pub struct DialectCall {
 
 /// A sort order for keys that core cannot compare itself, such as numeric.
 /// Core places the NULL keys, and the dialect's comparison function orders the rest.
+// FIXME(pg-opfamily): it compares two keys of one type only, so a timestamp index cannot be
+// searched with a date. A search needs a second function, for the key type and the type of the
+// searched value (`timestamp_cmp_date`). See https://github.com/tursodatabase/turso/issues/14119
 #[derive(Debug)]
 pub struct DialectOrdering {
     pub ty: ast::ValueType,

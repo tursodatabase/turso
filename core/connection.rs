@@ -989,7 +989,7 @@ impl Connection {
                 crate::connection::SubqueryUnnestingMode::Auto,
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
+            fk_pragma: CompiledFlag::new(db.dialect_ref().facts().foreign_keys.enforced_by_default),
             removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
@@ -3084,6 +3084,13 @@ impl Connection {
         self.command_times.read().as_deref().copied()
     }
 
+    /// The start of the transaction of a statement that starts now, which PostgreSQL's `now()`
+    /// reports. In autocommit mode with no command times, each statement is a transaction of
+    /// its own, so each call returns a new time.
+    pub fn transaction_start(&self) -> WallClockInstant {
+        crate::dialect::StatementTimes::new(self.current_time_wall_clock(), self).transaction
+    }
+
     /// The wall clock now.
     pub fn current_time_wall_clock(&self) -> WallClockInstant {
         self.pager.load().io.current_time_wall_clock()
@@ -4398,7 +4405,7 @@ impl Connection {
                     let (backing_table_name, seq_name) = entry;
                     let normalized = crate::util::normalize_ident(self.ident_rules(), &seq_name);
                     let (namespace, sequence_name) = crate::namespace::demangle_name(
-                        self.dialect().supports_namespaces(),
+                        self.dialect().facts().schema.supports_namespaces,
                         &normalized,
                     );
                     let already_present =

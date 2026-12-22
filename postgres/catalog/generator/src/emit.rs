@@ -35,9 +35,10 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     let table_name = Ident::new(&name.to_uppercase(), Span::call_site());
     let field_names: Vec<Ident> = fields.iter().map(Field::ident).collect();
 
-    // The schema owns the names and defaults of stored types. Keep the
+    // The frontend makes the rows of these catalogs that statements store
+    // from the struct, so the struct owns the texts of such a row. Keep the
     // built-in rows static so a lookup does not have to copy their text.
-    let stored = name == "pg_type";
+    let stored = matches!(name.as_str(), "pg_type" | "pg_attribute");
     let generic = stored.then(|| quote! { <S = &'static str> });
     let text = |field: &Field<'_>| stored && matches!(field.kind, crate::column::ColumnKind::Text);
     let field_types = fields.iter().map(|field| {
@@ -88,30 +89,37 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
             .collect();
         code.push_str(&formatted(quote! {
             impl #struct_name<String> {
-                /// Borrow the text of a stored catalog row.
-                pub fn as_ref(&self) -> #struct_name<&str> {
-                    #struct_name { #(#field_names: #borrowed,)* }
-                }
-
                 /// Writes the values of the row in column order, in the form of the
                 /// built-in rows.
                 pub fn write_values(&self, out: &mut dyn RowSink) {
                     #(#writes;)*
                 }
-
-                /// The row whose values in column order are `values`, in the form that
-                /// [`write_values`](Self::write_values) writes. None when a value does
-                /// not fit its column.
-                pub fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
-                    let [#(#field_names),*] = values else {
-                        return None;
-                    };
-                    Some(#struct_name {
-                        #(#field_names: FromStored::from_stored(*#field_names)?,)*
-                    })
-                }
             }
         }));
+        // The frontend keeps the stored rows of `pg_type` and reads them
+        // back. It only writes those of the other catalogs.
+        if name == "pg_type" {
+            code.push_str(&formatted(quote! {
+                impl #struct_name<String> {
+                    /// Borrow the text of a stored catalog row.
+                    pub fn as_ref(&self) -> #struct_name<&str> {
+                        #struct_name { #(#field_names: #borrowed,)* }
+                    }
+
+                    /// The row whose values in column order are `values`, in the form that
+                    /// [`write_values`](Self::write_values) writes. None when a value does
+                    /// not fit its column.
+                    pub fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+                        let [#(#field_names),*] = values else {
+                            return None;
+                        };
+                        Some(#struct_name {
+                            #(#field_names: FromStored::from_stored(*#field_names)?,)*
+                        })
+                    }
+                }
+            }));
+        }
     }
 
     let mut rows = Vec::with_capacity(table.rows.len());

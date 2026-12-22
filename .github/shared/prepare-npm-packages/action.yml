@@ -1,0 +1,40 @@
+name: "Prepare npm packages"
+description: "Collects the built bindings and compiles the TypeScript, so that npm can pack or publish the packages"
+
+# A pull request packs the packages and a release publishes them. Both use
+# these steps, so a mistake here fails the pull request.
+runs:
+  using: "composite"
+  steps:
+    - name: Setup node
+      uses: actions/setup-node@v5
+      with:
+        node-version: 24
+    - name: Update npm
+      run: npm install -g npm@11
+      shell: bash
+      working-directory: bindings/javascript
+    - name: Download all DB artifacts
+      uses: actions/download-artifact@v4
+      with:
+        path: bindings/javascript
+        merge-multiple: true
+        pattern: 'db*'
+    - name: Download all sync artifacts
+      uses: actions/download-artifact@v4
+      with:
+        path: bindings/javascript
+        merge-multiple: true
+        pattern: 'sync*'
+    - name: List packages
+      run: ls -R .
+      shell: bash
+      working-directory: bindings/javascript
+    - name: Install dependencies
+      run: yarn install
+      shell: bash
+      working-directory: bindings/javascript
+    - name: Install dependencies
+      run: yarn tsc-build
+      shell: bash
+      working-directory: bindings/javascript

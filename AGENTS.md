@@ -44,15 +44,19 @@ A release build takes several times longer than a debug build and doubles the si
   `docs/sql-reference/` in the same commit.
 - `bindings/rust` and `serverless/rust` have the same public API. When you change the API
   of one, make the same change to the other in the same commit.
-- When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
-  method to the `Dialect` trait in `core/dialect/`. A method that accepts or refuses a
-  statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
-  `bool`. Methods of `Dialect`, `DialectChecks`, `DialectTyper` and `StatementTyper` have no default
-  implementations and no fallbacks: declare a new method without a body, and implement
-  it explicitly in every dialect, so that each dialect decides it. A test dialect writes
-  the methods where it differs, and forwards the others with `#[turso_macros::delegate]`.
-  `scripts/lint/run.sh` refuses a default in these traits. It cannot see a check that
-  is written as a `bool` method of `Dialect`.
+- When behavior differs between the SQLite frontend and the PostgreSQL frontend, let the
+  dialect decide it in `core/dialect/`:
+  - An answer that is always the same for one dialect is a field of `DialectFacts`.
+  - A check that accepts or refuses a statement is a method of `DialectChecks`. It returns
+    `Result<()>`, not a `bool`.
+  - An answer that needs arguments is a method of `Dialect`.
+
+  Each dialect decides each field and method explicitly. There are no defaults and no
+  fallbacks, and `scripts/lint/run.sh` refuses them: declare a method of `Dialect`,
+  `DialectChecks`, `DialectTyper` or `StatementTyper` without a body, and list every field
+  of `DialectFacts` with no `..`. A test dialect writes only what differs: it takes the
+  other fields from `..SQLITE_FACTS`, and forwards the other methods with
+  `#[turso_macros::delegate]`. The lint cannot see a check that is written as a `bool`.
 - A read-only open of a database is not relevant for the PostgreSQL frontend at this
   time. Do not add code or tests for a case that only a read-only open shows, and do not
   report such a case as a problem in reviews.

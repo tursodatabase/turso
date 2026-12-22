@@ -166,9 +166,9 @@ expect {
 }
 
 # float8 = float4 is an operator between two types whose stored values the
-# engine does not order as their family does.
+# engine does not order as their family does, so the probe calls float84eq on
+# each value of the subquery.
 @setup floats
-@compat-gap "syntax:in-subquery"
 test float8-in-a-subquery-of-float4 {
     SELECT id FROM fa WHERE f IN (SELECT f::float4 FROM fb) ORDER BY id;
 }
@@ -177,10 +177,6 @@ expect {
     2
     4
     5
-}
-@sqlstate 0A000
-expect @tursopg error {
-    IN \(subquery\) on values that the engine cannot compare as the dialect does
 }
 
 setup intervals {
@@ -238,16 +234,12 @@ expect {
 }
 
 # The comparison has the collation C, and the stored values of the subquery
-# have the default collation.
+# have the default collation, so the probe calls texteq with the collation C on
+# each value of the subquery.
 @setup texts
-@compat-gap "syntax:in-subquery"
 test text-in-a-subquery-of-another-collation {
     SELECT id FROM ta WHERE c IN (SELECT d FROM tb) ORDER BY id;
 }
 expect {
     4
-}
-@sqlstate 0A000
-expect @tursopg error {
-    IN \(subquery\) on values that the engine cannot compare as the dialect does
 }

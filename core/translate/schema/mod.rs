@@ -680,9 +680,9 @@ fn validate(
             body,
             0,
             TableDefinitionOptions {
-                supports_namespaces: resolver.dialect.supports_namespaces(),
+                supports_namespaces: resolver.dialect.facts().schema.supports_namespaces,
                 rules: resolver.schema().ident_rules(),
-                fk_column_count_check: resolver.dialect.foreign_key_column_count_check(),
+                fk_column_count_check: resolver.dialect.facts().foreign_keys.column_count_check,
                 source: binder.table_definition_source(),
             },
             crate::schema::ColumnTyping {
@@ -1183,13 +1183,16 @@ fn derive_ctas_schema(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<(CtasInfo, Vec<ColumnDefinition>)> {
-    let plan = prepare_select_plan(
-        select,
-        resolver,
-        program,
-        QueryDestination::ResultRows,
-        connection,
-    )?;
+    // CREATE TABLE AS runs the query and stores only its rows, so the query reads the clock.
+    let plan = resolver.typing.with_clock(Some(connection), || {
+        prepare_select_plan(
+            select,
+            resolver,
+            program,
+            QueryDestination::ResultRows,
+            connection,
+        )
+    })?;
 
     // For compound selects, use the leftmost select's columns for naming (matching SQLite).
     // The planner guarantees `left` is always non-empty in a CompoundSelect.
@@ -1397,7 +1400,7 @@ fn emit_ctas_insert(
         body,
         0,
         TableDefinitionOptions {
-            supports_namespaces: resolver.catalog.dialect.supports_namespaces(),
+            supports_namespaces: resolver.facts().schema.supports_namespaces,
             rules: resolver.schema().ident_rules(),
             // CREATE TABLE AS has no foreign keys.
             fk_column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
@@ -1702,9 +1705,9 @@ pub(super) fn translate_create_table(
         &body,
         0,
         TableDefinitionOptions {
-            supports_namespaces: resolver.catalog.dialect.supports_namespaces(),
+            supports_namespaces: resolver.facts().schema.supports_namespaces,
             rules: resolver.schema().ident_rules(),
-            fk_column_count_check: resolver.catalog.dialect.foreign_key_column_count_check(),
+            fk_column_count_check: resolver.facts().foreign_keys.column_count_check,
             source: resolver.table_definition_source(),
         },
         crate::schema::ColumnTyping {
@@ -1894,7 +1897,7 @@ pub(super) fn table_name_is_taken(
 ) -> Result<bool> {
     if !connection.is_mvcc_bootstrap_connection()
         && is_reserved_object_name(
-            connection.dialect().supports_namespaces(),
+            connection.dialect().facts().schema.supports_namespaces,
             normalized_tbl_name,
         )
         && !connection.is_nested_stmt()
@@ -1947,7 +1950,7 @@ pub(super) fn translate_create_schema(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.supports_namespaces() {
+    if !resolver.facts().schema.supports_namespaces {
         bail_parse_error!("CREATE SCHEMA is not supported");
     }
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
@@ -1993,7 +1996,7 @@ pub(super) fn translate_drop_schema(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.supports_namespaces() {
+    if !resolver.facts().schema.supports_namespaces {
         bail_parse_error!("DROP SCHEMA is not supported");
     }
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
@@ -2951,32 +2954,25 @@ pub(super) fn emit_schema_cookie(resolver: &Resolver, program: &mut ProgramBuild
     });
 }
 
-/// Whether a relation of `namespace` already has `name`, in a dialect whose
-/// relation names are unique per schema across kinds. Ok(true) when
-/// `if_not_exists` makes the statement skip; an error when the name is
-/// taken and the statement has no IF NOT EXISTS; Ok(false) when the name
-/// is free, or the dialect keeps its own, kind-specific rules.
+/// Whether CREATE ... IF NOT EXISTS must do nothing because a relation of `namespace` already
+/// has `name`. Without `if_not_exists`, a taken name is an error. A dialect can accept a taken
+/// name ([crate::dialect::DialectChecks::check_taken_relation_name]), and then this is false.
 pub(super) fn relation_name_is_taken(
     resolver: &Resolver,
     namespace: NamespaceRef,
     name: &str,
     if_not_exists: bool,
 ) -> Result<bool> {
-    if !resolver
-        .catalog
-        .dialect
-        .relation_names_unique_across_kinds()
-    {
-        return Ok(false);
-    }
     let taken = resolver.with_schema(namespace.database_id, |schema| {
         schema.relation_kind(namespace.id, name).is_some()
     });
     if !taken {
         return Ok(false);
     }
-    if if_not_exists {
-        return Ok(true);
+    let checks = resolver.catalog.dialect.checks();
+    match checks.check_taken_relation_name(name) {
+        Ok(()) => Ok(false),
+        Err(LimboError::DuplicateTable(_)) if if_not_exists => Ok(true),
+        Err(error) => Err(error),
     }
-    bail_error!(DuplicateTable, "relation \"{name}\" already exists")
 }

@@ -459,6 +459,11 @@ impl<'a> Resolver<'a> {
         self.catalog.schema()
     }
 
+    /// The constant answers of the statement's dialect.
+    pub(crate) fn facts(&self) -> &crate::dialect::DialectFacts {
+        self.catalog.dialect.facts()
+    }
+
     #[cfg(feature = "simulator")]
     pub(super) fn set_subquery_unnesting_mode(&mut self, mode: crate::SubqueryUnnestingMode) {
         self.subquery_unnesting_mode = mode;
@@ -689,14 +694,24 @@ impl<'a> Resolver<'a> {
     /// the same way `fork_for_trigger_body` does for triggers: a persistent
     /// view's unqualified table names resolve within the database the view
     /// lives in, never through a TEMP table that happens to share a source
-    /// table's name, matching SQLite's view schema fixer.
+    /// table's name, matching SQLite's view schema fixer. The body is a stored
+    /// definition, so the typer has no clock.
     pub(crate) fn with_view_scope<T>(
         &self,
         namespace: NamespaceRef,
         view_name: String,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.catalog.with_view_scope(namespace, view_name, f)
+        self.typing.with_clock(None, || {
+            self.catalog.with_view_scope(namespace, view_name, f)
+        })
+    }
+
+    /// Runs `f`, which compiles a stored expression inside a statement that uses it. Example: a
+    /// policy of a table that a SELECT reads. The lookups need no USAGE and the typer has no clock.
+    pub(super) fn in_stored_expression<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.typing
+            .with_clock(None, || self.catalog.without_usage_checks(f))
     }
 
     pub(super) fn resolve_function(
@@ -1983,7 +1998,7 @@ pub(super) fn init_limit(
         return Ok(());
     };
 
-    match t_ctx.resolver.catalog.dialect.limit_offset_evaluation() {
+    match t_ctx.resolver.facts().queries.limit_offset_evaluation {
         LimitOffsetEvaluation::ByDialect => {
             if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
                 let counters = emit_typed_counters(
@@ -2538,7 +2553,7 @@ fn emit_check_constraint_bytecode(
                 );
                 // Only an error that shows its values reads the names.
                 if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
-                    if resolver.catalog.dialect.constraint_errors_show_values() {
+                    if resolver.facts().writes.constraint_errors_show_values {
                         let row_names: Vec<&str> =
                             column_mappings.iter().map(|(name, _)| *name).collect();
                         emit_typed_constraint_values_output(

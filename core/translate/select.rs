@@ -350,7 +350,7 @@ pub(super) fn bind_select_arms(
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
     let cte_scope = with
-        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, binder))
+        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, resolver, binder))
         .transpose()?;
     let scope = BindScope {
         parent: start.parent,
@@ -904,8 +904,11 @@ fn bind_select_clauses(
         // an aggregate in WHERE, ON and HAVING. One in WHERE or ON is an error
         // too, but a later one.
         let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
-        let having_makes_query_grouped =
-            has_having && resolver.catalog.dialect.having_makes_query_grouped();
+        let having_makes_query_grouped = has_having
+            && resolver
+                .facts()
+                .queries
+                .having_or_sort_aggregate_makes_query_grouped;
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !query.aggregates.borrow().is_empty()
             || having_makes_query_grouped;
@@ -2542,7 +2545,7 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
-    let first_arm_name = match resolver.catalog.dialect.compound_order_by_terms() {
+    let first_arm_name = match resolver.facts().queries.compound_order_by_terms {
         crate::dialect::CompoundOrderByTerms::AnyArm => false,
         crate::dialect::CompoundOrderByTerms::FirstArmName => true,
     };

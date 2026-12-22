@@ -1305,12 +1305,23 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         "catalog-test"
     }
 
-    fn catalog(&self) -> &dyn turso_core::Catalog {
-        &self.catalog
+    fn facts(&self) -> &DialectFacts {
+        const WITH_NAMESPACES: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                supports_namespaces: true,
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        if self.namespaces {
+            &WITH_NAMESPACES
+        } else {
+            &SQLITE_FACTS
+        }
     }
 
-    fn supports_namespaces(&self) -> bool {
-        self.namespaces
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &self.catalog
     }
 }
 
@@ -1652,8 +1663,15 @@ impl Dialect for DialectThatKeepsNan {
         "nan-test"
     }
 
-    fn nan_is_a_value(&self) -> bool {
-        true
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            values: ValueFacts {
+                nan_is_a_value: true,
+                ..SQLITE_FACTS.values
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 }
 
@@ -2786,13 +2804,43 @@ mod typing {
             "typing-test"
         }
 
-        // The typer's function checks each count (NodeOp::LimitOffsetCheck).
-        fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
-            turso_core::dialect::LimitOffsetEvaluation::ByDialect
-        }
-
-        fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
-            turso_core::dialect::CompoundOrderByTerms::FirstArmName
+        fn facts(&self) -> &DialectFacts {
+            const FACTS: DialectFacts = DialectFacts {
+                names: NameFacts {
+                    plain_with_query_sees_itself_and_later_queries: false,
+                    binding_stops_at_first_error: true,
+                    ..SQLITE_FACTS.names
+                },
+                queries: QueryFacts {
+                    compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
+                    // The typer's function checks each count (NodeOp::LimitOffsetCheck).
+                    limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+                    ..SQLITE_FACTS.queries
+                },
+                values: ValueFacts {
+                    // The dialect's float type has NaN.
+                    nan_is_a_value: true,
+                    ..SQLITE_FACTS.values
+                },
+                schema: SchemaFacts {
+                    // The typer converts a DEFAULT to the type of its column.
+                    binds_names_at_create: true,
+                    ..SQLITE_FACTS.schema
+                },
+                ..SQLITE_FACTS
+            };
+            const WITHOUT_GENERATED_KEYS: DialectFacts = DialectFacts {
+                writes: WriteFacts {
+                    generates_integer_primary_keys: false,
+                    ..FACTS.writes
+                },
+                ..FACTS
+            };
+            if self.generates_no_keys {
+                &WITHOUT_GENERATED_KEYS
+            } else {
+                &FACTS
+            }
         }
 
         fn typer<'a>(
@@ -2800,24 +2848,6 @@ mod typing {
             _schema: Option<&'a turso_core::schema::Schema>,
         ) -> Option<&'a dyn DialectTyper> {
             Some(&self.typer)
-        }
-
-        fn binding_stops_at_first_error(&self) -> bool {
-            true
-        }
-
-        // The dialect's float type has NaN.
-        fn nan_is_a_value(&self) -> bool {
-            true
-        }
-
-        // The typer converts a DEFAULT to the type of its column.
-        fn binds_names_at_create(&self) -> bool {
-            true
-        }
-
-        fn generates_integer_primary_keys(&self) -> bool {
-            !self.generates_no_keys
         }
 
         // The test typer gives no call a schema.
@@ -2899,11 +2929,12 @@ mod typing {
     }
 
     impl DialectTyper for MockTyper {
-        // The mock types no name with a namespace, so it reads no role.
+        // The mock reads no role and no clock: it types no `s.f()` and no `'now'::date`.
         fn statement_typer(
             &self,
             search_order: &[turso_core::NamespaceRef],
             _usage_role: &turso_core::UsageRole,
+            _clock: &turso_core::dialect::StatementClock,
         ) -> Box<dyn StatementTyper> {
             *self.search_order.lock().unwrap() = search_order.to_vec();
             Box::new(MockStatement {
@@ -3923,6 +3954,7 @@ mod typing {
                             cursor_id,
                             affinity_str,
                             tests: _tests,
+                            scan,
                         },
                 } => {
                     let [column] = context.subquery_columns(subquery_id)[..] else {
@@ -3939,6 +3971,7 @@ mod typing {
                     };
                     let Typed::Op {
                         operator,
+                        function,
                         mut args,
                         input_collation,
                         ..
@@ -3957,9 +3990,11 @@ mod typing {
                             affinity_str,
                             tests: vec![ast::InSubqueryColumnTest {
                                 operator,
+                                function,
                                 input_collation,
                                 value,
                             }],
+                            scan,
                         },
                     };
                 }
@@ -6524,6 +6559,23 @@ fn typer_runs_insert_update_and_delete() {
     check("SELECT a FROM d", &["13", "33", "NULL"]);
 }
 
+/// ADD COLUMN writes the converted DEFAULT of a typed column into each existing row, also a
+/// DEFAULT that SQLite accepts only for an empty table.
+#[test]
+fn typer_converts_the_default_of_add_column_for_existing_rows() {
+    let (_dialect, _db, conn) = typed_table_db("typer_converts_the_default_of_add_column.db");
+    conn.execute("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 8")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN d INTEGER DEFAULT (2 % 3)")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (4)").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, c, d FROM t"),
+        ["1|'#8'|23", "2|'#8'|23", "3|'#8'|23", "4|'#8'|23"]
+    );
+    typed_error(&conn, "ALTER TABLE t ADD COLUMN e INTEGER NOT NULL");
+}
+
 /// RETURNING uses the dialect's functions, on the row that was written or deleted.
 #[test]
 fn typer_runs_returning() {
@@ -6700,9 +6752,9 @@ fn typer_tests_the_count_of_limit_and_offset() {
     assert_eq!((dialect.calls("LIMIT"), dialect.calls("OFFSET")), (1, 1));
 }
 
-/// `x IN (subquery)` uses the typer's `=`. It runs only when an index search can run that
-/// operator in both directions, so INTEGER against BIGINT is refused. Two types with no `=`
-/// get the dialect's error.
+/// `x IN (subquery)` uses the typer's `=`. When no index search can run that operator in both
+/// directions, as for INTEGER against BIGINT, the probe calls it on each stored value. Two types
+/// with no `=` get the dialect's error.
 #[test]
 fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_in_subquery.db");
@@ -6730,11 +6782,11 @@ fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
     // SQLite's order is stated only for a BIGINT key and an INTEGER value, but the optimizer
     // could search an index on `a` with each stored BIGINT.
     conn.execute("CREATE TABLE big (b BIGINT)").unwrap();
-    let message = "IN (subquery) on values that the engine cannot compare as the dialect does";
-    assert_not_supported(
-        &conn,
-        "SELECT a FROM t WHERE a IN (SELECT b FROM big)",
-        message,
+    conn.execute("INSERT INTO big VALUES (2), (NULL)").unwrap();
+    check("SELECT a FROM t WHERE a IN (SELECT b FROM big)", &["2"]);
+    check(
+        "SELECT a, a NOT IN (SELECT b FROM big) FROM t",
+        &["1|NULL", "2|0", "3|NULL"],
     );
     match conn
         .prepare("SELECT a FROM t WHERE CAST(b AS VARCHAR) IN (SELECT a FROM u)")
@@ -7398,6 +7450,60 @@ fn typer_runs_recursive_ctes() {
             "ORDER BY in a recursive query is not implemented",
         );
     }
+}
+
+/// Without RECURSIVE, a WITH query sees only earlier queries. Its own name and later
+/// names mean tables, or queries of an outer WITH.
+#[test]
+fn plain_with_query_sees_only_the_queries_before_it() {
+    let (_dialect, _db, conn) = typed_db("plain_with_query_sees_only_the_queries_before_it.db");
+    conn.execute("CREATE TABLE x (n INTEGER)").unwrap();
+    conn.execute("INSERT INTO x VALUES (10), (20)").unwrap();
+    conn.execute("CREATE TABLE b (v INTEGER)").unwrap();
+    conn.execute("INSERT INTO b VALUES (7)").unwrap();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The query reads the table with its own name.
+    check(
+        "WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x",
+        &["11", "21"],
+    );
+    // `a` reads the table `b`. The outer SELECT reads the query `b`.
+    check(
+        "WITH a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT a.v, b.v FROM a, b",
+        &["7|1"],
+    );
+    // No table has the name.
+    for sql in [
+        "WITH y(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM y WHERE n < 3) SELECT n FROM y",
+        "WITH a AS (SELECT v FROM c), c AS (SELECT 1 AS v) SELECT v FROM a",
+    ] {
+        let error = conn.prepare(sql).err().map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("no such table")),
+            "{sql}: {error:?}"
+        );
+    }
+    // With RECURSIVE each query sees all queries.
+    check(
+        "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT n FROM x",
+        &["1", "2", "3"],
+    );
+    check(
+        "WITH RECURSIVE a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT v FROM a",
+        &["1"],
+    );
+    // A later name is an outer WITH query before it is a table.
+    check(
+        "WITH b AS (SELECT 5 AS v) SELECT av, bv FROM (WITH a AS (SELECT v FROM b), b AS (SELECT 6 AS v) SELECT a.v AS av, b.v AS bv FROM a, b) s",
+        &["5|6"],
+    );
+    // The inner `x` reads the outer `x`.
+    check(
+        "WITH x AS (SELECT 1 AS n) SELECT n FROM (WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x) s",
+        &["2"],
+    );
 }
 
 /// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
@@ -9142,8 +9248,15 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        &["st"]
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                state_tables: &["st"],
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 
     fn apply_schema_state_rows(

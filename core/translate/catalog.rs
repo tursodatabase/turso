@@ -126,11 +126,14 @@ impl<'a> CatalogContext<'a> {
     /// qualifier is not looked up in a namespace without it, so the search
     /// order leaves those out, and a name qualified with one fails with
     /// `permission denied` (see [`CatalogContext::check_namespace_usage`]).
+    /// The catalog gets a new usage role, which its earlier forks and the
+    /// typer do not share. Thus call it before the first fork, and start the
+    /// typer again after it.
     pub(super) fn require_usage_for(&mut self, role: RoleId) {
         let (schema, dialect) = (self.schema, self.dialect.clone());
         self.search_order
             .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
-        self.usage_role.set_statement_role(role);
+        self.usage_role = UsageRole::of_statement(role);
     }
 
     /// The search path: where the statement looks up an unqualified name, in order.

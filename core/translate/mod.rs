@@ -169,6 +169,7 @@ pub fn translate(
 
     // Everything is typed now, so each parameter has the type of its first use.
     resolver.typing.finish_statement(&mut program.parameters)?;
+    program.statement_times_at_compile = resolver.typing.clock_times();
 
     let required_permissions = resolver.required_permissions.take();
     if !matches!(query_mode, QueryMode::Normal) {
@@ -381,13 +382,26 @@ fn analyze_top_level<'a>(
     let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
     let mut next_cte = 0;
     let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
-    let stmt = analyze_statement(
-        Box::new(stmt),
-        &resolver,
-        &mut binder,
-        connection,
-        &BindScope::default(),
-    )?;
+    // Only a statement that runs its own text reads the clock. Example: `SELECT 'today'::date`.
+    // `CREATE TABLE t (d date DEFAULT 'today')` stores the text, and each INSERT would read
+    // another day.
+    let clock = matches!(
+        stmt,
+        ast::Stmt::Select(_)
+            | ast::Stmt::Insert { .. }
+            | ast::Stmt::Update(_)
+            | ast::Stmt::Delete { .. }
+    )
+    .then_some(connection);
+    let stmt = resolver.typing.with_clock(clock, || {
+        analyze_statement(
+            Box::new(stmt),
+            &resolver,
+            &mut binder,
+            connection,
+            &BindScope::default(),
+        )
+    })?;
 
     Ok(AnalyzedStatement {
         stmt,
@@ -645,7 +659,7 @@ fn analyze_statement(
         return bind_statement(stmt, resolver, binder, connection, root).map(Statement::Query);
     }
     let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
-    if resolver.catalog.dialect.binds_names_at_create() {
+    if resolver.facts().schema.binds_names_at_create {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
         }

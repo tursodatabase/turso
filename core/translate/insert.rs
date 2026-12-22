@@ -182,7 +182,7 @@ pub(super) struct InsertEmitCtx<'a> {
     pub(super) returning_buffer: Option<ReturningBufferCtx>,
     /// Ephemeral table of the rowids this statement inserted or updated, used
     /// when a DO UPDATE must fail on such a row (see
-    /// [crate::Dialect::upsert_rejects_row_written_by_same_statement]).
+    /// [crate::dialect::WriteFacts::upsert_rejects_row_written_by_same_statement]).
     pub(super) written_rowids_cursor_id: Option<usize>,
 }
 
@@ -258,7 +258,7 @@ pub(super) fn bind_insert_statement(
     // A WITH clause of the source puts its CTEs on top of them, as SQLite's
     // sqlite3WithPush does, so a CTE of the source can hide one of the INSERT.
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -717,9 +717,9 @@ pub(super) fn compile_insert(
     }
 
     if resolver
-        .catalog
-        .dialect
-        .upsert_rejects_row_written_by_same_statement()
+        .facts()
+        .writes
+        .upsert_rejects_row_written_by_same_statement
         && upsert_actions
             .iter()
             .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
@@ -902,7 +902,7 @@ pub(super) fn compile_insert(
     let maybe_type_check_table = ctx.table.is_strict.then(|| Arc::clone(ctx.table));
     let types_checked_first = insertion.has_generated_columns()
         || has_before_triggers
-        || resolver.catalog.dialect.converts_values_before_not_null();
+        || resolver.facts().writes.converts_values_before_not_null;
     if !types_checked_first {
         emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
             !column.is_generated()
@@ -2073,11 +2073,12 @@ fn emit_notnulls(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let all_regs: smallvec::SmallVec<[usize; 2]> = insertion
-                .row_registers()
-                .filter(|(column, _)| !column.is_virtual_generated())
-                .map(|(_, reg)| reg)
-                .collect();
+            let all_regs = ConstraintInfo::violation_regs(
+                insertion
+                    .row_registers()
+                    .filter(|(column, _)| !column.is_virtual_generated())
+                    .map(|(_, reg)| reg),
+            );
             let mut constraint_info = ConstraintInfo {
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
@@ -2093,7 +2094,7 @@ fn emit_notnulls(
             // HaltIfNull runs for every row, so skip the output functions unless the value
             // is NULL. Output functions need the converted row.
             let value_not_null = program.allocate_label();
-            if row_is_encoded && resolver.catalog.dialect.constraint_errors_show_values() {
+            if row_is_encoded && resolver.facts().writes.constraint_errors_show_values {
                 program.emit_insn(Insn::NotNull {
                     reg: check_reg,
                     target_pc: value_not_null,
@@ -3060,7 +3061,7 @@ impl BoundRowid {
             return value_index.map_or(Self::Generated, Self::Explicit);
         };
         let generate_if_null = table.virtual_table().is_some()
-            || resolver.catalog.dialect.generates_integer_primary_keys();
+            || resolver.facts().writes.generates_integer_primary_keys;
         if value_index.is_none() && generate_if_null {
             return Self::Generated;
         }

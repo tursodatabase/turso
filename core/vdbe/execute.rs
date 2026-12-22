@@ -3368,7 +3368,7 @@ fn build_constraint_violation_error(
             violation.values = info
                 .violation_regs
                 .iter()
-                .map(|&reg| state.registers[reg].get_value().clone())
+                .map(|&reg| state.registers[reg as usize].get_value().clone())
                 .collect();
             violation.row_values = info.row_values;
         }
@@ -5790,7 +5790,7 @@ pub(super) fn op_real(
     let value = Double::non_nan(*value).unwrap_or_else(|| {
         // Only a dialect whose floats have NaN can have a NaN constant.
         turso_assert!(
-            connection.dialect_ref().nan_is_a_value(),
+            connection.dialect_ref().facts().values.nan_is_a_value,
             "f64 passed to op_real should be a valid Double"
         );
         Double::new(*value)
@@ -10303,7 +10303,8 @@ pub(super) fn op_function(
                     };
                     let rename_to =
                         normalize_ident(connection.ident_rules(), original_rename_to.as_str());
-                    let supports_namespaces = connection.dialect().supports_namespaces();
+                    let supports_namespaces =
+                        connection.dialect().facts().schema.supports_namespaces;
                     let row_namespace =
                         crate::namespace::demangle_name(supports_namespaces, &name).0;
 
@@ -17327,7 +17328,7 @@ pub(super) fn op_alter_column(
                     btree.replace_column_foreign_keys(
                         &new_name,
                         &definition.constraints,
-                        conn.dialect().supports_namespaces(),
+                        conn.dialect().facts().schema.supports_namespaces,
                     )?;
                 }
 
@@ -17633,13 +17634,16 @@ pub(super) fn op_dialect_array_open(
     let elements = array
         .ops
         .elements(&context, state.registers[*array_reg].get_value())?;
-    state.dialect_array_loops.insert(
-        *loop_reg,
-        DialectArrayLoop {
-            elements: elements.into_iter(),
-            kept: Vec::new(),
-        },
-    );
+    state
+        .dialect_array_loops
+        .get_or_insert_with(Box::default)
+        .insert(
+            *loop_reg,
+            DialectArrayLoop {
+                elements: elements.into_iter(),
+                kept: Vec::new(),
+            },
+        );
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -17661,7 +17665,8 @@ pub(super) fn op_dialect_array_next(
     );
     let array_loop = state
         .dialect_array_loops
-        .get_mut(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.get_mut(loop_reg))
         .expect("DialectArrayOpen starts the loop");
     match array_loop.elements.next() {
         Some(element) => {
@@ -17690,7 +17695,8 @@ pub(super) fn op_dialect_array_push(
     let value = state.registers[*value_reg].get_value().clone();
     state
         .dialect_array_loops
-        .get_mut(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.get_mut(loop_reg))
         .expect("DialectArrayOpen starts the loop")
         .kept
         .push(value);
@@ -17716,7 +17722,8 @@ pub(super) fn op_dialect_array_close(
     );
     let array_loop = state
         .dialect_array_loops
-        .remove(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.remove(loop_reg))
         .expect("DialectArrayOpen starts the loop");
     let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {

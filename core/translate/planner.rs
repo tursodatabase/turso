@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Valid ways to refer to the rowid of a btree table.
-pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
+pub(crate) const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
 /// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
 /// an equivalent call is there, as SQLite's analyzeAggregate adds it to the
@@ -686,9 +686,9 @@ pub(super) fn bind_join_conditions(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
-        .catalog
-        .dialect
-        .join_condition_reads_only_tables_since_comma();
+        .facts()
+        .names
+        .join_condition_reads_only_tables_since_comma;
     let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
         table
             .join_info
@@ -1220,31 +1220,14 @@ pub(super) fn append_vtab_predicates_to_where_clause(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let reads_only_earlier_tables = resolver
-        .catalog
-        .dialect
-        .table_function_arguments_read_only_earlier_tables();
     for mut expr in vtab_predicates.drain(..) {
         let table_function = vtab_predicate_table_id(&expr)
             .expect("a table-function argument must constrain its hidden column");
-        let hidden_tables = if reads_only_earlier_tables {
-            tables_from(table_references, table_function)
-        } else {
-            Vec::new()
-        };
         let argument_scope = BindScope {
             completion: crate::translate::expr::FinishMode::Place(
                 crate::dialect::ExprClauseKind::FromFunction,
             ),
-            ..if reads_only_earlier_tables {
-                BindScope {
-                    aliases: &[],
-                    hidden_tables: &hidden_tables,
-                    ..*scope
-                }
-            } else {
-                *scope
-            }
+            ..*scope
         };
         bind_names_and_subqueries(
             &mut expr,
@@ -1274,16 +1257,6 @@ pub(super) fn append_vtab_predicates_to_where_clause(
         });
     }
     Ok(())
-}
-
-/// The table `first` and every table listed after it.
-fn tables_from(table_references: &TableReferences, first: TableInternalId) -> Vec<TableInternalId> {
-    table_references
-        .joined_tables()
-        .iter()
-        .skip_while(|table| table.internal_id != first)
-        .map(|table| table.internal_id)
-        .collect()
 }
 
 /// Get the source table from `hidden_column = +(argument)`.
@@ -1377,7 +1350,9 @@ where
 /// Whether `name` reads the rowid of a table that has no column with that name.
 pub(super) fn names_row_id(dialect: &dyn crate::Dialect, name: &str) -> bool {
     dialect
-        .row_id_names()
+        .facts()
+        .names
+        .row_id_names
         .iter()
         .any(|row_id_name| row_id_name.eq_ignore_ascii_case(name))
 }

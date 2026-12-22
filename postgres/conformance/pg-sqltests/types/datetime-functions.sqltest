@@ -794,15 +794,12 @@ test operator-reads-a-literal-on-the-left {
 @sqlstate 22007
 expect error {}
 
-@compat-gap "type:clock-constant"
 test operator-leaves-now-to-the-engine {
     SELECT 'now'::timestamptz - 'now' < interval '1 minute';
 }
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "function:percentile_disc"
 test percentile-disc-timestamptz {

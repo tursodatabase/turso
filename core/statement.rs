@@ -345,6 +345,12 @@ impl Statement {
         })
     }
 
+    /// When the statement and its transaction started, read while this statement was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub fn statement_times_at_compile(&self) -> Option<crate::dialect::StatementTimes> {
+        self.program.statement_times_at_compile
+    }
+
     /// Mark this statement as the parked backing statement of an incremental
     /// blob handle. Must be called before the first `step()` so the blob
     /// accounting stays in lockstep with the root-statement count.
@@ -980,9 +986,10 @@ impl Statement {
         self.state.current_time = Some(now);
     }
 
-    /// Makes a trigger or foreign key action see the statement and
-    /// transaction times of the statement that runs it.
-    pub(crate) fn set_statement_times(&mut self, times: crate::dialect::StatementTimes) {
+    /// Makes the next run see these statement and transaction times. A
+    /// trigger or foreign key action gets the times of the statement that
+    /// runs it.
+    pub fn set_statement_times(&mut self, times: crate::dialect::StatementTimes) {
         self.state.statement_times = Some(times);
     }
 
@@ -1253,6 +1260,28 @@ impl Statement {
             )?
         };
 
+        // FIXME(pg-plancache): PostgreSQL keeps the value of `'now'::timestamptz` in a prepared
+        // statement, and computes it again only when a change of the schema or of the search
+        // path touches the statement. Core prepares the statement again after any change, so it
+        // cannot tell whether the value must change, and refuses a new value. A run at the times
+        // of the old value is one transaction with the prepare, so no earlier run saw the old
+        // value, and the run takes the new times.
+        if let (Some(old), Some(new)) = (
+            self.program.statement_times_at_compile,
+            new_program.statement_times_at_compile,
+        ) {
+            let runs_at_old_times = self
+                .state
+                .statement_times
+                .is_some_and(|run| run.transaction == old.transaction);
+            if !runs_at_old_times && old.transaction != new.transaction {
+                return Err(LimboError::NotSupported(
+                    "a prepared statement whose constant depends on the time of the transaction, such as 'now', cannot be prepared again in a later transaction"
+                        .to_string(),
+                ));
+            }
+        }
+
         // Values bound before stay bound, in the stored form of the old parameter types.
         // FIXME(pg-plancache): PostgreSQL replans with the parameter types fixed. Core
         // types the statement again, so a parameter can get another type.
@@ -1287,6 +1316,8 @@ impl Statement {
         self.reprepare_count = self.reprepare_count.wrapping_add(1);
         // Load the parameters back into the state
         self.state.parameters = parameters;
+        // The run and the constants of the new program have the same transaction start.
+        self.state.statement_times = self.program.statement_times_at_compile;
         Ok(())
     }
 
