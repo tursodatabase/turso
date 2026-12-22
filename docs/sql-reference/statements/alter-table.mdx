@@ -76,8 +76,11 @@ Renaming a column updates all references to the column in:
 - Indexes that reference the column (including expression indexes)
 - The `weights` option of FTS indexes
 - Triggers that reference the column
+- Views that reference the column
 - CHECK constraints that reference the column
 - Foreign key constraint definitions
+
+A view can also read the column through another view or a subquery. A column of that view or subquery that has the name of the renamed column takes the new name, and the references to it change too. A column that an alias or a column list names keeps its name, as in SQLite. SQLite does not change a view that reads the column through another view, and refuses the rename.
 
 ### Restrictions
 

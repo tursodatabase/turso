@@ -2,7 +2,9 @@ use crate::alloc::TursoIteratorExt;
 use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
-use crate::schema::view::{extract_view_columns, ViewColumnSchema};
+use crate::schema::view::{
+    extract_view_columns, takes_renamed_column_name, ViewColumnSchema, ViewTable,
+};
 use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::util::normalize_ident;
 use crate::{
@@ -116,20 +118,36 @@ mod rename_column_view {
     struct ViewSourceInfo {
         qualifiers: Vec<String>,
         columns_before: HashSet<String>,
+        /// Whether `columns_before` has all the columns of the item. The
+        /// rename does not know the columns of a table-valued function, or
+        /// of a table that the schema does not have.
+        columns_known: bool,
         rename_map: HashMap<String, String>,
         is_target_table: bool,
         db_name: Option<String>,
     }
 
     impl ViewSourceInfo {
-        /// Whether `qualifier.column` names a column of this source, when the
-        /// names in `local_qualifiers` name this database.
+        /// Whether `qualifier` names this source, when the names in
+        /// `local_qualifiers` name this database.
         fn matches_qualified(&self, qualifier: &str, local_qualifiers: &[String]) -> bool {
             self.qualifiers.iter().any(|q| q == qualifier)
                 && self
                     .db_name
                     .as_deref()
                     .is_none_or(|db| local_qualifiers.iter().any(|qualifier| qualifier == db))
+        }
+
+        /// Whether `qualifier.column` names a column of this source, where
+        /// `column` is normalized. As SQLite's lookupName finds a name, a
+        /// source that `qualifier` names but that has no column `column`
+        /// does not hide another source. So in
+        /// `SELECT (SELECT x.a FROM w AS x) FROM t AS x`, where w has no
+        /// column a, `x.a` names the column of `t AS x`. A source whose
+        /// columns are not known can have the column.
+        fn names_column(&self, qualifier: &str, local_qualifiers: &[String], column: &str) -> bool {
+            self.matches_qualified(qualifier, local_qualifiers)
+                && (!self.columns_known || self.columns_before.contains(column))
         }
     }
 
@@ -405,8 +423,13 @@ mod rename_column_view {
                         .namespace
                         .as_ref()
                         .map(|db| normalize_ident(self.schema.ident_rules(), db.as_str()));
-                    let mut qualifiers = vec![table_name_norm.clone()];
-                    qualifiers.extend(alias_qualifiers(self.schema.ident_rules(), alias));
+                    // An alias hides the name of the table, as in SQLite: with
+                    // `t AS k`, only `k.a` names the column, and `t.a` names a
+                    // column of another FROM item `t`.
+                    let mut qualifiers = alias_qualifiers(self.schema.ident_rules(), alias);
+                    if qualifiers.is_empty() {
+                        qualifiers.push(table_name_norm.clone());
+                    }
                     if table_db_norm.is_none() {
                         if let Some(cte) = ctes.get(&table_name_norm) {
                             return Ok(ViewSourceInfo {
@@ -439,6 +462,7 @@ mod rename_column_view {
                             return Ok(ViewSourceInfo {
                                 qualifiers,
                                 columns_before,
+                                columns_known: true,
                                 rename_map,
                                 is_target_table: false,
                                 db_name: table_db_norm,
@@ -446,19 +470,20 @@ mod rename_column_view {
                         }
                     }
                     let is_target = self.is_target(&table_name_norm, table_db_norm.as_deref());
-                    let columns_before = if is_local {
-                        table_source_columns(self.schema, self.namespace, &table_name_norm)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|c| normalize_ident(self.schema.ident_rules(), &c))
-                            .collect()
-                    } else {
-                        HashSet::default()
-                    };
+                    let columns = is_local
+                        .then(|| {
+                            table_source_columns(self.schema, self.namespace, &table_name_norm)
+                        })
+                        .flatten();
 
                     Ok(ViewSourceInfo {
                         qualifiers,
-                        columns_before,
+                        columns_known: columns.is_some(),
+                        columns_before: columns
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|c| normalize_ident(self.schema.ident_rules(), &c))
+                            .collect(),
                         rename_map: HashMap::default(),
                         is_target_table: is_target,
                         db_name: table_db_norm,
@@ -495,6 +520,7 @@ mod rename_column_view {
                     Ok(ViewSourceInfo {
                         qualifiers: alias_qualifiers(self.schema.ident_rules(), alias),
                         columns_before: HashSet::default(),
+                        columns_known: false,
                         rename_map: HashMap::default(),
                         is_target_table: false,
                         db_name: None,
@@ -524,6 +550,7 @@ mod rename_column_view {
                     .into_iter()
                     .map(|c| normalize_ident(self.schema.ident_rules(), &c))
                     .collect(),
+                columns_known: true,
                 is_target_table: false,
                 db_name: None,
             }
@@ -579,19 +606,22 @@ mod rename_column_view {
         ) -> Result<ViewColumnSchema> {
             let mut view_columns = extract_view_columns(self.namespace, select, self.schema)?;
             if apply_rename {
-                for view_column in &mut view_columns.columns {
-                    if view_column.table_index == usize::MAX {
-                        continue;
-                    }
-                    let table = &view_columns.tables[view_column.table_index];
-                    if self.is_target(&table.name, table.db_name.as_deref())
-                        && crate::schema::ident::same(
-                            self.schema.ident_rules(),
-                            &view_column.column.name,
-                            self.old_column,
-                        )
-                    {
-                        view_column.column.name = self.new_column.to_string();
+                let is_target =
+                    |table: &ViewTable| self.is_target(&table.name, table.db_name.as_deref());
+                for index in 0..view_columns.columns.len() {
+                    // A column that an alias or a column list names keeps
+                    // its name, as `a` of `SELECT b AS a FROM t`. A column
+                    // of a view that reads the renamed column takes the new
+                    // name, as `a` of `SELECT * FROM v` when v has `t.a`.
+                    if takes_renamed_column_name(
+                        self.schema,
+                        self.namespace,
+                        &view_columns.tables,
+                        &view_columns.columns[index],
+                        self.old_column,
+                        &is_target,
+                    ) {
+                        view_columns.columns[index].column.name = self.new_column.to_string();
                     }
                 }
             }
@@ -656,7 +686,7 @@ mod rename_column_view {
                 ast::Expr::Qualified(ns, col) if self.is_old_column(col) => {
                     let ns_norm = normalize_ident(self.schema.ident_rules(), ns.as_str());
                     find_source(sources, outer_scopes, |source| {
-                        source.matches_qualified(&ns_norm, &self.local_qualifiers)
+                        source.names_column(&ns_norm, &self.local_qualifiers, &self.old_column_norm)
                     })
                 }
                 ast::Expr::DoublyQualified(schema, ns, col) if self.is_old_column(col) => {
@@ -666,7 +696,11 @@ mod rename_column_view {
                     }
                     let ns_norm = normalize_ident(self.schema.ident_rules(), ns.as_str());
                     find_source(sources, outer_scopes, |source| {
-                        source.matches_qualified(&ns_norm, std::slice::from_ref(&schema_norm))
+                        source.names_column(
+                            &ns_norm,
+                            std::slice::from_ref(&schema_norm),
+                            &self.old_column_norm,
+                        )
                     })
                 }
                 ast::Expr::Id(col) | ast::Expr::Name(col) if self.is_old_column(col) => {
