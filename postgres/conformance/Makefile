@@ -27,7 +27,7 @@ TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
 FUZZ_ARGS ?= --cases 100
-SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(CARGO_PROFILE)
+SQLTEST := $(TARGET_ROOT)/$(TARGET_DIR)/sqltest-pg
 
 # Test corpora (relative to this directory)
 PG_TESTS := pg-sqltests
@@ -44,8 +44,16 @@ POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || e
 # Build everything
 all: build
 
-# Build both tursopg and the sqltest runner
-build: build-tursopg build-runner
+# CI builds in a separate step and sets PREBUILT=1. Then the run targets use
+# the binaries as they are and do not call cargo again.
+ifdef PREBUILT
+build build-tursopg build-runner:
+else
+# Build both tursopg and the sqltest runner. One cargo command builds
+# turso_core once. Two commands build it two times, because the packages turn
+# on different features of it.
+build:
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --package sqltest-pg
 
 # Build the tursopg server binary
 build-tursopg:
@@ -54,6 +62,7 @@ build-tursopg:
 # Build the sqltest runner
 build-runner:
 	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(CARGO_PROFILE)
+endif
 
 # Check syntax of all test files
 check: build-runner

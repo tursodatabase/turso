@@ -18,6 +18,9 @@ env:
   # whole workflow so the later `cargo run --release` reuses the same build.
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # Makes the builds and the Rust cache entry smaller. A panic message has its
+  # file and line. A backtrace has function names but no line numbers.
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
 
 jobs:
   sqltest-check:
@@ -26,16 +29,26 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
+        id: cache
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: sqltest
+          save: ${{ github.ref == 'refs/heads/main' }}
       - name: Build test runner
         run: make -C sqlite/conformance build-runner
       - name: Check test syntax
         run: make -C sqlite/conformance check
       - name: Check pg test syntax
         run: make -C postgres/conformance check
+      # All jobs of this workflow but the JavaScript ones restore the entry that
+      # this job saves on main, so it must also build what the other jobs need.
+      - name: Build the dependencies of the other jobs
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          make -C sqlite/conformance build-tursodb
+          make -C postgres/conformance build-tursopg
+          make -C postgres/conformance build
+          cargo test --no-run --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
 
   sqltest-cli:
     name: Run SQL tests (CLI backend)
@@ -43,10 +56,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: sqltest
       - uses: "./.github/shared/install_sqlite"
       - name: Build tursodb
         run: make -C sqlite/conformance build-tursodb
@@ -63,10 +75,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: sqltest
       - name: Build test runner
         run: make -C sqlite/conformance build-runner
       - name: Run tests
@@ -89,16 +100,20 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_OFFICIAL_LTO: "false"
       CARGO_PROFILE_RELEASE_OFFICIAL_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OFFICIAL_DEBUG: "false"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # The runner only starts Node.js and compares the output.
+      SQLTEST_RUNNER_DEBUG: "1"
     defaults:
       run:
         working-directory: bindings/javascript
     steps:
       - uses: actions/checkout@v4
       # Both modes build the same things and share this key; one saves.
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.mode == 'default' }}
+          name: sqltest-js
+          save: ${{ github.ref == 'refs/heads/main' && matrix.mode == 'default' }}
       - name: Setup node
         uses: useblacksmith/setup-node@v5
         with:
@@ -106,17 +121,18 @@ jobs:
       # `make run-js` installs the JS dependencies and builds the common
       # package, the native binding (with the test_helper feature the tests
       # need) and the TypeScript, so this job has no separate build steps.
-      - name: Build test runner
+      # The two builds use different profiles, so they can run at the same time.
+      - name: Build test runner and native bindings
         working-directory: sqlite/conformance
-        run: make build-runner
+        run: make -j2 build-runner build-js-bindings
       - name: Run tests
         if: matrix.mode == 'default'
         working-directory: sqlite/conformance
-        run: make run-js
+        run: make run-js PREBUILT=1
       - name: Run tests (MVCC)
         if: matrix.mode == 'mvcc'
         working-directory: sqlite/conformance
-        run: make run-js MVCC=1
+        run: make run-js MVCC=1 PREBUILT=1
 
   sqltest-tursopg:
     name: Run SQL tests (tursopg backend)
@@ -129,26 +145,23 @@ jobs:
           # which for a pull request is the target branch (the checkout is the
           # merge commit).
           fetch-depth: 2
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build tursopg
-        run: make -C postgres/conformance build-tursopg
-      - name: Build test runner
-        run: make -C postgres/conformance build-runner
+          name: sqltest
+      - name: Build tursopg and the test runner
+        run: make -C postgres/conformance build
       - name: Run tests
-        run: make -C postgres/conformance run
+        run: make -C postgres/conformance run PREBUILT=1
       - name: Run tests (turso_pg embedded, without the pgwire server)
-        run: make -C postgres/conformance run-embedded
+        run: make -C postgres/conformance run-embedded PREBUILT=1
       - name: Write gap-test counts to the job summary
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        run: make -s --no-print-directory -C postgres/conformance gaps >> "$GITHUB_STEP_SUMMARY"
+        run: make -s --no-print-directory -C postgres/conformance gaps PREBUILT=1 >> "$GITHUB_STEP_SUMMARY"
       - name: Check that no gap test was removed
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: |
           git worktree add --detach "$RUNNER_TEMP/gap-base" HEAD^1
-          make -C postgres/conformance check-gap-removals BASE="$RUNNER_TEMP/gap-base"
+          make -C postgres/conformance check-gap-removals BASE="$RUNNER_TEMP/gap-base" PREBUILT=1
 
   sqltest-postgres:
     name: Run SQL tests (PostgreSQL)
@@ -156,10 +169,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: sqltest
       - name: Build test runner
         run: make -C postgres/conformance build-runner
       - name: Run tests against PostgreSQL
@@ -179,10 +191,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: sqltest
       - name: Install PostgreSQL clients
         run: |
           # The apt repository has one client package for each major version.
@@ -216,10 +227,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: useblacksmith/rust-cache@v3
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: sqltest
       - uses: "./.github/shared/install_sqlite"
       - name: Build test runner
         run: make -C sqlite/conformance build-runner

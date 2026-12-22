@@ -21,8 +21,21 @@ else
     TARGET_DIR := debug
 endif
 
-TURSODB := $(ROOT_DIR)/target/$(TARGET_DIR)/tursodb
-TEST_RUNNER := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest $(CARGO_PROFILE)
+# A debug build of the runner is enough when the runner does not run Turso
+# itself, as with the JavaScript backend. SQLTEST_RUNNER_DEBUG=1 selects
+# it.
+ifdef SQLTEST_RUNNER_DEBUG
+    RUNNER_PROFILE :=
+    RUNNER_TARGET_DIR := debug
+else
+    RUNNER_PROFILE := $(CARGO_PROFILE)
+    RUNNER_TARGET_DIR := $(TARGET_DIR)
+endif
+
+# Honor a CARGO_TARGET_DIR override; default to the workspace target dir.
+TARGET_ROOT := $(or $(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
+TURSODB := $(TARGET_ROOT)/$(TARGET_DIR)/tursodb
+TEST_RUNNER := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest
 
 # Test corpora (relative to this directory)
 SQLITE_TESTS := sqlite-sqltests
@@ -37,13 +50,24 @@ all: build
 # Build both tursodb and test runner
 build: build-tursodb build-runner
 
+# CI builds in a separate step and sets PREBUILT=1. Then the run targets use
+# the binaries as they are and do not call cargo again.
+ifdef PREBUILT
+build-tursodb build-runner build-js-bindings:
+else
 # Build tursodb CLI
 build-tursodb:
 	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package turso_cli --features test_helper
 
 # Build the test runner
 build-runner:
-	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(CARGO_PROFILE)
+	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(RUNNER_PROFILE)
+
+# Build JavaScript bindings (requires Node.js and yarn)
+JS_DIR := $(ROOT_DIR)/bindings/javascript
+build-js-bindings:
+	cd $(JS_DIR) && yarn install && yarn workspace @tursodatabase/database-common build && yarn workspace @tursodatabase/database build:test-helper
+endif
 
 # Check syntax of all test files
 check: build-runner
@@ -82,11 +106,6 @@ run-cli: build
 run-rust: build-runner
 	$(TEST_RUNNER) run $(SQLITE_TESTS) --backend rust $(MVCC_FLAG) $(ARGS)
 	$(TEST_RUNNER) run $(TURSO_TESTS) $(SHARED_TESTS) --backend rust $(MVCC_FLAG) $(ARGS)
-
-# Build JavaScript bindings (requires Node.js and yarn)
-JS_DIR := $(ROOT_DIR)/bindings/javascript
-build-js-bindings:
-	cd $(JS_DIR) && yarn install && yarn workspace @tursodatabase/database-common build && yarn workspace @tursodatabase/database build:test-helper
 
 # Run tests with JavaScript backend (Node.js + @tursodatabase/database)
 run-js: build-runner build-js-bindings
