@@ -36,7 +36,7 @@ use crate::policies;
 use crate::roles::{self, RoleCatalog};
 use crate::type_catalog::PgCatalog;
 use crate::typer::PgTyper;
-use crate::user_types::{self, TypeCatalog};
+use crate::user_types::TypeCatalog;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SchemaState {
@@ -116,10 +116,6 @@ struct SchemaStateRows {
     roles: RoleCatalog,
     functions: FunctionCatalog,
     namespace_acls: NamespaceAcls,
-    /// pg_type and pg_enum rows. They make the types once both are read.
-    type_rows: Vec<Vec<Value>>,
-    enum_rows: Vec<Vec<Value>>,
-    domain_constraint_rows: Vec<Vec<Value>>,
     depends: DependCatalog,
 }
 
@@ -151,16 +147,12 @@ enum Table {
 
     Functions,
     Namespaces,
-    Types,
-    Enums,
-    /// The `pg_constraint` rows of domains. They come after their domains.
-    DomainConstraints,
     /// `pg_depend`, for the dependencies of the objects of users.
     Dependencies,
 }
 
 impl Table {
-    const ALL: [Table; 15] = [
+    const ALL: [Table; 12] = [
         Table::Roles,
         Table::Memberships,
         Table::Classes,
@@ -172,9 +164,6 @@ impl Table {
         Table::Constraints,
         Table::Functions,
         Table::Namespaces,
-        Table::Types,
-        Table::Enums,
-        Table::DomainConstraints,
         Table::Dependencies,
     ];
 
@@ -193,9 +182,6 @@ impl Table {
             Table::Memberships => auth_members::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
             Table::Namespaces => namespace::acl::schema_state_query(schema),
-            Table::Types => user_types::schema_state_types_query(schema),
-            Table::Enums => user_types::schema_state_enums_query(schema),
-            Table::DomainConstraints => user_types::schema_state_domain_constraints_query(schema),
             Table::Dependencies => depends::dependencies_query(schema),
         }
     }
@@ -246,9 +232,6 @@ impl LoadStep for SchemaStateRows {
             Table::Namespaces => {
                 self.namespace_acls = NamespaceAcls::new(rows, &self.roles)?;
             }
-            Table::Types => self.type_rows = rows.clone(),
-            Table::Enums => self.enum_rows = rows.clone(),
-            Table::DomainConstraints => self.domain_constraint_rows = rows.clone(),
             Table::Dependencies => self.depends = DependCatalog::from_rows(rows)?,
         }
         Ok(())
@@ -257,6 +240,11 @@ impl LoadStep for SchemaStateRows {
 
 impl SchemaStateRows {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
+        // The read of the state tables before the tables made the types.
+        let types = schema_state(load.schema())
+            .expect("the state tables are read before this step")
+            .types
+            .clone();
         let mut state = SchemaState {
             classes: Arc::new(ClassCatalog::default()),
             defaults: Arc::new(ColumnDefaults::default()),
@@ -264,11 +252,7 @@ impl SchemaStateRows {
             roles: Arc::new(std::mem::take(&mut self.roles)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
-            types: Arc::new(TypeCatalog::new(
-                &self.type_rows,
-                &self.enum_rows,
-                &self.domain_constraint_rows,
-            )?),
+            types,
             depends: Arc::new(std::mem::take(&mut self.depends)),
             namespaces: Arc::default(),
             typer: Arc::new(PgTyper::new(PgCatalog::default())),

@@ -61,42 +61,6 @@ const CONTYPE_COLUMN: usize = column_position(PgConstraint::COLUMNS, "contype");
 const CONTYPID_COLUMN: usize = column_position(PgConstraint::COLUMNS, "contypid");
 const CONBIN_COLUMN: usize = column_position(PgConstraint::COLUMNS, "conbin");
 
-/// The query of the stored pg_constraint rows of domains. None when the
-/// database has no stored pg_constraint.
-pub(crate) fn schema_state_domain_constraints_query(schema: &Schema) -> Option<String> {
-    schema
-        .has_table(NamespaceId::ROOT, PgConstraint::NAME)
-        .then(|| {
-            let columns: Vec<&str> = PgConstraint::COLUMNS
-                .iter()
-                .map(|(name, _)| *name)
-                .collect();
-            format!(
-                "SELECT {} FROM {} WHERE contypid <> 0",
-                columns.join(", "),
-                PgConstraint::NAME
-            )
-        })
-}
-
-/// None when the database has no stored pg_type.
-pub(crate) fn schema_state_types_query(schema: &Schema) -> Option<String> {
-    schema.has_table(NamespaceId::ROOT, PgType::NAME).then(|| {
-        let columns: Vec<&str> = PgType::COLUMNS.iter().map(|(name, _)| *name).collect();
-        format!("SELECT {} FROM {}", columns.join(", "), PgType::NAME)
-    })
-}
-
-/// None when the database has no stored pg_enum.
-pub(crate) fn schema_state_enums_query(schema: &Schema) -> Option<String> {
-    schema.has_table(NamespaceId::ROOT, PgEnum::NAME).then(|| {
-        format!(
-            "SELECT oid, enumtypid, enumsortorder, enumlabel FROM {}",
-            PgEnum::NAME
-        )
-    })
-}
-
 /// A database's user types, with each enum's labels.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct TypeCatalog {
@@ -129,28 +93,6 @@ struct EnumLabel {
 }
 
 impl TypeCatalog {
-    /// Builds the catalog from the schema state queries. An invalid row is corruption.
-    pub(crate) fn new(
-        types: &[Vec<Value>],
-        labels: &[Vec<Value>],
-        constraints: &[Vec<Value>],
-    ) -> turso_core::Result<Self> {
-        let mut catalog = Self::default();
-        for row in types {
-            catalog.add_type(stored_type_from_row(row)?)?;
-        }
-        for row in labels {
-            let (type_oid, label) = label_from_row(row)?;
-            catalog.add_label(type_oid, label)?;
-        }
-        for row in constraints {
-            if let Some((domain, constraint)) = domain_constraint_from_row(row)? {
-                catalog.add_domain_constraint(domain, constraint)?;
-            }
-        }
-        Ok(catalog)
-    }
-
     /// Applies the type rows that a logical log transaction wrote or deleted, in
     /// order. Rows of other tables are ignored. An invalid row is corruption.
     pub(crate) fn with_changed_rows(&self, rows: &[SchemaStateRow]) -> turso_core::Result<Self> {
