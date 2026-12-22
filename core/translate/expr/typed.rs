@@ -858,9 +858,11 @@ pub(super) fn translate_and_or(
 
 /// Computes the constants in `expr` that PostgreSQL computes when it plans the statement, and
 /// drops the values. In `b = 1 / 0`, this is `1 / 0`.
+/// Of a CASE or COALESCE, it reads only the operand that always runs, because PostgreSQL drops an
+/// operand after it when a constant decides: `coalesce(b = 0 OR true, 1 / 0 = 1)` is true.
 // FIXME(pg-const-fold): hand-codes that eval_const_expressions computes a constant even where the
-// row does not need it. A constant folder in the planner replaces this, and also covers a CASE or
-// COALESCE that is not in an AND or OR: `CASE WHEN a THEN 1 / 0 END` fails in PostgreSQL.
+// row does not need it. A constant folder in the planner replaces this, and also finds the
+// constants that this skips: `CASE WHEN a THEN 1 / 0 END` fails in PostgreSQL.
 #[inline(never)]
 fn emit_constant_parts(
     program: &mut ProgramBuilder,
@@ -886,75 +888,20 @@ fn emit_constant_parts(
                     .push(operand_address(rhs));
                 Ok(WalkControl::Continue)
             }
-            ast::Expr::Typed(typed)
-                if matches!(
-                    typed.as_ref(),
-                    ast::Typed::Case { .. } | ast::Typed::Coalesce { .. }
-                ) =>
-            {
-                for operand in operands_that_are_not_dropped(typed, resolver)? {
-                    emit_constant_parts(program, referenced_tables, operand, resolver)?;
-                }
+            ast::Expr::Typed(typed) => {
+                let first = match typed.as_ref() {
+                    ast::Typed::Case { arg: Some(arg), .. } => arg,
+                    ast::Typed::Case { whens, .. } => &whens[0].0,
+                    ast::Typed::Coalesce { args, .. } => &args[0],
+                    _ => return Ok(WalkControl::Continue),
+                };
+                emit_constant_parts(program, referenced_tables, first, resolver)?;
                 Ok(WalkControl::SkipChildren)
             }
             _ => Ok(WalkControl::Continue),
         }
     })?;
     Ok(())
-}
-
-/// The operands of a CASE or COALESCE that PostgreSQL keeps when it plans the statement.
-/// - `CASE WHEN false THEN x ELSE y END` keeps `y`, and `coalesce(1, x)` keeps `1`.
-/// - After a condition or argument that PostgreSQL may compute, such as `b = 1 + 1`, the list
-///   ends, because the operands after it may be dropped.
-fn operands_that_are_not_dropped<'a>(
-    typed: &'a ast::Typed,
-    resolver: &Resolver,
-) -> Result<Vec<&'a ast::Expr>> {
-    let mut operands = Vec::new();
-    let is_known_value = |expr: &ast::Expr| {
-        matches!(expr, ast::Expr::Typed(typed)
-        if matches!(typed.as_ref(), ast::Typed::Const { value, .. } if !value.is_null()))
-    };
-    match typed {
-        ast::Typed::Case {
-            arg,
-            whens,
-            default,
-            ..
-        } => {
-            operands.extend(arg);
-            let constant_arg = arg.as_ref().is_some_and(|arg| arg.is_constant(resolver));
-            for (condition, result) in whens {
-                operands.push(condition);
-                match known_boolean(condition, resolver)? {
-                    Some(false) => {}
-                    Some(true) => {
-                        operands.push(result);
-                        return Ok(operands);
-                    }
-                    None if constant_arg
-                        || contains_constant(condition, resolver, |c| !is_known_value(c))? =>
-                    {
-                        return Ok(operands)
-                    }
-                    None => operands.push(result),
-                }
-            }
-            operands.extend(default);
-        }
-        ast::Typed::Coalesce { args, .. } => {
-            for arg in args {
-                operands.push(arg);
-                if is_known_value(arg) || contains_constant(arg, resolver, |c| !is_known_value(c))?
-                {
-                    break;
-                }
-            }
-        }
-        _ => unreachable!("only a CASE or COALESCE drops operands"),
-    }
-    Ok(operands)
 }
 
 /// The value of an AND or OR of typed operands that a written TRUE or FALSE decides, so that no
@@ -975,9 +922,7 @@ pub(super) fn decided_and_or(expr: &ast::Expr, resolver: &Resolver) -> Result<Op
         return Ok(left);
     }
     let right = known_boolean(rhs, resolver)?;
-    if left.is_some()
-        || (right == Some(decides) && !contains_constant(lhs, resolver, is_constant_call)?)
-    {
+    if left.is_some() || (right == Some(decides) && !contains_constant_call(lhs, resolver)?) {
         return Ok(right);
     }
     Ok(None)
@@ -1000,15 +945,11 @@ fn known_boolean(expr: &ast::Expr, resolver: &Resolver) -> Result<Option<bool>> 
     }
 }
 
-/// Whether a constant that `matches` accepts is in `expr`.
-fn contains_constant(
-    expr: &ast::Expr,
-    resolver: &Resolver,
-    matches: impl Fn(&ast::Expr) -> bool,
-) -> Result<bool> {
+/// Whether `expr` has a constant that calls a function, such as `1 / 0`.
+fn contains_constant_call(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
     let mut found = false;
     walk_expr(expr, &mut |part| {
-        found = found || (part.is_constant(resolver) && matches(part));
+        found = found || (part.is_constant(resolver) && is_constant_call(part));
         Ok(if found {
             WalkControl::SkipChildren
         } else {

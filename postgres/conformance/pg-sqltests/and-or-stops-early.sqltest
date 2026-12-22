@@ -252,6 +252,9 @@ expect {
     f|t|f|t|f
 }
 
+# PostgreSQL computes the constants of each CASE branch and COALESCE argument
+# that it does not drop. tursopg computes only those of the first operand.
+@compat-gap "syntax:constant-folding"
 @setup false_and_zero
 test constant-error-in-a-later-branch-of-a-case-on-the-right {
     SELECT a AND CASE WHEN b = 0 THEN 1 / 0 = 1 END FROM z;
@@ -260,7 +263,11 @@ test constant-error-in-a-later-branch-of-a-case-on-the-right {
 expect error {
     division by zero
 }
+expect @tursopg {
+    f
+}
 
+@compat-gap "syntax:constant-folding"
 @setup false_and_zero
 test constant-error-in-a-later-argument-of-a-coalesce-on-the-right {
     SELECT a AND coalesce(NULLIF(b = 0, true), 1 / 0 = 1) FROM z;
@@ -268,6 +275,9 @@ test constant-error-in-a-later-argument-of-a-coalesce-on-the-right {
 @sqlstate 22012
 expect error {
     division by zero
+}
+expect @tursopg {
+    f
 }
 
 # PostgreSQL drops a CASE branch that a constant condition excludes, and the
@@ -281,6 +291,27 @@ test constant-error-that-case-or-coalesce-excludes-on-the-right {
 }
 expect {
     f|f|t|f
+}
+
+# PostgreSQL also drops them after an OR that a TRUE decides.
+@setup false_and_zero
+test constant-error-after-an-or-that-is-true-in-case-or-coalesce {
+    SELECT a AND coalesce(b = 0 OR true, 1 / 0 = 1),
+        a AND (1 = 1 OR CASE WHEN b = 1 THEN 1 / 0 = 1 END),
+        a AND CASE 1 WHEN 1 THEN true ELSE 1 / 0 = b END,
+        a AND CASE b WHEN 0 THEN true END FROM z;
+}
+expect {
+    f|f|f|f
+}
+
+@setup false_and_zero
+test constant-error-in-the-argument-of-a-case-on-the-right {
+    SELECT a AND CASE 1 / 0 WHEN b THEN true END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
 }
 
 # The code for nested operands grows with their number only.
@@ -386,6 +417,31 @@ expect @tursopg error {
 @setup false_and_zero
 test constant-error-after-a-written-false-in-where {
     SELECT b FROM z WHERE NOT a AND false AND 1 / 0 = 1;
+}
+expect {
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@compat-gap "syntax:constant-folding"
+@setup false_and_zero
+test written-false-after-an-error-in-a-join-condition {
+    SELECT z.b, y.b IS NULL FROM z LEFT JOIN z y ON 1 / y.b = 1 AND false;
+}
+expect {
+    0|t
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@compat-gap "syntax:constant-folding"
+@setup false_and_zero
+test written-false-after-an-error-in-having {
+    SELECT sum(b) FROM z HAVING 1 / sum(b) = 1 AND false;
 }
 expect {
 }
