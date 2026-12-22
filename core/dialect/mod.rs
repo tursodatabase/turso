@@ -56,7 +56,7 @@ pub use typer::{
     ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
 };
 
-use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
+use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
@@ -150,12 +150,6 @@ impl StatementTimes {
         }
     }
 }
-
-/// Start of the comment in stored table SQL that lists the positions and kinds
-/// of its identity columns, as in `/* turso_identity 0:always 2:default */ `.
-// FIXME: temporary. Remove the marker once the real PostgreSQL catalog is
-// adopted (pedrocarlo is working on it) and stores the identity kind itself.
-const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
 
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are
@@ -1149,42 +1143,4 @@ pub fn sql_is_create_virtual_table(dialect: &dyn Dialect, sql: &str) -> bool {
 /// Parse the first statement in SQL that core keeps, which is SQLite syntax.
 pub fn parse_statement(dialect: &(impl Dialect + ?Sized), sql: &str) -> Result<Option<Cmd>> {
     Ok(dialect.parse_internal(sql)?.0)
-}
-
-/// The comment that marks the columns at the given positions as identity
-/// columns of the given kinds in stored table SQL, or nothing when there are none.
-pub fn identity_table_sql_marker(
-    columns: impl IntoIterator<Item = (usize, IdentityKind)>,
-) -> String {
-    let columns: Vec<String> = columns
-        .into_iter()
-        .map(|(position, kind)| {
-            let kind = match kind {
-                IdentityKind::Always => "always",
-                IdentityKind::ByDefault => "default",
-            };
-            format!("{position}:{kind}")
-        })
-        .collect();
-    if columns.is_empty() {
-        return String::new();
-    }
-    format!("{IDENTITY_TABLE_SQL_MARKER} {} */ ", columns.join(" "))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_marker_keeps_each_columns_position_and_kind() {
-        let marker =
-            identity_table_sql_marker([(0, IdentityKind::Always), (2, IdentityKind::ByDefault)]);
-        assert_eq!(marker, "/* turso_identity 0:always 2:default */ ");
-    }
-
-    #[test]
-    fn identity_marker_is_absent_without_identity_columns() {
-        assert_eq!(identity_table_sql_marker([]), "");
-    }
 }

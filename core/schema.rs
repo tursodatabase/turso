@@ -129,9 +129,7 @@ use crate::ast::{
     SortOrder,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
-use crate::dialect::{
-    identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder,
-};
+use crate::dialect::{ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
@@ -5636,13 +5634,7 @@ impl BTreeTable {
     /// The `CREATE TABLE` text of the table under `name`: the mangled name
     /// when the text is written into a schema row of a namespace.
     pub fn to_sql_as(&self, name: &str) -> String {
-        let mut sql = identity_table_sql_marker(
-            self.columns
-                .iter()
-                .enumerate()
-                .filter_map(|(position, column)| Some((position, column.identity?))),
-        );
-        sql.push_str(&format!("CREATE TABLE {} (", quote_ident(name)));
+        let mut sql = format!("CREATE TABLE {} (", quote_ident(name));
         let needs_pk_inline = self.primary_key_placement == Some(ConstraintPlacement::Column)
             && self.primary_key_columns.len() == 1
             && self
