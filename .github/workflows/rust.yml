@@ -954,7 +954,7 @@ jobs:
   # tursopg refuses), so they would only add a failed check to every pull
   # request. Add each one when its fixed seeds pass.
   differential-fuzzer-postgres:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     continue-on-error: ${{ github.event_name != 'pull_request' }}
     env:
@@ -978,16 +978,19 @@ jobs:
         with:
           name: differential-fuzzer
           save: ${{ github.ref == 'refs/heads/main' }}
+      # Every cargo command of this job selects both packages. The packages turn
+      # on different features of turso_core, so a command that selects only one
+      # of them compiles turso_core again.
       - name: Build differential_fuzzer
-        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
+        run: cargo build -p differential-fuzzer -p sql_gen --bin differential_fuzzer --profile simulator
       # The sql_gen tests check that the generator writes type-correct
       # PostgreSQL; they skip without a server (PG_DSN), as in the workspace
       # test jobs.
       - name: Check the PostgreSQL mode comparison logic, smoke test and generator
         run: |
           postgres/conformance/with-postgres.sh bash -c '
-            cargo test --profile simulator -p differential-fuzzer pg &&
-              cargo test --profile simulator -p sql_gen --test postgres_dialect type_correct
+            cargo test --profile simulator -p differential-fuzzer -p sql_gen pg &&
+              cargo test --profile simulator -p differential-fuzzer -p sql_gen --test postgres_dialect type_correct
           '
       - name: Run differential_fuzzer in PostgreSQL mode on ${{ github.event_name == 'pull_request' && 'fixed' || 'random' }} seeds
         run: |
@@ -1003,34 +1006,45 @@ jobs:
               seeds="$seeds $(od -An -N8 -tu8 /dev/urandom | tr -d ' ')"
             done
           fi
-          # One PostgreSQL server for all seeds; each run uses its own database.
+          # The seeds run at the same time on one PostgreSQL server. Each run
+          # uses its own database and its own directory for the output files.
           postgres/conformance/with-postgres.sh bash -c '
-            for seed in $0; do
-              # A run that is killed writes no test.sql, so the upload step
-              # after a failure must not find the files of an earlier seed.
-              rm -rf simulator-output
-              echo "Starting fuzzer run. Seed: $seed. Profile: $1. Flags: $2."
+            fuzzer="$PWD/target/simulator/differential_fuzzer"
+            run_seed() {
               exit_code=0
+              mkdir -p "fuzzer-output/$1"
+              cd "fuzzer-output/$1"
               # One slow statement must not consume the complete CI job.
-              # $2 is unquoted so that it splits into flags, or none.
+              # $3 is unquoted so that it splits into flags, or none.
               timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
-                target/simulator/differential_fuzzer --dialect postgres \
-                  --seed "$seed" --profile "$1" -n 1000 $2 \
-                || exit_code=$?
+                "$fuzzer" --dialect postgres --seed "$1" --profile "$2" -n 1000 $3 \
+                > run.log 2>&1 || exit_code=$?
+              return "$exit_code"
+            }
+            declare -A pids
+            for seed in $0; do
+              run_seed "$seed" "$1" "$2" &
+              pids[$seed]=$!
+            done
+            failed=0
+            for seed in $0; do
+              exit_code=0
+              wait "${pids[$seed]}" || exit_code=$?
+              echo "Fuzzer run. Seed: $seed. Profile: $1. Flags: $2. Exit code: $exit_code."
+              cat "fuzzer-output/$seed/run.log"
               if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
                 echo "::error::Differential fuzzer (PostgreSQL) timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: $1."
               fi
-              if [ "$exit_code" -ne 0 ]; then
-                exit "$exit_code"
-              fi
+              if [ "$exit_code" -ne 0 ]; then failed="$exit_code"; fi
             done
+            exit "$failed"
           ' "$seeds" ${{ matrix.profile }} "${{ matrix.flags }}"
       - name: Upload the statement history of a failed run
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: differential-fuzzer-postgres-${{ matrix.profile }}
-          path: simulator-output/
+          path: fuzzer-output/
           if-no-files-found: ignore
           retention-days: 7
 
