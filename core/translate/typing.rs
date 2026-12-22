@@ -902,27 +902,32 @@ impl BoundNames<'_> {
 /// Panics when `expr` has a node that the typer must replace.
 fn assert_typed(expr: &Expr) {
     let checked = walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
-        let allowed = match node {
-            Expr::Typed(_)
-            | Expr::Column { .. }
-            | Expr::IsNull(_)
-            | Expr::NotNull(_)
-            | Expr::SubqueryResult { .. }
-            | Expr::Register { .. } => true,
-            Expr::Binary(_, operator, _) => {
-                matches!(operator, ast::Operator::And | ast::Operator::Or)
-            }
-            Expr::Unary(operator, _) => matches!(operator, ast::UnaryOperator::Not),
-            _ => false,
-        };
         let name: &'static str = node.into();
         assert!(
-            allowed,
+            is_typed_node(node),
             "the dialect's typer left the {name} node in a bound expression: {node}"
         );
         Ok(WalkControl::Continue)
     });
     assert!(checked.is_ok(), "the check of the nodes does not fail");
+}
+
+/// True when `node` is a kind of node that a typed expression can hold. The typer keeps some
+/// core nodes, with typed operands: `m IS NULL` stays an [Expr::IsNull].
+pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
+    match node {
+        Expr::Typed(_)
+        | Expr::Column { .. }
+        | Expr::IsNull(_)
+        | Expr::NotNull(_)
+        | Expr::SubqueryResult { .. }
+        | Expr::Register { .. } => true,
+        Expr::Binary(_, operator, _) => {
+            matches!(operator, ast::Operator::And | ast::Operator::Or)
+        }
+        Expr::Unary(operator, _) => matches!(operator, ast::UnaryOperator::Not),
+        _ => false,
+    }
 }
 
 /// Returns a copy of `call` with `levels_up` set to 0, so that the call matches when a subquery

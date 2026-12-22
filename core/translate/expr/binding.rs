@@ -16,7 +16,7 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
-use crate::translate::typing::StatementTypingState;
+use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
 use crate::AggregateClause;
 
@@ -1166,8 +1166,9 @@ fn bind_and_type(
                     "a column that JOIN USING merges from several tables",
                 ));
             }
-            // A result column alias, already replaced with the column's typed value: `ORDER BY m`.
-            Expr::Typed(_) | Expr::SubqueryResult { .. } => return Ok(()),
+            // A result column alias, already replaced with a copy of the column's typed value:
+            // `SELECT m IS NULL AS g FROM t ORDER BY g`.
+            other if is_typed_node(other) => return Ok(()),
             other => {
                 let node: &'static str = (&*other).into();
                 return Err(crate::dialect::typer::typer_gap_error(&format!(
@@ -3593,6 +3594,7 @@ fn bind_subquery(
                 affinity_str: Arc::default(),
                 // The typer writes the comparison when it types the node.
                 tests: Vec::new(),
+                scan: false,
             }
         } else {
             SubqueryType::RowValue {
@@ -3607,6 +3609,7 @@ fn bind_subquery(
             cursor_id: 0,
             affinity_str: Arc::default(),
             tests: Vec::new(),
+            scan: false,
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.

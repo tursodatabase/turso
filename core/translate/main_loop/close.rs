@@ -847,6 +847,7 @@ fn assign_new_subquery_output(
         SubqueryType::In {
             affinity_str,
             tests,
+            scan,
             ..
         } => {
             let (index, destination_affinity, is_delete) = match plan
@@ -867,6 +868,7 @@ fn assign_new_subquery_output(
                     cursor_id,
                     affinity_str: affinity_str.clone(),
                     tests: tests.clone(),
+                    scan: *scan,
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,
