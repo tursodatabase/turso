@@ -6249,21 +6249,30 @@ fn check_engine_runs_recursive_term(
     cte: &pg_query::protobuf::CommonTableExpr,
 ) -> Result<(), ParseError> {
     use pg_query::protobuf::node::Node;
-    let recursive_term = match cte.ctequery.as_ref().and_then(|query| query.node.as_ref()) {
-        Some(Node::SelectStmt(select)) => select.rarg.as_deref(),
+    let union_and_term = match cte.ctequery.as_ref().and_then(|query| query.node.as_ref()) {
+        Some(Node::SelectStmt(union)) => union.rarg.as_deref().map(|term| (union, term)),
         _ => None,
     };
-    let Some(recursive_term) = recursive_term else {
+    let Some((union, recursive_term)) = union_and_term else {
         return Err(ParseError::internal_error(
             "a recursive query has no recursive term",
         ));
     };
     // FIXME(pg-recursive-union): core runs the term once per row, not per iteration over a
     // working table. A working table that the term scans replaces this.
+    //
+    // DISTINCT once per row misses the duplicates between rows. UNION removes them, so
+    // `SELECT 1 UNION SELECT DISTINCT n + 1 FROM r` works. UNION ALL keeps them. DISTINCT ON,
+    // which has key nodes, picks one row of the iteration.
+    let distinct = &recursive_term.distinct_clause;
+    let refuses_distinct =
+        !distinct.is_empty() && (union.all || distinct.iter().any(|key| key.node.is_some()));
     let refused = if is_set_operation(recursive_term) {
         Some("a recursive term that is a set operation")
     } else if has_own_select_clauses(recursive_term) {
         Some("ORDER BY, LIMIT, OFFSET or WITH in the recursive term of a recursive query")
+    } else if refuses_distinct {
+        Some("DISTINCT in the recursive term of a recursive query")
     } else if !recursive_term
         .from_clause
         .iter()

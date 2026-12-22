@@ -275,16 +275,10 @@ pub(super) fn resolve_upsert_target(
     let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table.name()).cloned().collect()
     });
+    let mut partial_index_has_other_where = false;
     'indexes: for idx in indexes {
         if !idx.unique || idx.columns.len() != targets.len() {
             continue;
-        }
-        if let Some(index_where) = idx.bound_where_clause() {
-            if !target_where.as_ref().is_some_and(|target_where| {
-                exprs_are_equivalent_as_written(target_where, index_where)
-            }) {
-                continue;
-            }
         }
         for (pos, ic) in idx.columns.iter().enumerate() {
             let key = idx.bound_key_expr(pos);
@@ -304,12 +298,23 @@ pub(super) fn resolve_upsert_target(
                 continue 'indexes;
             }
         }
+        if let Some(index_where) = idx.bound_where_clause() {
+            let Some(target_where) = &target_where else {
+                continue;
+            };
+            if !exprs_are_equivalent_as_written(target_where, index_where) {
+                partial_index_has_other_where = true;
+                continue;
+            }
+        }
         return Ok(ResolvedUpsertTarget::Index(idx));
     }
     Err(resolver
         .catalog
         .dialect
-        .refusal_error(crate::dialect::Refusal::NoConflictTarget))
+        .refusal_error(crate::dialect::Refusal::NoConflictTarget {
+            partial_index_has_other_where,
+        }))
 }
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
