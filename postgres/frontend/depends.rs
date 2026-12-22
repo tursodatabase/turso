@@ -53,7 +53,7 @@ use turso_core::{
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgOperator, PgPolicy,
-    PgProc, PgRewrite, PgType,
+    PgProc, PgType,
 };
 
 use std::sync::Arc;
@@ -154,11 +154,6 @@ impl ObjectAddress {
     /// The default of a column, a row of `pg_attrdef`.
     pub(crate) fn column_default(oid: Oid) -> Self {
         Self::whole(i64::from(PgAttrdef::OID), oid)
-    }
-
-    /// The `_RETURN` rule of a view, a row of `pg_rewrite`.
-    pub(crate) fn rule(oid: Oid) -> Self {
-        Self::whole(i64::from(PgRewrite::OID), oid)
     }
 
     pub(crate) fn of_type(oid: Oid) -> Self {

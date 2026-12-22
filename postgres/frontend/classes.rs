@@ -1245,39 +1245,16 @@ impl Catalog for PostgresCatalog {
                     rows.dropped_rowid_primary_key_index(program, table_oid)?;
                 }
             }
-            CatalogCmd::CreateView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                    let natts = view_column_count(ctx.schema, view.namespace, view.select)?;
-                    let view_oid_reg = rows.new_relation(
-                        program,
-                        NewRelation {
-                            name: view.written_name.as_str(),
-                            ..NewRelation::of_relation(
-                                view.namespace,
-                                view.name,
-                                NewRelationKind::View { natts },
-                            )
-                        },
-                    )?;
-                    if let Some(view_oid_reg) = view_oid_reg {
-                        emit_view_rule_dependencies(program, ctx, view, view_oid_reg)?;
-                    }
+            // FIXME(pg-views): the parser refuses both statements. A view gets
+            // its class row and the dependencies of its rule here.
+            CatalogCmd::CreateView(_) => {
+                if writes_class_rows(ctx)? {
+                    return Err(crate::error::not_supported("CREATE VIEW"));
                 }
             }
-            CatalogCmd::CreateMaterializedView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                    let natts = view_column_count(ctx.schema, view.namespace, view.select)?;
-                    rows.new_relation(
-                        program,
-                        NewRelation {
-                            name: view.written_name.as_str(),
-                            ..NewRelation::of_relation(
-                                view.namespace,
-                                view.name,
-                                NewRelationKind::MaterializedView { natts },
-                            )
-                        },
-                    )?;
+            CatalogCmd::CreateMaterializedView(_) => {
+                if writes_class_rows(ctx)? {
+                    return Err(crate::error::not_supported("CREATE MATERIALIZED VIEW"));
                 }
             }
             CatalogCmd::DropView(view) => {
@@ -1572,17 +1549,6 @@ pub(crate) fn refuse_constraint_name_of_table(
     Ok(())
 }
 
-/// The number of columns of a new view or materialized view with the
-/// query `select`: its `relnatts`.
-fn view_column_count(
-    schema: &Schema,
-    namespace: NamespaceId,
-    select: &ast::Select,
-) -> turso_core::Result<usize> {
-    let columns = turso_core::schema::view::extract_view_columns(namespace, select, schema)?;
-    Ok(columns.columns.len())
-}
-
 /// Refuses a column change that would change an existing view's width.
 fn refuse_changed_view_width(
     schema: &Schema,
@@ -1673,12 +1639,6 @@ enum NewRelationKind<'a> {
         /// table: `relhasindex`.
         has_index: bool,
     },
-    View {
-        natts: usize,
-    },
-    MaterializedView {
-        natts: usize,
-    },
     Sequence,
     Index {
         /// The table of the index, in the same namespace. Its owner owns
@@ -1695,8 +1655,6 @@ impl NewRelationKind<'_> {
     fn relation_kind(&self) -> RelationKind {
         match self {
             Self::Table { .. } => RelationKind::Table,
-            Self::View { .. } => RelationKind::View,
-            Self::MaterializedView { .. } => RelationKind::MaterializedView,
             Self::Sequence => RelationKind::Sequence,
             Self::Index { .. } => RelationKind::Index,
         }
@@ -2165,47 +2123,6 @@ fn emit_indkey_after_dropped_column(
         crate::indexes::emit_set_indkey(program, schema, index.oid, &new_positions)?;
     }
     Ok(())
-}
-
-/// Writes the rows of pg_depend of the `_RETURN` rule of the new view
-/// `view`, whose oid is in `view_oid_reg`: the rule is part of the view,
-/// and depends on each table and view that the view reads.
-fn emit_view_rule_dependencies(
-    program: &mut ProgramBuilder,
-    ctx: &CmdContext<'_>,
-    view: &turso_core::CreateView<'_>,
-    view_oid_reg: usize,
-) -> turso_core::Result<()> {
-    // FIXME(pg-rewrite): pg_rewrite is not a stored catalog, so a rule has
-    // no oid of its own. Its oid is the oid of its view plus a constant.
-    let rule_oid_reg = program.alloc_register();
-    program.emit_insn(Insn::Copy {
-        src_reg: view_oid_reg,
-        dst_reg: rule_oid_reg,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::AddImm {
-        register: rule_oid_reg,
-        value: crate::catalog::VIEW_RULE_OID_OFFSET,
-    });
-    let rule = ObjectAddress::rule(Oid::Register(rule_oid_reg));
-    let part_of_view = Dependency {
-        dependent: rule,
-        referenced: ObjectAddress::relation(Oid::Register(view_oid_reg)),
-        kind: DependencyKind::Internal,
-    };
-    let reads = crate::catalog::relations_read_by_view(ctx.schema, view.namespace, view.select)
-        .into_iter()
-        .map(|read_oid| Dependency {
-            dependent: rule,
-            referenced: ObjectAddress::relation(Oid::Value(read_oid)),
-            kind: DependencyKind::Normal,
-        });
-    depends::emit_dependencies(
-        program,
-        ctx.schema,
-        std::iter::once(part_of_view).chain(reads),
-    )
 }
 
 /// Follows the drop of a column in pg_depend: the rows that name the
@@ -3384,9 +3301,6 @@ fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
             checks,
             has_index,
         } => (*natts, *checks, *has_index),
-        NewRelationKind::View { natts } | NewRelationKind::MaterializedView { natts } => {
-            (*natts, 0, false)
-        }
         // A sequence is read as the row `(last_value, log_cnt, is_called)`.
         NewRelationKind::Sequence => (3, 0, false),
         NewRelationKind::Index { row, .. } => (row.columns.len(), 0, false),
