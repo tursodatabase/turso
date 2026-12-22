@@ -4,6 +4,7 @@ use crate::ast::{self, Expr, UnaryOperator};
 use crate::dialect::{
     CastContext, Dialect, DialectOrdering, KeyRequirement, OperandType, OperatorChoice, Untyped,
 };
+use branches::{likely, unlikely};
 use compact_str::CompactString;
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
@@ -122,6 +123,38 @@ impl CollationSeq {
         }
     }
 
+    /// Whether `lhs` and `rhs` are equal under this collation (same result as
+    /// `self.compare(lhs, rhs).is_eq()`).
+    #[turso_macros::spec(ensures: |out| *out == self.compare(lhs, rhs).is_eq())]
+    #[inline(always)]
+    pub(crate) fn values_equal(&self, lhs: ValueRef, rhs: ValueRef) -> bool {
+        let Self::Text(collation) = self else {
+            return self.compare(lhs, rhs).is_eq();
+        };
+        match (lhs, rhs) {
+            (ValueRef::Numeric(Numeric::Integer(a)), ValueRef::Numeric(Numeric::Integer(b))) => {
+                a == b
+            }
+            (ValueRef::Text(lhs), ValueRef::Text(rhs)) => {
+                if let Some(equal) =
+                    collation.bytes_equal(lhs.as_str().as_bytes(), rhs.as_str().as_bytes())
+                {
+                    return equal;
+                }
+
+                collation
+                    .compare_strings(lhs.as_str(), rhs.as_str())
+                    .is_eq()
+            }
+            (ValueRef::Blob(lhs), ValueRef::Blob(rhs)) => lhs == rhs,
+            (ValueRef::Null, ValueRef::Null) => true,
+            (ValueRef::Numeric(a), ValueRef::Numeric(b)) => a == b,
+            (ValueRef::Null | ValueRef::Numeric(_) | ValueRef::Text(_) | ValueRef::Blob(_), _) => {
+                false
+            }
+        }
+    }
+
     /// Orders two values. With a type's order, as the type orders them.
     /// Otherwise values of different kinds order as NULL, numbers, text,
     /// blobs, and two texts compare with the text collation.
@@ -179,6 +212,7 @@ impl CollationSeq {
     /// Feeds `value` to `hasher` so that values that [Self::compare] calls
     /// equal hash the same. Integers hash like the equal REAL, so 10 and 10.0
     /// land in the same bucket.
+    #[inline]
     pub(crate) fn hash_value(&self, value: ValueRef, hasher: &mut impl Hasher) {
         let collation = match self {
             Self::Type(ordering) => return ordering.hash(value, hasher),
@@ -274,17 +308,36 @@ impl TextCollation {
         }
     }
 
+    #[inline]
     fn hash_text(self, text: &str, hasher: &mut impl Hasher) {
         match self {
             Self::Binary => hasher.write(text.as_bytes()),
             Self::NoCase => {
-                // Stops at the first NUL like the comparison does.
+                // Stops at the first NUL like the comparison does. Fold in
+                // 64-byte stack chunks so the hasher mixes whole words instead
+                // of one byte at a time.
                 hasher.write_usize(text.len());
-                for byte in text.bytes() {
-                    hasher.write_u8(byte.to_ascii_lowercase());
-                    if byte == 0 {
+                let mut buf = [0u8; 64];
+                let mut bytes = text.as_bytes();
+
+                while !bytes.is_empty() {
+                    let chunk_len = bytes.len().min(buf.len());
+                    let chunk = &bytes[..chunk_len];
+                    let mut has_nul = false;
+
+                    for (dst, &src) in buf[..chunk_len].iter_mut().zip(chunk) {
+                        *dst = src.to_ascii_lowercase();
+                        has_nul |= src == 0;
+                    }
+
+                    if unlikely(has_nul) {
+                        let nul_pos = chunk.iter().position(|&b| b == 0).expect("has_nul is true");
+                        hasher.write(&buf[..=nul_pos]);
                         break;
                     }
+
+                    hasher.write(&buf[..chunk_len]);
+                    bytes = &bytes[chunk_len..];
                 }
             }
             Self::Rtrim => hasher.write(text.trim_end_matches(' ').as_bytes()),
@@ -303,6 +356,23 @@ impl TextCollation {
             Self::Rtrim => rtrim_cmp(lhs, rhs),
             Self::Locale(id) => LocaleCollationRegistry::global().compare(id, lhs, rhs),
             Self::Custom(number) => custom_collation(number).compare(lhs, rhs),
+        }
+    }
+
+    /// Whether two UTF-8 texts are equal under this collation, found from
+    /// their bytes. Returns `None` for a collation that must decode the
+    /// characters or call back.
+    #[turso_macros::spec(ensures: |out| match (out, std::str::from_utf8(lhs), std::str::from_utf8(rhs)) {
+        (Some(equal), Ok(lhs), Ok(rhs)) => *equal == self.compare_strings(lhs, rhs).is_eq(),
+        _ => true,
+    })]
+    #[inline(always)]
+    pub(crate) fn bytes_equal(self, lhs: &[u8], rhs: &[u8]) -> Option<bool> {
+        match self {
+            Self::Binary => Some(lhs == rhs),
+            Self::NoCase => Some(nocase_bytes_eq(lhs, rhs)),
+            Self::Rtrim => Some(trim_ascii_spaces_end(lhs) == trim_ascii_spaces_end(rhs)),
+            Self::Locale(_) | Self::Custom(_) => None,
         }
     }
 }
@@ -336,6 +406,47 @@ fn nocase_cmp(lhs: &str, rhs: &str) -> Ordering {
         }
     }
     lhs.len().cmp(&rhs.len())
+}
+
+#[inline(always)]
+fn nocase_bytes_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+
+    if likely(lhs.eq_ignore_ascii_case(rhs)) {
+        return true;
+    }
+
+    nocase_bytes_eq_until_nul(lhs, rhs)
+}
+
+#[cold]
+#[inline(never)]
+fn nocase_bytes_eq_until_nul(lhs: &[u8], rhs: &[u8]) -> bool {
+    for (&left, &right) in lhs.iter().zip(rhs) {
+        let left = left.to_ascii_lowercase();
+        let right = right.to_ascii_lowercase();
+
+        if left != right {
+            return false;
+        }
+
+        if left == 0 {
+            return true;
+        }
+    }
+
+    true
+}
+
+#[inline(always)]
+fn trim_ascii_spaces_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b' ', rest)) = bytes.split_last() {
+        bytes = rest;
+    }
+
+    bytes
 }
 
 #[inline(always)]
@@ -2711,6 +2822,80 @@ mod tests {
         table_references
     }
 
+    #[test]
+    fn test_collation_eq_and_hash_agree_with_compare_across_all_value_pairs() {
+        // Given an adversarial corpus of SQLite values across all types, float/int edges, NaNs, collations, and NULs
+        use crate::Value;
+        use std::collections::hash_map::DefaultHasher;
+        let values = [
+            Value::Null,
+            Value::from_i64(0),
+            Value::from_f64(0.0),
+            Value::from_f64(-0.0),
+            Value::from_i64(1),
+            Value::from_f64(1.0),
+            Value::from_i64(-1),
+            Value::from_f64(-1.0),
+            Value::from_i64(1i64 << 53),
+            Value::from_f64((1i64 << 53) as f64),
+            Value::from_i64((1i64 << 53) + 1),
+            Value::from_i64(i64::MIN),
+            Value::from_f64(i64::MIN as f64),
+            Value::from_i64(i64::MIN + 1),
+            Value::from_i64(i64::MAX - 1024),
+            Value::from_f64((i64::MAX - 1024) as f64),
+            Value::from_i64(i64::MAX),
+            Value::from_f64(i64::MAX as f64),
+            Value::from_f64(f64::INFINITY),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_f64(f64::from_bits(0x7ff8_0000_0000_0000)),
+            Value::from_f64(f64::from_bits(0xfff8_0000_0000_0001)),
+            Value::build_text(""),
+            Value::build_text("   "),
+            Value::build_text("abc"),
+            Value::build_text("ABC"),
+            Value::build_text("abc  "),
+            Value::build_text("ABC  "),
+            Value::build_text("aB\0xyz"),
+            Value::build_text("Ab\0QQQ"),
+            Value::build_text("aB\0xyzz"),
+            Value::build_text("Ä"),
+            Value::build_text("ä"),
+            Value::from_slice(&[]).unwrap(),
+            Value::from_slice(&[0, 1, 2]).unwrap(),
+            Value::from_slice(b"abc").unwrap(),
+        ];
+        let hash_of = |collation: &CollationSeq, v: ValueRef| {
+            let mut hasher = DefaultHasher::new();
+            collation.hash_value(v, &mut hasher);
+            hasher.finish()
+        };
+
+        // When comparing every pair of values under BINARY, NOCASE, and RTRIM
+        for collation in [
+            CollationSeq::BINARY,
+            CollationSeq::NOCASE,
+            CollationSeq::RTRIM,
+        ] {
+            for a in &values {
+                for b in &values {
+                    let eq = collation.values_equal(a.as_ref(), b.as_ref());
+                    let cmp_eq = collation.compare(a.as_ref(), b.as_ref()).is_eq();
+
+                    // Then CollationSeq::values_equal matches compare().is_eq() and equal values always share a hash
+                    assert_eq!(eq, cmp_eq, "collation={collation:?} a={a:?} b={b:?}");
+                    if eq {
+                        assert_eq!(
+                            hash_of(&collation, a.as_ref()),
+                            hash_of(&collation, b.as_ref()),
+                            "equal values must hash identically: collation={collation:?} a={a:?} b={b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct ArbCollateValue(crate::types::Value);
 
@@ -2801,18 +2986,25 @@ mod tests {
             h.finish()
         };
 
-        // When comparing and hashing under BINARY, NOCASE, and RTRIM
+        // When checking equality and hashing under BINARY, NOCASE, and RTRIM
         for collation in [
             CollationSeq::BINARY,
             CollationSeq::NOCASE,
             CollationSeq::RTRIM,
         ] {
-            if collation.compare(a.0.as_ref(), b.0.as_ref()).is_eq()
+            let eq_ab = collation.values_equal(a.0.as_ref(), b.0.as_ref());
+            let eq_ba = collation.values_equal(b.0.as_ref(), a.0.as_ref());
+            let cmp_eq = collation.compare(a.0.as_ref(), b.0.as_ref()).is_eq();
+
+            // Then values_equal matches compare().is_eq(), is symmetric, and equal values hash identically on both hashers
+            if eq_ab != cmp_eq || eq_ab != eq_ba {
+                return false;
+            }
+            if eq_ab
                 && (hash_default(&collation, a.0.as_ref())
                     != hash_default(&collation, b.0.as_ref())
                     || hash_rapid(&collation, a.0.as_ref()) != hash_rapid(&collation, b.0.as_ref()))
             {
-                // Then equal values must always hash identically on both hashers
                 return false;
             }
         }
@@ -2877,7 +3069,7 @@ mod tests {
                 b,
                 crate::types::TextSubtype::Text,
             ));
-            CollationSeq::NOCASE.compare(va, vb).is_eq()
+            CollationSeq::NOCASE.values_equal(va, vb)
         };
 
         // When comparing and hashing case-flipped pairs and equal-length post-NUL-divergent pairs
