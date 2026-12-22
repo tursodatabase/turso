@@ -162,12 +162,8 @@ jobs:
         with:
           version: 0.15.2
       - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@v2
-        if: ${{ contains(matrix.settings.target, 'musl') }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          tool: cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+        if: contains(matrix.settings.target, 'musl')
       - name: Setup toolchain
         run: ${{ matrix.settings.setup }}
         if: ${{ matrix.settings.setup }}
@@ -234,24 +230,31 @@ jobs:
             bindings/javascript/sync/packages/native/sync.*.node
             bindings/javascript/sync/packages/wasm/sync.*.wasm
           if-no-files-found: error
-  test-db-linux-x64-gnu-binding:
-    name: Test DB bindings on Linux-x64-gnu - node@${{ matrix.node }}
+  test-db-linux-binding:
+    name: Test DB bindings on Linux-${{ matrix.target }} - node@${{ matrix.node }}
     timeout-minutes: 30
     needs:
       - build
     strategy:
       fail-fast: false
       matrix:
+        target:
+          - x64-gnu
+          - x64-musl
+          - arm64-musl
         node:
           - "22"
           - "24"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ matrix.target == 'arm64-musl' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup node
         uses: useblacksmith/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
+      - name: Install musl variants of the test tools alongside glibc
+        if: contains(matrix.target, 'musl')
+        run: yarn config set --json supportedArchitectures.libc '["current", "musl"]'
       - name: Install dependencies
         run: yarn install
       - name: Build common
@@ -266,48 +269,9 @@ jobs:
         run: ls -R .
         shell: bash
       - name: Test bindings
-        run: docker run --rm -v $(pwd):/build -w /build node:${{ matrix.node }}-slim yarn workspace @tursodatabase/database test
-  test-db-linux-musl-binding:
-    name: Test DB bindings on Linux-${{ matrix.arch }}-musl - node@${{ matrix.node }}
-    timeout-minutes: 30
-    needs:
-      - build
-    strategy:
-      fail-fast: false
-      matrix:
-        arch:
-          - x64
-          - arm64
-        node:
-          - "22"
-          - "24"
-    runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup node
-        uses: useblacksmith/setup-node@v5
-        with:
-          node-version: ${{ matrix.node }}
-      # The tests run in an Alpine container, so the native packages that the
-      # test tooling depends on must be installed in their musl variants too.
-      - name: Install dependencies
-        run: |
-          yarn config set --json supportedArchitectures.libc '["current", "musl"]'
-          yarn install
-      - name: Build common
-        run: yarn workspace @tursodatabase/database-common build
-      - name: Download all DB artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: bindings/javascript
-          merge-multiple: true
-          pattern: 'db*'
-      - name: List packages
-        run: ls -R .
-        shell: bash
-      - name: Test bindings
-        run: docker run --rm -v $(pwd):/build -w /build node:${{ matrix.node }}-alpine yarn workspace @tursodatabase/database test
+        run: docker run --rm -v $(pwd):/build -w /build node:${{ matrix.node }}-${{ contains(matrix.target, 'musl') && 'alpine' || 'slim' }} yarn workspace @tursodatabase/database test
       - name: Test the packed database without workspace binaries
+        if: contains(matrix.target, 'musl')
         run: |
           yarn workspace @tursodatabase/database tsc-build
           cd packages/native
@@ -315,7 +279,7 @@ jobs:
           yarn napi-artifacts
           yarn napi prepublish -t npm --skip-optional-publish --no-gh-release
           mkdir packs
-          npm pack --pack-destination packs ../common . ./npm/linux-${{ matrix.arch }}-musl
+          npm pack --pack-destination packs ../common . ./npm/linux-${{ matrix.target }}
           docker run --rm -i --network none -v "$PWD/packs:/packs:ro" -w /app node:${{ matrix.node }}-alpine \
             sh -ec 'npm install --offline --no-audit --no-fund /packs/*.tgz && node --input-type=module' <<'JS'
           import assert from 'node:assert/strict';
@@ -580,8 +544,7 @@ jobs:
       contents: read
       id-token: write
     needs:
-      - test-db-linux-x64-gnu-binding
-      - test-db-linux-musl-binding
+      - test-db-linux-binding
       - test-db-windows-x64-msvc-binding
       - test-db-wasm-binding
       - test-sync-linux-x64-gnu-binding
