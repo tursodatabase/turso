@@ -460,8 +460,9 @@ CREATE TRIGGER name BEFORE { INSERT | UPDATE | DELETE }
 Defines a trigger that executes a trigger function, which `CREATE FUNCTION
 ... LANGUAGE plpgsql` defines, for each row that the event changes. The
 arguments are strings, numbers or names, which the function gets as text.
-The trigger is listed in `pg_trigger`. It depends on its function and on its
-table in `pg_depend`. A trigger name is unique for each table.
+The trigger is listed in `pg_trigger`, and `pg_get_triggerdef` gives its
+statement. It depends on its function and on its table in `pg_depend`. A
+trigger name is unique for each table.
 
 tursopg cannot run a trigger function yet. A statement that fires the
 trigger fails with `0A000` when it is prepared, also when it changes no row.

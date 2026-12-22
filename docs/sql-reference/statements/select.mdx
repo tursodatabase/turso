@@ -692,8 +692,9 @@ during `pg_dump` discovery. It also exposes the hidden system column
 `tableoid`, which must be selected explicitly and is not included in
 `SELECT *`.
 
-`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL,
-also for a trigger of `CREATE TRIGGER`.
+`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` give the
+`CREATE TRIGGER` statement of a trigger, as PostgreSQL writes it. They return
+NULL for missing trigger OIDs and NULL arguments.
 
 `pg_partition_ancestors(regclass)` works in the `FROM` clause and returns no
 rows, because partitioned tables are not supported. It also works as a whole

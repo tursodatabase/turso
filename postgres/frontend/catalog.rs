@@ -3538,7 +3538,7 @@ impl SnapshotRows for PgTablesTable {
             tablespace name,
             hasindexes INTEGER,
             hasrules INTEGER,
-            hastriggers INTEGER,
+            hastriggers BOOLEAN,
             rowsecurity INTEGER
         ) STRICT";
     const TABLE_OID: Option<i64> = None;
@@ -3552,6 +3552,10 @@ impl SnapshotRows for PgTablesTable {
 
         for (namespace, name, table) in tables {
             let btree = table.btree().expect("user tables are B-trees");
+            // As pg_class.relhastriggers says it.
+            let has_triggers = crate::classes::class_catalog(&schema)
+                .and_then(|classes| classes.get_by_name(namespace, &name))
+                .is_some_and(|class| class.relhastriggers);
             rows.push(vec![
                 Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
                 Value::Text(btree.name.as_str().to_string().into()),               // tablename
@@ -3559,7 +3563,7 @@ impl SnapshotRows for PgTablesTable {
                 Value::Null,        // tablespace
                 Value::from_i64(0), // hasindexes
                 Value::from_i64(0), // hasrules
-                Value::from_i64(0), // hastriggers
+                Value::from_i64(i64::from(has_triggers)),
                 Value::from_i64(0), // rowsecurity
             ]);
         }
