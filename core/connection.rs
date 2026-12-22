@@ -329,6 +329,8 @@ impl Drop for ExplicitCheckpointGuard {
 pub struct StorageStats {
     page_size: u32,
     page_count: u32,
+    /// Less than `page_count`, or 0 in a database without pages:
+    /// [`StorageStatsRead::read`] refuses a header that counts otherwise.
     freelist_count: u32,
     logical_log_bytes: u64,
 }
@@ -374,7 +376,10 @@ impl StorageStatsRead {
     /// Returns [`IOResult::IO`] when the query waits for storage: wait for
     /// the completions and call `read` again. Do not run other statements
     /// on the connection until it returns [`IOResult::Done`] or an error,
-    /// or until this value is dropped.
+    /// or until this value is dropped. Returns [`LimboError::Corrupt`]
+    /// when the header counts free pages, but not more pages than free
+    /// pages. That error is about the read only: it does not undo a write
+    /// that the caller made before the read.
     pub fn read(&mut self) -> Result<IOResult<StorageStats>> {
         let statement = match &mut self.statement {
             Some(statement) => statement,
@@ -401,6 +406,16 @@ impl StorageStatsRead {
         let mut stats = self.stats.ok_or_else(|| {
             LimboError::InternalError("storage stats query returned no row".to_string())
         })?;
+        // Page 1 is never free, so the free pages are fewer than the pages.
+        // A database without pages has no free pages. Only a damaged header
+        // counts otherwise. Without this check the used pages would be 0
+        // or a negative count.
+        if stats.freelist_count != 0 && stats.freelist_count >= stats.page_count {
+            return Err(LimboError::Corrupt(format!(
+                "the header counts {} free pages, but only {} pages",
+                stats.freelist_count, stats.page_count
+            )));
+        }
         if let Some(mv_store) = self.connection.mv_store().as_ref() {
             stats.logical_log_bytes = mv_store.logical_log_offset();
         }

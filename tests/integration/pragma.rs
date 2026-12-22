@@ -4,7 +4,9 @@ use crate::queued_io::QueuedIo;
 use asserting::prelude::*;
 use rusqlite::types::Value as RValue;
 use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, IOResult, SessionRole, StepResult, Value};
+use turso_core::{
+    ConnectOpts, Connection, Database, IOResult, SessionRole, StepResult, StorageStats, Value,
+};
 use turso_sqlite::SqliteDialect;
 
 #[turso_macros::test(mvcc)]
@@ -513,6 +515,69 @@ fn test_storage_stats_returns_io_and_matches_pragmas() -> anyhow::Result<()> {
     // The read ended its read transaction, so the connection can write.
     conn.execute("INSERT INTO t1 VALUES (1)")?;
     Ok(())
+}
+
+/// A database that has no pages has 0 free pages in 0 pages. These equal
+/// counts are not a damaged header.
+#[test]
+fn test_storage_stats_of_a_database_without_pages_are_zero() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    let stats = read_storage_stats(&db, &conn).unwrap();
+
+    assert_eq!(stats.page_count(), 0);
+    assert_eq!(stats.freelist_count(), 0);
+}
+
+/// Page 1 is never free. So a header that counts as many free pages as
+/// pages, or more, is damaged. The read reports the damage, and gives no
+/// size.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_storage_stats_refuses_as_many_free_pages_as_pages(db: TempDatabase) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let page_count = read_storage_stats(&db, &conn).unwrap().page_count();
+    // Close the database, so that the next open reads the header from the
+    // file.
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+
+    for free_pages in [page_count, page_count + 1] {
+        // The 4 bytes at offset 36 of the header are the count of freelist
+        // pages.
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(36)).unwrap();
+        file.write_all(&free_pages.to_be_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        let error = read_storage_stats(&db, &conn).unwrap_err();
+        assert!(
+            matches!(error, turso_core::LimboError::Corrupt(_)),
+            "{free_pages} free pages in {page_count} pages: {error}"
+        );
+    }
+}
+
+/// Reads the storage stats of `conn`, and waits for the page reads.
+fn read_storage_stats(
+    db: &TempDatabase,
+    conn: &Arc<Connection>,
+) -> turso_core::Result<StorageStats> {
+    let mut read = conn.storage_stats();
+    loop {
+        match read.read()? {
+            IOResult::Done(stats) => return Ok(stats),
+            IOResult::IO(completions) => completions.wait(&*db.io)?,
+        }
+    }
 }
 
 /// A pragma table-valued function must wait for the page reads of the
