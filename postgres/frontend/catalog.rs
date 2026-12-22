@@ -1602,10 +1602,7 @@ pub(crate) static BUILTIN_CATALOGS: LazyLock<Vec<(i64, &'static str, RelationKin
     });
 
 /// The exposed columns, excluding hidden implementation and system columns.
-pub(crate) fn builtin_catalog_columns(
-    schema: &Schema,
-    name: &str,
-) -> Vec<turso_core::schema::Column> {
+fn builtin_catalog_columns(schema: &Schema, name: &str) -> Vec<turso_core::schema::Column> {
     // A catalog with a stored table has the columns of its overlay, which
     // a statement reads. The stored table declares another type for some.
     if let Some(columns) = crate::catalog_table::overlay_columns(name) {
