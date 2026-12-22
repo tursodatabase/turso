@@ -111,6 +111,16 @@ impl FkActionCompileStack {
         }
     }
 
+    /// Whether one of the action programs being compiled runs inside a statement that
+    /// writes to the child table of `fk_ref`. The first program runs inside the user's
+    /// statement, and each other program inside the program before it.
+    fn runs_inside_a_write_to_child_of(&self, fk_ref: &ResolvedFkRef) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .any(|entry| fk_ref.child_is_parent_of(&entry.foreign_key))
+    }
+
     /// Whether the innermost action program being compiled is the SET
     /// DEFAULT action of `foreign_key`.
     fn compiles_set_default_of(&self, foreign_key: &Arc<ForeignKey>) -> bool {
@@ -567,11 +577,12 @@ struct PreparedParentUpdateKeys<'a> {
 }
 
 /// Consecutive foreign keys, in `affected_parent_fks` order, that reference
-/// the same parent key.
+/// the same parent key and have the same [referenced_key_change].
 #[derive(Clone, Copy)]
 struct ParentKeyRun<'a> {
     /// The index of the parent key in `PreparedParentUpdateKeys::keys`.
     key_idx: usize,
+    key_change: ReferencedKeyChange,
     fks: &'a [ResolvedFkRef],
 }
 
@@ -713,13 +724,18 @@ pub(super) fn emit_fk_update_checks(
     )?;
 
     // Phase 2: Parent OLD checks, in dialect.foreign_key_order().
-    for &ParentKeyRun { key_idx, fks } in &prepared.runs {
+    for &ParentKeyRun {
+        key_idx,
+        key_change,
+        fks,
+    } in &prepared.runs
+    {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
         let changed = program.allocate_label();
         emit_key_change_check(
             program,
-            resolver.catalog.dialect.referenced_key_change(),
+            key_change,
             key.old_key_start,
             key.new_key_start,
             key.parent_key.iter().map(|parent| &parent.collation),
@@ -733,7 +749,6 @@ pub(super) fn emit_fk_update_checks(
             fks,
             table_btree,
             key.old_key_start,
-            key.new_key_start,
             old_rowid_reg,
             new_start_reg,
             new_rowid_reg,
@@ -764,7 +779,12 @@ pub(super) fn emit_fk_update_checks(
     }
 
     // Phase 4: Parent NEW repair decrements.
-    for &ParentKeyRun { key_idx, fks } in &prepared.runs {
+    for &ParentKeyRun {
+        key_idx,
+        key_change,
+        fks,
+    } in &prepared.runs
+    {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
         // The run skips its probes only when all its keys count in one
@@ -782,7 +802,7 @@ pub(super) fn emit_fk_update_checks(
         let changed = program.allocate_label();
         emit_key_change_check(
             program,
-            resolver.catalog.dialect.referenced_key_change(),
+            key_change,
             key.old_key_start,
             key.new_key_start,
             key.parent_key.iter().map(|parent| &parent.collation),
@@ -911,12 +931,17 @@ fn prepare_parent_update_keys<'a>(
     let mut run_start = 0;
     while run_start < key_indices.len() {
         let key_idx = key_indices[run_start];
+        let key_change = referenced_key_change(resolver, &affected_parent_fks[run_start]);
         let mut run_end = run_start + 1;
-        while run_end < key_indices.len() && key_indices[run_end] == key_idx {
+        while run_end < key_indices.len()
+            && key_indices[run_end] == key_idx
+            && referenced_key_change(resolver, &affected_parent_fks[run_end]) == key_change
+        {
             run_end += 1;
         }
         runs.push(ParentKeyRun {
             key_idx,
+            key_change,
             fks: &affected_parent_fks[run_start..run_end],
         });
         run_start = run_end;
@@ -929,14 +954,12 @@ fn prepare_parent_update_keys<'a>(
 /// `old_key_start`. For a self-referencing key, the table scan skips the
 /// current row (which still holds its OLD child key on disk) and a direct
 /// comparison checks whether this row's NEW child key references `old_key_start`.
-/// When the new parent key equals the old one, that comparison runs only for RESTRICT.
 #[expect(clippy::too_many_arguments)]
 fn emit_fk_parent_old_probes(
     program: &mut ProgramBuilder,
     fks: &[ResolvedFkRef],
     table_btree: &BTreeTable,
     old_key_start: usize,
-    new_key_start: usize,
     old_rowid_reg: usize,
     new_start_reg: usize,
     new_rowid_reg: usize,
@@ -957,25 +980,6 @@ fn emit_fk_parent_old_probes(
             resolver,
         )?;
         if is_self_ref {
-            let own_key_is_equal = program.allocate_label();
-            // The new key can equal the old one with other bytes, such as numeric 1.00 and 1.0.
-            // Then the row still has the key that its child key references. RESTRICT fails for
-            // it anyway, as in PostgreSQL.
-            if resolver.catalog.dialect.referenced_key_change()
-                == ReferencedKeyChange::OtherStoredBytes
-                && !restrict_fails_at_once(resolver, fk_ref.fk.on_update)
-            {
-                let own_key_is_unequal = program.allocate_label();
-                emit_unequal_key_check(
-                    program,
-                    old_key_start,
-                    new_key_start,
-                    fk_ref.parent_key().map(|parent| &parent.collation),
-                    own_key_is_equal,
-                    own_key_is_unequal,
-                );
-                program.preassign_label_to_next_insn(own_key_is_unequal);
-            }
             emit_fk_self_ref_old_key_check(
                 program,
                 fk_ref,
@@ -986,7 +990,6 @@ fn emit_fk_parent_old_probes(
                 layout,
                 resolver,
             )?;
-            program.preassign_label_to_next_insn(own_key_is_equal);
         }
     }
     Ok(())
@@ -994,8 +997,8 @@ fn emit_fk_parent_old_probes(
 
 /// Checks whether a self-referencing row's NEW child key references its own
 /// OLD parent key in `old_key_start`. Runs inside the `ParentProbePass::Old`
-/// key-changed block, so the violation is reported as a parent-side violation before
-/// this row's child-side NEW checks run.
+/// key-changed block (so `old_key != new_key`), so the violation is reported
+/// as a parent-side violation before this row's child-side NEW checks run.
 #[expect(clippy::too_many_arguments)]
 fn emit_fk_self_ref_old_key_check(
     program: &mut ProgramBuilder,
@@ -1799,8 +1802,26 @@ fn copy_key_from_values(
     Ok(())
 }
 
-/// Emit instructions that jump to `skip_label` when the parent key did not change and to
-/// `changed_label` when it did ([crate::dialect::Dialect::referenced_key_change]).
+/// When an UPDATE changes the parent key of `fk_ref`.
+fn referenced_key_change(resolver: &Resolver, fk_ref: &ResolvedFkRef) -> ReferencedKeyChange {
+    // FIXME(pg-triggers): PostgreSQL runs the triggers of a foreign key after the whole
+    // statement. We run them after each row. When the statement also updates the child table,
+    // a later child row still has its old key, so RESTRICT would fail for
+    // `UPDATE t SET a = 1.00, b = NULL`, where b references a. Until we have a queue of
+    // triggers, such a key changes only when its value does.
+    let statement_writes_to_child = fk_ref.is_self_referencing()
+        || resolver
+            .fork_shared
+            .fk_action_compile_stack
+            .runs_inside_a_write_to_child_of(fk_ref);
+    if statement_writes_to_child {
+        return ReferencedKeyChange::UnequalValue;
+    }
+    resolver.catalog.dialect.referenced_key_change()
+}
+
+/// Emit instructions that jump to `skip_label` when the parent key did not change by `rule`
+/// and to `changed_label` when it did.
 fn emit_key_change_check<'a>(
     program: &mut ProgramBuilder,
     rule: ReferencedKeyChange,
@@ -2609,7 +2630,7 @@ pub(super) fn fire_fk_update_actions(
         let key_changed = program.allocate_label();
         emit_key_change_check(
             program,
-            resolver.catalog.dialect.referenced_key_change(),
+            referenced_key_change(resolver, fk_ref),
             old_key_start,
             new_key_start,
             fk_ref.parent_key().map(|parent| &parent.collation),

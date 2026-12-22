@@ -502,11 +502,15 @@ expect {
     100|{"a": 1, "b": 2}|1 year|NaN
 }
 
-# A foreign key that references its own table. The updated row references
-# its own old key. Its new key is equal to the old one, so NO ACTION passes
-# and the actions change the row itself too. RESTRICT fails for the row
-# itself.
+# A foreign key that references its own table.
+#
+# PostgreSQL runs the actions of a foreign key after the whole statement.
+# tursopg runs them after each row, when a later row still has the child key
+# that the statement replaces. So when the statement updates the child table
+# too, tursopg compares the values, not the bytes: the actions do not run for
+# an equal key, and RESTRICT passes.
 
+@compat-gap "syntax:foreign-key"
 test fk-on-update-cascade-of-a-self-reference-runs-for-an-equal-key-with-other-bytes {
     CREATE TABLE t (id int, a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE CASCADE);
     INSERT INTO t VALUES (1, 1.0, 1.0), (2, 2.0, 1.0);
@@ -517,7 +521,12 @@ expect {
     1.00|1.00
     2.0|1.00
 }
+expect @tursopg {
+    1.00|1.0
+    2.0|1.0
+}
 
+@compat-gap "syntax:foreign-key"
 test fk-on-update-set-null-of-a-self-reference-runs-for-an-equal-key-with-other-bytes {
     CREATE TABLE t (id int, a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE SET NULL);
     INSERT INTO t VALUES (1, 1.0, 1.0), (2, 2.0, 1.0);
@@ -528,7 +537,12 @@ expect {
     1.00|t
     2.0|t
 }
+expect @tursopg {
+    1.00|f
+    2.0|f
+}
 
+@compat-gap "syntax:foreign-key"
 test fk-on-update-set-default-of-a-self-reference-runs-for-an-equal-key-with-other-bytes {
     CREATE TABLE t (id int, a numeric PRIMARY KEY, b numeric DEFAULT 2.0 REFERENCES t ON UPDATE SET DEFAULT);
     INSERT INTO t VALUES (2, 2.0, NULL), (1, 1.0, 1.0), (3, 3.0, 1.0);
@@ -538,6 +552,10 @@ test fk-on-update-set-default-of-a-self-reference-runs-for-an-equal-key-with-oth
 expect {
     1.00|2.0
     3.0|2.0
+}
+expect @tursopg {
+    1.00|1.0
+    3.0|1.0
 }
 
 test fk-on-update-no-action-of-a-self-reference-passes-for-an-equal-key-with-other-bytes {
@@ -563,6 +581,7 @@ expect {
 
 # The action runs after the UPDATE and gives the child key of the row the
 # new parent key.
+@compat-gap "syntax:foreign-key"
 test fk-on-update-cascade-of-a-self-reference-replaces-the-child-key-that-the-update-assigns {
     CREATE TABLE t (a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE CASCADE);
     INSERT INTO t VALUES (1.0, 1.0);
@@ -572,23 +591,125 @@ test fk-on-update-cascade-of-a-self-reference-replaces-the-child-key-that-the-up
 expect {
     1.00|1.00
 }
+expect @tursopg {
+    1.00|1.000
+}
 
+@compat-gap "syntax:foreign-key"
 test fk-on-update-restrict-of-a-self-reference-fails-for-the-row-itself {
     CREATE TABLE t (a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE RESTRICT);
     INSERT INTO t VALUES (1.0, 1.0);
     UPDATE t SET a = 1.00;
+    SELECT a, b FROM t;
 }
 @sqlstate 23001
 expect error {
     update or delete on table "t" violates RESTRICT setting of foreign key constraint "t_b_fkey" on table "t"
 }
+expect @tursopg {
+    1.00|1.0
+}
 
+@compat-gap "syntax:foreign-key"
 test fk-on-update-restrict-of-a-self-reference-fails-for-another-row {
     CREATE TABLE t (a numeric PRIMARY KEY, b numeric REFERENCES t ON UPDATE RESTRICT);
     INSERT INTO t VALUES (1.0, NULL), (2.0, 1.0);
     UPDATE t SET a = 1.00 WHERE a = 1;
+    SELECT a, b IS NULL FROM t ORDER BY b;
 }
 @sqlstate 23001
 expect error {
     update or delete on table "t" violates RESTRICT setting of foreign key constraint "t_b_fkey" on table "t"
+}
+expect @tursopg {
+    2.0|f
+    1.00|t
+}
+
+# Row 1 changes first, while row 2 still references its key.
+test fk-on-update-restrict-of-a-self-reference-passes-when-a-later-row-drops-its-reference {
+    CREATE TABLE t (id int PRIMARY KEY, a numeric UNIQUE, b numeric REFERENCES t (a) ON UPDATE RESTRICT);
+    INSERT INTO t VALUES (1, 1.0, NULL), (2, NULL, 1.0);
+    UPDATE t SET a = a + 0.00, b = NULL;
+    SELECT id, a, b FROM t ORDER BY id;
+}
+expect {
+    1|1.00|
+    2||
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-on-update-set-null-of-a-self-reference-replaces-the-child-key-that-a-later-row-gets {
+    CREATE TABLE t (id int PRIMARY KEY, a numeric UNIQUE, b numeric REFERENCES t (a) ON UPDATE SET NULL);
+    INSERT INTO t VALUES (1, 1.0, NULL), (2, NULL, 1.0);
+    UPDATE t SET a = a + 0.00, b = 1.000;
+    SELECT id, a, b FROM t ORDER BY id;
+}
+expect {
+    1|1.00|
+    2||
+}
+expect @tursopg {
+    1|1.00|1.000
+    2||1.000
+}
+
+# Two tables that reference each other. The update of t changes u, and the
+# change of u looks at the rows of t.
+
+test fk-on-update-restrict-of-a-cycle-passes-when-a-later-row-drops-its-reference {
+    CREATE TABLE t (id int PRIMARY KEY, a numeric UNIQUE, b numeric);
+    CREATE TABLE u (x numeric PRIMARY KEY REFERENCES t (a) ON UPDATE CASCADE);
+    ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES u ON UPDATE RESTRICT;
+    INSERT INTO t VALUES (1, 1.0, NULL);
+    INSERT INTO u VALUES (1.0);
+    INSERT INTO t VALUES (2, NULL, 1.0);
+    UPDATE t SET a = a + 0.00, b = NULL;
+    SELECT id, a, b FROM t ORDER BY id;
+    SELECT x FROM u;
+}
+expect {
+    1|1.00|
+    2||
+    1.00
+}
+
+test fk-on-update-cascade-of-a-cycle-runs-when-the-statement-updates-only-the-parent {
+    CREATE TABLE t (id int PRIMARY KEY, a numeric UNIQUE, b numeric);
+    CREATE TABLE u (x numeric PRIMARY KEY REFERENCES t (a));
+    ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES u ON UPDATE CASCADE;
+    INSERT INTO t VALUES (1, 1.0, NULL);
+    INSERT INTO u VALUES (1.0);
+    INSERT INTO t VALUES (2, NULL, 1.0);
+    UPDATE u SET x = 1.00;
+    SELECT id, a, b FROM t ORDER BY id;
+    SELECT x FROM u;
+}
+expect {
+    1|1.0|
+    2||1.00
+    1.00
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-on-update-set-null-of-a-cycle-runs-for-an-equal-key-with-other-bytes {
+    CREATE TABLE t (id int PRIMARY KEY, a numeric UNIQUE, b numeric);
+    CREATE TABLE u (x numeric PRIMARY KEY REFERENCES t (a) ON UPDATE CASCADE);
+    ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES u ON UPDATE SET NULL;
+    INSERT INTO t VALUES (1, 1.0, NULL);
+    INSERT INTO u VALUES (1.0);
+    INSERT INTO t VALUES (2, NULL, 1.0);
+    UPDATE t SET a = a + 0.00;
+    SELECT id, a, b FROM t ORDER BY id;
+    SELECT x FROM u;
+}
+expect {
+    1|1.00|
+    2||
+    1.00
+}
+expect @tursopg {
+    1|1.00|
+    2||1.0
+    1.00
 }
