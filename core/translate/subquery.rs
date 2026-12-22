@@ -15,6 +15,7 @@ use super::{
     planner::TableMask,
 };
 use crate::dialect::{BinaryExprSide, KeyOrder, Strategy};
+use crate::translate::collate::CollationSeq;
 use crate::translate::expr::comparison_affinity;
 use crate::translate::result_row::emit_columns_to_destination;
 use crate::turso_assert;
@@ -712,7 +713,7 @@ fn finish_in_subquery_plan(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            Some(check_typed_in_subquery(
+            Some(typed_in_subquery_collation(
                 lhs,
                 referenced_tables,
                 &tests,
@@ -775,8 +776,9 @@ fn finish_in_subquery_plan(
         .enumerate()
         .map(|(i, c)| {
             // The typer refuses a row on the left side, so a typed IN has one column.
+            // A scan reads every stored value, so the order of the index does not matter.
             let collation = if let Some(collation) = &typed_key_collation {
-                collation.clone()
+                collation.clone().unwrap_or(CollationSeq::BINARY)
             } else {
                 in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?
             };
@@ -821,19 +823,22 @@ fn finish_in_subquery_plan(
         cursor_id,
         affinity_str: in_affinity_str,
         tests,
+        scan: matches!(typed_key_collation, Some(None)),
     })
 }
 
-/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`. Fails when an index
-/// search cannot run the typer's `=`.
-// FIXME(pg-opfamily): we only search an index with one comparison function, so `timestamp =
-// timestamptz` and other collations are refused. Run the operator per stored row instead.
-fn check_typed_in_subquery(
+/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`, or None when an index
+/// search cannot run the typer's `=` and the probe must call it on each stored value.
+// FIXME(pg-opfamily): SLOW. None makes `date_col IN (SELECT timestamp_col ..)` read every stored
+// value for each left value. An index search compares the left value with the stored values as if
+// both had one type. It must use PostgreSQL's comparison function for the two types, such as
+// `date_cmp_timestamp`. See https://github.com/tursodatabase/turso/issues/14119
+fn typed_in_subquery_collation(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
     tests: &[ast::InSubqueryColumnTest],
     resolver: &Resolver,
-) -> Result<crate::translate::collate::CollationSeq> {
+) -> Result<Option<CollationSeq>> {
     let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
     let [test] = tests else {
@@ -853,12 +858,9 @@ fn check_typed_in_subquery(
         search(stored, BinaryExprSide::Rhs)?,
         search(left, BinaryExprSide::Lhs)?,
     ) else {
-        return Err(crate::LimboError::NotSupported(
-            "IN (subquery) on values that the engine cannot compare as the dialect does"
-                .to_string(),
-        ));
+        return Ok(None);
     };
-    crate::translate::collate::key_order_collation(typer, stored, order)
+    crate::translate::collate::key_order_collation(typer, stored, order).map(Some)
 }
 
 /// Assigns registers and cursors to the bound subqueries of a statement clause.
