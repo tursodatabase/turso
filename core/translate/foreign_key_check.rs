@@ -6,7 +6,7 @@ use crate::schema::{
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
     build_index_affinity_string, emit_child_key_in_parent_form, emit_child_value_in_parent_form,
-    open_read_index, open_read_table,
+    emit_jump_if_parent_exists, open_read_index, open_read_table,
 };
 use crate::vdbe::{
     builder::{DmlColumnContext, ProgramBuilder},
@@ -261,12 +261,9 @@ pub(super) fn emit_check_of_child(
                     });
                 }
 
-                program.emit_insn(Insn::Found {
-                    cursor_id: *cursor_id,
-                    target_pc: next_fk,
-                    record_reg: key_start,
-                    num_regs: key_len,
-                });
+                emit_jump_if_parent_exists(
+                    program, resolver, fk_columns, *cursor_id, key_start, next_fk,
+                )?;
                 program.preassign_label_to_next_insn(violation);
             }
         }

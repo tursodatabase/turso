@@ -19,14 +19,18 @@ use crate::translate::expr::{
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
-    dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
+    dialect::{DialectOrdering, ForeignKeyComparison, KeyRequirement, UnchangedChildKeyCheck},
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
     schema::{
         BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
         ResolvedFkRef,
     },
     sync::{Arc, OnceLock, Weak},
-    translate::{collate::CollationSeq, emitter::Resolver},
+    translate::{
+        collate::{search_order, CollationSeq},
+        emitter::Resolver,
+    },
+    types::IndexInfo,
     vdbe::{
         builder::{CursorType, QueryMode},
         insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
@@ -266,31 +270,31 @@ fn copy_with_affinity(
     dst
 }
 
-/// Issue an index probe using `Found`/`NotFound` and route to
-/// `on_found`/`on_not_found`. `not_found` is placed at the start of the
-/// not-found path, so the code before the probe can jump there.
-fn index_probe<F, G>(
+/// Search the parent key's index with [emit_jump_if_parent_exists] and run
+/// `on_not_found` when it has no such key. `not_found` is placed at the start of
+/// the not-found path, so the code before the probe can jump there.
+fn index_probe<F>(
     program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    fk_ref: &ResolvedFkRef,
     icur: usize,
     record_reg: usize,
-    num_regs: usize,
     not_found: BranchOffset,
-    mut on_found: F,
-    mut on_not_found: G,
+    mut on_not_found: F,
 ) -> Result<()>
 where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
-    G: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
-    let lbl_found = program.allocate_label();
     let lbl_join = program.allocate_label();
 
-    program.emit_insn(Insn::Found {
-        cursor_id: icur,
-        target_pc: lbl_found,
+    emit_jump_if_parent_exists(
+        program,
+        resolver,
+        &fk_ref.columns,
+        icur,
         record_reg,
-        num_regs,
-    });
+        lbl_join,
+    )?;
 
     // NOT FOUND path
     program.preassign_label_to_next_insn(not_found);
@@ -298,10 +302,6 @@ where
     program.emit_insn(Insn::Goto {
         target_pc: lbl_join,
     });
-
-    // FOUND path
-    program.preassign_label_to_next_insn(lbl_found);
-    on_found(program)?;
 
     // Join & close once
     program.preassign_label_to_next_insn(lbl_join);
@@ -313,11 +313,13 @@ where
 ///
 /// Used when an FK parent-side probe needs the matching child rowid, for
 /// example to ignore the row currently being updated in a self-referential FK.
+/// `search_order` is set when a parent key value has another type than its child column.
 fn index_scan_match_any<F>(
     program: &mut ProgramBuilder,
     icur: usize,
     probe_start: usize,
     num_regs: usize,
+    search_order: Option<Arc<IndexInfo>>,
     self_exclude_rowid: Option<usize>,
     mut on_match: F,
 ) -> Result<()>
@@ -333,7 +335,7 @@ where
         target_pc: done,
         eq_only: true,
         null_matching_mask: Default::default(),
-        search_order: None,
+        search_order: search_order.clone(),
     });
 
     let loop_top = program.allocate_label();
@@ -343,7 +345,7 @@ where
         start_reg: probe_start,
         num_regs,
         target_pc: done,
-        search_order: None,
+        search_order,
     });
 
     let next_row = program.allocate_label();
@@ -392,8 +394,8 @@ fn emit_skip_if_any_null(
 }
 
 /// Iterate a table and call `on_match` when all child columns equal the
-/// non-NULL key at `parent_key_start`, under the collation of the parent
-/// column. The value of a child column whose comparison casts it is cast first.
+/// non-NULL key at `parent_key_start` (see [child_parent_collation]). The value
+/// of a child column whose comparison casts it is cast first.
 ///
 /// Rows with any NULL FK column do not reference a parent and are ignored. For
 /// self-referential keys, `self_exclude_rowid` skips the row whose rowid is in
@@ -472,7 +474,7 @@ where
             rhs: parent_key_start + i,
             target_pc: cont,
             flags: CmpInsFlags::default().with_affinity(column.comparison_affinity),
-            collation: column.parent.collation.clone(),
+            collation: child_parent_collation(resolver, column)?,
         });
         program.emit_insn(Insn::Goto {
             target_pc: next_row,
@@ -1062,8 +1064,8 @@ fn emit_fk_self_ref_old_key_check(
             });
         }
 
-        for (k, parent) in fk_ref.parent_key().enumerate() {
-            let parent_affinity = table_btree.columns()[parent.pos].affinity();
+        for (k, column) in fk_ref.columns.iter().enumerate() {
+            let parent_affinity = table_btree.columns()[column.parent.pos].affinity();
             program.emit_insn(Insn::Ne {
                 lhs: probe + k,
                 rhs: old_key_start + k,
@@ -1071,7 +1073,7 @@ fn emit_fk_self_ref_old_key_check(
                 flags: CmpInsFlags::default()
                     .with_affinity(parent_affinity)
                     .jump_if_null(),
-                collation: parent.collation.clone(),
+                collation: child_parent_collation(resolver, column)?,
             });
         }
     }
@@ -1186,8 +1188,8 @@ fn emit_fk_parent_key_probe(
 
 /// An index on exactly the child key columns that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
-/// compares them with a parent key (the collation of the parent column),
-/// otherwise a seek would miss or wrongly find child rows. A column whose comparison casts the value of each
+/// compares them with a parent key ([child_key_collation]), otherwise a seek
+/// would miss or wrongly find child rows. A column whose comparison casts the value of each
 /// child row has no index of the cast values. A partial index cannot find
 /// the rows, because it has no entries for the child rows that fail its WHERE
 /// clause. An index method, such as an FTS index, has no B-tree to seek.
@@ -1195,7 +1197,7 @@ fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
-) -> Option<Arc<Index>> {
+) -> Result<Option<Arc<Index>>> {
     let casts_child_values = fk_ref.columns.iter().any(|column| {
         matches!(
             column.comparison,
@@ -1204,11 +1206,16 @@ fn child_index_for_fk(
     });
 
     if casts_child_values {
-        return None;
+        return Ok(None);
     }
 
+    let collations = fk_ref
+        .columns
+        .iter()
+        .map(|column| child_key_collation(resolver, &fk_ref.child_table, column))
+        .collect::<Result<Vec<_>>>()?;
     let child_cols = &fk_ref.fk.child_columns;
-    resolver.with_schema(database_id, |s| {
+    Ok(resolver.with_schema(database_id, |s| {
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
             .find(|ix| {
                 ix.where_clause.is_none()
@@ -1218,17 +1225,17 @@ fn child_index_for_fk(
                         .columns
                         .iter()
                         .zip(child_cols.iter())
-                        .zip(fk_ref.columns.iter())
-                        .all(|((ic, cc), column)| {
+                        .zip(&collations)
+                        .all(|((ic, cc), collation)| {
                             crate::schema::ident::same(
                                 resolver.schema().ident_rules(),
                                 &ic.name,
                                 cc,
-                            ) && ic.collation == column.parent.collation
+                            ) && ic.collation == *collation
                         })
             })
             .cloned()
-    })
+    }))
 }
 
 /// Build a parent key vector (in FK parent-column order) into `dest_start`.
@@ -1473,9 +1480,9 @@ pub(super) fn emit_fk_child_new_key_check(
                 // A typed parent key orders by its operator class. Under that order, a child
                 // value compared as stored ([ForeignKeyComparison::StoredValues]) equals the
                 // parent value.
-                collation: match (write, &column.parent.collation) {
+                collation: match (write, child_parent_collation(resolver, column)?) {
                     (_, collation @ CollationSeq::Dialect(_))
-                    | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
+                    | (ChildRowWrite::Update { .. }, collation) => collation,
                     (ChildRowWrite::Insert { .. }, CollationSeq::Text(_)) => {
                         CollationSeq::for_internal_values()
                     }
@@ -1570,11 +1577,11 @@ pub(super) fn emit_fk_child_new_key_check(
         // which phase 2 of emit_fk_update_checks checked if the key changed.
         index_probe(
             program,
+            resolver,
+            fk_ref,
             icur,
             probe,
-            ncols,
             missing,
-            |_| Ok(()),
             &emit_missing_parent,
         )?;
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
@@ -1646,8 +1653,8 @@ fn emit_unchanged_child_key_failure(
 
 /// Jumps to `changed` unless the UPDATE keeps the child key of `fk_ref`:
 /// the key of the OLD row at `cursor_id` and the NEW key, whose column at
-/// position `pos` is in register `new_reg(pos)`, compare equal, as a search
-/// of child rows compares them. A NULL column counts as changed.
+/// position `pos` is in register `new_reg(pos)`, compare equal under
+/// [child_key_collation]. A NULL column counts as changed.
 #[expect(clippy::too_many_arguments)]
 fn emit_kept_key_check(
     program: &mut ProgramBuilder,
@@ -1678,7 +1685,7 @@ fn emit_kept_key_check(
             rhs: new,
             target_pc: changed,
             flags: CmpInsFlags::default().jump_if_null(),
-            collation: column.parent.collation.clone(),
+            collation: child_key_collation(resolver, child_tbl, column)?,
         });
     }
     Ok(())
@@ -2094,7 +2101,7 @@ fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
             expr: Box::new(child_key),
             type_name: Some(to.clone()),
         },
-        ForeignKeyComparison::StoredValues => child_key,
+        ForeignKeyComparison::StoredValues | ForeignKeyComparison::CrossType { .. } => child_key,
     }
 }
 
@@ -2617,10 +2624,30 @@ where
     let skip_check = program.allocate_label();
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
 
-    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
+    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref)? {
         let icur = open_read_index(program, &idx, database_id);
         let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
-        index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
+        let search_order = search_order(
+            &idx,
+            fk_ref
+                .columns
+                .iter()
+                .map(|column| match &column.comparison {
+                    ForeignKeyComparison::CrossType { child_search, .. } => Some(child_search),
+                    ForeignKeyComparison::StoredValues
+                    | ForeignKeyComparison::CastChildToType { .. } => None,
+                }),
+            resolver,
+        )?;
+        index_scan_match_any(
+            program,
+            icur,
+            probe,
+            ncols,
+            search_order,
+            skip_child_rowid,
+            on_match,
+        )?;
     } else {
         table_scan_match_any(
             program,
@@ -2649,7 +2676,7 @@ fn child_key_takes_parent_stored_key(fk_ref: &ResolvedFkRef) -> bool {
 }
 
 /// Converts the child key in the registers from `start`, in the order of
-/// `columns`, in place to the stored form of the parent key columns (see
+/// `columns`, in place to the values that a search of the parent key takes (see
 /// [emit_child_value_in_parent_form]).
 pub(super) fn emit_child_key_in_parent_form(
     program: &mut ProgramBuilder,
@@ -2662,7 +2689,7 @@ pub(super) fn emit_child_key_in_parent_form(
         let reg = start + i;
 
         match &column.comparison {
-            ForeignKeyComparison::StoredValues => {}
+            ForeignKeyComparison::StoredValues | ForeignKeyComparison::CrossType { .. } => {}
             ForeignKeyComparison::CastChildToType { to } => {
                 emit_typed_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
             }
@@ -2672,9 +2699,9 @@ pub(super) fn emit_child_key_in_parent_form(
     Ok(())
 }
 
-/// The register that holds the child key value of `column` in `src` in the
-/// stored form of the parent key column: `src` itself when the two columns
-/// compare their stored values, or a new register that holds the cast value.
+/// The register that holds the child key value of `column` in `src` as a
+/// comparison with the parent key column takes it: a new register that holds the
+/// value in the stored form of the parent column when the comparison casts it, else `src`.
 pub(super) fn emit_child_value_in_parent_form(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2683,7 +2710,7 @@ pub(super) fn emit_child_value_in_parent_form(
     src: usize,
 ) -> Result<usize> {
     match &column.comparison {
-        ForeignKeyComparison::StoredValues => Ok(src),
+        ForeignKeyComparison::StoredValues | ForeignKeyComparison::CrossType { .. } => Ok(src),
         ForeignKeyComparison::CastChildToType { to } => {
             let dest = program.alloc_register();
             emit_typed_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
@@ -2705,11 +2732,86 @@ fn emit_child_value_in_search_form(
     src: usize,
 ) -> Result<usize> {
     match &column.comparison {
-        ForeignKeyComparison::StoredValues => Ok(src),
+        ForeignKeyComparison::StoredValues | ForeignKeyComparison::CrossType { .. } => Ok(src),
         ForeignKeyComparison::CastChildToType { to } => {
             let dest = program.alloc_register();
             emit_typed_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
             Ok(dest)
+        }
+    }
+}
+
+/// Jumps to `found` when the parent key's index at cursor `index_cursor` has the key in the
+/// registers from `key_start`, in the order of `columns`. Else it goes on to the next instruction.
+pub(super) fn emit_jump_if_parent_exists(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    columns: &[ForeignKeyColumn],
+    index_cursor: usize,
+    key_start: usize,
+    found: BranchOffset,
+) -> Result<()> {
+    let index = program.resolve_index_for_cursor_id(index_cursor);
+    let search_order = search_order(
+        &index,
+        columns.iter().map(|column| match &column.comparison {
+            ForeignKeyComparison::CrossType { parent_search, .. } => Some(parent_search),
+            ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChildToType { .. } => {
+                None
+            }
+        }),
+        resolver,
+    )?;
+    if search_order.is_none() {
+        program.emit_insn(Insn::Found {
+            cursor_id: index_cursor,
+            target_pc: found,
+            record_reg: key_start,
+            num_regs: columns.len(),
+        });
+        return Ok(());
+    }
+    let missing = program.allocate_label();
+    program.emit_insn(Insn::SeekGE {
+        is_index: true,
+        cursor_id: index_cursor,
+        start_reg: key_start,
+        num_regs: columns.len(),
+        target_pc: missing,
+        eq_only: true,
+        null_matching_mask: Default::default(),
+        search_order,
+    });
+    program.emit_insn(Insn::Goto { target_pc: found });
+    program.preassign_label_to_next_insn(missing);
+    Ok(())
+}
+
+/// The collation that compares a child value of `column` on the left side with a parent key value
+/// on the right side.
+fn child_parent_collation(resolver: &Resolver, column: &ForeignKeyColumn) -> Result<CollationSeq> {
+    let ForeignKeyComparison::CrossType { child_search, .. } = &column.comparison else {
+        return Ok(column.parent.collation.clone());
+    };
+    let connection = resolver
+        .connection
+        .expect("a statement that checks a foreign key has a connection");
+    let ordering = DialectOrdering::for_search(resolver.catalog.typer(), child_search, connection)?;
+    Ok(CollationSeq::Dialect(Arc::new(ordering)))
+}
+
+/// The collation that compares two values of the child column of `column`. An index on the child
+/// column must have it to find the child rows of a parent key.
+fn child_key_collation(
+    resolver: &Resolver,
+    child_table: &BTreeTable,
+    column: &ForeignKeyColumn,
+) -> Result<CollationSeq> {
+    match column.comparison {
+        ForeignKeyComparison::CrossType { .. } => child_table.columns()[column.child_pos]
+            .key_collation(resolver.catalog.typer_if_any(), KeyRequirement::Order),
+        ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChildToType { .. } => {
+            Ok(column.parent.collation.clone())
         }
     }
 }

@@ -643,11 +643,6 @@ expect {
     10.0.0.0/8
 }
 
-# tursopg refuses the key with 0A000: PostgreSQL compares it with the
-# cross-type btree operator of pg_constraint.conpfeqop, such as
-# =(date,timestamp), and tursopg seeks a parent key only with values of
-# its own type.
-@compat-gap "syntax:foreign-key"
 test fk-type-date-to-timestamp-accepts-matching-row {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (d date REFERENCES p (ts));
@@ -658,8 +653,6 @@ test fk-type-date-to-timestamp-accepts-matching-row {
 expect {
     2024-01-01
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test fk-type-same-enum-accepts-matching-row {
     CREATE TYPE fk_color AS ENUM ('red', 'blue');
@@ -686,11 +679,6 @@ expect {
 }
 
 # GIVEN a date primary key WHEN a timestamp column references it THEN the foreign key is created, because the btree family of date has an equality operator for date and timestamp, although timestamp has no implicit cast to date
-# tursopg refuses the key with 0A000: PostgreSQL compares it with the
-# cross-type btree operator of pg_constraint.conpfeqop, such as
-# =(date,timestamp), and tursopg seeks a parent key only with values of
-# its own type.
-@compat-gap "syntax:foreign-key"
 test fk-type-timestamp-to-date-accepted {
     CREATE TABLE p (d date PRIMARY KEY);
     CREATE TABLE c (ts timestamp REFERENCES p (d));
@@ -699,8 +687,6 @@ test fk-type-timestamp-to-date-accepted {
 expect {
     c_ts_fkey
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # GIVEN an int2vector unique key WHEN an int2vector column references it THEN the foreign key is created
 test fk-type-int2vector-to-int2vector-accepted {
@@ -1877,11 +1863,6 @@ expect error {
 
 # The key (d, d2) has a date child column of a date parent column, d, and a
 # date child column of a timestamp parent column, d2.
-# tursopg refuses the key with 0A000: PostgreSQL compares it with the
-# cross-type btree operator of pg_constraint.conpfeqop, such as
-# =(date,timestamp), and tursopg seeks a parent key only with values of
-# its own type.
-@compat-gap "syntax:foreign-key"
 test fk-on-update-and-delete-cascade-key-with-converted-and-unconverted-columns {
     CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
     CREATE TABLE c (d date, d2 date, FOREIGN KEY (d, d2) REFERENCES p (d, ts) ON DELETE CASCADE ON UPDATE CASCADE);
@@ -1894,8 +1875,6 @@ test fk-on-update-and-delete-cascade-key-with-converted-and-unconverted-columns 
 expect {
     2024-02-02|2024-02-02
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # ON UPDATE CASCADE assigns the new float8 key to the int child column with
 # the cast of an assignment. The new key is a parameter of type float8, not

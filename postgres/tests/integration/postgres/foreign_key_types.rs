@@ -50,32 +50,16 @@ fn texts(conn: &Connection, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Runs `sql`, a date to timestamp(tz) foreign key or the reverse. Returns false when
-/// tursopg refuses it with 0A000. The caller then skips PostgreSQL 18.7's answer.
-/// FIXME(pg-catalog): needs the cross-type `=` of conpfeqop to seek the parent index.
-fn create_cross_type_key(conn: &Connection, sql: &str) -> bool {
-    match conn.execute(sql) {
-        Ok(_) => true,
-        Err(error) => {
-            assert_eq!(error.sqlstate, "0A000", "{error:?}");
-            assert!(error.message.contains("cross-type operator"), "{error:?}");
-            false
-        }
-    }
-}
-
 #[turso_macros::test]
 fn date_child_row_without_a_parent_at_its_midnight_is_refused(db: TempDatabase) {
     // GIVEN: a timestamp parent key at noon of 2024-01-02.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts));
          INSERT INTO p VALUES ('2024-01-01 00:00:00'), ('2024-01-02 12:00:00');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: a child row of 2024-01-02 is inserted, and a row is updated to it.
     let insert_error = conn
@@ -98,15 +82,13 @@ fn date_child_row_without_a_parent_at_its_midnight_is_refused(db: TempDatabase) 
 fn update_that_moves_one_date_key_away_and_another_onto_a_parent_is_refused(db: TempDatabase) {
     // GIVEN: two date child rows of the timestamp parent key at 2024-01-01.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY, d date REFERENCES p (ts));
          INSERT INTO p VALUES ('2024-01-01 00:00:00'), ('2024-01-05 00:00:00');
          INSERT INTO c VALUES (1, '2024-01-01'), (2, '2024-01-01');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: one UPDATE moves row 1 to a day without a parent and row 2 to a
     // day with a parent. The statement counts the violation of row 1, and
@@ -129,15 +111,13 @@ fn update_that_moves_one_date_key_away_and_another_onto_a_parent_is_refused(db: 
 fn timestamp_parent_row_that_a_date_child_row_references_is_kept(db: TempDatabase) {
     // GIVEN: a date child row of the timestamp parent key at its midnight.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts));
          INSERT INTO p VALUES ('2024-01-01 00:00:00'), ('2024-01-02 00:00:00');
          INSERT INTO c VALUES ('2024-01-01');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: the parent rows are deleted.
     let error = conn.execute("DELETE FROM p").unwrap_err();
@@ -160,15 +140,13 @@ fn timestamp_parent_row_that_a_date_child_row_references_is_kept(db: TempDatabas
 fn cascade_of_a_timestamp_key_to_a_time_after_midnight_is_refused(db: TempDatabase) {
     // GIVEN: a date child row that cascades from its timestamp parent row.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts) ON UPDATE CASCADE);
          INSERT INTO p VALUES ('2024-01-01 00:00:00');
          INSERT INTO c VALUES ('2024-01-01');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: the parent key moves to 06:00 of another day.
     let error = conn
@@ -185,14 +163,12 @@ fn cascade_of_a_timestamp_key_to_a_time_after_midnight_is_refused(db: TempDataba
 fn timestamp_child_row_finds_a_date_parent_row_only_at_midnight(db: TempDatabase) {
     // GIVEN: a date parent key and a timestamptz child key.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p (d date PRIMARY KEY);
          CREATE TABLE c (ts timestamptz REFERENCES p (d));
          INSERT INTO p VALUES ('2024-01-01');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: child rows at midnight and at one minute after are inserted.
     conn.execute("INSERT INTO c VALUES ('2024-01-01 00:00:00+00')")
@@ -215,12 +191,8 @@ fn timestamp_child_row_finds_a_date_parent_row_only_at_midnight(db: TempDatabase
 fn date_key_of_a_row_that_references_its_own_timestamp_key(db: TempDatabase) {
     // GIVEN: a table whose date column references its own timestamp key.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
-        "CREATE TABLE s (ts timestamp PRIMARY KEY, d date REFERENCES s (ts))",
-    ) {
-        return;
-    }
+    conn.execute("CREATE TABLE s (ts timestamp PRIMARY KEY, d date REFERENCES s (ts))")
+        .unwrap();
 
     // WHEN: a row that references itself is inserted, and its key changes,
     // first alone and then with the reference. Then a row is inserted whose
@@ -255,15 +227,13 @@ fn date_key_of_a_row_that_references_its_own_timestamp_key(db: TempDatabase) {
 fn timestamp_assigned_to_a_date_domain_key_finds_the_parent_of_its_date(db: TempDatabase) {
     // GIVEN: a child key of a domain over date that references a timestamp.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE DOMAIN dd AS date;
          CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d dd REFERENCES p (ts));
          INSERT INTO p VALUES ('2024-01-01 00:00:00');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: timestamps are inserted into the child key.
     conn.execute("INSERT INTO c VALUES ('2024-01-01'::timestamp)")
@@ -670,14 +640,12 @@ fn date_child_row_finds_a_timestamptz_parent_row_only_at_midnight(db: TempDataba
     // GIVEN: timestamptz parent keys at midnight and at noon, and a date
     // child key that cascades from them.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p (ts timestamptz PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts) ON DELETE CASCADE);
          INSERT INTO p VALUES ('2024-01-01 00:00:00+00'), ('2024-01-02 12:00:00+00');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: a child row of each date is inserted, and the midnight key is
     // deleted.
@@ -700,8 +668,7 @@ fn indexed_date_child_key_finds_its_timestamp_parent_rows(db: TempDatabase) {
     // without an action and one with ON DELETE CASCADE. The parent-side
     // searches convert the parent key to a date and seek the indexes.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p1 (ts timestamp PRIMARY KEY);
          CREATE TABLE c1 (d date REFERENCES p1 (ts));
          CREATE INDEX c1_d ON c1 (d);
@@ -712,9 +679,8 @@ fn indexed_date_child_key_finds_its_timestamp_parent_rows(db: TempDatabase) {
          CREATE INDEX c2_d ON c2 (d);
          INSERT INTO p2 VALUES ('2024-01-01 00:00:00'), ('2024-01-02 00:00:00');
          INSERT INTO c2 VALUES ('2024-01-01'), ('2024-01-02');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: the parent rows are deleted.
     let error = conn.execute("DELETE FROM p1").unwrap_err();
@@ -734,9 +700,9 @@ fn timestamp_parent_row_after_midnight_has_no_date_child_rows(db: TempDatabase) 
     // dates, which no parent key is equal to. The child rows are inserted
     // while the checks are off.
     let setup = connect_without_foreign_keys(&db);
-    if !create_cross_type_key(
-        &setup,
-        "CREATE TABLE p1 (ts timestamp PRIMARY KEY);
+    setup
+        .execute(
+            "CREATE TABLE p1 (ts timestamp PRIMARY KEY);
              CREATE TABLE c1 (d date REFERENCES p1 (ts));
              INSERT INTO p1 VALUES ('2024-01-02 12:00:00');
              INSERT INTO c1 VALUES ('2024-01-02');
@@ -744,9 +710,8 @@ fn timestamp_parent_row_after_midnight_has_no_date_child_rows(db: TempDatabase) 
              CREATE TABLE c2 (d date REFERENCES p2 (ts) ON DELETE CASCADE);
              INSERT INTO p2 VALUES ('2024-01-02 12:00:00');
              INSERT INTO c2 VALUES ('2024-01-02');",
-    ) {
-        return;
-    }
+        )
+        .unwrap();
     let conn = db.connect_postgres();
 
     // WHEN: the parent rows are deleted.
@@ -765,15 +730,13 @@ fn cascade_that_keeps_a_date_child_key_without_a_parent_is_not_supported(db: Tem
     // GIVEN: a date child row that cascades from its timestamp parent row at
     // midnight.
     let conn = db.connect_postgres();
-    if !create_cross_type_key(
-        &conn,
+    conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts) ON UPDATE CASCADE);
          INSERT INTO p VALUES ('2024-01-01 00:00:00');
          INSERT INTO c VALUES ('2024-01-01');",
-    ) {
-        return;
-    }
+    )
+    .unwrap();
 
     // WHEN: the parent key moves to noon of the same day. The cascade sets
     // the child key to that day, which it already has, and no parent key is

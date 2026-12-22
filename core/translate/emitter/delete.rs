@@ -20,8 +20,8 @@ use crate::{
         },
         fkeys::{
             build_index_affinity_string, emit_child_key_in_parent_form,
-            emit_child_value_in_parent_form, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions,
+            emit_child_value_in_parent_form, emit_guarded_fk_decrement, emit_jump_if_parent_exists,
+            open_read_index, open_read_table, ForeignKeyActions,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -635,12 +635,7 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
         });
 
         let ok = program.allocate_label();
-        program.emit_insn(Insn::Found {
-            cursor_id: icur,
-            target_pc: ok,
-            record_reg: probe,
-            num_regs: n,
-        });
+        emit_jump_if_parent_exists(program, resolver, &fk_ref.columns, icur, probe, ok)?;
         program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: icur });
         emit_on_missing(program, ok);
