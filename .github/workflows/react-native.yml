@@ -308,8 +308,80 @@ jobs:
             ~/Library/Caches/CocoaPods
           key: ${{ steps.rn-tarballs.outputs.cache-primary-key }}
 
+  # Packs the npm packages without publishing them. It does not wait for the
+  # tests, because a pull request publishes nothing. The publish job does wait.
+  package:
+    name: Package for npm
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    needs:
+      - build-ios
+      - build-android
+      - build-typescript
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Update npm
+        run: npm install -g npm@11
+
+      - name: Download iOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-libs
+          path: bindings/react-native/libs/ios/
+
+      # One artifact per architecture; each holds libs/android/<abi>/ plus the
+      # same two headers, so merging them rebuilds the full libs/android.
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: android-libs-*
+          merge-multiple: true
+          path: bindings/react-native/libs/android/
+
+      - name: Download TypeScript build
+        uses: actions/download-artifact@v4
+        with:
+          name: typescript-build
+          path: bindings/react-native/lib/
+
+      - name: Install dependencies
+        run: npm install
+        working-directory: ${{ env.working-directory }}
+
+      - name: List package contents
+        run: |
+          echo "=== Package contents ==="
+          ls -la
+          echo "=== libs/ios ==="
+          ls -laR libs/ios/ || echo "No iOS libs"
+          echo "=== libs/android ==="
+          ls -laR libs/android/ || echo "No Android libs"
+          echo "=== lib (TypeScript) ==="
+          ls -laR lib/ || echo "No lib"
+        working-directory: ${{ env.working-directory }}
+
+      - name: Pack
+        run: npm pack
+        working-directory: ${{ env.working-directory }}
+
+      - name: Upload package tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: bindings/react-native/*.tgz
+
   publish:
     name: Publish to npm
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs:
@@ -369,7 +441,6 @@ jobs:
         working-directory: ${{ env.working-directory }}
 
       - name: Publish
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           if git log -1 --pretty=%B | grep "^Turso [0-9]\+\.[0-9]\+\.[0-9]\+$";
           then
@@ -382,15 +453,3 @@ jobs:
             npm publish --dry-run
           fi
         working-directory: ${{ env.working-directory }}
-
-      - name: Publish (dry-run)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: npm pack
-        working-directory: ${{ env.working-directory }}
-
-      - name: Upload package tarball
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: npm-package
-          path: bindings/react-native/*.tgz

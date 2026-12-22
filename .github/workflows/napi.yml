@@ -510,8 +510,51 @@ jobs:
       - name: Test binary browser metadata and encrypted OPFS reopen
         working-directory: bindings/javascript
         run: yarn workspace @tursodatabase/sync-wasm test:encryption
+  # Packs the npm packages without publishing them. It does not wait for the
+  # tests, because a pull request publishes nothing. The publish job does wait.
+  package:
+    name: Package
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    needs:
+      - build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Update npm
+        run: npm install -g npm@11
+      - name: Download all DB artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: bindings/javascript
+          merge-multiple: true
+          pattern: 'db*'
+      - name: Download all sync artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: bindings/javascript
+          merge-multiple: true
+          pattern: 'sync*'
+      - name: List packages
+        run: ls -R .
+        shell: bash
+      - name: Install dependencies
+        run: yarn install
+      - name: Install dependencies
+        run: yarn tsc-build
+      - name: Pack
+        run: |
+          npm pack --workspaces
+
   publish:
     name: Publish
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -552,7 +595,6 @@ jobs:
       - name: Install dependencies
         run: yarn tsc-build
       - name: Publish
-        if: "startsWith(github.ref, 'refs/tags/v')"
         run: |
           if git log -1 --pretty=%B | grep "^Turso [0-9]\+\.[0-9]\+\.[0-9]\+$";
           then
@@ -564,7 +606,3 @@ jobs:
             echo "git log structure is unexpected, skip publishing"
             npm publish --workspaces --dry-run
           fi
-      - name: Publish (dry-run)
-        if: "!startsWith(github.ref, 'refs/tags/v')"
-        run: |
-          npm pack --workspaces
