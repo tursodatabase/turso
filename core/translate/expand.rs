@@ -2852,6 +2852,9 @@ fn plan_join_constraint(
                 }
             }
             ast::JoinConstraint::Using(distinct_names) => {
+                // The names that `*` gives for the two sides. They are built once for the whole
+                // USING list, because a NATURAL JOIN can have hundreds of names.
+                let side_names = std::cell::OnceCell::new();
                 // USING join is replaced with a list of equality predicates
                 for (name_index, distinct_name) in distinct_names.iter().enumerate() {
                     let cur_table_idx = table_references.joined_tables().len() - 1;
@@ -2862,12 +2865,18 @@ fn plan_join_constraint(
                     resolver.catalog.dialect.checks().check_join_using_column(
                         distinct_name.as_str(),
                         &|| {
+                            let (left_names, right_names) = side_names.get_or_init(|| {
+                                (
+                                    names_of_star(left_tables, resolver),
+                                    names_of_star(std::slice::from_ref(right_table), resolver),
+                                )
+                            });
                             using_column_problem(
                                 distinct_name,
                                 &distinct_names[..name_index],
-                                left_tables,
-                                right_table,
-                                resolver,
+                                left_names,
+                                right_names,
+                                resolver.schema().ident_rules(),
                             )
                         },
                     )?;
@@ -3000,14 +3009,14 @@ fn natural_join_names(
 /// The first problem of `name` in the USING list of a join, in the order in which PostgreSQL's
 /// `transformFromClauseItem` looks for them.
 /// - `earlier_names`: the names before `name` in the list.
+/// - `left_names`, `right_names`: the names that `*` gives for each side of the join.
 fn using_column_problem(
     name: &ast::Name,
     earlier_names: &[ast::Name],
-    left_tables: &[JoinedTable],
-    right_table: &JoinedTable,
-    resolver: &Resolver,
+    left_names: &[ast::Name],
+    right_names: &[ast::Name],
+    rules: &dyn crate::schema::ident::IdentRules,
 ) -> Option<UsingColumnProblem> {
-    let rules = resolver.schema().ident_rules();
     let count = |names: &[ast::Name]| {
         names
             .iter()
@@ -3017,11 +3026,10 @@ fn using_column_problem(
     if count(earlier_names) > 0 {
         return Some(UsingColumnProblem::RepeatedInList);
     }
-    match count(&names_of_star(left_tables, resolver)) {
+    match count(left_names) {
         // The caller fails, because the left side does not have the column.
         0 => None,
-        1 => (count(&names_of_star(std::slice::from_ref(right_table), resolver)) > 1)
-            .then_some(UsingColumnProblem::TwiceOnRight),
+        1 => (count(right_names) > 1).then_some(UsingColumnProblem::TwiceOnRight),
         _ => Some(UsingColumnProblem::TwiceOnLeft),
     }
 }
