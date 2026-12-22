@@ -105,31 +105,21 @@ impl ParseState<'_> {
                 subquery_id,
                 lhs: Some(lhs),
                 not_in,
-                query_type,
+                query_type: SubqueryType::In { tests, .. },
             } => {
-                let SubqueryType::In {
-                    cursor_id,
-                    affinity_str,
-                    tests: _tests,
-                    scan,
-                    all_rows,
-                } = query_type
-                else {
-                    unreachable!("only an IN subquery has a left side");
-                };
-                let (lhs, tests) = self.transform_in_subquery(subquery_id, *lhs)?;
+                assert!(tests.is_empty(), "a subquery comparison is typed once");
+                let equals = OperatorName::unqualified("=");
+                let (lhs, query_type) =
+                    self.transform_any_all_sublink(&equals, false, *lhs, subquery_id)?;
                 Ok(Expr::SubqueryResult {
                     subquery_id,
                     lhs: Some(Box::new(lhs)),
                     not_in,
-                    query_type: SubqueryType::In {
-                        cursor_id,
-                        affinity_str,
-                        tests,
-                        scan,
-                        all_rows,
-                    },
+                    query_type,
                 })
+            }
+            Expr::SubqueryResult { lhs: Some(_), .. } => {
+                unreachable!("only an IN subquery has a left side")
             }
             Expr::SubqueryResult {
                 subquery_id,
@@ -206,13 +196,14 @@ impl ParseState<'_> {
                 left,
                 right,
             } => {
-                if matches!(right, Expr::SubqueryResult { .. } | Expr::Subquery(_)) {
-                    // FIXME(pg-typer-hooks): `op ANY (subquery)` compares each column.
-                    // Core's subquery node has no place for that. Such a node replaces this.
-                    return Err(Report::unsupported(
-                        "a comparison with ANY or ALL of a subquery is not supported",
-                    )
-                    .into());
+                // Name binding binds the subquery of `x < ANY (SELECT ..)` as a row value.
+                if let Expr::SubqueryResult {
+                    subquery_id,
+                    query_type: SubqueryType::RowValue { .. },
+                    ..
+                } = right
+                {
+                    return self.transform_quantified_sublink(&name, all, left, subquery_id);
                 }
                 self.make_scalar_array_op(&name, !all, left, right)
             }
@@ -526,16 +517,38 @@ impl ParseState<'_> {
         self.make_op(name, lexpr, rexpr)
     }
 
-    /// Port of the `lhs IN (subquery)` part of `transformSubLink`.
-    /// Returns `lhs` converted for `=`, and the comparison of each column.
-    fn transform_in_subquery(
+    /// `left name ANY (subquery)` or `left name ALL (subquery)`, except `= ANY` with no schema on
+    /// the operator, which is an IN.
+    fn transform_quantified_sublink(
         &mut self,
+        name: &OperatorName,
+        all: bool,
+        left: Expr,
         subquery_id: ast::TableInternalId,
+    ) -> Result<Expr> {
+        let (lhs, query_type) = self.transform_any_all_sublink(name, all, left, subquery_id)?;
+        Ok(Expr::SubqueryResult {
+            subquery_id,
+            lhs: Some(Box::new(lhs)),
+            // When the subquery has no row, ALL is true, as NOT IN is.
+            not_in: all,
+            query_type,
+        })
+    }
+
+    /// Port of the ANY_SUBLINK and ALL_SUBLINK part of `transformSubLink`, for `lhs opname ANY
+    /// (subquery)`, or ALL with `all`. IN and NOT IN use the tests of `= ANY`.
+    /// Returns `lhs` converted for the operator, and the [SubqueryType::In] with the tests.
+    fn transform_any_all_sublink(
+        &mut self,
+        opname: &OperatorName,
+        all: bool,
         lhs: Expr,
-    ) -> Result<(Expr, Vec<InSubqueryColumnTest>)> {
+        subquery_id: ast::TableInternalId,
+    ) -> Result<(Expr, SubqueryType)> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
-        let comparisons = self.in_subquery_comparisons(lhs, &columns)?;
+        let comparisons = self.sublink_comparisons(opname, all, lhs, &columns)?;
         let mut lefts = Vec::with_capacity(comparisons.len());
         let mut tests = Vec::with_capacity(comparisons.len());
         for comparison in comparisons {
@@ -559,7 +572,14 @@ impl ParseState<'_> {
                 .pop()
                 .expect("one comparison for a left side that is not a row")
         };
-        Ok((lhs, tests))
+        let query_type = SubqueryType::In {
+            cursor_id: 0,
+            affinity_str: Default::default(),
+            tests,
+            scan: false,
+            all_rows: all,
+        };
+        Ok((lhs, query_type))
     }
 
     /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.
@@ -1319,10 +1339,12 @@ impl ParseState<'_> {
         }))
     }
 
-    /// The IN part of `transformSubLink`: the `=` comparison of `lefthand` with each of the
-    /// subquery's columns. A row compares each field with one column.
-    fn in_subquery_comparisons(
+    /// The comparisons of [Self::transform_any_all_sublink]: `lefthand opname column` for each of
+    /// the subquery's columns. A row compares each field with one column.
+    fn sublink_comparisons(
         &mut self,
+        opname: &OperatorName,
+        all: bool,
         lefthand: Expr,
         columns: &[ValueType],
     ) -> Result<Vec<Expr>> {
@@ -1344,13 +1366,21 @@ impl ParseState<'_> {
             .collect();
         check_sublink_column_count(left_list.len(), right_list.len())?;
         let (mut comparisons, interpretation) =
-            self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
-        if interpretation.is_some_and(|(cmptype, _)| cmptype != CompareType::Eq) {
-            // FIXME(pg-row-compare): `(a, b) IN (SELECT ..)` with an `=` operator that a btree
-            // family lists as `<>` or `<` fails with 0A000. PostgreSQL tests such rows with OR or
-            // with a RowCompareExpr. An IN probe that runs the test on each row would replace this.
+            self.row_comparison_columns(opname, left_list, right_list)?;
+        // Core finds a row whose tests are all true, or for ALL a row whose tests are all false.
+        // `(a, b) = (x, y)` is true when both are true. `(a, b) <> (x, y)` is false when both are
+        // false.
+        let supported = if all {
+            CompareType::Ne
+        } else {
+            CompareType::Eq
+        };
+        if interpretation.is_some_and(|(cmptype, _)| cmptype != supported) {
+            // FIXME(pg-row-compare): `(a, b) < ANY (SELECT x, y ..)` fails with 0A000. PostgreSQL
+            // tests it with a RowCompareExpr, and `<> ANY` and `= ALL` with an OR or an AND of the
+            // pairs. A test in core that reads all columns of a row would replace this.
             return Err(Report::unsupported(
-                "IN of a row with a subquery by an operator that is not a btree equality is not supported",
+                "a comparison of a row with ANY or ALL of a subquery is not supported, except = ANY and <> ALL",
             )
             .into());
         }
