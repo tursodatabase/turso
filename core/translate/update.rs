@@ -10,7 +10,7 @@ use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
-use crate::translate::before_statement::TablesBeforeStatement;
+use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
     bind_names_and_subqueries, for_each_outer_read, BindScope, QueryBindContext,
@@ -442,7 +442,14 @@ fn prepare_update_plan(
     {
         None
     } else {
-        TablesBeforeStatement::of_statement(target, resolver, connection)?
+        let changes = RowChanges {
+            updates: assignments
+                .iter()
+                .map(|set| set.column_index)
+                .try_collect()?,
+            ..RowChanges::default()
+        };
+        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
     };
     // A SELECT computes the SET values before the first write.
     let selects_set_values = is_update_from
