@@ -704,6 +704,49 @@ fn in_subquery_steps(conn: &Connection, left: &str, right: &str, value: &str) {
     conn.execute("DROP TABLE sl, sr").unwrap();
 }
 
+/// The checks and actions of a foreign key between two types search the parent key's index and an
+/// index on the child column, so a statement for one row takes few steps.
+#[turso_macros::test]
+fn a_foreign_key_between_two_types_does_not_read_each_row(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    let day = "'2000-01-01'::date + n";
+    for (parent, child, value) in [
+        ("timestamp", "date", day),
+        ("date", "timestamptz", day),
+        ("float4", "float8", "n"),
+    ] {
+        for index in ["(k)", "(k DESC)"] {
+            conn.execute(format!(
+                "CREATE TABLE fp (id int, k {parent} PRIMARY KEY);
+                 CREATE TABLE fc (id int, k {child} REFERENCES fp (k)
+                     ON UPDATE CASCADE ON DELETE SET NULL);
+                 CREATE TABLE fr (k {child} REFERENCES fp (k));
+                 CREATE INDEX fc_k ON fc {index};
+                 CREATE INDEX fr_k ON fr {index};
+                 INSERT INTO fp SELECT n, {value} FROM generate_series(1, 400) n;
+                 INSERT INTO fc SELECT n, {value} FROM generate_series(1, 300) n;
+                 INSERT INTO fr SELECT {value} FROM generate_series(301, 399) n;"
+            ))
+            .unwrap();
+            let key = |n: &str| format!("({})::{parent}", value.replace('n', n));
+            for sql in [
+                format!("INSERT INTO fc SELECT 0, {}", key("400")),
+                format!("UPDATE fc SET k = {} WHERE k = {}", key("7"), key("8")),
+                format!("UPDATE fp SET k = {} WHERE k = {}", key("500"), key("9")),
+                format!("DELETE FROM fp WHERE k = {}", key("10")),
+            ] {
+                let mut stmt = conn.inner().prepare(&sql).unwrap();
+                stmt.run_ignore_rows().unwrap();
+                let steps = stmt.stmt_status(turso_core::StatementStatusCounter::VmStep);
+                assert!(steps < 200, "{parent} {child} {sql} took {steps} steps");
+            }
+            let moved = format!("SELECT id FROM fc WHERE k = {}", key("500"));
+            assert_eq!(assert_seeks_index(&conn, &moved, "fc_k"), ids(&[9]));
+            conn.execute("DROP TABLE fr, fc, fp").unwrap();
+        }
+    }
+}
+
 /// A set-returning call in a select list runs inside the FROM loops, like ProjectSet. psql's
 /// `\d` foreign key query has one in an IN subquery, which runs once into one ephemeral index.
 #[test]

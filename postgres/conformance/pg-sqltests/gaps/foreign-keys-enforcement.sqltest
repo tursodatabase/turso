@@ -337,11 +337,6 @@ expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
 
-# tursopg refuses the key with 0A000: PostgreSQL compares it with the
-# cross-type btree operator of pg_constraint.conpfeqop, such as
-# =(date,timestamp), and tursopg seeks a parent key only with values of
-# its own type.
-@compat-gap "syntax:foreign-key"
 test fk-cross-type-date-to-timestamp-rejects-orphan {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (d date REFERENCES p (ts));
@@ -352,8 +347,6 @@ test fk-cross-type-date-to-timestamp-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_d_fkey"
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # ON UPDATE CASCADE gives the date child row the date of its new timestamp
 # parent key, which here is the date it already had. PostgreSQL checks the

@@ -959,7 +959,8 @@ pub enum UnchangedChildKeyCheck {
 
 /// How a foreign key compares a value of a child key column with a value of
 /// the parent key column that it references (see
-/// [crate::dialect::DialectTyper::foreign_key_comparison]). Uses the parent's collation.
+/// [crate::dialect::DialectTyper::foreign_key_comparison]). All but [Self::CrossType] use the
+/// parent's collation.
 #[derive(Debug, Clone)]
 pub enum ForeignKeyComparison {
     /// The stored values compare as they are. Every key of SQLite compares so.
@@ -967,6 +968,14 @@ pub enum ForeignKeyComparison {
     /// Cast the child value to `to` (schema-qualified, no type modifiers) before the
     /// compare. A child row search then cannot use an index on the child key.
     CastChildToType { to: ast::Type },
+    /// Compare with the function of the two types. Example: `timestamp_cmp_date` compares a
+    /// `timestamp` key with a `date` that references it.
+    CrossType {
+        /// For a search of parent rows: the index key is the parent value.
+        parent_search: ast::CrossTypeOrder,
+        /// For a search of child rows: the index key is the child value.
+        child_search: ast::CrossTypeOrder,
+    },
 }
 
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table

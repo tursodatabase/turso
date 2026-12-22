@@ -15,12 +15,6 @@
 
 @database :memory:
 
-# The gap tests of this file: tursopg refuses the key with 0A000. PostgreSQL
-# compares it with the cross-type btree operator of pg_constraint.conpfeqop,
-# such as =(date,timestamp), and tursopg seeks a parent key only with values
-# of its own type.
-
-@compat-gap "syntax:foreign-key"
 test date-child-row-finds-its-timestamp-parent-row {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (d date REFERENCES p (ts));
@@ -31,10 +25,7 @@ test date-child-row-finds-its-timestamp-parent-row {
 expect {
     2024-01-01
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:foreign-key"
 test cascade-from-a-timestamp-parent-row-reaches-its-date-child-rows {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY,
@@ -48,12 +39,9 @@ test cascade-from-a-timestamp-parent-row-reaches-its-date-child-rows {
 expect {
     1 2024-01-05
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # No timestamp is equal to a date after the last timestamp, so the cascade
 # deletes no child row and does not fail, as in PostgreSQL.
-@compat-gap "syntax:foreign-key"
 test cascade-from-a-date-parent-after-the-last-timestamp-finds-no-child-row {
     CREATE TABLE p (d date PRIMARY KEY);
     CREATE TABLE c (ts timestamp REFERENCES p (d) ON DELETE CASCADE);
@@ -67,12 +55,9 @@ expect {
     2024-01-01
     2024-01-01 00:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # The row of `c1` has a parent key at its midnight. The row of `c2` has a
 # parent key only at noon of its day.
-@compat-gap "syntax:foreign-key"
 test added-foreign-key-from-date-to-timestamp-checks-rows-at-midnight {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c1 (d date);
@@ -87,8 +72,255 @@ test added-foreign-key-from-date-to-timestamp-checks-rows-at-midnight {
 expect error {
     insert or update on table "c2" violates foreign key constraint "c2_d_fkey"
 }
+
+# The date child row references the parent row at its midnight, and not the
+# parent row at noon.
+test delete-of-a-timestamp-parent-row-keeps-the-date-child-row-of-another-row {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (d date REFERENCES p (ts));
+    INSERT INTO p VALUES ('2024-01-01 00:00:00'), ('2024-01-01 12:00:00');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p WHERE ts = '2024-01-01 12:00:00';
+    SELECT ts::text FROM p;
+}
+expect {
+    2024-01-01 00:00:00
+}
+
+test delete-of-a-timestamp-parent-row-rejects-its-date-child-row {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (d date REFERENCES p (ts));
+    INSERT INTO p VALUES ('2024-01-01 00:00:00');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "p" violates foreign key constraint "c_d_fkey" on table "c"
+}
+
+# The row references itself before and after the UPDATE.
+test update-of-a-self-referencing-row-with-a-date-key-of-a-timestamp-key {
+    CREATE TABLE t (ts timestamp PRIMARY KEY, d date REFERENCES t (ts));
+    INSERT INTO t VALUES ('2024-01-01 00:00:00', '2024-01-01');
+    UPDATE t SET ts = '2024-01-02 00:00:00', d = '2024-01-02';
+    SELECT ts::text || ' ' || d::text FROM t;
+}
+expect {
+    2024-01-02 00:00:00 2024-01-02
+}
+
+test update-of-a-self-referencing-row-rejects-a-date-key-of-its-old-timestamp-key {
+    CREATE TABLE t (ts timestamp PRIMARY KEY, d date REFERENCES t (ts));
+    INSERT INTO t VALUES ('2024-01-01 00:00:00', '2024-01-01');
+    UPDATE t SET ts = '2024-01-02 00:00:00';
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "t" violates foreign key constraint "t_d_fkey" on table "t"
+}
+
+# Each row is the parent of the next row. One DELETE removes the two last
+# rows, and a second one removes the last row.
+test self-referencing-date-key-of-a-timestamp-key-deletes-parent-and-child-rows {
+    CREATE TABLE t (ts timestamp PRIMARY KEY, d date REFERENCES t (ts));
+    INSERT INTO t VALUES ('2024-01-01 00:00:00', NULL),
+                         ('2024-01-02 00:00:00', '2024-01-01'),
+                         ('2024-01-03 00:00:00', '2024-01-02');
+    INSERT INTO t VALUES ('2024-01-05 00:00:00', '2024-01-05');
+    DELETE FROM t WHERE ts >= '2024-01-02' AND ts < '2024-01-05';
+    SELECT ts::text FROM t ORDER BY ts;
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    2024-01-01 00:00:00
+    2024-01-05 00:00:00
+    0
+}
+
+test self-referencing-date-key-of-a-timestamp-key-rejects-a-row-without-parent {
+    CREATE TABLE t (ts timestamp PRIMARY KEY, d date REFERENCES t (ts));
+    INSERT INTO t VALUES ('2024-01-01 12:00:00', '2024-01-01');
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_d_fkey"
+}
+
+# An index on the child column finds the date child rows of a timestamp parent row.
+test actions-of-a-timestamp-key-find-the-date-child-rows-in-an-index {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (id int, d date REFERENCES p (ts) ON UPDATE CASCADE ON DELETE CASCADE);
+    CREATE INDEX c_d ON c (d);
+    INSERT INTO p VALUES ('2024-01-01'), ('2024-01-02'), ('2024-01-02 12:00:00'), ('2024-01-03');
+    INSERT INTO c VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-02'), (4, '2024-01-03'), (5, NULL);
+    DELETE FROM p WHERE ts = '2024-01-02 12:00:00';
+    UPDATE p SET ts = '2024-01-09' WHERE ts = '2024-01-02';
+    DELETE FROM p WHERE ts = '2024-01-03';
+    SELECT id || ' ' || coalesce(d::text, 'NULL') FROM c ORDER BY id;
+}
+expect {
+    1 2024-01-01
+    2 2024-01-09
+    3 2024-01-09
+    5 NULL
+}
+
+test actions-of-a-timestamp-key-find-the-date-child-rows-in-an-index-in-descending-order {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (id int, d date REFERENCES p (ts) ON UPDATE CASCADE ON DELETE CASCADE);
+    CREATE INDEX c_d ON c (d DESC);
+    INSERT INTO p VALUES ('2024-01-01'), ('2024-01-02'), ('2024-01-02 12:00:00'), ('2024-01-03');
+    INSERT INTO c VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-02'), (4, '2024-01-03'), (5, NULL);
+    DELETE FROM p WHERE ts = '2024-01-02 12:00:00';
+    UPDATE p SET ts = '2024-01-09' WHERE ts = '2024-01-02';
+    DELETE FROM p WHERE ts = '2024-01-03';
+    SELECT id || ' ' || coalesce(d::text, 'NULL') FROM c ORDER BY id;
+}
+expect {
+    1 2024-01-01
+    2 2024-01-09
+    3 2024-01-09
+    5 NULL
+}
+
+test restrict-of-a-timestamp-key-finds-the-date-child-row-in-an-index {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (d date REFERENCES p (ts) ON DELETE RESTRICT);
+    CREATE INDEX c_d ON c (d);
+    INSERT INTO p VALUES ('2024-01-01'), ('2024-01-02');
+    INSERT INTO c VALUES ('2024-01-02');
+    DELETE FROM p WHERE ts = '2024-01-01';
+    DELETE FROM p WHERE ts = '2024-01-02';
+}
+@sqlstate 23001
+expect error {
+    update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_d_fkey" on table "c"
+}
+
+test key-of-an-int-and-a-date-column-of-a-timestamp-column-uses-indexes-on-both-tables {
+    CREATE TABLE p (a int, ts timestamp);
+    CREATE UNIQUE INDEX p_key ON p (a, ts DESC);
+    CREATE TABLE c (id int, a int, d date, FOREIGN KEY (a, d) REFERENCES p (a, ts) ON DELETE SET NULL);
+    CREATE INDEX c_key ON c (a, d);
+    INSERT INTO p VALUES (1, '2024-01-01'), (1, '2024-01-02'), (2, '2024-01-01');
+    INSERT INTO c VALUES (1, 1, '2024-01-01'), (2, 1, '2024-01-02'), (3, 2, '2024-01-01');
+    DELETE FROM p WHERE a = 1 AND ts = '2024-01-01';
+    SELECT id, a, d FROM c ORDER BY id;
+}
+expect {
+    1||
+    2|1|2024-01-02
+    3|2|2024-01-01
+}
+
+test key-of-an-int-and-a-date-column-of-a-timestamp-column-rejects-a-row-without-parent {
+    CREATE TABLE p (a int, ts timestamp, PRIMARY KEY (a, ts));
+    CREATE TABLE c (a int, d date, FOREIGN KEY (a, d) REFERENCES p);
+    INSERT INTO p VALUES (1, '2024-01-01'), (2, '2024-01-02');
+    INSERT INTO c VALUES (1, '2024-01-02');
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_a_d_fkey"
+}
+
+# The row keeps its key, and its parent row is still there.
+test update-that-keeps-the-date-key-of-a-timestamp-parent-row {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (id int, d date REFERENCES p (ts));
+    INSERT INTO p VALUES ('2024-01-01');
+    INSERT INTO c VALUES (1, '2024-01-01');
+    UPDATE c SET id = 2, d = '2024-01-01';
+    SELECT id, d FROM c;
+}
+expect {
+    2|2024-01-01
+}
+
+# A date after the last timestamp is above all timestamps, except infinity.
+test date-parent-row-after-the-last-timestamp-has-no-timestamp-child-row {
+    CREATE TABLE p (d date PRIMARY KEY);
+    CREATE TABLE c (ts timestamp REFERENCES p (d));
+    CREATE INDEX c_ts ON c (ts);
+    INSERT INTO p VALUES ('300000-01-01'), ('infinity');
+    INSERT INTO c VALUES ('infinity');
+    DELETE FROM p WHERE d = '300000-01-01';
+    SELECT d FROM p;
+}
+expect {
+    infinity
+}
+
+# PostgreSQL compares both keys as text.
+@compat-gap "syntax:foreign-key"
+test name-child-row-of-a-varchar-parent-row {
+    CREATE TABLE p (k varchar PRIMARY KEY);
+    CREATE TABLE c (k name REFERENCES p);
+    INSERT INTO p VALUES ('a');
+    INSERT INTO c VALUES ('a');
+    SELECT k FROM c;
+}
+expect {
+    a
+}
 @sqlstate 0A000
 expect @tursopg error {}
+
+# PostgreSQL compares a real with a float8 as the float8 of the real. The
+# real 0.1 is the float8 0.10000000149011612, which is not the float8 0.1.
+test float8-child-row-finds-its-real-parent-row-as-a-float8 {
+    CREATE TABLE p (x real PRIMARY KEY);
+    CREATE TABLE c (x float8 REFERENCES p);
+    INSERT INTO p VALUES (0.1), (0.5);
+    INSERT INTO c VALUES (0.5), ('0.10000000149011612');
+    SELECT x FROM c ORDER BY x;
+}
+expect {
+    0.10000000149011612
+    0.5
+}
+
+test float8-child-row-of-a-real-parent-key-rejects-the-float8-0-1 {
+    CREATE TABLE p (x real PRIMARY KEY);
+    CREATE TABLE c (x float8 REFERENCES p);
+    INSERT INTO p VALUES (0.1);
+    INSERT INTO c VALUES (0.1);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_x_fkey"
+}
+
+# PostgreSQL compares a timestamp with a timestamptz as the timestamp in the
+# session's time zone.
+test timestamp-child-row-of-a-timestamptz-parent-row-in-the-session-time-zone {
+    SET TIME ZONE 'UTC';
+    CREATE TABLE p (k timestamptz PRIMARY KEY);
+    CREATE TABLE c (k timestamp REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01 10:00:00+02');
+    INSERT INTO c VALUES ('2024-01-01 08:00:00');
+    SELECT count(*) FROM c;
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    1
+    0
+}
+
+test timestamp-child-row-of-a-timestamptz-parent-key-rejects-the-time-in-another-zone {
+    SET TIME ZONE 'UTC';
+    CREATE TABLE p (k timestamptz PRIMARY KEY);
+    CREATE TABLE c (k timestamp REFERENCES p);
+    INSERT INTO p VALUES ('2024-01-01 10:00:00+02');
+    INSERT INTO c VALUES ('2024-01-01 10:00:00');
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_k_fkey"
+}
 
 # The next four tests: tursopg stores date, time, timestamp and timestamptz
 # keys as numbers, and the cascades must give the child rows keys of the same
@@ -202,7 +434,6 @@ expect {
 # date child of a timestamp parent. The action gets the OLD value of d with
 # the parent type and the OLD value of d2 with the child type, and finds both
 # child rows.
-@compat-gap "syntax:foreign-key"
 test actions-on-a-key-with-a-converted-and-an-unconverted-column {
     CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
     CREATE TABLE c (d date, d2 date,
@@ -216,8 +447,6 @@ test actions-on-a-key-with-a-converted-and-an-unconverted-column {
 expect {
     2024-02-02|2024-02-02
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # PostgreSQL compares the text child key 'ab ' as a bpchar, so it references
 # the char(5) key 'ab'.
@@ -294,7 +523,6 @@ expect {
     9007199254740993
 }
 
-@compat-gap "syntax:foreign-key"
 test set-null-reaches-the-date-child-rows-of-a-timestamp-parent-row {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE SET NULL);
@@ -306,11 +534,8 @@ test set-null-reaches-the-date-child-rows-of-a-timestamp-parent-row {
 expect {
     1:NULL
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A NULL key matches no row, so the cascade finds no child row.
-@compat-gap "syntax:foreign-key"
 test parent-row-with-a-null-key-of-a-converted-key-reaches-no-child-row {
     CREATE TABLE p (id int PRIMARY KEY, ts timestamp UNIQUE);
     CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE CASCADE);
@@ -322,5 +547,3 @@ test parent-row-with-a-null-key-of-a-converted-key-reaches-no-child-row {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}

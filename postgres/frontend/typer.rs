@@ -85,6 +85,31 @@ impl PgTyper {
             .family_compare(family, left, right)
             .is_some_and(|compare| engine_orders_across(compare, collation))
     }
+
+    /// How a search of an index on a `key` column of `family` compares with a value of the type
+    /// `value`. None when the family has no comparison function for the two types.
+    fn cross_type_order(
+        &self,
+        family: OperatorFamily,
+        key: ast::TypeId,
+        value: ast::TypeId,
+        collation: ast::CollationId,
+    ) -> Option<ast::CrossTypeOrder> {
+        let function = self
+            .typer
+            .family_compare(family, key, value)
+            .filter(|function| cross_type_comparison_cannot_fail(*function))?;
+        let typed = |ty| ast::ValueType {
+            ty: ast::DialectType::plain(ty),
+            collation,
+        };
+        Some(ast::CrossTypeOrder {
+            function,
+            key: typed(key),
+            value: typed(value),
+            collation,
+        })
+    }
 }
 
 impl DialectTyper for PgTyper {
@@ -218,22 +243,12 @@ impl DialectTyper for PgTyper {
         let cross_type = if engine_compares {
             None
         } else {
-            let function = self
-                .typer
-                .family_compare(member.family, member.key, member.probe)
-                .filter(|function| cross_type_comparison_cannot_fail(*function));
-            let Some(function) = function else {
+            let Some(order) =
+                self.cross_type_order(member.family, member.key, member.probe, input_collation)
+            else {
                 return Ok(None);
             };
-            Some(ast::CrossTypeOrder {
-                function,
-                key,
-                value: ast::ValueType {
-                    ty: ast::DialectType::plain(member.probe),
-                    collation: input_collation,
-                },
-                collation: input_collation,
-            })
+            Some(order)
         };
         Ok(Some(KeySearch {
             strategy: member.strategy,
@@ -333,7 +348,9 @@ impl DialectTyper for PgTyper {
             (ForeignKeyComparison::CastChildToType { .. }, Some(cast)) if resolves_to_pfeqop(cast)? => {
                 Ok(comparison)
             }
-            (ForeignKeyComparison::StoredValues, _) if resolves_to_pfeqop(child.ty.id.0)? => {
+            (ForeignKeyComparison::StoredValues | ForeignKeyComparison::CrossType { .. }, _)
+                if resolves_to_pfeqop(child.ty.id.0)? =>
+            {
                 Ok(comparison)
             }
             // PostgreSQL casts the child column to the opclass input type. The stored values
@@ -436,6 +453,7 @@ fn foreign_key_comparison(
     match operators.child_cast {
         // pfeqop is cross-type. The stored values compare correctly when core orders the
         // parent type as the class does, and the two types against each other as the family does.
+        // Else the checks call the family's comparison function of the two types.
         None => {
             let family = OperatorFamily(operators.opfamily);
             let parent_order = (operators.pk_base_type == opcintype)
@@ -452,9 +470,23 @@ fn foreign_key_comparison(
             }) {
                 return Ok(ForeignKeyComparison::StoredValues);
             }
-            // FIXME(pg-catalog): PostgreSQL compares with the cross-type operator in conpfeqop,
-            // such as =(timestamp,date). A search that calls the family's cross-type comparison
-            // replaces this.
+            let (key, value) = (ast::TypeId(opcintype), ast::TypeId(operators.fk_base_type));
+            let searches = (operators.pk_base_type == opcintype)
+                .then(|| {
+                    typer
+                        .cross_type_order(family, key, value, parent.collation)
+                        .zip(typer.cross_type_order(family, value, key, parent.collation))
+                })
+                .flatten();
+            if let Some((parent_search, child_search)) = searches {
+                return Ok(ForeignKeyComparison::CrossType {
+                    parent_search,
+                    child_search,
+                });
+            }
+            // FIXME(pg-opfamily): a name column cannot reference a varchar key. PostgreSQL compares
+            // the varchar as text. A comparison that converts the parent value replaces this
+            // refusal.
             Err(turso_core::LimboError::NotSupported(
                 "a foreign key whose columns have types that compare with a cross-type operator is not supported".to_string(),
             ))
