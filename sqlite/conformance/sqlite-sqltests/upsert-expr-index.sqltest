@@ -150,3 +150,26 @@ test upsert-partial-index-target-where-commuted {
 expect error {
     ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
 }
+
+# The COLLATE of an index key is not part of the expression that the target names.
+test upsert-expr-index-key-with-collate {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c TEXT, n INT);
+    CREATE UNIQUE INDEX i ON t(trim(c) COLLATE nocase);
+    INSERT INTO t VALUES(1, 'a', 0);
+    INSERT INTO t VALUES(2, 'A', 0) ON CONFLICT(trim(c)) DO UPDATE SET n = n + 1;
+    INSERT INTO t VALUES(3, 'A', 0) ON CONFLICT(trim(c) COLLATE nocase) DO UPDATE SET n = n + 10;
+    INSERT INTO t VALUES(4, 'A', 0) ON CONFLICT((trim(c)) COLLATE NOCASE) DO UPDATE SET n = n + 100;
+    SELECT * FROM t;
+}
+expect {
+    1|a|111
+}
+
+test upsert-expr-index-key-with-another-collate-errors {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c TEXT);
+    CREATE UNIQUE INDEX i ON t(trim(c) COLLATE nocase);
+    INSERT INTO t VALUES(1, 'a') ON CONFLICT(trim(c) COLLATE binary) DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}

@@ -27,6 +27,7 @@ use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
     has_post_update_fk_steps,
 };
+use crate::translate::index::extract_collation;
 use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
     InsertEmitCtx,
@@ -297,8 +298,12 @@ pub(super) fn resolve_upsert_target(
             }
         }
         for (pos, ic) in idx.columns.iter().enumerate() {
-            let key = idx.bound_key_expr(pos);
-            let is_key_expr = |target: &ast::Expr| match &key {
+            // An untyped key keeps its COLLATE in its expression. `is_of_key` compares it.
+            let key = idx
+                .bound_key_expr(pos)
+                .map(|key| extract_collation(key).map(|(_, key)| key))
+                .transpose()?;
+            let is_key_expr = |target: &ast::Expr| match key {
                 Some(key) => exprs_are_equivalent_as_written(target, key),
                 None => matches!(
                     target,
