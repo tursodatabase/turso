@@ -71,7 +71,7 @@ jobs:
   # changed; at other times the entry exists and the job ends after the lookup.
   dev-cache:
     if: github.ref == 'refs/heads/main'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

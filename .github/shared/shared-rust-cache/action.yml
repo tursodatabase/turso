@@ -29,8 +29,14 @@ runs:
       with:
         prefix-key: "v2-rust"
         shared-key: ${{ inputs.name }}
-        # The key has only the variables that change the build output, so that
-        # jobs of different workflows get the same key.
-        env-vars: "RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_PROFILE"
         cache-on-failure: true
         save-if: ${{ inputs.save }}
+      # The key contains each variable whose name starts with CARGO, CC, CXX or
+      # RUST. These do not change the dependencies, but workflows set them to
+      # different values. Fixed values here give all workflows the same key.
+      env:
+        CARGO_INCREMENTAL: "0"
+        CARGO_NET_RETRY: "10"
+        CARGO_TERM_COLOR: always
+        CC_x86_64_pc_windows_msvc: cl.exe
+        RUST_BACKTRACE: "1"

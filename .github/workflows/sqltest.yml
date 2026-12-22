@@ -24,6 +24,32 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # Builds the dependencies of all jobs that restore the "sqltest" cache entry
+  # and saves the entry. The builds run only when Cargo.lock or the toolchain
+  # changed; at other times the entry exists and the job ends after the lookup.
+  sqltest-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: "./.github/shared/shared-rust-cache"
+        id: cache
+        with:
+          name: sqltest
+          save: true
+      - name: Build the dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          make -C sqlite/conformance build-tursodb
+          make -C sqlite/conformance build-runner
+          make -C sqlite/conformance build-runner SQLTEST_RUNNER_DEBUG=1
+          make -C postgres/conformance build-runner
+          make -C postgres/conformance build-runner SQLTEST_RUNNER_DEBUG=1
+          make -C postgres/conformance build-tursopg
+          make -C postgres/conformance build
+          cargo test --no-run --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
+
   sqltest-check:
     name: Check .sqltest syntax
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -31,27 +57,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: "./.github/shared/shared-rust-cache"
-        id: cache
         with:
           name: sqltest
-          save: ${{ github.ref == 'refs/heads/main' }}
       - name: Build test runner
         run: make -C sqlite/conformance build-runner
       - name: Check test syntax
         run: make -C sqlite/conformance check
       - name: Check pg test syntax
         run: make -C postgres/conformance check
-      # All jobs of this workflow but the JavaScript ones restore the entry that
-      # this job saves on main, so it must also build what the other jobs need.
-      - name: Build the dependencies of the other jobs
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        run: |
-          make -C sqlite/conformance build-tursodb
-          make -C sqlite/conformance build-runner SQLTEST_RUNNER_DEBUG=1
-          make -C postgres/conformance build-runner SQLTEST_RUNNER_DEBUG=1
-          make -C postgres/conformance build-tursopg
-          make -C postgres/conformance build
-          cargo test --no-run --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
 
   sqltest-cli:
     name: Run SQL tests (CLI backend)
