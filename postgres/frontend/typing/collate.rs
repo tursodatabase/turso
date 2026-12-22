@@ -353,8 +353,15 @@ impl ParseState<'_> {
         }
 
         let typcollation = self.get_typcollation(self.expr_type(node)?);
+        // The T_CoerceToDomain case: a domain whose collation is not the default one gives its
+        // values that collation as an implicit choice, whatever collation the input has.
+        let domain_collation = matches!(as_typed(node), Some(Typed::CoerceToDomain { .. }))
+            && typcollation != DEFAULT_COLLATION_OID;
         if oid_is_valid(typcollation) {
-            if loccontext.strength > CollateStrength::None {
+            if domain_collation {
+                collation = typcollation;
+                strength = CollateStrength::Implicit;
+            } else if loccontext.strength > CollateStrength::None {
                 collation = loccontext.collation;
                 strength = loccontext.strength;
             } else {

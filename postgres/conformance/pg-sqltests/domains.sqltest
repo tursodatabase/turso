@@ -412,7 +412,6 @@ expect @tursopg error {
     a domain over an array type is not supported
 }
 
-@compat-gap "syntax:create-domain"
 test create-domain-with-collate {
     CREATE DOMAIN cd AS text COLLATE "C";
     SELECT 'a'::cd;
@@ -420,9 +419,62 @@ test create-domain-with-collate {
 expect {
     a
 }
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with COLLATE is not supported
+
+test create-domain-with-collate-stores-the-collation {
+    CREATE DOMAIN cd AS text COLLATE "C";
+    CREATE TABLE t (a cd);
+    SELECT c.collname FROM pg_type t JOIN pg_collation c ON c.oid = t.typcollation WHERE t.typname = 'cd'
+    UNION ALL
+    SELECT c.collname FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation
+    WHERE a.attrelid = 't'::regclass AND a.attname = 'a';
+}
+expect {
+    C
+    C
+}
+
+test create-domain-with-collate-of-a-type-with-no-collation {
+    CREATE DOMAIN cd AS int COLLATE "C";
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type integer
+}
+
+# A value converted to a domain with a COLLATE clause takes the collation of
+# the domain, whatever collation the input has (T_CoerceToDomain in
+# assign_collations_walker). Here it conflicts with the POSIX column.
+test a-value-of-a-domain-has-the-collation-of-the-domain {
+    CREATE DOMAIN cd AS text COLLATE "C";
+    CREATE TABLE t (a text COLLATE "POSIX");
+    INSERT INTO t VALUES ('a');
+    SELECT a::cd < a FROM t;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+test a-domain-over-a-domain-takes-the-collation-of-its-base {
+    CREATE DOMAIN cd AS text COLLATE "C";
+    CREATE DOMAIN dd AS cd;
+    CREATE DOMAIN pd AS text COLLATE "POSIX";
+    SELECT 'a'::dd < 'b'::pd;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+# VALUE in a CHECK of a domain has the collation of the base type
+# (domainAddCheckConstraint), so the POSIX collation of pd wins over it.
+test value-in-a-check-has-the-collation-of-the-base-type {
+    CREATE DOMAIN pd AS text COLLATE "POSIX";
+    CREATE DOMAIN cd AS text COLLATE "C" CHECK (VALUE < 'z'::pd);
+    SELECT 'a'::cd;
+}
+expect {
+    a
 }
 
 test pg-get-constraintdef-of-a-domain-check {

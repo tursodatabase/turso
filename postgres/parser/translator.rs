@@ -9530,7 +9530,7 @@ fn operator_name(names: &[pg_query::protobuf::Node]) -> Result<ast::OperatorName
 }
 
 /// The name of a collation as the statement writes it, without a schema.
-fn collation_name(names: &[pg_query::protobuf::Node]) -> Result<ast::Name, ParseError> {
+pub(crate) fn collation_name(names: &[pg_query::protobuf::Node]) -> Result<ast::Name, ParseError> {
     let names = extract_key_columns(names)?;
     match names.as_slice() {
         [name] => Ok(exact_name(name.clone())),

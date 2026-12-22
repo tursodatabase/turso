@@ -3361,7 +3361,7 @@ pub(crate) fn domain_check_text(
         return Some(Ok(None));
     };
     Some((|| {
-        let expr = crate::user_types::domain_check_expr(condition, domain)?;
+        let expr = crate::user_types::domain_check_expr(condition, domain, &state.types)?;
         let text = print_stored_expression(
             conn,
             crate::namespace::namespace_of_oid(domain.typnamespace),

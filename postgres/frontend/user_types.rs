@@ -674,10 +674,17 @@ pub(crate) fn emit_type_statement(
             name,
             base,
             base_text,
-            collate,
+            collation,
             elements,
         } => emit_create_domain(
-            program, ctx, state, &name, &base, &base_text, collate, &elements,
+            program,
+            ctx,
+            state,
+            &name,
+            &base,
+            &base_text,
+            collation.as_ref(),
+            &elements,
         ),
         PgTypeStmt::AddEnumValue {
             name,
@@ -1246,7 +1253,7 @@ fn emit_create_domain(
     name: &PgTypeName,
     base: &turso_core::ast::Type,
     base_text: &str,
-    collate: bool,
+    collation: Option<&turso_core::ast::Name>,
     elements: &[PgDomainElement],
 ) -> turso_core::Result<()> {
     let namespace =
@@ -1254,11 +1261,11 @@ fn emit_create_domain(
             .1;
     let typnamespace = pg_namespace_oid(namespace);
     let domain_name = name.name.as_str();
-    let base_type = state
+    let typer = state
         .typer()
         .typer()
-        .searching(crate::typer::session_search_path(ctx.connection))
-        .type_of_declaration(base, None)?;
+        .searching(crate::typer::session_search_path(ctx.connection));
+    let base_type = typer.type_of_declaration(base, None)?;
     let (base_oid, base_typmod) = (base_type.ty.id.0, base_type.ty.modifier.0);
     let base_row = match state.types.by_oid(base_oid) {
         Some(stored) => stored.as_ref(),
@@ -1289,22 +1296,20 @@ fn emit_create_domain(
             None,
         ));
     }
-    state
-        .typer()
-        .typer()
-        .check_type_is_ported(base_oid, |name| {
-            format!("domain \"{domain_name}\" has unsupported base type {name}")
-        })?;
-    if collate {
-        // FIXME(pg-domains): PostgreSQL accepts `CREATE DOMAIN d AS text COLLATE "C"`. This
-        // frontend fails with 0A000, because the domain's typcollation, which the typer reads,
-        // is always the base type's.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "CREATE DOMAIN with COLLATE is not supported",
-            None,
-        ));
-    }
+    typer.check_type_is_ported(base_oid, |name| {
+        format!("domain \"{domain_name}\" has unsupported base type {name}")
+    })?;
+    // The collation of the COLLATE clause, else the one of the base type. A type with no
+    // collation refuses COLLATE with 42804.
+    let domain_collation = match collation {
+        Some(collation) => {
+            typer
+                .type_of_declaration(base, Some(collation))?
+                .collation
+                .0
+        }
+        None => base_row.typcollation,
+    };
     // The first loop of DefineDomain.
     let mut saw_default = false;
     let mut null_defined = false;
@@ -1378,7 +1383,7 @@ fn emit_create_domain(
         "a domain",
         None,
     )?;
-    let domain = new_domain_type(
+    let mut domain = new_domain_type(
         domain_name,
         typnamespace,
         ctx.connection.current_role(),
@@ -1386,6 +1391,7 @@ fn emit_create_domain(
         base_typmod,
         not_null,
     );
+    domain.typcollation = domain_collation;
     // The second loop of DefineDomain: the constraints, in statement order.
     let constraint_names = std::cell::OnceCell::new();
     let mut constraints: Vec<DomainConstraint> = Vec::new();
@@ -1432,7 +1438,7 @@ fn emit_create_domain(
         let check = match check {
             Some(condition) => {
                 let condition = qualified_domain_check(ctx.connection, condition)?;
-                let expr = domain_check_expr(&condition, &domain)?;
+                let expr = domain_check_expr(&condition, &domain, &state.types)?;
                 check_uses.push(crate::depends::ExpressionUses::of(
                     ctx.analyze_new_expression(
                         namespace,
@@ -1565,7 +1571,7 @@ pub(crate) fn domain_constraints(
         };
         checks.push(turso_core::dialect::DomainCheck {
             name: constraint.name.clone(),
-            expr: domain_check_expr(condition, stored)?,
+            expr: domain_check_expr(condition, stored, types)?,
         });
     }
     Ok(turso_core::dialect::DomainConstraints {
@@ -1596,19 +1602,31 @@ fn builtin_domain_constraints(
     })
 }
 
-/// The unbound CHECK condition, with `VALUE` typed as the domain's base type.
+/// The unbound CHECK condition, with `VALUE` typed as the domain's base type. `types` has the
+/// base type when a user made it.
 pub(crate) fn domain_check_expr(
     condition: &str,
     domain: &StoredType,
+    types: &TypeCatalog,
 ) -> turso_core::Result<turso_core::ast::Expr> {
     use turso_core::ast;
     let mut expr = turso_pg_parser::type_stmt::domain_check(condition).map_err(sql_parse_error)?;
+    // domainAddCheckConstraint: VALUE has the collation of the base type, not the one of the
+    // COLLATE clause of the domain.
+    let base_collation = match types.by_oid(domain.typbasetype) {
+        Some(base) => base.typcollation,
+        None => {
+            PgType::by_oid(domain.typbasetype)
+                .expect("the base type of a domain has a pg_type row")
+                .typcollation
+        }
+    };
     let value = ast::Typed::CoerceToDomainValue {
         ty: ast::DialectType {
             id: ast::TypeId(domain.typbasetype),
             modifier: ast::TypeMod(domain.typtypmod),
         },
-        collation: ast::CollationId(domain.typcollation),
+        collation: ast::CollationId(base_collation),
     };
     turso_core::walk_expr_mut(&mut expr, &mut |node: &mut ast::Expr| {
         if matches!(node, ast::Expr::Id(name) if name.as_str() == "value") {
@@ -2056,7 +2074,7 @@ fn refuse_stored_expressions_with_label(
             let Some(condition) = constraint.check.as_deref() else {
                 continue;
             };
-            let condition = domain_check_expr(condition, domain)?;
+            let condition = domain_check_expr(condition, domain, &state.types)?;
             turso_core::walk_expr(&condition, &mut |expr: &turso_core::ast::Expr| {
                 if owner_with_label.is_none() && names_label(expr) {
                     owner_with_label = Some(format!(

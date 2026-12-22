@@ -42,8 +42,8 @@ pub enum PgTypeStmt {
         base: ast::Type,
         /// The base type, as PostgreSQL prints a type name.
         base_text: String,
-        /// Whether the statement has a COLLATE clause.
-        collate: bool,
+        /// The collation of the COLLATE clause.
+        collation: Option<ast::Name>,
         elements: Vec<PgDomainElement>,
     },
     /// `ALTER TYPE name ADD VALUE [IF NOT EXISTS] label [BEFORE | AFTER neighbor]`.
@@ -148,7 +148,11 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                 name: type_name_of_names(&create.domainname)?,
                 base: crate::translator::PostgreSQLTranslator::new().translate_type_name(base)?,
                 base_text: type_name_text(base)?,
-                collate: create.coll_clause.is_some(),
+                collation: create
+                    .coll_clause
+                    .as_ref()
+                    .map(|clause| crate::translator::collation_name(&clause.collname))
+                    .transpose()?,
                 elements: create
                     .constraints
                     .iter()
@@ -470,7 +474,7 @@ mod tests {
         let PgTypeStmt::CreateDomain {
             name,
             base_text,
-            collate,
+            collation,
             elements,
             ..
         } = parse_type_statement(
@@ -484,7 +488,7 @@ mod tests {
         assert_eq!(name.schema.as_deref(), Some("s"));
         // PostgreSQL prints the grammar's name of the type.
         assert_eq!(base_text, "pg_catalog.varchar");
-        assert!(!collate);
+        assert!(collation.is_none());
         assert_eq!(
             elements,
             vec![
