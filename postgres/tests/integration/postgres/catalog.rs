@@ -673,9 +673,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
         .map(|row| row[0].to_string())
         .collect();
     assert!(stored.iter().any(|name| name == "pg_namespace"));
-    assert!(stored
-        .iter()
-        .any(|name| name == "__turso_internal_column_acls"));
+    assert!(stored.iter().any(|name| name == "__turso_internal_authid"));
     for name in stored.iter().filter(|name| !name.starts_with("__turso_ns")) {
         let result = conn.execute(format!("SELECT count(*) FROM pg_catalog.{name}"));
         if name.starts_with("pg_") {

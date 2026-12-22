@@ -477,8 +477,8 @@ impl ColumnAcls {
         Some(Self { by_column })
     }
 
-    /// The lists as the relation catalog stores them: a text array of each
-    /// column name followed by the stored text of its list.
+    /// The lists as a statement gives them to the schema state: a text
+    /// array of each column name followed by the stored text of its list.
     pub(crate) fn stored_text(&self) -> String {
         let texts: Vec<String> = self
             .by_column
@@ -490,6 +490,12 @@ impl ColumnAcls {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.by_column.is_empty()
+    }
+
+    /// Gives column `column` the list `acl`. False when the list is empty
+    /// or the column has one already.
+    pub(crate) fn set(&mut self, column: &str, acl: Acl) -> bool {
+        !acl.items.is_empty() && self.by_column.insert(column.to_string(), acl).is_none()
     }
 
     /// The list of column `column`, None when it has none.

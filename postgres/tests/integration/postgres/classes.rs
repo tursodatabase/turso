@@ -341,6 +341,73 @@ fn oids_are_never_reused_even_across_a_reopen() {
     assert_eq!(d_oid, 16393, "oids survive a reopen");
 }
 
+/// The rows of the stored table of `pg_attribute` of the user relations,
+/// each as `relation.number name type oid acl`.
+fn stored_attributes(conn: &Arc<Connection>) -> Vec<String> {
+    conn.prepare_engine_schema_statement(
+        "SELECT c.relname, a.attnum, a.attname, a.atttypid, a.attacl \
+         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid ORDER BY 1, 2",
+    )
+    .unwrap()
+    .run_collect_rows()
+    .unwrap()
+    .iter()
+    .map(|row| format!("{}.{} {} {} {}", row[0], row[1], row[2], row[3], row[4]))
+    .collect()
+}
+
+/// The stored table has a row for each column of each user relation and
+/// no row of a built-in relation, and the rows survive a reopen.
+#[test]
+fn pg_attribute_stores_the_rows_of_the_user_relations_across_a_reopen() {
+    let db = TempDatabase::builder().build();
+    let pg = db.connect_postgres();
+    let conn = db.connect_limbo();
+
+    pg.execute("CREATE ROLE reader").unwrap();
+    pg.execute("CREATE TABLE t (id int PRIMARY KEY, name text, n bigint)")
+        .unwrap();
+    pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
+    pg.execute("GRANT SELECT (name) ON t TO reader").unwrap();
+    let rows = [
+        "t.1 id 23 ",
+        "t.2 name 25 {reader=r/postgres}",
+        "t.3 n 20 ",
+        "t_name.1 name 25 ",
+        "t_pkey.1 id 23 ",
+    ];
+    assert_eq!(stored_attributes(&conn), rows);
+
+    drop(pg);
+    drop(conn);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    let conn = db.connect_limbo();
+    assert_eq!(stored_attributes(&conn), rows);
+
+    // The privilege on the column is in force after the reopen.
+    pg.execute("SET ROLE reader").unwrap();
+    pg.execute("SELECT name FROM t").unwrap();
+    let error = pg.execute("SELECT n FROM t").unwrap_err();
+    assert_eq!(error.sqlstate, "42501", "{error}");
+    pg.execute("RESET ROLE").unwrap();
+
+    pg.execute("ALTER TABLE t RENAME COLUMN name TO title")
+        .unwrap();
+    pg.execute("ALTER TABLE t DROP COLUMN n").unwrap();
+    pg.execute("DROP INDEX t_name").unwrap();
+    assert_eq!(
+        stored_attributes(&conn),
+        [
+            "t.1 id 23 ",
+            "t.2 title 25 {reader=r/postgres}",
+            "t_pkey.1 id 23 "
+        ]
+    );
+    pg.execute("DROP TABLE t").unwrap();
+    assert!(stored_attributes(&conn).is_empty());
+}
+
 #[test]
 fn a_rename_keeps_the_oid_and_owner() {
     let db = TempDatabase::builder().build();

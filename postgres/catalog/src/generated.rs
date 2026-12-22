@@ -2126,9 +2126,9 @@ impl CatalogTable for PgAttrdef {
 
 /// A row of `pg_attribute`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgAttribute {
+pub struct PgAttribute<S = &'static str> {
     pub attrelid: Oid,
-    pub attname: &'static str,
+    pub attname: S,
     pub atttypid: Oid,
     pub attlen: i16,
     pub attnum: i16,
@@ -2152,6 +2152,37 @@ pub struct PgAttribute {
     pub attoptions: Option<&'static [&'static str]>,
     pub attfdwoptions: Option<&'static [&'static str]>,
     pub attmissingval: Option<&'static str>,
+}
+impl PgAttribute<String> {
+    /// Writes the values of the row in column order, in the form of the
+    /// built-in rows.
+    pub fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.attrelid);
+        put(out, Owned(self.attname.as_str()));
+        put(out, self.atttypid);
+        put(out, self.attlen);
+        put(out, self.attnum);
+        put(out, self.atttypmod);
+        put(out, self.attndims);
+        put(out, self.attbyval);
+        put(out, self.attalign);
+        put(out, self.attstorage);
+        put(out, self.attcompression);
+        put(out, self.attnotnull);
+        put(out, self.atthasdef);
+        put(out, self.atthasmissing);
+        put(out, self.attidentity);
+        put(out, self.attgenerated);
+        put(out, self.attisdropped);
+        put(out, self.attislocal);
+        put(out, self.attinhcount);
+        put(out, self.attcollation);
+        put(out, self.attstattarget);
+        put(out, self.attacl.map(Array));
+        put(out, self.attoptions.map(Array));
+        put(out, self.attfdwoptions.map(Array));
+        put(out, self.attmissingval);
+    }
 }
 
 /// The built-in rows of `pg_attribute`, in the order of `(attrelid, attnum)`.
@@ -22748,6 +22779,44 @@ pub struct PgType<S = &'static str> {
     pub typacl: Option<&'static [&'static str]>,
 }
 impl PgType<String> {
+    /// Writes the values of the row in column order, in the form of the
+    /// built-in rows.
+    pub fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.typname.as_str()));
+        put(out, self.typnamespace);
+        put(out, self.typowner);
+        put(out, self.typlen);
+        put(out, self.typbyval);
+        put(out, self.typtype);
+        put(out, self.typcategory);
+        put(out, self.typispreferred);
+        put(out, self.typisdefined);
+        put(out, self.typdelim);
+        put(out, self.typrelid);
+        put(out, self.typsubscript);
+        put(out, self.typelem);
+        put(out, self.typarray);
+        put(out, self.typinput);
+        put(out, self.typoutput);
+        put(out, self.typreceive);
+        put(out, self.typsend);
+        put(out, self.typmodin);
+        put(out, self.typmodout);
+        put(out, self.typanalyze);
+        put(out, self.typalign);
+        put(out, self.typstorage);
+        put(out, self.typnotnull);
+        put(out, self.typbasetype);
+        put(out, self.typtypmod);
+        put(out, self.typndims);
+        put(out, self.typcollation);
+        put(out, self.typdefaultbin.as_deref().map(Owned));
+        put(out, self.typdefault.as_deref().map(Owned));
+        put(out, self.typacl.map(Array));
+    }
+}
+impl PgType<String> {
     /// Borrow the text of a stored catalog row.
     pub fn as_ref(&self) -> PgType<&str> {
         PgType {
@@ -22784,42 +22853,6 @@ impl PgType<String> {
             typdefault: self.typdefault.as_deref(),
             typacl: self.typacl,
         }
-    }
-    /// Writes the values of the row in column order, in the form of the
-    /// built-in rows.
-    pub fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid);
-        put(out, Owned(self.typname.as_str()));
-        put(out, self.typnamespace);
-        put(out, self.typowner);
-        put(out, self.typlen);
-        put(out, self.typbyval);
-        put(out, self.typtype);
-        put(out, self.typcategory);
-        put(out, self.typispreferred);
-        put(out, self.typisdefined);
-        put(out, self.typdelim);
-        put(out, self.typrelid);
-        put(out, self.typsubscript);
-        put(out, self.typelem);
-        put(out, self.typarray);
-        put(out, self.typinput);
-        put(out, self.typoutput);
-        put(out, self.typreceive);
-        put(out, self.typsend);
-        put(out, self.typmodin);
-        put(out, self.typmodout);
-        put(out, self.typanalyze);
-        put(out, self.typalign);
-        put(out, self.typstorage);
-        put(out, self.typnotnull);
-        put(out, self.typbasetype);
-        put(out, self.typtypmod);
-        put(out, self.typndims);
-        put(out, self.typcollation);
-        put(out, self.typdefaultbin.as_deref().map(Owned));
-        put(out, self.typdefault.as_deref().map(Owned));
-        put(out, self.typacl.map(Array));
     }
     /// The row whose values in column order are `values`, in the form that
     /// [`write_values`](Self::write_values) writes. None when a value does
