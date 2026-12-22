@@ -68,6 +68,8 @@ pub enum Refusal<'a> {
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
+    /// A FOREIGN KEY column list names `column`, which its table does not have.
+    MissingForeignKeyColumn { column: &'a str },
 }
 
 impl Refusal<'_> {
@@ -78,6 +80,7 @@ impl Refusal<'_> {
             | Self::MissingUpdateColumn { .. }
             | Self::MissingUpsertColumn { .. }
             | Self::MissingColumn { .. }
+            | Self::MissingForeignKeyColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
             Self::AmbiguousColumn { .. } => LimboError::AmbiguousColumn,
@@ -167,6 +170,9 @@ impl Refusal<'_> {
             }
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
+            }
+            Self::MissingForeignKeyColumn { column } => {
+                format!("unknown column \"{column}\" in foreign key definition")
             }
         })
     }

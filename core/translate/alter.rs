@@ -1970,7 +1970,11 @@ fn translate_add_constraint(
             automatic_index = Some(automatic);
         }
         ast::TableConstraint::ForeignKey { columns, .. } => {
-            schema::check_foreign_key_columns_exist(&btree, columns)?;
+            schema::check_foreign_key_columns_exist(
+                resolver.catalog.dialect.as_ref(),
+                &btree,
+                columns,
+            )?;
             let dialect = &resolver.catalog.dialect;
             let fk = Arc::new(ForeignKey::from_table_constraint(
                 btree.name.as_str(),

@@ -744,7 +744,7 @@ fn validate(
             // where older Turso versions stored such tables still open.
             for constraint in constraints {
                 if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
-                    check_foreign_key_columns_exist(&table, columns)?;
+                    check_foreign_key_columns_exist(resolver.dialect.as_ref(), &table, columns)?;
                 }
             }
             if !table.has_rowid {
@@ -917,9 +917,10 @@ pub(super) fn check_references_privilege(
     )
 }
 
-/// Fails when `columns`, the child columns of a FOREIGN KEY table
-/// constraint, name a column that `table` does not have.
+/// Fails with the error of `dialect` when `columns`, the child columns of a
+/// FOREIGN KEY table constraint, name a column that `table` does not have.
 pub(super) fn check_foreign_key_columns_exist(
+    dialect: &dyn crate::dialect::Dialect,
     table: &BTreeTable,
     columns: &[ast::IndexedColumn],
 ) -> Result<()> {
@@ -927,10 +928,11 @@ pub(super) fn check_foreign_key_columns_exist(
         .iter()
         .find(|c| table.get_column(c.col_name.as_str()).is_none())
     {
-        return Err(LimboError::UndefinedColumn(format!(
-            "unknown column \"{}\" in foreign key definition",
-            unknown.col_name.as_str()
-        )));
+        return Err(
+            dialect.refusal_error(crate::dialect::Refusal::MissingForeignKeyColumn {
+                column: unknown.col_name.as_str(),
+            }),
+        );
     }
     Ok(())
 }

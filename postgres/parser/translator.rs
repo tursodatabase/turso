@@ -6898,7 +6898,7 @@ fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
 }
 
 /// Whether `name` is a PostgreSQL system column.
-fn is_system_column(name: &str) -> bool {
+pub fn is_system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
