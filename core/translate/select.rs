@@ -904,8 +904,11 @@ fn bind_select_clauses(
         // an aggregate in WHERE, ON and HAVING. One in WHERE or ON is an error
         // too, but a later one.
         let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
-        let having_makes_query_grouped =
-            has_having && resolver.catalog.dialect.having_makes_query_grouped();
+        let having_makes_query_grouped = has_having
+            && resolver
+                .catalog
+                .dialect
+                .having_or_sort_aggregate_makes_query_grouped();
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !query.aggregates.borrow().is_empty()
             || having_makes_query_grouped;

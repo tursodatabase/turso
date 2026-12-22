@@ -2410,7 +2410,7 @@ fn emit_fk_referenced_parent_violation(
             .iter()
             .map(|col| Name::exact_str(col))
             .collect(),
-        violation_regs: parent_key_regs.into(),
+        violation_regs: ConstraintInfo::violation_regs(parent_key_regs),
         row_values: false,
         foreign_key: Some(Box::new(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),

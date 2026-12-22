@@ -1348,8 +1348,10 @@ pub struct ProgramState {
     /// RowSet objects stored by register index. None until the first RowSet
     /// instruction runs, because most programs have none.
     rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
-    /// The typed array loops, by the register that names each loop.
-    dialect_array_loops: FxHashMap<usize, DialectArrayLoop>,
+    /// The typed array loops, by the register that names each loop. None
+    /// until the first loop starts, because only typed array statements have
+    /// loops.
+    dialect_array_loops: Option<Box<FxHashMap<usize, DialectArrayLoop>>>,
     // Cache of unused allocated Vecs
     spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
@@ -1490,7 +1492,7 @@ impl ProgramState {
             fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
-            dialect_array_loops: FxHashMap::default(),
+            dialect_array_loops: None,
             spare_agg_payloads: Vec::new(),
             bloom_filters: None,
             hash_tables: None,
@@ -1736,8 +1738,8 @@ impl ProgramState {
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
-        if !self.dialect_array_loops.is_empty() {
-            self.dialect_array_loops.clear();
+        if let Some(dialect_array_loops) = self.dialect_array_loops.as_deref_mut() {
+            dialect_array_loops.clear();
         }
         if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
             bloom_filters.clear();
@@ -2713,6 +2715,9 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     destroys_btree: bool,
+    /// When the statement and its transaction started, read while this program was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
 }
 
 /// An [AtomicBool] that a clone copies. [PreparedProgram] derives `Clone`,

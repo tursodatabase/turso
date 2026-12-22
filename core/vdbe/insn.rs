@@ -519,9 +519,10 @@ pub struct ConstraintInfo {
     /// The columns of the constraint. Most constraints have one column, so
     /// the list keeps one name inline.
     pub(crate) column_names: smallvec::SmallVec<[Name; 1]>,
-    /// The registers of the values that the error reports. A key of one or
-    /// two columns, such as a rowid, fits inline.
-    pub(crate) violation_regs: smallvec::SmallVec<[usize; 2]>,
+    /// The registers of the values that the error reports. A register index
+    /// fits in 32 bits, so a key or a row of up to four columns fits inline,
+    /// in the size of a list of two `usize` indices.
+    pub(crate) violation_regs: smallvec::SmallVec<[u32; 4]>,
     /// Whether `violation_regs` hold the whole row, which PostgreSQL shows
     /// as "Failing row contains", and not the key of `column_names`. The
     /// names of the columns of the row are not kept: only the translation
@@ -549,10 +550,19 @@ impl ConstraintInfo {
             index_name: None,
             table_name: Name::exact_str(&crate::namespace::mangle_name(namespace, table)),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
-            violation_regs: regs.into_iter().collect(),
+            violation_regs: Self::violation_regs(regs),
             row_values: false,
             foreign_key: None,
         }
+    }
+
+    /// Collects the registers of the values that a constraint error reports.
+    pub(crate) fn violation_regs(
+        regs: impl IntoIterator<Item = usize>,
+    ) -> smallvec::SmallVec<[u32; 4]> {
+        regs.into_iter()
+            .map(|reg| u32::try_from(reg).expect("a register index fits in 32 bits"))
+            .collect()
     }
 
     /// As [Self::primary_key].
@@ -580,7 +590,7 @@ impl ConstraintInfo {
                 .iter()
                 .map(|col| Name::exact_str(&col.name))
                 .collect(),
-            violation_regs: regs.into_iter().collect(),
+            violation_regs: Self::violation_regs(regs),
             row_values: false,
             foreign_key: None,
         }
@@ -601,7 +611,7 @@ impl ConstraintInfo {
 
     /// A CHECK constraint, with the registers of the whole row.
     pub fn check(table: &str, name: Option<String>, regs: impl IntoIterator<Item = usize>) -> Self {
-        let violation_regs: smallvec::SmallVec<[usize; 2]> = regs.into_iter().collect();
+        let violation_regs = Self::violation_regs(regs);
         Self {
             kind: crate::ConstraintKind::Check,
             constraint_name: name,
@@ -628,7 +638,7 @@ impl ConstraintInfo {
             index_name: None,
             table_name: Name::exact_str(child_table),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
-            violation_regs: regs.into_iter().collect(),
+            violation_regs: Self::violation_regs(regs),
             row_values: false,
             foreign_key: Some(Box::new(crate::ForeignKeyViolation::MissingParent {
                 parent_table,

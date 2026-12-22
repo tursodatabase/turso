@@ -286,6 +286,21 @@ pub(super) fn columns_read_after_ungrouped_aggregation(
     Ok(columns)
 }
 
+/// True when `expr` is or contains one of `aggregates`.
+pub(super) fn contains_aggregate(expr: &ast::Expr, aggregates: &[Aggregate]) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= aggregates.iter().any(|a| a.original_expr == *e);
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    found
+}
+
 /// The register that an aggregate loop tests to decide whether it reads the
 /// bare columns, the columns used outside aggregate functions, from the
 /// current row. As in SQLite's updateAccumulator() (select.c), a query with a

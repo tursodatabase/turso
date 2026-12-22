@@ -344,6 +344,21 @@ pub(crate) fn check_blob_open(
     }
 }
 
+/// Whether row-level security limits the rows that `command` reads or
+/// writes in the table `table_name` of `namespace`. When it does not, the
+/// policies of the command add no filter and no check.
+pub(super) fn limits_rows(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+    command: Command,
+) -> bool {
+    matches!(
+        policy(resolver, namespace, table_name, command),
+        Policy::Apply(_)
+    )
+}
+
 /// Which rows of table `table_name` of `namespace` the role may access for
 /// `command`. Inside a view, the view's owner reads the table, as for
 /// privileges. Whether the table has row-level security is a question for
@@ -505,7 +520,7 @@ fn bind_policy_expr(
     resolver: &Resolver,
 ) -> Result<ast::Expr> {
     let mut expr = expr.clone();
-    resolver.catalog.without_usage_checks(|| {
+    resolver.in_stored_expression(|| {
         let mut typed_selects = Vec::new();
         bind_scalar_selects(&mut expr, table, resolver, &mut typed_selects)?;
         bind_self_reference(
@@ -610,7 +625,7 @@ fn compute_scalar_selects_once(
         compute_scalar_selects_once(value, program, resolver)?;
         let value_type = resolver.typing.bound_value_type(value, None, || None)?;
         let register = program.alloc_register();
-        resolver.catalog.without_usage_checks(|| {
+        resolver.in_stored_expression(|| {
             program.emit_once_per_statement(|program| {
                 super::expr::translate_expr(program, None, value, register, resolver)
             })

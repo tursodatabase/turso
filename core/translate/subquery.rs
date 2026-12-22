@@ -26,6 +26,7 @@ use crate::{
         BTreeCharacteristics, BTreeTable, Column, FromClauseSubquery, Index, IndexColumn, Table,
     },
     translate::{
+        aggregation::contains_aggregate,
         collate::in_subquery_collation,
         compound_select::{emit_program_for_compound_select, set_select_plan_destination},
         emitter::select::{
@@ -2680,6 +2681,28 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
         }
     }
 
+    // The value of `count(*) IN (SELECT ...)` is known only when the group is
+    // output, so its subquery must read the columns of that group.
+    let mut aggregate_in_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
+    if has_grouped_output {
+        for rc in &plan.result_columns {
+            walk_expr(&rc.expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+                if let ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: Some(lhs),
+                    ..
+                } = e
+                {
+                    if contains_aggregate(lhs, &plan.aggregates) {
+                        aggregate_in_subquery_ids.push(*subquery_id);
+                    }
+                }
+                Ok(WalkControl::Continue)
+            })
+            .expect("walking an expression with an infallible visitor cannot fail");
+        }
+    }
+
     let mut output_phase_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
     for subquery in plan.non_from_clause_subqueries.iter_mut() {
         // Binding marks a subquery that reads an aggregate this query computes.
@@ -2759,6 +2782,14 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
             SubqueryOrigin::SelectHaving | SubqueryOrigin::SelectOrderBy
                 if has_grouped_output
                     && !aggregate_subquery_ids.contains(&subquery.internal_id) =>
+            {
+                SubqueryEvalPhase::GroupedOutput
+            }
+            // A subquery that reads no outer column gives the same rows for
+            // each group, so it runs only once, before the loop.
+            SubqueryOrigin::SelectList
+                if subquery.correlated
+                    && aggregate_in_subquery_ids.contains(&subquery.internal_id) =>
             {
                 SubqueryEvalPhase::GroupedOutput
             }

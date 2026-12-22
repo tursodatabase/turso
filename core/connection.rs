@@ -3084,6 +3084,13 @@ impl Connection {
         self.command_times.read().as_deref().copied()
     }
 
+    /// The start of the transaction of a statement that starts now, which PostgreSQL's `now()`
+    /// reports. In autocommit mode with no command times, each statement is a transaction of
+    /// its own, so each call returns a new time.
+    pub fn transaction_start(&self) -> WallClockInstant {
+        crate::dialect::StatementTimes::new(self.current_time_wall_clock(), self).transaction
+    }
+
     /// The wall clock now.
     pub fn current_time_wall_clock(&self) -> WallClockInstant {
         self.pager.load().io.current_time_wall_clock()

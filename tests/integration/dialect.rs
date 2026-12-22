@@ -2899,11 +2899,12 @@ mod typing {
     }
 
     impl DialectTyper for MockTyper {
-        // The mock types no name with a namespace, so it reads no role.
+        // The mock reads no role and no clock: it types no `s.f()` and no `'now'::date`.
         fn statement_typer(
             &self,
             search_order: &[turso_core::NamespaceRef],
             _usage_role: &turso_core::UsageRole,
+            _clock: &turso_core::dialect::StatementClock,
         ) -> Box<dyn StatementTyper> {
             *self.search_order.lock().unwrap() = search_order.to_vec();
             Box::new(MockStatement {
@@ -6526,6 +6527,23 @@ fn typer_runs_insert_update_and_delete() {
         LimboError::Dialect(_)
     ));
     check("SELECT a FROM d", &["13", "33", "NULL"]);
+}
+
+/// ADD COLUMN writes the converted DEFAULT of a typed column into each existing row, also a
+/// DEFAULT that SQLite accepts only for an empty table.
+#[test]
+fn typer_converts_the_default_of_add_column_for_existing_rows() {
+    let (_dialect, _db, conn) = typed_table_db("typer_converts_the_default_of_add_column.db");
+    conn.execute("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 8")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN d INTEGER DEFAULT (2 % 3)")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (4)").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, c, d FROM t"),
+        ["1|'#8'|23", "2|'#8'|23", "3|'#8'|23", "4|'#8'|23"]
+    );
+    typed_error(&conn, "ALTER TABLE t ADD COLUMN e INTEGER NOT NULL");
 }
 
 /// RETURNING uses the dialect's functions, on the row that was written or deleted.

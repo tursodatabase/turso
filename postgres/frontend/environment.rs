@@ -11,6 +11,7 @@ use crate::functions::session::{CatalogLookup, SessionState};
 use crate::functions::{datum, oid_function_call, Session, Site};
 use crate::typing::{Environment, Oid, SearchPath, TyperState};
 use turso_core::ast::Datum;
+use turso_core::dialect::StatementClock;
 use turso_core::{LimboError, Numeric, Result, Value};
 use turso_pg_catalog::PgProc;
 
@@ -26,6 +27,9 @@ struct PgEnvironment {
     session: CatalogSession,
     /// The role that must have USAGE on the schema of a qualified name, such as `s` in `s.f()`.
     usage: UsageCheck,
+    /// The start of the statement's transaction, which `'now'::timestamptz` reads. It has no
+    /// times for a definition that the schema stores, or for a check of the frontend.
+    clock: StatementClock,
 }
 
 impl TyperState {
@@ -35,17 +39,34 @@ impl TyperState {
     // FIXME(pg-typer-hooks): the typer does not know its database, so a constant that names one
     // (`'db.s.t'::regclass`) is refused.
     pub(crate) fn for_catalog(catalog: &PgCatalog, path: SearchPath, usage: UsageCheck) -> Self {
-        let environment = PgEnvironment::new(catalog, path.clone(), usage);
+        Self::for_statement(catalog, path, usage, StatementClock::none())
+    }
+
+    /// [TyperState::for_catalog] for a statement whose constants read `clock`.
+    /// Example: `'now'::timestamptz` is the start of the transaction of `clock`.
+    pub(crate) fn for_statement(
+        catalog: &PgCatalog,
+        path: SearchPath,
+        usage: UsageCheck,
+        clock: StatementClock,
+    ) -> Self {
+        let environment = PgEnvironment::new(catalog, path.clone(), usage, clock);
         TyperState::new(Arc::new(catalog.clone()), Arc::new(environment), path)
     }
 }
 
 impl PgEnvironment {
-    fn new(catalog: &PgCatalog, path: SearchPath, usage: UsageCheck) -> Self {
+    fn new(
+        catalog: &PgCatalog,
+        path: SearchPath,
+        usage: UsageCheck,
+        clock: StatementClock,
+    ) -> Self {
         Self {
             catalog: catalog.clone(),
             session: CatalogSession::new(catalog.clone(), path, None, usage.clone()),
             usage,
+            clock,
         }
     }
 }
@@ -62,24 +83,37 @@ impl Environment for PgEnvironment {
             (value, session.read.get())
         };
         let (value, read_clock) = call(0);
-        // FIXME(pg-typer-hooks): PostgreSQL accepts `SELECT 'now'::timestamptz` and reads the
-        // transaction start. The typer has no clock, so it fails with 0A000 for a constant whose
-        // value depends on the clock. A typer that gets the statement's clock replaces this.
-        if read_clock {
-            let (other, _) = call(CLOCK_SHIFT);
-            let same = match (&value, &other) {
-                (Ok(value), Ok(other)) => value == other,
-                (Err(_), Err(_)) => true,
-                _ => false,
-            };
-            if !same {
-                return Err(Report::unsupported(format!(
-                    "the constant '{text}', whose value depends on the time of the transaction, is not supported"
-                ))
-                .into());
-            }
+        if !read_clock {
+            return value.map(datum_of_value);
         }
-        value.map(datum_of_value)
+        let (other, _) = call(CLOCK_SHIFT);
+        let same = match (&value, &other) {
+            (Ok(value), Ok(other)) => value == other,
+            (Err(_), Err(_)) => true,
+            _ => false,
+        };
+        if same {
+            return value.map(datum_of_value);
+        }
+        // PostgreSQL reads `'now'::timestamptz` and `'today'::date` as the start of the
+        // transaction (GetCurrentTransactionStartTimestamp in DecodeDateTime), when it analyzes
+        // the statement.
+        if let Some(times) = self.clock.times() {
+            let session = TransactionClock {
+                session: &self.session,
+                transaction: crate::runtime::timestamptz_of(times.transaction),
+            };
+            return input_function_call(&session, input_function, text, ioparam, typmod)
+                .map(datum_of_value);
+        }
+        // FIXME(pg-stored-text): PostgreSQL computes `DEFAULT 'today'` once at CREATE and stores
+        // the date. tursopg stores the text and types it again at each use, which would give a
+        // new date each day. So core types a stored definition with no clock, and it fails here
+        // with 0A000. Storing the expression tree with the computed constant replaces this.
+        Err(Report::unsupported(format!(
+            "the constant '{text}', whose value depends on the time of the transaction, is not supported"
+        ))
+        .into())
     }
 
     /// Port of typenameTypeMod: typmodin gets the modifiers as a `cstring[]`.
@@ -151,6 +185,34 @@ impl SessionState for ShiftedClock<'_> {
 #[turso_macros::delegate(to = *self.session)]
 impl CatalogLookup for ShiftedClock<'_> {}
 
+/// The typer's session whose transaction starts at `transaction`.
+struct TransactionClock<'a> {
+    session: &'a dyn Session,
+    /// The start of the transaction, as a `timestamptz`.
+    transaction: i64,
+}
+
+#[turso_macros::delegate(to = *self.session)]
+impl TypeLookup for TransactionClock<'_> {}
+
+#[turso_macros::delegate(to = *self.session)]
+impl SessionState for TransactionClock<'_> {
+    fn transaction_timestamp(&self) -> i64 {
+        self.transaction
+    }
+
+    fn statement_timestamp(&self) -> i64 {
+        panic!("an input function reads only the start of the transaction (GetCurrentDateTime)")
+    }
+
+    fn clock_timestamp(&self) -> i64 {
+        panic!("an input function reads only the start of the transaction (GetCurrentDateTime)")
+    }
+}
+
+#[turso_macros::delegate(to = *self.session)]
+impl CatalogLookup for TransactionClock<'_> {}
+
 /// Whether `function` can run: it has a port, it is an aggregate whose functions have ports,
 /// or it is a user SQL function.
 pub(crate) fn has_implementation(catalog: &PgCatalog, function: Oid) -> bool {
@@ -213,6 +275,7 @@ mod tests {
             &PgCatalog::default(),
             SearchPath::new(&[]),
             UsageCheck::Nobody,
+            StatementClock::none(),
         )
     }
 

@@ -440,7 +440,7 @@ where
 
 #[async_trait]
 impl ExtendedQueryHandler for TursoPgHandler {
-    type Statement = String;
+    type Statement = ParsedSql;
     type QueryParser = TimedQueryParser;
 
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
@@ -524,12 +524,16 @@ impl ExtendedQueryHandler for TursoPgHandler {
         C: ClientInfo + Unpin + Send + Sync,
     {
         let conn = &self.conn;
-        let query = &portal.statement.statement;
+        let parsed_sql = &portal.statement.statement;
+        let query = &parsed_sql.sql;
         if has_no_statements(query)? {
             return Ok(Response::EmptyQuery);
         }
 
         let mut stmt = conn.prepare(query).map_err(pg_error)?;
+        // PostgreSQL computes `'now'::timestamptz` at Parse.
+        stmt.check_constants_read_in(parsed_sql.transaction)
+            .map_err(pg_error)?;
 
         // Bind parameters from the portal
         bind_portal_parameters(&mut stmt, portal)?;
@@ -572,7 +576,7 @@ impl ExtendedQueryHandler for TursoPgHandler {
 async fn describe<C>(client: &mut C, conn: &PgConnection, message: Describe) -> PgWireResult<()>
 where
     C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-    C::PortalStore: PortalStore<Statement = String>,
+    C::PortalStore: PortalStore<Statement = ParsedSql>,
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
@@ -585,7 +589,7 @@ where
             send_description(
                 client,
                 conn,
-                &statement.statement,
+                &statement.statement.sql,
                 &Format::UnifiedText,
                 true,
             )
@@ -595,7 +599,7 @@ where
             let Some(portal) = client.portal_store().get_portal(name) else {
                 return Err(PgWireError::PortalNotFound(name.to_owned()));
             };
-            let sql = &portal.statement.statement;
+            let sql = &portal.statement.statement.sql;
             send_description(client, conn, sql, &portal.result_column_format, false).await
         }
         other => Err(PgWireError::InvalidTargetType(other)),
@@ -727,7 +731,7 @@ struct TimedQueryParser {
 
 #[async_trait]
 impl QueryParser for TimedQueryParser {
-    type Statement = String;
+    type Statement = ParsedSql;
 
     async fn parse_sql<C>(
         &self,
@@ -738,9 +742,19 @@ impl QueryParser for TimedQueryParser {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        self.message_times.extended_message_received();
-        Ok(sql.to_owned())
+        let _times = self.message_times.extended_message_received();
+        Ok(ParsedSql {
+            sql: sql.to_owned(),
+            transaction: self.message_times.conn.inner().transaction_start(),
+        })
     }
+}
+
+/// The text of a Parse message, and the start of the transaction of the Parse.
+#[derive(Clone, Debug)]
+struct ParsedSql {
+    sql: String,
+    transaction: WallClockInstant,
 }
 
 /// Whether `sql` holds only whitespace, semicolons and comments. PostgreSQL
@@ -990,9 +1004,9 @@ fn wire_transaction_status(conn: &PgConnection) -> TransactionStatus {
 /// The bytecode compiler may allocate internal parameter indices in a different
 /// order than the $N numbering (e.g. if $2 appears before $1 in the SQL), so we
 /// look up each parameter's internal index by name.
-fn bind_portal_parameters(
+fn bind_portal_parameters<S: Clone>(
     stmt: &mut turso_pg::Statement,
-    portal: &Portal<String>,
+    portal: &Portal<S>,
 ) -> PgWireResult<()> {
     let binary = binary_formats(
         &portal.parameter_format,
@@ -2060,6 +2074,69 @@ mod tests {
             panic!("{rows:?}");
         };
         assert_ne!(first[0], second[0], "COMMIT ends the transaction");
+    }
+
+    const NOW_STRING_IS_NOW: &str = "SELECT 'now'::timestamptz = now()";
+
+    /// Sends Parse of `sql` as the statement `name`, without Sync.
+    fn send_parse(client: &mut PgConn, name: &str, sql: &str) {
+        let message = format!("{name}\0{sql}\0\0\0");
+        client.write_message(b'P', message.as_bytes()).unwrap();
+    }
+
+    /// Sends Bind of the statement `name` to the unnamed portal, Execute and Sync, and returns
+    /// the events.
+    fn execute_named(client: &mut PgConn, name: &str) -> Vec<BackendEvent> {
+        let bind = format!("\0{name}\0\0\0\0\0\0\0");
+        client.write_message(b'B', bind.as_bytes()).unwrap();
+        client.write_message(b'E', b"\0\0\0\0\0").unwrap();
+        sync_and_read(client)
+    }
+
+    fn one_value(events: &[BackendEvent]) -> Option<String> {
+        let rows = data_rows(events);
+        let [row] = &rows[..] else {
+            panic!("{events:?}");
+        };
+        row[0].clone()
+    }
+
+    #[test]
+    fn a_now_string_of_a_parse_is_refused_in_a_later_transaction() {
+        let (mut client, _conn) = copy_test_client();
+        send_extended(&mut client, NOW_STRING_IS_NOW);
+        let events = sync_and_read(&mut client);
+        assert_eq!(one_value(&events).as_deref(), Some("t"), "one batch");
+
+        send_parse(&mut client, "p", NOW_STRING_IS_NOW);
+        let events = execute_named(&mut client, "p");
+        assert_eq!(
+            one_value(&events).as_deref(),
+            Some("t"),
+            "Parse and Execute before Sync"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let events = execute_named(&mut client, "p");
+        assert_eq!(error_sqlstate(&events), Some("0A000"), "{events:?}");
+
+        send_parse(&mut client, "q", "SELECT now() <= statement_timestamp()");
+        sync_and_read(&mut client);
+        let events = execute_named(&mut client, "q");
+        assert_eq!(one_value(&events).as_deref(), Some("t"), "now() only");
+    }
+
+    #[test]
+    fn a_now_string_of_a_parse_is_accepted_later_in_its_transaction_block() {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("BEGIN").unwrap();
+        send_parse(&mut client, "p", NOW_STRING_IS_NOW);
+        sync_and_read(&mut client);
+        let events = execute_named(&mut client, "p");
+        assert_eq!(one_value(&events).as_deref(), Some("t"));
+        client.simple_query("COMMIT").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let events = execute_named(&mut client, "p");
+        assert_eq!(error_sqlstate(&events), Some("0A000"), "{events:?}");
     }
 
     // 4000000000 doesn't fit int4, so the second row fails after the first

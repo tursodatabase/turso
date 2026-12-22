@@ -12,8 +12,8 @@ use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
-    Dependent, DialectTyper, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
+    Dependent, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal,
+    ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
 };
 use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
@@ -213,10 +213,6 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        false
-    }
-
     fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         false
     }
@@ -273,10 +269,6 @@ impl Dialect for SqliteDialect {
     }
 
     fn supports_namespaces(&self) -> bool {
-        false
-    }
-
-    fn relation_names_unique_across_kinds(&self) -> bool {
         false
     }
 
@@ -421,10 +413,6 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn sort_term_allows_aggregate(&self) -> bool {
-        false
-    }
-
     fn update_from_set_computes_aggregates(&self) -> bool {
         true
     }
@@ -434,7 +422,7 @@ impl Dialect for SqliteDialect {
         [Set, Returning, Where]
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
         false
     }
 
@@ -443,10 +431,6 @@ impl Dialect for SqliteDialect {
     }
 
     fn nan_is_a_value(&self) -> bool {
-        false
-    }
-
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
         false
     }
 
@@ -460,10 +444,6 @@ impl Dialect for SqliteDialect {
 
     fn insert_counts_generated_columns(&self) -> bool {
         false
-    }
-
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::Refuse
     }
 
     fn converts_values_before_not_null(&self) -> bool {
@@ -511,6 +491,10 @@ impl DialectChecks for SqliteDialect {
         _table: &str,
         _is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_taken_relation_name(&self, _name: &str) -> Result<()> {
         Ok(())
     }
 
@@ -569,6 +553,12 @@ impl DialectChecks for SqliteDialect {
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn check_drop_of_foreign_key_column(&self, table: &str, column: &str) -> Result<()> {
+        Err(LimboError::UndefinedColumn(format!(
+            "error in table {table} after drop column: unknown column \"{column}\" in foreign key definition"
+        )))
     }
 
     fn check_distinct_order_by(
