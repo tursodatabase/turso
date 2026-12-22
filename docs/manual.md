@@ -218,7 +218,7 @@ When a concurrent transaction commits, the database performs these steps:
 
    See [BEGIN CONCURRENT](sql-reference/statements/transactions.mdx#foreign-keys) for the cases in which this check is not exact.
 
-4. **Commit or abort**: If no conflicts are detected, the transaction commits successfully. All row versions in the write set have their begin timestamps updated to the transaction's commit timestamp, making them visible to future transactions. If a conflict is detected, the transaction fails with a `SQLITE_BUSY` error and must be rolled back and retried by the application.
+4. **Commit or abort**: If no conflicts are detected, the transaction commits successfully. All row versions in the write set have their begin timestamps updated to the transaction's commit timestamp, making them visible to future transactions. If a conflict is detected, COMMIT fails and the transaction is rolled back. The application must run the transaction again. A read-write conflict has the result code `SQLITE_BUSY` and the extended result code `SQLITE_BUSY_SNAPSHOT`.
 
 #### Interaction with exclusive transactions
 

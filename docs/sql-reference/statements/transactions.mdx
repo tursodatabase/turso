@@ -247,7 +247,7 @@ COMMIT;  -- fails: customer 2 is gone. The transaction is rolled back
 
 Without this check, both transactions commit and the order has no customer. The same applies in the other order: a transaction that deleted customer 2 fails at COMMIT when another transaction committed an order of customer 2 after its snapshot. The other transaction can also be a `BEGIN` transaction or a single statement. It then commits first, and the BEGIN CONCURRENT transaction fails.
 
-Through the SDKs the error code is `SQLITE_BUSY_SNAPSHOT`, and the PostgreSQL frontend returns SQLSTATE `40001`.
+The C API returns `SQLITE_BUSY`, with `SQLITE_BUSY_SNAPSHOT` as the extended result code. The JavaScript SDK reports the code `SQLITE_BUSY_SNAPSHOT`, and the Rust and Python SDKs report a `BusySnapshot` error. The PostgreSQL frontend returns SQLSTATE `40001`.
 
 COMMIT fails only when a child row would lose its parent row:
 
