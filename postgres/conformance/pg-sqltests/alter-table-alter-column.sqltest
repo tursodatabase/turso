@@ -6,6 +6,12 @@
 
 @database :memory:
 
+setup row_from_before_add_column {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN d int;
+}
+
 setup columns {
     CREATE TABLE t (
         id int PRIMARY KEY,
@@ -575,6 +581,65 @@ test set-default-to-the-default-that-the-column-has {
 }
 expect {
     f|1
+}
+
+@setup row_from_before_add_column
+test set-default-leaves-rows-from-before-add-column-null {
+    CREATE INDEX i ON t(d);
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 7;
+    INSERT INTO t (a) VALUES (2);
+    SELECT a, d FROM t ORDER BY a;
+    SELECT a FROM t WHERE d IS NULL;
+    UPDATE t SET d = 8;
+    SELECT a, d FROM t WHERE d = 8 ORDER BY a;
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    1|
+    2|7
+    1
+    1|8
+    2|8
+    0
+}
+
+@setup row_from_before_add_column
+test create-index-after-set-default-of-an-added-column {
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 7;
+    CREATE INDEX i ON t(d);
+    SELECT a FROM t WHERE d IS NULL;
+    UPDATE t SET a = 3;
+    SELECT a, d FROM t;
+}
+expect {
+    1
+    3|
+}
+
+@setup row_from_before_add_column
+test set-not-null-after-set-default-of-an-added-column {
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 7;
+    ALTER TABLE t ALTER COLUMN d SET NOT NULL;
+}
+@sqlstate 23502
+expect error {
+    column "d" of relation "t" contains null values
+}
+
+test rows-keep-the-default-of-add-column {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN d int DEFAULT 5;
+    ALTER TABLE t ALTER COLUMN d SET DEFAULT 7;
+    INSERT INTO t (a) VALUES (2);
+    ALTER TABLE t ALTER COLUMN d DROP DEFAULT;
+    ALTER TABLE t ALTER COLUMN d SET NOT NULL;
+    SELECT a, d FROM t ORDER BY a;
+}
+expect {
+    1|5
+    2|7
 }
 
 # FIXME(pg-catalog): PostgreSQL stores no default for a cast of NULL to the

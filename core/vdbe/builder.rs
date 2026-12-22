@@ -2676,13 +2676,14 @@ impl ProgramBuilder {
 
         let default = 'value: {
             let default = match cursor_type {
-                CursorType::BTreeTable(btree) => &btree.columns()[column].default,
-                CursorType::BTreeIndex(index) => &index.columns[column].default,
-                CursorType::MaterializedView(btree, _) => &btree.columns()[column].default,
+                CursorType::BTreeTable(btree) | CursorType::MaterializedView(btree, _) => {
+                    btree.columns()[column].default_of_older_rows()
+                }
+                CursorType::BTreeIndex(index) => index.columns[column].default.as_deref(),
                 _ => break 'value None,
             };
 
-            let Some(ref default_expr) = default else {
+            let Some(default_expr) = default else {
                 break 'value None;
             };
 

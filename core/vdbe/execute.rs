@@ -11489,7 +11489,7 @@ fn normalize_table_change_record(
     for column in table.columns().iter().skip(values.len()) {
         let mut value = if column.is_rowid_alias() {
             Value::from_i64(rowid)
-        } else if let Some(default) = column.default.as_deref() {
+        } else if let Some(default) = column.default_of_older_rows() {
             crate::translate::alter::eval_constant_default_value(default)?
         } else {
             Value::Null

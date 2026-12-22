@@ -2,6 +2,7 @@
 //! each stored generated column. A reopen loads the rows and checks them
 //! against the tables, so the rows that DDL writes must match the tables.
 
+use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_pg::Connection;
 
@@ -171,6 +172,41 @@ fn alter_column_defaults_and_not_null_are_kept_across_a_reopen(db: TempDatabase)
     assert_eq!(error.sqlstate, "23502");
     let error = conn.execute("INSERT INTO t (id) VALUES (4)").unwrap_err();
     assert_eq!(error.sqlstate, "23502", "the serial column has no default");
+}
+
+/// A row from before ADD COLUMN reads NULL after SET DEFAULT too, and its index entry matches.
+#[turso_macros::test(mvcc)]
+fn rows_from_before_add_column_stay_null_across_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t ADD COLUMN d int",
+        "CREATE INDEX i ON t(d)",
+        "ALTER TABLE t ALTER COLUMN d SET DEFAULT 7",
+    ] {
+        conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let count = |sql: &str| {
+        let rows = conn
+            .query(sql)
+            .unwrap()
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        rows[0][0].as_int().unwrap()
+    };
+    conn.execute("INSERT INTO t (a) VALUES (3)").unwrap();
+    assert_eq!(count("SELECT count(*) FROM t WHERE d IS NULL"), 2);
+    assert_eq!(count("SELECT count(*) FROM t WHERE d = 7"), 1);
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    conn.execute("UPDATE t SET d = 8 WHERE a = 1").unwrap();
+    conn.execute("DELETE FROM t WHERE a = 2").unwrap();
+    assert_eq!(count("SELECT count(*) FROM t WHERE d = 8"), 1);
+    assert_eq!(count("SELECT count(*) FROM t WHERE d IS NULL"), 0);
 }
 
 /// The engine prepares an ALTER COLUMN again when the schema changed: after another

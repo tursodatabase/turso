@@ -7838,6 +7838,19 @@ impl Column {
         self.value_type
     }
 
+    /// The DEFAULT that gives the value of this column for a row stored before ALTER TABLE
+    /// ADD COLUMN added the column.
+    ///
+    /// None for a column of a typed dialect, so such a row reads NULL. There ADD COLUMN with a
+    /// DEFAULT writes the value into each row, so only ADD COLUMN without one leaves rows
+    /// that lack the column. A later `ALTER COLUMN d SET DEFAULT 7` must not change them.
+    pub(crate) fn default_of_older_rows(&self) -> Option<&Expr> {
+        if self.value_type.is_some() {
+            return None;
+        }
+        self.default.as_deref()
+    }
+
     /// Sets the column's dialect type. The column then has no affinity.
     pub(crate) fn set_value_type(&mut self, value_type: ast::ValueType) {
         self.value_type = Some(value_type);
