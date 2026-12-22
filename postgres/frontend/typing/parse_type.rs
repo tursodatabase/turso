@@ -53,12 +53,7 @@ impl TyperState {
         ty: ValueType,
         collation: &ast::Name,
     ) -> Result<ValueType> {
-        let collation = get_collation_oid(
-            &*self.catalog,
-            &*self.env,
-            &self.path,
-            QualifiedName::unqualified(collation.as_str()),
-        )?;
+        let collation = self.collation_named(collation)?;
         let type_oid = ty.ty.id.0;
         if !self.type_is_collatable(type_oid) {
             return Err(Report::new(
@@ -70,10 +65,18 @@ impl TyperState {
             )
             .into());
         }
-        Ok(ValueType {
-            collation: CollationId(collation),
-            ..ty
-        })
+        Ok(ValueType { collation, ..ty })
+    }
+
+    /// Port of `LookupCollation`.
+    pub(crate) fn collation_named(&self, collation: &ast::Name) -> Result<CollationId> {
+        get_collation_oid(
+            &*self.catalog,
+            &*self.env,
+            &self.path,
+            QualifiedName::unqualified(collation.as_str()),
+        )
+        .map(CollationId)
     }
 
     /// How CREATE TABLE AS declares a column of type `ty`, so that

@@ -187,6 +187,10 @@ impl DialectTyper for PgTyper {
         self.typer.type_with_collation(ty, collation)
     }
 
+    fn collation_named(&self, collation: &ast::Name) -> Result<ast::CollationId> {
+        self.typer.collation_named(collation)
+    }
+
     fn primary_key_is_row_id(&self, ty: ast::ValueType) -> Result<bool> {
         // A row id is stored as an int8, so a key can be the row id only when core orders it
         // as its family does, also against int8. Only integer_ops (int2, int4, int8) has that.

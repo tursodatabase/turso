@@ -21,6 +21,7 @@ use crate::translate::emitter::{
     emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
 };
 use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
+use crate::translate::expr_context::ExprContext;
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
@@ -42,7 +43,7 @@ use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
     error::SQLITE_CONSTRAINT_NOTNULL,
-    schema::{Index, Table},
+    schema::{Index, IndexColumn, Table},
     translate::{
         emitter::{
             emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
@@ -217,6 +218,7 @@ pub(super) fn resolve_upsert_target(
     let target_query = QueryBindContext::default();
     let key_count = target.targets.len();
     let mut bound = Vec::new();
+    let mut collations = Vec::new();
     for (position, expr) in target_exprs.enumerate() {
         // A target is an index key, and the WHERE is a partial index's WHERE.
         let place = if position < key_count {
@@ -229,7 +231,14 @@ pub(super) fn resolve_upsert_target(
             completion: crate::translate::expr::FinishMode::Place(place),
             ..*scope
         };
-        let mut expr = expr.clone();
+        // The COLLATE of a target is no part of its expression, as in CREATE INDEX.
+        let (key, collation) = match unwrap_parens(expr)? {
+            ast::Expr::Collate(key, collation) if position < key_count => {
+                (key.as_ref(), Some(collation))
+            }
+            _ => (expr, None),
+        };
+        let mut expr = key.clone();
         bind_names_and_subqueries(
             &mut expr,
             Some(&mut tables),
@@ -239,19 +248,20 @@ pub(super) fn resolve_upsert_target(
             connection,
         )?;
         bound.push(expr);
+        collations.push(collation);
     }
     let target_where = target.where_clause.is_some().then(|| bound.pop()).flatten();
 
     // Each target without its parentheses, and the collation it names.
     let targets = bound
         .iter()
-        .map(|target| -> crate::Result<_> {
-            Ok(match unwrap_parens(target)? {
-                ast::Expr::Collate(inner, collation) => {
-                    (unwrap_parens(inner)?, Some(collation.as_str()))
-                }
-                target => (target, None),
-            })
+        .zip(collations)
+        .map(|(target, collation)| -> crate::Result<_> {
+            let target = unwrap_parens(target)?;
+            let collation = collation
+                .map(|name| TargetCollation::new(name, target, table, resolver))
+                .transpose()?;
+            Ok((target, collation))
         })
         .collect::<crate::Result<Vec<_>>>()?;
 
@@ -288,19 +298,21 @@ pub(super) fn resolve_upsert_target(
         }
         for (pos, ic) in idx.columns.iter().enumerate() {
             let key = idx.bound_key_expr(pos);
-            let key_collation = ic.collation.to_string();
-            let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
-                collation.is_none_or(|c| {
-                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
-                }) && match &key {
-                    Some(key) => exprs_are_equivalent_as_written(target, key),
-                    None => matches!(
-                        target,
-                        ast::Expr::Column { column, .. } if *column == ic.pos_in_table
-                    ),
-                }
+            let is_key_expr = |target: &ast::Expr| match &key {
+                Some(key) => exprs_are_equivalent_as_written(target, key),
+                None => matches!(
+                    target,
+                    ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                ),
             };
-            if !targets.iter().any(is_key) {
+            let mut has_target = false;
+            for (_, collation) in targets.iter().filter(|(target, _)| is_key_expr(target)) {
+                has_target |= match collation {
+                    Some(collation) => collation.is_of_key(ic, table, resolver)?,
+                    None => true,
+                };
+            }
+            if !has_target {
                 continue 'indexes;
             }
         }
@@ -310,6 +322,65 @@ pub(super) fn resolve_upsert_target(
         .catalog
         .dialect
         .refusal_error(crate::dialect::Refusal::NoConflictTarget))
+}
+
+/// The COLLATE of a conflict target.
+enum TargetCollation<'a> {
+    /// The target has no type of the dialect, so collations are the same when their names are.
+    Name(&'a ast::Name),
+    /// The target has a type of the dialect.
+    /// Example: for the target `s COLLATE "C"`, where `s` is a PostgreSQL text column, `named` is
+    /// "C" and `of_type` is "default".
+    Typed {
+        named: ast::CollationId,
+        of_type: ast::CollationId,
+    },
+}
+
+impl<'a> TargetCollation<'a> {
+    /// The collation `name` of a COLLATE on the bound target `target` of an INSERT into `table`.
+    fn new(
+        name: &'a ast::Name,
+        target: &ast::Expr,
+        table: &Table,
+        resolver: &Resolver,
+    ) -> crate::Result<Self> {
+        // Only a b-tree table has typed columns.
+        let ty = match table.btree() {
+            Some(table) => ExprContext::over_schema_table(&table, resolver).dialect_type(target)?,
+            None => None,
+        };
+        Ok(match ty {
+            Some(ty) => Self::Typed {
+                named: resolver.catalog.typer().collation_named(name)?,
+                of_type: ty.collation,
+            },
+            None => Self::Name(name),
+        })
+    }
+
+    /// Whether the index key `key`, whose expression is the target's, has this collation.
+    fn is_of_key(
+        &self,
+        key: &IndexColumn,
+        table: &Table,
+        resolver: &Resolver,
+    ) -> crate::Result<bool> {
+        Ok(match self {
+            Self::Name(name) => crate::schema::ident::same(
+                table.ident_rules(),
+                name.as_str(),
+                key.collation.to_string(),
+            ),
+            Self::Typed { named, of_type } => {
+                *named
+                    == match key.explicit_collation() {
+                        Some(name) => resolver.catalog.typer().collation_named(name)?,
+                        None => *of_type,
+                    }
+            }
+        })
+    }
 }
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert

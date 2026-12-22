@@ -83,6 +83,12 @@ pub trait DialectTyper {
         collation: &ast::Name,
     ) -> Result<ast::ValueType>;
 
+    /// The collation that `COLLATE collation` names. Unlike [DialectTyper::type_with_collation],
+    /// it does not fail for a type that has no collation.
+    /// Example: `ON CONFLICT (s COLLATE "C")` names the unique index whose key `s` is in the
+    /// order of "C".
+    fn collation_named(&self, collation: &ast::Name) -> Result<ast::CollationId>;
+
     /// Whether a single-column PRIMARY KEY of this type can also be the table's rowid.
     /// Example: true for `id int4 PRIMARY KEY`, false for `id numeric PRIMARY KEY`.
     /// False is always safe.
