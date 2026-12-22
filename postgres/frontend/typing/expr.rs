@@ -197,7 +197,17 @@ impl ParseState<'_> {
                 subquery,
             } => {
                 let Expr::SubqueryResult { subquery_id, .. } = subquery else {
-                    unreachable!("name binding replaces the subquery with its result");
+                    // The condition of a policy has the one value of `(SELECT value)` here. ANY
+                    // and ALL of one row are the comparison with that row.
+                    let left_list = if is_row_expr(&left) {
+                        row_args(left)
+                    } else {
+                        vec![left]
+                    };
+                    check_sublink_column_count(left_list.len(), 1)?;
+                    let (mut comparisons, _) =
+                        self.row_comparison_columns(&name, left_list, vec![subquery])?;
+                    return Ok(comparisons.remove(0));
                 };
                 self.transform_any_all_sublink(&name, (all, all), left, subquery_id)
             }

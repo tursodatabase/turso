@@ -365,7 +365,8 @@ pub enum Unresolved {
         right: Expr,
     },
     /// `left name ANY (SELECT ..)` or `left name ALL (SELECT ..)`.
-    /// It compares `left` with each row of `subquery`.
+    /// It compares `left` with each row of `subquery`. In the condition of a policy, the value of
+    /// `(SELECT value)` replaces the subquery before the typer runs.
     QuantifiedSubLink {
         name: OperatorName,
         all: bool,

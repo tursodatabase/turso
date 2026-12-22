@@ -171,8 +171,10 @@ pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
         })
 }
 
-/// Rewrites `x IN (SELECT v)` with no FROM or other clause to `x = (SELECT v)`, which the
-/// core computes once per statement. The two are equal, also for NULL. Stored text keeps IN.
+/// Rewrites `x IN (SELECT v)` and `x = ANY (SELECT v)` with no FROM or other clause to
+/// `x = (SELECT v)`, which the core computes once per statement. They are equal, also for NULL.
+/// The stored text keeps what was written. The typer does the same for other operators of ANY
+/// and for ALL.
 pub(crate) fn applied_condition(condition: &mut Node) -> Result<(), ParseError> {
     use pg_query::protobuf::{AExpr, AExprKind, SubLink, SubLinkType};
 
@@ -180,7 +182,13 @@ pub(crate) fn applied_condition(condition: &mut Node) -> Result<(), ParseError> 
         let NodeEnum::SubLink(link) = node else {
             return;
         };
-        let is_in = link.sub_link_type() == SubLinkType::AnySublink && link.oper_name.is_empty();
+        // IN has no operator name.
+        let is_equality = match link.oper_name.as_slice() {
+            [] => true,
+            [name] => matches!(&name.node, Some(NodeEnum::String(name)) if name.sval == "="),
+            _ => false,
+        };
+        let is_in = link.sub_link_type() == SubLinkType::AnySublink && is_equality;
         let has_one_value = matches!(
             link.subselect.as_deref().and_then(|select| select.node.as_ref()),
             Some(NodeEnum::SelectStmt(select)) if is_one_value(select)
