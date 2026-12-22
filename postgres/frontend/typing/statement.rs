@@ -18,6 +18,7 @@ use crate::functions::lsyscache::{
     TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE, TYPTYPE_RANGE, UNKNOWNOID,
 };
 use crate::functions::pg_locale::DEFAULT_COLLATION_OID;
+use crate::functions::varlena::check_collation_set;
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::Oid;
 use crate::typing::coerce::CoercionContext;
@@ -440,6 +441,8 @@ impl StatementTyperState {
 
     /// Port of `buildMergedJoinVar`: converts the two JOIN USING columns to the merged type.
     /// Example: `a JOIN b USING (x)` with an int2 `a.x` and an int8 `b.x` has an int8 `x`.
+    /// Returns the collation that compares the columns. The merged column has the collation of
+    /// the expression that the join kind chooses for it, which can be another one.
     fn unify_join_using(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -477,19 +480,18 @@ impl StatementTyperState {
             } else {
                 node
             };
-            parse.assign_expr_collations(input)?;
         }
-        let left = self.parse_state(contexts[0]).expr_collation(inputs[0])?;
-        let right = self.parse_state(contexts[1]).expr_collation(inputs[1])?;
-        if left != right {
-            // FIXME(pg-typer-hooks): the join kind decides the merged column's collation.
-            // The hook does not get the join kind, so refuse when the collations differ.
-            return Err(Report::unsupported(
-                "JOIN USING of columns with different collations is not supported",
-            )
-            .into());
+        let collation = self
+            .common_collation(inputs, contexts)?
+            .common_collation(&self.typer, true)?;
+        let has_collation = self.parse_state(contexts[0]).expr_collation(inputs[0])? != INVALID_OID;
+        if has_collation {
+            // Two different named collations have no common one. PostgreSQL fails when it runs the
+            // comparison. This fails before that, because the engine compares nothing when one
+            // table is empty, where PostgreSQL's sort or hash of the other table fails.
+            check_collation_set(collation)?;
         }
-        Ok(value_type(outcoltype, outcoltypmod, left))
+        Ok(value_type(outcoltype, outcoltypmod, collation))
     }
 
     fn input_types(

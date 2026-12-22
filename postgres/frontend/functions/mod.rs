@@ -79,7 +79,7 @@ pub(crate) use timestamp::anytimestamp_typmod_check;
 pub(crate) mod uuid;
 mod varbit;
 mod varchar;
-mod varlena;
+pub(crate) mod varlena;
 mod version;
 pub use version::SERVER_VERSION;
 mod windowfuncs;
