@@ -10,7 +10,8 @@ use super::{
 };
 use crate::translate::{
     aggregation::{
-        emit_aggregate_final, emit_aggregate_step, AggArgumentSource, BareColumnRowCheck,
+        contains_aggregate, emit_aggregate_final, emit_aggregate_step, AggArgumentSource,
+        BareColumnRowCheck,
     },
     expression_index::selected_expression_index,
     order_by::EmitOrderBy,
@@ -529,32 +530,21 @@ fn collect_result_columns<'a>(
             // unlike other expressions like function calls or direct column references,
             // so we must add it so that the subquery result gets collected to the GROUP BY
             // columns.
-            //
-            // However, if the subquery is of the form: 'aggregate_result IN (SELECT...)', we need to skip it because the aggregation
-            // is done later.
             ast::Expr::SubqueryResult {
                 subquery_id,
                 lhs,
                 not_in: _not_in,
                 query_type: _query_type,
             } => {
-                // The subquery's value does not exist yet when the row is saved,
-                // but the left side of an IN still needs its columns saved.
-                if is_deferred_grouped_output_subquery(plan, *subquery_id) {
+                // The IN is computed when the group is output if its subquery
+                // runs then, or if its left side contains an aggregate. Only
+                // the values that its left side reads are saved with the row.
+                if is_deferred_grouped_output_subquery(plan, *subquery_id)
+                    || lhs
+                        .as_deref()
+                        .is_some_and(|lhs| contains_aggregate(lhs, &plan.aggregates))
+                {
                     return Ok(WalkControl::Continue);
-                }
-                if let Some(ref lhs) = lhs {
-                    let mut lhs_contains_agg = false;
-                    walk_expr(lhs, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-                        if plan.aggregates.iter().any(|a| a.original_expr == *expr) {
-                            lhs_contains_agg = true;
-                            return Ok(WalkControl::SkipChildren);
-                        }
-                        Ok(WalkControl::Continue)
-                    })?;
-                    if lhs_contains_agg {
-                        return Ok(WalkControl::SkipChildren);
-                    }
                 }
                 result_columns.push(expr);
             }

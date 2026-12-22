@@ -2073,11 +2073,12 @@ fn emit_notnulls(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let all_regs: smallvec::SmallVec<[usize; 2]> = insertion
-                .row_registers()
-                .filter(|(column, _)| !column.is_virtual_generated())
-                .map(|(_, reg)| reg)
-                .collect();
+            let all_regs = ConstraintInfo::violation_regs(
+                insertion
+                    .row_registers()
+                    .filter(|(column, _)| !column.is_virtual_generated())
+                    .map(|(_, reg)| reg),
+            );
             let mut constraint_info = ConstraintInfo {
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,

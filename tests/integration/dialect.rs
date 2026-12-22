@@ -2899,11 +2899,12 @@ mod typing {
     }
 
     impl DialectTyper for MockTyper {
-        // The mock types no name with a namespace, so it reads no role.
+        // The mock reads no role and no clock: it types no `s.f()` and no `'now'::date`.
         fn statement_typer(
             &self,
             search_order: &[turso_core::NamespaceRef],
             _usage_role: &turso_core::UsageRole,
+            _clock: &turso_core::dialect::StatementClock,
         ) -> Box<dyn StatementTyper> {
             *self.search_order.lock().unwrap() = search_order.to_vec();
             Box::new(MockStatement {
@@ -3928,6 +3929,7 @@ mod typing {
                             cursor_id,
                             affinity_str,
                             tests: _tests,
+                            scan,
                         },
                 } => {
                     let [column] = context.subquery_columns(subquery_id)[..] else {
@@ -3944,6 +3946,7 @@ mod typing {
                     };
                     let Typed::Op {
                         operator,
+                        function,
                         mut args,
                         input_collation,
                         ..
@@ -3962,9 +3965,11 @@ mod typing {
                             affinity_str,
                             tests: vec![ast::InSubqueryColumnTest {
                                 operator,
+                                function,
                                 input_collation,
                                 value,
                             }],
+                            scan,
                         },
                     };
                 }
@@ -6529,6 +6534,23 @@ fn typer_runs_insert_update_and_delete() {
     check("SELECT a FROM d", &["13", "33", "NULL"]);
 }
 
+/// ADD COLUMN writes the converted DEFAULT of a typed column into each existing row, also a
+/// DEFAULT that SQLite accepts only for an empty table.
+#[test]
+fn typer_converts_the_default_of_add_column_for_existing_rows() {
+    let (_dialect, _db, conn) = typed_table_db("typer_converts_the_default_of_add_column.db");
+    conn.execute("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 8")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN d INTEGER DEFAULT (2 % 3)")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (4)").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, c, d FROM t"),
+        ["1|'#8'|23", "2|'#8'|23", "3|'#8'|23", "4|'#8'|23"]
+    );
+    typed_error(&conn, "ALTER TABLE t ADD COLUMN e INTEGER NOT NULL");
+}
+
 /// RETURNING uses the dialect's functions, on the row that was written or deleted.
 #[test]
 fn typer_runs_returning() {
@@ -6705,9 +6727,9 @@ fn typer_tests_the_count_of_limit_and_offset() {
     assert_eq!((dialect.calls("LIMIT"), dialect.calls("OFFSET")), (1, 1));
 }
 
-/// `x IN (subquery)` uses the typer's `=`. It runs only when an index search can run that
-/// operator in both directions, so INTEGER against BIGINT is refused. Two types with no `=`
-/// get the dialect's error.
+/// `x IN (subquery)` uses the typer's `=`. When no index search can run that operator in both
+/// directions, as for INTEGER against BIGINT, the probe calls it on each stored value. Two types
+/// with no `=` get the dialect's error.
 #[test]
 fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_in_subquery.db");
@@ -6735,11 +6757,11 @@ fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
     // SQLite's order is stated only for a BIGINT key and an INTEGER value, but the optimizer
     // could search an index on `a` with each stored BIGINT.
     conn.execute("CREATE TABLE big (b BIGINT)").unwrap();
-    let message = "IN (subquery) on values that the engine cannot compare as the dialect does";
-    assert_not_supported(
-        &conn,
-        "SELECT a FROM t WHERE a IN (SELECT b FROM big)",
-        message,
+    conn.execute("INSERT INTO big VALUES (2), (NULL)").unwrap();
+    check("SELECT a FROM t WHERE a IN (SELECT b FROM big)", &["2"]);
+    check(
+        "SELECT a, a NOT IN (SELECT b FROM big) FROM t",
+        &["1|NULL", "2|0", "3|NULL"],
     );
     match conn
         .prepare("SELECT a FROM t WHERE CAST(b AS VARCHAR) IN (SELECT a FROM u)")

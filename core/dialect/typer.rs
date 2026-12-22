@@ -30,10 +30,15 @@ pub trait DialectTyper {
     ///   Example: it decides which `lower` the call `lower('A')` means.
     /// - `usage_role`: the role that must have USAGE on the schema in `myschema.f()`. It can
     ///   change while the statement compiles, so read it at each lookup.
+    /// - `clock`: the start times of the statement and its transaction. Example:
+    ///   `'now'::timestamptz` is the start of the transaction. It has times only while core
+    ///   binds the text of a query that runs at once, and none for a definition that the schema
+    ///   stores, such as `DEFAULT 'today'`. So read it at each use.
     fn statement_typer(
         &self,
         search_order: &[NamespaceRef],
         usage_role: &UsageRole,
+        clock: &super::StatementClock,
     ) -> Box<dyn StatementTyper>;
 
     /// Resolves a column type written in DDL to a type and a collation.

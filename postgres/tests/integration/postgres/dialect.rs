@@ -1360,9 +1360,11 @@ fn test_postgres_add_not_null_column_with_a_default_that_is_null_fails(db: TempD
         )
         .unwrap_err();
 
-    assert!(
-        error.to_string().contains("NOT NULL constraint failed"),
-        "{error}"
+    // PostgreSQL 18.7 fails with the same error.
+    assert_eq!(error.sqlstate, "23502");
+    assert_eq!(
+        error.to_string(),
+        "column \"s\" of relation \"t\" contains null values"
     );
     assert!(conn.query("SELECT s FROM t").is_err());
 }

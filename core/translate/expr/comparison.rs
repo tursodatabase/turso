@@ -246,6 +246,9 @@ impl<'a> Comparison<'a> {
                 if key_type.collation != ast::CollationId::NONE {
                     key_type.collation = input_collation;
                 }
+                // FIXME(pg-opfamily): SLOW. With an index on a timestamp column `ts`, None makes
+                // `ts = '2000-01-05'::date` and `ts > now()` read the whole index.
+                // See https://github.com/tursodatabase/turso/issues/14119
                 let Some(search) =
                     typer.key_search(operator, input_collation, key_type, key_side)?
                 else {

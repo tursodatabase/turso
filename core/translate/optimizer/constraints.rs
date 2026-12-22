@@ -1164,11 +1164,20 @@ pub(super) fn table_constraints_from_where_clause(
         }
 
         // Handle IN subquery: col IN (SELECT ...)
+        // With `scan`, a search of an index on the left column would not run the operator of the
+        // IN, as in `float8_col IN (SELECT float4_col ..)`.
+        // FIXME(pg-opfamily): SLOW. The index on the left column is not used for such an IN.
+        // See https://github.com/tursodatabase/turso/issues/14119
         if let ast::Expr::SubqueryResult {
             subquery_id,
             lhs: Some(lhs_expr),
             not_in,
-            query_type: ast::SubqueryType::In { affinity_str, .. },
+            query_type:
+                ast::SubqueryType::In {
+                    affinity_str,
+                    scan: false,
+                    ..
+                },
         } = &term.expr
         {
             // Find the subquery to check if it's correlated
