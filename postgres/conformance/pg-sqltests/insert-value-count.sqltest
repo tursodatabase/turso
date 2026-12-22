@@ -153,3 +153,31 @@ test fewer-columns-of-select-overriding-system-value {
 expect {
     5|6|t
 }
+
+# DEFAULT counts as a value.
+@setup tables
+test default-after-the-last-listed-column {
+    INSERT INTO t (a) VALUES (1, DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
+
+@setup tables
+test only-defaults-and-more-than-the-listed-columns {
+    INSERT INTO t (a) VALUES (DEFAULT, DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
+
+@setup tables
+test default-for-fewer-than-the-listed-columns {
+    INSERT INTO t (a, b) VALUES (DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more target columns than expressions
+}
