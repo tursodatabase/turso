@@ -217,6 +217,10 @@ impl Dialect for DialectThatCannotParse {
         None
     }
 
+    fn renames_repeated_columns(&self) -> bool {
+        true
+    }
+
     fn binds_names_at_create(&self) -> bool {
         false
     }
@@ -572,6 +576,15 @@ impl DialectChecks for DialectThatCannotParse {
         is_strict: bool,
     ) -> Result<()> {
         crate::dialect::sqlite_column_type_check(column, table_name, is_strict)
+    }
+
+    fn check_column_list_length(
+        &self,
+        query: crate::dialect::NamedQuery<'_>,
+        names: usize,
+        columns: usize,
+    ) -> Result<()> {
+        crate::dialect::sqlite_column_list_length_check(query, names, columns)
     }
 }
 

@@ -502,6 +502,8 @@ WHERE total_sales > 100000
 ORDER BY total_sales DESC;
 ```
 
+A list of names after the CTE name gives names to the result columns: `WITH t(a, b) AS (SELECT 1, 2)`. The list must have one name for each column. The PostgreSQL frontend also accepts fewer names, as PostgreSQL does. The other columns then keep their names, so `WITH t(x) AS (SELECT 1 AS a, 2 AS b) SELECT x, b FROM t` returns `1|2`.
+
 ### Multiple CTEs
 
 ```sql

@@ -873,13 +873,19 @@ expect {
     1|2
 }
 
-# # @skip-if sqlite "sqlite has different error message"
-# test cte-explicit-columns-count-mismatch {
-#     With t(a, b, c) AS (SELECT 1, 2) SELECT * FROM t;
-# }
-# expect error {
-#     table t has 2 columns but 3 column names were provided
-# }
+test cte-with-more-names-than-columns {
+    WITH t(a, b, c) AS (SELECT 1, 2) SELECT * FROM t;
+}
+expect error {
+    table t has 2 values for 3 columns
+}
+
+test cte-with-fewer-names-than-columns {
+    WITH t(a) AS (SELECT 1, 2) SELECT * FROM t;
+}
+expect error {
+    table t has 2 values for 1 columns
+}
 
 # =============================================================================
 # CTE column count mismatch - unreferenced CTEs (deferred validation)

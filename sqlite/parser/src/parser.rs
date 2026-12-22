@@ -2903,6 +2903,7 @@ impl<'a> Parser<'a> {
         Ok(Box::new(SelectTable::Select {
             select,
             alias,
+            columns: vec![],
             lateral,
             set_operation_input: false,
         }))
@@ -9335,6 +9336,7 @@ mod tests {
                                         limit: None,
                                     },
                                     alias: None,
+                                    columns: vec![],
                                     lateral: false,
                                     set_operation_input: false,
                                 }),
@@ -10080,6 +10082,7 @@ mod tests {
                                                 limit: None,
                                             },
                                             alias: None,
+                                            columns: vec![],
                                             lateral: false,
                                             set_operation_input: false,
                                         }),

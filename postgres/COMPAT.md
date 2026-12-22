@@ -527,7 +527,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | Window functions | ❌ Not supported | Each call with an OVER clause fails with 0A000 |
 | WITHIN GROUP clause | ❌ Not supported | mode(), percentile_cont() and percentile_disc() fail with 0A000 |
 | WITH ORDINALITY clause | 🟡 Partial | Works on generate_series(), unnest(), json_each(), current_schema(), current_database(), version(), and on json_to_record / json_to_recordset and their jsonb_ variants in `ROWS FROM (f(...) AS (...))`; rejected on other functions and on ROWS FROM with several functions. Two columns with the same name, as in `generate_series(1, 2) WITH ORDINALITY AS ordinality`, are rejected. The ordinality column has type `bigint`, as in PostgreSQL |
-| WITH queries (Common Table Expressions) | ✅ Supported | Including WITH RECURSIVE; MATERIALIZED hints accepted |
+| WITH queries (Common Table Expressions) | ✅ Supported | Including WITH RECURSIVE; MATERIALIZED hints accepted; the column list may have fewer names than the query has columns (`WITH t(x) AS (SELECT 1 AS a, 2 AS b)` has the columns `x` and `b`), and more names fail with 42P10 when the statement reads the query |
 | Writable WITH queries (Common Table Expressions) | ❌ Not supported | "CTE query is not a SELECT statement" |
 
 ## Data Definition Language (DDL)

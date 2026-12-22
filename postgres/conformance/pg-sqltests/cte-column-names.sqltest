@@ -1,0 +1,148 @@
+# The column list of a WITH query, such as `WITH q(x) AS (SELECT 1 AS a, 2 AS b)`.
+# The names go to the first columns. The other columns keep the names of the query.
+
+@database :memory:
+
+test cte-with-fewer-names-than-columns {
+    WITH q(x) AS (SELECT 1 AS a, 2 AS b) SELECT x, b FROM q;
+    WITH q(x) AS (SELECT 1, 2) SELECT * FROM q;
+    WITH q(x) AS (VALUES (1, 2), (3, 4)) SELECT x, column2 FROM q ORDER BY x DESC;
+    WITH q(x) AS (SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4) SELECT b, x FROM q ORDER BY x;
+}
+expect {
+    1|2
+    1|2
+    3|4
+    1|2
+    2|1
+    4|3
+}
+
+test cte-with-fewer-names-hides-the-old-name-of-the-first-column {
+    WITH q(x) AS (SELECT 1 AS a, 2 AS b) SELECT a FROM q;
+}
+@sqlstate 42703
+expect error {
+    column "a" does not exist
+}
+
+test cte-with-fewer-names-reads-a-table {
+    CREATE TABLE t (a int, b text);
+    CREATE INDEX t_b ON t (b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL);
+    WITH q(k) AS (SELECT * FROM t) SELECT k, b FROM q ORDER BY k;
+    WITH q(k) AS (SELECT * FROM t) SELECT k FROM q WHERE b = 'y';
+    WITH q(k) AS (SELECT * FROM t) SELECT q.b, t.b FROM q JOIN t ON t.a = q.k WHERE k = 1;
+}
+expect {
+    1|x
+    2|y
+    3|
+    2
+    x|x
+}
+
+test cte-with-fewer-names-in-insert-update-and-delete {
+    CREATE TABLE t (a int, b int);
+    WITH q(k) AS (SELECT 1 AS a, 5 AS c) INSERT INTO t SELECT k, c FROM q;
+    WITH q(k) AS (SELECT 1 AS a, 6 AS c) UPDATE t SET b = q.c FROM q WHERE q.k = t.a RETURNING t.a, t.b;
+    WITH q(k) AS (SELECT 1 AS a, 6 AS c) DELETE FROM t WHERE b IN (SELECT c FROM q) RETURNING a, b;
+}
+expect {
+    1|6
+    1|6
+}
+
+test recursive-cte-with-fewer-names-than-columns {
+    WITH RECURSIVE q(n) AS (SELECT 1, 10 AS b UNION ALL SELECT n + 1, b * 2 FROM q WHERE n < 3) SELECT n, b FROM q ORDER BY n;
+    WITH RECURSIVE q(n) AS (SELECT 1, 2 UNION ALL SELECT * FROM q WHERE n < 1) SELECT * FROM q;
+    WITH RECURSIVE q(n) AS (SELECT 1 AS a, 2 AS b) SELECT n, b FROM q;
+    WITH RECURSIVE q(n) AS (SELECT 1, 2 AS b, 'x' AS c UNION SELECT n + 1, b, c || 'y' FROM q WHERE n < 3) SELECT q.c, q.n FROM q ORDER BY n;
+}
+expect {
+    1|10
+    2|20
+    3|40
+    1|2
+    1|2
+    x|1
+    xy|2
+    xyy|3
+}
+
+test recursive-cte-with-fewer-names-and-a-short-recursive-query {
+    WITH RECURSIVE q(n) AS (SELECT 1, 2 UNION ALL SELECT n + 1 FROM q WHERE n < 3) SELECT * FROM q;
+}
+@sqlstate 42601
+expect error {
+    each UNION query must have the same number of columns
+}
+
+test cte-with-more-names-than-columns {
+    WITH q(x, y) AS (SELECT 1) SELECT * FROM q;
+}
+@sqlstate 42P10
+expect error {
+    WITH query "q" has 1 columns available but 2 columns specified
+}
+
+test recursive-cte-with-more-names-than-columns {
+    WITH RECURSIVE q(x, y) AS (SELECT 1 UNION ALL SELECT x + 1 FROM q WHERE x < 3) SELECT * FROM q;
+}
+@sqlstate 42P10
+expect error {
+    WITH query "q" has 1 columns available but 2 columns specified
+}
+
+test cte-with-a-new-name-that-a-later-column-has {
+    WITH q(b) AS (SELECT 1 AS a, 2 AS b) SELECT b FROM q;
+}
+@sqlstate 42702
+expect error {
+    column reference "b" is ambiguous
+}
+
+test cte-with-one-name-twice-in-its-list {
+    WITH q(x, x) AS (SELECT 1 AS a, 2 AS b, 3 AS c) SELECT x FROM q;
+}
+@sqlstate 42702
+expect error {
+    column reference "x" is ambiguous
+}
+
+test recursive-cte-that-reads-a-name-of-two-columns {
+    WITH RECURSIVE q(b) AS (SELECT 1 AS a, 2 AS b UNION ALL SELECT b, 4 FROM q WHERE false) SELECT * FROM q;
+}
+@sqlstate 42702
+expect error {
+    column reference "b" is ambiguous
+}
+
+test star-of-a-cte-with-two-columns-with-one-name {
+    WITH q(b) AS (SELECT 1 AS a, 2 AS b) SELECT * FROM q;
+    WITH q(x, x) AS (SELECT 1 AS a, 2 AS b, 3 AS c) SELECT *, c FROM q;
+    WITH q(b) AS MATERIALIZED (SELECT 1 AS a, 2 AS b) SELECT x.*, y.* FROM q x, q y;
+    WITH RECURSIVE q(b) AS (SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4 FROM q WHERE false) SELECT * FROM q;
+}
+expect {
+    1|2
+    1|2|3|3
+    1|2|1|2
+    1|2
+}
+
+test join-using-a-name-that-a-cte-has-twice {
+    WITH q(a, a) AS (SELECT 1, 2) SELECT * FROM (SELECT 1 AS a) u JOIN q USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test natural-join-on-a-name-that-a-cte-has-twice {
+    WITH q(a) AS (SELECT 1 AS b, 2 AS a) SELECT * FROM q NATURAL JOIN (SELECT 1 AS a) u;
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}

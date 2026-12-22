@@ -3696,10 +3696,12 @@ fn subquery_output_columns(
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<RenamedColumn>)> {
     let mut columns = query_output_columns(plan, explicit_columns, names, resolver)?;
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
-    make_column_names_unique(
-        resolver.schema().ident_rules(),
-        columns.iter_mut().map(|column| &mut column.name),
-    );
+    if resolver.catalog.dialect.renames_repeated_columns() {
+        make_column_names_unique(
+            resolver.schema().ident_rules(),
+            columns.iter_mut().map(|column| &mut column.name),
+        );
+    }
     let renamed_columns = names_in_query
         .into_iter()
         .zip(&columns)

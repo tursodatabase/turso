@@ -1,0 +1,218 @@
+# The column names of a subquery in FROM. The names in `AS s(x)` go to the first columns. The
+# other columns keep the names of the query. Two columns can have the same name: `*` reads both,
+# and using the name fails.
+
+@database :memory:
+
+test subquery-with-fewer-names-than-columns {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    SELECT x, b FROM (SELECT * FROM t) AS q(x) ORDER BY x;
+    SELECT x FROM (SELECT * FROM t) AS q(x) WHERE b = 'y';
+    SELECT q.x, column2 FROM (VALUES (3, 4)) AS q(x);
+    SELECT * FROM (SELECT 1 + 1, 2 + 2) AS q(x);
+    SELECT x, b FROM (SELECT * FROM t UNION ALL SELECT 3, 'z') AS q(x) ORDER BY x DESC LIMIT 1;
+}
+expect {
+    1|x
+    2|y
+    2
+    3|4
+    2|4
+    3|z
+}
+
+test lateral-subquery-with-fewer-names-than-columns {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    SELECT t.a, q.x, q.b FROM t, LATERAL (SELECT t.a + 10, t.b) AS q(x) ORDER BY 1;
+    SELECT (SELECT x FROM (SELECT t.a * 2, 0) AS q(x)) FROM t ORDER BY 1;
+}
+expect {
+    1|11|x
+    2|12|y
+    2
+    4
+}
+
+test subquery-with-a-list-reads-a-cte-with-the-same-name {
+    WITH q AS (SELECT 1 AS a, 2 AS b) SELECT x, b FROM (SELECT * FROM q) AS q(x);
+}
+expect {
+    1|2
+}
+
+test star-of-a-subquery-with-two-columns-with-one-name {
+    SELECT * FROM (SELECT * FROM (SELECT 1 AS a, 2 AS b) s) AS q(b);
+    SELECT * FROM (SELECT 1 AS a, 2 AS a) s;
+    SELECT s.* FROM (SELECT 1, 2) s(x, x);
+    SELECT * FROM (SELECT * FROM (SELECT 1 AS a, 2 AS a) s) t;
+    SELECT * FROM (SELECT 3 AS a, 4 AS a UNION ALL SELECT 1, 2) s ORDER BY 1;
+}
+expect {
+    1|2
+    1|2
+    1|2
+    1|2
+    1|2
+    3|4
+}
+
+test other-columns-next-to-two-columns-with-one-name {
+    SELECT b FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s;
+    SELECT count(*) FROM (SELECT 1 AS a, 2 AS a) s;
+    SELECT a FROM (SELECT 1 AS a, 2 AS "A") s;
+    SELECT "a:1" FROM (SELECT 1 AS a, 2 AS "a:1") s;
+}
+expect {
+    3
+    1
+    1
+    2
+}
+
+test subquery-with-more-names-than-columns {
+    SELECT * FROM (SELECT 1, 2) AS q(x, y, z);
+}
+@sqlstate 42P10
+expect error {
+    table "q" has 2 columns available but 3 columns specified
+}
+
+test star-subquery-with-more-names-than-columns {
+    SELECT * FROM (SELECT * FROM (SELECT 1 AS select1, 2 AS b) q) AS q(x, y, z);
+}
+@sqlstate 42P10
+expect error {
+    table "q" has 2 columns available but 3 columns specified
+}
+
+test subquery-with-fewer-names-hides-the-old-name-of-the-first-column {
+    SELECT a FROM (SELECT 1 AS a, 2 AS b) AS q(x);
+}
+@sqlstate 42703
+expect error {
+    column "a" does not exist
+}
+
+test name-of-two-columns-of-a-subquery {
+    SELECT a FROM (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+test qualified-name-of-two-columns-of-a-subquery {
+    SELECT s.a FROM (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+test name-given-twice-in-the-list-of-a-subquery {
+    SELECT x FROM (SELECT 1, 2) s(x, x);
+}
+@sqlstate 42702
+expect error {
+    column reference "x" is ambiguous
+}
+
+test new-name-that-a-later-column-of-a-star-subquery-has {
+    SELECT b FROM (SELECT * FROM (SELECT 1 AS a, 2 AS b) s) AS q(b);
+}
+@sqlstate 42702
+expect error {
+    column reference "b" is ambiguous
+}
+
+test name-of-two-columns-of-a-nested-subquery {
+    SELECT a FROM (SELECT * FROM (SELECT 1 AS a, 2 AS a) s) t;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+test name-of-two-columns-of-an-outer-subquery {
+    SELECT (SELECT a) FROM (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+test name-of-two-columns-in-where {
+    SELECT 1 FROM (SELECT 1 AS a, 2 AS a) s WHERE a = 1;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+test name-of-two-columns-in-order-by {
+    SELECT * FROM (SELECT 1 AS a, 2 AS a) s ORDER BY a;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "a" is ambiguous
+}
+
+test second-column-with-one-name-has-no-other-name {
+    SELECT "a:1" FROM (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42703
+expect error {
+    column "a:1" does not exist
+}
+
+# PostgreSQL refuses to join on a name that one side has twice.
+test join-using-a-name-that-the-right-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a) u JOIN (SELECT 1 AS a, 2 AS a) s USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test join-using-a-name-that-the-left-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a, 2 AS a) s JOIN (SELECT 1 AS a) u USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test natural-join-on-a-name-that-the-right-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a) u NATURAL JOIN (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test natural-join-on-a-name-that-the-left-subquery-has-twice {
+    SELECT * FROM (SELECT 1 AS a, 2 AS a) s NATURAL JOIN (SELECT 1 AS a) u;
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test join-using-a-name-given-twice-in-the-list-of-a-subquery {
+    SELECT * FROM (SELECT 1 AS a) u JOIN (SELECT 1, 2) s(a, a) USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test join-using-another-column-of-a-subquery-with-a-name-twice {
+    SELECT * FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s JOIN (SELECT 3 AS b, 4 AS c) u USING (b);
+    SELECT * FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s NATURAL JOIN (SELECT 3 AS b, 4 AS c) u;
+}
+expect {
+    3|1|2|4
+    3|1|2|4
+}

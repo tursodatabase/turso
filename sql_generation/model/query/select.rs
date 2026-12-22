@@ -230,6 +230,7 @@ impl FromClause {
                 SelectTable::Select(select) => ast::SelectTable::Select {
                     select: select.to_sql_ast(),
                     alias: None,
+                    columns: vec![],
                     lateral: false,
                     set_operation_input: false,
                 },

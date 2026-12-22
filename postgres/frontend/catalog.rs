@@ -553,6 +553,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn renames_repeated_columns(&self) -> bool {
+        false
+    }
+
     fn binds_names_at_create(&self) -> bool {
         true
     }
@@ -1145,6 +1149,28 @@ impl DialectChecks for PostgresDialect {
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "RETURNING a column of a table of FROM in UPDATE is not supported",
+            None,
+        ))
+    }
+
+    fn check_column_list_length(
+        &self,
+        query: turso_core::dialect::NamedQuery<'_>,
+        names: usize,
+        columns: usize,
+    ) -> Result<()> {
+        if names <= columns {
+            return Ok(());
+        }
+        // The texts are from analyzeCTETargetList (parse_cte.c) and
+        // addRangeTableEntryForSubquery (parse_relation.c).
+        let query = match query {
+            turso_core::dialect::NamedQuery::Cte(name) => format!("WITH query \"{name}\""),
+            turso_core::dialect::NamedQuery::Subquery(name) => format!("table \"{name}\""),
+        };
+        Err(sqlstate_error(
+            ERRCODE_INVALID_COLUMN_REFERENCE,
+            format!("{query} has {columns} columns available but {names} columns specified"),
             None,
         ))
     }

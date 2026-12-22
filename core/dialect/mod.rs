@@ -41,7 +41,10 @@ pub use catalog::{
     NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::{DialectChecks, DroppedRelation, RowCountColumn, UsingColumnProblem};
+pub use checks::{
+    sqlite_column_list_length_check, DialectChecks, DroppedRelation, NamedQuery, RowCountColumn,
+    UsingColumnProblem,
+};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
@@ -445,6 +448,13 @@ pub trait Dialect: Send + Sync + 'static {
         expr: &ast::Expr,
         first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
     ) -> Option<String>;
+
+    /// Whether the second of two columns with one name gets a new name in a subquery in FROM and
+    /// in a CTE.
+    ///
+    /// Example: `SELECT * FROM (SELECT 1 AS a, 2 AS a)`. SQLite names the second column `a:1`
+    /// (sqlite3ColumnsFromExprList). PostgreSQL names both `a`, and using the name `a` fails.
+    fn renames_repeated_columns(&self) -> bool;
 
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;

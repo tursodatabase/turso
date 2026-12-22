@@ -1417,6 +1417,7 @@ impl WriteSql for SelectTable {
             Self::Select {
                 select,
                 alias,
+                columns,
                 lateral,
                 ..
             } => {
@@ -1428,6 +1429,11 @@ impl WriteSql for SelectTable {
                 s.punct(")")?;
                 if let Some(alias) = alias {
                     alias.write_sql(s, context)?;
+                }
+                if !columns.is_empty() {
+                    s.punct("(")?;
+                    comma(columns, s, context)?;
+                    s.punct(")")?;
                 }
                 Ok(())
             }

@@ -1369,6 +1369,9 @@ pub enum SelectTable {
     Select {
         select: Select,
         alias: Option<As>,
+        /// The column names after the alias, such as `x` in `(SELECT 1, 2) AS s(x)`. The SQLite
+        /// parser writes none.
+        columns: Vec<Name>,
         lateral: bool,
         /// The subquery is an input of a set operation, written as a subquery because it has
         /// its own ORDER BY, LIMIT, OFFSET or WITH. The SQLite parser writes false.

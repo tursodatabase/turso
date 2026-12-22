@@ -206,6 +206,16 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
+    /// Checks the length of the column list of a query: `names` names for `columns` columns.
+    /// SQLite needs one name for each column. In PostgreSQL's
+    /// `WITH c(x) AS (SELECT 1 AS a, 2 AS b)` the columns are `x` and `b`.
+    fn check_column_list_length(
+        &self,
+        query: NamedQuery<'_>,
+        names: usize,
+        columns: usize,
+    ) -> Result<()>;
+
     /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
     /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;
@@ -231,6 +241,28 @@ pub enum RowCountColumn {
     OfQuery,
     /// Only an enclosing query.
     OfEnclosingQuery,
+}
+
+/// A query with a name and a column list.
+#[derive(Debug, Clone, Copy)]
+pub enum NamedQuery<'a> {
+    /// `WITH c(x) AS (SELECT ...)`
+    Cte(&'a str),
+    /// `FROM (SELECT ...) AS s(x)`. SQLite's syntax does not have it.
+    Subquery(&'a str),
+}
+
+/// [DialectChecks::check_column_list_length] of SQLite.
+pub fn sqlite_column_list_length_check(
+    query: NamedQuery<'_>,
+    names: usize,
+    columns: usize,
+) -> Result<()> {
+    let (NamedQuery::Cte(name) | NamedQuery::Subquery(name)) = query;
+    if names != columns {
+        crate::bail_parse_error!("table {name} has {columns} values for {names} columns");
+    }
+    Ok(())
 }
 
 /// A problem of a column name in the USING list of a join.
