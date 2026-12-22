@@ -5,6 +5,8 @@
 //! runs the port of `lower`. One executor runs every aggregate, as nodeAgg.c does.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::functions::arrayfuncs::{
@@ -19,7 +21,8 @@ use crate::functions::error::{
     ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::lsyscache::{
-    format_type_be, get_type_input_info, get_type_io_param, TypeLookup, NAMEOID, OIDOID,
+    existing_type_row, format_type_be, get_base_type_and_typmod, get_type_input_info,
+    get_type_io_param, TypeLookup, NAMEOID, OIDOID,
 };
 use crate::functions::session::{CatalogLookup, Session, SessionState};
 use crate::functions::{
@@ -29,7 +32,7 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, TableFuncRows,
+    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, PreparedExpression, TableFuncRows,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -54,23 +57,37 @@ pub(crate) struct ConnectionSession<'a> {
     connection: &'a Connection,
     /// None outside a statement, such as when converting a client value.
     times: Option<turso_core::StatementTimes>,
+    /// None for a session that reads no value of a user's type ([Self::of]).
+    domain_checks: Option<DomainChecks<'a>>,
     /// Built at the first lookup, because most ports do none.
     lookups: std::cell::OnceCell<CatalogSession>,
 }
 
 impl<'a> ConnectionSession<'a> {
+    /// The session for code that reads the catalog. A value of a user's type needs
+    /// [Self::for_input].
     pub(crate) fn of(connection: &'a Connection) -> Result<Self> {
         Ok(Self {
             state: crate::session::session_state(connection)?,
             connection,
             times: None,
+            domain_checks: None,
             lookups: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// The session that reads a client value, such as `{1,2}` for a parameter of a column's type.
+    pub(crate) fn for_input(connection: &'a Arc<Connection>) -> Result<Self> {
+        Ok(Self {
+            domain_checks: Some(DomainChecks::new(connection, None)),
+            ..Self::of(connection)?
         })
     }
 
     fn of_call(context: &'a CallContext<'a>) -> Result<Self> {
         Ok(Self {
             times: Some(context.times),
+            domain_checks: Some(DomainChecks::new(context.connection, Some(context.times))),
             ..Self::of(context.connection)?
         })
     }
@@ -128,10 +145,88 @@ impl SessionState for ConnectionSession<'_> {
     fn clock_timestamp(&self) -> i64 {
         self.now()
     }
+
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
+        self.domain_checks
+            .as_ref()
+            .expect("code that reads the catalog reads no value of a domain")
+            .check(domain, value)
+    }
 }
 
 #[turso_macros::delegate(to = *self.lookups())]
 impl CatalogLookup for ConnectionSession<'_> {}
+
+/// Runs the CHECK constraints of domains for the ports that read a value of a domain.
+/// Example: `array_in` for `'{1,2}'::posint[]`. It lives as long as one call, and compiles the
+/// constraints of a domain once for all elements.
+pub(crate) struct DomainChecks<'a> {
+    connection: &'a Arc<Connection>,
+    /// The times of the calling statement, for a constraint such as `VALUE <= now()`.
+    times: Option<turso_core::StatementTimes>,
+    /// The cast of `$1` to each domain, such as `$1::posint`.
+    casts: RefCell<HashMap<Oid, PreparedExpression>>,
+}
+
+impl<'a> DomainChecks<'a> {
+    pub(crate) fn new(
+        connection: &'a Arc<Connection>,
+        times: Option<turso_core::StatementTimes>,
+    ) -> Self {
+        Self {
+            connection,
+            times,
+            casts: RefCell::default(),
+        }
+    }
+
+    /// See [SessionState::check_domain_value].
+    pub(crate) fn check(&self, domain: Oid, value: &Value) -> Result<()> {
+        let state = crate::session::session_state(self.connection)?;
+        // FIXME(pg-fmgr-sql): a constraint that reads a value of its own domain, through a
+        // function that was replaced after CREATE DOMAIN, would call this without an end.
+        // PostgreSQL fails with 54001 at its stack limit.
+        let Some(_running) = state.start_domain_check(domain) else {
+            return Err(unsupported(
+                "a check of a domain that reads a value of the same domain is not supported",
+            ));
+        };
+        let mut casts = self.casts.borrow_mut();
+        let cast = match casts.entry(domain) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                self.connection
+                    .prepare_expression(&self.cast_to(domain)?, self.times)?,
+            ),
+        };
+        cast.run(value.clone())?;
+        Ok(())
+    }
+
+    /// `$1::domain`, where `$1` has the domain's base type.
+    fn cast_to(&self, domain: Oid) -> Result<ast::Expr> {
+        let session = ConnectionSession::of(self.connection)?;
+        let (base_type, typmod) = get_base_type_and_typmod(&session, domain, -1)?;
+        let collation = existing_type_row(&session, base_type)?.typcollation;
+        let value = ast::Expr::Typed(Box::new(ast::Typed::Param {
+            parameter: ast::Parameter {
+                index: std::num::NonZeroU32::MIN,
+                kind: ast::ParameterKind::Numbered,
+            },
+            ty: ast::DialectType {
+                id: ast::TypeId(base_type),
+                modifier: ast::TypeMod(typmod),
+            },
+            collation: ast::CollationId(collation),
+        }));
+        Ok(ast::Expr::Typed(Box::new(ast::Typed::CoerceToDomain {
+            arg: value,
+            ty: ast::TypeId(domain),
+            collation: ast::CollationId(collation),
+            format: ast::CoercionForm::ImplicitCast,
+        })))
+    }
+}
 
 /// `time` as a `timestamptz`: microseconds since 2000-01-01 00:00:00 UTC.
 pub(crate) fn timestamptz_of(time: turso_core::WallClockInstant) -> i64 {
@@ -311,7 +406,7 @@ impl DialectTableFunc for SetPortCode {
         definitions: Option<&[String]>,
         args: &[Value],
     ) -> Result<TableFuncRows> {
-        let session = ConnectionSession::of(context.connection)?;
+        let session = ConnectionSession::of_call(context)?;
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
         let rows = (self.port)(&Call::new(&site, &session, args).with_expected_desc(&desc))?;
@@ -342,7 +437,7 @@ impl DialectTableFunc for RowPortCode {
         definitions: Option<&[String]>,
         args: &[Value],
     ) -> Result<TableFuncRows> {
-        let session = ConnectionSession::of(context.connection)?;
+        let session = ConnectionSession::of_call(context)?;
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
         let call = Call::new(&site, &session, args).with_expected_desc(&desc);
@@ -572,6 +667,13 @@ impl SessionState for ImmutableSession {
     fn clock_timestamp(&self) -> i64 {
         panic!(
             "the immutable function {} reads the clock",
+            self.row.proname
+        )
+    }
+
+    fn check_domain_value(&self, domain: Oid, _value: &Value) -> Result<()> {
+        panic!(
+            "the comparison function {} reads a value of the domain {domain}",
             self.row.proname
         )
     }

@@ -367,8 +367,8 @@ expect error {
 
 # An array of a domain. The ARRAY constructor checks each element as it
 # converts it to the domain. The text of an array reads each element with
-# domain_in, which checks the NOT NULL of the domain first. select.sqltest
-# has the gap tests of a CHECK constraint in the text of an array.
+# domain_in, which checks the NOT NULL of the domain first.
+# domain-check-of-a-read-value.sqltest has the CHECK constraints.
 
 test domain-array-column-keeps-an-array-constructor {
     CREATE DOMAIN pz AS int CHECK (VALUE > 0);

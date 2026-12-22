@@ -34,9 +34,34 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// The domains whose CHECK constraints run now for a value that a function reads.
+    checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
+}
+
+/// The run of a domain's CHECK constraints ([`PgSessionState::start_domain_check`]).
+pub(crate) struct DomainCheckRun<'a>(&'a PgSessionState);
+
+impl Drop for DomainCheckRun<'_> {
+    fn drop(&mut self) {
+        self.0.checked_domains.lock().unwrap().pop();
+    }
 }
 
 impl PgSessionState {
+    /// Says that the CHECK constraints of `domain` run until the result is dropped. None when
+    /// they already run.
+    pub(crate) fn start_domain_check(
+        &self,
+        domain: turso_pg_catalog::Oid,
+    ) -> Option<DomainCheckRun<'_>> {
+        let mut checked = self.checked_domains.lock().unwrap();
+        if checked.contains(&domain) {
+            return None;
+        }
+        checked.push(domain);
+        Some(DomainCheckRun(self))
+    }
+
     /// Keeps what the CREATE FUNCTION statement with the text `sql`
     /// defines, for [`Self::take_created_function`].
     pub(crate) fn keep_created_function(

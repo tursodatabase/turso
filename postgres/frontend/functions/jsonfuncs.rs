@@ -30,6 +30,7 @@ use turso_pg_catalog::Oid;
 use crate::functions::arrayfuncs::{getarg_arraytype, ArrayType};
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
+use crate::functions::domains::domain_check_input;
 use crate::functions::error::{
     ereport, Report, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
@@ -50,10 +51,10 @@ use crate::functions::jsonb::{
     get_jsonb, jsonb_datum, jsonb_to_cstring, jsonb_to_cstring_indent, JsonbInState,
 };
 use crate::functions::lsyscache::{
-    get_base_type, get_type_input_info, get_type_io_data, get_typtype, type_is_array,
-    type_is_rowtype, FmgrInfo, IOFuncSelector, ANYARRAYOID, ANYCOMPATIBLEARRAYOID, BOOLOID,
-    DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID, RECORDARRAYOID,
-    RECORDOID, TIMESTAMPOID, TIMESTAMPTZOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
+    get_base_type, get_base_type_and_typmod, get_type_input_info, get_type_io_data, get_typtype,
+    type_is_array, type_is_rowtype, FmgrInfo, IOFuncSelector, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
+    BOOLOID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONOID, NUMERICOID,
+    RECORDARRAYOID, RECORDOID, TIMESTAMPOID, TIMESTAMPTZOID, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
 use crate::functions::varlena::NAMEDATALEN;
@@ -2174,13 +2175,22 @@ fn populate_record_field(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "a JSON object as a value of a composite column is not supported",
         )),
-        // FIXME(pg-domains): populate_domain checks the constraints of the
-        // domain with domain_check. tursopg has no domain checks.
-        TypeCat::Domain => Err(ereport(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "a column of a domain type in a JSON record is not supported",
-        )),
+        TypeCat::Domain => populate_domain(call, typid, jsv),
     }
+}
+
+/// `populate_domain`: the value of the base type of the domain `typid`,
+/// which the constraints of the domain accept.
+fn populate_domain(call: &Call<'_>, typid: Oid, jsv: &JsValue<'_>) -> Result<Value> {
+    let session = call.session();
+    let value = if jsv.is_null() {
+        Value::Null
+    } else {
+        let (base_typid, base_typmod) = get_base_type_and_typmod(session, typid, -1)?;
+        populate_record_field(call, base_typid, base_typmod, jsv)?
+    };
+    domain_check_input(session, &value, typid)?;
+    Ok(value)
 }
 
 /// `populate_scalar` with no error context and with the quotes of a string

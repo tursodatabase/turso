@@ -300,7 +300,7 @@ pub(crate) fn binary_value(
     let functions = type_functions(ty.id.0, connection);
     let receive = PgProc::by_oid(functions.receive)
         .unwrap_or_else(|| panic!("pg_type names the receive function {}", functions.receive));
-    let session = ConnectionSession::of(connection)?;
+    let session = ConnectionSession::for_input(connection)?;
     // A receive function reads a StringInfo (`internal`). The ports take the message bytes.
     let message = datum::bytea(bytes.to_vec());
     // Arguments: the message, the element type (an enum: itself), the typmod.
@@ -353,7 +353,7 @@ fn type_name(oid: Oid, connection: &Connection) -> Result<String> {
 /// The stored value of type `ty` from `text`, read by the type's input function.
 fn text_value(text: &str, ty: ast::DialectType, connection: &Arc<Connection>) -> Result<Value> {
     let functions = type_functions(ty.id.0, connection);
-    let session = ConnectionSession::of(connection)?;
+    let session = ConnectionSession::for_input(connection)?;
     input_function_call(
         &session,
         functions.input,

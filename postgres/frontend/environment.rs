@@ -16,6 +16,7 @@ use turso_core::{LimboError, Numeric, Result, Value};
 use turso_pg_catalog::PgProc;
 
 use crate::namespace::acl::UsageCheck;
+use crate::runtime::DomainChecks;
 use crate::type_catalog::PgCatalog;
 
 /// [Environment] over the ports of `crate::functions`.
@@ -78,22 +79,40 @@ impl Environment for PgEnvironment {
                 session: &self.session,
                 clock_shift,
                 read: std::cell::Cell::new(false),
+                checks_domain: std::cell::Cell::new(false),
             };
             let value = input_function_call(&session, input_function, text, ioparam, typmod);
-            (value, session.read.get())
+            (value, session.read.get(), session.checks_domain.get())
         };
-        let (value, read_clock) = call(0);
-        if !read_clock {
+        let (value, read_clock, checks_domain) = call(0);
+        let depends_on_clock = read_clock && {
+            let (other, _, _) = call(CLOCK_SHIFT);
+            match (&value, &other) {
+                (Ok(value), Ok(other)) => value != other,
+                (Err(_), Err(_)) => false,
+                _ => true,
+            }
+        };
+        if !depends_on_clock && !checks_domain {
             return value.map(datum_of_value);
         }
-        let (other, _) = call(CLOCK_SHIFT);
-        let same = match (&value, &other) {
-            (Ok(value), Ok(other)) => value == other,
-            (Err(_), Err(_)) => true,
-            _ => false,
-        };
-        if same {
-            return value.map(datum_of_value);
+        if checks_domain {
+            // The calls above skipped the CHECK constraints. PostgreSQL runs them when it
+            // analyzes the statement: `SELECT '{-1}'::posint[] WHERE false` fails.
+            let Some((connection, times)) = self.clock.connection() else {
+                return input_function_call(&self.session, input_function, text, ioparam, typmod)
+                    .map(datum_of_value);
+            };
+            if depends_on_clock {
+                self.clock.times();
+            }
+            let session = TransactionClock {
+                session: &self.session,
+                transaction: crate::runtime::timestamptz_of(times.transaction),
+                domain_checks: Some(DomainChecks::new(&connection, Some(times))),
+            };
+            return input_function_call(&session, input_function, text, ioparam, typmod)
+                .map(datum_of_value);
         }
         // PostgreSQL reads `'now'::timestamptz` and `'today'::date` as the start of the
         // transaction (GetCurrentTransactionStartTimestamp in DecodeDateTime), when it analyzes
@@ -102,6 +121,7 @@ impl Environment for PgEnvironment {
             let session = TransactionClock {
                 session: &self.session,
                 transaction: crate::runtime::timestamptz_of(times.transaction),
+                domain_checks: None,
             };
             return input_function_call(&session, input_function, text, ioparam, typmod)
                 .map(datum_of_value);
@@ -154,11 +174,13 @@ impl Environment for PgEnvironment {
 const CLOCK_SHIFT: i64 = ((200 * 24 + 7) * 3600 + 13 * 60) * 1_000_000 + 1;
 
 /// The typer's session with `clock_shift` added to each clock read. Sets `read` when an input
-/// function reads the clock.
+/// function reads the clock. Skips the CHECK constraints of domains, and sets `checks_domain`
+/// when an input function has one to run.
 struct ShiftedClock<'a> {
     session: &'a dyn Session,
     clock_shift: i64,
     read: std::cell::Cell<bool>,
+    checks_domain: std::cell::Cell<bool>,
 }
 
 #[turso_macros::delegate(to = *self.session)]
@@ -180,6 +202,11 @@ impl SessionState for ShiftedClock<'_> {
         self.read.set(true);
         self.session.clock_timestamp() + self.clock_shift
     }
+
+    fn check_domain_value(&self, _domain: Oid, _value: &Value) -> Result<()> {
+        self.checks_domain.set(true);
+        Ok(())
+    }
 }
 
 #[turso_macros::delegate(to = *self.session)]
@@ -190,6 +217,8 @@ struct TransactionClock<'a> {
     session: &'a dyn Session,
     /// The start of the transaction, as a `timestamptz`.
     transaction: i64,
+    /// None when the input function has no CHECK constraint of a domain to run.
+    domain_checks: Option<DomainChecks<'a>>,
 }
 
 #[turso_macros::delegate(to = *self.session)]
@@ -207,6 +236,13 @@ impl SessionState for TransactionClock<'_> {
 
     fn clock_timestamp(&self) -> i64 {
         panic!("an input function reads only the start of the transaction (GetCurrentDateTime)")
+    }
+
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
+        self.domain_checks
+            .as_ref()
+            .expect("the first call of the input function found the constraint")
+            .check(domain, value)
     }
 }
 
