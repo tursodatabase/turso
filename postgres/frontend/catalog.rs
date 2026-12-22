@@ -332,10 +332,18 @@ impl Dialect for PostgresDialect {
         idx_name: &ast::Name,
         tbl_name: &ast::Name,
     ) -> Result<String> {
-        // FIXME(pg-catalog): an index with an expression or predicate keeps its statement
-        // text, because the PostgreSQL parser cannot read back core's printed form.
+        // FIXME(pg-catalog): an index with an expression, a COLLATE or a predicate keeps its
+        // statement text, because the PostgreSQL parser cannot read back core's printed form.
         // A stored typed expression tree would replace both text forms.
-        if !index.index.has_expressions() {
+        let ast::Stmt::CreateIndex {
+            columns,
+            where_clause,
+            ..
+        } = index.statement
+        else {
+            unreachable!("the statement of a new index is CREATE INDEX");
+        };
+        if has_only_column_keys(columns, where_clause.as_deref()) {
             return Ok(engine_sql);
         }
         let sql =
@@ -356,16 +364,7 @@ impl Dialect for PostgresDialect {
             {
                 // The SQLite parser read `sql`. It reads a plain column name as PostgreSQL does,
                 // but no other expression, so SQLite text of a user index with one is refused.
-                let has_expressions = where_clause.is_some()
-                    || columns.iter().any(|column| {
-                        !matches!(
-                            *column.expr,
-                            ast::Expr::Id(_)
-                                | ast::Expr::Qualified(..)
-                                | ast::Expr::DoublyQualified(..)
-                        )
-                    });
-                if has_expressions {
+                if !has_only_column_keys(columns, where_clause.as_deref()) {
                     reject_engine_text_of_user_table(tbl_name.as_str(), sql)?;
                 }
             }
@@ -1389,6 +1388,18 @@ fn foreign_key_detail_lines(
         .collect()
 }
 
+/// Whether each key of an index is a plain column name and the index has no predicate.
+/// Only the text of such an index reads the same in SQLite and in PostgreSQL.
+fn has_only_column_keys(columns: &[ast::SortedColumn], where_clause: Option<&ast::Expr>) -> bool {
+    where_clause.is_none()
+        && columns.iter().all(|column| {
+            matches!(
+                *column.expr,
+                ast::Expr::Id(_) | ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..)
+            )
+        })
+}
+
 fn encode_pg_schema_sql(sql: &str) -> String {
     format!("{POSTGRES_TABLE_SQL_PREFIX}{sql}")
 }
@@ -2381,11 +2392,20 @@ impl SnapshotRows for PgAttributeTable {
                     },
                     // FIXME(pg-catalog): PostgreSQL index attributes have no NOT NULL
                     // constraint. A stored pg_attribute should own this flag.
-                    None => AttributeColumn {
-                        name: Some(&indexed.name),
-                        not_null: false,
-                        ..(&table.columns()[indexed.position]).into()
-                    },
+                    None => {
+                        let mut column = AttributeColumn {
+                            name: Some(&indexed.name),
+                            not_null: false,
+                            ..(&table.columns()[indexed.position]).into()
+                        };
+                        // ConstructTupleDescriptor: the attribute has the key's collation.
+                        if let (Some((_, collation)), Some(ty)) =
+                            (&indexed.collation, &mut column.value_type)
+                        {
+                            ty.collation = *collation;
+                        }
+                        column
+                    }
                 };
                 rows.push(attribute_row(
                     index.oid,
@@ -4421,11 +4441,12 @@ fn index_definition(
             .columns
             .iter()
             .map(|column| {
-                Ok((
-                    index_key(conn, index, column, mode)?,
-                    column.order,
-                    column.nulls_order,
-                ))
+                let mut key = index_key(conn, index, column, mode)?;
+                if let Some((name, _)) = &column.collation {
+                    key.push_str(" COLLATE ");
+                    key.push_str(&quote_identifier(name.as_str()));
+                }
+                Ok((key, column.order, column.nulls_order))
             })
             .collect::<Result<_>>()?,
         where_clause: index.predicate_text(conn, mode)?,
@@ -4649,6 +4670,7 @@ fn catalog_index(
                 position,
                 expression: None,
                 bound_expression: None,
+                collation: None,
                 order: SortOrder::Asc,
                 nulls_order: NullsOrder::Last,
             }],
@@ -4694,8 +4716,10 @@ fn catalog_index(
                         btree.columns()[column.pos_in_table].name.clone()
                     },
                     position: column.pos_in_table,
-                    expression: expression.cloned().map(Box::new),
+                    expression: expression
+                        .map(|expression| Box::new(without_collate(expression).clone())),
                     bound_expression: index.bound_key_expr(key).cloned(),
+                    collation: key_collation(schema, btree, index, key),
                     order: column.order,
                     nulls_order: index_columns_nulls_order(column, btree, for_constraint),
                 }
@@ -4705,6 +4729,58 @@ fn catalog_index(
         primary,
         where_clause: index.where_clause.clone(),
     }
+}
+
+/// The COLLATE of key `key` of `index` and the collation it names, when that is not the
+/// collation of the key's column or expression. As in pg_get_indexdef, which then prints it.
+/// Example: `s COLLATE "C"` on a column with the default collation gives "C".
+fn key_collation(
+    schema: &Schema,
+    btree: &BTreeTable,
+    index: &Index,
+    key: usize,
+) -> Option<(ast::Name, ast::CollationId)> {
+    let column = &index.columns[key];
+    let name = column.explicit_collation()?;
+    let (collation, own) = match index.bound_key_expr(key) {
+        Some(bound) => {
+            // The bound key is `x COLLATE name`, typed as PostgreSQL's CollateExpr.
+            let mut inner = bound;
+            while let ast::Expr::Typed(typed) = inner {
+                let ast::Typed::Collate { arg, .. } = &**typed else {
+                    break;
+                };
+                inner = arg;
+            }
+            (
+                index_expression_type(schema, btree, bound).collation,
+                index_expression_type(schema, btree, inner).collation,
+            )
+        }
+        None => {
+            let ty = btree.columns()[column.pos_in_table]
+                .value_type()
+                .expect("each column of a table of a user has a type");
+            let typer = crate::schema_state::schema_state(schema)
+                .expect("a loaded schema has the dialect's state")
+                .typer();
+            let key_type = typer
+                .typer()
+                .type_with_collation(ty, name)
+                .unwrap_or_else(|error| panic!("the index was created with this key: {error}"));
+            (key_type.collation, ty.collation)
+        }
+    };
+    (collation != own).then(|| (name.clone(), collation))
+}
+
+/// `expr` without the COLLATE clauses around it. PostgreSQL keeps the key expression without
+/// them, and the key's collation in pg_index.indcollation.
+fn without_collate(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Collate(inner, _) = expr {
+        expr = inner;
+    }
+    expr
 }
 
 /// An index column with no NULL order in its SQL keeps NULLs in SQLite's default order. A NOT NULL
@@ -4733,10 +4809,13 @@ fn index_columns_nulls_order(
 struct CatalogIndexColumn {
     name: String,
     position: usize,
-    /// The expression of the key, as the engine keeps it. None for a column.
+    /// The expression of the key, as the engine keeps it, without its COLLATE. None for a
+    /// column.
     expression: Option<Box<ast::Expr>>,
-    /// `expression` as the schema load bound it.
+    /// `expression` as the schema load bound it, with its COLLATE.
     bound_expression: Option<ast::Expr>,
+    /// The COLLATE that pg_get_indexdef prints after the key, and the collation it names.
+    collation: Option<(ast::Name, ast::CollationId)>,
     order: SortOrder,
     nulls_order: NullsOrder,
 }

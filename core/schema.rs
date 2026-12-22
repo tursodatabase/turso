@@ -8439,10 +8439,10 @@ pub struct IndexColumn {
     /// b.pos_in_table == 1
     pub pos_in_table: usize,
     pub collation: CollationSeq,
-    /// The COLLATE the index or constraint SQL names for this column, if any.
+    /// The collation name in the COLLATE that the index or constraint SQL gives this column, if any.
     /// Reading the schema again keeps it even when the column's own
     /// collation has changed since, as after ALTER COLUMN.
-    pub(crate) explicit_collation: Option<TextCollation>,
+    pub(crate) explicit_collation: Option<ast::Name>,
     pub default: Option<Box<Expr>>,
     /// Expression for expression indexes, as written. None for simple column
     /// indexes. A column that is a virtual generated column also has its
@@ -8493,6 +8493,11 @@ impl IndexColumn {
             default: None,
             expr: None,
         }
+    }
+
+    /// The collation name in the COLLATE that the index SQL gives this key, if any.
+    pub fn explicit_collation(&self) -> Option<&ast::Name> {
+        self.explicit_collation.as_ref()
     }
 
     /// The expression of an expression index column such as `lower(name)`.
@@ -8721,7 +8726,8 @@ impl Index {
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
                     collation,
-                    explicit_collation,
+                    explicit_collation: explicit_collation
+                        .map(|collation| ast::Name::exact(collation.name())),
                     default: column.default.clone(),
                     expr: None,
                 })
@@ -8786,7 +8792,8 @@ impl Index {
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
                     collation,
-                    explicit_collation,
+                    explicit_collation: explicit_collation
+                        .map(|collation| ast::Name::exact(collation.name())),
                     default: col.default.clone(),
                     expr: None,
                 })

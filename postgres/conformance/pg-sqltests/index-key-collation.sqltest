@@ -1,0 +1,141 @@
+# An index key with a COLLATE clause. The key is in the order of that
+# collation, pg_index.indcollation has the collation, and pg_get_indexdef
+# prints the clause when the collation is not the one of the column or the
+# expression. The tests do not sort by the default collation, because each
+# server has its own.
+
+@database :memory:
+
+test column-key-with-collate-c {
+    CREATE TABLE t(s text);
+    CREATE INDEX a ON t(s COLLATE "C");
+    SELECT indkey, indcollation, indclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid = 'a'::regclass;
+}
+expect {
+    1|950|3126|CREATE INDEX a ON public.t USING btree (s COLLATE "C")
+}
+
+test column-key-collations-in-pg-index {
+    CREATE TABLE t(s text, n int, c text COLLATE "C");
+    CREATE INDEX b ON t((s COLLATE "C"));
+    CREATE INDEX d ON t(s COLLATE "POSIX" DESC);
+    CREATE INDEX e ON t(s COLLATE "default");
+    CREATE INDEX f ON t(c COLLATE "C");
+    CREATE INDEX h ON t(c COLLATE "default");
+    CREATE INDEX i ON t(n, s COLLATE ucs_basic);
+    CREATE INDEX k ON t(s COLLATE pg_catalog."C");
+    SELECT indexrelid::regclass, indkey, indcollation, indoption, pg_get_indexdef(indexrelid), pg_get_indexdef(indexrelid, 1, true) FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1;
+}
+expect {
+    b|1|950|0|CREATE INDEX b ON public.t USING btree (s COLLATE "C")|s
+    d|1|951|3|CREATE INDEX d ON public.t USING btree (s COLLATE "POSIX" DESC)|s
+    e|1|100|0|CREATE INDEX e ON public.t USING btree (s)|s
+    f|3|950|0|CREATE INDEX f ON public.t USING btree (c)|c
+    h|3|100|0|CREATE INDEX h ON public.t USING btree (c COLLATE "default")|c
+    i|2 1|0 962|0 0|CREATE INDEX i ON public.t USING btree (n, s COLLATE ucs_basic)|n
+    k|1|950|0|CREATE INDEX k ON public.t USING btree (s COLLATE "C")|s
+}
+
+test expression-key-with-collate {
+    CREATE TABLE t(s text);
+    CREATE INDEX c1 ON t((lower(s)) COLLATE "C");
+    CREATE INDEX c2 ON t((lower(s) COLLATE "C"));
+    CREATE INDEX c3 ON t((lower(s) COLLATE "C") COLLATE "POSIX");
+    SELECT indexrelid::regclass, indkey, indcollation, indclass, pg_get_expr(indexprs, indrelid), pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1;
+}
+expect {
+    c1|0|950|3126|lower(s)|CREATE INDEX c1 ON public.t USING btree (lower(s) COLLATE "C")
+    c2|0|950|3126|lower(s)|CREATE INDEX c2 ON public.t USING btree (lower(s) COLLATE "C")
+    c3|0|951|3126|lower(s)|CREATE INDEX c3 ON public.t USING btree (lower(s) COLLATE "POSIX")
+}
+
+test index-attributes-have-the-key-collation {
+    CREATE TABLE t(s text, c text COLLATE "C");
+    CREATE INDEX a ON t(s COLLATE "C");
+    CREATE INDEX h ON t(c COLLATE "default");
+    CREATE INDEX x ON t((lower(s)) COLLATE "POSIX");
+    SELECT attrelid::regclass, attname, attcollation FROM pg_attribute WHERE attrelid IN ('a'::regclass, 'h'::regclass, 'x'::regclass) ORDER BY 1;
+}
+expect {
+    a|s|950
+    h|c|100
+    x|lower|951
+}
+
+test order-by-key-with-collate-c {
+    CREATE TABLE t(s text);
+    INSERT INTO t VALUES ('b'), ('B'), ('a'), ('A'), ('_x'), ('é');
+    CREATE INDEX a ON t(s COLLATE "C");
+    INSERT INTO t VALUES ('Z'), ('z');
+    SELECT s FROM t ORDER BY s COLLATE "C";
+    SELECT s FROM t WHERE s COLLATE "C" > 'Z' ORDER BY s COLLATE "C" DESC;
+}
+expect {
+    A
+    B
+    Z
+    _x
+    a
+    b
+    z
+    é
+    é
+    z
+    b
+    a
+    _x
+}
+
+test unique-key-with-collate-c-refuses-a-duplicate {
+    CREATE TABLE t(s text);
+    CREATE UNIQUE INDEX u ON t(s COLLATE "C");
+    INSERT INTO t VALUES ('a'), ('A');
+    INSERT INTO t VALUES ('a');
+}
+expect error {
+    duplicate key value violates unique constraint "u"
+}
+
+test unique-key-with-collate-c-refuses-existing-duplicates {
+    CREATE TABLE t(s text);
+    INSERT INTO t VALUES ('a'), ('A'), ('a');
+    CREATE UNIQUE INDEX u ON t(s COLLATE "C");
+}
+expect error {
+    could not create unique index "u"
+}
+
+test collate-on-a-key-whose-type-has-no-collation {
+    CREATE TABLE t(n int);
+    CREATE INDEX a ON t(n COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type integer
+}
+
+test collate-that-does-not-exist {
+    CREATE TABLE t(s text);
+    CREATE INDEX a ON t(s COLLATE "nosuch");
+}
+@sqlstate 42704
+expect error {
+    collation "nosuch" for encoding "UTF8" does not exist
+}
+
+# tursopg has no locale data for en_US, so it cannot compare two keys. In
+# MVCC mode CREATE INDEX refuses the key; else the first comparison fails.
+@compat-gap "syntax:collate"
+test key-with-a-collation-of-a-locale {
+    CREATE TABLE t(s text);
+    INSERT INTO t VALUES ('b'), ('a');
+    CREATE INDEX a ON t(s COLLATE "en_US");
+    SELECT indcollation FROM pg_index WHERE indexrelid = 'a'::regclass;
+}
+expect {
+    12361
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does|collation "en_US" is not supported
+}

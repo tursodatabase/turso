@@ -2035,16 +2035,6 @@ impl PostgreSQLTranslator {
                 ));
             };
             reject_index_elem_clauses(elem, "CREATE INDEX")?;
-            // FIXME(pg-collation): PostgreSQL accepts `CREATE INDEX ON t (a COLLATE "C")`
-            // (pg_index.indcollation). Here a key has only its column's collation.
-            if !elem.collation.is_empty()
-                || matches!(
-                    elem.expr.as_deref().and_then(|expr| expr.node.as_ref()),
-                    Some(Node::CollateClause(_))
-                )
-            {
-                return Err(ParseError::not_supported("COLLATE in an index key"));
-            }
             let expr = if !elem.name.is_empty() {
                 ast::Expr::Id(exact_name(&elem.name))
             } else if let Some(ref expr_node) = elem.expr {
@@ -2055,7 +2045,11 @@ impl PostgreSQLTranslator {
                     "CREATE INDEX: index element has no name or expression",
                 ));
             };
-            let expr = Box::new(expr);
+            // `s COLLATE "C"` is the key `s` in the order of "C".
+            let expr = match elem.collation.as_slice() {
+                [] => Box::new(expr),
+                names => Box::new(ast::Expr::Collate(Box::new(expr), collation_name(names)?)),
+            };
 
             let order = match pg_query::protobuf::SortByDir::try_from(elem.ordering) {
                 Ok(pg_query::protobuf::SortByDir::SortbyAsc) => Some(ast::SortOrder::Asc),
@@ -12474,10 +12468,7 @@ mod tests {
             "an operator class in CREATE INDEX",
         );
         assert_translates("CREATE INDEX i ON t (a DESC NULLS LAST, (lower(b)))");
-        assert_not_supported(
-            "CREATE INDEX i ON t (a COLLATE \"en_US\")",
-            "COLLATE in an index key",
-        );
+        assert_translates("CREATE INDEX i ON t (a COLLATE \"en_US\")");
     }
 
     #[test]

@@ -1954,7 +1954,9 @@ fn index_uses(
 /// What `pg_index` says about the index that the `CREATE INDEX` statement
 /// of `index` creates. The engine has resolved the statement: a key that is
 /// only a column reference, such as `(t.a)`, is that column.
-/// An expression key has the type and the collation of the expression.
+/// Each key has the type and the collation of its term in the statement, as in
+/// PostgreSQL's ComputeIndexAttrs. Example: the key `s COLLATE "C"` has the
+/// collation "C".
 fn new_index_of_statement(
     ctx: &CmdContext<'_>,
     index: &CreateIndex<'_>,
@@ -1965,34 +1967,27 @@ fn new_index_of_statement(
             .get_btree_table(index.namespace, index.table)
             .expect("the engine resolved the table of the index"),
     );
+    let ast::Stmt::CreateIndex { columns: terms, .. } = index.statement else {
+        unreachable!("the statement of a new index is CREATE INDEX");
+    };
     let columns = resolved
         .columns
         .iter()
-        .map(|column| {
-            let (position, key_type) = match column.expression() {
-                None => {
-                    let position = column.pos_in_table;
-                    (
-                        Some(position),
-                        KeyType::of_column(&table.columns()[position]),
-                    )
-                }
-                Some(expr) => {
-                    let analyzed = ctx.analyze_new_expression(
-                        index.namespace,
-                        AnalyzedExpression::IndexKey(&table),
-                        expr,
-                    )?;
-                    // The typer types each key that CREATE INDEX accepts, so this
-                    // refuses only a bound form that has no PostgreSQL type.
-                    let ty = crate::ruleutils::bound_value_type(&analyzed, Some(&table))
-                        .ok_or_else(|| not_supported("an index key of this expression"))?;
-                    (None, KeyType::of_value_type(ty))
-                }
-            };
+        .zip(terms)
+        .map(|(column, term)| {
+            let analyzed = ctx.analyze_new_expression(
+                index.namespace,
+                AnalyzedExpression::IndexKey(&table),
+                &term.expr,
+            )?;
+            // The typer types each key that CREATE INDEX accepts, so this
+            // refuses only a bound form that has no PostgreSQL type.
+            let ty = crate::ruleutils::bound_value_type(&analyzed, Some(&table))
+                .ok_or_else(|| not_supported("an index key of this expression"))?;
+            let position = column.expression().is_none().then_some(column.pos_in_table);
             Ok(new_index_column(
                 position,
-                key_type,
+                KeyType::of_value_type(ty),
                 Some(column.order),
                 column.nulls_order,
             ))

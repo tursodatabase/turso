@@ -952,9 +952,14 @@ fn collate_keeps_the_name_of_the_collation() {
             collation_name: name("en_US"),
         }
     );
-    assert_not_supported(
-        "CREATE INDEX i ON t (a COLLATE \"de-x-icu\")",
-        "COLLATE in an index key",
+    let ast::Stmt::CreateIndex { columns, .. } =
+        translate("CREATE INDEX i ON t (a COLLATE \"de-x-icu\")").unwrap()
+    else {
+        panic!("not a CREATE INDEX");
+    };
+    assert_eq!(
+        *columns[0].expr,
+        Expr::Collate(Box::new(id("a")), name("de-x-icu"))
     );
 }
 

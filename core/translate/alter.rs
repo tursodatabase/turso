@@ -2576,18 +2576,15 @@ fn reject_change_of_indexed_column_order(
     for index in indexes {
         for index_column in index.columns.iter() {
             let order_changes = if index_column.pos_in_table == column_index {
-                // After a reopen the index column takes the new column's
-                // order, unless the index names its own COLLATE.
-                match index_column.explicit_collation {
-                    Some(_) => false,
-                    None => {
-                        index_column.collation
-                            != new_column.key_collation(
-                                dialect.typer(Some(schema)),
-                                crate::dialect::KeyRequirement::Order,
-                            )?
-                    }
-                }
+                // After a reopen the index column takes the new column's order. A COLLATE that
+                // the index names stays.
+                index_column.collation
+                    != crate::translate::index::column_key_collation(
+                        new_column,
+                        index_column.explicit_collation.as_ref(),
+                        dialect.typer(Some(schema)),
+                        Some(&resolver.catalog),
+                    )?
             } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
                 // Only a key that sorts by its stored value is accepted, so the order does not
                 // change.
