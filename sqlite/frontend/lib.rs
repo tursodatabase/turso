@@ -390,8 +390,8 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn boolean_value_evaluation(&self) -> turso_core::dialect::BooleanEvaluation {
-        turso_core::dialect::BooleanEvaluation::BothOperands
+    fn and_or_skip_right_operand(&self) -> bool {
+        false
     }
 
     fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {

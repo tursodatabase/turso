@@ -1022,19 +1022,19 @@ fn test_do_open_skips_registry() {
 }
 
 /// SQLite runs both operands of AND and OR, so a right operand error shows even when the
-/// left decides. `StopWhenDecided` skips it. Results match when the right operand runs.
+/// left decides. `and_or_skip_right_operand` skips it. Results match when the right operand
+/// runs.
 #[test]
-fn test_boolean_value_evaluation_dialect() {
+fn test_and_or_skip_right_operand_dialect() {
     use crate::common::TempDatabase;
     use std::sync::Arc;
-    use turso_core::dialect::BooleanEvaluation;
     use turso_core::{Dialect, Value};
 
-    struct StopWhenDecidedDialect;
+    struct SkipRightOperandDialect;
     #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
-    impl Dialect for StopWhenDecidedDialect {
-        fn boolean_value_evaluation(&self) -> BooleanEvaluation {
-            BooleanEvaluation::StopWhenDecided
+    impl Dialect for SkipRightOperandDialect {
+        fn and_or_skip_right_operand(&self) -> bool {
+            true
         }
     }
 
@@ -1053,7 +1053,7 @@ fn test_boolean_value_evaluation_dialect() {
     ];
 
     let stopping = TempDatabase::builder()
-        .with_dialect(Arc::new(StopWhenDecidedDialect))
+        .with_dialect(Arc::new(SkipRightOperandDialect))
         .build();
     let conn = stopping.connect_limbo();
     conn.execute(SETUP).unwrap();

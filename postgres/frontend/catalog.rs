@@ -774,8 +774,8 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn boolean_value_evaluation(&self) -> turso_core::dialect::BooleanEvaluation {
-        turso_core::dialect::BooleanEvaluation::StopWhenDecided
+    fn and_or_skip_right_operand(&self) -> bool {
+        true
     }
 
     fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {

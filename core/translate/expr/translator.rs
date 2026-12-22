@@ -185,8 +185,7 @@ fn translate_expr_by_kind(
             resolver,
         ),
         ast::Expr::Binary(lhs, operator @ (ast::Operator::And | ast::Operator::Or), rhs)
-            if resolver.catalog.dialect.boolean_value_evaluation()
-                == crate::dialect::BooleanEvaluation::StopWhenDecided =>
+            if resolver.catalog.dialect.and_or_skip_right_operand() =>
         {
             typed::translate_and_or(
                 program,

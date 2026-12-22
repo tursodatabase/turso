@@ -672,7 +672,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether `a AND b` and `a OR b` skip the right operand when the left decides.
     /// Example: when `a` is false, PostgreSQL returns false for `a AND b/0 = 1`. SQLite
     /// runs both sides, so `a AND abs(b)` fails with integer overflow when `b` is i64::MIN.
-    fn boolean_value_evaluation(&self) -> BooleanEvaluation;
+    fn and_or_skip_right_operand(&self) -> bool;
 
     /// How LIMIT and OFFSET values are computed and checked.
     fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
@@ -935,15 +935,6 @@ pub enum ForeignKeyOrder {
     NewestFirst,
     /// The oldest key comes first, as in PostgreSQL.
     OldestFirst,
-}
-
-/// Which operands of `a AND b` and `a OR b` run ([Dialect::boolean_value_evaluation]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BooleanEvaluation {
-    /// Both operands run. SQLite.
-    BothOperands,
-    /// The right operand is skipped when the left decides the result. PostgreSQL.
-    StopWhenDecided,
 }
 
 /// How the counts of LIMIT and OFFSET are computed

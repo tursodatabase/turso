@@ -2787,8 +2787,8 @@ mod typing {
         }
 
         // As PostgreSQL. typer_runs_boolean_logic counts the right operand's calls.
-        fn boolean_value_evaluation(&self) -> turso_core::dialect::BooleanEvaluation {
-            turso_core::dialect::BooleanEvaluation::StopWhenDecided
+        fn and_or_skip_right_operand(&self) -> bool {
+            true
         }
 
         // The typer's function checks each count (NodeOp::LimitOffsetCheck).

@@ -803,19 +803,20 @@ pub(super) fn translate_and_or(
 ) -> Result<usize> {
     let lhs_reg = program.alloc_register();
     let rhs_reg = program.alloc_register();
-    let decided = program.allocate_label();
     let done = program.allocate_label();
     translate_expr(program, referenced_tables, lhs, lhs_reg, resolver)?;
+    // The result when `lhs` decides it.
+    program.emit_int(i64::from(!is_and), target_register);
     program.emit_insn(if is_and {
         Insn::IfNot {
             reg: lhs_reg,
-            target_pc: decided,
+            target_pc: done,
             jump_if_null: false,
         }
     } else {
         Insn::If {
             reg: lhs_reg,
-            target_pc: decided,
+            target_pc: done,
             jump_if_null: false,
         }
     });
@@ -836,9 +837,6 @@ pub(super) fn translate_and_or(
             dest: target_register,
         }
     });
-    program.emit_insn(Insn::Goto { target_pc: done });
-    program.preassign_label_to_next_insn(decided);
-    program.emit_int(i64::from(!is_and), target_register);
     program.preassign_label_to_next_insn(done);
     Ok(target_register)
 }
