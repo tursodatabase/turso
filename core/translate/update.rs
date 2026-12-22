@@ -448,7 +448,7 @@ fn prepare_update_plan(
         mut set_queries,
         where_queries,
         set_aggregates,
-        returning,
+        mut returning,
     } = bound;
     let target = &read_scope_tables.joined_tables()[0];
     let namespace = target.namespace;
@@ -456,15 +456,28 @@ fn prepare_update_plan(
     let table_name = table.legacy_name_ref();
     program.begin_write_on_database(namespace.database_id, resolver)?;
     let is_update_from = read_scope_tables.joined_tables().len() > 1;
+    let mut before_statement = if set_queries.is_empty()
+        && returning
+            .as_ref()
+            .is_none_or(|(_, returning)| returning.subqueries.is_empty())
+    {
+        None
+    } else {
+        TablesBeforeStatement::of_statement(target, resolver, connection)?
+    };
     // A SELECT computes the SET values before the first write.
     let selects_set_values = is_update_from
-        || (!set_queries.is_empty()
-            && TablesBeforeStatement::of_statement(target, resolver, connection)?
-                .is_some_and(|before_statement| before_statement.is_read_by(&set_queries)));
+        || before_statement
+            .as_ref()
+            .is_some_and(|before_statement| before_statement.is_read_by(&set_queries));
     if selects_set_values {
         for query in &mut set_queries {
             query.origin = SubqueryOrigin::SelectList;
         }
+    }
+    if let (Some(before_statement), Some((_, returning))) = (&mut before_statement, &mut returning)
+    {
+        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
     }
     let mut non_from_clause_subqueries = vec![];
     let mut select_subqueries = vec![];
@@ -603,6 +616,7 @@ fn prepare_update_plan(
         non_from_clause_subqueries,
         safety: DmlSafety::default(),
         row_checks,
+        before_statement,
     })
 }
 

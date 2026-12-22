@@ -95,6 +95,10 @@ fn emit_row_loop_delete(
         });
     }
 
+    if let Some(before_statement) = plan.before_statement.take() {
+        before_statement.emit_copies(program, resolver, connection)?;
+    }
+
     let join_order = plan
         .table_references
         .joined_tables()
@@ -976,15 +980,15 @@ fn emit_delete_row_common(
                 .iter_mut()
                 .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
             {
-                let rerun_for_target_scan =
-                    subquery.reads_table(table_reference.namespace, table_reference.table.name());
+                let runs_for_each_row =
+                    subquery.runs_for_each_returned_row(table_reference, &t_ctx.resolver);
                 let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
                 emit_non_from_clause_subquery(
                     program,
                     &t_ctx.resolver,
                     *subquery_plan,
                     &subquery.query_type,
-                    subquery.correlated || rerun_for_target_scan,
+                    runs_for_each_row,
                 )?;
             }
             Ok(())

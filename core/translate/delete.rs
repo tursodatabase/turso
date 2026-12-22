@@ -4,6 +4,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
+use crate::translate::before_statement::TablesBeforeStatement;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
@@ -529,6 +530,14 @@ fn prepare_delete_plan(
     let namespace = target.namespace;
     let btree_table_for_triggers = target.table.btree();
     let indexes = indexes_written_by_delete(program, resolver, namespace, target.table.name());
+    let mut before_statement = if returning.subqueries.is_empty() {
+        None
+    } else {
+        TablesBeforeStatement::of_statement(target, resolver, connection)?
+    };
+    if let Some(before_statement) = &mut before_statement {
+        before_statement.read_copies(&mut returning.subqueries, program, resolver)?;
+    }
     returning.plan(program, &mut table_references, resolver)?;
     let BoundReturning {
         columns: result_columns,
@@ -589,6 +598,7 @@ fn prepare_delete_plan(
         non_from_clause_subqueries,
         safety,
         checks_fks,
+        before_statement,
     };
 
     if delete_plan.safety.requires_stable_write_set() {
