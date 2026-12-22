@@ -890,12 +890,14 @@ impl Dialect for PostgresDialect {
         namespace: NamespaceId,
         table: &str,
     ) -> Vec<Arc<turso_core::schema::Trigger>> {
-        // FIXME(pg-triggers): tursopg keeps its triggers in sqlite_schema.
-        // PostgreSQL keeps them in the catalog pg_trigger. When tursopg
-        // stores pg_trigger, a read of its rows replaces this.
-        schema
-            .get_triggers_for_table(namespace, table)
-            .cloned()
+        // The triggers of pg_trigger, and the triggers of sqlite_schema that
+        // execute test_assign, which a test build creates.
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table));
+        class
+            .into_iter()
+            .flat_map(|class| class.reltriggers.iter().cloned())
+            .chain(schema.get_triggers_for_table(namespace, table).cloned())
             .collect()
     }
 
@@ -1646,7 +1648,7 @@ fn namespaces_sorted(schema: &Schema) -> Vec<NamespaceId> {
 }
 
 /// The PostgreSQL schema name of `namespace`.
-fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
+pub(crate) fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
     schema.namespace_name(namespace).unwrap_or("")
 }
 
@@ -3536,7 +3538,7 @@ impl SnapshotRows for PgTablesTable {
             tablespace name,
             hasindexes INTEGER,
             hasrules INTEGER,
-            hastriggers INTEGER,
+            hastriggers BOOLEAN,
             rowsecurity INTEGER
         ) STRICT";
     const TABLE_OID: Option<i64> = None;
@@ -3550,6 +3552,10 @@ impl SnapshotRows for PgTablesTable {
 
         for (namespace, name, table) in tables {
             let btree = table.btree().expect("user tables are B-trees");
+            // As pg_class.relhastriggers says it.
+            let has_triggers = crate::classes::class_catalog(&schema)
+                .and_then(|classes| classes.get_by_name(namespace, &name))
+                .is_some_and(|class| class.relhastriggers);
             rows.push(vec![
                 Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
                 Value::Text(btree.name.as_str().to_string().into()),               // tablename
@@ -3557,7 +3563,7 @@ impl SnapshotRows for PgTablesTable {
                 Value::Null,        // tablespace
                 Value::from_i64(0), // hasindexes
                 Value::from_i64(0), // hasrules
-                Value::from_i64(0), // hastriggers
+                Value::from_i64(i64::from(has_triggers)),
                 Value::from_i64(0), // rowsecurity
             ]);
         }

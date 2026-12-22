@@ -228,7 +228,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
         // no pg_node_tree type. A row of pg_type for pg_node_tree would
         // replace it.
         Catalog::of::<PgStatisticExt>(),
-        // No statement writes it yet: CREATE TRIGGER does not write a row.
+        // CREATE TRIGGER, DROP TRIGGER and the statements that drop a table
+        // or a function with triggers write it, and the load of the schema
+        // state reads it.
         // FIXME(pg-catalog): tgqual has the type text, because tursopg has
         // no pg_node_tree type. PostgreSQL has pg_node_tree. A row of
         // pg_type for pg_node_tree would replace it.

@@ -270,7 +270,7 @@ fn deparse_default(call: &Call<'_>, constant: &str, argtype: Oid) -> Result<Stri
 /// single quotes, with each quote doubled.
 // FIXME(pg-guc): PostgreSQL also doubles each backslash when the setting
 // standard_conforming_strings is off. tursopg has the setting on only.
-fn simple_quote_literal(buf: &mut String, val: &str) {
+pub(crate) fn simple_quote_literal(buf: &mut String, val: &str) {
     buf.push('\'');
     buf.push_str(&val.replace('\'', "''"));
     buf.push('\'');
@@ -330,9 +330,10 @@ fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, _pretty: bool) -> Resu
         return Ok(Value::Null);
     }
     // FIXME(pg-triggers): the text of a trigger comes from its pg_trigger
-    // row (tgname, tgtype, tgargs, tgqual). pg_trigger has no rows in
-    // tursopg, so no call gets here. A port of the rest of the worker
-    // replaces this when tursopg stores triggers.
+    // row (tgname, tgtype, tgargs, tgqual). The session of a port reads no
+    // pg_trigger row, so no call gets here, and the frontend prints a
+    // trigger with crate::triggers::trigger_definition. A port of the rest
+    // of the worker replaces this when the session reads pg_trigger.
     Err(ereport(
         ERRCODE_FEATURE_NOT_SUPPORTED,
         "the text of a trigger is not supported",

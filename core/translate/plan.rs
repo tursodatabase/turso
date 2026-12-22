@@ -1566,6 +1566,10 @@ pub(crate) struct DeletePlan {
     /// DELETE emitter emits foreign key instructions for the deleted rows only
     /// when this is true.
     pub(super) checks_fks: bool,
+    /// True if the DELETE fires the DELETE triggers of the target table (see
+    /// [crate::translate::emitter::delete::delete_fires_triggers]). False for
+    /// a TRUNCATE: PostgreSQL never fires row triggers for TRUNCATE.
+    pub(super) fires_triggers: bool,
 }
 
 #[derive(Debug, Clone)]

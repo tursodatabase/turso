@@ -127,6 +127,35 @@ impl Trigger {
             catalog_data,
         }
     }
+
+    /// A trigger of FOR EACH ROW without WHEN, on the table `table_name` of a
+    /// database that is not temp, which the catalog of a dialect stores.
+    /// `catalog_data` is what the catalog keeps for it. The dialect gives it
+    /// to core in [crate::dialect::Dialect::table_triggers].
+    pub fn of_catalog(
+        name: String,
+        table_name: String,
+        time: crate::ast::TriggerTime,
+        event: crate::ast::TriggerEvent,
+        catalog_data: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self::new(
+            name,
+            table_name,
+            Some(time),
+            event,
+            true,
+            None,
+            false,
+            None,
+            catalog_data,
+        )
+    }
+
+    /// What the catalog that stores the trigger keeps for it.
+    pub fn catalog_data(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self.catalog_data.as_ref()
+    }
 }
 
 use crate::ast::{

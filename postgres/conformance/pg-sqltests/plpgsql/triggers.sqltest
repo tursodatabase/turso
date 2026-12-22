@@ -219,7 +219,6 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:create-trigger"
 test trigger-function-of-wrong-type {
     CREATE TABLE t (a int);
     CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -229,11 +228,7 @@ test trigger-function-of-wrong-type {
 expect error {
     function one must return type trigger
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:create-trigger"
 test trigger-on-missing-table {
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     CREATE TRIGGER nosuch_keep BEFORE INSERT ON nosuch FOR EACH ROW EXECUTE FUNCTION keep_row();
@@ -242,11 +237,7 @@ test trigger-on-missing-table {
 expect error {
     relation "nosuch" does not exist
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:create-trigger"
 test trigger-that-exists {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -256,9 +247,6 @@ test trigger-that-exists {
 @sqlstate 42710
 expect error {
     trigger "t_keep" for relation "t" already exists
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @compat-gap "syntax:create-trigger"
@@ -293,9 +281,175 @@ expect {
 expect @tursopg error {
 }
 
+# The error names the function as the statement writes it.
+test trigger-function-with-schema-of-wrong-type {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE TRIGGER t_one BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION public.one();
+}
+@sqlstate 42P17
+expect error {
+    function public\.one must return type trigger
+}
+
+test trigger-on-sequence {
+    CREATE SEQUENCE s;
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER s_keep BEFORE INSERT ON s FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42809
+expect error {
+    relation "s" cannot have triggers
+}
+
+# A table of pg_catalog is a system catalog. PostgreSQL checks the kind of
+# the relation first, so a view of pg_catalog gets the error of a view.
+test trigger-on-system-catalog {
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER keep BEFORE INSERT ON pg_trigger FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_trigger" is a system catalog
+}
+
+# A table of information_schema has an oid that is not pinned, so it is not
+# a system catalog, and PostgreSQL creates the trigger.
+@compat-gap "syntax:create-trigger"
+test trigger-on-information-schema-table {
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER keep BEFORE INSERT ON information_schema.sql_features FOR EACH ROW EXECUTE FUNCTION keep_row();
+    SELECT tgname FROM pg_trigger;
+}
+expect {
+    keep
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+test trigger-on-system-view {
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER keep BEFORE INSERT ON pg_catalog.pg_tables FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42809
+expect error {
+    "pg_tables" is a view
+}
+
+# A trigger name is unique for each table, so two tables can have triggers
+# of the same name.
+test same-trigger-name-on-two-tables {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    CREATE TRIGGER keep BEFORE DELETE ON u FOR EACH ROW EXECUTE FUNCTION keep_row();
+    DROP TRIGGER keep ON t;
+    SELECT tgrelid::regclass, tgname, tgtype FROM pg_trigger WHERE NOT tgisinternal;
+}
+expect {
+    u|keep|11
+}
+
+# The function assigns to NEW, which tursopg cannot do yet.
+@compat-gap "syntax:plpgsql-assignment"
+test trigger-name-on-two-tables {
+    CREATE TABLE users (a int, updated int);
+    CREATE TABLE posts (a int, updated int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.updated := 0;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER set_updated BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER set_updated BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO users VALUES (1, 5);
+    INSERT INTO posts VALUES (1, 5);
+    SELECT (SELECT updated FROM users), (SELECT updated FROM posts);
+}
+expect {
+    0|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# A trigger fires only for the event that it names. tursopg cannot run a
+# trigger function yet: a statement that fires a trigger fails with 0A000.
+test statements-of-other-events-fire-no-trigger {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2;
+    INSERT INTO t VALUES (3);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    2
+    3
+}
+
+# TRUNCATE fires no row trigger, so the BEFORE DELETE trigger does not keep
+# the rows.
+test truncate-fires-no-delete-trigger {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    TRUNCATE t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
 # DROP TRIGGER
 
-@compat-gap "syntax:drop-trigger"
+# PostgreSQL opens the relation of DROP TRIGGER as a table before it looks
+# for the trigger, also with IF EXISTS, and it cannot open an index.
+test drop-trigger-on-index {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_a ON t (a);
+    DROP TRIGGER IF EXISTS keep ON t_a;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "t_a"
+}
+
+test drop-trigger-on-system-index {
+    DROP TRIGGER keep ON pg_class_oid_index;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pg_class_oid_index"
+}
+
+test drop-trigger-on-system-catalog {
+    DROP TRIGGER keep ON pg_trigger;
+}
+@sqlstate 42704
+expect error {
+    trigger "keep" for table "pg_trigger" does not exist
+}
+
+# Only the owner of the table can drop its trigger. PostgreSQL roles belong
+# to the whole server, so the role and the table have names of their own.
+test drop-trigger-by-other-role {
+    CREATE ROLE tr_mallory_1;
+    CREATE TABLE tr_docs_1 (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr_docs_1_keep BEFORE INSERT ON tr_docs_1 FOR EACH ROW EXECUTE FUNCTION keep_row();
+    SET ROLE tr_mallory_1;
+    DROP TRIGGER tr_docs_1_keep ON tr_docs_1;
+}
+@sqlstate 42501
+expect error {
+    must be owner of relation tr_docs_1
+}
+
 test drop-trigger {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -307,11 +461,7 @@ test drop-trigger {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:drop-trigger"
 test drop-trigger-of-other-table {
     CREATE TABLE t (a int);
     CREATE TABLE u (a int);
@@ -323,11 +473,7 @@ test drop-trigger-of-other-table {
 expect error {
     trigger "t_keep" for table "u" does not exist
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:drop-trigger"
 test drop-trigger-if-exists {
     CREATE TABLE t (a int);
     DROP TRIGGER IF EXISTS nosuch ON t;
@@ -336,8 +482,22 @@ test drop-trigger-if-exists {
 expect {
     dropped
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+test drop-trigger-on-missing-table {
+    DROP TRIGGER nosuch ON nosuch;
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+
+test drop-trigger-if-exists-on-missing-table {
+    DROP TRIGGER IF EXISTS nosuch ON nosuch;
+    DROP TRIGGER IF EXISTS nosuch ON nosuch.t;
+    SELECT 'skipped';
+}
+expect {
+    skipped
 }
 
 # UPDATE OF
@@ -466,11 +626,11 @@ expect error {
 expect @tursopg error {
 }
 
-# PostgreSQL refuses a subquery in the WHEN condition. tursopg refuses CREATE
-# TRIGGER, with the same SQLSTATE. The gap lints compare only the SQLSTATE of
-# an error, so this test has no `@compat-gap`. Its `expect @tursopg` block
-# keeps the message, so the change that adds CREATE TRIGGER must update this
-# test.
+# PostgreSQL refuses a subquery in the WHEN condition. tursopg refuses every
+# WHEN condition, with the same SQLSTATE. The gap lints compare only the
+# SQLSTATE of an error, so this test has no `@compat-gap`. Its `expect
+# @tursopg` block keeps the message, so the change that adds WHEN must update
+# this test.
 test when-condition-with-subquery {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -482,7 +642,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    CREATE TRIGGER is not supported
+    a WHEN condition of a trigger is not supported
 }
 
 # AFTER ROW triggers. PostgreSQL runs them when the statement has changed all
@@ -770,7 +930,6 @@ expect @tursopg error {
 
 # Other DDL and triggers
 
-@compat-gap "syntax:drop-function"
 test drop-function-of-trigger {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -781,11 +940,7 @@ test drop-function-of-trigger {
 expect error {
     cannot drop function keep_row\(\) because other objects depend on it
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:drop-function"
 test drop-function-of-trigger-cascade {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -797,8 +952,20 @@ test drop-function-of-trigger-cascade {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# DROP SCHEMA ... CASCADE drops the functions of the schema, and a trigger
+# of a table in another schema that executes one of them.
+test drop-schema-cascade-drops-trigger-of-its-function {
+    CREATE SCHEMA app;
+    CREATE TABLE t (a int);
+    CREATE FUNCTION app.skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION app.skip_row();
+    DROP SCHEMA app CASCADE;
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
 }
 
 @compat-gap "syntax:create-function"

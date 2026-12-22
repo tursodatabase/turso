@@ -537,9 +537,12 @@ fn prepare_delete_plan(
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact
     // on the target table -- presumably due to lack of static analysis capabilities to determine whether it's safe
     // to skip the rowset materialization.
-    let has_delete_triggers = btree_table_for_triggers
-        .as_ref()
-        .is_some_and(|bt| delete_fires_triggers(program, resolver, namespace, bt, connection));
+    // TRUNCATE is a statement of PostgreSQL, which never fires row triggers
+    // for it.
+    let has_delete_triggers = command != Command::Truncate
+        && btree_table_for_triggers
+            .as_ref()
+            .is_some_and(|bt| delete_fires_triggers(program, resolver, namespace, bt, connection));
 
     // A TRUNCATE of a dialect that runs no foreign key actions on table
     // removal does no foreign key work for the rows it deletes.
@@ -587,6 +590,7 @@ fn prepare_delete_plan(
         non_from_clause_subqueries,
         safety,
         checks_fks,
+        fires_triggers: has_delete_triggers,
     };
 
     if delete_plan.safety.requires_stable_write_set() {

@@ -318,7 +318,10 @@ pub(crate) fn emit_drop_schema_functions(
     emit_delete_functions(program, ctx.schema, &oids)
 }
 
-/// Deletes the rows of the functions with `oids`.
+/// Deletes the rows of the functions with `oids`, and drops the triggers
+/// that execute them, as PostgreSQL does for DROP FUNCTION ... CASCADE and
+/// DROP SCHEMA ... CASCADE. The frontend refuses DROP FUNCTION without
+/// CASCADE of a function that a trigger executes.
 fn emit_delete_functions(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -327,6 +330,7 @@ fn emit_delete_functions(
     if oids.is_empty() {
         return Ok(());
     }
+    crate::triggers::emit_drop_triggers_of_functions(program, schema, oids)?;
     let writer = open_functions_writer(program, schema)?;
     for &oid in oids {
         emit_delete_comments(program, schema, oid, Dropped::Function)?;

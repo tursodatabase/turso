@@ -31,6 +31,7 @@ use thiserror::Error;
 
 pub mod table_functions;
 pub mod translator;
+pub mod triggers;
 mod type_name;
 
 pub use pg_query_error::PgQueryError;
