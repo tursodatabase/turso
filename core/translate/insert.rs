@@ -285,24 +285,6 @@ pub(super) fn bind_insert_statement(
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
     roles::bind_stored_expressions_as_caller(resolver, namespace, &table)?;
-    let lowercase_name = table.legacy_name_ref();
-    roles::require_write_privileges(
-        resolver,
-        namespace,
-        &lowercase_name,
-        table.columns(),
-        ast::Privilege::Insert,
-        || {
-            inserted_columns(
-                &*resolver.catalog.dialect,
-                &table,
-                &columns,
-                &default_columns,
-                &body,
-            )
-        },
-        &roles::ColumnsRead::default(),
-    );
     let allow_dbpage_write = if let Some(virtual_table) = table.virtual_table() {
         let allow_dbpage_write = {
             #[cfg(feature = "cli_only")]
@@ -339,6 +321,7 @@ pub(super) fn bind_insert_statement(
     if refuses_identity_values {
         ensure_no_always_identity_values(&table, &columns, &body)?;
     }
+    let gives_default_values = matches!(body, InsertBody::DefaultValues);
     let gives_query_values = matches!(
         &body,
         InsertBody::Select(select, _) if matches!(select.body.select, OneSelect::Select { .. })
@@ -497,6 +480,18 @@ pub(super) fn bind_insert_statement(
             column.ensure_insert_value_allowed()?;
         }
     }
+    roles::require_write_privileges(
+        resolver,
+        namespace,
+        &table.legacy_name_ref(),
+        table.columns(),
+        ast::Privilege::Insert,
+        || {
+            let given = if gives_default_values { &[] } else { &*targets };
+            inserted_columns(&*resolver.catalog.dialect, &table, given, &default_columns)
+        },
+        &roles::ColumnsRead::default(),
+    );
     if let InsertSource::Query(query) = &mut source {
         // The typer converts each value to its column's type, for any table.
         resolver
@@ -2144,39 +2139,29 @@ fn emit_notnulls(
 }
 
 /// The columns of `table` that an INSERT gives a value to, as PostgreSQL
-/// counts them for the INSERT privilege (`insertedCols`): the columns of the
-/// column list, or else every column that takes a value, in the order of the
-/// table. The column list is `columns` and `default_columns`, the columns
-/// that the statement named with the value DEFAULT. `INSERT ... DEFAULT
-/// VALUES` gives no column a value.
-///
-/// See [written_column] for a name of the column list.
+/// counts them for the INSERT privilege (`insertedCols`): the columns that
+/// `targets` name, and `default_columns`, the columns that the statement
+/// named with the value DEFAULT. `INSERT INTO t VALUES (1)` gives a value to
+/// the first column only. The rowid of a table that has no column for it is
+/// [ROWID_SENTINEL].
 fn inserted_columns(
     dialect: &dyn crate::Dialect,
     table: &Table,
-    columns: &[ast::Name],
+    targets: &[InsertTarget],
     default_columns: &[ast::Name],
-    body: &InsertBody,
 ) -> Vec<usize> {
-    if !columns.is_empty() || !default_columns.is_empty() {
-        return columns
-            .iter()
-            .chain(default_columns)
-            .filter_map(|column| written_column(dialect, table, column))
-            .collect();
-    }
-    match body {
-        InsertBody::DefaultValues => Vec::new(),
-        // Without a column list, the statement gives a value to each column,
-        // or it fails.
-        InsertBody::Select(..) => table
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(_, column)| !column.hidden() && !column.is_generated())
-            .map(|(index, _)| index)
-            .collect(),
-    }
+    targets
+        .iter()
+        .map(|target| match target {
+            InsertTarget::Column(index) => *index,
+            InsertTarget::Rowid(_) => crate::schema::ROWID_SENTINEL,
+        })
+        .chain(
+            default_columns
+                .iter()
+                .filter_map(|column| written_column(dialect, table, column)),
+        )
+        .collect()
 }
 
 /// Records the privileges an INSERT needs besides INSERT, as in PostgreSQL:
