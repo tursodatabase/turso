@@ -730,6 +730,49 @@ test error-key-reads-a-column-that-is-not-grouped {
 expect error {
 }
 
+# A group of the primary key has one row of the table, so the key can read each
+# column of that row.
+setup keyed_rows {
+    CREATE TABLE p (id int PRIMARY KEY, v text, w int);
+    INSERT INTO p VALUES (1, 'q', 5), (2, 'r', 6), (3, 'q', 7);
+}
+
+@setup keyed_rows
+test key-reads-a-column-of-a-grouped-primary-key {
+    SELECT DISTINCT ON (v) id FROM p GROUP BY id ORDER BY v, id;
+    SELECT DISTINCT ON (v) id, v, count(*) FROM p GROUP BY id ORDER BY v, id DESC;
+    SELECT DISTINCT ON (upper(v)) v, sum(w) FROM p GROUP BY id ORDER BY upper(v), sum(w) DESC;
+}
+expect {
+    1
+    2
+    3|q|1
+    2|r|1
+    q|7
+    r|6
+}
+
+@setup keyed_rows
+test key-is-a-subquery-that-reads-a-grouped-column {
+    SELECT * FROM (SELECT DISTINCT ON ((SELECT v)) v, count(*) FROM p GROUP BY id) s ORDER BY v;
+    SELECT * FROM (SELECT DISTINCT ON ((SELECT v)) v, count(*) FROM p GROUP BY v) s ORDER BY v;
+}
+expect {
+    q|1
+    r|1
+    q|2
+    r|1
+}
+
+@setup keyed_rows
+test error-key-is-a-subquery-that-reads-a-column-that-is-not-grouped {
+    SELECT DISTINCT ON ((SELECT v)) w FROM p GROUP BY w;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "p.v" from outer query
+}
+
 # tursopg computes the select list before it drops rows, so it refuses these.
 @setup rows
 @compat-gap "syntax:distinct-on"

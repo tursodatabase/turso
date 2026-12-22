@@ -1464,7 +1464,7 @@ pub(super) fn plan_bound_select(
     }
     let distinct_on_key_count = distinct_on_expr_count.min(plan.order_by.len());
     if distinct_on_key_count > 0 {
-        check_distinct_on_can_run_after_the_sort(plan, distinct_on_key_count, resolver)?;
+        check_distinct_on_can_run_after_the_sort(plan, resolver)?;
         plan.distinctness = Distinctness::DistinctOn {
             key_count: distinct_on_key_count,
         };
@@ -2359,13 +2359,8 @@ fn sort_by_distinct_on_exprs(
     Ok(distinct_expr_count)
 }
 
-/// DISTINCT ON drops rows after every result column was computed, and in a grouped query its
-/// expressions are computed from the group's row.
-fn check_distinct_on_can_run_after_the_sort(
-    plan: &SelectPlan,
-    key_count: usize,
-    resolver: &Resolver,
-) -> Result<()> {
+/// DISTINCT ON drops rows after every result column was computed.
+fn check_distinct_on_can_run_after_the_sort(plan: &SelectPlan, resolver: &Resolver) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         if expr_is_volatile(&result_column.expr, resolver)? {
             crate::bail_parse_error!(
@@ -2373,49 +2368,7 @@ fn check_distinct_on_can_run_after_the_sort(
             );
         }
     }
-    let group_exprs: &[ast::Expr] = match &plan.group_by {
-        Some(group_by) => &group_by.exprs,
-        None if plan.aggregates.is_empty() => return Ok(()),
-        None => &[],
-    };
-    for (expr, _, _) in plan.order_by.iter().take(key_count) {
-        if !expr_reads_only_grouped_values(expr, group_exprs, resolver)? {
-            crate::bail_parse_error!(
-                "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported"
-            );
-        }
-    }
     Ok(())
-}
-
-fn expr_reads_only_grouped_values(
-    expr: &ast::Expr,
-    group_exprs: &[ast::Expr],
-    resolver: &Resolver,
-) -> Result<bool> {
-    let mut only_grouped = true;
-    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-        if group_exprs
-            .iter()
-            .any(|group_expr| exprs_are_equivalent(group_expr, e))
-            || aggregate_call_name(e, resolver).is_some()
-        {
-            return Ok(WalkControl::SkipChildren);
-        }
-        if matches!(
-            e,
-            ast::Expr::Column { .. }
-                | ast::Expr::RowId { .. }
-                | ast::Expr::Subquery(_)
-                | ast::Expr::SubqueryResult { .. }
-                | ast::Expr::Exists(_)
-                | ast::Expr::InSelect { .. }
-        ) {
-            only_grouped = false;
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(only_grouped)
 }
 
 #[allow(clippy::vec_box)]

@@ -496,7 +496,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | Feature | Status | Notes |
 |---------|--------|-------|
 | ANY_VALUE aggregate | ❌ Not supported | |
-| DISTINCT ON | 🟡 Partial | Rejected: a volatile function such as `nextval()` or `random()` in the select list; in a query with GROUP BY, an expression that reads a column that depends on a grouped primary key, such as `SELECT DISTINCT ON (v) id FROM t GROUP BY id`; an aggregate that appears only in a DISTINCT ON expression; an expression computed on an aggregate when there is no GROUP BY |
+| DISTINCT ON | 🟡 Partial | Rejected: a volatile function such as `nextval()` or `random()` in the select list; an aggregate that appears only in a DISTINCT ON expression; an expression computed on an aggregate when there is no GROUP BY |
 | FETCH FIRST .. WITH TIES | ❌ Not supported | `FETCH FIRST n ROWS ONLY` works (lowered to LIMIT); WITH TIES rejected |
 | GROUPING SETS, CUBE and ROLLUP support | ❌ Not supported | Translation error |
 | INSERT/UPDATE/DELETE RETURNING | ✅ Supported | Including `RETURNING *`; on UPDATE ... FROM, `RETURNING *` is rejected (it would omit the FROM tables' columns) |
