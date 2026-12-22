@@ -689,11 +689,11 @@ fn render(expr: &Expr) -> String {
         Expr::SubqueryResult {
             lhs: Some(lhs),
             query_type: SubqueryType::In {
-                tests, all_rows, ..
+                tests, row_test, ..
             },
             ..
         } => {
-            let kind = if *all_rows { "all" } else { "in" };
+            let kind = if row_test.all_rows { "all" } else { "in" };
             let pair = |test: &ast::InSubqueryColumnTest, left: &Expr| {
                 format!(
                     "{} {} {} {}",
@@ -712,14 +712,15 @@ fn render(expr: &Expr) -> String {
             };
             match (tests.as_slice(), row_fields) {
                 // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`,
-                // or for `<> ALL` the OR of one `<>` per field.
+                // or the OR of one `<>` per field.
                 (_, Some(args)) => {
                     let pairs: String = tests
                         .iter()
                         .zip(args)
                         .map(|(test, left)| format!(" ({})", pair(test, left)))
                         .collect();
-                    format!("({kind}_sublink_row{pairs})")
+                    let boolop = if row_test.any_column { "or" } else { "and" };
+                    format!("({kind}_sublink_row {boolop}{pairs})")
                 }
                 ([test], _) => format!("({kind}_sublink {})", pair(test, lhs)),
                 _ => unreachable!("a left side that is not a row has one column test"),
@@ -1813,7 +1814,7 @@ fn in_subquery(left: Expr) -> Expr {
             affinity_str: Arc::new(String::new()),
             tests: Vec::new(),
             scan: false,
-            all_rows: false,
+            row_test: Default::default(),
         },
     }
 }

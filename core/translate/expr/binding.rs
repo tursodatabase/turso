@@ -4806,7 +4806,7 @@ fn bind_subquery(
                 // The typer writes the comparison when it types the node.
                 tests: Vec::new(),
                 scan: false,
-                all_rows: false,
+                row_test: Default::default(),
             }
         } else {
             SubqueryType::RowValue {
@@ -4822,7 +4822,7 @@ fn bind_subquery(
             affinity_str: Arc::default(),
             tests: Vec::new(),
             scan: false,
-            all_rows: false,
+            row_test: Default::default(),
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.

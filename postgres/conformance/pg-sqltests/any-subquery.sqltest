@@ -328,7 +328,7 @@ test any-of-an-array-from-a-subquery-reads-text-as-an-element {
 }
 @sqlstate 22P02
 expect error {
-    invalid input syntax for type integer: "{1,2}"
+    invalid input syntax for type integer
 }
 
 test any-of-a-subquery-with-a-cast-that-is-not-an-array {
@@ -336,7 +336,7 @@ test any-of-a-subquery-with-a-cast-that-is-not-an-array {
 }
 @sqlstate 42809
 expect error {
-    op ANY/ALL (array) requires array on right side
+    op ANY/ALL \(array\) requires array on right side
 }
 
 # Parentheses alone do not make the subquery one value.
@@ -352,7 +352,7 @@ test any-of-a-subquery-that-returns-an-array {
 }
 @sqlstate 42883
 expect error {
-    operator does not exist: integer = integer[]
+    operator does not exist: integer = integer\[\]
 }
 
 # A row compares each field with one column. `= ANY` is IN, and `<> ALL` is
@@ -381,14 +381,29 @@ expect @tursopg error {
     a comparison of a row with ANY or ALL of a subquery is not supported
 }
 
-@compat-gap "syntax:row-value"
 test row-with-equals-all-and-not-equals-any {
     SELECT (1, 2) = ALL (SELECT 1, 2), (1, 2) <> ANY (SELECT 1, 2);
 }
 expect {
     t|f
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a comparison of a row with ANY or ALL of a subquery is not supported
+
+# `= ALL` is true when each row is equal, and `<> ANY` is true when one row
+# is different. A row with a NULL is different when another column is.
+test rows-with-null-and-equals-all-and-not-equals-any {
+    SELECT x, y, (x, y) = ALL (SELECT 1, 2), (x, y) <> ANY (SELECT 1, 2),
+        (x, y) = ALL (SELECT 1, 2 UNION ALL SELECT 1, NULL),
+        (x, y) <> ANY (SELECT 1, 2 UNION ALL SELECT 1, NULL),
+        (x, y) = ALL (SELECT 1, 2 WHERE false), (x, y) <> ANY (SELECT 1, 2 WHERE false)
+    FROM (VALUES (1, 2), (1, 3), (3, 2), (1, NULL), (3, NULL), (NULL, 3), (NULL, NULL)) v(x, y)
+    ORDER BY x, y;
+}
+expect {
+    1|2|t|f|||t|f
+    1|3|f|t|f|t|t|f
+    1||||||t|f
+    3|2|f|t|f|t|t|f
+    3||f|t|f|t|t|f
+    |3|f|t|f|t|t|f
+    ||||||t|f
 }

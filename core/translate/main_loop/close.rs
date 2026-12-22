@@ -837,7 +837,7 @@ fn assign_new_subquery_output(
             affinity_str,
             tests,
             scan,
-            all_rows,
+            row_test,
             ..
         } => {
             let (index, destination_affinity, is_delete) = match plan
@@ -859,7 +859,7 @@ fn assign_new_subquery_output(
                     affinity_str: affinity_str.clone(),
                     tests: tests.clone(),
                     scan: *scan,
-                    all_rows: *all_rows,
+                    row_test: *row_test,
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,

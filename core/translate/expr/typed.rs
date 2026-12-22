@@ -1228,9 +1228,8 @@ pub(crate) fn with_case_test<T>(
 
 /// Emits a typed `lhs IN (subquery)`, or NOT IN, that calls the function of each test on the left
 /// side and each row in the ephemeral index `cursor_id`. The first row whose test is true decides
-/// the result, or with `all_rows` the first row whose test is false. Without such a row, a row
-/// whose test is NULL makes the result NULL. The test of a row is the AND of its column tests, or
-/// with `all_rows` the OR: `(a, b) <> ALL (SELECT x, y ..)` tests `a <> x OR b <> y`.
+/// the result, or with [ast::SubqueryRowTest::all_rows] the first row whose test is false. Without
+/// such a row, a row whose test is NULL makes the result NULL.
 /// Example: `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
 ///
 /// As in PostgreSQL's hashed subplan, the left side is computed once, before the first test, and
@@ -1247,11 +1246,15 @@ pub(super) fn emit_in_subquery_scan(
     resolver: &Resolver,
     lhs: &ast::Expr,
     not_in: bool,
-    (cursor_id, tests, all_rows): (CursorID, &[ast::InSubqueryColumnTest], bool),
+    (cursor_id, tests, row_test): (CursorID, &[ast::InSubqueryColumnTest], ast::SubqueryRowTest),
     target_register: usize,
 ) -> Result<usize> {
     let [row_result, test_result] = [program.alloc_register(), program.alloc_register()];
     let [next_row, decided, done] = std::array::from_fn(|_| program.allocate_label());
+    let ast::SubqueryRowTest {
+        any_column,
+        all_rows,
+    } = row_test;
     let (row_is_true, row_is_false) = if all_rows {
         (next_row, decided)
     } else {
@@ -1307,14 +1310,14 @@ pub(super) fn emit_in_subquery_scan(
         let result = if column == 0 { row_result } else { test_result };
         emit_call(program, call, args, result);
         // One true column makes an OR true, and one false column makes an AND false.
-        program.emit_insn(if all_rows {
+        program.emit_insn(if any_column {
             jump_if_true(result)
         } else {
             jump_if_false(result)
         });
         if column > 0 {
             let (lhs, rhs, dest) = (row_result, test_result, row_result);
-            program.emit_insn(if all_rows {
+            program.emit_insn(if any_column {
                 Insn::Or { lhs, rhs, dest }
             } else {
                 Insn::And { lhs, rhs, dest }
@@ -1322,7 +1325,7 @@ pub(super) fn emit_in_subquery_scan(
         }
     }
     // No column decided the row: an OR is now false or NULL, and an AND is true or NULL.
-    program.emit_insn(if all_rows {
+    program.emit_insn(if any_column {
         jump_if_false(row_result)
     } else {
         jump_if_true(row_result)

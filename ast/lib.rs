@@ -854,7 +854,7 @@ pub enum SubqueryType {
     /// IN subquery; result is stored in an ephemeral index.
     /// Example: `x <NOT> IN (SELECT ...)`
     /// A typed `x op ANY (subquery)` is an IN whose tests use `op`. `x op ALL (subquery)` is one
-    /// with `all_rows`.
+    /// with [SubqueryRowTest::all_rows].
     In {
         cursor_id: usize,
         /// Affinity string used by the IN operator probe and ephemeral materialization.
@@ -867,10 +867,21 @@ pub enum SubqueryType {
         /// a search of the ephemeral index cannot run the operator. No other index is searched
         /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
         scan: bool,
-        /// The comparison is `x op ALL (subquery)`: the test of each row must be true, so a row
-        /// whose test is false decides the result, not a row whose test is true.
-        all_rows: bool,
+        row_test: SubqueryRowTest,
     },
+}
+
+/// How the column tests of a typed [SubqueryType::In] give its result.
+/// The default is that of IN and NOT IN: a row whose column tests are all true decides the result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubqueryRowTest {
+    /// The test of a row is the OR of its column tests, not the AND.
+    /// Example: `(a, b) <> ANY (SELECT x, y ..)` tests `a <> x OR b <> y`.
+    pub any_column: bool,
+    /// The comparison is `x op ALL (subquery)`: the test of each row must be true, so a row whose
+    /// test is false decides the result, not a row whose test is true.
+    pub all_rows: bool,
 }
 
 impl Expr {
