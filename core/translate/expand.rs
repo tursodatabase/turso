@@ -3035,7 +3035,7 @@ fn using_column_problem(
 }
 
 /// The names of the columns that `*` gives for `tables`, in a dialect where USING makes a new
-/// column.
+/// column. [using_column_problem] only counts equal names, so their order has no meaning.
 fn names_of_star(tables: &[JoinedTable], resolver: &Resolver) -> Vec<ast::Name> {
     let mut names = Vec::new();
     for (table_index, joined) in tables.iter().enumerate() {
