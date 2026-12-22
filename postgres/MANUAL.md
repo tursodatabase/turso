@@ -294,6 +294,12 @@ SQLSTATE `0A000`:
 - A function in the schema `pg_catalog` or `information_schema`.
 - A call of a function in a generated column, or in the `CHECK` or `DEFAULT`
   of a domain.
+- `CREATE OR REPLACE FUNCTION` of a function that an index uses, in an
+  index expression or in the `WHERE` of a partial index, directly or
+  through the body of another function. PostgreSQL keeps the keys that the
+  index has for the rows. tursopg computes the key of a row again with the
+  new body when it deletes the row, and does not find the old key. A new
+  function, and a function that no index uses, can get a new body.
 - `RETURNS SETOF`, `RETURNS TABLE`, `RETURNS void`, and `OUT`, `INOUT` and
   `VARIADIC` parameters, and defaults for parameters.
 - Parameters and results written with `%TYPE`.

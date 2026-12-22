@@ -428,7 +428,63 @@ def function_cases():
     # PostgreSQL keeps the predicate of an index with the body of an
     # immutable SQL function in it, so a new body changes the predicate only
     # in a new session. Its documentation says that the result is undefined.
-    return [case for case in cases if case.name != "replace-function-used-by-partial-index-then-insert"]
+    cases = [case for case in cases if case.name != "replace-function-used-by-partial-index-then-insert"]
+    return cases + replace_with_rows_cases()
+
+
+def replace_with_rows_cases():
+    """A new body of a function when the table already has rows.
+
+    PostgreSQL keeps the index entries of the rows, and a DELETE does not
+    compute their keys again. The last case shows that a function that no
+    index uses can still get a new body.
+    """
+    rows = "INSERT INTO t VALUES (1, 10), (2, 20)"
+    label = "syntax:create-function"
+    return [
+        Case(
+            "replace-function-used-by-index-expression-with-rows",
+            [FUNCTION_SETUP, "CREATE TABLE t (a int, b int)", "CREATE INDEX ti ON t ((f(a)))", rows, REPLACEMENT]
+            + ["DELETE FROM t", "SELECT count(*) FROM t"],
+            label,
+        ),
+        Case(
+            "replace-function-used-by-partial-index-with-rows",
+            [FUNCTION_SETUP, "CREATE TABLE t (a int, b int)", "CREATE UNIQUE INDEX ti ON t (b) WHERE f(a) > 0"]
+            + [rows, REPLACEMENT, "DELETE FROM t", "INSERT INTO t VALUES (5, 10)", "SELECT * FROM t"],
+            label,
+        ),
+        Case(
+            "replace-function-used-by-function-used-by-index-with-rows",
+            [
+                "CREATE SCHEMA s",
+                "CREATE FUNCTION s.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'",
+                "CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT s.f(x) * 10'",
+                "CREATE TABLE t (a int, b int)",
+                "CREATE INDEX ti ON t ((g(a)))",
+                rows,
+                "CREATE OR REPLACE FUNCTION s.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x - 1'",
+                "DELETE FROM t",
+                "SELECT count(*) FROM t",
+            ],
+            label,
+        ),
+        Case(
+            "replace-function-not-used-by-index-with-rows",
+            [
+                FUNCTION_SETUP,
+                "CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT f(x) * 10'",
+                "CREATE TABLE t (a int CHECK (f(a) > 0), b int)",
+                "CREATE INDEX ti ON t (b)",
+                rows,
+                REPLACEMENT,
+                "DELETE FROM t WHERE a = 1",
+                "INSERT INTO t VALUES (5, 10)",
+                "SELECT a, b, g(a) FROM t ORDER BY a",
+            ],
+            label,
+        ),
+    ]
 
 
 # Area: a sequence that a stored expression uses.

@@ -369,6 +369,7 @@ expect @tursopg error {
     DROP FUNCTION \.\.\. CASCADE when an object depends on the function \(index ti depends on function f\(integer\)\) is not supported
 }
 
+@compat-gap "syntax:create-function"
 test replace-function-used-by-index-expression {
     CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
     CREATE TABLE t (a int, b int);
@@ -381,6 +382,10 @@ test replace-function-used-by-index-expression {
 expect {
     CREATE INDEX ti ON public.t USING btree (f(a))
     1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE OR REPLACE FUNCTION of a function that an index uses \(index ti depends on function f\(integer\)\) is not supported
 }
 
 @compat-gap "syntax:alter-function"
@@ -446,6 +451,7 @@ expect @tursopg error {
     DROP FUNCTION \.\.\. CASCADE when an object depends on the function \(index ti depends on function f\(integer\)\) is not supported
 }
 
+@compat-gap "syntax:create-function"
 test replace-function-used-by-partial-index {
     CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
     CREATE TABLE t (a int, b int);
@@ -455,6 +461,10 @@ test replace-function-used-by-partial-index {
 }
 expect {
     CREATE UNIQUE INDEX ti ON public.t USING btree (b) WHERE (f(a) > 0)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE OR REPLACE FUNCTION of a function that an index uses \(index ti depends on function f\(integer\)\) is not supported
 }
 
 @compat-gap "syntax:alter-function"
@@ -803,4 +813,77 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     function f is not supported in a CHECK constraint
+}
+
+@compat-gap "syntax:create-function"
+test replace-function-used-by-index-expression-with-rows {
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX ti ON t ((f(a)));
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x - 1';
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE OR REPLACE FUNCTION of a function that an index uses \(index ti depends on function f\(integer\)\) is not supported
+}
+
+@compat-gap "syntax:create-function"
+test replace-function-used-by-partial-index-with-rows {
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+    CREATE TABLE t (a int, b int);
+    CREATE UNIQUE INDEX ti ON t (b) WHERE f(a) > 0;
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x - 1';
+    DELETE FROM t;
+    INSERT INTO t VALUES (5, 10);
+    SELECT * FROM t;
+}
+expect {
+    5|10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE OR REPLACE FUNCTION of a function that an index uses \(index ti depends on function f\(integer\)\) is not supported
+}
+
+@compat-gap "syntax:create-function"
+test replace-function-used-by-function-used-by-index-with-rows {
+    CREATE SCHEMA s;
+    CREATE FUNCTION s.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+    CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT s.f(x) * 10';
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX ti ON t ((g(a)));
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE OR REPLACE FUNCTION s.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x - 1';
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE OR REPLACE FUNCTION of a function that an index uses \(index ti depends on function g\(integer\)\) is not supported
+}
+
+test replace-function-not-used-by-index-with-rows {
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+    CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT f(x) * 10';
+    CREATE TABLE t (a int CHECK (f(a) > 0), b int);
+    CREATE INDEX ti ON t (b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x - 1';
+    DELETE FROM t WHERE a = 1;
+    INSERT INTO t VALUES (5, 10);
+    SELECT a, b, g(a) FROM t ORDER BY a;
+}
+expect {
+    2|20|10
+    5|10|40
 }

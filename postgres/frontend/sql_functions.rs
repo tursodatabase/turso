@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::typing::{Oid, TyperState};
 use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
-use turso_core::schema::Schema;
+use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::{walk_expr_mut, Connection, LimboError, WalkControl, MAIN_DB_ID};
 use turso_pg_catalog::errcodes::{
@@ -180,6 +180,9 @@ pub(crate) fn create_statement(
     let has_polymorphic_argument =
         typer.check_sql_function_types(definition.return_type, &definition.argument_types)?;
     check_body_does_not_call_itself(&definition.body, &schema_name, &stmt.name, argument_count)?;
+    if let Some(existing) = existing {
+        refuse_replace_of_function_that_an_index_uses(conn, &schema, existing)?;
+    }
     let types = (!has_polymorphic_argument).then(|| ast::FunctionTypes {
         parameters: definition
             .argument_types
@@ -209,8 +212,88 @@ fn check_body_does_not_call_itself(
     name: &str,
     argument_count: usize,
 ) -> turso_core::Result<()> {
+    if body_calls(body, schema, name, argument_count)? {
+        return Err(not_supported(format!(
+            "a call of the SQL function {name} that calls itself"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails when an index uses `replaced`, in a key expression or in the WHERE
+/// of a partial index, directly or through the body of another SQL function.
+// FIXME(pg-index-keys): PostgreSQL keeps the keys that an index stores, and does not compute a
+// key again to delete an index entry, so a new body of the function changes only the keys of
+// new rows. We compute the key again with the new body when we delete or update a row, so we
+// do not find the old entry: a DELETE leaves it in the index, or fails because the database is
+// corrupt. An index that keeps the definition of the function that it was built with, or a
+// rebuild of each such index when the function changes, replaces this refusal.
+fn refuse_replace_of_function_that_an_index_uses(
+    conn: &Connection,
+    schema: &Schema,
+    replaced: &SqlFunction,
+) -> turso_core::Result<()> {
+    let state = schema_state::schema_state(schema)
+        .expect("a schema with user functions has a schema state");
+    // The functions whose result the new body can change: `replaced`, and each SQL function
+    // whose body calls one of them. A body calls a function by name, and pg_depend has no
+    // row for such a call.
+    let mut changed: Vec<&SqlFunction> = vec![replaced];
+    let mut found_more = true;
+    while found_more {
+        found_more = false;
+        for function in state.functions.iter() {
+            if changed.iter().any(|known| known.oid == function.oid) {
+                continue;
+            }
+            let mut calls_changed = false;
+            for known in &changed {
+                calls_changed |= body_calls(
+                    function.definition.body(),
+                    known.schema_name(schema)?,
+                    &known.name,
+                    known.argument_count,
+                )?;
+            }
+            if calls_changed {
+                changed.push(function);
+                found_more = true;
+            }
+        }
+    }
+    let targets: Vec<Address> = changed
+        .iter()
+        .map(|function| Address::whole(i64::from(PgProc::OID), function.oid))
+        .collect();
+    // An index has a row in pg_depend for each function that its expressions call.
+    let dependents = state.depends.dependents(&targets);
+    for (object, referenced) in &dependents.normal {
+        let is_index = object.catalog_oid == depends::PG_CLASS_OID
+            && state
+                .classes
+                .get_by_oid(object.oid)
+                .is_some_and(|class| class.relkind == RelationKind::Index);
+        if is_index && targets.contains(referenced) {
+            return Err(not_supported(format!(
+                "CREATE OR REPLACE FUNCTION of a function that an index uses ({} depends on {})",
+                depends::object_description(conn, state, *object)?,
+                depends::object_description(conn, state, *referenced)?
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `body` calls the function `name` of schema `schema` that has
+/// `argument_count` parameters. A call without a schema name counts too.
+fn body_calls(
+    body: &ast::Expr,
+    schema: &str,
+    name: &str,
+    argument_count: usize,
+) -> turso_core::Result<bool> {
     let qualified = format!("{schema}.{name}");
-    let mut calls_itself = false;
+    let mut calls = false;
     turso_core::walk_expr(body, &mut |expr| {
         if let ast::Expr::FunctionCall {
             name: called, args, ..
@@ -218,17 +301,12 @@ fn check_body_does_not_call_itself(
         {
             let called = called.as_str();
             if (called == name || called == qualified) && args.len() == argument_count {
-                calls_itself = true;
+                calls = true;
             }
         }
         Ok(WalkControl::Continue)
     })?;
-    if calls_itself {
-        return Err(not_supported(format!(
-            "a call of the SQL function {name} that calls itself"
-        )));
-    }
-    Ok(())
+    Ok(calls)
 }
 
 /// What the CREATE FUNCTION statement with the text `sql` defines.
