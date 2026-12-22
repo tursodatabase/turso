@@ -499,6 +499,10 @@ pub struct AlterColumn<'a> {
     pub old_name: &'a str,
     pub written_old_name: &'a str,
     pub definition: &'a ast::ColumnDefinition,
+    /// The table with its new stored text, when the dialect wrote the
+    /// text. None when the engine writes it.
+    pub dialect_table: Option<&'a BTreeTable>,
+    pub statement: &'a str,
 }
 
 /// A table that gets a new last column. `table` is the table with it.

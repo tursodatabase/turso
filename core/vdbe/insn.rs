@@ -384,6 +384,9 @@ pub struct AlterColumnData {
     pub(crate) rewritten_triggers: Vec<(NamespaceRef, String, String)>,
     pub(crate) renamed_index_methods:
         Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
+    /// The new stored text of the table, when the dialect wrote it
+    /// ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for IntegrityCk instruction (boxed to keep Insn small).

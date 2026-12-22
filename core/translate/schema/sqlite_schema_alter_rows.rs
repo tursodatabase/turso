@@ -188,6 +188,16 @@ pub(super) fn emit_alter_column_rows(
     ctx: &CmdContext<'_>,
     column: &AlterColumn<'_>,
 ) -> Result<()> {
+    if let Some(table) = column.dialect_table {
+        return emit_update_of_table_sql(
+            program,
+            ctx,
+            column.namespace,
+            column.table,
+            table,
+            column.statement,
+        );
+    }
     let namespace = NamespaceRef {
         database_id: ctx.database_id,
         id: column.namespace,

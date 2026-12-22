@@ -1374,18 +1374,15 @@ pub(super) fn translate_alter_table(
         body @ (ast::AlterTableBody::AlterColumn { .. }
         | ast::AlterTableBody::RenameColumn { .. }) => {
             let from;
-            let definition;
+            let mut definition;
             let col_name;
             let rename;
 
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
-                    if btree.dialect_sql.is_some() {
-                        return Err(LimboError::NotSupported(
-                            "ALTER COLUMN of a table that the dialect stores in its own syntax"
-                                .to_string(),
-                        ));
-                    }
+                    // The stored text gets the schema of each function that the DEFAULT or a
+                    // CHECK of the column calls.
+                    resolver.typing.keep_written_calls();
                     from = old;
                     definition = new;
                     col_name = definition.col_name.clone();
@@ -1801,6 +1798,30 @@ pub(super) fn translate_alter_table(
                     sql: sql.clone(),
                 })
                 .collect();
+            // The dialect changes the column in the text that it stores. The definition takes
+            // the DEFAULT as a load of the new text reads it, so the schema has the same
+            // expression now and after a reopen.
+            let statement = statement_with_call_schemas(input, resolver)?;
+            let stored_change = TableChange::Alter {
+                statement: &statement,
+                names: stored_names,
+            };
+            let dialect_table = match rename {
+                true => None,
+                false => {
+                    rewrite_stored_sql(&mut btree.clone(), resolver, database_id, &stored_change)?
+                }
+            };
+            if let Some(read) = &dialect_table {
+                for constraint in &mut definition.constraints {
+                    if let ast::ColumnConstraint::Default(expr) = &mut constraint.constraint {
+                        *expr = read.columns()[column_index]
+                            .default
+                            .clone()
+                            .expect("the new stored text has the DEFAULT of the definition");
+                    }
+                }
+            }
             let cmd_context = CmdContext::new(connection, resolver, database_id);
             let normalized_table_name =
                 normalize_ident(resolver.schema().ident_rules(), table_name);
@@ -1824,6 +1845,8 @@ pub(super) fn translate_alter_table(
                     old_name: old_column_name,
                     written_old_name: from,
                     definition: &definition,
+                    dialect_table: dialect_table.as_ref(),
+                    statement: input,
                 })
             };
             resolver
@@ -1843,6 +1866,7 @@ pub(super) fn translate_alter_table(
 
             if let Some(altered_table) = altered_table {
                 let altered_table = Arc::new(altered_table);
+                program.flags.set_checks_existing_rows(true);
                 emit_column_constraints_validation(
                     program,
                     &altered_table,
@@ -1851,7 +1875,7 @@ pub(super) fn translate_alter_table(
                     resolver,
                     connection,
                     namespace,
-                    false,
+                    true,
                 )?;
                 if rewrites_physical_layout {
                     let original_columns = original_btree.columns();
@@ -1921,6 +1945,7 @@ pub(super) fn translate_alter_table(
                     rename,
                     rewritten_triggers: triggers_to_rewrite,
                     renamed_index_methods,
+                    dialect_sql: dialect_table.and_then(|table| table.dialect_sql),
                 }),
             });
         }

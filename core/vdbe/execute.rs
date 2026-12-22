@@ -17063,6 +17063,7 @@ pub(super) fn op_alter_column(
         rename,
         rewritten_triggers,
         renamed_index_methods,
+        dialect_sql,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -17216,10 +17217,12 @@ pub(super) fn op_alter_column(
                             .clone_from(&new_name);
                     }
                     Some(new_column) => {
-                        turso_assert!(
-                            btree.dialect_sql.is_none(),
-                            "ALTER COLUMN is refused for a table whose text the dialect wrote"
+                        crate::turso_assert_eq!(
+                            btree.dialect_sql.is_some(),
+                            dialect_sql.is_some(),
+                            "ALTER COLUMN gives new text to the table whose text the dialect wrote"
                         );
+                        btree.dialect_sql.clone_from(dialect_sql);
                         btree.columns_mut()[*column_index] = new_column.clone();
                     }
                 }

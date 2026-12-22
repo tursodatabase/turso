@@ -466,7 +466,17 @@ test alter-column-to-generated-notnull-violation {
     ALTER TABLE t ALTER COLUMN b TO c AS (a * 3) NOT NULL;
 }
 expect error {
-    NOT NULL constraint failed
+    NOT NULL constraint failed: t\.c
+}
+
+# A NULL of an existing row fails with the name of the column.
+test alter-column-to-notnull-violation {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES(NULL, 2);
+    ALTER TABLE t ALTER COLUMN a TO a NOT NULL;
+}
+expect error {
+    NOT NULL constraint failed: t\.a
 }
 
 # ALTER COLUMN to generated with NOT NULL should succeed when all rows satisfy it
