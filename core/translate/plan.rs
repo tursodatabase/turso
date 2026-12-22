@@ -1363,6 +1363,38 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// The query `SELECT result_columns FROM table_references`, which joins the
+    /// tables in the order of the FROM clause.
+    pub(super) fn of_tables(
+        table_references: TableReferences,
+        result_columns: Vec<ResultSetColumn>,
+        query_destination: QueryDestination,
+    ) -> Self {
+        Self {
+            join_order: default_join_order(&table_references),
+            table_references,
+            result_columns,
+            where_clause: vec![],
+            group_by: None,
+            order_by: vec![],
+            aggregates: vec![],
+            limit: None,
+            offset: None,
+            contains_constant_false_condition: false,
+            query_destination,
+            distinctness: Distinctness::NonDistinct,
+            values: vec![],
+            window: None,
+            non_from_clause_subqueries: vec![],
+            input_cardinality_hint: None,
+            estimated_output_rows: None,
+            estimated_cost: None,
+            simple_aggregate: None,
+            codegen_error: None,
+            bound_clauses: None,
+        }
+    }
+
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.
@@ -1414,6 +1446,23 @@ impl SelectPlan {
             .iter()
             .any(|subquery| subquery.reads_table(namespace, table_name))
     }
+}
+
+/// The join order of the tables in the order of the FROM clause.
+pub(super) fn default_join_order(table_references: &TableReferences) -> JoinOrder {
+    table_references
+        .joined_tables()
+        .iter()
+        .enumerate()
+        .map(|(i, t)| JoinOrderMember {
+            table_id: t.internal_id,
+            original_idx: i,
+            is_outer: t
+                .join_info
+                .as_ref()
+                .is_some_and(|join_info| join_info.is_outer()),
+        })
+        .collect()
 }
 
 /// Why an UPDATE/DELETE must gather target rowids first, then apply writes.
