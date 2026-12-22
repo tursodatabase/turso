@@ -352,13 +352,13 @@ SELECT DISTINCT ON (department) department, name FROM employees ORDER BY name;
 
 A DISTINCT ON expression follows the rules of an ORDER BY term: an integer is a position in the select list, and a name refers to an output column before a table column. The expressions do not have to appear in the select list. NULL values form one group.
 
-DISTINCT ON is applied after WHERE, GROUP BY, HAVING and window functions, and before LIMIT and OFFSET. When an index already provides the ORDER BY order, the rows are not sorted again.
+DISTINCT ON is applied after WHERE, GROUP BY, HAVING and window functions, and before LIMIT and OFFSET. In a query with GROUP BY, a column outside the GROUP BY expressions has the same value in DISTINCT ON as in the select list. When an index already provides the ORDER BY order, the rows are not sorted again.
 
 These forms are not supported:
 
 - DISTINCT ON in a materialized view.
 - A function whose value changes from call to call, such as `random()`, in the select list.
-- In a query with GROUP BY or aggregates, a DISTINCT ON expression that reads a column outside the GROUP BY expressions and outside an aggregate.
+- In a query with an aggregate and no GROUP BY, a DISTINCT ON expression that reads a column outside an aggregate.
 - An aggregate in a DISTINCT ON expression when the query has no GROUP BY and no other aggregate.
 - A DISTINCT ON expression computed on an aggregate, such as `1 / sum(x)`, when the query has no GROUP BY.
 

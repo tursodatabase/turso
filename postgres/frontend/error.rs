@@ -808,10 +808,6 @@ mod tests {
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
             (
-                "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
                 "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported",
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
