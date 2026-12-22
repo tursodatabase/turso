@@ -8,9 +8,8 @@ use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, Dialect,
-    DialectChecks, DialectFacts, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
-    ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog, Visibility,
-    SQLITE_FACTS,
+    DialectChecks, DialectFacts, DialectTyper, ExistsQuery, Refusal, ResultAliases,
+    ScalarFuncContext, SqliteCatalog, Visibility, SQLITE_FACTS,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -46,9 +45,6 @@ impl Dialect for DialectThatCannotParse {
         // A trigger comes from SQL, which this dialect cannot parse.
         Err(asked_to_parse(&trigger.sql))
     }
-    fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
-        super::UnchangedChildKeyCheck::Always
-    }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
@@ -60,10 +56,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn facts(&self) -> &DialectFacts {
         &SQLITE_FACTS
-    }
-
-    fn enforces_foreign_keys_by_default(&self) -> bool {
-        false
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -338,18 +330,6 @@ impl Dialect for DialectThatCannotParse {
         &[]
     }
 
-    fn foreign_key_order(&self) -> ForeignKeyOrder {
-        ForeignKeyOrder::NewestFirst
-    }
-
-    fn checks_restrict_before_actions(&self) -> bool {
-        false
-    }
-
-    fn table_removal_runs_foreign_key_actions(&self) -> bool {
-        true
-    }
-
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
         false
     }
@@ -388,10 +368,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn converts_values_before_not_null(&self) -> bool {
         false
-    }
-
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
-        ForeignKeyColumnCountCheck::WhenParsed
     }
 }
 

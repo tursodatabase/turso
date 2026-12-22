@@ -1329,7 +1329,7 @@ impl DeferredExecution {
     /// does not stop the removal, even in a cycle: the checks that refuse a
     /// removal skip the objects of the connection's removal scope, and DROP
     /// TABLE and TRUNCATE run no foreign key actions
-    /// (`table_removal_runs_foreign_key_actions`). A dependent object
+    /// (`foreign_keys.table_removal_runs_actions`). A dependent object
     /// outside `scope` still stops the statement, and the savepoint around
     /// the statements undoes the ones that ran before the refusal.
     fn run_in_removal_scope(

@@ -17,9 +17,8 @@ use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
-        ClauseKind, DialectFacts, DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, ResultAliases, ScalarFuncContext, StoredNames, StoredRewrite, TableChange,
-        Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectFacts, DialectTyper, ExistsQuery, ResultAliases, ScalarFuncContext,
+        StoredNames, StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{BTreeTable, ForeignKey, Index, IndexColumn, Schema, Table, UniqueSet},
@@ -580,47 +579,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
-    // the order of their names. The trigger that a foreign key has on its
-    // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
-    // the trigger. PostgreSQL compares the names as text, so the keys apply
-    // in the order in which they were created only while the OIDs have the
-    // same number of digits. Turso has no such triggers. It orders the keys
-    // by the place of the child table in the schema rows, and then by the
-    // place of the key in the table. A pg_trigger row for each foreign key
-    // would replace this.
-    fn foreign_key_order(&self) -> ForeignKeyOrder {
-        ForeignKeyOrder::OldestFirst
-    }
-
-    // FIXME(pg-triggers): PostgreSQL puts the triggers of the keys that
-    // reference a deleted or updated row in a queue, and the triggers that an
-    // action fires go to the end of that queue. So `ON DELETE RESTRICT` and
-    // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
-    // not the changes that those actions cascade to. Turso runs an action
-    // together with all that it causes. RESTRICT at its turn would then pass
-    // where PostgreSQL fails, so the check comes first. It fails where
-    // PostgreSQL passes when the action of an older key changes the same
-    // child row first: PostgreSQL 18.6 updates the child row of
-    // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
-    // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
-    // trigger events for each statement would replace this.
-    fn checks_restrict_before_actions(&self) -> bool {
-        true
-    }
-
-    fn table_removal_runs_foreign_key_actions(&self) -> bool {
-        false
-    }
-
-    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
-        turso_core::dialect::UnchangedChildKeyCheck::RowsOfThisTransaction
-    }
-
-    fn enforces_foreign_keys_by_default(&self) -> bool {
-        true
-    }
-
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }
@@ -749,10 +707,6 @@ impl Dialect for PostgresDialect {
     // quoted name, as PostgreSQL does, makes this order the same.
     fn fires_triggers_in_name_order(&self) -> bool {
         true
-    }
-
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
-        ForeignKeyColumnCountCheck::AfterTargetLookup
     }
 
     fn converts_values_before_not_null(&self) -> bool {

@@ -2810,6 +2810,7 @@ mod typing {
                     nan_is_a_value: true,
                     ..SQLITE_FACTS.values
                 },
+                ..SQLITE_FACTS
             };
             &FACTS
         }

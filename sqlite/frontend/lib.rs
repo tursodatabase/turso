@@ -12,8 +12,8 @@ use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, DialectFacts,
-    DialectTyper, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases,
-    ScalarFuncContext, SqliteCatalog, Visibility, SQLITE_FACTS,
+    DialectTyper, ExistsQuery, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog,
+    Visibility, SQLITE_FACTS,
 };
 use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
@@ -59,9 +59,6 @@ impl Dialect for SqliteDialect {
         }
         Ok(())
     }
-    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
-        turso_core::dialect::UnchangedChildKeyCheck::Always
-    }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
@@ -73,10 +70,6 @@ impl Dialect for SqliteDialect {
 
     fn facts(&self) -> &DialectFacts {
         &SQLITE_FACTS
-    }
-
-    fn enforces_foreign_keys_by_default(&self) -> bool {
-        false
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -354,18 +347,6 @@ impl Dialect for SqliteDialect {
         &[]
     }
 
-    fn foreign_key_order(&self) -> ForeignKeyOrder {
-        ForeignKeyOrder::NewestFirst
-    }
-
-    fn checks_restrict_before_actions(&self) -> bool {
-        false
-    }
-
-    fn table_removal_runs_foreign_key_actions(&self) -> bool {
-        true
-    }
-
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
         false
     }
@@ -404,10 +385,6 @@ impl Dialect for SqliteDialect {
 
     fn converts_values_before_not_null(&self) -> bool {
         false
-    }
-
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
-        ForeignKeyColumnCountCheck::WhenParsed
     }
 }
 

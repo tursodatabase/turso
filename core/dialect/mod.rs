@@ -42,7 +42,7 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
-pub use facts::{DialectFacts, NameFacts, QueryFacts, ValueFacts, SQLITE_FACTS};
+pub use facts::{DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, ValueFacts, SQLITE_FACTS};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
@@ -205,7 +205,7 @@ impl dyn Dialect {
         Ok(crate::schema::builtin::schema_builder(self.ident_rules())?
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
-            .foreign_key_order(self.foreign_key_order())
+            .foreign_key_order(self.facts().foreign_keys.order)
             .build())
     }
 }
@@ -467,7 +467,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite records no dependencies: it drops the relation, a view that
     /// reads it fails when it is read, and its foreign keys are handled as
     /// for a `DELETE` of every row
-    /// ([Dialect::table_removal_runs_foreign_key_actions]).
+    /// ([ForeignKeyFacts::table_removal_runs_actions]).
     fn relation_dependents(
         &self,
         schema: &Schema,
@@ -614,58 +614,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL has the schema public. SQLite has no namespaces.
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)];
 
-    /// The order in which the foreign keys that reference a row apply to it
-    /// when a statement deletes the row or changes its key. The order decides
-    /// the result when one key has `RESTRICT` and the action of another key
-    /// removes the reference.
-    ///
-    /// SQLite puts each key that it reads from the schema at the front of
-    /// the list of the keys of the parent table, so the newest key comes
-    /// first. PostgreSQL fires the triggers of the keys in the order in which
-    /// the keys were created.
-    fn foreign_key_order(&self) -> ForeignKeyOrder;
-
-    /// Whether a new connection checks foreign keys. The connection can
-    /// change it later with [crate::Connection::set_foreign_keys_enabled].
-    ///
-    /// PostgreSQL always checks foreign keys. SQLite checks them only after
-    /// `PRAGMA foreign_keys = ON`.
-    fn enforces_foreign_keys_by_default(&self) -> bool;
-
-    /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
-    /// before the row is deleted or updated and before the action of any
-    /// other key runs, when a child row references the old key.
-    ///
-    /// In SQLite, RESTRICT is one step in [Dialect::foreign_key_order]. It
-    /// runs after the row is deleted or updated, and fails only if a child
-    /// row still references the old key at its turn.
-    fn checks_restrict_before_actions(&self) -> bool;
-
-    /// Whether `DROP TABLE` and `TRUNCATE` run the foreign key actions on the
-    /// rows that they remove, as a `DELETE` does: `CASCADE`, `SET NULL` and
-    /// `SET DEFAULT` change the child rows, and `RESTRICT` and `NO ACTION`
-    /// fail when a child row references a removed row.
-    ///
-    /// SQLite runs them: when foreign keys are on and a key references the
-    /// table, or the table has a deferred key, `DROP TABLE` first deletes
-    /// every row of the table (`sqlite3FkDropTable`). PostgreSQL runs none.
-    /// A dialect can return false only if [Dialect::relation_dependents]
-    /// lists the foreign keys of other tables that reference the table, so
-    /// that DROP TABLE refuses them, and [DialectChecks::check_truncate]
-    /// refuses them for TRUNCATE, unless the statement removes their tables.
-    /// Then the statement, with the other statements of the same removal,
-    /// removes every row that references a removed row, so no immediate
-    /// violation remains. The removal does not count rows for deferred keys:
-    /// with [crate::Connection::set_defer_foreign_keys] on, a violation that
-    /// the transaction counted for a removed row stays counted, and COMMIT
-    /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
-    /// the table has pending trigger events.
-    fn table_removal_runs_foreign_key_actions(&self) -> bool;
-
-    /// Which UPDATE checks a child key that it assigns without changing it
-    /// (see [UnchangedChildKeyCheck]).
-    fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
-
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
     ///
@@ -764,10 +712,6 @@ pub trait Dialect: Send + Sync + 'static {
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;
-
-    /// When CREATE TABLE refuses a foreign key that has a different number
-    /// of columns than the column list after `REFERENCES`.
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck;
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result

@@ -1,7 +1,9 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
 use turso_core::dialect::{
-    CompoundOrderByTerms, DialectFacts, LimitOffsetEvaluation, NameFacts, QueryFacts, ValueFacts,
+    CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
+    ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, UnchangedChildKeyCheck,
+    ValueFacts,
 };
 
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
@@ -24,5 +26,34 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     values: ValueFacts {
         nan_is_a_value: true,
         evaluates_failing_constants_when_reached: false,
+    },
+    foreign_keys: ForeignKeyFacts {
+        enforced_by_default: true,
+        column_count_check: ForeignKeyColumnCountCheck::AfterTargetLookup,
+        // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
+        // the order of their names. The trigger that a foreign key has on its
+        // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
+        // the trigger. PostgreSQL compares the names as text, so the keys apply
+        // in the order in which they were created only while the OIDs have the
+        // same number of digits. Turso has no such triggers. It orders the keys
+        // by the place of the child table in the schema rows, and then by the
+        // place of the key in the table. A pg_trigger row for each foreign key
+        // would replace this.
+        order: ForeignKeyOrder::OldestFirst,
+        // FIXME(pg-triggers): PostgreSQL puts the triggers of the keys that
+        // reference a deleted or updated row in a queue, and the triggers that an
+        // action fires go to the end of that queue. So `ON DELETE RESTRICT` and
+        // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
+        // not the changes that those actions cascade to. Turso runs an action
+        // together with all that it causes. RESTRICT at its turn would then pass
+        // where PostgreSQL fails, so the check comes first. It fails where
+        // PostgreSQL passes when the action of an older key changes the same
+        // child row first: PostgreSQL 18.6 updates the child row of
+        // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
+        // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
+        // trigger events for each statement would replace this.
+        checks_restrict_before_actions: true,
+        table_removal_runs_actions: false,
+        unchanged_child_key_check: UnchangedChildKeyCheck::RowsOfThisTransaction,
     },
 };

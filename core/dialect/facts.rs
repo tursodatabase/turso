@@ -1,6 +1,9 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
-use super::{CompoundOrderByTerms, LimitOffsetEvaluation};
+use super::{
+    CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, LimitOffsetEvaluation,
+    UnchangedChildKeyCheck,
+};
 use crate::translate::planner::ROWID_STRS;
 
 /// The constant answers of a dialect: where SQLite and PostgreSQL differ, and which way
@@ -14,6 +17,7 @@ pub struct DialectFacts {
     pub names: NameFacts,
     pub queries: QueryFacts,
     pub values: ValueFacts,
+    pub foreign_keys: ForeignKeyFacts,
 }
 
 /// How the names in a statement find what they name.
@@ -91,6 +95,47 @@ pub struct ValueFacts {
     pub evaluates_failing_constants_when_reached: bool,
 }
 
+/// When foreign keys are checked, and in which order they apply.
+#[derive(Debug, Clone, Copy)]
+pub struct ForeignKeyFacts {
+    /// Whether a new connection checks foreign keys. [crate::Connection::set_foreign_keys_enabled]
+    /// changes it later. PostgreSQL always checks them. SQLite checks them only after
+    /// `PRAGMA foreign_keys = ON`.
+    pub enforced_by_default: bool,
+
+    /// When CREATE TABLE refuses a foreign key that has a different number of columns than the
+    /// column list after REFERENCES. Example: for `FOREIGN KEY (x) REFERENCES missing (a, b)`,
+    /// SQLite reports the number of columns. PostgreSQL reports that `missing` does not exist.
+    pub column_count_check: ForeignKeyColumnCountCheck,
+
+    /// The order in which the foreign keys that reference a row apply to it when the row is
+    /// deleted or its key changes. Example: a child row references the row through an older key
+    /// with RESTRICT and a newer key with CASCADE. In SQLite the newer key applies first, so
+    /// the DELETE removes the child row and works.
+    pub order: ForeignKeyOrder,
+
+    /// Whether RESTRICT fails a statement before the row changes and before the action of any
+    /// other key runs. If not, RESTRICT is one step in [Self::order], and fails only if a child
+    /// row still references the old key at its turn. In the example of [Self::order], the DELETE
+    /// fails in PostgreSQL.
+    pub checks_restrict_before_actions: bool,
+
+    /// Whether DROP TABLE and TRUNCATE run the foreign key actions on the rows that they remove,
+    /// as DELETE does. Example: with a key that has ON DELETE CASCADE, `DROP TABLE parent`
+    /// deletes the child rows in SQLite. PostgreSQL refuses the statement.
+    ///
+    /// A dialect can say false only if [crate::dialect::Dialect::relation_dependents] lists the
+    /// foreign keys of other tables that reference the table, and
+    /// [crate::dialect::DialectChecks::check_truncate] refuses them. Then no immediate violation
+    /// can remain. The removal does not count rows for deferred keys: a violation that the
+    /// transaction counted for a removed row stays counted, and COMMIT fails.
+    pub table_removal_runs_actions: bool,
+
+    /// Which UPDATE checks a child key that it assigns without changing it. Example:
+    /// `UPDATE child SET x = x` fails in SQLite when the parent row of `x` is missing.
+    pub unchanged_child_key_check: UnchangedChildKeyCheck,
+}
+
 /// The answers of SQLite.
 pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
@@ -110,5 +155,13 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     values: ValueFacts {
         nan_is_a_value: false,
         evaluates_failing_constants_when_reached: true,
+    },
+    foreign_keys: ForeignKeyFacts {
+        enforced_by_default: false,
+        column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
+        order: ForeignKeyOrder::NewestFirst,
+        checks_restrict_before_actions: false,
+        table_removal_runs_actions: true,
+        unchanged_child_key_check: UnchangedChildKeyCheck::Always,
     },
 };

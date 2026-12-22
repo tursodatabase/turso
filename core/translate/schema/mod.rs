@@ -680,7 +680,7 @@ fn validate(
             0,
             resolver.dialect.supports_namespaces(),
             resolver.schema().ident_rules(),
-            resolver.dialect.foreign_key_column_count_check(),
+            resolver.dialect.facts().foreign_keys.column_count_check,
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
                 search_order: resolver.search_order(),
@@ -1699,7 +1699,7 @@ pub(super) fn translate_create_table(
         0,
         resolver.catalog.dialect.supports_namespaces(),
         resolver.schema().ident_rules(),
-        resolver.catalog.dialect.foreign_key_column_count_check(),
+        resolver.facts().foreign_keys.column_count_check,
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),

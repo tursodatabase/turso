@@ -3822,7 +3822,7 @@ impl Schema {
     ///
     /// The keys come in the order in which they apply to a row of the parent
     /// table, which the dialect chooses (see
-    /// [crate::dialect::Dialect::foreign_key_order]). For SQLite, the keys of
+    /// [crate::dialect::ForeignKeyFacts::order]). For SQLite, the keys of
     /// the table that was created last come first, and within a table the key
     /// that was declared last comes first. For PostgreSQL, the order is the
     /// reverse.

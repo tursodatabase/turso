@@ -241,7 +241,7 @@ pub(super) fn plan_delete(
 /// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign
 /// keys are on, as SQLite's `sqlite3FkDropTable` does. A dialect that runs no
 /// foreign key actions on table removal gets no DELETE
-/// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+/// ([crate::dialect::ForeignKeyFacts::table_removal_runs_actions]). The
 /// statement fails if an immediate violation remains, before DROP TABLE
 /// changes the schema.
 ///
@@ -258,7 +258,9 @@ pub(super) fn emit_delete_of_dropped_table(
     if !connection.foreign_keys_enabled()
         || !connection
             .dialect()
-            .table_removal_runs_foreign_key_actions()
+            .facts()
+            .foreign_keys
+            .table_removal_runs_actions
     {
         return Ok(());
     }
@@ -546,9 +548,13 @@ fn prepare_delete_plan(
     // A TRUNCATE of a dialect that runs no foreign key actions on table
     // removal does no foreign key work for the rows it deletes.
     let runs_fk_actions = match command {
-        Command::Truncate => connection
-            .dialect()
-            .table_removal_runs_foreign_key_actions(),
+        Command::Truncate => {
+            connection
+                .dialect()
+                .facts()
+                .foreign_keys
+                .table_removal_runs_actions
+        }
         Command::Select | Command::Insert | Command::Update | Command::Delete => true,
     };
     let checks_fks = runs_fk_actions

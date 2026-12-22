@@ -1997,7 +1997,7 @@ fn translate_add_constraint(
                 next_foreign_key_decl_order(&btree),
                 dialect.supports_namespaces(),
                 btree.name.rules(),
-                dialect.foreign_key_column_count_check(),
+                dialect.facts().foreign_keys.column_count_check,
             )?);
             // As for CREATE TABLE, the dialect decides what to do with a
             // foreign key if its parent table or columns cannot be its key.
