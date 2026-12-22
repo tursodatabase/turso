@@ -60,8 +60,10 @@ use turso_ext::{
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgParameterAcl, PgPolicy,
-    PgSequence, PgType, RowObject, RowSink,
+    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex,
+    PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
+    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
+    PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -87,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 13]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -145,6 +147,48 @@ static CATALOG_TABLES: LazyLock<[Catalog; 13]> = LazyLock::new(|| {
         // in pg_class, through the schemas of the search path, would
         // replace it.
         Catalog::of::<PgParameterAcl>(),
+        // No statement writes it yet.
+        Catalog::of::<PgPublication>(),
+        // No statement writes it yet: CREATE PUBLICATION is not supported.
+        Catalog::of::<PgPublicationNamespace>(),
+        // No statement writes it yet: CREATE PUBLICATION is not supported.
+        Catalog::of::<PgPublicationRel>(),
+        // No statement writes it yet: CREATE SERVER is not supported.
+        Catalog::of::<turso_pg_catalog::PgForeignServer>(),
+        // No statement writes it yet.
+        Catalog::of::<PgSubscription>(),
+        // No statement writes it yet. ALTER DEFAULT PRIVILEGES is not
+        // supported, so the catalog has no rows.
+        Catalog::of::<PgDefaultAcl>(),
+        // No statement writes it yet: CREATE EVENT TRIGGER is not supported.
+        Catalog::of::<PgEventTrigger>(),
+        // No statement writes it yet: CREATE STATISTICS is refused.
+        // FIXME(pg-search-path): The name alone decides that a relation is
+        // this catalog (is_catalog_table_name). A write to a table of the
+        // user's with this name, such as public.pg_statistic_ext, is thus
+        // refused. A check of the schema that the statement names, or a
+        // lookup of the name in pg_class through the schemas of the search
+        // path, would replace it.
+        Catalog::of::<PgStatisticExt>(),
+        // No statement writes it yet: CREATE TRIGGER does not write a row.
+        Catalog::of::<PgTrigger>(),
+        // No statement writes it yet: CREATE USER MAPPING is not supported.
+        // FIXME(pg-search-path): the name alone makes a relation this
+        // catalog. PostgreSQL finds a relation through the schema that the
+        // statement names, or else through search_path. A write of a user
+        // table public.pg_user_mapping is thus refused as a write of the
+        // catalog, and the name without a schema is the catalog also when
+        // search_path has public before pg_catalog. A lookup of the name
+        // in pg_class by the schemas of search_path would replace the
+        // list of names of is_catalog_table_name.
+        Catalog::of::<PgUserMapping>(),
+        // No statement writes it yet. pg_dump reads it to find the
+        // functions of a transform.
+        Catalog::of::<turso_pg_catalog::PgTransform>(),
+        // No statement writes it yet.
+        Catalog::of::<PgForeignDataWrapper>(),
+        // No statement writes it yet: the frontend has no large objects.
+        Catalog::of::<PgLargeobjectMetadata>(),
     ]
 });
 

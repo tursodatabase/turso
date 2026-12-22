@@ -5215,16 +5215,11 @@ mod tests {
             "pg_settings",
             "pg_extension",
             "pg_policies",
-            "pg_trigger",
-            "pg_statistic_ext",
             "pg_inherits",
             "pg_rewrite",
             "pg_foreign_table",
             "pg_partitioned_table",
             "pg_collation",
-            "pg_publication",
-            "pg_publication_namespace",
-            "pg_publication_rel",
         ];
         // The frontend serves some catalogs as virtual tables and some as stored tables.
         let kinds = |conn: &crate::session::PgConnection| {

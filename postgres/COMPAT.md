@@ -97,7 +97,7 @@ The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
 `pg_database` (`template0`, `template1` and the database of the file, with the oid 5 and the name that `current_database()` gives), `pg_roles` (built-in `postgres` superuser and `pg_database_owner`, and roles from `CREATE ROLE`), `pg_auth_members` (memberships from `GRANT role TO role`), `pg_proc`, `pg_am`,
 `pg_policy` (row-level security policies), `pg_policies`, `pg_collation` (the rows of PostgreSQL 18), plus `pg_input_error_info`. Present but
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
-`pg_foreign_table`, `pg_partitioned_table`,
+`pg_foreign_table`, `pg_user_mapping`, `pg_partitioned_table`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
 `pg_attribute`, `pg_proc` and `pg_database` have the columns of PostgreSQL 18, in its order.
 `pg_namespace` lists `pg_toast`, but `CREATE TYPE pg_toast.e AS ENUM ('a')` fails with
@@ -132,9 +132,23 @@ No statement writes the catalog.
 `pg_class.relacl` of a catalog and `pg_attribute.attacl` of a catalog column
 show the same privileges, as in PostgreSQL, so pg_dump finds no difference to
 write. A read of a catalog does not check them.
+`pg_largeobject_metadata` is a stored table with no rows, because large objects
+are not supported.
 `pg_parameter_acl` is a stored table with no rows: `GRANT ... ON PARAMETER`,
 which writes it in PostgreSQL, is not supported. `pg_class` lists it as a shared
 catalog.
+`pg_publication` is a stored table with no rows and the columns of PostgreSQL 18:
+`CREATE PUBLICATION`, which writes it in PostgreSQL, is not supported.
+`pg_subscription` has the columns of PostgreSQL 18 and a row in `pg_class`.
+It is always empty: subscriptions are not supported, and no statement writes
+the catalog.
+`pg_default_acl` has the columns and the indexes of PostgreSQL 18 and a row in
+`pg_class`. It has no rows, because ALTER DEFAULT PRIVILEGES is not supported.
+`pg_transform` is a stored table with the columns and the indexes of
+PostgreSQL 18. It has no rows, because no statement writes it: `CREATE
+TRANSFORM` is not supported.
+`pg_foreign_data_wrapper` is a stored table with no rows: no statement writes
+it.
 `pg_index` is a stored table with one row for each index. It also shows the
 rows of the indexes of PostgreSQL's system catalogs, which come from the
 running binary. `indkey`, `indoption`, `indclass` and `indcollation` hold the columns of the
@@ -237,9 +251,12 @@ decides fails with 42725, and the values of an IN list get one type together
 with the left side (`1 IN ('1.5', 1.5)` is false). Nothing falls back to the
 types of SQLite. An operator or a function that tursopg cannot run, such
 as one of the range types (`int4range @> 2`), fails with 0A000.
-`pg_statistic_ext` exposes the hidden system column
-`tableoid` for pg_dump discovery. `pg_trigger` exposes `tgparentid` for
-parent-trigger lookup and hidden `tableoid` during dump discovery.
+`pg_statistic_ext` is a stored table with the columns and the indexes of
+PostgreSQL 18. No statement writes it, because `CREATE STATISTICS` is not
+supported, so it has no rows. It exposes the hidden system column
+`tableoid` for pg_dump discovery. `pg_trigger` has the columns of
+PostgreSQL 18, such as `tgparentid` for parent-trigger lookup, and hidden
+`tableoid` during dump discovery.
 `pg_rewrite` also exposes hidden `tableoid` for rule discovery, and `pg_policy`
 exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 `pg_publication_namespace` expose hidden `tableoid` for publication discovery.
