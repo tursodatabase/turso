@@ -11,11 +11,11 @@ Usage (PSQL is a psql command for a PostgreSQL 18 server, without -c or -f):
 
 The PostgreSQL frontend has a Rust port of each C function of PostgreSQL that
 it runs (postgres/frontend/functions). The script reads the names of the
-ports from the `ports![..]`, `set_ports![..]` and `row_ports![..]` lists of
-the modules that functions/mod.rs registers, finds the pg_proc rows that run
-each port, and makes calls of each row with a small fixed set of values for
-each argument type: ordinary values, boundary values and NULL. It runs each
-call on the server and writes the answer of PostgreSQL as the expected result.
+ports from the `ports![..]` list of each module that functions/mod.rs
+registers, finds the pg_proc rows that run each port, and makes calls of each
+row with a small fixed set of values for each argument type: ordinary values,
+boundary values and NULL. It runs each call on the server and writes the
+answer of PostgreSQL as the expected result.
 A call that PostgreSQL answers with an error becomes a test that expects the
 error's SQLSTATE.
 
@@ -27,6 +27,8 @@ to DIR with one call in each test, for a measurement.
 
 The script makes no change to the server: it runs the calls in one
 transaction, which it rolls back.
+Use a database that has no objects of its own. An enum type that a user made
+changes which calls the script writes.
 """
 
 import argparse
@@ -441,20 +443,33 @@ def read_ports():
     """{prosrc: (module, kind)} of the lists that functions/mod.rs registers."""
     with open(os.path.join(FUNCTIONS, "mod.rs")) as f:
         registry = f.read()
+    found = re.search(r"const FAMILIES: &\[&\[\w+\]\] = &\[(.*?)\];", registry, re.S)
+    assert found, "FAMILIES"
     ports = {}
-    for kind, family in [("scalar", "FAMILIES"), ("set", "SET_FAMILIES"), ("row", "ROW_FAMILIES")]:
-        found = re.search(r"const " + family + r": &\[&\[\w+\]\] = &\[(.*?)\];", registry, re.S)
-        assert found, family
-        for module, const in re.findall(r"(\w+)::(\w+)", found.group(1)):
-            macro = {"PORTS": "ports", "SET_PORTS": "set_ports", "ROW_PORTS": "row_ports"}[const]
-            with open(os.path.join(FUNCTIONS, module + ".rs")) as f:
-                source = f.read()
-            listed = re.search(
-                r"const " + const + r": &\[\w+\] =\s*" + macro + r"!\[(.*?)\];", source, re.S)
-            assert listed, (module, const)
-            body = re.sub(r"//[^\n]*", "", listed.group(1))
-            assert "#" not in body, (module, const)
-            for symbol in re.findall(r"\w+", body):
+    for path in re.findall(r"[\w:]+", found.group(1)):
+        # The functions of backend_functions read the connection, so their results are not
+        # fixed. Their module is not in functions/.
+        if path == "crate::backend_functions::PORTS":
+            continue
+        module, const = path.split("::")
+        assert const == "PORTS", path
+        with open(os.path.join(FUNCTIONS, module + ".rs")) as f:
+            source = f.read()
+        listed = re.search(r"const PORTS: &\[\w+\] =\s*ports!\[(.*?)\];", source, re.S)
+        assert listed, module
+        body = re.sub(r"//[^\n]*", "", listed.group(1))
+        assert "#" not in body, module
+        # `ports![a, b; set: c; row: d]`: the scalar ports, then the set ports, then the row
+        # ports.
+        scalar, _, rest = body.partition("; set:")
+        if not rest:
+            scalar, _, row = body.partition("; row:")
+            of_set = ""
+        else:
+            of_set, _, row = rest.partition("; row:")
+        for kind, names in [("scalar", scalar), ("set", of_set), ("row", row)]:
+            assert ";" not in names, (module, kind)
+            for symbol in re.findall(r"\w+", names):
                 assert symbol not in ports, symbol
                 ports[symbol] = (module, kind)
     return ports
