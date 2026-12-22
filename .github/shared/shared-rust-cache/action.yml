@@ -31,7 +31,9 @@ runs:
         prefix-key: "v2-rust"
         # The hash is empty when no script fills the entry.
         shared-key: ${{ inputs.name }}-${{ hashFiles(format('.github/shared/shared-rust-cache/build-{0}.sh', inputs.name)) }}
-        cache-on-failure: true
+        # If a script fails, the entry misses dependencies, and later runs would
+        # find it and not run the script again.
+        cache-on-failure: ${{ hashFiles(format('.github/shared/shared-rust-cache/build-{0}.sh', inputs.name)) == '' }}
         save-if: ${{ inputs.save }}
       # The key contains each variable whose name starts with CARGO, CC, CXX or
       # RUST. These do not change the dependencies, but workflows set them to

@@ -1407,18 +1407,16 @@ jobs:
       - name: Setup MSVC
         uses: "./.github/shared/setup-msvc"
       # The suites restore the same entry. Only one of them saves it, and that
-      # one also builds the dependencies of the others.
-      - uses: Swatinem/rust-cache@v2
+      # one builds the dependencies of all suites first.
+      - uses: "./.github/shared/shared-rust-cache"
         id: cache
         with:
-          prefix-key: "v2-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'core' }}
-      - name: Build the dependencies of the other suites
+          name: windows-simulator
+          save: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'core' }}
+      - name: Build the dependencies of all suites
         if: github.ref == 'refs/heads/main' && matrix.suite == 'core' && steps.cache.outputs.cache-hit != 'true'
-        run: |
-          cargo test --no-run -p turso_whopper
-          cargo test --no-run -p turso_cli
+        shell: bash
+        run: .github/shared/shared-rust-cache/build-windows-simulator.sh
       - name: Run Windows concurrent simulator multiprocess regressions
         if: matrix.suite == 'simulator'
         run: cargo test -q -p turso_whopper --test regression_tests
