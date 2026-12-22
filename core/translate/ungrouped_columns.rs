@@ -7,7 +7,7 @@ use crate::schema::Table;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::plan::{Operation, Plan, SelectPlan, SubqueryState};
-use crate::translate::select::aggregate_call_name;
+use crate::translate::select::{aggregate_call_name, BoundSelectClauses};
 use crate::util::exprs_are_equivalent_as_written;
 use crate::Result;
 
@@ -349,10 +349,55 @@ impl<'p> SubqueryColumnWalk<'_, '_, 'p> {
 
     /// Walks the clauses of `select`, then its tables.
     fn select(&mut self, select: &'p SelectPlan) -> Result<()> {
+        let SelectPlan {
+            table_references,
+            result_columns,
+            where_clause,
+            group_by,
+            order_by,
+            limit,
+            offset,
+            values,
+            bound_clauses,
+            // Each aggregate is also in the clause that calls it.
+            aggregates: _aggregates,
+            // Read through the Expr::SubqueryResult of each clause.
+            non_from_clause_subqueries: _non_from_clause_subqueries,
+            // `bound_clauses` has these two until the query is planned.
+            distinctness: _distinctness,
+            window: _window,
+            // The rest has no expression that the statement writes.
+            join_order: _join_order,
+            contains_constant_false_condition: _contains_constant_false_condition,
+            query_destination: _query_destination,
+            input_cardinality_hint: _input_cardinality_hint,
+            estimated_output_rows: _estimated_output_rows,
+            estimated_cost: _estimated_cost,
+            simple_aggregate: _simple_aggregate,
+            codegen_error: _codegen_error,
+        } = select;
+        let (distinctness, windows, columns_as_written) = match bound_clauses.as_deref() {
+            Some(BoundSelectClauses {
+                distinctness,
+                windows,
+                columns_as_written,
+                sequence: _sequence,
+                remaining_query_depth: _remaining_query_depth,
+                order_by_errors: _order_by_errors,
+                order_by_codegen_error: _order_by_codegen_error,
+                aggregates_before_order_by: _aggregates_before_order_by,
+                columns_never_evaluated: _columns_never_evaluated,
+                exists_query: _exists_query,
+            }) => (
+                distinctness.as_ref(),
+                windows.as_slice(),
+                columns_as_written.as_slice(),
+            ),
+            None => (None, &[][..], &[][..]),
+        };
         // How many levels out the grouped query is. As in PostgreSQL, an aggregate belongs
         // to the nearest query whose column it reads.
-        let level = select
-            .table_references
+        let level = table_references
             .outer_query_refs()
             .iter()
             .find(|outer| {
@@ -364,43 +409,36 @@ impl<'p> SubqueryColumnWalk<'_, '_, 'p> {
             })
             .map(|outer| outer.scope_depth + 1);
         self.enclosing.push(select);
-        let clauses = select.bound_clauses.as_deref();
-        let distinct_on = match clauses.and_then(|clauses| clauses.distinctness.as_ref()) {
+        let distinct_on = match distinctness {
             Some(ast::SelectDistinctness::DistinctOn(exprs)) => exprs.as_slice(),
             _ => &[],
         };
-        let group_by = select.group_by.as_deref();
-        let exprs = clauses
-            .into_iter()
-            .flat_map(|clauses| &clauses.columns_as_written)
-            .chain(select.result_columns.iter().map(|column| &column.expr))
-            .chain(select.order_by.iter().map(|(expr, _, _)| &**expr))
+        let group_by = group_by.as_deref();
+        let exprs = columns_as_written
+            .iter()
+            .chain(result_columns.iter().map(|column| &column.expr))
+            .chain(order_by.iter().map(|(expr, _, _)| &**expr))
             .chain(group_by.into_iter().flat_map(|group_by| &group_by.exprs))
             .chain(distinct_on.iter().map(|expr| &**expr))
-            .chain(
-                clauses
-                    .into_iter()
-                    .flat_map(|clauses| &clauses.windows)
-                    .flat_map(|window| {
-                        window
-                            .partition_by
-                            .iter()
-                            .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-                    }),
-            )
-            .chain(select.where_clause.iter().map(|term| &term.expr))
+            .chain(windows.iter().flat_map(|window| {
+                window
+                    .partition_by
+                    .iter()
+                    .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+            }))
+            .chain(where_clause.iter().map(|term| &term.expr))
             .chain(
                 group_by
                     .into_iter()
                     .flat_map(|group_by| group_by.having.iter().flatten()),
             )
-            .chain(select.offset.as_deref())
-            .chain(select.limit.as_deref())
-            .chain(select.values.iter().flatten().map(|expr| &**expr));
+            .chain(offset.as_deref())
+            .chain(limit.as_deref())
+            .chain(values.iter().flatten().map(|expr| &**expr));
         for expr in exprs {
             self.expr(expr, level)?;
         }
-        for table in select.table_references.joined_tables() {
+        for table in table_references.joined_tables() {
             if let Table::FromClauseSubquery(subquery) = &table.table {
                 self.plan(&subquery.plan)?;
             }
