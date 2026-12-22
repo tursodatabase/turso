@@ -1236,9 +1236,10 @@ impl PgTestClient {
         let mut all_bytes = Vec::new();
         loop {
             let mut tag = [0u8; 1];
-            if self.stream.read_exact(&mut tag).is_err() {
-                break;
-            }
+            // The server sends no ReadyForQuery if the test forgot a Sync.
+            self.stream
+                .read_exact(&mut tag)
+                .expect("the server must send ReadyForQuery");
             let mut len_buf = [0u8; 4];
             self.stream.read_exact(&mut len_buf).unwrap();
             let len = i32::from_be_bytes(len_buf) as usize;
