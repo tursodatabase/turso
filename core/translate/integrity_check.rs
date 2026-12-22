@@ -348,7 +348,6 @@ fn translate_integrity_check_for_schema(
             value: 1,
         });
 
-        let type_check_table = BTreeTable::type_check_table_ref(btree_table, schema, None);
         // check for NOT NULL columns, plus all non-IPK columns in strict tables
         let checked_columns = btree_table
             .columns()
@@ -356,10 +355,9 @@ fn translate_integrity_check_for_schema(
             .enumerate()
             .filter(|(_, c)| !c.is_rowid_alias()) // nothing to check on IPK cols
             .filter(|(_, c)| c.notnull() || btree_table.is_strict)
-            .map(|(idx, col)| (idx, col, &type_check_table.columns()[idx]))
             .collect::<Vec<_>>();
 
-        for (idx, col, type_check_col) in &checked_columns {
+        for (idx, col) in &checked_columns {
             let col_reg = emit_checked_column(
                 program,
                 resolver,
@@ -398,7 +396,7 @@ fn translate_integrity_check_for_schema(
                     program,
                     &registers,
                     btree_table,
-                    type_check_col,
+                    col,
                     col_name,
                     col_reg,
                     stored_column,
@@ -722,12 +720,12 @@ fn emit_strict_type_check(
     program: &mut ProgramBuilder,
     registers: &Registers,
     btree_table: &Arc<BTreeTable>,
-    type_check_col: &Column,
+    column: &Column,
     col_name: &str,
     col_reg: usize,
     stored_column: Option<(CursorID, usize)>,
 ) -> Result<()> {
-    let value_type = match type_check_col.strict_type(&btree_table.name)? {
+    let value_type = match column.strict_type(&btree_table.name)? {
         StrictType::Stores(storage_class) => storage_class.value_type(),
         StrictType::Any => return Ok(()),
     };
@@ -742,7 +740,7 @@ fn emit_strict_type_check(
     program.emit_string8(
         format!(
             "non-{} value in {}.{}",
-            type_check_col.ty_str.to_ascii_uppercase(),
+            column.ty_str.to_ascii_uppercase(),
             btree_table.name.key(),
             col_name
         ),
@@ -805,13 +803,7 @@ fn emit_checked_column(
             resolver,
         )?;
     } else {
-        emit_stored_column(
-            program,
-            table_cursor_id,
-            column_index,
-            col_value_reg,
-            resolver,
-        )?;
+        emit_stored_column(program, table_cursor_id, column_index, col_value_reg);
     }
     Ok(col_value_reg)
 }

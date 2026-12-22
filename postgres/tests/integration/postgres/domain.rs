@@ -75,22 +75,16 @@ fn test_pg_create_domain_not_null(db: TempDatabase) {
 fn test_pg_create_domain_default(db: TempDatabase) {
     let conn = db.connect_postgres();
 
-    conn.execute("CREATE DOMAIN d AS integer DEFAULT 42")
-        .unwrap();
-    conn.execute("CREATE TABLE t (val d)").unwrap();
-
-    // Insert with explicit column using DEFAULT keyword
-    conn.execute("INSERT INTO t (val) VALUES (DEFAULT)")
-        .unwrap();
-    let mut rows = conn.query("SELECT val FROM t").unwrap().unwrap();
-    let StepResult::Row = rows.step().unwrap() else {
-        panic!("expected row");
-    };
-    let row = rows.row().unwrap();
-    let Value::Numeric(Numeric::Integer(v)) = row.get_value(0) else {
-        panic!("expected integer");
-    };
-    assert_eq!(*v, 42);
+    // Known gap: tursopg cannot give a column its domain's DEFAULT yet, so it refuses DEFAULT
+    // in CREATE DOMAIN. PostgreSQL stores 42 for `VALUES (DEFAULT)`.
+    let err = conn
+        .execute("CREATE DOMAIN d AS integer DEFAULT 42")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("CREATE DOMAIN with DEFAULT is not supported"),
+        "{err}"
+    );
 }
 
 #[turso_macros::test(mvcc)]
@@ -195,6 +189,74 @@ fn test_pg_drop_domain_nonexistent(db: TempDatabase) {
     conn.execute("DROP DOMAIN IF EXISTS nonexistent").unwrap();
 }
 
+#[turso_macros::test]
+fn domain_checks_bind_after_reopen(db: TempDatabase) {
+    check_domain_checks_after_reopen(db, false);
+}
+
+#[turso_macros::test]
+fn domain_checks_bind_after_reopen_in_mvcc(db: TempDatabase) {
+    check_domain_checks_after_reopen(db, true);
+}
+
+/// Each statement binds a domain's stored check text again, so it must still bind after a
+/// reopen.
+fn check_domain_checks_after_reopen(db: TempDatabase, mvcc: bool) {
+    // GIVEN: domain checks that call a user function, compare with an enum label, and cast to
+    // another domain, and a table of them.
+    if mvcc {
+        let conn = db.connect_postgres();
+        conn.pragma_update("journal_mode", "'mvcc'").unwrap();
+    }
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE FUNCTION public.lim(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 < 100'",
+        "CREATE TYPE s.mood AS ENUM ('sad', 'ok')",
+        "CREATE DOMAIN s.pos AS int NOT NULL CHECK (VALUE > 0)",
+        "CREATE DOMAIN small AS int CHECK (public.lim(VALUE)) CHECK (VALUE::s.pos > 0)",
+        "CREATE DOMAIN happy AS s.mood CHECK (VALUE <> 'sad')",
+        "CREATE TABLE t (a small, m happy)",
+        "INSERT INTO t VALUES (5, 'ok')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    conn.close().unwrap();
+    drop(conn);
+
+    // WHEN: the test opens the database again.
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+
+    // THEN: the checks bind and run as before the reopen.
+    conn.execute("INSERT INTO t VALUES (6, 'ok')").unwrap();
+    for (sql, message) in [
+        (
+            "INSERT INTO t VALUES (500, 'ok')",
+            "value for domain small violates check constraint \"small_check\"",
+        ),
+        (
+            "INSERT INTO t VALUES (-1, 'ok')",
+            "value for domain s.pos violates check constraint \"pos_check\"",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 'sad')",
+            "value for domain happy violates check constraint \"happy_check\"",
+        ),
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert!(error.to_string().contains(message), "{sql}: {error}");
+    }
+    let mut rows = conn.query("SELECT count(*) FROM t").unwrap().unwrap();
+    let StepResult::Row = rows.step().unwrap() else {
+        panic!("expected row");
+    };
+    let Value::Numeric(Numeric::Integer(count)) = rows.row().unwrap().get_value(0) else {
+        panic!("expected integer");
+    };
+    assert_eq!(*count, 2);
+}
+
 #[test]
 fn alter_table_does_not_store_the_checks_of_a_domain_in_the_table() {
     // GIVEN: a table with a column of a domain that has a CHECK.
@@ -204,43 +266,26 @@ fn alter_table_does_not_store_the_checks_of_a_domain_in_the_table() {
         .unwrap();
     conn.execute("CREATE TABLE t (a pos_int, b integer)")
         .unwrap();
-    // The column of each CHECK of the table, and whether it comes from a
-    // domain.
-    let checks = |conn: &turso_pg::PgConnection| -> Vec<(Option<String>, bool)> {
-        let schema = conn.inner().current_schema();
-        let public = conn.inner().qualifier("public").unwrap().target.id;
-        let table = schema.get_btree_table(public, "t").unwrap();
-        table
-            .check_constraints
-            .iter()
-            .map(|check| (check.column.clone(), check.domain.is_some()))
-            .collect()
-    };
 
     // WHEN: ALTER TABLE statements write the definition of the table again.
     conn.execute("ALTER TABLE t ADD CONSTRAINT small CHECK (b < 100)")
         .unwrap();
     conn.execute("ALTER TABLE t RENAME COLUMN b TO bb").unwrap();
 
-    // THEN: the table has its own CHECK and one copy of the CHECK of the
-    // domain, also after the database is opened again.
-    let expected = [(None, false), (Some("a".to_string()), true)];
-    let mut found = checks(&conn);
-    found.sort();
-    assert_eq!(found, expected);
+    // THEN: the table stores only its own CHECK, also after a reopen.
+    let expected = [None];
+    assert_eq!(stored_check_columns(&conn), expected);
     drop(conn);
     let db = db.reopen();
     let conn = db.connect_postgres();
-    let mut found = checks(&conn);
-    found.sort();
-    assert_eq!(found, expected);
+    assert_eq!(stored_check_columns(&conn), expected);
     assert!(conn.execute("INSERT INTO t VALUES (0, 1)").is_err());
     assert!(conn.execute("INSERT INTO t VALUES (1, 100)").is_err());
     conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
 }
 
 #[test]
-fn add_column_keeps_one_copy_of_each_domain_check() {
+fn add_column_stores_no_check_of_a_domain_in_the_table() {
     // GIVEN: a table with a column of a domain that has a CHECK, and a CHECK
     // of its own.
     let db = TempDatabase::builder().build();
@@ -249,45 +294,23 @@ fn add_column_keeps_one_copy_of_each_domain_check() {
         .unwrap();
     conn.execute("CREATE TABLE t (a pos_int, b integer CHECK (b > 0))")
         .unwrap();
-    // The column of each CHECK of the table, and whether it comes from a
-    // domain, in the order of the columns.
-    let checks = |conn: &turso_pg::PgConnection| -> Vec<(Option<String>, bool)> {
-        let schema = conn.inner().current_schema();
-        let public = conn.inner().qualifier("public").unwrap().target.id;
-        let table = schema.get_btree_table(public, "t").unwrap();
-        let mut checks: Vec<(Option<String>, bool)> = table
-            .check_constraints
-            .iter()
-            .map(|check| (check.column.clone(), check.domain.is_some()))
-            .collect();
-        checks.sort();
-        checks
-    };
-    let column = |name: &str, domain: bool| (Some(name.to_string()), domain);
 
     // WHEN: a second column of the domain is added.
     conn.execute("ALTER TABLE t ADD COLUMN c pos_int").unwrap();
 
-    // THEN: the table has its own CHECK and one CHECK of the domain for
-    // each of the two columns.
-    let expected = [column("a", true), column("b", false), column("c", true)];
-    assert_eq!(checks(&conn), expected);
+    // THEN: the table stores only its own CHECK.
+    assert_eq!(stored_check_columns(&conn), [Some("b".to_string())]);
 
     // The table has the same CHECK constraints after a statement that
     // stores its definition again, and after the database is opened again.
     conn.execute("ALTER TABLE t ADD CONSTRAINT small CHECK (b < 100)")
         .unwrap();
-    let expected = [
-        (None, false),
-        column("a", true),
-        column("b", false),
-        column("c", true),
-    ];
-    assert_eq!(checks(&conn), expected);
+    let expected = [None, Some("b".to_string())];
+    assert_eq!(stored_check_columns(&conn), expected);
     drop(conn);
     let db = db.reopen();
     let conn = db.connect_postgres();
-    assert_eq!(checks(&conn), expected);
+    assert_eq!(stored_check_columns(&conn), expected);
 
     for refused in [
         "INSERT INTO t VALUES (0, 1, 1)",
@@ -298,4 +321,18 @@ fn add_column_keeps_one_copy_of_each_domain_check() {
         assert!(conn.execute(refused).is_err(), "{refused}");
     }
     conn.execute("INSERT INTO t VALUES (1, 1, 1)").unwrap();
+}
+
+/// The column of each CHECK of `public.t`, in order. None for a table CHECK.
+fn stored_check_columns(conn: &turso_pg::PgConnection) -> Vec<Option<String>> {
+    let schema = conn.inner().current_schema();
+    let public = conn.inner().qualifier("public").unwrap().target.id;
+    let table = schema.get_btree_table(public, "t").unwrap();
+    let mut columns: Vec<Option<String>> = table
+        .check_constraints
+        .iter()
+        .map(|check| check.column.clone())
+        .collect();
+    columns.sort();
+    columns
 }

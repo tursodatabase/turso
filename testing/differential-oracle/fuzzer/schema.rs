@@ -813,17 +813,6 @@ impl SchemaIntrospector {
     fn parse_type(type_str: &str) -> DataType {
         // SQLite type affinity rules (simplified)
         let upper = type_str.to_uppercase();
-        // Check for array types first (e.g., "INTEGER[]", "TEXT[]", "REAL[]")
-        if upper.ends_with("[]") {
-            let base = upper.trim_end_matches("[]").trim();
-            return if base.contains("INT") {
-                DataType::IntegerArray
-            } else if base.contains("REAL") || base.contains("FLOA") || base.contains("DOUB") {
-                DataType::RealArray
-            } else {
-                DataType::TextArray
-            };
-        }
         // The affinity rules of SQLite, in the order SQLite applies them.
         // ANY is the untyped column type of a STRICT table.
         if upper.contains("INT") {

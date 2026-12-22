@@ -7,9 +7,9 @@
 
 use turso_ast::typed::{BooleanTest, SqlValueFunction};
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, Datum, Expr, FunctionId, InSubqueryColumnTest,
-    Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed, UnaryOperator, Unresolved,
-    ValueType,
+    self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
+    InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
+    UnaryOperator, Unresolved, ValueType,
 };
 use turso_pg_catalog::errcodes;
 
@@ -77,6 +77,7 @@ impl ParseState<'_> {
                     cursor_id,
                     affinity_str,
                     tests: _tests,
+                    scan,
                 } = query_type
                 else {
                     unreachable!("only an IN subquery has a left side");
@@ -90,6 +91,7 @@ impl ParseState<'_> {
                         cursor_id,
                         affinity_str,
                         tests,
+                        scan,
                     },
                 })
             }
@@ -155,9 +157,6 @@ impl ParseState<'_> {
                 self.transform_type_cast(*expr, &type_name)
             }
             Expr::Collate(arg, collname) => self.transform_collate_clause(*arg, &collname),
-            Expr::Array { elements } => {
-                self.transform_array_expr(elements, INVALID_OID, INVALID_OID, -1)
-            }
             other => {
                 let name: &'static str = (&other).into();
                 Err(Report::unsupported(format!("the expression {name} is not supported")).into())
@@ -214,6 +213,9 @@ impl ParseState<'_> {
                 start,
                 end,
             } => self.transform_a_expr_between(&lhs, not, true, &start, &end),
+            Unresolved::Array(elements) => {
+                self.transform_array_expr(elements, INVALID_OID, INVALID_OID, -1)
+            }
             Unresolved::Row(args) => {
                 if args.len() > MAX_TUPLE_ATTRIBUTE_NUMBER {
                     return Err(Report::new(
@@ -334,11 +336,12 @@ impl ParseState<'_> {
         }
         let [comparison] = <[Expr; 1]>::try_from(comparisons)
             .expect("one comparison for a left side that is not a row");
-        let (operator, _, left, value, _, input_collation) = op_parts(comparison);
+        let (operator, function, left, value, _, input_collation) = op_parts(comparison);
         Ok((
             left,
             vec![InSubqueryColumnTest {
                 operator,
+                function,
                 input_collation,
                 value,
             }],
@@ -581,7 +584,10 @@ impl ParseState<'_> {
         // Constant items go into one array and one ScalarArrayOpExpr. An item that reads a
         // column is compared alone, so the planner can use an index for it.
         // Example: `x IN (1, 2, y)` becomes `x = ANY (ARRAY[1, 2]) OR x = y`.
-        let has_var: Vec<bool> = rexprs.iter().map(contain_vars_of_level).collect();
+        let has_var: Vec<bool> = rexprs
+            .iter()
+            .map(|rexpr| contain_vars_of_level(self.cx, rexpr))
+            .collect();
         let nonvars = has_var.iter().filter(|has_var| !**has_var).count();
 
         let mut result: Option<Expr> = None;
@@ -818,11 +824,9 @@ impl ParseState<'_> {
 
     /// Port of `transformArrayExpr`. With `array_type`, the array is cast to that type, and
     /// each element is cast to `element_type`. A nested `ARRAY[]` gets the same types.
-    // The AST holds the elements of an array in this form.
-    #[allow(clippy::vec_box)]
     fn transform_array_expr(
         &mut self,
-        elements: Vec<Box<Expr>>,
+        elements: Vec<Expr>,
         array_type: Oid,
         element_type: Oid,
         typmod: i32,
@@ -830,9 +834,9 @@ impl ParseState<'_> {
         let (mut array_type, mut element_type) = (array_type, element_type);
         let mut multidims = false;
         let mut newelems = Vec::with_capacity(elements.len());
-        for e in elements {
-            let newe = match *e {
-                Expr::Array { elements } => {
+        for mut e in elements {
+            let newe = match take_array_elements(&mut e) {
+                Some(elements) => {
                     let newe =
                         self.transform_array_expr(elements, array_type, element_type, typmod)?;
                     assert!(
@@ -842,7 +846,8 @@ impl ParseState<'_> {
                     multidims = true;
                     newe
                 }
-                newe => {
+                None => {
+                    let newe = e;
                     // int2vector and oidvector are arrays that are used as scalars.
                     if !multidims {
                         let newetype = self.expr_type(&newe)?;
@@ -986,12 +991,12 @@ impl ParseState<'_> {
     }
 
     /// Port of `transformTypeCast`. `arg` is typed, or is an `ARRAY[]` with typed elements.
-    fn transform_type_cast(&mut self, arg: Expr, type_name: &ast::Type) -> Result<Expr> {
+    fn transform_type_cast(&mut self, mut arg: Expr, type_name: &ast::Type) -> Result<Expr> {
         let (target_type, target_typmod) = self.typename_type_id_and_mod(type_name)?;
         // A cast `ARRAY[]` takes the cast's element type, not the common type. Needed for
         // untyped constants and for an empty array: `ARRAY['1']::int4[]`, `ARRAY[]::int4[]`.
-        let expr = match arg {
-            Expr::Array { elements } => {
+        let expr = match take_array_elements(&mut arg) {
+            Some(elements) => {
                 let (target_base_type, target_base_typmod) =
                     get_base_type_and_typmod(self, target_type, target_typmod)?;
                 let element_type = get_element_type(self, target_base_type)?;
@@ -1006,7 +1011,7 @@ impl ParseState<'_> {
                     self.transform_array_expr(elements, INVALID_OID, INVALID_OID, -1)?
                 }
             }
-            arg => arg,
+            None => arg,
         };
         let input_type = self.expr_type(&expr)?;
         match self.coerce_to_target_type(
@@ -1200,17 +1205,24 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid, CollationId
     (operator, function, left, right, result.0, input_collation)
 }
 
-/// Port of `contain_vars_of_level(node, 0)`.
-// FIXME(pg-typer-hooks): hand-codes the search for a Var of this query. The typer cannot tell
-// an outer column or an uncorrelated subquery from a column of this query, so each counts.
-// A column node that has its query level replaces this. Only the form of an IN list changes.
-fn contain_vars_of_level(expr: &Expr) -> bool {
-    if matches!(expr, Expr::Column { .. } | Expr::SubqueryResult { .. }) {
-        return true;
+/// Port of `contain_vars_of_level(node, 0)`: whether `expr` reads a column of its own query.
+/// A subquery reads it when the subquery or a subquery in it does.
+fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { table, .. } if cx.column_level(*table) == 0 => return true,
+        Expr::SubqueryResult { subquery_id, .. }
+            if cx
+                .subquery_outer_tables(*subquery_id)
+                .into_iter()
+                .any(|table| cx.column_level(table) == 0) =>
+        {
+            return true;
+        }
+        _ => {}
     }
     let mut found = false;
     for_each_child(expr, &mut |child| {
-        found = found || contain_vars_of_level(child)
+        found = found || contain_vars_of_level(cx, child)
     });
     found
 }
@@ -1267,5 +1279,17 @@ fn can_drop_arm(expr: &Expr) -> bool {
             can_drop_arm(arg)
         }
         _ => false,
+    }
+}
+
+/// Takes the elements out of `ARRAY[...]` and leaves an empty array. `None` for another
+/// expression, which stays as it is.
+fn take_array_elements(expr: &mut Expr) -> Option<Vec<Expr>> {
+    match expr {
+        Expr::Unresolved(node) => match &mut **node {
+            Unresolved::Array(elements) => Some(std::mem::take(elements)),
+            _ => None,
+        },
+        _ => None,
     }
 }

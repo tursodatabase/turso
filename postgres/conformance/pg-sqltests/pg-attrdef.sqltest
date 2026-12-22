@@ -277,3 +277,17 @@ expect {
     a|
     b|5
 }
+
+# A generated column that names its table follows the new name of the table.
+test generated-column-that-names-its-table-follows-a-table-rename {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (t.a * 2) STORED);
+    ALTER TABLE t RENAME TO u;
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'u'::regclass;
+    ALTER TABLE u RENAME COLUMN a TO t;
+    INSERT INTO u (t) VALUES (3);
+    SELECT t, b, pg_get_expr(adbin, adrelid) FROM u, pg_attrdef WHERE adrelid = 'u'::regclass;
+}
+expect {
+    (a * 2)
+    3|6|(t * 2)
+}

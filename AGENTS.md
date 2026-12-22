@@ -47,7 +47,7 @@ A release build takes several times longer than a debug build and doubles the si
 - When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
   method to the `Dialect` trait in `core/dialect/`. A method that accepts or refuses a
   statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
-  `bool`. Methods of `Dialect`, `DialectChecks` and `DialectTyping` have no default
+  `bool`. Methods of `Dialect`, `DialectChecks`, `DialectTyper` and `StatementTyper` have no default
   implementations and no fallbacks: declare a new method without a body, and implement
   it explicitly in every dialect, so that each dialect decides it. A test dialect writes
   the methods where it differs, and forwards the others with `#[turso_macros::delegate]`.
@@ -57,7 +57,7 @@ A release build takes several times longer than a debug build and doubles the si
   time. Do not add code or tests for a case that only a read-only open shows, and do not
   report such a case as a problem in reviews.
 - Put PostgreSQL code in `postgres/`.
-- A new PostgreSQL function needs its rows of `pg_proc` in `postgres/frontend/procs.rs`, so that the resolver chooses the row of each call. Do not add a function to `LEGACY_FUNCTIONS` or a rule for it to `function_choice.rs`.
+- A PostgreSQL function is a Rust port of the C function that its `pg_proc` row names in `prosrc`. Put the port in the module of `postgres/frontend/functions/` with the name of PostgreSQL's source file, and list it in `PORTS` of that module. Do not run a function of the engine or of SQLite for a PostgreSQL call.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
 - When code hand-codes a PostgreSQL rule because Turso lacks the PostgreSQL facility

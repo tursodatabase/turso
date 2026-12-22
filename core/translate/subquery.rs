@@ -15,6 +15,7 @@ use super::{
     planner::TableMask,
 };
 use crate::dialect::{BinaryExprSide, KeyOrder, Strategy};
+use crate::translate::collate::CollationSeq;
 use crate::translate::expr::comparison_affinity;
 use crate::translate::result_row::emit_columns_to_destination;
 use crate::turso_assert;
@@ -25,6 +26,7 @@ use crate::{
         BTreeCharacteristics, BTreeTable, Column, FromClauseSubquery, Index, IndexColumn, Table,
     },
     translate::{
+        aggregation::contains_aggregate,
         collate::in_subquery_collation,
         compound_select::{emit_program_for_compound_select, set_select_plan_destination},
         emitter::select::{
@@ -712,7 +714,7 @@ fn finish_in_subquery_plan(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            Some(check_typed_in_subquery(
+            Some(typed_in_subquery_collation(
                 lhs,
                 referenced_tables,
                 &tests,
@@ -723,7 +725,6 @@ fn finish_in_subquery_plan(
             resolver
                 .typing
                 .assert_no_untyped_result_columns(plan.select_result_columns());
-            cast_in_subquery_operands(lhs, referenced_tables, plan, resolver)?;
             None
         }
     };
@@ -782,8 +783,9 @@ fn finish_in_subquery_plan(
         .enumerate()
         .map(|(i, c)| {
             // The typer refuses a row on the left side, so a typed IN has one column.
+            // A scan reads every stored value, so the order of the index does not matter.
             let collation = if let Some(collation) = &typed_key_collation {
-                collation.clone()
+                collation.clone().unwrap_or(CollationSeq::BINARY)
             } else {
                 in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?
             };
@@ -828,19 +830,22 @@ fn finish_in_subquery_plan(
         cursor_id,
         affinity_str: in_affinity_str,
         tests,
+        scan: matches!(typed_key_collation, Some(None)),
     })
 }
 
-/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`. Fails when an index
-/// search cannot run the typer's `=`.
-// FIXME(pg-opfamily): we only search an index with one comparison function, so `timestamp =
-// timestamptz` and other collations are refused. Run the operator per stored row instead.
-fn check_typed_in_subquery(
+/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`, or None when an index
+/// search cannot run the typer's `=` and the probe must call it on each stored value.
+// FIXME(pg-opfamily): SLOW. None makes `date_col IN (SELECT timestamp_col ..)` read every stored
+// value for each left value. An index search compares the left value with the stored values as if
+// both had one type. It must use PostgreSQL's comparison function for the two types, such as
+// `date_cmp_timestamp`. See https://github.com/tursodatabase/turso/issues/14119
+fn typed_in_subquery_collation(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
     tests: &[ast::InSubqueryColumnTest],
     resolver: &Resolver,
-) -> Result<crate::translate::collate::CollationSeq> {
+) -> Result<Option<CollationSeq>> {
     let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
     let [test] = tests else {
@@ -860,70 +865,9 @@ fn check_typed_in_subquery(
         search(stored, BinaryExprSide::Rhs)?,
         search(left, BinaryExprSide::Lhs)?,
     ) else {
-        return Err(crate::LimboError::NotSupported(
-            "IN (subquery) on values that the engine cannot compare as the dialect does"
-                .to_string(),
-        ));
+        return Ok(None);
     };
-    crate::translate::collate::key_order_collation(typer, stored, order)
-}
-
-/// Casts the operands of `lhs IN (subquery)` as the `=` that the dialect
-/// chooses for each column says: the column of `lhs`, or the result column of
-/// the subquery in every SELECT of it.
-fn cast_in_subquery_operands(
-    lhs: &mut ast::Expr,
-    referenced_tables: &TableReferences,
-    plan: &mut Plan,
-    resolver: &Resolver,
-) -> Result<()> {
-    let lhs_columns = row_columns_mut(lhs);
-    if lhs_columns.len() != plan.select_result_columns().len() {
-        return Ok(());
-    }
-    for (column, lhs) in lhs_columns.into_iter().enumerate() {
-        let [lhs_cast, rhs_cast] = {
-            let lhs_context = ExprContext::new(Some(referenced_tables), resolver);
-            let rhs_context = ExprContext::new(Some(plan.select_table_references()), resolver);
-            crate::translate::expr::in_subquery_operator_casts(
-                lhs,
-                &lhs_context.type_env(),
-                &plan.select_result_columns()[column].expr,
-                &rhs_context.type_env(),
-                crate::translate::expr::expr_type::query_column_type(plan, column, resolver),
-                resolver,
-            )?
-        };
-        if let Some(type_name) = lhs_cast {
-            let value = std::mem::replace(lhs, ast::Expr::Literal(ast::Literal::Null));
-            *lhs = ast::Expr::Cast {
-                expr: Box::new(value),
-                type_name: Some(type_name),
-            };
-        }
-        if let Some(type_name) = rhs_cast {
-            plan.cast_select_result_column(column, &type_name)?;
-        }
-    }
-    Ok(())
-}
-
-/// The columns of `expr`: the values of a row value, or `expr` itself.
-fn row_columns_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
-    let values = match expr {
-        ast::Expr::Parenthesized(exprs) => exprs.len(),
-        _ => 0,
-    };
-    if values == 0 {
-        return vec![expr];
-    }
-    let ast::Expr::Parenthesized(exprs) = expr else {
-        unreachable!("the expression has values in parentheses");
-    };
-    if values == 1 {
-        return row_columns_mut(&mut exprs[0]);
-    }
-    exprs.iter_mut().map(|expr| expr.as_mut()).collect()
+    crate::translate::collate::key_order_collation(typer, stored, order).map(Some)
 }
 
 /// Assigns registers and cursors to the bound subqueries of a statement clause.
@@ -2743,6 +2687,28 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
         }
     }
 
+    // The value of `count(*) IN (SELECT ...)` is known only when the group is
+    // output, so its subquery must read the columns of that group.
+    let mut aggregate_in_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
+    if has_grouped_output {
+        for rc in &plan.result_columns {
+            walk_expr(&rc.expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+                if let ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: Some(lhs),
+                    ..
+                } = e
+                {
+                    if contains_aggregate(lhs, &plan.aggregates) {
+                        aggregate_in_subquery_ids.push(*subquery_id);
+                    }
+                }
+                Ok(WalkControl::Continue)
+            })
+            .expect("walking an expression with an infallible visitor cannot fail");
+        }
+    }
+
     let mut output_phase_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
     for subquery in plan.non_from_clause_subqueries.iter_mut() {
         // Binding marks a subquery that reads an aggregate this query computes.
@@ -2822,6 +2788,14 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
             SubqueryOrigin::SelectHaving | SubqueryOrigin::SelectOrderBy
                 if has_grouped_output
                     && !aggregate_subquery_ids.contains(&subquery.internal_id) =>
+            {
+                SubqueryEvalPhase::GroupedOutput
+            }
+            // A subquery that reads no outer column gives the same rows for
+            // each group, so it runs only once, before the loop.
+            SubqueryOrigin::SelectList
+                if subquery.correlated
+                    && aggregate_in_subquery_ids.contains(&subquery.internal_id) =>
             {
                 SubqueryEvalPhase::GroupedOutput
             }

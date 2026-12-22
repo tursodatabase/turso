@@ -229,28 +229,18 @@ expect error {
     operator does not exist: inet \+ inet
 }
 
-@compat-gap "operator:inet <<= inet"
 test inet-subnet-or-equal-operator {
     SELECT '10.0.0.0/8'::inet <<= '10.0.0.0/8'::inet;
 }
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    Unsupported operator: <<=
-}
 
-@compat-gap "operator:inet >>= inet"
 test inet-supernet-or-equal-operator {
     SELECT '10.0.0.0/8'::inet >>= '10.0.0.0/8'::inet;
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    Unsupported operator: >>=
 }
 
 test inet-plus-a-decimal {

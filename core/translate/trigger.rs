@@ -108,10 +108,11 @@ pub(super) fn translate_create_trigger(
         &normalized_trigger_name,
     ) && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            trigger_name.name.as_str()
-        );
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: trigger_name.name.as_str(),
+            },
+        ));
     }
     let namespace =
         resolve_create_trigger_namespace(resolver, &trigger_name, &tbl_name, temporary)?;
@@ -431,10 +432,8 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Cast { .. }
                 | ast::Expr::Collate(..)
                 | ast::Expr::DoublyQualified(..)
-                | ast::Expr::FieldAccess { .. }
                 | ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
-                | ast::Expr::TypedCall { .. }
                 | ast::Expr::Typed(_)
                 | ast::Expr::Unresolved(_)
                 | ast::Expr::MergedColumn(..)
@@ -445,7 +444,6 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::IsNull(..)
                 | ast::Expr::Like { .. }
                 | ast::Expr::Literal(..)
-                | ast::Expr::TypedConst { .. }
                 | ast::Expr::Name(..)
                 | ast::Expr::NotNull(..)
                 | ast::Expr::Parenthesized(..)
@@ -454,9 +452,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Unary(..)
                 | ast::Expr::Parameter(..)
                 | ast::Expr::SubqueryResult { .. }
-                | ast::Expr::Default
-                | ast::Expr::Array { .. }
-                | ast::Expr::Subscript { .. } => {}
+                | ast::Expr::Default => {}
             }
             Ok(WalkControl::Continue)
         })?;

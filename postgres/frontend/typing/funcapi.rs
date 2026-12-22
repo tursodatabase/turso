@@ -39,7 +39,7 @@ impl StatementTyperState {
     /// The table name and columns of a function call in FROM.
     /// - `call`: the typed call node, with its collations.
     /// - `name`: the function name as written.
-    pub(super) fn function_columns(
+    pub(crate) fn function_columns(
         &self,
         call: &Expr,
         name: &str,
@@ -306,7 +306,7 @@ fn get_func_result_name(procform: &ProcRow) -> Option<&str> {
         if result.is_some() {
             return None;
         }
-        result = Some(*names.get(i)?);
+        result = Some(names.get(i)?.as_ref());
     }
     result.filter(|name| !name.is_empty())
 }

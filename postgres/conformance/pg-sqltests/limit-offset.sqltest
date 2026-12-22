@@ -1,0 +1,278 @@
+# LIMIT and OFFSET are bound in the scope of the query
+# (transformLimitClause in parse_clause.c), so they can name its columns,
+# but PostgreSQL refuses a column of the query itself (checkExprIsVarFree).
+# The expected answers come from PostgreSQL 18.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+}
+
+@setup rows
+test limit-column-of-the-query-errors {
+    SELECT a FROM t LIMIT a;
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
+@setup rows
+test offset-column-of-the-query-errors {
+    SELECT a FROM t ORDER BY a LIMIT ALL OFFSET a;
+}
+@sqlstate 42P10
+expect error {
+    argument of OFFSET must not contain variables
+}
+
+@setup rows
+test limit-expression-of-a-qualified-column-errors {
+    SELECT a FROM t LIMIT t.a + 1;
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
+# PostgreSQL tables have no rowid column, so the name is an unknown column.
+@setup rows
+test limit-rowid-is-an-unknown-column {
+    SELECT a FROM t LIMIT rowid;
+}
+@sqlstate 42703
+expect error {
+    rowid
+}
+
+@setup rows
+test limit-rowid-in-a-subquery-is-an-unknown-column {
+    SELECT a FROM t LIMIT (SELECT rowid);
+}
+@sqlstate 42703
+expect error {
+    rowid
+}
+
+# PostgreSQL checks OFFSET before LIMIT (transformSelectStmt).
+@setup rows
+test unknown-column-in-offset-is-reported-before-a-column-in-limit {
+    SELECT a FROM t LIMIT a OFFSET zz;
+}
+@sqlstate 42703
+expect error {
+    zz
+}
+
+@setup rows
+test column-in-offset-is-reported-before-an-unknown-column-in-limit {
+    SELECT a FROM t LIMIT zz OFFSET a;
+}
+@sqlstate 42P10
+expect error {
+    argument of OFFSET must not contain variables
+}
+
+# An outer column in OFFSET is valid in PostgreSQL, so the LIMIT is checked next.
+@setup rows
+test column-in-limit-is-reported-after-an-outer-column-in-offset {
+    SELECT a FROM t t1 WHERE EXISTS (SELECT 1 FROM t t2 LIMIT t2.a OFFSET t1.a);
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
+@setup rows
+test unknown-column-in-limit-is-reported-after-an-outer-column-in-offset {
+    SELECT a FROM t t1 WHERE EXISTS (SELECT 1 FROM t t2 LIMIT zz OFFSET t1.a);
+}
+@sqlstate 42703
+expect error {
+    zz
+}
+
+# One column of the query itself is enough for the error, also next to a
+# column of an enclosing query (contain_vars_of_level in checkExprIsVarFree).
+@setup rows
+test limit-with-a-column-of-the-query-and-of-an-enclosing-query-errors {
+    SELECT (SELECT u.a FROM t u LIMIT u.a + t.a) FROM t;
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
+@setup rows
+test limit-subquery-that-reads-a-column-of-the-query-errors {
+    SELECT a FROM t LIMIT (SELECT a);
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
+@setup rows
+@compat-gap "syntax:limit"
+test limit-subquery-that-reads-a-column-of-an-enclosing-query {
+    SELECT (SELECT 1 LIMIT (SELECT t.a)) FROM t;
+}
+expect {
+    1
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in LIMIT is not supported
+}
+
+# PostgreSQL converts the argument to bigint before it looks for columns.
+@setup rows
+test limit-text-column-is-a-type-error {
+    SELECT a FROM t LIMIT b;
+}
+@sqlstate 42804
+expect error {
+    argument of LIMIT must be type bigint, not type text
+}
+
+@setup rows
+@compat-gap "syntax:limit"
+test offset-column-of-an-enclosing-query {
+    SELECT a, (SELECT u.a FROM t u ORDER BY u.a LIMIT 1 OFFSET t.a - 1) AS n FROM t ORDER BY a;
+}
+expect {
+    1|1
+    2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in OFFSET is not supported
+}
+
+# PostgreSQL computes the count of a subquery again for each row of the
+# enclosing query. tursopg refuses a column of an enclosing query there.
+@compat-gap "syntax:limit"
+test limit-column-of-an-enclosing-query {
+    SELECT a, ARRAY(SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT t.a)
+    FROM (VALUES (1), (2)) AS t(a) ORDER BY a;
+}
+expect {
+    1|{1}
+    2|{1,2}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in LIMIT is not supported
+}
+
+@compat-gap "syntax:limit"
+test limit-column-of-a-lateral-reference {
+    SELECT t.a, s.x
+    FROM (VALUES (1), (2)) AS t(a),
+         LATERAL (SELECT x FROM (VALUES (10), (20), (30)) AS v(x) ORDER BY x LIMIT t.a) AS s
+    ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|10
+    2|20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in LIMIT is not supported
+}
+
+@compat-gap "syntax:limit"
+test offset-column-of-a-lateral-reference {
+    SELECT t.a, s.x
+    FROM (VALUES (1), (2)) AS t(a),
+         LATERAL (SELECT x FROM (VALUES (10), (20), (30)) AS v(x) ORDER BY x LIMIT 1 OFFSET t.a) AS s
+    ORDER BY 1, 2;
+}
+expect {
+    1|20
+    2|30
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in OFFSET is not supported
+}
+
+@compat-gap "syntax:limit"
+test negative-limit-column-of-an-enclosing-query-is-an-error {
+    SELECT a FROM (VALUES (1), (-1)) AS t(a)
+    WHERE EXISTS (SELECT 1 FROM (VALUES (1)) AS v(x) LIMIT t.a) ORDER BY a;
+}
+@sqlstate 2201W
+expect error {
+    LIMIT must not be negative
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in LIMIT is not supported
+}
+
+# A subquery gives the count of a LIMIT and of an OFFSET.
+test limit-and-offset-subqueries-give-the-counts {
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT 2);
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT 2::bigint);
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT 1) OFFSET (SELECT 1);
+}
+expect {
+    1
+    2
+    1
+    2
+    2
+}
+
+test limit-null-subquery-is-no-limit {
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT NULL::bigint);
+}
+expect {
+    1
+    2
+    3
+}
+
+test set-operation-limit-and-offset-subqueries-give-the-counts {
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT (SELECT 2);
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 ORDER BY 1 LIMIT NULL OFFSET (SELECT 2);
+}
+expect {
+    1
+    2
+    3
+}
+
+# The LIMIT of a scalar subquery has the rules of each LIMIT: a subquery gives
+# the count, NULL is no limit, and a negative count is an error.
+test scalar-subquery-limit-subquery-gives-the-count {
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT (SELECT 1));
+    SELECT 5 = (SELECT x FROM (VALUES (5), (6)) AS v(x) ORDER BY x LIMIT (SELECT 1));
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT 1 OFFSET 1);
+}
+expect {
+    1
+    t
+    2
+}
+
+test scalar-subquery-limit-null-reads-every-row {
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT NULL);
+}
+@sqlstate 21000
+expect error {
+    more than one row returned by a subquery used as an expression
+}
+
+test scalar-subquery-limit-negative-is-an-error {
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT -1);
+}
+@sqlstate 2201W
+expect error {
+    LIMIT must not be negative
+}

@@ -1,0 +1,580 @@
+# A column of an enum type as a key of a stored index: CREATE INDEX, UNIQUE,
+# PRIMARY KEY and the parent key of a foreign key. PostgreSQL orders the keys
+# with enum_cmp, the comparison function of the btree operator family
+# enum_ops of the type: in the order of the labels, not of their texts. The
+# expected rows and errors are PostgreSQL 18's.
+
+@database :memory:
+
+setup moods {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (id int, m mood);
+    CREATE INDEX t_m ON t (m);
+    INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok'), (4, NULL), (5, 'sad'), (6, 'happy');
+}
+
+@setup moods
+test enum-index-finds-the-rows-of-a-label {
+    SELECT id FROM t WHERE m = 'happy' ORDER BY id;
+    SELECT id FROM t WHERE m = 'sad' ORDER BY id;
+    SELECT id FROM t WHERE 'ok' = m;
+    SELECT id FROM t WHERE m IN ('sad', 'ok') ORDER BY id;
+    SELECT count(*) FROM t WHERE m <> 'ok';
+}
+expect {
+    1
+    6
+    2
+    5
+    3
+    2
+    3
+    5
+    4
+}
+
+@setup moods
+test enum-index-range-search-gives-rows-in-the-order-of-the-labels {
+    SELECT id, m FROM t WHERE m > 'sad' ORDER BY m, id;
+    SELECT id, m FROM t WHERE m >= 'ok' ORDER BY m DESC, id;
+    SELECT id, m FROM t WHERE m < 'happy' ORDER BY m, id;
+    SELECT id, m FROM t WHERE m <= 'sad' ORDER BY m, id;
+    SELECT id, m FROM t WHERE m BETWEEN 'sad' AND 'ok' ORDER BY m, id;
+    SELECT id, m FROM t WHERE 'ok' < m ORDER BY id;
+}
+expect {
+    3|ok
+    1|happy
+    6|happy
+    1|happy
+    6|happy
+    3|ok
+    2|sad
+    5|sad
+    3|ok
+    2|sad
+    5|sad
+    2|sad
+    5|sad
+    3|ok
+    1|happy
+    6|happy
+}
+
+@setup moods
+test enum-order-by-through-the-index-follows-the-labels {
+    SELECT id, m FROM t ORDER BY m, id;
+    SELECT id, m FROM t ORDER BY m DESC, id;
+    SELECT id, m FROM t ORDER BY m NULLS FIRST, id;
+    SELECT m FROM t ORDER BY m LIMIT 3;
+    SELECT min(m), max(m) FROM t;
+    SELECT DISTINCT m FROM t WHERE m IS NOT NULL ORDER BY m;
+}
+expect {
+    2|sad
+    5|sad
+    3|ok
+    1|happy
+    6|happy
+    4|
+    4|
+    1|happy
+    6|happy
+    3|ok
+    2|sad
+    5|sad
+    4|
+    2|sad
+    5|sad
+    3|ok
+    1|happy
+    6|happy
+    sad
+    sad
+    ok
+    sad|happy
+    sad
+    ok
+    happy
+}
+
+@setup moods
+test enum-index-follows-update-and-delete {
+    UPDATE t SET m = 'ok' WHERE m = 'sad';
+    DELETE FROM t WHERE m = 'happy';
+    UPDATE t SET m = 'happy' WHERE id = 4;
+    SELECT id, m FROM t WHERE m >= 'sad' ORDER BY m, id;
+    SELECT id FROM t WHERE m = 'sad';
+}
+expect {
+    2|ok
+    3|ok
+    5|ok
+    4|happy
+}
+
+@setup moods
+test enum-index-with-two-keys-orders-by-label-then-number {
+    CREATE INDEX t_m_id ON t (m DESC, id);
+    CREATE INDEX t_id_m ON t (id, m);
+    SELECT id, m FROM t WHERE m = 'sad' AND id > 2;
+    SELECT id, m FROM t WHERE id = 3 AND m >= 'ok';
+    SELECT id, m FROM t WHERE m IS NOT NULL ORDER BY m DESC, id;
+}
+expect {
+    5|sad
+    3|ok
+    1|happy
+    6|happy
+    3|ok
+    2|sad
+    5|sad
+}
+
+@setup moods
+test enum-index-key-joins-two-tables {
+    CREATE TABLE names (m mood PRIMARY KEY, name text);
+    INSERT INTO names VALUES ('happy', 'H'), ('sad', 'S'), ('ok', 'O');
+    SELECT t.id, names.name FROM t JOIN names ON names.m = t.m ORDER BY t.id;
+    SELECT names.name, count(t.id) FROM names LEFT JOIN t ON t.m = names.m AND t.id > 2 GROUP BY names.name, names.m ORDER BY names.m;
+}
+expect {
+    1|H
+    2|S
+    3|O
+    5|S
+    6|H
+    S|1
+    O|1
+    H|1
+}
+
+test enum-unique-refuses-a-duplicate-label {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE u (m mood UNIQUE);
+    INSERT INTO u VALUES ('ok'), (NULL), (NULL), ('sad');
+    INSERT INTO u VALUES ('ok');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "u_m_key"
+}
+
+test enum-unique-keeps-the-rows-after-a-refused-duplicate {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE u (id int, m mood UNIQUE);
+    INSERT INTO u VALUES (1, 'ok'), (2, NULL), (3, NULL), (4, 'sad');
+    INSERT INTO u VALUES (5, 'happy'), (6, 'sad') ON CONFLICT (m) DO NOTHING;
+    INSERT INTO u VALUES (7, 'ok') ON CONFLICT (m) DO UPDATE SET id = 70;
+    SELECT id, m FROM u ORDER BY m, id;
+}
+expect {
+    4|sad
+    70|ok
+    5|happy
+    2|
+    3|
+}
+
+test enum-primary-key-refuses-a-duplicate-label {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE pk (m mood PRIMARY KEY, n int);
+    INSERT INTO pk VALUES ('happy', 1), ('sad', 2);
+    INSERT INTO pk VALUES ('sad', 3);
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "pk_pkey"
+}
+
+test enum-primary-key-refuses-an-update-to-a-label-of-another-row {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE pk (m mood PRIMARY KEY, n int);
+    INSERT INTO pk VALUES ('happy', 1), ('sad', 2);
+    UPDATE pk SET m = 'ok' WHERE m = 'sad';
+    UPDATE pk SET m = 'happy' WHERE m = 'ok';
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "pk_pkey"
+}
+
+test enum-primary-key-gives-rows-in-the-order-of-the-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE pk (m mood PRIMARY KEY, n int);
+    INSERT INTO pk VALUES ('happy', 1), ('sad', 2), ('ok', 3);
+    SELECT m, n FROM pk ORDER BY m;
+    SELECT n FROM pk WHERE m = 'ok';
+    SELECT n FROM pk WHERE m > 'sad' ORDER BY m DESC;
+    DELETE FROM pk WHERE m < 'happy';
+    SELECT m, n FROM pk;
+}
+expect {
+    sad|2
+    ok|3
+    happy|1
+    3
+    1
+    3
+    happy|1
+}
+
+test enum-primary-key-rejects-null {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE pk (m mood PRIMARY KEY, n int);
+    INSERT INTO pk VALUES (NULL, 1);
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "m" of relation "pk" violates not-null constraint
+}
+
+test enum-added-unique-constraint-finds-two-rows-of-one-label {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE u (m mood);
+    INSERT INTO u VALUES ('ok'), ('sad'), ('ok');
+    ALTER TABLE u ADD CONSTRAINT u_m_key UNIQUE (m);
+}
+@sqlstate 23505
+expect error {
+    (?-i)could not create unique index "u_m_key"
+}
+
+test enum-added-unique-constraint-refuses-a-later-duplicate {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE u (m mood);
+    INSERT INTO u VALUES ('ok'), ('sad');
+    ALTER TABLE u ADD CONSTRAINT u_m_key UNIQUE (m);
+    INSERT INTO u VALUES ('sad');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "u_m_key"
+}
+
+test enum-unique-index-made-after-the-rows-refuses-a-duplicate {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE u (m mood);
+    INSERT INTO u VALUES ('happy'), ('sad');
+    CREATE UNIQUE INDEX u_m ON u (m);
+    INSERT INTO u VALUES ('happy');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "u_m"
+}
+
+setup colors {
+    CREATE TYPE color AS ENUM ('red', 'green', 'blue');
+    CREATE TABLE p (id color PRIMARY KEY);
+    CREATE TABLE c (n int, pid color REFERENCES p (id));
+    INSERT INTO p VALUES ('blue'), ('red');
+    INSERT INTO c VALUES (1, 'red'), (2, NULL);
+}
+
+@setup colors
+test enum-foreign-key-accepts-a-label-of-the-parent {
+    INSERT INTO c VALUES (3, 'blue');
+    SELECT n, pid FROM c ORDER BY pid, n;
+    SELECT c.n FROM c JOIN p ON p.id = c.pid ORDER BY p.id;
+}
+expect {
+    1|red
+    3|blue
+    2|
+    1
+    3
+}
+
+@setup colors
+test enum-foreign-key-refuses-a-label-with-no-parent-row {
+    INSERT INTO c VALUES (3, 'green');
+}
+@sqlstate 23503
+expect error {
+    (?-i)insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+
+@setup colors
+test enum-foreign-key-refuses-an-update-to-a-label-with-no-parent-row {
+    UPDATE c SET pid = 'green' WHERE n = 1;
+}
+@sqlstate 23503
+expect error {
+    (?-i)insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+
+@setup colors
+test enum-foreign-key-blocks-the-delete-of-a-referenced-label {
+    DELETE FROM p WHERE id = 'red';
+}
+@sqlstate 23503
+expect error {
+    (?-i)update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c"
+}
+
+@setup colors
+test enum-foreign-key-lets-a-label-with-no-child-row-go {
+    DELETE FROM p WHERE id = 'blue';
+    SELECT id FROM p;
+}
+expect {
+    red
+}
+
+test enum-foreign-key-cascades-on-the-key-of-the-parent {
+    CREATE TYPE color AS ENUM ('red', 'green', 'blue');
+    CREATE TABLE p (id color PRIMARY KEY);
+    CREATE TABLE c (n int, pid color REFERENCES p (id) ON UPDATE CASCADE ON DELETE CASCADE);
+    CREATE INDEX c_pid ON c (pid);
+    INSERT INTO p VALUES ('blue'), ('red');
+    INSERT INTO c VALUES (1, 'red'), (2, 'blue'), (3, 'red');
+    UPDATE p SET id = 'green' WHERE id = 'red';
+    SELECT n, pid FROM c ORDER BY pid, n;
+    DELETE FROM p WHERE id = 'green';
+    SELECT n, pid FROM c ORDER BY pid, n;
+}
+expect {
+    1|green
+    3|green
+    2|blue
+    2|blue
+}
+
+# A label that ALTER TYPE adds at the end gets an even oid above the oids of
+# the other labels, so the index needs no new order for it.
+@setup moods
+test enum-index-takes-a-label-added-at-the-end {
+    ALTER TYPE mood ADD VALUE 'great';
+    INSERT INTO t VALUES (7, 'great');
+    SELECT id, m FROM t WHERE m > 'ok' ORDER BY m, id;
+    SELECT id FROM t WHERE m = 'great';
+    SELECT id, m FROM t WHERE m < 'great' AND m > 'sad' ORDER BY m, id;
+}
+expect {
+    1|happy
+    6|happy
+    7|great
+    7
+    3|ok
+    1|happy
+    6|happy
+}
+
+test enum-unique-takes-a-label-added-at-the-end {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE u (m mood UNIQUE);
+    INSERT INTO u VALUES ('happy');
+    ALTER TYPE mood ADD VALUE 'great' AFTER 'happy';
+    INSERT INTO u VALUES ('great');
+    INSERT INTO u VALUES ('great');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "u_m_key"
+}
+
+# A label that ALTER TYPE puts before another label gets an odd oid, and
+# enum_cmp then reads the sort orders of pg_enum. An index made after the
+# label has them.
+test enum-index-made-after-a-label-was-put-between-two-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    ALTER TYPE mood ADD VALUE 'fine' AFTER 'ok';
+    ALTER TYPE mood ADD VALUE 'awful' BEFORE 'sad';
+    CREATE TABLE t (id int, m mood);
+    CREATE INDEX t_m ON t (m);
+    INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok'), (4, 'meh'), (5, 'fine'), (6, 'awful'), (7, 'meh');
+    SELECT id, m FROM t WHERE m > 'sad' ORDER BY m, id;
+    SELECT id, m FROM t WHERE m < 'ok' ORDER BY m DESC, id;
+    SELECT id FROM t WHERE m = 'meh' ORDER BY id;
+    SELECT id FROM t WHERE m BETWEEN 'meh' AND 'fine' ORDER BY m, id;
+    SELECT id FROM t WHERE m <= 'awful';
+}
+expect {
+    4|meh
+    7|meh
+    3|ok
+    5|fine
+    1|happy
+    4|meh
+    7|meh
+    2|sad
+    6|awful
+    4
+    7
+    4
+    7
+    3
+    5
+    6
+}
+
+test enum-unique-made-after-a-label-was-put-between-two-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    CREATE TABLE u (m mood PRIMARY KEY);
+    INSERT INTO u VALUES ('ok'), ('meh'), ('sad');
+    INSERT INTO u VALUES ('meh');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "u_pkey"
+}
+
+# tursopg refuses a label that needs an odd oid when an index key has the
+# type: the keys of the index compare with the catalog of the schema that
+# made the index, which does not have the new label.
+@setup moods
+@compat-gap "syntax:alter-type"
+test enum-index-takes-a-label-put-between-two-labels {
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO t VALUES (7, 'meh');
+    SELECT id, m FROM t WHERE m > 'sad' ORDER BY m, id;
+    SELECT id, m FROM t WHERE m < 'ok' ORDER BY m, id;
+}
+expect {
+    7|meh
+    3|ok
+    1|happy
+    6|happy
+    2|sad
+    5|sad
+    7|meh
+}
+@sqlstate 0A000
+expect @tursopg error {
+    (?-i)ALTER TYPE ... ADD VALUE of a label that is not the last label of mood, which is the type of a key of an index, is not supported
+}
+
+@compat-gap "syntax:alter-type"
+test enum-key-of-a-domain-takes-a-label-put-between-two-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE DOMAIN feeling AS mood;
+    CREATE TABLE u (m feeling UNIQUE);
+    INSERT INTO u VALUES ('ok');
+    ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad';
+    INSERT INTO u VALUES ('meh');
+    SELECT m FROM u ORDER BY m;
+}
+expect {
+    meh
+    ok
+}
+@sqlstate 0A000
+expect @tursopg error {
+    (?-i)ALTER TYPE ... ADD VALUE of a label that is not the last label of mood, which is the type of a key of an index, is not supported
+}
+
+# An array key compares its elements with the comparison of the enum.
+@compat-gap "syntax:alter-type"
+test enum-array-key-takes-a-label-put-between-two-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE u (m mood[] UNIQUE);
+    INSERT INTO u VALUES ('{ok}');
+    ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad';
+    INSERT INTO u VALUES ('{meh}');
+    SELECT m FROM u ORDER BY m;
+}
+expect {
+    {meh}
+    {ok}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    (?-i)ALTER TYPE ... ADD VALUE of a label that is not the last label of mood, which is the type of a key of an index, is not supported
+}
+
+# The label `meh` has an odd oid, so each comparison with it reads the sort
+# orders of the catalog. tursopg refuses each new label for such a type when
+# an index key has the type, also a label at the end.
+@compat-gap "syntax:alter-type"
+test enum-index-of-a-type-with-a-label-between-two-labels-takes-a-last-label {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    CREATE TABLE t (id int, m mood);
+    CREATE INDEX t_m ON t (m);
+    INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'meh');
+    ALTER TYPE mood ADD VALUE 'joy';
+    INSERT INTO t VALUES (4, 'joy'), (5, 'meh'), (6, 'ok');
+    SELECT id, m FROM t WHERE m > 'sad' ORDER BY m, id;
+}
+expect {
+    3|meh
+    5|meh
+    6|ok
+    1|happy
+    4|joy
+}
+@sqlstate 0A000
+expect @tursopg error {
+    (?-i)ALTER TYPE ... ADD VALUE for mood, which has a label that was not its last label when it was added and is the type of a key of an index, is not supported
+}
+
+# The refusal is only for an enum with an index key. After DROP INDEX the
+# label is added, and a new index has its order.
+@setup moods
+test enum-label-put-between-two-labels-after-the-index-is-dropped {
+    DROP INDEX t_m;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO t VALUES (7, 'meh');
+    CREATE INDEX t_m ON t (m);
+    SELECT id, m FROM t WHERE m > 'sad' AND m < 'happy' ORDER BY m, id;
+    SELECT id FROM t WHERE m = 'meh';
+}
+expect {
+    7|meh
+    3|ok
+    7
+}
+
+# RENAME VALUE changes neither the oid nor the sort order of the label.
+@setup moods
+test enum-index-keeps-the-rows-of-a-renamed-label {
+    ALTER TYPE mood RENAME VALUE 'ok' TO 'fine';
+    INSERT INTO t VALUES (7, 'fine');
+    SELECT id, m FROM t WHERE m = 'fine' ORDER BY id;
+    SELECT id, m FROM t WHERE m > 'sad' ORDER BY m, id;
+}
+expect {
+    3|fine
+    7|fine
+    3|fine
+    7|fine
+    1|happy
+    6|happy
+}
+
+test enum-key-of-a-domain-over-an-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE DOMAIN feeling AS mood CHECK (VALUE <> 'sad');
+    CREATE TABLE u (id int, m feeling UNIQUE);
+    INSERT INTO u VALUES (1, 'happy'), (2, 'ok');
+    SELECT id FROM u WHERE m::mood = 'ok';
+    SELECT id FROM u ORDER BY m;
+    INSERT INTO u VALUES (3, 'happy');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "u_m_key"
+}
+
+# Two enums whose labels have the same texts in another order: each index
+# has the order of its own type.
+test enum-indexes-of-two-enums-with-the-same-labels {
+    CREATE TYPE up AS ENUM ('a', 'b', 'c');
+    CREATE TYPE down AS ENUM ('c', 'b', 'a');
+    CREATE TABLE t (id int, u up, d down);
+    CREATE INDEX t_u ON t (u);
+    CREATE INDEX t_d ON t (d);
+    INSERT INTO t VALUES (1, 'a', 'a'), (2, 'b', 'b'), (3, 'c', 'c');
+    SELECT id FROM t WHERE u > 'a' ORDER BY u;
+    SELECT id FROM t WHERE d > 'b' ORDER BY d;
+    SELECT id FROM t WHERE d < 'b' ORDER BY d;
+}
+expect {
+    2
+    3
+    1
+    3
+}

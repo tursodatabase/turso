@@ -20,29 +20,6 @@ pub enum DataType {
     Any,
     /// PostgreSQL `boolean`. Only the PostgreSQL dialect generates it.
     Boolean,
-    IntegerArray,
-    RealArray,
-    TextArray,
-}
-
-impl DataType {
-    /// Returns true if this is an array type.
-    pub(crate) fn is_array(&self) -> bool {
-        matches!(
-            self,
-            DataType::IntegerArray | DataType::RealArray | DataType::TextArray
-        )
-    }
-
-    /// Returns the element type for array types, or None for scalars.
-    pub(crate) fn array_element_type(&self) -> Option<DataType> {
-        match self {
-            DataType::IntegerArray => Some(DataType::Integer),
-            DataType::RealArray => Some(DataType::Real),
-            DataType::TextArray => Some(DataType::Text),
-            _ => None,
-        }
-    }
 }
 
 impl fmt::Display for DataType {
@@ -56,9 +33,6 @@ impl fmt::Display for DataType {
             DataType::Numeric => write!(f, "NUMERIC"),
             DataType::Any => Ok(()),
             DataType::Boolean => write!(f, "BOOLEAN"),
-            DataType::IntegerArray => write!(f, "INTEGER[]"),
-            DataType::RealArray => write!(f, "REAL[]"),
-            DataType::TextArray => write!(f, "TEXT[]"),
         }
     }
 }
@@ -315,12 +289,7 @@ impl Table {
     pub(crate) fn filterable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
         self.columns
             .iter()
-            .filter(|c| c.data_type != DataType::Blob && !c.data_type.is_array())
-    }
-
-    /// Returns only array-typed columns.
-    pub(crate) fn array_columns(&self) -> impl Iterator<Item = &ColumnDef> {
-        self.columns.iter().filter(|c| c.data_type.is_array())
+            .filter(|c| c.data_type != DataType::Blob)
     }
 
     /// Returns columns with a specific data type.

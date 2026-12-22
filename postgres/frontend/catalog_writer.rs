@@ -535,8 +535,20 @@ pub(crate) fn emit_oid_reference(
     oid_reg: usize,
     dest: usize,
 ) {
+    emit_text_around_oid(program, format!("{{\"{key}\":"), oid_reg, "}", dest);
+}
+
+/// Emits the text `before`, the oid that the register `oid_reg` holds, and
+/// `after` into the register `dest`.
+pub(crate) fn emit_text_around_oid(
+    program: &mut ProgramBuilder,
+    before: String,
+    oid_reg: usize,
+    after: &str,
+    dest: usize,
+) {
     program.emit_insn(Insn::String8 {
-        value: format!("{{\"{key}\":"),
+        value: before,
         dest,
     });
     program.emit_insn(Insn::Concat {
@@ -544,7 +556,7 @@ pub(crate) fn emit_oid_reference(
         rhs: oid_reg,
         dest,
     });
-    let end_reg = program.emit_string8_new_reg("}".to_string());
+    let end_reg = program.emit_string8_new_reg(after.to_string());
     program.emit_insn(Insn::Concat {
         lhs: dest,
         rhs: end_reg,

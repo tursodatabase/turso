@@ -1,0 +1,110 @@
+# The columns of a join in parentheses that the query around it reads: each
+# column of each table of the join, and one column for each name of USING.
+# PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE ca (x int);
+    CREATE TABLE cb (y int);
+    CREATE TABLE cc (z int);
+    CREATE TABLE pa (x int, y int);
+    CREATE TABLE pc (k int, v int);
+    CREATE TABLE pn (x numeric, w text);
+    INSERT INTO ca VALUES (1);
+    INSERT INTO cb VALUES (2), (4);
+    INSERT INTO cc VALUES (3);
+    INSERT INTO pa VALUES (1, 10), (2, 20);
+    INSERT INTO pc VALUES (1, 1), (3, 4);
+    INSERT INTO pn VALUES (1.0, 'one'), (5, 'five');
+}
+
+@setup tables
+test star-of-a-join-of-a-table-and-a-parenthesized-join {
+    SELECT * FROM pc LEFT JOIN (pa JOIN pn ON pa.x = pn.x) ON pc.k = pa.x ORDER BY pc.k, w;
+}
+expect {
+    1|1|1|10|1.0|one
+    3|4||||
+}
+
+@setup tables
+test parenthesized-join-in-a-parenthesized-join {
+    SELECT * FROM pc JOIN (pa JOIN (cb JOIN cc ON cb.y < cc.z) ON pa.x < cb.y) ON pc.k = pa.x ORDER BY 1, 2;
+}
+expect {
+    1|1|1|10|2|3
+}
+
+@setup tables
+test columns-of-a-parenthesized-join-have-their-types {
+    SELECT pa.y + 1, w || '!' FROM pc JOIN (pa JOIN pn ON pa.x = pn.x) ON pc.k = pa.x WHERE w LIKE 'o%' ORDER BY pa.y;
+    SELECT count(*), sum(pa.y), max(w) FROM pc JOIN (pa JOIN pn ON pa.x = pn.x) ON pc.k = pa.x;
+    SELECT pg_typeof(pa.y), pg_typeof(pn.x), pg_typeof(w) FROM pc JOIN (pa JOIN pn ON pa.x = pn.x) ON pc.k = pa.x;
+}
+expect {
+    11|one!
+    1|10|one
+    integer|numeric|text
+}
+
+@setup tables
+test parenthesized-join-with-using {
+    SELECT * FROM pc LEFT JOIN (pa JOIN ca USING (x)) ON pc.k = pa.x ORDER BY 1;
+    SELECT x, pa.x, ca.x, y FROM pc JOIN (pa JOIN ca USING (x)) ON pc.k = pa.x ORDER BY 1;
+    SELECT * FROM (pa NATURAL JOIN ca) ORDER BY 1;
+    SELECT * FROM (pa JOIN (VALUES (1, 'a'), (2, 'b')) v(x, t) USING (x)) ORDER BY 1;
+}
+expect {
+    1|1|1|10
+    3|4||
+    1|1|1|10
+    1|10
+    1|10|a
+    2|20|b
+}
+
+@setup tables
+test parenthesized-join-in-a-correlated-subquery {
+    SELECT k FROM pc WHERE EXISTS (SELECT 1 FROM ca JOIN (pa JOIN pn ON pa.x = pn.x) ON ca.x = pa.x WHERE pa.x = pc.k);
+}
+expect {
+    1
+}
+
+@setup tables
+test parenthesized-join-has-no-row-id-column {
+    SELECT pa.rowid FROM pc JOIN (pa JOIN ca ON pa.x = ca.x) ON true;
+}
+@sqlstate 42703
+expect error {
+}
+
+# FIXME(pg-typer-hooks): the column that a FULL JOIN USING merges is COALESCE
+# of the two columns. tursopg has no typed COALESCE for it.
+@setup tables
+@compat-gap "syntax:join-using"
+test parenthesized-full-join-with-using {
+    SELECT y FROM pc JOIN (pa FULL JOIN ca USING (x)) ON pc.k = pa.x ORDER BY 1;
+}
+expect {
+    10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column that JOIN USING merges from several tables
+}
+
+@setup tables
+@compat-gap "syntax:join-using"
+test star-of-a-full-join-with-using {
+    SELECT * FROM pa FULL JOIN ca USING (x) ORDER BY 1;
+}
+expect {
+    1|10
+    2|20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column that JOIN USING merges from several tables
+}

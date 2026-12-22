@@ -5,26 +5,27 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
-use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
+use crate::catalog::{self, PostgresDialect, BUILTIN_SCHEMA_NAMES};
+use crate::catalog_functions::{
+    parse_regclass, regclass_oid_of_text, regtype_oid_of_text, RegClassInput,
+};
 use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
+    sqlstate_error_with_hint,
 };
+use crate::functions::lsyscache::{REGCLASSOID, UNKNOWNOID};
 use crate::identifiers::PostgresIdentRules;
 use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
-use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
     find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
     SettingScope,
 };
 use crate::sql_functions;
-use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
+use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole, Warning};
 use turso_core::ast::{self};
-use turso_core::dialect::Dialect;
-use turso_core::function::Func;
 use turso_core::schema::ident::Ident;
-use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
@@ -34,22 +35,23 @@ use turso_core::{DependentObject, NamespaceId, NamespaceRef};
 use turso_pg_catalog::errcodes::{
     ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
     ERRCODE_DUPLICATE_SCHEMA, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
-    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_NAME, ERRCODE_INVALID_PARAMETER_VALUE,
-    ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_IO_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-    ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_FILE, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_INVALID_NAME, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_SCHEMA_NAME,
+    ERRCODE_IO_ERROR, ERRCODE_NO_ACTIVE_SQL_TRANSACTION, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_FILE,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
-    check_enum_labels, create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt,
-    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode,
-    unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
-    FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
-    PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt, is_drop_matview,
+    is_information_schema_view, is_tx_exit_stmt, lock_table_names, set_transaction_access_mode,
+    unnamed_index_name, unqualified_create_table_name_location, FrontendStmt, NameUse,
+    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
+    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
+    PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
+use turso_pg_parser::type_stmt::PgTypeStmt;
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
 use turso_pg_parser::StatementTarget;
@@ -85,7 +87,6 @@ pub(crate) const DEFAULT_SEARCH_PATH: &str = "\"$user\", public";
 pub fn tursopg_database_opts() -> turso_core::DatabaseOpts {
     turso_core::DatabaseOpts::new()
         .with_views(true)
-        .with_custom_types(true)
         .with_encryption(true)
         .with_index_method(true)
 }
@@ -98,29 +99,11 @@ pub fn open_database(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
-    open_database_with_typing(path, vfs, flags, opts, TypingMode::default())
-}
-
-/// Like [open_database], where `typing` says what statements do with the
-/// parts that the PostgreSQL typer can't type.
-pub fn open_database_with_typing(
-    path: &str,
-    vfs: Option<&str>,
-    flags: turso_core::OpenFlags,
-    opts: turso_core::DatabaseOpts,
-    typing: TypingMode,
-) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
     let io = match vfs {
         Some(vfs) => turso_core::Database::io_for_vfs(vfs)?,
         None => turso_core::Database::io_for_path(path)?,
     };
-    let db = open_with_dialect(
-        io.clone(),
-        path,
-        flags,
-        opts,
-        PostgresDialect::with_typing(typing),
-    )?;
+    let db = open_with_io(io.clone(), path, flags, opts)?;
     Ok((io, db))
 }
 
@@ -132,15 +115,14 @@ pub fn open_database_with_io(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<Arc<turso_core::Database>> {
-    open_with_dialect(io, path, flags, opts, PostgresDialect::default())
+    open_with_io(io, path, flags, opts)
 }
 
-pub(crate) fn open_with_dialect(
+fn open_with_io(
     io: Arc<dyn turso_core::IO>,
     path: &str,
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
-    dialect: impl Dialect,
 ) -> crate::Result<Arc<turso_core::Database>> {
     let is_empty =
         turso_core::is_memory_like(path) || io.open_file(path, flags, true)?.size()? == 0;
@@ -149,7 +131,7 @@ pub(crate) fn open_with_dialect(
     }
     let file = io.open_file(path, flags, true)?;
     let db_file = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
-    let options = turso_core::OpenOptions::new(Arc::new(dialect))
+    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect))
         .storage(db_file)
         .flags(flags)
         .db_opts(opts.with_mvcc(true));
@@ -183,7 +165,7 @@ fn refuse_a_file_with_tables_in_no_schema(
     let db = turso_core::Database::open(
         io.clone(),
         path,
-        turso_core::OpenOptions::new(Arc::new(PostgresDialect::default()))
+        turso_core::OpenOptions::new(Arc::new(PostgresDialect))
             .flags(flags | turso_core::OpenFlags::ReadOnly)
             .db_opts(opts.with_mvcc(false)),
     )?;
@@ -217,6 +199,8 @@ impl PgConnection {
         })
     }
 
+    /// Core's connection. A value bound on its statements must already be a stored value.
+    /// [crate::Statement::bind_at] converts a client value.
     pub fn inner(&self) -> &Arc<Connection> {
         &self.inner.conn
     }
@@ -229,6 +213,11 @@ impl PgConnection {
         if !self.inner.conn.get_auto_commit() {
             self.inner.tx.abort();
         }
+    }
+
+    /// Takes the warnings raised since the last call, oldest first.
+    pub fn take_warnings(&self) -> Vec<Warning> {
+        self.inner.tx.take_warnings()
     }
 
     pub fn transaction_state(&self) -> TransactionState {
@@ -246,7 +235,7 @@ impl PgConnection {
         &self,
         sql: &str,
     ) -> crate::Result<(Vec<Option<turso_core::ast::DialectType>>, usize)> {
-        let Translation::Translated(stmt) = translate_statement(&self.inner, sql)? else {
+        let Translation::Translated(stmt) = translate_statement(&self.inner, sql, &[])? else {
             return Err(crate::error::not_supported("analysis of a frontend command").into());
         };
         let translated = stmt.translated;
@@ -301,7 +290,7 @@ impl PgConnection {
     }
 
     pub fn execute(&self, sql: impl AsRef<str>) -> crate::Result<()> {
-        for stmt in self.query_runner(sql.as_ref().as_bytes()) {
+        for stmt in self.query_runner(sql.as_ref()) {
             if let Some(mut stmt) = stmt? {
                 turso_macros::funnel_bypass!(
                     id = "pg-nonblocking-step",
@@ -322,7 +311,7 @@ impl PgConnection {
         Ok(())
     }
 
-    pub fn query_runner<'a>(&'a self, sql: &'a [u8]) -> PgQueryRunner<'a> {
+    pub fn query_runner<'a>(&'a self, sql: &'a str) -> PgQueryRunner<'a> {
         PgQueryRunner::new(&self.inner, sql)
     }
 }
@@ -334,8 +323,7 @@ pub struct PgQueryRunner<'a> {
 }
 
 impl<'a> PgQueryRunner<'a> {
-    fn new(conn: &'a Arc<PgConnectionInner>, sql: &'a [u8]) -> Self {
-        let sql = str::from_utf8(sql).unwrap_or("");
+    fn new(conn: &'a Arc<PgConnectionInner>, sql: &'a str) -> Self {
         Self {
             conn,
             stmts: split_statements(sql)
@@ -438,8 +426,10 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
             "The supplied SQL string contains no statements".to_string(),
         ));
     }
+    // Warnings belong to one statement. Drop those that the caller did not take.
+    pg_conn.tx.take_warnings();
     let was_aborted = pg_conn.tx.is_aborted();
-    let result = prepare_statement_inner(pg_conn, sql);
+    let result = prepare_statement_inner(pg_conn, sql, &[]);
     // In PostgreSQL any error inside a transaction block aborts the block,
     // including errors raised before execution: syntax errors, unknown
     // objects, unsupported statements. A snapshot-taking statement that
@@ -458,17 +448,19 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
     result
 }
 
+/// Prepares `sql`. `parameter_types` are the types that PREPARE declares for `$1`, `$2`, ...
 fn prepare_statement_inner(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
+    parameter_types: &[ast::Type],
 ) -> Result<crate::Statement> {
     let TranslatedStatement {
         translated,
+        command,
         sql,
         result_kind,
         marks_query_start,
-        enum_labels,
-    } = match translate_statement(pg_conn, sql)? {
+    } = match translate_statement(pg_conn, sql, parameter_types)? {
         Translation::Prepared(stmt) => return Ok(*stmt),
         Translation::Translated(translated) => *translated,
     };
@@ -478,19 +470,10 @@ fn prepare_statement_inner(
     let post_run = tx_state_post_run(pg_conn, translated.cmd.stmt(), role);
 
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
-        let labels_checked_first = enum_labels.is_err()
-            && creates_type_with_free_name(&pg_conn.conn, translated.cmd.stmt());
-        let prepared = pg_conn.conn.prepare_translated_cmd(translated.cmd, &sql);
-        let stmt = match (labels_checked_first, enum_labels) {
-            (true, Err(labels_error)) => {
-                return Err(translation_error(&pg_conn.conn, labels_error))
-            }
-            (_, labels) => {
-                let stmt = prepared?;
-                labels.map_err(|e| translation_error(&pg_conn.conn, e))?;
-                stmt
-            }
-        };
+        let stmt = pg_conn
+            .conn
+            .prepare_translated_cmd(translated.cmd, &sql)
+            .map_err(|error| read_only_transaction_error(error, command))?;
         return Ok(crate::Statement::new(stmt)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
@@ -498,19 +481,28 @@ fn prepare_statement_inner(
             .with_post_run(post_run));
     }
 
-    // Validate the prerequisites and the target command during prepare
-    // without executing any writes. What follows the command names what the
-    // command creates, so it can only be prepared once the command has run.
-    // Side-effecting prerequisites run atomically with the command only when
-    // the returned Statement is actually executed.
+    // Prepare the prerequisites without running them, such as the CREATE SEQUENCE of
+    // `CREATE TABLE t (id serial)`. The command names what they create, so it can only be
+    // prepared after they run. They run in the statement's savepoint.
+    let mut validated = None;
     for prereq in &translated.prereqs {
         let input = prereq.to_string();
-        let _ = pg_conn
-            .conn
-            .prepare_translated_stmt(prereq.clone(), &input)?;
+        validated = Some(
+            pg_conn
+                .conn
+                .prepare_translated_stmt(prereq.clone(), &input)
+                .map_err(|error| read_only_transaction_error(error, command))?,
+        );
     }
     let cmd = translated.cmd;
-    let inner = pg_conn.conn.prepare_translated_cmd(cmd.clone(), &sql)?;
+    // A placeholder for the command until it runs. DeferredWork::finish_statement swaps it in.
+    let inner = match validated {
+        Some(prereq) => prereq,
+        None => pg_conn
+            .conn
+            .prepare_translated_cmd(cmd.clone(), &sql)
+            .map_err(|error| read_only_transaction_error(error, command))?,
+    };
     Ok(crate::Statement::with_deferred(
         inner,
         DeferredExecution::new(
@@ -521,6 +513,7 @@ fn prepare_statement_inner(
                 postreqs: translated.postreqs,
                 sql: sql.into_owned(),
             },
+            command,
         ),
     )
     .with_result_kind(result_kind)
@@ -540,13 +533,13 @@ enum Translation<'a> {
 /// A PostgreSQL statement translated to the statements that run it.
 struct TranslatedStatement<'a> {
     translated: TranslateResult,
+    /// The command of the statement, for its errors.
+    command: CommandTag,
     /// The SQL text of the statement, rewritten when the frontend named
     /// what the statement creates.
     sql: Cow<'a, str>,
     result_kind: StatementResultKind,
     marks_query_start: bool,
-    /// The result of checking the labels of `CREATE TYPE ... AS ENUM`.
-    enum_labels: std::result::Result<(), ParseError>,
 }
 
 /// Parses `sql` and translates it, or prepares it when the frontend runs it
@@ -559,11 +552,22 @@ struct TranslatedStatement<'a> {
 fn translate_statement<'a>(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &'a str,
+    parameter_types: &[ast::Type],
 ) -> Result<Translation<'a>> {
-    reject_sqlite_catalog_access(sql)?;
-
     let parse_result = turso_pg_parser::parse(sql).map_err(crate::error::sql_parse_error)?;
+    let command = CommandTag::of(&parse_result);
+    translate_parsed(pg_conn, sql, parse_result, parameter_types)
+        .map_err(|error| read_only_transaction_error(error, command))
+}
 
+/// [`translate_statement`] after the parse of `sql`.
+#[inline(never)]
+fn translate_parsed<'a>(
+    pg_conn: &Arc<PgConnectionInner>,
+    sql: &'a str,
+    parse_result: turso_pg_parser::ParseResult,
+    parameter_types: &[ast::Type],
+) -> Result<Translation<'a>> {
     // In an aborted transaction block PostgreSQL accepts only the statements
     // that end it and rejects everything else with 25P02.
     if pg_conn.tx.is_aborted() && !is_tx_exit_stmt(&parse_result) {
@@ -599,6 +603,19 @@ fn translate_statement<'a>(
         )));
     }
 
+    if let Some(names) = lock_table_names(&parse_result) {
+        return Ok(Translation::Prepared(Box::new(
+            prepare_lock_table(pg_conn, sql, &parse_result, names)?
+                .with_result_kind(result_kind)
+                .with_tx_tracking(
+                    Arc::clone(&pg_conn.conn),
+                    Arc::clone(&pg_conn.tx),
+                    TxRole::Other,
+                )
+                .with_query_start_marking(marks_query_start),
+        )));
+    }
+
     let rewritten_sql = if let Some((location, schema)) =
         create_table_schema_from_search_path(pg_conn, &parse_result)?
     {
@@ -616,6 +633,14 @@ fn translate_statement<'a>(
         }
         None => (Cow::Borrowed(sql), parse_result),
     };
+    let (sql, parse_result) =
+        match crate::user_types::qualify_stored_type_names(&pg_conn.conn, &sql, &parse_result)? {
+            Some(sql) => {
+                let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
+                (Cow::Owned(sql), parse_result)
+            }
+            None => (sql, parse_result),
+        };
     // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
@@ -628,7 +653,7 @@ fn translate_statement<'a>(
             return Ok(Translation::Prepared(Box::new(
                 crate::Statement::with_deferred(
                     noop_statement(&pg_conn.conn)?,
-                    DeferredExecution::new(pg_conn, operation),
+                    DeferredExecution::new(pg_conn, operation, CommandTag::of(&parse_result)),
                 )
                 .with_result_kind(result_kind)
                 .with_tx_tracking(
@@ -645,6 +670,7 @@ fn translate_statement<'a>(
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
     let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
+    check_altered_column_type(&pg_conn.conn, &parse_result)?;
     let existing_generated = turso_pg_parser::alter_table_add_table(&parse_result)
         .and_then(|(schema, table)| {
             relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
@@ -684,8 +710,6 @@ fn translate_statement<'a>(
         }
     }
     let conn_for_names = Arc::clone(&pg_conn.conn);
-    let conn_for_functions = Arc::clone(&pg_conn.conn);
-    let conn_for_types = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
     // CREATE TABLE and ALTER TABLE ADD CONSTRAINT choose or check constraint
     // names in the schema of their table. A new table is in the schema that
@@ -706,16 +730,9 @@ fn translate_statement<'a>(
         })
         .unwrap_or_default();
     let translator = PostgreSQLTranslator::new()
-        .with_source_text(&sql)
-        .with_type_resolver(move |schema, name, resolution| {
-            crate::pg_type::resolve_user_type(&conn_for_types, schema, name, resolution)
-        })
         .with_relation_name_check(move |schema, name| {
             schema_has_relation(&conn_for_names, schema, name)
         })
-        .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
-        .with_type_modifier_check(crate::pg_type::check_written_modifiers)
-        .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |_, table, name| {
             constraint_namespace
@@ -730,38 +747,28 @@ fn translate_statement<'a>(
                     )
                 })
         })
-        .with_repeated_unique_column_check();
+        .with_repeated_unique_column_check()
+        .with_unique_merged_into_primary_key()
+        .with_parameter_types(parameter_types.to_vec());
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
-    sql_functions::check_catalog_qualified_calls(
-        &pg_conn.conn,
-        &translated.catalog_qualified_calls,
-    )?;
-    let sql = splice_names(
-        sql,
-        &translator.type_name_splices(),
-        &translated.chosen_constraint_names,
-    )?;
-    let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
-    reject_catalog_dml(translated.cmd.stmt())?;
-    reject_catalog_ddl(translated.cmd.stmt())?;
-    if let ast::Stmt::AlterType {
-        body: ast::AlterTypeBody::AddValue { position, .. },
-        ..
-    } = translated.cmd.stmt()
+    let sql = name_added_constraints(sql, &translated.chosen_constraint_names);
+    // FIXME(pg-sequence-functions): PostgreSQL accepts `ALTER TABLE t ADD COLUMN id serial`.
+    // This frontend fails with 0A000, because only CREATE TABLE text can name a serial column's
+    // sequence. A stored default tree that names the sequence by oid replaces this refusal.
+    if !translated.serial_sequences.is_empty()
+        && !matches!(translated.cmd.stmt(), ast::Stmt::CreateTable { .. })
     {
-        if let Some(reason) = unsupported_alter_enum(&sql, position.is_some()) {
-            return Err(sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, reason, None));
-        }
-        if !pg_conn.conn.get_auto_commit() {
-            return Err(sqlstate_error(
-                ERRCODE_ACTIVE_SQL_TRANSACTION,
-                "ALTER TYPE ... ADD cannot run inside a transaction block",
-                None,
-            ));
-        }
+        return Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a serial or identity column that ALTER TABLE adds is not supported",
+            None,
+        ));
     }
+    let sql = write_out_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
+    reject_catalog_dml(&pg_conn.conn, translated.cmd.stmt())?;
+    reject_catalog_ddl(translated.cmd.stmt())?;
     match translated.cmd.stmt() {
         ast::Stmt::DropView { view_name, .. } => {
             let expected_kind = if is_drop_matview(&parse_result) {
@@ -778,11 +785,28 @@ fn translate_statement<'a>(
     }
     Ok(Translation::Translated(Box::new(TranslatedStatement {
         translated,
+        command: CommandTag::of(&parse_result),
         sql,
         result_kind,
         marks_query_start,
-        enum_labels: check_enum_labels(&parse_result),
     })))
+}
+
+/// Turns core's read-only refusal of `command` into PostgreSQL's error.
+fn read_only_transaction_error(error: LimboError, command: CommandTag) -> LimboError {
+    match error {
+        // FIXME(pg-command-tag): an unknown tag keeps core's error. A complete tag table
+        // replaces this case.
+        LimboError::ReadOnly if command != CommandTag::Unknown => sqlstate_error(
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
+            format!(
+                "cannot execute {} in a read-only transaction",
+                command.name()
+            ),
+            None,
+        ),
+        error => error,
+    }
 }
 
 /// Checks that the current role may create or alter what the statement
@@ -819,65 +843,150 @@ fn check_statement_target(
     }
 }
 
-/// The query that `PREPARE` kept, with the arguments of `execute` bound as
-/// the extended protocol binds the parameters of a Bind message.
+/// The query that PREPARE kept, with EXECUTE's arguments bound when it runs.
 fn execute_prepared(
     pg_conn: &Arc<PgConnectionInner>,
     execute: &PgExecuteStmt,
 ) -> Result<crate::Statement> {
-    let prepared = session_state(&pg_conn.conn)?
+    let (prepared, transaction) = session_state(&pg_conn.conn)?
         .prepared(&execute.name)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
-    if execute.args.len() != prepared.parameter_count {
-        return Err(translation_error(
-            &pg_conn.conn,
-            turso_pg_parser::prepared::wrong_argument_count(&prepared.name),
-        ));
-    }
-    let values = execute
-        .args
-        .iter()
-        .map(|arg| match arg {
-            Some(text) => crate::pg_type::oid_input(text),
-            None => Ok(Value::Null),
-        })
-        .collect::<Result<Vec<_>>>()?;
     let tag = CommandTag::of(
         &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
     );
-    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query)?;
-    for (i, value) in values.into_iter().enumerate() {
-        let index = stmt
-            .parameter_index(&format!("${}", i + 1))
-            .or_else(|| NonZero::new(i + 1));
-        if let Some(index) = index {
-            stmt.bind_at(index, value)
-                .map_err(crate::error::Error::into_core_error)?;
-        }
-    }
-    Ok(stmt.with_executed_tag(tag))
+    let stmt = prepare_statement_inner(pg_conn, &prepared.query, &prepared.parameter_types)?;
+    stmt.check_constants_read_in(transaction)
+        .map_err(crate::Error::into_core_error)?;
+    let parameter_types = crate::values::TextType::of_parameters(&stmt);
+    let Some(arguments) = execute_arguments_query(pg_conn, execute, &parameter_types)? else {
+        return Ok(stmt.with_executed_tag(tag));
+    };
+    let parameters = (1..=parameter_types.len())
+        .map(|position| {
+            stmt.parameter_index(&format!("${position}"))
+                .unwrap_or_else(|| NonZero::new(position).expect("a position starts at 1"))
+        })
+        .collect();
+    Ok(stmt
+        .with_execute_arguments(arguments, parameters)
+        .with_executed_tag(tag))
 }
 
-/// Refuses the modifiers written after the types of a function, as
-/// PostgreSQL does before it ignores them.
-fn check_function_modifiers(
-    definition: &turso_pg_parser::translator::SqlFunctionDefinition,
-) -> std::result::Result<(), ParseError> {
-    for parameter in &definition.parameters {
-        crate::pg_type::check_written_modifiers(&parameter.type_name, &parameter.type_modifiers)?;
+/// Port of the checks of `EvaluateParams` (prepare.c): checks that each EXECUTE argument
+/// converts to its parameter type, and returns a query that gives the converted values.
+/// None when EXECUTE has no arguments.
+fn execute_arguments_query(
+    pg_conn: &Arc<PgConnectionInner>,
+    execute: &PgExecuteStmt,
+    parameter_types: &[ast::DialectType],
+) -> Result<Option<crate::Statement>> {
+    let conn = &pg_conn.conn;
+    let args = &execute.args;
+    if args.len() != parameter_types.len() {
+        let (message, detail) = turso_pg_parser::prepared::wrong_argument_count(
+            &execute.name,
+            parameter_types.len(),
+            args.len(),
+        );
+        return Err(crate::error::sqlstate_error(
+            turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+            message,
+            Some(detail),
+        ));
     }
-    crate::pg_type::check_written_modifiers(
-        &definition.return_type,
-        &definition.return_type_modifiers,
-    )
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let functions = turso_pg_parser::prepared::check_execute_arguments(args)
+        .map_err(|e| translation_error(conn, e))?;
+    let schema = conn.current_schema();
+    check_execute_argument_functions(sql_functions::schema_typer(&schema), &functions)?;
+    let typer = sql_functions::searching_typer(conn, &schema);
+    let typing_sql = turso_pg_parser::prepared::arguments_query(args, None)
+        .map_err(|e| translation_error(conn, e))?;
+    let typing = prepare_statement_inner(pg_conn, &typing_sql, &[])?.without_tx_tracking();
+    let mut target_names = Vec::with_capacity(args.len());
+    for (index, (arg, target)) in args.iter().zip(parameter_types).enumerate() {
+        let given = if turso_pg_parser::prepared::argument_is_unknown(arg) {
+            UNKNOWNOID
+        } else {
+            crate::values::TextType::of_column(&typing, index)
+                .oid_and_modifier()
+                .0
+        };
+        let target = target.id.0;
+        if !typer.can_coerce_type(
+            &[given],
+            &[target],
+            crate::typing::CoercionContext::Assignment,
+        )? {
+            return Err(crate::error::sqlstate_error_with_hint(
+                turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH,
+                format!(
+                    "parameter ${} of type {} cannot be coerced to the expected type {}",
+                    index + 1,
+                    crate::functions::lsyscache::format_type_be(&typer, given)?,
+                    crate::functions::lsyscache::format_type_be(&typer, target)?
+                ),
+                "You will need to rewrite or cast the expression.",
+            ));
+        }
+        target_names.push(crate::functions::lsyscache::format_type_be(&typer, target)?);
+    }
+    // A CAST converts as an assignment does here (checked above). Parameters have no typmod.
+    let sql = turso_pg_parser::prepared::arguments_query(args, Some(&target_names))
+        .map_err(|e| translation_error(conn, e))?;
+    Ok(Some(
+        prepare_statement_inner(pg_conn, &sql, &[])?.without_tx_tracking(),
+    ))
+}
+
+/// Refuses an aggregate or set-returning call in an EXECUTE argument.
+// FIXME(pg-catalog): checks every pg_proc row with the name, not the chosen one, so a mixed
+// name fails with 0A000. A typer check for EXECUTE arguments replaces this.
+fn check_execute_argument_functions(
+    typer: &crate::typer::PgTyper,
+    functions: &[String],
+) -> Result<()> {
+    use crate::typing::Catalog;
+    for name in functions {
+        let procs = typer.catalog().procs_by_name(name);
+        if procs.is_empty() {
+            continue;
+        }
+        if procs.iter().all(|proc| proc.prokind == 'a') {
+            return Err(crate::error::sqlstate_error(
+                turso_pg_catalog::errcodes::ERRCODE_GROUPING_ERROR,
+                "aggregate functions are not allowed in EXECUTE parameters",
+                None,
+            ));
+        }
+        if procs.iter().all(|proc| proc.proretset) {
+            return Err(crate::error::sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in EXECUTE parameters",
+                None,
+            ));
+        }
+        if procs
+            .iter()
+            .any(|proc| proc.prokind == 'a' || proc.proretset)
+        {
+            return Err(not_supported(format!(
+                "a call of {name} in an argument of EXECUTE"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Prepares the query of a `PREPARE`, so that an error in it comes when
 /// PREPARE runs, as in PostgreSQL. A write in a read-only transaction fails
 /// when EXECUTE runs it.
 fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
-    match prepare_statement_inner(pg_conn, &stmt.query) {
-        Ok(_) | Err(LimboError::ReadOnly) => Ok(()),
+    match prepare_statement_inner(pg_conn, &stmt.query, &stmt.parameter_types) {
+        Ok(_) => Ok(()),
+        Err(error) if crate::error::sqlstate(&error) == ERRCODE_READ_ONLY_SQL_TRANSACTION => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -910,7 +1019,12 @@ fn tx_state_post_run(
                     tx.transaction_began();
                     Ok(())
                 }
+                // Warn and keep the open transaction, as PostgreSQL does.
                 Err(ref e) if is_nested_begin_error(e) => {
+                    tx.warn(Warning {
+                        sqlstate: "25001",
+                        message: "there is already a transaction in progress",
+                    });
                     if let Some(mode) = access_mode {
                         apply_tx_access_mode(&conn, &tx, mode == ast::AccessMode::ReadOnly)?;
                     }
@@ -919,10 +1033,19 @@ fn tx_state_post_run(
                 other => other,
             })
         }
-        TxRole::Commit | TxRole::Rollback => Arc::new(|result: crate::Result<()>| match result {
-            Err(ref e) if is_no_active_tx_error(e) => Ok(()),
-            other => other,
-        }),
+        // PostgreSQL warns when no transaction block is open.
+        TxRole::Commit | TxRole::Rollback => {
+            Arc::new(move |result: crate::Result<()>| match result {
+                Err(ref e) if is_no_active_tx_error(e) => {
+                    tx.warn(Warning {
+                        sqlstate: "25P01",
+                        message: "there is no transaction in progress",
+                    });
+                    Ok(())
+                }
+                other => other,
+            })
+        }
         TxRole::RollbackToSavepoint => {
             let name = savepoint_name(stmt);
             Arc::new(move |result: crate::Result<()>| {
@@ -1018,7 +1141,6 @@ enum DeferredCommand {
     /// that a dialect parses: CREATE SCHEMA, DROP SCHEMA and GRANT.
     Ast(ast::Stmt),
     Postgres(String),
-    Sqlite(String),
     /// A statement of the engine that writes a table of the frontend's own,
     /// which no role has the privilege to write.
     Engine(String),
@@ -1075,8 +1197,6 @@ struct CommandSequence {
 }
 
 struct CopyState {
-    stmt: PgCopyFromStmt,
-    columns: usize,
     rows: Vec<Vec<Option<String>>>,
     sql: String,
     index: usize,
@@ -1094,13 +1214,20 @@ pub(crate) struct DeferredExecution {
     savepoint_open: bool,
     error: Option<LimboError>,
     pub(crate) interrupted: bool,
+    /// The command of the statement, for its errors.
+    command: CommandTag,
 }
 
 impl DeferredExecution {
-    fn new(pg_conn: &Arc<PgConnectionInner>, operation: DeferredOperation) -> Self {
+    fn new(
+        pg_conn: &Arc<PgConnectionInner>,
+        operation: DeferredOperation,
+        command: CommandTag,
+    ) -> Self {
         Self {
             pg_conn: Arc::clone(pg_conn),
             operation,
+            command,
             work: None,
             phase: DeferredPhase::Start,
             active: None,
@@ -1267,25 +1394,41 @@ impl DeferredExecution {
         use DeferredPhase::*;
 
         let conn = &self.pg_conn.conn;
-        let sql = self.phase_sql();
         self.active = match self.phase {
             Execute => {
-                let active = self
-                    .work
-                    .as_ref()
-                    .unwrap()
-                    .prepare_active(&self.pg_conn, &sql)?;
+                let work = self.work.as_ref().unwrap();
+                let active = work.prepare_active(&self.pg_conn, &work.sql())?;
                 if active.is_none() {
                     self.phase = Release;
                 }
                 active
             }
-            Savepoint | Release | Rollback | RollbackRelease => {
-                Some(crate::Statement::new(conn.prepare_sqlite(&sql)?))
-            }
+            Savepoint | Release | Rollback | RollbackRelease => Some(crate::Statement::new(
+                conn.prepare_ast_stmt(self.savepoint_statement())?,
+            )),
             Start | Inspect | Done => unreachable!(),
         };
         Ok(())
+    }
+
+    /// The savepoint statement, built as a tree so that no parser reads it.
+    fn savepoint_statement(&self) -> ast::Stmt {
+        use DeferredPhase::*;
+
+        let savepoint = || ast::Name::exact(PG_STMT_SAVEPOINT.to_string());
+        match self.phase {
+            Savepoint => ast::Stmt::Savepoint { name: savepoint() },
+            Release | RollbackRelease => ast::Stmt::Release { name: savepoint() },
+            Rollback if self.was_in_tx == Some(true) => ast::Stmt::Rollback {
+                tx_name: None,
+                savepoint_name: Some(savepoint()),
+            },
+            Rollback => ast::Stmt::Rollback {
+                tx_name: None,
+                savepoint_name: None,
+            },
+            Start | Inspect | Execute | Done => unreachable!(),
+        }
     }
 
     fn finish_phase(&mut self, inner: &mut Statement) -> Result<()> {
@@ -1294,11 +1437,7 @@ impl DeferredExecution {
         self.phase = match self.phase {
             Inspect => {
                 self.active = None;
-                let needs_savepoint = self
-                    .work
-                    .as_mut()
-                    .unwrap()
-                    .finish_inspection(self.was_in_tx.unwrap())?;
+                let needs_savepoint = self.work.as_mut().unwrap().finish_inspection();
                 if needs_savepoint {
                     Savepoint
                 } else {
@@ -1357,30 +1496,14 @@ impl DeferredExecution {
         Ok(())
     }
 
-    fn phase_sql(&self) -> Cow<'_, str> {
-        use DeferredPhase::*;
-
-        match self.phase {
-            Savepoint => format!("SAVEPOINT \"{PG_STMT_SAVEPOINT}\"").into(),
-            Execute => self.work.as_ref().unwrap().sql(),
-            Release | RollbackRelease => {
-                format!("RELEASE SAVEPOINT \"{PG_STMT_SAVEPOINT}\"").into()
-            }
-            Rollback if self.was_in_tx == Some(true) => {
-                format!("ROLLBACK TO SAVEPOINT \"{PG_STMT_SAVEPOINT}\"").into()
-            }
-            Rollback => Cow::Borrowed("ROLLBACK"),
-            Start | Inspect | Done => unreachable!(),
-        }
-    }
-
     fn fail(&mut self, error: LimboError) {
         let cleaning_up = matches!(
             self.phase,
             DeferredPhase::Rollback | DeferredPhase::RollbackRelease
         );
         self.active = None;
-        self.error = Some(error);
+        // A statement that is prepared only when it runs gets core's ReadOnly here.
+        self.error = Some(read_only_transaction_error(error, self.command));
         if self.pg_conn.conn.get_auto_commit() {
             self.savepoint_open = false;
         }
@@ -1547,7 +1670,7 @@ impl DeferredOperation {
                     }
                     FrontendStmt::Prepare(stmt) => {
                         session_state(conn)?
-                            .prepare(stmt.clone())
+                            .prepare(stmt.clone(), conn.transaction_start())
                             .map_err(|e| translation_error(conn, e))?;
                         return Ok(None);
                     }
@@ -1594,6 +1717,26 @@ impl DeferredOperation {
                             .into_iter()
                             .collect()
                     }
+                    FrontendStmt::TypeCatalog(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        // FIXME(pg-user-types): PostgreSQL accepts ADD VALUE in a transaction
+                        // block, and fails with 55P04 only when the block uses the new label.
+                        // This frontend fails with 0A000 for ADD VALUE in a block.
+                        if matches!(stmt.stmt, PgTypeStmt::AddEnumValue { .. })
+                            && !conn.get_auto_commit()
+                        {
+                            return Err(sqlstate_error(
+                                ERRCODE_FEATURE_NOT_SUPPORTED,
+                                "ALTER TYPE ... ADD VALUE inside a transaction block is not supported",
+                                None,
+                            ));
+                        }
+                        vec![ast_statement(ast::Stmt::DialectCatalog {
+                            sql: stmt.sql.clone(),
+                        })]
+                    }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
@@ -1602,16 +1745,10 @@ impl DeferredOperation {
                         truncate_commands(conn, stmt)?
                     }
                     FrontendStmt::CopyFrom(stmt) => {
-                        *active = Some(crate::Statement::new(prepare_copy_columns(
-                            conn,
-                            &stmt.table_name,
-                            stmt.schema_name.as_deref(),
-                        )?));
+                        let (sql, rows) = prepare_copy_rows(conn, stmt)?;
                         return Ok(Some(DeferredWork::Copy(CopyState {
-                            stmt: stmt.clone(),
-                            columns: 0,
-                            rows: Vec::new(),
-                            sql: String::new(),
+                            rows,
+                            sql,
                             index: 0,
                         })));
                     }
@@ -1670,11 +1807,7 @@ impl DeferredWork {
                 state.target_exists = row.get_value(0) == &Value::from_i64(1);
                 Ok(())
             }),
-            Self::Copy(state) => active.run_with_row_callback_nonblock(|_| {
-                state.columns += 1;
-                Ok(())
-            }),
-            Self::Commands(_) => unreachable!(),
+            Self::Copy(_) | Self::Commands(_) => unreachable!(),
         }
     }
 
@@ -1690,14 +1823,10 @@ impl DeferredWork {
         }
     }
 
-    fn finish_inspection(&mut self, was_in_tx: bool) -> Result<bool> {
+    fn finish_inspection(&mut self) -> bool {
         match self {
-            Self::Prerequisites(state) => Ok(state.finish_inspection()),
-            Self::Copy(state) => {
-                state.finish_inspection(was_in_tx)?;
-                Ok(true)
-            }
-            Self::Commands(_) => unreachable!(),
+            Self::Prerequisites(state) => state.finish_inspection(),
+            Self::Copy(_) | Self::Commands(_) => unreachable!(),
         }
     }
 
@@ -1767,9 +1896,8 @@ impl CommandSequence {
                 crate::Statement::new(conn.prepare_ast_stmt(stmt.clone())?)
             }
             DeferredCommand::Postgres(_) => {
-                prepare_statement_inner(pg_conn, sql)?.without_tx_tracking()
+                prepare_statement_inner(pg_conn, sql, &[])?.without_tx_tracking()
             }
-            DeferredCommand::Sqlite(_) => crate::Statement::new(conn.prepare_sqlite(sql)?),
             DeferredCommand::Engine(_) => {
                 crate::Statement::new(conn.prepare_engine_schema_statement(sql)?)
             }
@@ -1784,7 +1912,6 @@ impl CommandSequence {
     fn sql(&self) -> Cow<'_, str> {
         match &self.current().command {
             DeferredCommand::Translated(_, sql)
-            | DeferredCommand::Sqlite(sql)
             | DeferredCommand::Engine(sql)
             | DeferredCommand::Postgres(sql) => Cow::Borrowed(sql),
             DeferredCommand::Ast(stmt) => stmt.to_string().into(),
@@ -1802,22 +1929,12 @@ impl CopyState {
         conn: &Arc<Connection>,
         sql: &str,
     ) -> Result<Option<crate::Statement>> {
-        let mut stmt = crate::Statement::new(prepare_copy_insert(conn, sql)?);
+        let mut stmt = crate::Statement::new(conn.prepare(sql)?);
         if self.rows.is_empty() {
             return Ok(None);
         }
         bind_copy_row(&mut stmt, &self.rows[self.index])?;
         Ok(Some(stmt))
-    }
-
-    fn finish_inspection(&mut self, was_in_tx: bool) -> Result<()> {
-        let (sql, rows) = prepare_copy_rows(&self.stmt, self.columns)?;
-        self.sql = sql;
-        self.rows = rows;
-        if was_in_tx {
-            return Err(LimboError::TransactionAlreadyActive);
-        }
-        Ok(())
     }
 
     fn finish_statement(&mut self, active: &mut Option<crate::Statement>) -> Result<bool> {
@@ -1862,7 +1979,8 @@ fn prepare_create_table_target_check(
     let name_collation = conn.with_schema(namespace.database_id(), |schema| {
         schema.ident_rules().collation().name()
     });
-    let mut stmt = conn.prepare_sqlite(format!(
+    // An engine statement, because a session statement would look up sqlite_schema in pg_catalog.
+    let mut stmt = conn.prepare_internal(format!(
         "SELECT EXISTS (SELECT 1 FROM \"{database}\".sqlite_schema \
          WHERE type IN ('table', 'view') AND name COLLATE {name_collation} = ?1)"
     ))?;
@@ -1970,6 +2088,37 @@ fn refuse_sequences_in_write_from(
     Ok(())
 }
 
+/// PostgreSQL looks up the new type of `ALTER COLUMN TYPE` after the table and the column, and
+/// before it changes anything, so a bad type fails with its own error. Example: `TYPE text(3)`
+/// fails with 42601. The translator then refuses each valid statement with 0A000.
+fn check_altered_column_type(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    let Some((schema, table, column, type_name)) =
+        turso_pg_parser::altered_column_type(parse_result)
+    else {
+        return Ok(());
+    };
+    // The translator refuses the statement when the table or the column is missing.
+    let has_column = relation_lookup_namespaces(conn, schema.as_deref())
+        .into_iter()
+        .find_map(|ns| {
+            conn.with_schema(ns.database_id(), |s| {
+                s.get_btree_table(ns.target.id, &table)
+                    .map(|t| t.get_column(&column).is_some())
+            })
+        })
+        .unwrap_or(false);
+    if has_column {
+        crate::sql_functions::schema_typer(&conn.current_schema())
+            .typer()
+            .searching(crate::typer::session_search_path(conn))
+            .type_of_declaration(&type_name, None)?;
+    }
+    Ok(())
+}
+
 /// `sql` with each regclass or regtype constant that the statement stores
 /// replaced by the oid of its relation or type, as PostgreSQL does when it analyzes the
 /// statement: a view, a default or a check then keeps the relation or type when it is
@@ -1979,11 +2128,18 @@ fn resolve_reg_constants<'a>(
     sql: Cow<'a, str>,
     parse_result: turso_pg_parser::ParseResult,
 ) -> Result<(Cow<'a, str>, turso_pg_parser::ParseResult)> {
-    let constants = turso_pg_parser::reg_constants_to_resolve(&parse_result);
+    refuse_reg_constants_of_domains(conn, &parse_result)?;
+    let mut constants = turso_pg_parser::reg_constants_to_resolve(&parse_result);
+    let arguments = regclass_arguments(conn, &parse_result)?;
+    let argument_locations: HashSet<usize> =
+        arguments.iter().map(|argument| argument.location).collect();
+    constants.extend(arguments);
     if constants.is_empty() {
         return Ok((sql, parse_result));
     }
+    constants.sort_by_key(|constant| constant.location);
     let created = created_table(conn, &parse_result);
+    let created_sequences = created_sequences(conn, &parse_result)?;
     let mut sql = sql.into_owned();
     for constant in constants.iter().rev() {
         // The table that the statement creates does not exist yet, so a
@@ -1993,15 +2149,151 @@ fn resolve_reg_constants<'a>(
         {
             continue;
         }
+        if constant.kind == RegKind::Class {
+            if let Some(sequence) = created_sequence(conn, &constant.text, &created_sequences) {
+                // FIXME(pg-sequence-order): PostgreSQL creates a serial's sequence before it
+                // analyzes the table and stores the sequence's oid. The sequence has no oid yet,
+                // so the text names it with its schema, as the serial column's own default does.
+                // Creating the sequence first replaces this name with the oid.
+                let name = stored_sequence_name(conn, &sequence.schema, &sequence.name)?
+                    .iter()
+                    .map(|part| turso_pg_parser::quote_identifier(part))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                sql = turso_pg_parser::replace_string_constant(&sql, constant.location, &name)
+                    .map_err(sql_parse_error)?;
+                continue;
+            }
+        }
         let oid = match constant.kind {
-            RegKind::Class => crate::catalog::regclass_oid_of_text(conn, &constant.text)?,
+            RegKind::Class => regclass_oid_of_text(conn, &constant.text)?,
             RegKind::Type => regtype_oid_of_text(conn, &constant.text)?,
         };
-        sql = turso_pg_parser::replace_string_constant(&sql, constant.location, &oid.to_string())
+        let oid = oid.to_string();
+        sql = turso_pg_parser::replace_string_constant(&sql, constant.location, &oid)
             .map_err(sql_parse_error)?;
+        if argument_locations.contains(&constant.location) {
+            // Store the constant as PostgreSQL does: `nextval('16385'::regclass)`.
+            sql.insert_str(constant.location + oid.len() + 2, "::regclass");
+        }
     }
     let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
+}
+
+/// Fails with 0A000 for a string constant of a domain over regclass or regtype.
+// FIXME(pg-stored-text): the stored text keeps the name, not the oid, and a schema load has
+// no search path. A stored expression tree with the oid replaces this refusal.
+fn refuse_reg_constants_of_domains(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    use crate::functions::lsyscache::REGTYPEOID;
+    let constants = turso_pg_parser::named_type_constants(parse_result);
+    if constants.is_empty() {
+        return Ok(());
+    }
+    let session = crate::runtime::ConnectionSession::of(conn)?;
+    for constant in constants {
+        // Leave a bad name to the typer, which gives PostgreSQL's error.
+        let Ok(oid) = regtype_oid_of_text(conn, &constant.type_name) else {
+            continue;
+        };
+        let mut typid = crate::typing::Oid::try_from(oid).expect("a type oid fits in 32 bits");
+        loop {
+            let element = crate::functions::lsyscache::get_element_type(&session, typid)?;
+            if element == 0 {
+                break;
+            }
+            typid = element;
+        }
+        if crate::functions::lsyscache::get_typtype(&session, typid)?
+            != crate::functions::lsyscache::TYPTYPE_DOMAIN
+        {
+            continue;
+        }
+        let base = crate::functions::lsyscache::get_base_type(&session, typid)?;
+        let base = match crate::functions::lsyscache::get_element_type(&session, base)? {
+            0 => base,
+            element => element,
+        };
+        if base == REGCLASSOID || base == REGTYPEOID {
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "a string constant of the type {}, a domain over {}, in a stored expression is not supported",
+                    crate::functions::lsyscache::format_type_be(&session, typid)?,
+                    if base == REGCLASSOID { "regclass" } else { "regtype" },
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// String constants passed uncast to a regclass parameter, such as `'s'` in `nextval('s')`.
+// FIXME(pg-catalog): rewrites the text before the typer picks the function, so only calls
+// with one possible pg_catalog candidate qualify. A stored tree with the oid replaces this.
+fn regclass_arguments(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<Vec<turso_pg_parser::RegConstant>> {
+    let is_policy = CommandTag::of(parse_result) == CommandTag::CreatePolicy;
+    let mut constants = Vec::new();
+    for argument in turso_pg_parser::string_arguments_of_table_statement(parse_result) {
+        let name = match argument.function.as_slice() {
+            [name] => name,
+            [schema, name] if schema == "pg_catalog" => name,
+            _ => continue,
+        };
+        if !only_builtin_candidate_takes_regclass(
+            conn,
+            name,
+            argument.arguments,
+            argument.position,
+        )? {
+            continue;
+        }
+        if sql_functions::user_function_is_named(conn, name) {
+            if is_policy {
+                return Err(sqlstate_error(
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "a policy condition that gives the string '{}' to {name}, a name that \
+                         a function of a user also has, is not supported",
+                        argument.text
+                    ),
+                    None,
+                ));
+            }
+            continue;
+        }
+        constants.push(turso_pg_parser::RegConstant {
+            kind: RegKind::Class,
+            location: argument.location,
+            text: argument.text,
+        });
+    }
+    Ok(constants)
+}
+
+/// Whether the pg_catalog function `name` with `argument_count` arguments has exactly one
+/// candidate, with a regclass parameter at `position` that is not VARIADIC.
+fn only_builtin_candidate_takes_regclass(
+    conn: &Connection,
+    name: &str,
+    argument_count: usize,
+    position: usize,
+) -> Result<bool> {
+    let schema = conn.current_schema();
+    let candidates = sql_functions::schema_typer(&schema)
+        .typer()
+        .call_candidates("pg_catalog", name, argument_count)?;
+    Ok(match candidates.as_slice() {
+        [(arguments, false)] => arguments.get(position) == Some(&REGCLASSOID),
+        _ => false,
+    })
 }
 
 /// Whether the regclass `text` names `created`, the table that the statement
@@ -2014,7 +2306,7 @@ fn names_created_table(
     let Some((namespace, table)) = created else {
         return false;
     };
-    let Ok(RegClassInput::Name { schema, name }) = crate::pg_type::parse_regclass(text) else {
+    let Ok(RegClassInput::Name { schema, name }) = parse_regclass(text) else {
         return false;
     };
     name == *table
@@ -2024,6 +2316,58 @@ fn names_created_table(
                 .is_some_and(|qualifier| qualifier.target.id == namespace.target.id),
             None => true,
         }
+}
+
+/// The sequence in `created` that `text` names, as the search path finds it.
+fn created_sequence<'a>(
+    conn: &Arc<Connection>,
+    text: &str,
+    created: &'a [SerialSequence],
+) -> Option<&'a SerialSequence> {
+    let Ok(RegClassInput::Name { schema, name }) = parse_regclass(text) else {
+        return None;
+    };
+    created.iter().find(|sequence| {
+        let Some(namespace) = conn.qualifier(&sequence.schema) else {
+            return false;
+        };
+        let is_sequence_namespace = |other: &Qualifier| {
+            other.database_id() == namespace.database_id() && other.target.id == namespace.target.id
+        };
+        // An unqualified name is the sequence when the search path finds no other
+        // relation of that name first.
+        sequence.name == name
+            && relation_lookup_namespaces(conn, schema.as_deref())
+                .into_iter()
+                .find(|other| {
+                    is_sequence_namespace(other)
+                        || conn.with_schema(other.database_id(), |s| {
+                            s.relation_kind(other.target.id, &name).is_some()
+                        })
+                })
+                .is_some_and(|other| is_sequence_namespace(&other))
+    })
+}
+
+/// The sequences that a CREATE or ALTER TABLE creates for serial and identity columns.
+/// Fails when the statement cannot be translated.
+fn created_sequences(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<Vec<SerialSequence>> {
+    if turso_pg_parser::create_table_name(parse_result).is_none()
+        && turso_pg_parser::alter_table_add_table(parse_result).is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let conn_for_names = Arc::clone(conn);
+    PostgreSQLTranslator::new()
+        .with_relation_name_check(move |schema, name| {
+            schema_has_relation(&conn_for_names, schema, name)
+        })
+        .translate_with_prereqs(parse_result)
+        .map(|translated| translated.serial_sequences)
+        .map_err(|error| translation_error(conn, error))
 }
 
 /// The schema and name of the table that a CREATE TABLE statement creates.
@@ -2103,17 +2447,8 @@ fn information_schema_view_error(name: &str) -> LimboError {
     )
 }
 
-/// Whether `stmt` is a CREATE TYPE whose type name no type of the connection
-/// has.
-fn creates_type_with_free_name(conn: &Connection, stmt: &ast::Stmt) -> bool {
-    let ast::Stmt::CreateType { type_name, .. } = stmt else {
-        return false;
-    };
-    conn.current_schema()
-        .get_type_def_unchecked(type_name)
-        .is_none()
-}
-
+// FIXME(pg-engine-errors): parses the missing schema from the error text. A typed
+// `Refusal::MissingNamespace { name }` replaces this.
 /// The schema that a CREATE TABLE statement naming its table without a
 /// schema creates the table in, with the byte offset of the table name: the
 /// first schema of `search_path` that exists, like PostgreSQL. None when the
@@ -2211,74 +2546,33 @@ fn class_name_is_taken(conn: &Arc<Connection>, namespace: &Qualifier, name: &str
     })
 }
 
-/// Whether `name`, called with no arguments, resolves to a function that is
-/// neither an aggregate nor a window function. The lookup order is core's:
-/// the dialect's functions, then the registered ones.
-fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
-    match PostgresDialect::default().resolve_function(name, 0) {
-        Ok(Some(Func::Agg(_) | Func::Window(_))) => false,
-        Ok(Some(_)) => true,
-        Ok(None) => {
-            conn.get_syms_functions()
-                .iter()
-                .any(|(function, is_aggregate, arg_count, _)| {
-                    !is_aggregate
-                        && matches!(arg_count, 0 | -1)
-                        && function.eq_ignore_ascii_case(name)
-                })
-        }
-        Err(_) => false,
-    }
-}
-
-/// `sql` with each type name of `type_keys` replaced by its key, and with
-/// `CONSTRAINT name` before each constraint of `constraint_names`. All the
-/// byte offsets are in `sql` as it is now, so the changes go in from the last
-/// offset to the first.
-fn splice_names<'a>(
+/// Inserts `CONSTRAINT name` before each constraint. Goes from the last offset to the first,
+/// so the earlier offsets stay valid.
+fn name_added_constraints<'a>(
     sql: Cow<'a, str>,
-    type_keys: &[(usize, String)],
     constraint_names: &[(usize, String)],
-) -> Result<Cow<'a, str>> {
-    if type_keys.is_empty() && constraint_names.is_empty() {
-        return Ok(sql);
+) -> Cow<'a, str> {
+    if constraint_names.is_empty() {
+        return sql;
     }
-    let mut splices: Vec<(usize, &str, bool)> = type_keys
-        .iter()
-        .map(|(location, key)| (*location, key.as_str(), true))
-        .chain(
-            constraint_names
-                .iter()
-                .map(|(location, name)| (*location, name.as_str(), false)),
-        )
-        .collect();
-    splices.sort_by_key(|(location, ..)| std::cmp::Reverse(*location));
+    let mut constraint_names: Vec<&(usize, String)> = constraint_names.iter().collect();
+    constraint_names.sort_by_key(|(location, _)| std::cmp::Reverse(*location));
     let mut sql = sql.into_owned();
-    for (location, name, is_type_key) in splices {
-        if is_type_key {
-            let end =
-                turso_pg_parser::qualified_name_end(&sql, location).map_err(sql_parse_error)?;
-            sql.replace_range(location..end, name);
-        } else {
-            sql = turso_pg_parser::name_added_constraint(&sql, location, name);
-        }
+    for (location, name) in constraint_names {
+        sql = turso_pg_parser::name_added_constraint(&sql, *location, name);
     }
-    Ok(Cow::Owned(sql))
+    Cow::Owned(sql)
 }
 
-/// `sql`, a CREATE TABLE statement, with each serial column whose sequence
-/// is not named `<table>_<column>_seq` written out with its sequence. The
-/// table is loaded from its stored text, which otherwise implies that name.
-fn write_out_renamed_serial_columns<'a>(
+/// Writes out each serial or identity column with its schema-qualified sequence, because the
+/// stored text is loaded with no search path.
+fn write_out_serial_columns<'a>(
     conn: &Arc<Connection>,
     sql: Cow<'a, str>,
     sequences: &[SerialSequence],
 ) -> Result<Cow<'a, str>> {
     let mut sql = sql;
-    for sequence in sequences
-        .iter()
-        .filter(|sequence| !sequence.has_default_name)
-    {
+    for sequence in sequences {
         let stored_name = stored_sequence_name(conn, &sequence.schema, &sequence.name)?;
         let parts: Vec<&str> = stored_name.iter().map(String::as_str).collect();
         let written_out = turso_pg_parser::write_out_serial_column(&sql, &sequence.column, &parts)
@@ -2288,20 +2582,21 @@ fn write_out_renamed_serial_columns<'a>(
     Ok(sql)
 }
 
-/// The name the stored text of a table calls sequence `name` of schema
-/// `schema` by, which is how the loader resolves it: `public.name` for a
-/// sequence of the public schema, otherwise the mangled name, which is how
-/// the stored text names the table itself. The result is the parts of the name.
+/// The parts of the qualified name with which a table's stored text names the sequence
+/// `schema`.`name`.
+// FIXME(pg-catalog): PostgreSQL stores the sequence oid, so a rename does not break the
+// default. The stored text names it by name.
 fn stored_sequence_name(conn: &Arc<Connection>, schema: &str, name: &str) -> Result<Vec<String>> {
     let namespace = relation_lookup_namespaces(conn, Some(schema))
         .into_iter()
         .next()
         .ok_or_else(|| undefined_schema(schema))?;
-    Ok(if namespace.is_database() {
-        vec!["public".to_string(), name.to_string()]
+    let schema = if namespace.is_database() {
+        "public"
     } else {
-        vec![namespace.mangle_name(name)]
-    })
+        schema
+    };
+    Ok(vec![schema.to_string(), name.to_string()])
 }
 
 /// PostgreSQL refuses DROP TABLE, DROP VIEW and DROP MATERIALIZED VIEW on a
@@ -2396,7 +2691,8 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
     schemas
 }
 
-fn reject_catalog_dml(stmt: &ast::Stmt) -> Result<()> {
+/// Refuses INSERT, UPDATE or DELETE on a catalog table (no privilege) or view (55000).
+fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
     let table_name = match stmt {
         ast::Stmt::Insert { tbl_name, .. } => Some(tbl_name.name.as_str()),
         ast::Stmt::Delete { tbl_name, .. } => Some(tbl_name.name.as_str()),
@@ -2425,11 +2721,16 @@ fn reject_catalog_dml(stmt: &ast::Stmt) -> Result<()> {
             None,
         ));
     }
-    Err(sqlstate_error(
-        ERRCODE_INSUFFICIENT_PRIVILEGE,
-        format!("cannot {verb} pg_catalog table \"{table_name}\""),
-        None,
-    ))
+    if !conn.current_role_is_superuser() {
+        return Err(LimboError::PermissionDenied(Box::new(
+            PermissionDenied::privilege(Action::Write, Object::Table(table_name.to_string())),
+        )));
+    }
+    // FIXME(pg-catalog-dml): PostgreSQL lets a superuser write catalog rows. Ours are built from
+    // the schema, so a write would change nothing. Catalogs that store objects replace this.
+    Err(not_supported(format!(
+        "{verb} pg_catalog table \"{table_name}\""
+    )))
 }
 
 /// Refuses a statement that changes the definition of a catalog table, as
@@ -2463,20 +2764,6 @@ fn reject_catalog_ddl(stmt: &ast::Stmt) -> Result<()> {
     ))
 }
 
-fn reject_sqlite_catalog_access(sql: &str) -> Result<()> {
-    let lower = sql.to_ascii_lowercase();
-    for table_name in ["sqlite_master", "sqlite_schema"] {
-        if lower.contains(table_name) {
-            return Err(sqlstate_error(
-                ERRCODE_UNDEFINED_TABLE,
-                format!("no such table: {table_name}"),
-                None,
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn try_prepare_special(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
@@ -2490,10 +2777,6 @@ fn try_prepare_special(
     };
     if let FrontendStmt::Prepare(prepare) = &stmt {
         check_prepare(pg_conn, prepare)?;
-    }
-    if let FrontendStmt::CreateFunction(create) = &stmt {
-        check_function_modifiers(&create.definition)
-            .map_err(|e| translation_error(&pg_conn.conn, e))?;
     }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
@@ -2518,71 +2801,22 @@ fn try_prepare_special(
         | FrontendStmt::CommentOn(_)
         | FrontendStmt::Grant(_)
         | FrontendStmt::Prepare(_)
-        | FrontendStmt::Deallocate(_)) => crate::Statement::with_deferred(
+        | FrontendStmt::Deallocate(_)
+        | FrontendStmt::TypeCatalog(_)) => crate::Statement::with_deferred(
             noop_statement(&pg_conn.conn)?,
-            DeferredExecution::new(pg_conn, DeferredOperation::Frontend(stmt)),
+            DeferredExecution::new(
+                pg_conn,
+                DeferredOperation::Frontend(stmt),
+                CommandTag::of(parse_result),
+            ),
         ),
     };
     Ok(Some(stmt.with_result_kind(result_kind)))
 }
 
 /// The engine error for an error of the translator.
-fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
-    match error {
-        ParseError::PgQuery(_) | ParseError::Sqlstate { .. } => sql_parse_error(error),
-        ParseError::SchemaQualifiedName {
-            ref kind,
-            ref schema,
-            ref name,
-        } => {
-            if let Err(missing_schema) = check_schema_exists(conn, schema) {
-                return missing_schema;
-            }
-            // As in PostgreSQL, a role without USAGE on the schema learns
-            // that, not whether the schema has the type.
-            if let Err(denied) = check_schema_usage(conn, schema) {
-                return denied;
-            }
-            if kind == "type" && !type_exists(conn, Some(schema), name) {
-                return sqlstate_error(
-                    ERRCODE_UNDEFINED_OBJECT,
-                    format!("type \"{schema}.{name}\" does not exist"),
-                    None,
-                );
-            }
-            sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
-        }
-        ParseError::UnresolvedFunctionType {
-            ref schema,
-            ref name,
-            ref full_name,
-            is_array,
-            used_as,
-        } => {
-            if let Some(schema) = schema {
-                if let Err(missing_schema) = check_schema_exists(conn, schema) {
-                    return missing_schema;
-                }
-                if let Err(denied) = check_schema_usage(conn, schema) {
-                    return denied;
-                }
-            }
-            let exists = if is_array {
-                type_has_array(conn, schema.as_deref(), name)
-            } else {
-                type_exists(conn, schema.as_deref(), name)
-            };
-            if exists {
-                sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
-            } else {
-                sqlstate_error(
-                    ERRCODE_UNDEFINED_OBJECT,
-                    used_as.missing_message(full_name),
-                    None,
-                )
-            }
-        }
-    }
+fn translation_error(_conn: &Arc<Connection>, error: ParseError) -> LimboError {
+    sql_parse_error(error)
 }
 
 /// PostgreSQL applies SET TRANSACTION only inside a transaction block;
@@ -2606,6 +2840,83 @@ fn prepare_set_transaction(
         Ok(())
     });
     Ok(crate::Statement::new_with_post_run(inner, post_run))
+}
+
+/// LOCK TABLE. Checks run when it executes, in PostgreSQL's order: 25P01 outside a
+/// transaction block, then per table: schema USAGE, existence, lock privilege.
+fn prepare_lock_table(
+    pg_conn: &Arc<PgConnectionInner>,
+    sql: &str,
+    parse_result: &turso_pg_parser::ParseResult,
+    names: Vec<Vec<String>>,
+) -> Result<crate::Statement> {
+    // The translation refuses modes other than ACCESS SHARE. `SELECT 0 FROM t1, t2 LIMIT 0`
+    // reports a missing table as SELECT does.
+    let check = PostgreSQLTranslator::new()
+        .translate_with_prereqs(parse_result)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?
+        .cmd;
+    let sql = sql.to_string();
+    let conn = Arc::clone(&pg_conn.conn);
+    let post_run = std::sync::Arc::new(move |result: crate::Result<()>| {
+        result?;
+        if conn.get_auto_commit() {
+            return Err(sqlstate_error(
+                ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
+                "LOCK TABLE can only be used in transaction blocks",
+                None,
+            )
+            .into());
+        }
+        let checks = !conn.current_role_is_superuser();
+        for name in &names {
+            if let (true, [schema_name, _]) = (checks, name.as_slice()) {
+                check_schema_usage(&conn, schema_name)?;
+            }
+            match find_relation(&conn, name) {
+                Some((namespace, relation)) => {
+                    if checks && !may_lock_in_access_share_mode(&conn, namespace, &relation) {
+                        return Err(LimboError::PermissionDenied(Box::new(
+                            PermissionDenied::privilege(Action::Read, Object::Table(relation)),
+                        ))
+                        .into());
+                    }
+                }
+                None => {
+                    conn.prepare_translated_cmd(check.clone(), &sql)?;
+                }
+            }
+        }
+        Ok(())
+    });
+    Ok(crate::Statement::new_with_post_run(
+        noop_statement(&pg_conn.conn)?,
+        post_run,
+    ))
+}
+
+/// Whether the current role may lock `name` in ACCESS SHARE mode.
+fn may_lock_in_access_share_mode(
+    conn: &Arc<Connection>,
+    namespace: NamespaceId,
+    name: &str,
+) -> bool {
+    let role = conn.current_role();
+    let dialect = conn.dialect();
+    conn.with_schema(turso_core::MAIN_DB_ID, |schema| {
+        [
+            ast::Privilege::Select,
+            ast::Privilege::Insert,
+            ast::Privilege::Update,
+            ast::Privilege::Delete,
+            ast::Privilege::Truncate,
+            ast::Privilege::Maintain,
+        ]
+        .into_iter()
+        .any(|privilege| {
+            dialect.role_has_relation_privilege(schema, namespace, name, role, privilege)
+        })
+    })
 }
 
 /// Checks that the current role may run a statement that the frontend runs
@@ -2635,7 +2946,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::DropRelations(_) | FrontendStmt::Truncate(_) => return Ok(()),
         FrontendStmt::CreateSchema(_) => PermissionDenied::privilege(
             Action::Create,
-            Object::Database(catalog::db_name_from_path(conn.db_file_path())),
+            Object::Database(catalog::current_database_name(conn)),
         ),
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
@@ -2645,6 +2956,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         }
         // Who may drop a function is decided when the function is found.
         FrontendStmt::DropFunction(_) => return Ok(()),
+        FrontendStmt::TypeCatalog(stmt) => {
+            return check_type_statement_privileges(conn, &stmt.stmt)
+        }
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }
@@ -2664,6 +2978,21 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
 fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
     let schema = sql_functions::creation_schema_name(conn, schema)?;
     check_schema_privilege(conn, &schema, ast::Privilege::Create)
+}
+
+/// Fails unless the current role has CREATE on the new type's schema.
+/// DROP and ALTER check ownership when they find the type.
+fn check_type_statement_privileges(conn: &Connection, stmt: &PgTypeStmt) -> Result<()> {
+    match stmt {
+        PgTypeStmt::CreateEnum { name, .. } | PgTypeStmt::CreateDomain { name, .. } => {
+            let (schema, _) =
+                sql_functions::creation_namespace(conn, name.schema.as_deref(), "a type")?;
+            check_schema_privilege(conn, &schema, ast::Privilege::Create)
+        }
+        PgTypeStmt::DropType { .. }
+        | PgTypeStmt::AddEnumValue { .. }
+        | PgTypeStmt::RenameEnumValue { .. } => Ok(()),
+    }
 }
 
 /// The engine statement that stores a GRANT or REVOKE. The engine checks
@@ -2793,7 +3122,7 @@ pub(crate) fn undefined_schema(schema: &str) -> LimboError {
 }
 
 fn noop_statement(conn: &Arc<Connection>) -> Result<Statement> {
-    conn.prepare("SELECT 0 WHERE 0")
+    conn.prepare("SELECT 0 WHERE false")
 }
 
 fn handle_pg_set(pg_conn: &Arc<PgConnectionInner>, set_stmt: &PgSetStmt) -> Result<Statement> {
@@ -2919,6 +3248,14 @@ pub(crate) fn set_search_path(
 ) -> Result<String> {
     let mut path = parse_search_path(value.unwrap_or(DEFAULT_SEARCH_PATH))?;
     path.retain(|name| name != "$user" && !is_core_database_name(name));
+    // FIXME(pg-search-path): PostgreSQL accepts `SET search_path = public, pg_catalog` and
+    // then searches public first. Lookups here always search pg_catalog first, so this fails
+    // with 0A000. A search order that keeps pg_catalog's place replaces this refusal.
+    if path.iter().skip(1).any(|name| name == "pg_catalog") {
+        return Err(crate::error::not_supported(
+            "a search_path that names pg_catalog after another schema",
+        ));
+    }
     session_state(conn)?.mutate(conn, |settings| {
         settings.set_search_path(Some(path.clone()), scope);
         settings.set(SEARCH_PATH_SETTING, value.map(str::to_owned), scope);
@@ -3124,7 +3461,6 @@ fn drop_schema_commands(
             None,
         ));
     }
-    reject_users_of_types_outside(conn, &name)?;
 
     if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
         return Err(sqlstate_error(
@@ -3177,29 +3513,6 @@ fn drop_schema_commands(
         },
     });
     Ok(commands)
-}
-
-/// Refuses DROP SCHEMA ... CASCADE when a column or a type of another schema
-/// uses a type of the schema.
-// FIXME(pg-depend): The users of a type are found by reading every table and type. The pg_depend rows of a type replace this scan, and CASCADE then drops them.
-fn reject_users_of_types_outside(conn: &Arc<Connection>, schema_name: &str) -> Result<()> {
-    let Some(namespace) = conn.qualifier(schema_name) else {
-        return Ok(());
-    };
-    let namespace = namespace.target.id;
-    let current = conn.current_schema();
-    let dialect = conn.dialect();
-    for type_def in current.type_registry().types_of(namespace) {
-        if let Some(user) =
-            current.first_use_of_type_outside(dialect.as_ref(), type_def, namespace)?
-        {
-            return Err(not_supported(format!(
-                "DROP SCHEMA \"{schema_name}\" CASCADE with {user} that uses the type \"{}\"",
-                type_def.display_name()
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn engine_statement(sql: String) -> DeferredStatement {
@@ -3595,37 +3908,51 @@ enum SchemaObject {
     View(String),
     Table(String),
     Sequence(String),
-    Type(TypeKey),
+    /// A user type, by name.
+    Type(String),
 }
 
 impl SchemaObject {
     /// The command that drops the object.
     fn drop_command(&self, schema: &str) -> DeferredCommand {
         match self {
-            SchemaObject::View(name) => {
-                DeferredCommand::Sqlite(drop_relation_sql("VIEW", schema, name))
-            }
-            SchemaObject::Table(name) => {
-                DeferredCommand::Sqlite(drop_relation_sql("TABLE", schema, name))
-            }
-            SchemaObject::Sequence(name) => {
-                DeferredCommand::Sqlite(drop_relation_sql("SEQUENCE", schema, name))
-            }
-            SchemaObject::Type(key) => DeferredCommand::Ast(ast::Stmt::DropType {
+            SchemaObject::View(name) => DeferredCommand::Ast(ast::Stmt::DropView {
                 if_exists: false,
-                type_name: key.to_string(),
+                view_name: relation_name(schema, name),
+            }),
+            SchemaObject::Table(name) => DeferredCommand::Ast(ast::Stmt::DropTable {
+                if_exists: false,
+                tbl_name: relation_name(schema, name),
+            }),
+            SchemaObject::Sequence(name) => DeferredCommand::Ast(ast::Stmt::DropSequence {
+                if_exists: false,
+                seq_name: relation_name(schema, name),
+            }),
+            SchemaObject::Type(name) => DeferredCommand::Ast(ast::Stmt::DialectCatalog {
+                sql: format!(
+                    "DROP TYPE {}.{}",
+                    turso_pg_parser::quote_identifier(schema),
+                    turso_pg_parser::quote_identifier(name)
+                ),
             }),
         }
     }
 }
 
-/// The statement that drops a relation, named with its schema so that the
-/// search path does not change what it names.
+/// The DROP for a relation, schema-qualified so that the search path cannot change it.
 fn drop_relation_sql(kind: &str, schema: &str, name: &str) -> String {
     format!(
         "DROP {kind} \"{}\".\"{}\"",
         schema.replace('"', "\"\""),
         name.replace('"', "\"\"")
+    )
+}
+
+/// The schema-qualified name of a relation, for a DROP.
+fn relation_name(schema: &str, name: &str) -> ast::QualifiedName {
+    ast::QualifiedName::fullname(
+        ast::Name::exact(schema.to_string()),
+        ast::Name::exact(name.to_string()),
     )
 }
 
@@ -3664,17 +3991,20 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
     views.sort();
     tables.sort();
     sequences.sort();
-    let types = current.user_types_in_drop_order(namespace)?;
+    // Without frontend state, the database has no user types.
+    let types = match crate::schema_state::schema_state(&current) {
+        Some(state) => state.types.names_in_schema(
+            crate::typing::Oid::try_from(crate::namespace::namespace_oid(namespace))
+                .expect("the oid of a schema is an oid"),
+        ),
+        None => Vec::new(),
+    };
     Ok(views
         .into_iter()
         .map(SchemaObject::View)
         .chain(tables.into_iter().map(SchemaObject::Table))
         .chain(sequences.into_iter().map(SchemaObject::Sequence))
-        .chain(
-            types
-                .into_iter()
-                .map(|type_def| SchemaObject::Type(type_def.key().clone())),
-        )
+        .chain(types.into_iter().map(SchemaObject::Type))
         .collect())
 }
 
@@ -3685,86 +4015,71 @@ fn schema_exists(conn: &Connection, schema_name: &str) -> bool {
         .is_some_and(|namespace| !namespace.is_database())
 }
 
+/// The INSERT of COPY FROM and the file's rows. Checks the table and columns before it
+/// reads the file, as PostgreSQL does.
 fn prepare_copy_rows(
+    conn: &Arc<Connection>,
     stmt: &PgCopyFromStmt,
-    column_count: usize,
 ) -> Result<(String, Vec<Vec<Option<String>>>)> {
-    let data = std::fs::read_to_string(&stmt.filename).map_err(|e| {
-        // The SQLSTATEs that PostgreSQL gives a failed open of a file.
-        let sqlstate = match e.kind() {
-            std::io::ErrorKind::NotFound => ERRCODE_UNDEFINED_FILE,
-            std::io::ErrorKind::PermissionDenied => ERRCODE_INSUFFICIENT_PRIVILEGE,
-            _ => ERRCODE_IO_ERROR,
-        };
-        sqlstate_error(
-            sqlstate,
-            format!("COPY FROM: cannot read '{}': {}", stmt.filename, e),
-            None,
-        )
-    })?;
-
-    let table_name = match &stmt.schema_name {
-        Some(schema) => format!("\"{schema}\".\"{}\"", stmt.table_name),
-        None => format!("\"{}\"", stmt.table_name),
-    };
-    if column_count == 0 {
-        return Err(sqlstate_error(
-            ERRCODE_UNDEFINED_TABLE,
-            format!(
-                "COPY FROM: table '{}' not found or has no columns",
-                stmt.table_name
-            ),
-            None,
-        ));
+    let target = crate::copy::CopyTarget::find(
+        conn,
+        crate::copy::CopyDirection::From,
+        stmt.schema_name.as_deref(),
+        &stmt.table_name,
+        stmt.columns.as_deref().unwrap_or_default(),
+    )?;
+    let data = std::fs::read_to_string(&stmt.filename)
+        .map_err(|error| copy_file_error(&stmt.filename, &error))?;
+    if let Some(view) = &target.view {
+        return Err(crate::copy::view_copy_from_error(view));
     }
-
-    let (insert_cols, num_columns) = match &stmt.columns {
-        Some(cols) => {
-            let col_list = cols
-                .iter()
-                .map(|c| format!("\"{c}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (format!(" ({col_list})"), cols.len())
-        }
-        None => (String::new(), column_count),
-    };
-
-    let placeholders = (0..num_columns).map(|_| "?").collect::<Vec<_>>().join(", ");
-    let insert_sql = format!("INSERT INTO {table_name}{insert_cols} VALUES ({placeholders})");
-
+    let columns = target
+        .columns
+        .iter()
+        .map(|column| turso_pg_parser::quote_identifier(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let placeholders = (1..=target.columns.len())
+        .map(|index| format!("${index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // COPY writes identity columns as given, like OVERRIDING SYSTEM VALUE.
+    let insert_sql = format!(
+        "INSERT INTO {} ({columns}) OVERRIDING SYSTEM VALUE VALUES ({placeholders})",
+        target.relation
+    );
     let delimiter = stmt
         .delimiter
         .as_ref()
         .and_then(|d| d.chars().next())
         .unwrap_or('\t');
     let null_string = stmt.null_string.as_deref().unwrap_or("\\N");
-
-    let rows = parse_copy_text_format(&data, delimiter, null_string, num_columns, stmt.header)?;
+    let rows = parse_copy_text_format(&data, delimiter, null_string, &target.columns, stmt.header)?;
     Ok((insert_sql, rows))
 }
 
-fn prepare_copy_insert(conn: &Arc<Connection>, sql: &str) -> Result<Statement> {
-    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-    let cmd = parser
-        .next_cmd()
-        .map_err(|e| sqlstate_error(ERRCODE_INTERNAL_ERROR, e.to_string(), None))?;
-    let Some(ast::Cmd::Stmt(mut stmt)) = cmd else {
-        return Err(LimboError::InternalError(
-            "COPY FROM builds no INSERT".into(),
-        ));
+/// PostgreSQL's error for a file that COPY FROM cannot read.
+fn copy_file_error(filename: &str, error: &std::io::Error) -> LimboError {
+    let (sqlstate, reason) = match error.kind() {
+        std::io::ErrorKind::NotFound => (ERRCODE_UNDEFINED_FILE, "No such file or directory"),
+        std::io::ErrorKind::PermissionDenied => {
+            (ERRCODE_INSUFFICIENT_PRIVILEGE, "Permission denied")
+        }
+        // FIXME(pg-copy): PostgreSQL gives the strerror() text. Rust has its own text for these.
+        _ => {
+            return sqlstate_error(
+                ERRCODE_IO_ERROR,
+                format!("could not read file \"{filename}\": {error}"),
+                None,
+            )
+        }
     };
-    let ast::Stmt::Insert {
-        overriding_system_value,
-        ..
-    } = &mut stmt
-    else {
-        return Err(LimboError::InternalError(
-            "COPY FROM builds no INSERT".into(),
-        ));
-    };
-    *overriding_system_value = true;
-    conn.prepare_ast_stmt(stmt)
+    sqlstate_error_with_hint(
+        sqlstate,
+        format!("could not open file \"{filename}\" for reading: {reason}"),
+        "COPY FROM instructs the PostgreSQL server process to read a file. You may want a \
+         client-side facility such as psql's \\copy.",
+    )
 }
 
 fn bind_copy_row(stmt: &mut crate::Statement, row: &[Option<String>]) -> Result<()> {
@@ -3776,32 +4091,6 @@ fn bind_copy_row(stmt: &mut crate::Statement, row: &[Option<String>]) -> Result<
             .map_err(crate::Error::into_core_error)?;
     }
     Ok(())
-}
-
-fn prepare_copy_columns(
-    conn: &Arc<Connection>,
-    table_name: &str,
-    schema_name: Option<&str>,
-) -> Result<Statement> {
-    // The pragma runs as an engine statement, without the search path, so
-    // a table named without a schema is looked up here, as a query would.
-    let schema = match schema_name {
-        Some(schema) => Some(schema.to_string()),
-        None => relation_lookup_namespaces(conn, None)
-            .into_iter()
-            .find(|namespace| {
-                namespace.database_id() == turso_core::MAIN_DB_ID
-                    && conn
-                        .current_schema()
-                        .has_table(namespace.target.id, table_name)
-            })
-            .map(|namespace| namespace.name),
-    };
-    let sql = match schema {
-        Some(schema) => format!("PRAGMA \"{schema}\".table_info('{table_name}')"),
-        None => format!("PRAGMA table_info('{table_name}')"),
-    };
-    conn.prepare_internal(&sql)
 }
 
 #[cfg(test)]
@@ -3821,7 +4110,7 @@ mod tests {
         let file = io
             .open_file(":memory:", turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = OpenOptions::new(Arc::new(PostgresDialect::default()))
+        let options = OpenOptions::new(Arc::new(PostgresDialect))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -3844,8 +4133,1267 @@ mod tests {
         PgConnection::connect(&db).unwrap()
     }
 
+    /// The atttypid, atttypmod and attcollation of each column of `t`, before and after a reopen.
+    /// Each test needs its own `path`, because the process keeps open databases by path.
+    fn column_types_before_and_after_reopen(path: &str, ddl: &str) -> [Vec<String>; 2] {
+        let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
+        // Without MVCC: see `connect_without_mvcc`.
+        let open = || {
+            let file = io
+                .open_file(path, turso_core::OpenFlags::default(), true)
+                .unwrap();
+            let options = OpenOptions::new(Arc::new(PostgresDialect)).storage(Arc::new(
+                turso_core::storage::database::DatabaseFile::new(file),
+            ));
+            let mut state = crate::OpenDatabaseState::default();
+            loop {
+                match crate::open_database_async(
+                    &mut state,
+                    io.clone(),
+                    path,
+                    &options,
+                    turso_core::ConnectOpts::new(SessionRole::Superuser),
+                )
+                .unwrap()
+                {
+                    turso_core::IOResult::Done(db) => break db,
+                    turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+                }
+            }
+        };
+        let column_types = |conn: &PgConnection| {
+            conn.query(
+                "SELECT attname, atttypid, atttypmod, attcollation FROM pg_attribute \
+                 WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't') AND attnum > 0",
+            )
+            .unwrap()
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+        };
+        let db = open();
+        let conn = PgConnection::connect(&db).unwrap();
+        conn.execute(ddl).unwrap();
+        let before = column_types(&conn);
+        conn.close().unwrap();
+        drop(conn);
+        drop(db);
+
+        let db = open();
+        let conn = PgConnection::connect(&db).unwrap();
+        [before, column_types(&conn)]
+    }
+
     #[test]
-    fn create_materialized_view_needs_usage_on_the_schemas_that_its_query_names() {
+    fn column_types_and_modifiers_survive_a_reopen() {
+        let expected = [
+            "a 1043 9 100",
+            // numeric(10,2): ((10 << 16) | 2) + 4.
+            "b 1700 655366 0",
+            "c 25 -1 100",
+            "d 1042 7 100",
+        ];
+        let [before, after] = column_types_before_and_after_reopen(
+            "types-survive-a-reopen.db",
+            "CREATE TABLE t (a varchar(5), b numeric(10,2), c text, d char(3)); \
+             CREATE INDEX i ON t (c)",
+        );
+        assert_eq!(before, expected);
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn column_collations_survive_a_reopen() {
+        // 950 is the collation "C" in pg_collation.
+        let expected = ["a 1043 9 950", "c 25 -1 950"];
+        let [before, after] = column_types_before_and_after_reopen(
+            "collations-survive-a-reopen.db",
+            "CREATE TABLE t (a varchar(5) COLLATE \"C\", c text COLLATE \"C\")",
+        );
+        assert_eq!(before, expected);
+        assert_eq!(after, expected);
+    }
+
+    /// Core's own tables use SQLite type names, which are not PostgreSQL types.
+    /// The second open replays the MVCC log of the first.
+    #[test]
+    fn a_database_file_opens_and_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opens-again.db");
+        let open = || connect_to_file(&path);
+        // `sql` orders by `name` without a sort, so it reads through the index on `name`.
+        let rows_in_index_order = |conn: &PgConnection, sql: &str| {
+            let (rows, sorts) = rows_and_sorts(conn, sql);
+            assert_eq!(sorts, 0, "{sql}");
+            rows
+        };
+        {
+            let conn = open();
+            conn.execute(
+                "CREATE TABLE t (id int PRIMARY KEY, name text, price numeric(10,2), qty int); \
+                 CREATE INDEX t_name ON t (name); \
+                 INSERT INTO t VALUES (1, 'pear', 2.25, 20), (2, 'apple', 1.5, 10), (3, 'fig', 9, 30)",
+            )
+            .unwrap();
+            assert_eq!(
+                rows_in_index_order(&conn, "SELECT id, name FROM t ORDER BY name"),
+                ["2 apple", "3 fig", "1 pear"]
+            );
+        }
+        let conn = open();
+        assert_eq!(
+            rows_in_index_order(
+                &conn,
+                "SELECT id, name, price::text, qty FROM t ORDER BY name"
+            ),
+            ["2 apple 1.50 10", "3 fig 9.00 30", "1 pear 2.25 20"]
+        );
+        conn.execute("INSERT INTO t VALUES (4, 'kiwi', 0.75, 40)")
+            .unwrap();
+        assert_eq!(
+            rows_in_index_order(&conn, "SELECT id FROM t WHERE qty > 10 ORDER BY name"),
+            ["3", "4", "1"]
+        );
+        let error = conn
+            .execute("INSERT INTO t VALUES (4, 'plum', 1, 1)")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "duplicate key value violates unique constraint \"t_pkey\""
+        );
+    }
+
+    /// Core types its own UPDATE of `sqlite_schema`, a SQLite table. The new column keeps
+    /// its PostgreSQL type in the session that added it.
+    #[test]
+    fn alter_table_changes_the_row_of_its_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect_to_file(&dir.path().join("alter-table.db"));
+        let rows = |sql: &str| rows_and_sorts(&conn, sql).0;
+        conn.execute(
+            "CREATE TABLE t (id int PRIMARY KEY, name text); \
+             INSERT INTO t VALUES (1, 'pear'), (2, 'apple'); \
+             ALTER TABLE t ADD COLUMN price numeric(10,2); \
+             ALTER TABLE t ADD COLUMN qty int; \
+             INSERT INTO t VALUES (3, 'fig', 9, 30)",
+        )
+        .unwrap();
+        assert_eq!(
+            rows("SELECT id, name, price::text, qty + 1 FROM t ORDER BY id"),
+            ["1 pear NULL NULL", "2 apple NULL NULL", "3 fig 9.00 31"]
+        );
+        conn.execute("ALTER TABLE t ADD CONSTRAINT t_name_key UNIQUE (name)")
+            .unwrap();
+        let error = conn
+            .execute("INSERT INTO t VALUES (4, 'fig', 1, 1)")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "duplicate key value violates unique constraint \"t_name_key\""
+        );
+        conn.execute(
+            "ALTER TABLE t DROP COLUMN price; \
+             ALTER TABLE t RENAME COLUMN name TO title",
+        )
+        .unwrap();
+        assert_eq!(
+            rows("SELECT id, title || '!', qty FROM t ORDER BY id"),
+            ["1 pear! NULL", "2 apple! NULL", "3 fig! 30"]
+        );
+    }
+
+    /// Text printed from core's own tree would have SQLite type names and lose the types.
+    #[test]
+    fn alter_table_stores_postgresql_text_that_a_later_open_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alter-reopen.db");
+        let columns = "SELECT column_name, data_type, numeric_precision, numeric_scale \
+                       FROM information_schema.columns WHERE table_name = 'u' \
+                       ORDER BY ordinal_position";
+        {
+            let conn = connect_to_file(&path);
+            conn.execute(
+                "CREATE TABLE t (id int PRIMARY KEY, name text, \
+                     price numeric(10,2) CONSTRAINT positive_price CHECK (price > 0), \
+                     note text); \
+                 INSERT INTO t VALUES (1, 'pear', 2.25, 'n'); \
+                 ALTER TABLE t RENAME COLUMN name TO title; \
+                 ALTER TABLE t RENAME COLUMN price TO cost; \
+                 ALTER TABLE t RENAME TO u; \
+                 ALTER TABLE u ADD COLUMN qty int; \
+                 ALTER TABLE u DROP COLUMN note; \
+                 ALTER TABLE u ADD CONSTRAINT u_qty_check CHECK (qty < 100); \
+                 ALTER TABLE u ADD CONSTRAINT u_title_key UNIQUE (title); \
+                 INSERT INTO u VALUES (2, 'fig', 9, 30); \
+                 CREATE TABLE \"Old Name\" (\"Key\" int PRIMARY KEY, \"A b\" date); \
+                 ALTER TABLE \"Old Name\" RENAME COLUMN \"A b\" TO \"select\"; \
+                 ALTER TABLE \"Old Name\" RENAME TO \"New Name\"; \
+                 INSERT INTO \"New Name\" VALUES (1, '2024-02-29')",
+            )
+            .unwrap();
+            assert_eq!(
+                stored_table_sql(&conn, "u"),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u (id int PRIMARY KEY, \
+                 title text, cost numeric(10, 2) CONSTRAINT positive_price CHECK (cost > 0), \
+                 qty int, \
+                 CONSTRAINT u_qty_check CHECK (qty < 100), CONSTRAINT u_title_key UNIQUE (title))"
+            );
+        }
+        {
+            let conn = connect_to_file(&path);
+            let rows = |sql: &str| rows_and_sorts(&conn, sql).0;
+            assert_eq!(
+                rows(columns),
+                [
+                    "id integer 32 0",
+                    "title text NULL NULL",
+                    "cost numeric 10 2",
+                    "qty integer 32 0"
+                ]
+            );
+            assert_eq!(
+                rows("SELECT id, title || '!', cost::text, qty + 1 FROM u ORDER BY id"),
+                ["1 pear! 2.25 NULL", "2 fig! 9.00 31"]
+            );
+            // A name that needs quotes keeps them in the stored text.
+            assert_eq!(
+                rows("SELECT \"Key\", (\"select\" + 1)::text FROM \"New Name\""),
+                ["1 2024-03-01"]
+            );
+            for (insert, error) in [
+                (
+                    "INSERT INTO u VALUES (3, 'kiwi', 0, 1)",
+                    "new row for relation \"u\" violates check constraint \"positive_price\"",
+                ),
+                (
+                    "INSERT INTO u VALUES (3, 'kiwi', 1, 100)",
+                    "new row for relation \"u\" violates check constraint \"u_qty_check\"",
+                ),
+                (
+                    "INSERT INTO u VALUES (3, 'fig', 1, 1)",
+                    "duplicate key value violates unique constraint \"u_title_key\"",
+                ),
+            ] {
+                assert_eq!(conn.execute(insert).unwrap_err().to_string(), error);
+            }
+            // Alter the text that the reopen read.
+            conn.execute(
+                "ALTER TABLE u ADD COLUMN weight numeric(6,3); \
+                 ALTER TABLE u RENAME COLUMN qty TO amount; \
+                 INSERT INTO u VALUES (3, 'kiwi', 1, 5, 0.5)",
+            )
+            .unwrap();
+        }
+        let conn = connect_to_file(&path);
+        assert_eq!(
+            rows_and_sorts(
+                &conn,
+                "SELECT id, cost::text, amount, weight::text FROM u ORDER BY id"
+            )
+            .0,
+            ["1 2.25 NULL NULL", "2 9.00 30 NULL", "3 1.00 5 0.500"]
+        );
+        assert_eq!(
+            conn.execute("INSERT INTO u VALUES (4, 'plum', 1, 100, 1)")
+                .unwrap_err()
+                .to_string(),
+            "new row for relation \"u\" violates check constraint \"u_qty_check\""
+        );
+    }
+
+    /// ADD COLUMN writes the typed default into each existing row, because core has no
+    /// typed value for old rows (`FIXME(pg-attmissingval)` in `translate/alter.rs`).
+    #[test]
+    fn add_column_gives_the_rows_that_exist_the_typed_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("add-column-default.db");
+        let select = "SELECT id, n + 1, price::text, (day + 1)::text, note, nothing FROM t \
+                      ORDER BY id";
+        {
+            let conn = connect_to_file(&path);
+            conn.execute(
+                "CREATE TABLE t (id int PRIMARY KEY); \
+                 INSERT INTO t VALUES (1); \
+                 ALTER TABLE t ADD COLUMN n int NOT NULL DEFAULT 7; \
+                 ALTER TABLE t ADD COLUMN price numeric(10,2) DEFAULT 1.5; \
+                 ALTER TABLE t ADD COLUMN day date DEFAULT '2024-02-28'; \
+                 ALTER TABLE t ADD COLUMN note text DEFAULT 'none'; \
+                 ALTER TABLE t ADD COLUMN nothing int DEFAULT NULL; \
+                 INSERT INTO t (id) VALUES (2); \
+                 INSERT INTO t VALUES (3, 1, 2, '2025-01-01', 'x', 4)",
+            )
+            .unwrap();
+            assert_eq!(
+                rows_and_sorts(&conn, select).0,
+                [
+                    "1 8 1.50 2024-02-29 none NULL",
+                    "2 8 1.50 2024-02-29 none NULL",
+                    "3 2 2.00 2025-01-02 x 4"
+                ]
+            );
+            assert_eq!(
+                stored_table_sql(&conn, "t"),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t (id int PRIMARY KEY, \
+                 n int NOT NULL DEFAULT 7, price numeric(10, 2) DEFAULT 1.5, \
+                 day date DEFAULT '2024-02-28', note text DEFAULT 'none', \
+                 nothing int DEFAULT NULL)"
+            );
+        }
+        let conn = connect_to_file(&path);
+        conn.execute("INSERT INTO t (id) VALUES (4)").unwrap();
+        assert_eq!(
+            rows_and_sorts(&conn, select).0,
+            [
+                "1 8 1.50 2024-02-29 none NULL",
+                "2 8 1.50 2024-02-29 none NULL",
+                "3 2 2.00 2025-01-02 x 4",
+                "4 8 1.50 2024-02-29 none NULL"
+            ]
+        );
+    }
+
+    /// The stored text qualifies each user function that a DEFAULT or CHECK calls, with the
+    /// schema that the typer chose. A reopen has no search path. pg_catalog functions stay bare.
+    #[test]
+    fn table_text_gets_the_schema_of_each_function_of_a_user_that_it_calls() {
+        for mvcc in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("function-in-table-text.db");
+            let connect = || {
+                if mvcc {
+                    connect_to_file(&path)
+                } else {
+                    connect_to_file_without_mvcc(&path)
+                }
+            };
+            let stored = [
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a (id int, \
+                 v int DEFAULT public.k(), CONSTRAINT a_pos CHECK (public.pos(id)))",
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_c (id int, \
+                 v int CONSTRAINT c_v_check CHECK (public.pos(v)), \
+                 CONSTRAINT c_id_check CHECK (public.pos(id) AND public.pos(id)))",
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_d (id int, \
+                 v int DEFAULT public.k(), w int DEFAULT abs(s2.twice(-2)) + s2.twice(1))",
+            ];
+            {
+                let conn = connect();
+                conn.execute(
+                    "CREATE SCHEMA s2; \
+                     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7'; \
+                     CREATE FUNCTION pos(x int) RETURNS boolean LANGUAGE sql AS 'SELECT x > 0'; \
+                     CREATE FUNCTION s2.twice(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 2'; \
+                     SET search_path = public, s2; \
+                     CREATE TABLE d (id int, v int DEFAULT k(), \
+                         w int DEFAULT abs(twice(-2)) + twice(1)); \
+                     CREATE TABLE c (id int, v int CHECK (pos(v)), \
+                         CHECK (pos(id) AND public.pos(id))); \
+                     CREATE TABLE a (id int); \
+                     INSERT INTO a VALUES (5); \
+                     ALTER TABLE a ADD COLUMN v int DEFAULT k(); \
+                     ALTER TABLE a ADD CONSTRAINT a_pos CHECK (pos(id))",
+                )
+                .unwrap();
+                assert_eq!(stored_sql_of_tables(&conn), stored, "mvcc {mvcc}");
+            }
+            // The search path of the new session does not have s2.
+            let conn = connect();
+            assert_eq!(stored_sql_of_tables(&conn), stored, "mvcc {mvcc}");
+            conn.execute(
+                "INSERT INTO d (id) VALUES (1); \
+                 INSERT INTO a (id) VALUES (6); \
+                 INSERT INTO c VALUES (1, 1)",
+            )
+            .unwrap();
+            let rows = |sql: &str| rows_and_sorts(&conn, sql).0;
+            assert_eq!(rows("SELECT id, v, w FROM d"), ["1 7 6"], "mvcc {mvcc}");
+            assert_eq!(
+                rows("SELECT id, v FROM a ORDER BY id"),
+                ["5 7", "6 7"],
+                "mvcc {mvcc}"
+            );
+            for (insert, constraint) in [
+                ("INSERT INTO c VALUES (1, -1)", "c_v_check"),
+                ("INSERT INTO c VALUES (-1, 1)", "c_id_check"),
+                ("INSERT INTO a (id) VALUES (-1)", "a_pos"),
+            ] {
+                let error = conn.execute(insert).unwrap_err();
+                assert_eq!(
+                    (error.sqlstate, error.constraint_name.as_deref()),
+                    ("23514", Some(constraint)),
+                    "mvcc {mvcc}: {insert}: {error}"
+                );
+            }
+        }
+    }
+
+    /// The stored text can name only one schema per function name, so unqualified calls of one
+    /// name that resolve to two schemas are refused.
+    #[test]
+    fn table_text_that_calls_functions_of_two_schemas_by_one_name_is_refused() {
+        let refused = |name: &str| {
+            format!(
+                "a table definition that calls functions of more than one schema by the \
+                 name {name} without a schema is not supported"
+            )
+        };
+        let conn = test_connection();
+        conn.execute(
+            "CREATE SCHEMA s2; \
+             CREATE FUNCTION pos(x int) RETURNS boolean LANGUAGE sql AS 'SELECT x > 0'; \
+             CREATE FUNCTION s2.pos(x text) RETURNS boolean LANGUAGE sql AS 'SELECT x > '''''; \
+             CREATE FUNCTION abs(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y'; \
+             SET search_path = public, s2; \
+             CREATE TABLE a (id int, t text)",
+        )
+        .unwrap();
+        for (sql, name) in [
+            (
+                "CREATE TABLE two (id int CHECK (pos(id)), t text CHECK (pos(t)))",
+                "pos",
+            ),
+            (
+                "CREATE TABLE two (id int DEFAULT abs(1, 2), v int CHECK (abs(v) > 0))",
+                "abs",
+            ),
+            (
+                "ALTER TABLE a ADD CONSTRAINT a_pos CHECK (pos(id) AND pos(t))",
+                "pos",
+            ),
+            (
+                "ALTER TABLE a ADD COLUMN v int DEFAULT abs(1, 2) + abs(-1)",
+                "abs",
+            ),
+        ] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                ("0A000", refused(name).as_str()),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            stored_sql_of_tables(&conn),
+            ["/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a (id int, t text)"]
+        );
+
+        conn.execute(
+            "CREATE TABLE two (id int CHECK (pos(id)), t text CHECK (s2.pos(t))); \
+             ALTER TABLE a ADD COLUMN v int DEFAULT abs(1, 2) + pg_catalog.abs(-1)",
+        )
+        .unwrap();
+        assert_eq!(
+            stored_sql_of_tables(&conn),
+            [
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a (id int, t text, \
+                 v int DEFAULT public.abs(1, 2) + pg_catalog.abs(-1))",
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_two (id int \
+                 CONSTRAINT two_id_check CHECK (public.pos(id)), \
+                 t text CONSTRAINT two_t_check CHECK (s2.pos(t)))",
+            ]
+        );
+    }
+
+    /// A reopen binds a called function's body with no search path, so an unqualified call in the
+    /// body would fail. The definition is refused up front.
+    #[test]
+    fn stored_expression_with_a_body_that_calls_a_function_without_a_schema_is_refused() {
+        let conn = test_connection();
+        conn.execute(
+            "CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 3'; \
+             CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT g(x) + 1'; \
+             CREATE FUNCTION f2(x int) RETURNS int LANGUAGE sql AS 'SELECT public.g(x) + 1'; \
+             CREATE TABLE a (id int)",
+        )
+        .unwrap();
+        for (sql, place) in [
+            ("CREATE TABLE t (id int, b int DEFAULT f(1))", "a DEFAULT"),
+            (
+                "CREATE TABLE t (id int, b int DEFAULT public.f(1))",
+                "a DEFAULT",
+            ),
+            ("ALTER TABLE a ADD COLUMN b int DEFAULT f(1)", "a DEFAULT"),
+            (
+                "CREATE TABLE t (id int CHECK (f(id) > 0))",
+                "a CHECK constraint",
+            ),
+        ] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                (
+                    "0A000",
+                    format!("function g is not supported in {place}").as_str()
+                ),
+                "{sql}"
+            );
+        }
+        conn.execute(
+            "CREATE TABLE t (id int CHECK (f2(id) > 0), b int DEFAULT f2(1)); \
+             INSERT INTO t (id) VALUES (1)",
+        )
+        .unwrap();
+        assert_eq!(rows_and_sorts(&conn, "SELECT id, b FROM t").0, ["1 4"]);
+        assert_eq!(
+            stored_sql_of_tables(&conn),
+            [
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a (id int)",
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t (id int \
+                 CONSTRAINT t_id_check CHECK (public.f2(id) > 0), b int DEFAULT public.f2(1))",
+            ]
+        );
+    }
+
+    /// DEFAULT and CHECK use the function's current body, as in PostgreSQL. The schema rebinds
+    /// its stored expressions after CREATE OR REPLACE FUNCTION.
+    #[test]
+    fn default_and_check_compute_the_body_of_a_replaced_function() {
+        let (io, db) = super::open_database(
+            ":memory:",
+            None,
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+        )
+        .unwrap();
+        drop(io);
+        let first = super::PgConnection::connect(&db).unwrap();
+        let second = super::PgConnection::connect(&db).unwrap();
+        first
+            .execute(
+                "CREATE FUNCTION h(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'; \
+                 CREATE FUNCTION lim() RETURNS int LANGUAGE sql AS 'SELECT 10'; \
+                 CREATE TABLE t (a int CHECK (a < lim()), b int DEFAULT h(4), \
+                     c int DEFAULT public.h(5)); \
+                 INSERT INTO t (a) VALUES (1); \
+                 ALTER TABLE t ADD COLUMN d int DEFAULT h(6)",
+            )
+            .unwrap();
+        second.execute("INSERT INTO t (a) VALUES (2)").unwrap();
+        first
+            .execute(
+                "CREATE OR REPLACE FUNCTION h(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 100'; \
+                 CREATE OR REPLACE FUNCTION lim() RETURNS int LANGUAGE sql AS 'SELECT 100'; \
+                 INSERT INTO t (a) VALUES (50)",
+            )
+            .unwrap();
+        second.execute("INSERT INTO t (a) VALUES (51)").unwrap();
+        for conn in [&first, &second] {
+            let error = conn.execute("INSERT INTO t (a) VALUES (500)").unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.constraint_name.as_deref()),
+                ("23514", Some("t_a_check")),
+                "{error}"
+            );
+        }
+
+        // A change of a function that is rolled back changes nothing.
+        first
+            .execute(
+                "BEGIN; \
+                 CREATE OR REPLACE FUNCTION h(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1000'; \
+                 INSERT INTO t (a) VALUES (60); \
+                 ROLLBACK; \
+                 INSERT INTO t (a) VALUES (61)",
+            )
+            .unwrap();
+        assert_eq!(
+            rows_and_sorts(&first, "SELECT a, b, c, d FROM t ORDER BY a").0,
+            [
+                "1 5 6 7",
+                "2 5 6 7",
+                "50 104 105 106",
+                "51 104 105 106",
+                "61 104 105 106"
+            ]
+        );
+    }
+
+    /// A reopen binds the same DEFAULT and would fail. Functions and tables stay unchanged.
+    #[test]
+    fn function_change_that_a_stored_default_cannot_be_bound_after_is_refused() {
+        const REFUSED: &str = "a change after which a stored expression of a table cannot be \
+                               bound is not supported: malformed database schema (r) - function \
+                               g(integer) does not exist";
+        for mvcc in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("function-change-refused.db");
+            let connect = || {
+                if mvcc {
+                    connect_to_file(&path)
+                } else {
+                    connect_to_file_without_mvcc(&path)
+                }
+            };
+            let old_results = |conn: &PgConnection, id: i64| {
+                conn.execute(format!("INSERT INTO r (id) VALUES ({id})"))
+                    .unwrap();
+                assert_eq!(
+                    rows_and_sorts(
+                        conn,
+                        &format!("SELECT f(1), public.g(1), b, c FROM r WHERE id = {id}")
+                    )
+                    .0,
+                    ["2 3 2 4"],
+                    "mvcc {mvcc}, row {id}"
+                );
+            };
+            {
+                let conn = connect();
+                conn.execute(
+                    "CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 3'; \
+                     CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'; \
+                     CREATE FUNCTION f2(x int) RETURNS int LANGUAGE sql AS 'SELECT public.g(x) + 1'; \
+                     CREATE TABLE r (id int, b int DEFAULT f(1), c int DEFAULT f2(1))",
+                )
+                .unwrap();
+                // The new body calls g unqualified, and the schema binds with no search path.
+                let error = conn
+                    .execute(
+                        "CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql \
+                         AS 'SELECT g(x) + 1'",
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    (error.sqlstate, error.message.as_str()),
+                    ("0A000", REFUSED),
+                    "mvcc {mvcc}"
+                );
+                old_results(&conn, 1);
+                // f2's body calls g, and PostgreSQL tracks no dependency for a call in a body.
+                let error = conn.execute("DROP FUNCTION g(int)").unwrap_err();
+                assert_eq!(error.sqlstate, "0A000", "mvcc {mvcc}: {error}");
+                old_results(&conn, 2);
+                // The DEFAULT of r calls f itself.
+                let error = conn.execute("DROP FUNCTION f(int)").unwrap_err();
+                assert_eq!(error.sqlstate, "2BP01", "mvcc {mvcc}: {error}");
+                old_results(&conn, 3);
+            }
+            old_results(&connect(), 4);
+        }
+    }
+
+    /// `nv`'s body names a sequence unqualified. The session finds it on its search path, a load
+    /// does not. Without the refusal, ADD COLUMN stored the DEFAULT and the next open failed.
+    #[test]
+    fn statement_whose_stored_expression_a_load_cannot_bind_is_refused() {
+        const REFUSED: &str = "a change after which a stored expression of a table cannot be \
+                               bound is not supported: malformed database schema";
+        for mvcc in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stored-expression-refused.db");
+            let connect = || {
+                if mvcc {
+                    connect_to_file(&path)
+                } else {
+                    connect_to_file_without_mvcc(&path)
+                }
+            };
+            {
+                let conn = connect();
+                conn.execute(
+                    "CREATE SEQUENCE s; \
+                     CREATE FUNCTION nv() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$; \
+                     CREATE FUNCTION nv2() RETURNS bigint LANGUAGE sql \
+                     AS $$ SELECT nextval('public.s') $$; \
+                     CREATE TABLE t (v text)",
+                )
+                .unwrap();
+                for (sql, table) in [
+                    ("ALTER TABLE t ADD COLUMN id bigint DEFAULT nv()", "t"),
+                    (
+                        "ALTER TABLE t ADD CONSTRAINT c CHECK (length(v) < nv() + 9)",
+                        "t",
+                    ),
+                    ("CREATE TABLE u (id bigint DEFAULT nv())", "u"),
+                    ("CREATE TABLE u (id bigint CHECK (id < nv()))", "u"),
+                ] {
+                    let error = conn.execute(sql).unwrap_err();
+                    assert_eq!(
+                        (error.sqlstate, error.message.as_str()),
+                        (
+                            "0A000",
+                            format!("{REFUSED} ({table}) - relation \"s\" does not exist").as_str()
+                        ),
+                        "mvcc {mvcc}: {sql}"
+                    );
+                    // The session has the tables that it had.
+                    conn.execute("INSERT INTO t VALUES ('a')").unwrap();
+                    let error = conn.execute("SELECT * FROM u").unwrap_err();
+                    assert_eq!(error.sqlstate, "42P01", "mvcc {mvcc}: {sql}: {error}");
+                }
+                conn.execute(
+                    "ALTER TABLE t ADD COLUMN id bigint DEFAULT nv2(); \
+                     INSERT INTO t (v) VALUES ('b'); \
+                     CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                )
+                .unwrap();
+            }
+            let conn = connect();
+            conn.execute("INSERT INTO t (v) VALUES ('c')").unwrap();
+            // The column's DEFAULT still uses the sequence after the reopen.
+            assert_eq!(
+                rows_and_sorts(
+                    &conn,
+                    "SELECT c.id - b.id FROM t b, t c WHERE b.v = 'b' AND c.v = 'c'"
+                )
+                .0,
+                ["1"],
+                "mvcc {mvcc}"
+            );
+        }
+    }
+
+    /// PostgreSQL stores the sequence oid of `nextval('q')`, so the stored text has the oid in
+    /// place of the name. Values and printed expressions match PostgreSQL 18.
+    #[test]
+    fn default_and_check_keep_the_sequence_that_the_statement_found() {
+        for mvcc in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sequence-of-default.db");
+            let connect = || {
+                if mvcc {
+                    connect_to_file(&path)
+                } else {
+                    connect_to_file_without_mvcc(&path)
+                }
+            };
+            {
+                let conn = connect();
+                conn.execute(
+                    "CREATE SCHEMA a; \
+                     CREATE SEQUENCE a.q START 100; \
+                     CREATE SEQUENCE q2 START 5; \
+                     SET search_path TO a, public; \
+                     CREATE TABLE public.t (id bigint DEFAULT nextval('q'), \
+                     n bigint DEFAULT currval('q') + setval('q2', 7), v text, \
+                     CHECK (id <= nextval('q') + 100)); \
+                     ALTER TABLE public.t ADD COLUMN w bigint DEFAULT nextval('\"q2\"'); \
+                     RESET search_path; \
+                     INSERT INTO t (v) VALUES ('a')",
+                )
+                .unwrap();
+                let error = conn.execute("DROP SEQUENCE a.q").unwrap_err();
+                assert_eq!(error.sqlstate, "2BP01", "mvcc {mvcc}: {error}");
+                // A function change makes the schema rebind its stored expressions.
+                conn.execute("CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+                    .unwrap();
+            }
+            let conn = connect();
+            conn.execute("INSERT INTO t (v) VALUES ('b')").unwrap();
+            assert_eq!(
+                rows_and_sorts(&conn, "SELECT id, n, v, w FROM t ORDER BY v").0,
+                ["100 107 a 8", "102 109 b 8"],
+                "mvcc {mvcc}"
+            );
+            assert_eq!(
+                rows_and_sorts(
+                    &conn,
+                    "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef \
+                     WHERE adrelid = 't'::regclass ORDER BY adnum"
+                )
+                .0,
+                [
+                    "nextval('a.q'::regclass)",
+                    "(currval('a.q'::regclass) + setval('q2'::regclass, (7)::bigint))",
+                    "nextval('q2'::regclass)",
+                ],
+                "mvcc {mvcc}"
+            );
+            assert_eq!(
+                rows_and_sorts(
+                    &conn,
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                     WHERE conrelid = 't'::regclass"
+                )
+                .0,
+                ["CHECK ((id <= (nextval('a.q'::regclass) + 100)))"],
+                "mvcc {mvcc}"
+            );
+            let error = conn.execute("DROP SEQUENCE a.q").unwrap_err();
+            assert_eq!(error.sqlstate, "2BP01", "mvcc {mvcc}: {error}");
+
+            // PostgreSQL 18 picks a user `nextval(text)` for `nextval('q2')`, so the constant
+            // stays text, and the default gives 7. The frontend does not write the sequence
+            // oid for a name that a user function also has, and refuses the default.
+            conn.execute(
+                "CREATE FUNCTION public.nextval(text) RETURNS bigint \
+                 LANGUAGE sql AS 'SELECT 7::bigint'",
+            )
+            .unwrap();
+            let error = conn
+                .execute("CREATE TABLE public.u (id int, v bigint DEFAULT nextval('q2'))")
+                .unwrap_err();
+            assert_eq!(error.sqlstate, "0A000", "mvcc {mvcc}: {error}");
+        }
+    }
+
+    #[test]
+    fn default_that_names_a_sequence_needs_usage_on_its_schema() {
+        let conn = connect_without_mvcc();
+        conn.execute(
+            "CREATE SCHEMA su; \
+             CREATE SEQUENCE su.s; \
+             CREATE ROLE r; \
+             GRANT CREATE ON SCHEMA public TO r; \
+             CREATE TABLE t0 (a bigint); \
+             ALTER TABLE t0 OWNER TO r; \
+             SET ROLE r",
+        )
+        .unwrap();
+        for sql in [
+            "CREATE TABLE t (a bigint DEFAULT nextval('su.s'))",
+            "CREATE TABLE t (a bigint DEFAULT nextval('su.s'::regclass))",
+            "ALTER TABLE t0 ADD COLUMN b bigint DEFAULT nextval('su.s')",
+        ] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                ("42501", "permission denied for schema su"),
+                "{sql}"
+            );
+        }
+        conn.execute("RESET ROLE; GRANT USAGE ON SCHEMA su TO r; SET ROLE r")
+            .unwrap();
+        conn.execute("CREATE TABLE t (a bigint DEFAULT nextval('su.s'))")
+            .unwrap();
+    }
+
+    /// PostgreSQL creates a serial's sequence before the table, so the statement can name it.
+    /// The name finds the new sequence, not another schema's sequence of that name.
+    #[test]
+    fn expression_that_names_a_sequence_of_its_own_statement_uses_the_new_sequence() {
+        let conn = connect_without_mvcc();
+        conn.execute(
+            "CREATE SCHEMA other; \
+             CREATE SEQUENCE other.t_id_seq; \
+             CREATE TABLE a (v int); \
+             SET search_path TO public, other",
+        )
+        .unwrap();
+        for sql in [
+            "CREATE TABLE t (id serial, x bigint DEFAULT nextval('t_id_seq'))",
+            "CREATE TABLE t (id serial, x bigint DEFAULT nextval('t_id_seq'::regclass))",
+            "CREATE TABLE t (id serial, x bigint DEFAULT nextval('public.t_id_seq'))",
+            "CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY, \
+             x bigint CHECK (x <= nextval('t_id_seq')))",
+        ] {
+            conn.execute(sql).unwrap();
+            // The search path shows the new sequence as t_id_seq and the other as other.t_id_seq.
+            let uses = rows_and_sorts(
+                &conn,
+                "SELECT refobjid::regclass::text FROM pg_depend \
+                 WHERE classid <> 'pg_class'::regclass AND refobjid IN \
+                 ('public.t_id_seq'::regclass, 'other.t_id_seq'::regclass)",
+            )
+            .0;
+            assert!(
+                !uses.is_empty() && uses.iter().all(|name| name == "t_id_seq"),
+                "{sql}: {uses:?}"
+            );
+            conn.execute("DROP TABLE t").unwrap();
+        }
+        // ALTER TABLE cannot add a serial column yet. That is the error, not a missing sequence.
+        let error = conn
+            .execute("ALTER TABLE a ADD COLUMN id serial CHECK (id <= nextval('a_id_seq'))")
+            .unwrap_err();
+        assert_eq!(
+            (error.sqlstate, error.message.as_str()),
+            ("0A000", "serial in ALTER TABLE is not supported")
+        );
+        // PostgreSQL 18 names u's serial sequence u_id_seq1, since u_id_seq exists. x's DEFAULT
+        // names the existing one.
+        conn.execute(
+            "CREATE SEQUENCE u_id_seq; \
+             CREATE TABLE u (id serial, x bigint DEFAULT nextval('u_id_seq')); \
+             INSERT INTO u DEFAULT VALUES; \
+             INSERT INTO u DEFAULT VALUES",
+        )
+        .unwrap();
+        assert_eq!(
+            rows_and_sorts(&conn, "SELECT id, x FROM u ORDER BY id").0,
+            vec!["1 1", "2 2"]
+        );
+        assert_eq!(
+            rows_and_sorts(
+                &conn,
+                "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef \
+                 WHERE adrelid = 'u'::regclass ORDER BY adnum"
+            )
+            .0,
+            vec![
+                "nextval('u_id_seq1'::regclass)",
+                "nextval('u_id_seq'::regclass)"
+            ]
+        );
+    }
+
+    /// The table text qualifies user functions. PostgreSQL prints the schema only when the
+    /// search path does not find the function.
+    #[test]
+    fn checks_and_defaults_of_a_table_print_as_postgres_prints_them() {
+        let conn = test_connection();
+        conn.execute(
+            "CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'; \
+             CREATE SCHEMA s; \
+             CREATE FUNCTION s.f(a int) RETURNS int LANGUAGE sql AS 'SELECT a'",
+        )
+        .unwrap();
+        for (written, expected) in [
+            ("id > 0", "(id > 0)"),
+            ("owner LIKE 'a%'", "(owner ~~ 'a%'::text)"),
+            ("owner NOT LIKE 'a%'", "(owner !~~ 'a%'::text)"),
+            ("v <> 'x'", "((v)::text <> 'x'::text)"),
+            ("v != 'x'", "((v)::text <> 'x'::text)"),
+            ("id IN (1, 2)", "(id = ANY (ARRAY[1, 2]))"),
+            ("price > 0", "(price > (0)::numeric)"),
+            ("id > 0 AND id < 10", "((id > 0) AND (id < 10))"),
+            ("published", "published"),
+            ("id > -2147483648", "(id > '-2147483648'::integer)"),
+            (
+                "n > -9223372036854775808",
+                "(n > '-9223372036854775808'::bigint)",
+            ),
+            ("- id < n", "((- id) < n)"),
+            ("id + 1 >= n * 2", "((id + 1) >= (n * 2))"),
+            ("coalesce(id, 0) > 0", "(COALESCE(id, 0) > 0)"),
+            (
+                "owner < 'a' COLLATE \"C\"",
+                "(owner < ('a'::text COLLATE \"C\"))",
+            ),
+            (
+                "v COLLATE \"C\" <> 'x'",
+                "(((v)::text COLLATE \"C\") <> 'x'::text)",
+            ),
+            (
+                "owner COLLATE \"default\" <> 'd'",
+                "((owner COLLATE \"default\") <> 'd'::text)",
+            ),
+            ("dep(id) > 0", "(dep(id) > 0)"),
+            ("public.dep(id) > 0", "(dep(id) > 0)"),
+            ("s.f(id) > 0", "(s.f(id) > 0)"),
+        ] {
+            conn.execute(format!(
+                "CREATE TABLE t (id int, owner text, published bool, n bigint, \
+                 v varchar(10), price numeric, CHECK ({written}))"
+            ))
+            .unwrap();
+            assert_eq!(
+                rows_and_sorts(
+                    &conn,
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                     WHERE conrelid = 't'::regclass"
+                )
+                .0,
+                [format!("CHECK ({expected})")],
+                "{written}"
+            );
+            conn.execute("DROP TABLE t").unwrap();
+        }
+        conn.execute(
+            "CREATE TABLE t (a int DEFAULT dep(1), b int DEFAULT 1 + 2, c int DEFAULT s.f(1), \
+             d int DEFAULT dep(NULL))",
+        )
+        .unwrap();
+        assert_eq!(
+            rows_and_sorts(
+                &conn,
+                "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY adnum"
+            )
+            .0,
+            ["dep(1)", "(1 + 2)", "s.f(1)", "dep(NULL::integer)"]
+        );
+    }
+
+    /// A domain CHECK reads no column, so pg_get_expr prints it with relation 0 too.
+    #[test]
+    fn constraints_of_a_domain_print_as_postgres_prints_them() {
+        let conn = test_connection();
+        conn.execute(
+            "CREATE DOMAIN zdom AS int NOT NULL CHECK (VALUE > 0) CHECK (VALUE < length('abc'))",
+        )
+        .unwrap();
+        assert_eq!(
+            rows_and_sorts(
+                &conn,
+                "SELECT pg_get_constraintdef(oid), coalesce(pg_get_expr(conbin, 0), '-') \
+                 FROM pg_constraint WHERE contypid = 'zdom'::regtype ORDER BY oid"
+            )
+            .0,
+            [
+                "NOT NULL -",
+                "CHECK ((VALUE > 0)) (VALUE > 0)",
+                "CHECK ((VALUE < length('abc'::text))) (VALUE < length('abc'::text))"
+            ]
+        );
+    }
+
+    /// The bound DEFAULT inlines an SQL function's body. The analyzed form keeps the call,
+    /// because PostgreSQL prints `dep(1)`, not `(1 + 1)`.
+    #[test]
+    fn analysis_keeps_the_call_that_the_bind_of_a_statement_inlines() {
+        use turso_core::ast;
+        let conn = test_connection();
+        conn.execute(
+            "CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'; \
+             CREATE TABLE t (id int, v int DEFAULT dep(1)); \
+             INSERT INTO t (id) VALUES (1)",
+        )
+        .unwrap();
+        assert_eq!(rows_and_sorts(&conn, "SELECT v FROM t").0, ["2"]);
+        let schema = conn.inner().current_schema();
+        let public = schema.namespace_named("public").unwrap();
+        let table = schema.get_table(public, "t").unwrap();
+        let column = &table.columns()[1];
+        let calls = |expr: &ast::Expr| {
+            let mut calls = vec![];
+            turso_core::walk_expr(expr, &mut |e: &ast::Expr| {
+                let ast::Expr::Typed(typed) = e else {
+                    return Ok(turso_core::WalkControl::Continue);
+                };
+                match &**typed {
+                    ast::Typed::Func { .. } => calls.push("call"),
+                    ast::Typed::InlinableCall { call, body: _ } => {
+                        let is_call = matches!(call, ast::Expr::Typed(call)
+                            if matches!(**call, ast::Typed::Func { .. }));
+                        assert!(is_call, "the node keeps the call of the function");
+                        calls.push("call with its body");
+                    }
+                    _ => {}
+                }
+                Ok(turso_core::WalkControl::Continue)
+            })
+            .unwrap();
+            calls
+        };
+        // The bound form that INSERT runs has no call: the body is inlined.
+        assert_eq!(calls(column.bound_default().unwrap()), [] as [&str; 0]);
+        let analyzed = conn
+            .inner()
+            .analyze_stored_expression(
+                &schema,
+                public,
+                turso_core::AnalyzedExpression::Default(column),
+                column.default.as_deref().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(calls(&analyzed), ["call with its body"]);
+    }
+
+    /// Stored expressions that call user functions bind at open, after the functions load.
+    /// With MVCC (the frontend's default), the open replays them from the log.
+    #[test]
+    fn stored_expressions_with_a_function_of_a_user_are_bound_at_an_open() {
+        for mvcc in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("function-in-stored-expression.db");
+            let connect = || {
+                if mvcc {
+                    connect_to_file(&path)
+                } else {
+                    connect_to_file_without_mvcc(&path)
+                }
+            };
+            {
+                let conn = connect();
+                conn.execute(
+                    "CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7'; \
+                     CREATE FUNCTION pos(x int) RETURNS boolean LANGUAGE sql AS 'SELECT x > 0'; \
+                     CREATE TABLE t (id int, v int DEFAULT public.k(), \
+                         CONSTRAINT t_id CHECK (public.pos(id))); \
+                     INSERT INTO t (id) VALUES (1); \
+                     ALTER TABLE t ADD COLUMN w int DEFAULT public.k() + 1; \
+                     ALTER TABLE t ADD CONSTRAINT t_v CHECK (public.pos(v))",
+                )
+                .unwrap();
+            }
+            {
+                let conn = connect();
+                conn.execute("INSERT INTO t (id) VALUES (2)").unwrap();
+                assert_eq!(
+                    rows_and_sorts(&conn, "SELECT id, v, w FROM t ORDER BY id").0,
+                    ["1 7 8", "2 7 8"],
+                    "mvcc={mvcc}"
+                );
+                for (insert, constraint) in [
+                    ("INSERT INTO t (id) VALUES (0)", "t_id"),
+                    ("INSERT INTO t (id, v) VALUES (3, -1)", "t_v"),
+                ] {
+                    assert_eq!(
+                        conn.execute(insert).unwrap_err().to_string(),
+                        format!(
+                            "new row for relation \"t\" violates check constraint \"{constraint}\""
+                        ),
+                        "mvcc={mvcc}"
+                    );
+                }
+                // The next open reads `k` from the previous session and `m` from this one.
+                conn.execute(
+                    "CREATE FUNCTION m() RETURNS int LANGUAGE sql AS 'SELECT 3'; \
+                     CREATE TABLE u (id int, v int DEFAULT public.k() * public.m())",
+                )
+                .unwrap();
+            }
+            let conn = connect();
+            conn.execute("INSERT INTO u (id) VALUES (1)").unwrap();
+            assert_eq!(
+                rows_and_sorts(&conn, "SELECT id, v FROM u").0,
+                ["1 21"],
+                "mvcc={mvcc}"
+            );
+        }
+    }
+
+    /// The stored text qualifies a user type, also in a column that ALTER TABLE adds.
+    #[test]
+    fn alter_table_keeps_the_schema_of_a_type_of_a_user_in_the_stored_text() {
+        for mvcc in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("alter-with-type-of-a-user.db");
+            let connect = || {
+                if mvcc {
+                    connect_to_file(&path)
+                } else {
+                    connect_to_file_without_mvcc(&path)
+                }
+            };
+            {
+                let conn = connect();
+                conn.execute(
+                    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+                     CREATE TABLE t (id int, m mood, note text); \
+                     INSERT INTO t VALUES (1, 'ok', 'n'); \
+                     ALTER TABLE t RENAME COLUMN m TO feeling; \
+                     ALTER TABLE t RENAME TO u; \
+                     ALTER TABLE u ADD COLUMN later mood DEFAULT 'happy'; \
+                     ALTER TABLE u DROP COLUMN note; \
+                     INSERT INTO u (id, feeling) VALUES (2, 'sad')",
+                )
+                .unwrap();
+                assert_eq!(
+                    stored_table_sql(&conn, "u"),
+                    "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u (id int, \
+                     feeling public.mood, later public.mood DEFAULT 'happy')",
+                    "mvcc={mvcc}"
+                );
+            }
+            let conn = connect();
+            assert_eq!(
+                rows_and_sorts(
+                    &conn,
+                    "SELECT id, feeling::text, later::text FROM u WHERE feeling < later ORDER BY id"
+                )
+                .0,
+                ["1 ok happy", "2 sad happy"],
+                "mvcc={mvcc}"
+            );
+        }
+    }
+
+    /// The stored `sql` of each table in schema public, ordered by name.
+    fn stored_sql_of_tables(conn: &PgConnection) -> Vec<String> {
+        let prefix = turso_core::namespace::mangle_name(turso_core::NamespaceId::new(2200), "");
+        let mut stmt = conn
+            .inner
+            .conn
+            .prepare_internal(
+                "SELECT name, sql FROM sqlite_schema WHERE type = 'table' ORDER BY name",
+            )
+            .unwrap();
+        stmt.run_collect_rows()
+            .unwrap()
+            .iter()
+            .filter(|row| row[0].to_string().starts_with(&prefix))
+            .map(|row| row[1].to_string())
+            .collect()
+    }
+
+    /// The stored `sql` of table `name` in schema public.
+    fn stored_table_sql(conn: &PgConnection, name: &str) -> String {
+        let mut stmt = conn
+            .inner
+            .conn
+            .prepare_internal(format!(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = '{}'",
+                turso_core::namespace::mangle_name(turso_core::NamespaceId::new(2200), name)
+            ))
+            .unwrap();
+        match stmt.run_collect_rows().unwrap().as_slice() {
+            [row] => row[0].to_string(),
+            rows => panic!("{name} has {} rows in the schema table", rows.len()),
+        }
+    }
+
+    /// A new session on the file `path`, which the frontend's open creates or opens.
+    fn connect_to_file(path: &std::path::Path) -> PgConnection {
+        let (_io, db) = super::open_database(
+            path.to_str().unwrap(),
+            None,
+            OpenFlags::default(),
+            crate::tursopg_database_opts(),
+        )
+        .unwrap();
+        PgConnection::connect(&db).unwrap()
+    }
+
+    /// As [`connect_to_file`], but without MVCC.
+    fn connect_to_file_without_mvcc(path: &std::path::Path) -> PgConnection {
+        let path = path.to_str().unwrap();
+        let io = Database::io_for_path(path).unwrap();
+        let file = io.open_file(path, OpenFlags::default(), true).unwrap();
+        let options = OpenOptions::new(Arc::new(PostgresDialect))
+            .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                file,
+            )))
+            .db_opts(crate::tursopg_database_opts());
+        let mut state = crate::OpenDatabaseState::default();
+        let db = loop {
+            match crate::open_database_async(
+                &mut state,
+                io.clone(),
+                path,
+                &options,
+                turso_core::ConnectOpts::new(SessionRole::Superuser),
+            )
+            .unwrap()
+            {
+                turso_core::IOResult::Done(db) => break db,
+                turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+            }
+        };
+        PgConnection::connect(&db).unwrap()
+    }
+
+    /// The rows of `sql` (values joined by spaces, NULL as `NULL`) and the number of sorts.
+    fn rows_and_sorts(conn: &PgConnection, sql: &str) -> (Vec<String>, u64) {
+        let mut stmt = conn.query(sql).unwrap().unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        let rows = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| match value {
+                        turso_core::Value::Null => "NULL".to_string(),
+                        value => value.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        (
+            rows,
+            stmt.stmt_status(turso_core::StatementStatusCounter::Sort),
+        )
+    }
+
+    #[test]
+    fn create_materialized_view_is_refused_before_the_usage_on_the_schemas_of_its_query() {
         let conn = connect_without_mvcc();
         conn.execute(
             "CREATE SCHEMA su; \
@@ -3861,77 +5409,172 @@ mod tests {
             let error = conn
                 .execute(format!("CREATE MATERIALIZED VIEW mv AS {query}"))
                 .unwrap_err();
+            // FIXME(pg-matview): PostgreSQL analyzes the query first and fails with 42501. Our
+            // parser refuses the statement before it binds.
             assert_eq!(
                 error.to_string(),
-                "permission denied for schema su",
+                "CREATE MATERIALIZED VIEW is not supported",
                 "{query}"
             );
         }
     }
 
+    /// PostgreSQL 18.7 gives these errors.
     #[test]
-    fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
-        let conn = connect_without_mvcc();
-        conn.execute(
-            "CREATE SCHEMA app; \
-             CREATE TABLE t (x int); \
-             CREATE TABLE app.t (x int); \
-             CREATE MATERIALIZED VIEW mv AS SELECT count(*) AS n FROM t; \
-             CREATE MATERIALIZED VIEW app.mv AS SELECT count(*) AS n FROM t; \
-             INSERT INTO t VALUES (1); \
-             INSERT INTO app.t VALUES (1), (2);",
-        )
-        .unwrap();
-        let count = |sql: &str| -> i64 {
-            let mut rows = conn.query(sql).unwrap().unwrap();
-            let turso_core::StepResult::Row = rows.step().unwrap() else {
-                panic!("expected a row");
-            };
-            let turso_core::Value::Numeric(turso_core::Numeric::Integer(n)) =
-                rows.row().unwrap().get_value(0)
-            else {
-                panic!("expected an integer");
-            };
-            *n
-        };
-        assert_eq!(count("SELECT n FROM mv"), 1);
-        assert_eq!(count("SELECT n FROM app.mv"), 2);
-        conn.execute("DROP SCHEMA app CASCADE").unwrap();
-        assert!(conn.query("SELECT n FROM app.mv").is_err());
-        assert_eq!(count("SELECT n FROM mv"), 1);
+    fn the_typer_sees_the_schemas_of_the_transaction_until_a_rollback() {
+        let conn = test_connection();
+        let sqlstate = |sql: &str| conn.execute(sql).unwrap_err().sqlstate;
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE SCHEMA s").unwrap();
+        // function s.lower(integer) does not exist
+        assert_eq!(sqlstate("SELECT s.lower(1)"), "42883");
+        conn.execute("ROLLBACK").unwrap();
+        // schema "s" does not exist
+        assert_eq!(sqlstate("SELECT s.lower(1)"), "3F000");
+        conn.execute("CREATE SCHEMA s").unwrap();
+        assert_eq!(sqlstate("SELECT s.lower(1)"), "42883");
+        conn.execute("BEGIN").unwrap();
+        conn.execute("DROP SCHEMA s").unwrap();
+        assert_eq!(sqlstate("SELECT s.lower(1)"), "3F000");
+        conn.execute("ROLLBACK").unwrap();
+        assert_eq!(sqlstate("SELECT s.lower(1)"), "42883");
     }
 
     #[test]
-    fn drop_view_refuses_a_relation_of_another_kind() {
-        let db = Database::open(
-            Arc::new(MemoryIO::new()),
-            ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect::default()))
-                .db_opts(DatabaseOpts::new().with_views(true)),
-        )
-        .unwrap();
+    fn the_typer_sees_the_types_of_the_transaction_until_a_rollback() {
+        let conn = test_connection();
+        let sqlstate = |sql: &str| conn.execute(sql).unwrap_err().sqlstate;
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+            .unwrap();
+        conn.execute("SELECT NULL::mood, NULL::mood[]").unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        // type "mood" does not exist
+        assert_eq!(sqlstate("SELECT NULL::mood"), "42704");
+        assert_eq!(sqlstate("DROP TYPE mood"), "42704");
+        conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+            .unwrap();
+        conn.execute("SELECT NULL::mood").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("DROP TYPE mood").unwrap();
+        assert_eq!(sqlstate("SELECT NULL::mood"), "42704");
+        conn.execute("ROLLBACK").unwrap();
+        conn.execute("SELECT NULL::mood").unwrap();
+        // type "mood" already exists
+        assert_eq!(sqlstate("CREATE TYPE mood AS ENUM ()"), "42710");
+    }
+
+    /// The stored text qualifies an enum type from the search path, so a reopen finds it.
+    #[test]
+    fn a_column_of_an_enum_type_survives_a_reopen() {
+        let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
+        let path = "enum-column-survives-a-reopen.db";
+        let open = || {
+            open_database_with_io(
+                io.clone(),
+                path,
+                OpenFlags::default(),
+                turso_core::DatabaseOpts::new(),
+            )
+            .unwrap()
+        };
+        let rows = |conn: &PgConnection, sql: &str| {
+            conn.query(sql)
+                .unwrap()
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| value.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+        };
+        let query = "SELECT id, m::text FROM t WHERE m = 'ok' OR m > 'ok' ORDER BY id";
+        let expected = ["1 ok", "2 happy"];
+        let db = open();
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute(
-            "CREATE TABLE t (a int); \
-             CREATE MATERIALIZED VIEW m AS SELECT * FROM t;",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TABLE t (id int, m mood DEFAULT 'sad'::mood); \
+             INSERT INTO t VALUES (1, 'ok'), (2, 'happy'); \
+             INSERT INTO t (id) VALUES (3)",
         )
         .unwrap();
-        for (sql, error) in [
-            (
-                "DROP MATERIALIZED VIEW t",
-                "\"t\" is not a materialized view",
+        assert_eq!(rows(&conn, query), expected);
+        conn.close().unwrap();
+        drop(conn);
+        drop(db);
+
+        let db = open();
+        let conn = PgConnection::connect(&db).unwrap();
+        assert_eq!(rows(&conn, query), expected);
+        assert_eq!(rows(&conn, "SELECT m::text FROM t WHERE id = 3"), ["sad"]);
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT atttypid FROM pg_attribute \
+                 WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't') \
+                 AND attname = 'm'"
             ),
-            ("DROP VIEW m", "\"m\" is not a view"),
-            ("DROP VIEW IF EXISTS public.m", "\"m\" is not a view"),
-            ("DROP VIEW t", "\"t\" is not a view"),
-        ] {
-            let err = conn.execute(sql).unwrap_err();
-            assert_eq!(err.to_string(), error, "{sql}");
-            assert_eq!(err.sqlstate, "42809", "{sql}");
-        }
-        conn.execute("SELECT * FROM m; SELECT * FROM t;").unwrap();
-        conn.execute("DROP MATERIALIZED VIEW m;").unwrap();
-        assert!(conn.execute("SELECT * FROM m").is_err());
+            rows(&conn, "SELECT oid FROM pg_type WHERE typname = 'mood'")
+        );
+    }
+
+    #[test]
+    fn the_stored_text_of_a_table_names_the_schema_of_each_type_of_a_user() {
+        let conn = test_connection();
+        conn.execute(
+            "CREATE SCHEMA s2; \
+             CREATE TYPE mood AS ENUM ('ok'); \
+             CREATE TYPE \"Mood\" AS ENUM ('ok'); \
+             CREATE TYPE s2.other AS ENUM ('ok'); \
+             SET search_path = public, s2; \
+             CREATE TABLE t (a mood, b mood[], c \"Mood\", d other, \
+                 e mood DEFAULT 'ok'::mood, f int4, g text)",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .inner()
+            .prepare_internal("SELECT sql FROM sqlite_schema WHERE type = 'table'")
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row[0].to_string())
+            .filter(|sql| sql.contains("mood"))
+            .collect();
+        let [stored] = rows.as_slice() else {
+            panic!("one table names mood: {rows:?}");
+        };
+        let stored = crate::catalog::decode_stored_pg_schema_sql(stored)
+            .expect("the text of a table of a user has the marker");
+        let columns = |sql: &str| {
+            let parsed = turso_pg_parser::parse(sql).unwrap();
+            let stmt = turso_pg_parser::translator::PostgreSQLTranslator::new()
+                .translate(&parsed)
+                .unwrap();
+            let turso_core::ast::Stmt::CreateTable {
+                body: turso_core::ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
+                ..
+            } = stmt
+            else {
+                panic!("{sql} is CREATE TABLE");
+            };
+            columns
+        };
+        assert_eq!(
+            columns(stored),
+            columns(
+                "CREATE TABLE t (a public.mood, b public.mood[], c public.\"Mood\", \
+                 d s2.other, e public.mood DEFAULT 'ok'::public.mood, f int4, g text)"
+            ),
+            "{stored}"
+        );
     }
 
     #[test]
@@ -3993,7 +5636,7 @@ mod tests {
         let db = Database::open(
             Arc::new(MemoryIO::new()),
             ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect::default())),
+            OpenOptions::new(Arc::new(PostgresDialect)),
         )
         .unwrap();
         db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
@@ -4399,6 +6042,7 @@ mod tests {
         );
     }
 
+    /// EXPLAIN does not run the statement, so PostgreSQL allows it.
     #[test]
     fn explain_of_a_write_is_allowed_in_a_read_only_transaction() {
         let conn = test_connection();

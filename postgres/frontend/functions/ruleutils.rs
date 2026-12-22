@@ -13,7 +13,7 @@ use crate::functions::lsyscache::{
 };
 use crate::functions::quote::{quote_all_identifiers, quote_identifier};
 use crate::functions::session::ProcDescription;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     pg_get_function_arguments,
@@ -23,8 +23,6 @@ pub(super) const PORTS: &[Port] = ports![
     pg_get_triggerdef,
     pg_get_triggerdef_ext,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The `PROKIND_*` codes of `pg_proc.h`.
 pub(crate) const PROKIND_FUNCTION: char = 'f';

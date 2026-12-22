@@ -847,6 +847,7 @@ fn assign_new_subquery_output(
         SubqueryType::In {
             affinity_str,
             tests,
+            scan,
             ..
         } => {
             let (index, destination_affinity, is_delete) = match plan
@@ -867,6 +868,7 @@ fn assign_new_subquery_output(
                     cursor_id,
                     affinity_str: affinity_str.clone(),
                     tests: tests.clone(),
+                    scan: *scan,
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,
@@ -877,9 +879,8 @@ fn assign_new_subquery_output(
             )
         }
     };
-    *plan
-        .select_query_destination_mut()
-        .expect("a subquery must have a query destination") = destination;
+    // A compound subquery has one destination for each SELECT. Change all of them.
+    crate::translate::compound_select::set_select_plan_destination(plan, &destination);
     subquery.query_type = query_type.clone();
     query_type
 }
@@ -1171,7 +1172,7 @@ pub(super) fn emit_autoindex(
                 }
             }
         }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg);
     }
     if table_has_rowid {
         program.emit_insn(Insn::RowId {

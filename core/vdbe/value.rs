@@ -138,7 +138,7 @@ impl ComparisonOp {
         rhs: V2,
         collation: &CollationSeq,
     ) -> crate::Result<bool> {
-        let order = collation.compare_operands(lhs.as_value_ref(), rhs.as_value_ref())?;
+        let order = collation.try_compare(lhs.as_value_ref(), rhs.as_value_ref())?;
         Ok(match self {
             ComparisonOp::Eq => order.is_eq(),
             ComparisonOp::Ne => order.is_ne(),
@@ -1195,35 +1195,13 @@ impl Value {
         Value::from_f64(result)
     }
 
-    pub fn exec_math_binary(
-        &self,
-        rhs: &Value,
-        function: &MathFunc,
-        errors_on_zero_divisor: bool,
-    ) -> Result<Value, LimboError> {
+    pub fn exec_math_binary(&self, rhs: &Value, function: &MathFunc) -> Value {
         let Some(lhs) = Numeric::from_value_strict(self).map(|v| v.to_f64()) else {
-            return Ok(Value::Null);
+            return Value::Null;
         };
 
-        if matches!(function, MathFunc::Mod) && errors_on_zero_divisor {
-            match rhs {
-                Value::Text(t) => match Numeric::from_value_strict(rhs) {
-                    None => {
-                        return Err(LimboError::InvalidTextRepresentation(t.as_str().to_owned()))
-                    }
-                    Some(n) if n.to_f64() == 0.0 => return Err(LimboError::DivisionByZero),
-                    _ => {}
-                },
-                _ => {
-                    if Numeric::from_value_strict(rhs).is_some_and(|n| n.to_f64() == 0.0) {
-                        return Err(LimboError::DivisionByZero);
-                    }
-                }
-            }
-        }
-
         let Some(rhs) = Numeric::from_value_strict(rhs).map(|v| v.to_f64()) else {
-            return Ok(Value::Null);
+            return Value::Null;
         };
 
         #[allow(unused_unsafe)]
@@ -1234,7 +1212,7 @@ impl Value {
             _ => unreachable!("Unexpected mathematical binary function {:?}", function),
         };
 
-        Ok(Value::from_f64(result))
+        Value::from_f64(result)
     }
 
     /// Mirrors SQLite's logFunc: log(X) calls log10 directly, and log(B,X)
@@ -1933,6 +1911,7 @@ fn replace_all(source: &str, pattern: &str, replacement: &str) -> String {
 /// byte, which costs less than the setup of the general search. A UTF-8
 /// needle can only match at the start of a character, so the offset is the
 /// same.
+#[turso_macros::spec(ensures: |out| *out == haystack.find(needle))]
 fn find_text(haystack: &str, needle: &str) -> Option<usize> {
     let needle_bytes = needle.as_bytes();
     match needle_bytes {
@@ -2084,6 +2063,12 @@ fn glob_ascii(pattern: &[u8], text: &[u8]) -> bool {
 /// without case, as LIKE compares them. Both case variants of the needle's
 /// first byte are searched at once; the bytes of a multi-byte UTF-8
 /// character are all at least 0x80, so a match cannot start inside one.
+#[turso_macros::spec(
+    requires: !needle.is_empty(),
+    ensures: |out| *out == haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle)),
+)]
 fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() == 1 {
         return memchr::memchr2(
@@ -4765,12 +4750,10 @@ mod tests {
         }
         assert!(nan().exec_math_log(None).is_nan());
         assert!(nan()
-            .exec_math_binary(&Value::from_f64(2.0), &MathFunc::Pow, false)
-            .unwrap()
+            .exec_math_binary(&Value::from_f64(2.0), &MathFunc::Pow)
             .is_nan());
         assert!(Value::from_f64(2.0)
-            .exec_math_binary(&nan(), &MathFunc::Pow, false)
-            .unwrap()
+            .exec_math_binary(&nan(), &MathFunc::Pow)
             .is_nan());
     }
 
@@ -4784,8 +4767,7 @@ mod tests {
             .exec_math_unary(&MathFunc::Acos)
             .is_nan());
         assert!(Value::from_f64(-1.0)
-            .exec_math_binary(&Value::from_f64(0.5), &MathFunc::Pow, false)
-            .unwrap()
+            .exec_math_binary(&Value::from_f64(0.5), &MathFunc::Pow)
             .is_nan());
     }
 }

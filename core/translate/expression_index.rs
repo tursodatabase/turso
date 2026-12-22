@@ -27,8 +27,8 @@ pub(super) fn index_expression_position(
     table_reference: &JoinedTable,
 ) -> Option<usize> {
     // The key of a virtual generated column holds the column value, which
-    // can differ from the value of its expression (by affinity or custom type
-    // encoding). As in SQLite's whereIndexExprTrans, only a reference to the
+    // can differ from the value of its expression (by affinity). As in
+    // SQLite's whereIndexExprTrans, only a reference to the
     // column reads that key, so only key expressions are compared here.
     (0..index.columns.len())
         .position(|pos| schema_expr_is(index.bound_key_expr(pos), expr, table_reference))

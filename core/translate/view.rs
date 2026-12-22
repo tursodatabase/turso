@@ -11,7 +11,7 @@ use crate::schema::{BTreeCharacteristics, BTreeTable, Schema, SchemaObjectType};
 use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
-use crate::translate::expr::{check_sequence_namespace_usage, WalkControl};
+use crate::translate::expr::WalkControl;
 use crate::translate::{
     emitter::Resolver,
     schema::{self, emit_schema_entry, SchemaEntryType},
@@ -49,7 +49,11 @@ fn validate_materialized(
         normalized_view_name,
     ) && !connection.is_nested_stmt()
     {
-        bail_parse_error!("Object name reserved for internal use: {normalized_view_name}",);
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: normalized_view_name,
+            },
+        ));
     }
 
     // Check if view already exists (including broken sqlite_schema rows,
@@ -345,7 +349,11 @@ fn validate_create_view(
         normalized_view_name,
     ) && !connection.is_nested_stmt()
     {
-        bail_parse_error!("Object name reserved for internal use: {normalized_view_name}",);
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: normalized_view_name,
+            },
+        ));
     }
     Ok(())
 }
@@ -477,14 +485,7 @@ struct ViewNameUsage<'r, 'a> {
 }
 
 impl AstVisitor for ViewNameUsage<'_, '_> {
-    fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
-        if let ast::Expr::FunctionCall { name, args, .. } = expr {
-            check_sequence_namespace_usage(expr, self.resolver)?;
-            let catalog = &self.resolver.catalog;
-            if let Some(role) = catalog.lookup_usage_role() {
-                catalog.resolve_sql_function_as(name.as_str(), args.len(), Some(role))?;
-            }
-        }
+    fn expr(&mut self, _expr: &ast::Expr) -> Result<WalkControl> {
         Ok(WalkControl::Continue)
     }
 

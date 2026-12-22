@@ -1,0 +1,139 @@
+# The collation of a column of a set operation. UNION, INTERSECT and EXCEPT
+# need one collation for the inputs of a column. UNION ALL accepts inputs of
+# different collations, and its column then has no collation. The queries of
+# WITH give their columns an implicit collation, as the columns of a table
+# have.
+# PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+test union-of-two-implicit-collations {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)) SELECT a FROM c1 UNION SELECT b FROM c2;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+test intersect-of-two-implicit-collations {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)) SELECT a FROM c1 INTERSECT SELECT b FROM c2;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+test except-of-two-implicit-collations {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)) SELECT a FROM c1 EXCEPT SELECT b FROM c2;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+test union-all-of-two-implicit-collations {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)) SELECT count(*) FROM (SELECT a FROM c1 UNION ALL SELECT b FROM c2) s;
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)) SELECT x FROM (SELECT a AS x FROM c1 UNION ALL SELECT b FROM c2) s ORDER BY x COLLATE "C";
+}
+expect {
+    4
+    A
+    B
+    a
+    b
+}
+
+test union-all-of-two-implicit-collations-has-no-order {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)) SELECT a FROM c1 UNION ALL SELECT b FROM c2 ORDER BY 1;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+test later-operation-gives-its-collation-to-a-column-with-none {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)), c3 AS (SELECT v COLLATE pg_c_utf8 AS c FROM (VALUES ('b')) q(v)) SELECT a FROM c1 UNION ALL SELECT b FROM c2 UNION SELECT c FROM c3 ORDER BY 1;
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)), c3 AS (SELECT v COLLATE pg_c_utf8 AS c FROM (VALUES ('b')) q(v)) SELECT a FROM c1 UNION ALL SELECT b FROM c2 UNION ALL SELECT c FROM c3 ORDER BY 1;
+}
+expect {
+    A
+    B
+    a
+    b
+    A
+    B
+    a
+    b
+    b
+}
+
+test union-before-union-all-needs-one-collation {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)), c3 AS (SELECT v COLLATE pg_c_utf8 AS c FROM (VALUES ('b')) q(v)) SELECT a FROM c1 UNION SELECT c FROM c3 UNION ALL SELECT b FROM c2;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "pg_c_utf8"
+}
+
+test explicit-collation-of-one-input-is-the-collation-of-the-column {
+    WITH c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)) SELECT a FROM c1 UNION SELECT b COLLATE "C" FROM c2 ORDER BY 1;
+}
+expect {
+    A
+    B
+    a
+    b
+}
+
+test union-all-of-two-explicit-collations {
+    SELECT 'a' COLLATE "POSIX" UNION ALL SELECT 'b' COLLATE "C";
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between explicit collations "POSIX" and "C"
+}
+
+test recursive-union-of-two-implicit-collations {
+    WITH RECURSIVE c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)), r(s) AS (SELECT a FROM c1 UNION SELECT b FROM c2, r WHERE false) SELECT count(*) FROM r;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+test recursive-union-all-of-two-implicit-collations {
+    WITH RECURSIVE c1 AS (SELECT v COLLATE "C" AS a FROM (VALUES ('b'), ('A')) q(v)), c2 AS (SELECT v COLLATE "POSIX" AS b FROM (VALUES ('a'), ('B')) q(v)), r(s) AS (SELECT a FROM c1 UNION ALL SELECT b FROM c2, r WHERE false) SELECT count(*) FROM r;
+}
+@sqlstate 42P21
+expect error {
+    recursive query "r" column 1 has collation "C" in non-recursive term but collation "\(null\)" overall
+}
+
+# The ORDER BY of a set operation takes only a result column name or position.
+# A COLLATE term is an expression, so PostgreSQL refuses it.
+test union-order-by-a-column-name-with-collate {
+    CREATE TABLE so_t (a text);
+    CREATE TABLE so_u (b text);
+    INSERT INTO so_t VALUES ('b'), ('B'), ('a');
+    INSERT INTO so_u VALUES ('A'), ('c');
+    SELECT a FROM so_t UNION SELECT b FROM so_u ORDER BY a COLLATE "C";
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@compat-gap "syntax:set-operation"
+test union-order-by-a-position-with-collate {
+    CREATE TABLE so_t (a text);
+    CREATE TABLE so_u (b text);
+    SELECT a FROM so_t UNION SELECT b FROM so_u ORDER BY 1 COLLATE "C";
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type integer
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an integer constant with a sign or a COLLATE in ORDER BY is not supported
+}

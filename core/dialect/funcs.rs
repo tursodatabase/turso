@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::types::ValueRef;
 use crate::vdbe::Register;
-use crate::{ast, Connection, Result, Value};
+use crate::{ast, Connection, IOResult, Result, Value};
 
 /// What is known about a call when the statement is prepared.
 /// Example: for `lower(name)`, the function `lower`, a text argument, a text result and the
@@ -30,6 +30,8 @@ pub struct CallContext<'a> {
     /// For session settings and the frontend's own state ([Connection::context]).
     /// Example: the `TimeZone` setting, which `now()::text` reads.
     pub connection: &'a Arc<Connection>,
+    /// When the statement and its transaction started (`statement_timestamp()`, `now()`).
+    pub times: super::StatementTimes,
 }
 
 /// A scalar function, or an operation that has no function.
@@ -81,7 +83,9 @@ pub trait AggregateState: Debug + Send + Sync {
 }
 
 /// The rows of one call of a function in FROM.
-pub type TableFuncRows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
+/// An item can be IO to wait for. The engine passes it to the caller and asks for the
+/// next item when the statement resumes. A reset or drop during a wait drops the iterator.
+pub type TableFuncRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
 
 /// A function that returns rows, such as `generate_series(1, 3)`.
 pub trait DialectTableFunc: Debug + Send + Sync {
@@ -187,6 +191,9 @@ pub struct DialectCall {
 
 /// A sort order for keys that core cannot compare itself, such as numeric.
 /// Core places the NULL keys, and the dialect's comparison function orders the rest.
+// FIXME(pg-opfamily): it compares two keys of one type only, so a timestamp index cannot be
+// searched with a date. A search needs a second function, for the key type and the type of the
+// searched value (`timestamp_cmp_date`). See https://github.com/tursodatabase/turso/issues/14119
 #[derive(Debug)]
 pub struct DialectOrdering {
     pub ty: ast::ValueType,

@@ -1,0 +1,33 @@
+# In a SELECT DISTINCT, an ORDER BY term that is the same expression as a
+# result column is that result column, also when the expression has a
+# subquery in it (findTargetlistEntrySQL99 compares the expressions). The
+# differential fuzzer found this gap. PostgreSQL 18 gave every expected
+# result.
+
+@database :memory:
+
+@compat-gap "syntax:order-by"
+test distinct-ordered-by-the-same-scalar-subquery {
+    SELECT DISTINCT (SELECT 1) ORDER BY (SELECT 1);
+}
+expect {
+    1
+}
+@sqlstate 42P10
+expect @tursopg error {
+    for SELECT DISTINCT, ORDER BY expressions must appear in select list
+}
+
+@compat-gap "syntax:order-by"
+test distinct-ordered-by-the-same-exists {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT DISTINCT EXISTS (SELECT a FROM t) FROM t ORDER BY EXISTS (SELECT a FROM t);
+}
+expect {
+    t
+}
+@sqlstate 42P10
+expect @tursopg error {
+    for SELECT DISTINCT, ORDER BY expressions must appear in select list
+}

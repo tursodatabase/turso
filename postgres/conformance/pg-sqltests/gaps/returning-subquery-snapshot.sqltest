@@ -1,0 +1,18 @@
+# A subquery of RETURNING. The expected rows are PostgreSQL 18's.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x');
+}
+
+@setup rows
+test insert-returning-a-subquery-of-another-table {
+    CREATE TABLE o (x int);
+    INSERT INTO o VALUES (5);
+    INSERT INTO t VALUES (2, 'y') RETURNING (SELECT x FROM o);
+}
+expect {
+    5
+}

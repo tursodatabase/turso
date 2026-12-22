@@ -7,6 +7,9 @@ pub(super) fn oid(name: &str) -> i64 {
 pub(super) fn array(element: i64) -> i64 {
     pg_type(element).map_or(0, |row| i64::from(row.typarray))
 }
+pub(super) fn element(array: i64) -> i64 {
+    pg_type(array).map_or(0, |row| i64::from(row.typelem))
+}
 pub(super) fn collatable(oid: i64) -> bool {
     pg_type(oid).is_some_and(|row| row.typcollation != 0)
 }

@@ -214,12 +214,13 @@ pub(crate) fn column_defaults(schema: &Schema) -> Option<&ColumnDefaults> {
     schema_state(schema).map(|state| state.defaults.as_ref())
 }
 
-/// Emits the insert of a row for each column of `table` that has a default.
-/// `table_oid_reg` holds the oid of the table, which the statement creates.
+/// Emits an insert for each column with a default of the new `table`. `table_oid_reg` holds
+/// the table's oid.
 pub(crate) fn emit_new_table_defaults(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid_reg: usize,
+    namespace: NamespaceId,
     table: &BTreeTable,
 ) -> Result<()> {
     let mut column_numbers = default_column_numbers(table).peekable();
@@ -228,18 +229,27 @@ pub(crate) fn emit_new_table_defaults(
     }
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     for column_number in column_numbers {
-        emit_new_default(program, ctx, &writer, table_oid_reg, table, column_number)?;
+        emit_new_default(
+            program,
+            ctx,
+            &writer,
+            table_oid_reg,
+            namespace,
+            table,
+            column_number,
+        )?;
     }
     Ok(())
 }
 
 /// Emits the insert of the row of the default of the last column of
 /// `table`, the column that the statement adds, when it has one.
-/// `table_oid` is the oid of the table.
+/// `table_oid` is the oid of a table of `namespace`.
 pub(crate) fn emit_added_column_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid: i64,
+    namespace: NamespaceId,
     table: &BTreeTable,
 ) -> Result<()> {
     let column_number = table.columns().len() as i64;
@@ -249,7 +259,15 @@ pub(crate) fn emit_added_column_default(
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     let table_oid_reg = program.alloc_register();
     program.emit_int(table_oid, table_oid_reg);
-    emit_new_default(program, ctx, &writer, table_oid_reg, table, column_number)
+    emit_new_default(
+        program,
+        ctx,
+        &writer,
+        table_oid_reg,
+        namespace,
+        table,
+        column_number,
+    )
 }
 
 /// Emits the deletion of the rows of the defaults of the table with the
@@ -434,6 +452,7 @@ fn emit_new_default(
     ctx: &CmdContext<'_>,
     writer: &CatalogWriter,
     table_oid_reg: usize,
+    namespace: NamespaceId,
     table: &BTreeTable,
     column_number: i64,
 ) -> Result<()> {
@@ -448,21 +467,27 @@ fn emit_new_default(
     emit_oid_reference(program, "adbin", row.rowid, row.column(ADBIN_COLUMN));
     writer.insert(program, &row);
     let address = ObjectAddress::column_default(Oid::Register(row.rowid));
+    let table_oid = Oid::Register(table_oid_reg);
+    // The expression of a generated column is a part of its column.
+    let generated = table.columns()
+        [usize::try_from(column_number - 1).expect("a column number is positive")]
+    .default
+    .is_none();
     let of_column = Dependency {
         dependent: address,
-        referenced: ObjectAddress::column(Oid::Register(table_oid_reg), column_number),
-        kind: DependencyKind::Auto,
+        referenced: ObjectAddress::column(table_oid, column_number),
+        kind: if generated {
+            DependencyKind::Internal
+        } else {
+            DependencyKind::Auto
+        },
     };
-    let expression = default_expression(table, column_number)
-        .expect("a column with a row in pg_attrdef has an expression");
-    let names = crate::deparse::relations_referenced(ctx.connection, expression)
-        .into_iter()
-        .map(|relation_oid| Dependency {
-            dependent: address,
-            referenced: ObjectAddress::relation(Oid::Value(relation_oid)),
-            kind: DependencyKind::Normal,
-        });
-    depends::emit_dependencies(program, ctx.schema, std::iter::once(of_column).chain(names))?;
+    let uses = crate::catalog::default_uses(ctx, namespace, table, column_number)?.dependencies(
+        address,
+        table_oid,
+        DependencyKind::Normal,
+    );
+    depends::emit_dependencies(program, ctx.schema, std::iter::once(of_column).chain(uses))?;
     emit_catalog_apply(
         program,
         DefaultsChange::Created { column_number },

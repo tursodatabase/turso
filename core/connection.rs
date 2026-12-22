@@ -325,21 +325,71 @@ impl Drop for ExplicitCheckpointGuard {
 
 /// How much storage the main database uses, read by
 /// [`Connection::storage_stats`].
+///
+/// The pages of the database are `file_bytes`, which is `used_bytes` plus
+/// `free_bytes`. The MVCC logical log is not made of pages, so no other
+/// size counts `logical_log_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageStats {
+    page_size: u32,
+    page_count: u32,
+    /// Less than `page_count`, or 0 in a database without pages:
+    /// [`StorageStatsRead::read`] refuses a header that counts otherwise.
+    freelist_count: u32,
+    logical_log_bytes: u64,
+}
+
+impl StorageStats {
     /// The page size in bytes, as `PRAGMA page_size` returns it.
-    pub page_size: u32,
+    pub fn page_size(&self) -> u32 {
+        self.page_size
+    }
+
     /// The pages in the database, as `PRAGMA page_count` returns it. Under
     /// MVCC this counts the pages as of the last checkpoint of the logical
     /// log: rows committed since then are only in the log.
-    pub page_count: u32,
+    pub fn page_count(&self) -> u32 {
+        self.page_count
+    }
+
     /// The unused pages, as `PRAGMA freelist_count` returns it. Under MVCC,
     /// as of the last checkpoint, like `page_count`.
-    pub freelist_count: u32,
+    pub fn freelist_count(&self) -> u32 {
+        self.freelist_count
+    }
+
     /// The bytes written to the MVCC logical log since its last checkpoint,
     /// which holds every change committed since then, deleted and replaced
     /// rows included. 0 without MVCC.
-    pub logical_log_bytes: u64,
+    pub fn logical_log_bytes(&self) -> u64 {
+        self.logical_log_bytes
+    }
+
+    /// The bytes of all the pages of the database, used and free. After a
+    /// `TRUNCATE` checkpoint that copies all of the WAL, the database file
+    /// has this size. At other times the file can be smaller, because some
+    /// pages are only in the WAL, or larger, because only that checkpoint
+    /// makes the file shorter.
+    pub fn file_bytes(&self) -> u64 {
+        u64::from(self.page_size) * u64::from(self.page_count)
+    }
+
+    /// The bytes of the unused pages. They stay in the database file, and
+    /// the database uses them again before it makes the file larger.
+    pub fn free_bytes(&self) -> u64 {
+        u64::from(self.page_size) * u64::from(self.freelist_count)
+    }
+
+    /// The bytes of the pages that are not free: `file_bytes` without
+    /// `free_bytes`. These pages hold the schema, the tables and the
+    /// indexes. Under MVCC, as of the last checkpoint, like `page_count`.
+    #[turso_macros::spec(
+        requires: self.freelist_count <= self.page_count,
+        ensures: |out| *out + self.free_bytes() == self.file_bytes(),
+    )]
+    pub fn used_bytes(&self) -> u64 {
+        u64::from(self.page_size) * u64::from(self.page_count - self.freelist_count)
+    }
 }
 
 /// A read of [`StorageStats`], started by [`Connection::storage_stats`].
@@ -356,7 +406,10 @@ impl StorageStatsRead {
     /// Returns [`IOResult::IO`] when the query waits for storage: wait for
     /// the completions and call `read` again. Do not run other statements
     /// on the connection until it returns [`IOResult::Done`] or an error,
-    /// or until this value is dropped.
+    /// or until this value is dropped. Returns [`LimboError::Corrupt`]
+    /// when the header counts free pages, but not more pages than free
+    /// pages. That error is about the read only: it does not undo a write
+    /// that the caller made before the read.
     pub fn read(&mut self) -> Result<IOResult<StorageStats>> {
         let statement = match &mut self.statement {
             Some(statement) => statement,
@@ -383,6 +436,16 @@ impl StorageStatsRead {
         let mut stats = self.stats.ok_or_else(|| {
             LimboError::InternalError("storage stats query returned no row".to_string())
         })?;
+        // Page 1 is never free, so the free pages are fewer than the pages.
+        // A database without pages has no free pages. Only a damaged header
+        // counts otherwise. Without this check the used pages would be 0
+        // or a negative count.
+        if stats.freelist_count != 0 && stats.freelist_count >= stats.page_count {
+            return Err(LimboError::Corrupt(format!(
+                "the header counts {} free pages, but only {} pages",
+                stats.freelist_count, stats.page_count
+            )));
+        }
         if let Some(mv_store) = self.connection.mv_store().as_ref() {
             stats.logical_log_bytes = mv_store.logical_log_offset();
         }
@@ -408,7 +471,7 @@ impl RemovalScope {
     /// Whether the statement removes the table or view `relation` of
     /// `namespace`: drops it with what it owns, or for `TRUNCATE` deletes
     /// all of its rows.
-    pub(crate) fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
+    pub fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
         match self {
             Self::Namespace(removed) => *removed == namespace,
             Self::Relations(relations) => relations.iter().any(|(removed_namespace, removed)| {
@@ -521,8 +584,9 @@ pub struct Connection {
     /// off; see `start_explicit_transaction`.
     explicit_transaction_start: RwLock<Option<WallClockInstant>>,
     /// The times of the client command being executed, set by a server that
-    /// receives commands. See `Connection::set_command_times`.
-    command_times: RwLock<Option<crate::dialect::StatementTimes>>,
+    /// receives commands. See `Connection::set_command_times`. Boxed because
+    /// most connections never set them.
+    command_times: RwLock<Option<Box<crate::dialect::StatementTimes>>>,
     pub(super) transaction_state: AtomicTransactionState,
     /// True when an unfinished write statement inside an explicit transaction
     /// was reset or dropped and there was no statement savepoint to undo only
@@ -649,7 +713,9 @@ pub struct Connection {
     /// while it runs (see `op_program`), but other triggers on the same table
     /// fire.
     pub executing_triggers: TriggerStack,
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    /// Boxed, because only the connections of an encrypted database have a
+    /// key, and inline it takes 33 bytes.
+    pub(crate) encryption_key: Option<Box<EncryptionKey>>,
     sync_mode: AtomicSyncMode,
     temp_store: AtomicTempStore,
     data_sync_retry: AtomicBool,
@@ -668,8 +734,8 @@ pub struct Connection {
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
     /// What the statements that this connection prepares remove together
-    /// with their targets.
-    removal_scope: RwLock<Option<RemovalScope>>,
+    /// with their targets. Boxed because most connections never set it.
+    removal_scope: RwLock<Option<Box<RemovalScope>>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
     defer_fk_pragma: CompiledFlag,
     /// The count of [DeferredFkCounter::DeferredKeys].
@@ -684,8 +750,8 @@ pub struct Connection {
     /// replay) can set it.
     triggers_enabled: CompiledFlag,
     /// Whether INSERT and UPDATE statements prepared on this connection write
-    /// the values they are given to custom-type columns as stored values,
-    /// without ENCODE. Set only on the connection VACUUM builds its copy of
+    /// the values they are given as values that a table already stored,
+    /// without converting them. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
     /// Number of active top-level write statements on this connection.
@@ -907,7 +973,7 @@ impl Connection {
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
             executing_triggers: crate::connection::TriggerStack::new(),
-            encryption_key,
+            encryption_key: encryption_key.map(Box::new),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
@@ -996,7 +1062,6 @@ impl Connection {
     fn make_temp_database_opts(&self) -> DatabaseOpts {
         DatabaseOpts::new()
             .with_views(self.db.experimental_views_enabled())
-            .with_custom_types(self.db.experimental_custom_types_enabled())
             .with_index_method(self.db.experimental_index_method_enabled())
             .with_vacuum(self.db.experimental_vacuum_enabled())
             .with_without_rowid(self.db.experimental_without_rowid_enabled())
@@ -1133,6 +1198,10 @@ impl Connection {
     /// Drops the temp pager, clears the committed schema snapshot and
     /// the dirty-schema flag. Called by `set_temp_store` when the user
     /// changes `PRAGMA temp_store` outside of an explicit transaction.
+    #[turso_macros::spec(
+        captures: self.has_non_main_pagers.load(Ordering::Acquire) as had_non_main_pagers,
+        ensures: |_| !had_non_main_pagers || self.has_non_main_pagers.load(Ordering::Acquire),
+    )]
     fn reset_temp_database(&self) {
         if let Some(temp_db) = self.temp.database.write().take() {
             temp_db.pager.rollback_attached();
@@ -1338,7 +1407,8 @@ impl Connection {
     }
 
     /// Prepares `sql`, which is in SQLite syntax whatever the dialect of the
-    /// database is.
+    /// database is. Only the parser is SQLite's: the dialect resolves and types the
+    /// statement. The engine's own statements need [`StatementOrigin::is_engine`].
     pub fn prepare_sqlite(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
         self.prepare_with_text(sql, StatementOrigin::Root, SqlText::Engine)
     }
@@ -1505,6 +1575,7 @@ impl Connection {
 
     /// Reads the schema cookie that is committed in the database file. Must be called outside of
     /// any transaction, because it starts a read transaction by itself.
+    #[turso_macros::spec(requires: self.get_tx_state() == TransactionState::None)]
     fn read_committed_schema_cookie(&self) -> Result<u32> {
         if self.mv_store().is_some() {
             return self.read_current_schema_cookie().or_else(|err| match err {
@@ -1937,11 +2008,11 @@ impl Connection {
     /// scope runs with another, and a `TRUNCATE` of several tables does not
     /// make every prepared statement of the connection prepare again.
     pub fn set_removal_scope(&self, scope: Option<RemovalScope>) {
-        *self.removal_scope.write() = scope;
+        *self.removal_scope.write() = scope.map(Box::new);
     }
 
-    pub(crate) fn removal_scope(&self) -> Option<RemovalScope> {
-        self.removal_scope.read().clone()
+    pub fn removal_scope(&self) -> Option<RemovalScope> {
+        self.removal_scope.read().as_deref().cloned()
     }
 
     /// Turns non-TEMP triggers on or off for statements prepared from now on.
@@ -2717,7 +2788,7 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
-        let encryption_key = self.encryption_key.clone();
+        let encryption_key = self.encryption_key.as_deref().cloned();
         self.db
             .reload_wal_after_external_restore_with_encryption_key(encryption_key)
     }
@@ -3005,12 +3076,19 @@ impl Connection {
     /// of the time at which the statement starts. A server calls this when
     /// it receives a command message that holds several statements.
     pub fn set_command_times(&self, times: Option<crate::dialect::StatementTimes>) {
-        *self.command_times.write() = times;
+        *self.command_times.write() = times.map(Box::new);
     }
 
     /// The times set by `set_command_times`.
     pub(crate) fn command_times(&self) -> Option<crate::dialect::StatementTimes> {
-        *self.command_times.read()
+        self.command_times.read().as_deref().copied()
+    }
+
+    /// The start of the transaction of a statement that starts now, which PostgreSQL's `now()`
+    /// reports. In autocommit mode with no command times, each statement is a transaction of
+    /// its own, so each call returns a new time.
+    pub fn transaction_start(&self) -> WallClockInstant {
+        crate::dialect::StatementTimes::new(self.current_time_wall_clock(), self).transaction
     }
 
     /// The wall clock now.
@@ -3119,14 +3197,12 @@ impl Connection {
                     Err(e) => return Err(e),
                 }
             }
-
-            // The schema already holds every stored type.
-            match schema.populate_types_views_then_indices(
+            match schema.populate_views_then_indices(
                 &self.dialect(),
                 &syms,
-                &[],
                 unbuilt,
                 false,
+                Some(crate::schema::StoredBindFailure::OfLoad),
             ) {
                 Ok(()) => {}
                 Err(LimboError::DuplicateTable(_)) => {}
@@ -3203,6 +3279,28 @@ impl Connection {
         self.schema.read().clone()
     }
 
+    /// Binds and types a stored expression as a schema load does, and keeps each SQL
+    /// function call as a call ([crate::translate::expr::analyze_stored_expression]).
+    /// For code that prints stored expressions. No statement runs the result.
+    pub fn analyze_stored_expression(
+        &self,
+        schema: &Schema,
+        namespace: crate::namespace::NamespaceId,
+        what: crate::AnalyzedExpression<'_>,
+        expr: &ast::Expr,
+    ) -> Result<ast::Expr> {
+        let syms = self.syms.read();
+        let stored_scope = schema.stored_schema_scope();
+        let resolver = schema.stored_schema_resolver(&stored_scope, &syms, self.dialect());
+        let mut expr = expr.clone();
+        let namespace = crate::namespace::NamespaceRef {
+            database_id: crate::MAIN_DB_ID,
+            id: namespace,
+        };
+        crate::translate::expr::analyze_stored_expression(&mut expr, what, namespace, &resolver)?;
+        Ok(expr)
+    }
+
     pub fn attached_database_names(&self) -> Vec<String> {
         self.qualifiers
             .attached_databases()
@@ -3217,10 +3315,6 @@ impl Connection {
 
     pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.db.experimental_index_method_enabled()
-    }
-
-    pub(crate) fn experimental_custom_types_enabled(&self) -> bool {
-        self.db.experimental_custom_types_enabled()
     }
 
     pub(crate) fn experimental_attach_enabled(&self) -> bool {
@@ -3616,12 +3710,20 @@ impl Connection {
 
     /// Adds `qualifier`, so that `name.t` names the objects of the
     /// namespace it refers to.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub(crate) fn add_qualifier(&self, qualifier: Qualifier) {
         self.qualifiers.add(qualifier);
         self.bump_prepare_context_generation();
     }
 
     /// Removes the qualifier `name` and returns the database it referred to.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub(crate) fn remove_qualifier(&self, name: &str) -> Option<usize> {
         let database_id = self.qualifiers.remove(name);
         self.bump_prepare_context_generation();
@@ -3702,6 +3804,10 @@ impl Connection {
     /// databases by id. Names that do not exist are skipped when a name is
     /// looked up. Prepared statements compile again with the new search
     /// path when they next run.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub fn set_search_path(&self, search_path: Option<Vec<String>>) {
         *self.search_path.write() = search_path;
         self.bump_prepare_context_generation();
@@ -3816,6 +3922,10 @@ impl Connection {
     /// Statements prepared under the previous role are prepared again, because
     /// a statement is compiled for one role: the checks that run when it is
     /// prepared, and the row-level security that limits it, are of that role.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub fn set_current_role(&self, role: RoleId) {
         *self.current_role.write() = role;
         self.bump_prepare_context_generation();
@@ -4086,6 +4196,10 @@ impl Connection {
         self.temp_store.get()
     }
 
+    #[turso_macros::spec(
+        captures: [self.temp_store.get() as old_value, self.prepare_context_generation() as old_generation],
+        ensures: |_| old_value == value || self.prepare_context_generation() > old_generation,
+    )]
     pub(crate) fn set_temp_store(&self, value: crate::TempStore) {
         if self.temp_store.get() == value {
             return;
@@ -4180,7 +4294,7 @@ impl Connection {
     }
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
-    pub(crate) fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
+    pub fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .read()
@@ -4813,7 +4927,7 @@ impl Connection {
     }
 
     /// Creates a HashSet of modules that have been loaded
-    pub(crate) fn get_syms_vtab_mods(&self) -> HashSet<String> {
+    pub fn get_syms_vtab_mods(&self) -> HashSet<String> {
         self.syms.read().vtab_modules.keys().cloned().collect()
     }
 
@@ -5662,7 +5776,7 @@ pub type StepResult = vdbe::StepResult;
 /// Each map is in an [Arc], so that a connection shares the maps of the
 /// built-in symbols of its database. A change to a map copies it first, with
 /// [Arc::make_mut], so that the change is visible only to its owner.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SymbolTable {
     pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
     /// The functions that typed calls run, by the id the dialect registered
@@ -5677,6 +5791,34 @@ pub struct SymbolTable {
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
     pub(crate) table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
+}
+
+/// An [Arc] of the empty map of type `$map`, which all the callers share.
+/// [Arc::make_mut] copies the map before the first change of a caller.
+macro_rules! shared_empty_map {
+    ($map:ty) => {{
+        static EMPTY: std::sync::LazyLock<Arc<$map>> = std::sync::LazyLock::new(Arc::default);
+        Arc::clone(&EMPTY)
+    }};
+}
+
+impl Default for SymbolTable {
+    /// A table with no symbols. Its maps are the shared empty maps, so that
+    /// a new table, as each database makes one, allocates a map only when
+    /// it adds a symbol to it.
+    fn default() -> Self {
+        Self {
+            functions: shared_empty_map!(HashMap<String, Arc<function::ExternalFunc>>),
+            functions_by_id: shared_empty_map!(
+                HashMap<ast::FunctionId, Arc<function::ExternalFunc>>
+            ),
+            collations: shared_empty_map!(HashMap<String, Arc<function::ExternalCollation>>),
+            vtabs: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+            vtab_modules: shared_empty_map!(HashMap<String, Arc<crate::ext::VTabImpl>>),
+            index_methods: shared_empty_map!(HashMap<String, Arc<dyn IndexMethod>>),
+            table_overlays: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+        }
+    }
 }
 
 impl std::fmt::Debug for SymbolTable {
@@ -5721,18 +5863,6 @@ impl SymbolTable {
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
         self.function_named(name)
-            .filter(|func| func.func.matches_arg_count(arg_count))
-            .cloned()
-    }
-
-    /// The function registered under `id` that takes `arg_count` arguments.
-    pub(crate) fn resolve_function_id(
-        &self,
-        id: ast::FunctionId,
-        arg_count: usize,
-    ) -> Option<Arc<function::ExternalFunc>> {
-        self.functions_by_id
-            .get(&id)
             .filter(|func| func.func.matches_arg_count(arg_count))
             .cloned()
     }

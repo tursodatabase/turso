@@ -149,8 +149,7 @@ expect {
     SESSION_USER
 }
 
-# The printer shows an expression that it does not know as the SQL of the
-# engine. A role keyword in it is still shown as the keyword.
+# A role keyword inside an expression is shown as the keyword.
 test keyword-inside-an-expression-is-shown-as-the-keyword {
     CREATE TABLE shown (
         a text DEFAULT (current_user || 'x'),
@@ -215,17 +214,13 @@ expect {
     t
 }
 
-# tursopg refuses the index too, with the SQLSTATE of a syntax error.
+# current_user is not immutable, so an index cannot use it.
 @setup people
-@compat-gap "syntax:create-index"
 test keyword-in-an-index-expression {
     CREATE INDEX people_role ON people ((current_user));
 }
 @sqlstate 42P17
 expect error {
-}
-@sqlstate 42601
-expect @tursopg error {
 }
 
 test keyword-in-a-generated-column {
@@ -243,6 +238,7 @@ expect {
     1
 }
 
+@compat-gap "syntax:create-domain"
 test domain-default-is-the-keyword {
     CREATE DOMAIN rk_who AS name DEFAULT current_user CHECK (VALUE <> session_user || 'x');
     CREATE TABLE owned (id int, who rk_who);
@@ -251,6 +247,10 @@ test domain-default-is-the-keyword {
 }
 expect {
     t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE DOMAIN with DEFAULT is not supported
 }
 
 @setup people
@@ -265,12 +265,17 @@ expect {
 }
 
 @setup people
+@compat-gap "syntax:window-function"
 test keyword-inside-a-function-in-a-window {
     SELECT row_number() OVER (ORDER BY length(user)), max(upper(current_role)) OVER () = upper(user)
     FROM people;
 }
 expect {
     1|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
 test unknown-column-with-the-spelling-of-a-keyword {
@@ -300,4 +305,12 @@ test unknown-column-with-the-spelling-of-a-keyword-in-a-query {
 }
 @sqlstate 42703
 expect error {
+}
+
+# getpgusername() runs the C function of current_user.
+test getpgusername-gives-the-current-user {
+    SELECT getpgusername() = current_user;
+}
+expect {
+    t
 }

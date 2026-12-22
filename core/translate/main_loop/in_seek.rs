@@ -33,17 +33,7 @@ pub(super) fn emit_in_seek_start(
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value = program.allocate_label();
     let seek_reg = program.alloc_register();
-    emit_in_seek_key(
-        program,
-        table_references,
-        resolver,
-        index,
-        source,
-        source_cursor_id,
-        next_value,
-        seek_reg,
-        0,
-    )?;
+    emit_in_seek_key(program, source_cursor_id, next_value, seek_reg);
     if index.is_none() {
         program.emit_insn(Insn::SeekRowid {
             cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),
@@ -108,23 +98,14 @@ pub(super) fn emit_in_values_loop_start(
     })
 }
 
-/// Read the current `IN` value into `seek_reg` as the seek key column at
-/// `key_pos`. A NULL value matches nothing, so it jumps to `next_value`. An
-/// index holds encoded values, so the key is encoded as for any other index
-/// seek. Values of a literal list are encoded when they are inserted into the
-/// ephemeral index, so they are not encoded again here.
-#[expect(clippy::too_many_arguments)]
+/// Read the current `IN` value into `seek_reg` as a seek key column. A NULL
+/// value matches nothing, so it jumps to `next_value`.
 pub(super) fn emit_in_seek_key(
     program: &mut ProgramBuilder,
-    table_references: &TableReferences,
-    resolver: &Resolver<'_>,
-    index: Option<&Arc<Index>>,
-    source: &InSeekSource,
     source_cursor_id: CursorID,
     next_value: BranchOffset,
     seek_reg: usize,
-    key_pos: usize,
-) -> Result<()> {
+) {
     program.emit_insn(Insn::Column {
         cursor_id: source_cursor_id,
         column: 0,
@@ -135,19 +116,6 @@ pub(super) fn emit_in_seek_key(
         reg: seek_reg,
         target_pc: next_value,
     });
-    if let (Some(index), InSeekSource::Subquery { .. }) = (index, source) {
-        encode_seek_keys_for_custom_types(
-            program,
-            table_references,
-            index,
-            seek_reg,
-            [None],
-            key_pos,
-            None,
-            resolver,
-        )?;
-    }
-    Ok(())
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.
@@ -228,17 +196,12 @@ pub(super) fn open_in_seek_source_cursor(
                     resolver,
                     NoConstantOptReason::InListEphemeral,
                 )?;
-                if let Some(index) = index {
-                    encode_seek_keys_for_custom_types(
-                        program,
-                        table_references,
-                        index,
-                        val_reg,
-                        [Some(value)],
-                        key_pos,
-                        Some(&affinity_str),
-                        resolver,
-                    )?;
+                if index.is_some_and(|index| key_pos < index.columns.len()) {
+                    program.emit_insn(Insn::Affinity {
+                        start_reg: val_reg,
+                        count: std::num::NonZeroUsize::MIN,
+                        affinities: affinity_str.clone(),
+                    });
                 }
                 program.emit_insn(Insn::MakeRecord {
                     start_reg: to_u32(val_reg),

@@ -295,7 +295,6 @@ impl AccessMethodSearch<'_, '_> {
             available_indexes,
             analyze_stats,
             params,
-            resolver,
             ..
         } = *planning_context;
         let keeps_right_rows = rhs_table
@@ -453,7 +452,6 @@ impl AccessMethodSearch<'_, '_> {
                             &rhs_constraints.constraints,
                             order_target,
                             0,
-                            resolver,
                         )
                     };
                     let forwards = consumption(IterationDirection::Forwards);
@@ -758,7 +756,7 @@ impl AccessMethodSearch<'_, '_> {
                         continue;
                     }
                     let constrained_column = &rhs_table.table.columns()[col_pos];
-                    let idx_aff = constrained_column.comparison_affinity();
+                    let idx_aff = constrained_column.affinity();
                     if !constraint.satisfies_index_affinity(idx_aff) {
                         continue;
                     }
@@ -785,7 +783,7 @@ impl AccessMethodSearch<'_, '_> {
                 }
 
                 let lhs_affinity = if let Some(col_pos) = constraint.table_col_pos {
-                    btree.columns()[col_pos].comparison_affinity()
+                    btree.columns()[col_pos].affinity()
                 } else {
                     Affinity::Integer
                 };
@@ -2175,23 +2173,24 @@ impl AccessMethodSearch<'_, '_> {
         // subquery could probe. Because the index is ephemeral, we can order its
         // key columns to fit the chosen seek shape: equality columns first, then
         // range-only columns, then the remaining payload columns.
-        let usable: Vec<(usize, &Constraint)> = rhs_constraints
-            .constraints
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                matches!(
-                    c.operator.as_ast_operator(),
-                    Some(
-                        ast::Operator::Equals
-                            | ast::Operator::Greater
-                            | ast::Operator::GreaterEquals
-                            | ast::Operator::Less
-                            | ast::Operator::LessEquals
-                    )
-                ) && c.can_drive_index_seek(&subquery.columns)
-            })
-            .collect();
+        let mut usable: Vec<(usize, &Constraint)> = Vec::new();
+        for (i, c) in rhs_constraints.constraints.iter().enumerate() {
+            if matches!(
+                c.operator.as_ast_operator(),
+                Some(
+                    ast::Operator::Equals
+                        | ast::Operator::Greater
+                        | ast::Operator::GreaterEquals
+                        | ast::Operator::Less
+                        | ast::Operator::LessEquals
+                )
+            ) && c.can_drive_index_seek(
+                &subquery.columns,
+                planning_context.resolver.catalog.typer_if_any(),
+            )? {
+                usable.push((i, c));
+            }
+        }
 
         // For extremum (MIN/MAX) targets we can reuse the subquery's intrinsic
         // order as a plain scan when every usable constraint is on the extremum
@@ -2303,8 +2302,12 @@ impl AccessMethodSearch<'_, '_> {
             }));
         }
 
-        let ephemeral_index =
-            materialized_subquery_ephemeral_index(rhs_table, subquery, &key_col_positions)?;
+        let ephemeral_index = materialized_subquery_ephemeral_index(
+            rhs_table,
+            subquery,
+            &key_col_positions,
+            planning_context.resolver.catalog.typer_if_any(),
+        )?;
         let (iter_dir, _is_index_ordered, order_satisfiability_bonus) =
             materialized_subquery_order_properties(
                 rhs_table,
@@ -2312,7 +2315,6 @@ impl AccessMethodSearch<'_, '_> {
                 &usable_constraint_refs,
                 &rhs_constraints.constraints,
                 maybe_order_target,
-                planning_context.resolver,
                 base_row_count,
                 params,
             );
@@ -2431,6 +2433,7 @@ fn materialized_subquery_ephemeral_index(
     rhs_table: &JoinedTable,
     subquery: &FromClauseSubquery,
     key_col_positions: &[usize],
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Arc<Index>> {
     let mut index_columns: crate::alloc::Vec<IndexColumn> =
         crate::alloc::Vec::try_with_capacity_ext(subquery.columns.len())?;
@@ -2450,7 +2453,7 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: column.collation(),
+                collation: super::constraints::temporary_index_collation(column, true, typer)?,
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,
@@ -2468,7 +2471,7 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: column.collation(),
+                collation: super::constraints::temporary_index_collation(column, false, typer)?,
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,
@@ -2500,14 +2503,12 @@ fn materialized_subquery_ephemeral_index(
 ///
 /// The returned bonus is the estimated sorter work avoided by getting rows in
 /// the right order directly from the temporary index.
-#[expect(clippy::too_many_arguments)]
 fn materialized_subquery_order_properties(
     rhs_table: &JoinedTable,
     index: &Arc<Index>,
     constraint_refs: &[RangeConstraintRef],
     constraints: &[Constraint],
     maybe_order_target: Option<&OrderTarget>,
-    resolver: &Resolver,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
 ) -> (IterationDirection, bool, Cost) {
@@ -2525,7 +2526,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();
@@ -2537,7 +2537,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();

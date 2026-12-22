@@ -75,17 +75,12 @@ expect error {
     cannot convert NaN to integer
 }
 
-@compat-gap "type:numeric"
 test numeric-array-column {
     CREATE TABLE t (n numeric[]);
     SELECT count(*) FROM t;
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
-    numeric\[\]
 }
 
 test decimal-literal-is-a-numeric-and-keeps-its-digits {
@@ -95,6 +90,7 @@ expect {
     1.50|0.3|123456789012345678901234567890.5|1000|5
 }
 
+@compat-gap "syntax:window-function"
 test avg-of-an-integer-runs-as-a-window-function {
     CREATE TABLE t (d text, v int);
     INSERT INTO t VALUES ('a', 100), ('a', 200), ('b', 150);
@@ -104,6 +100,10 @@ expect {
     a|t
     b|t
     a|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 @compat-gap "function:sum over numeric window"
@@ -118,7 +118,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    is not supported
+    the dialect's typer does not type a window function call yet
 }
 
 test quote-literal-of-a-numeric {
@@ -130,7 +130,6 @@ expect {
     '1.50'
 }
 
-@compat-gap "function:stddev"
 test stddev-of-a-numeric {
     CREATE TABLE t (n numeric(10, 2));
     INSERT INTO t VALUES (1.50), (2.25);
@@ -138,10 +137,6 @@ test stddev-of-a-numeric {
 }
 expect {
     0.53033008588991064330
-}
-@sqlstate 0A000
-expect @tursopg error {
-    not supported
 }
 
 @compat-gap "function:percentile_cont"
@@ -158,7 +153,6 @@ expect @tursopg error {
     not supported
 }
 
-@compat-gap "cast:numeric -> money"
 test numeric-casts-to-money {
     CREATE TABLE t (n numeric(10, 2));
     INSERT INTO t VALUES (1.50), (2.25);
@@ -167,20 +161,16 @@ test numeric-casts-to-money {
 expect {
     $1.50
 }
-@sqlstate 0A000
-expect @tursopg error {
-    not supported
-}
 
-@skip-if postgres "median is not a PostgreSQL function"
+# median is a function of the engine, not of PostgreSQL.
 test median-of-a-numeric-is-refused {
     CREATE TABLE t (n numeric(10, 2));
     INSERT INTO t VALUES (1.50), (2.25);
     SELECT median(n) FROM t;
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect error {
-    not supported
+    function median\(numeric\) does not exist
 }
 
 # trunc(numeric, integer) has a row in pg_proc that the trunc() of SQLite,

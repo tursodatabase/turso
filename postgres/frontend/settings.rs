@@ -7,7 +7,7 @@ use turso_pg_tz::FoundZone;
 use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
-use crate::functions::parse_bool;
+use crate::functions::bool::parse_bool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -19,7 +19,16 @@ pub(crate) enum SettingScope {
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     time_zone: Mutex<Option<(String, Arc<FoundZone>)>>,
-    prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    /// Each statement of `PREPARE`, with the start of the transaction of the `PREPARE`.
+    prepared: Mutex<
+        HashMap<
+            String,
+            (
+                turso_pg_parser::prepared::PgPrepareStmt,
+                turso_core::WallClockInstant,
+            ),
+        >,
+    >,
     /// The text of the CREATE FUNCTION statement that the session translated
     /// last, with what the statement defines. The engine gives only the
     /// text back when it stores the function, and with this the frontend
@@ -51,24 +60,32 @@ impl PgSessionState {
         }
     }
 
-    /// Keeps a statement of `PREPARE`. Fails when the session has one with
-    /// the name.
+    /// Keeps a statement of `PREPARE`, which runs in the transaction that starts at
+    /// `transaction`. Fails when the session has one with the name.
     pub(crate) fn prepare(
         &self,
         stmt: turso_pg_parser::prepared::PgPrepareStmt,
+        transaction: turso_core::WallClockInstant,
     ) -> Result<(), turso_pg_parser::ParseError> {
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.contains_key(&stmt.name) {
             return Err(turso_pg_parser::prepared::already_prepared(&stmt.name));
         }
-        prepared.insert(stmt.name.clone(), stmt);
+        prepared.insert(stmt.name.clone(), (stmt, transaction));
         Ok(())
     }
 
+    /// The statement of `PREPARE` with the start of the transaction of the `PREPARE`.
     pub(crate) fn prepared(
         &self,
         name: &str,
-    ) -> Result<turso_pg_parser::prepared::PgPrepareStmt, turso_pg_parser::ParseError> {
+    ) -> Result<
+        (
+            turso_pg_parser::prepared::PgPrepareStmt,
+            turso_core::WallClockInstant,
+        ),
+        turso_pg_parser::ParseError,
+    > {
         self.prepared
             .lock()
             .unwrap()
@@ -653,6 +670,16 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         validation: FixedValidation::Bool(false),
     },
     FixedParameter {
+        name: "bytea_output",
+        value: "hex",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "array_nulls",
+        value: "on",
+        validation: FixedValidation::Bool(true),
+    },
+    FixedParameter {
         name: "quote_all_identifiers",
         value: "off",
         validation: FixedValidation::Bool(false),
@@ -680,6 +707,23 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
     FixedParameter {
         name: "client_min_messages",
         value: "warning",
+        validation: FixedValidation::Exact,
+    },
+    // The formatting.c ports know only the C locale's symbols, which are also C.UTF-8's, the
+    // database locale.
+    FixedParameter {
+        name: "lc_monetary",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_numeric",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_time",
+        value: "C",
         validation: FixedValidation::Exact,
     },
 ];

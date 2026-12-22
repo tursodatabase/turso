@@ -1,0 +1,49 @@
+# The SQL value functions of the date and time (CURRENT_DATE, CURRENT_TIME,
+# CURRENT_TIMESTAMP, LOCALTIME, LOCALTIMESTAMP) and the functions now(),
+# transaction_timestamp() and statement_timestamp(). They give the start of
+# the transaction, the same value for every call in it. A precision rounds
+# the value.
+
+@database :memory:
+
+test sql-value-function-types {
+    SELECT pg_typeof(CURRENT_DATE), pg_typeof(CURRENT_TIME), pg_typeof(CURRENT_TIMESTAMP),
+           pg_typeof(LOCALTIME), pg_typeof(LOCALTIMESTAMP), pg_typeof(CURRENT_TIMESTAMP(2)),
+           pg_typeof(now()), pg_typeof(statement_timestamp()), pg_typeof(clock_timestamp());
+}
+expect {
+    date|time with time zone|timestamp with time zone|time without time zone|timestamp without time zone|timestamp with time zone|timestamp with time zone|timestamp with time zone|timestamp with time zone
+}
+
+test sql-value-functions-are-the-transaction-start {
+    SELECT now() = CURRENT_TIMESTAMP, now() = transaction_timestamp(),
+           now() = statement_timestamp(), now() <= clock_timestamp(),
+           CURRENT_DATE = now()::date, LOCALTIMESTAMP = now()::timestamp,
+           LOCALTIME = now()::time, CURRENT_TIME = now()::timetz;
+}
+expect {
+    t|t|t|t|t|t|t|t
+}
+
+test sql-value-function-precision-rounds {
+    SELECT CURRENT_TIMESTAMP(0) = date_trunc('second', now() + interval '0.5 second'),
+           LOCALTIMESTAMP(0) = date_trunc('second', LOCALTIMESTAMP + interval '0.5 second'),
+           length(CURRENT_TIMESTAMP(0)::text);
+}
+expect {
+    t|t|22
+}
+
+test default-now-and-current-date-in-a-transaction {
+    CREATE TABLE d (id int, at timestamptz DEFAULT now(), day date DEFAULT CURRENT_DATE,
+                    ts timestamp(0) DEFAULT LOCALTIMESTAMP(0));
+    BEGIN;
+    INSERT INTO d (id) VALUES (1);
+    INSERT INTO d (id) VALUES (2);
+    SELECT count(DISTINCT at), min(at) = now(), min(day) = CURRENT_DATE,
+           max(ts) = LOCALTIMESTAMP(0) FROM d;
+    COMMIT;
+}
+expect {
+    1|t|t|t
+}

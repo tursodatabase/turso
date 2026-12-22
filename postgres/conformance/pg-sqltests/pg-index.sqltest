@@ -78,6 +78,73 @@ expect {
     lower(title)|(n > 0)
 }
 
+# PostgreSQL stores the tree of an index expression with the oid of each
+# function, so the index keeps f(numeric) when f(integer) is created later.
+# tursopg stores the text of the expression and binds it again when it loads
+# the schema. It refuses the second function, so the text cannot find
+# another function.
+@compat-gap "syntax:create-function"
+test pg-index-expression-keeps-its-function-when-a-closer-overload-is-created {
+    CREATE FUNCTION f(numeric) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    CREATE TABLE t (id int, a int);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE INDEX t_f ON t (public.f(a));
+    CREATE FUNCTION f(integer) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2';
+    SELECT id, f(a), pg_get_expr(indexprs, indrelid)
+    FROM t, pg_index WHERE indexrelid = 't_f'::regclass ORDER BY id;
+}
+expect {
+    1|2|f((a)::numeric)
+    2|2|f((a)::numeric)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function f already exists with other argument types; two functions of a schema with the same name and number of arguments are not supported
+}
+
+# CREATE INDEX finds the function of a call on the search path of its
+# session. The index keeps that function when the search path changes.
+test pg-index-expression-keeps-the-function-that-the-search-path-found {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.twice(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2';
+    CREATE TABLE t (a int);
+    SET search_path = app, public;
+    CREATE UNIQUE INDEX t_twice ON t (twice(a)) WHERE twice(a) > 2;
+    SET search_path = public;
+    INSERT INTO t VALUES (1), (2), (1);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    1
+    2
+}
+
+test pg-index-expression-of-a-function-of-the-search-path-refuses-a-duplicate {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.twice(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2';
+    CREATE TABLE t (a int);
+    SET search_path = app, public;
+    CREATE UNIQUE INDEX t_twice ON t (twice(a)) WHERE twice(a) > 2;
+    SET search_path = public;
+    INSERT INTO t VALUES (2), (2);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_twice"
+}
+
+# A string in an index key is a constant of the type unknown. It is not the
+# name of a column, as it is in SQLite.
+test pg-index-string-constant-key-errors {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_a ON t (('a'));
+}
+@sqlstate 42704
+expect error {
+    data type unknown has no default operator class for access method "btree"
+}
+
 test pg-index-row-goes-with-drop-index {
     CREATE TABLE t (a int);
     CREATE INDEX t_idx ON t (a);

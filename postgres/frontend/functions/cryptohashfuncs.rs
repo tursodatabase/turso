@@ -21,7 +21,7 @@ use turso_core::{Result, Value};
 use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_INTERNAL_ERROR};
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 use cryptohash::{
     digest_length, pg_cryptohash_create, pg_cryptohash_final, pg_cryptohash_update, pg_md5_hash,
@@ -36,8 +36,6 @@ pub(super) const PORTS: &[Port] = ports![
     sha384_bytea,
     sha512_bytea,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The MD5 hash of a text value, as hexadecimal digits.
 fn md5_text(call: &Call<'_>) -> Result<Value> {

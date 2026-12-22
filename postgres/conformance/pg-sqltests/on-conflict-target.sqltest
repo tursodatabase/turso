@@ -1,0 +1,94 @@
+# The unique index that an ON CONFLICT target names (transformOnConflictArbiter
+# in parse_clause.c and infer_arbiter_indexes in plancat.c). The expected
+# answers come from PostgreSQL 18.
+
+@database :memory:
+
+setup table {
+    CREATE TABLE t (a int, b int, c int);
+    CREATE UNIQUE INDEX t_a ON t (a);
+    INSERT INTO t VALUES (1, 1, 1);
+}
+
+@setup table
+test target-with-no-unique-index-errors {
+    INSERT INTO t VALUES (1, 1, 1) ON CONFLICT (b) DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+@setup table
+test target-of-more-columns-than-the-index-errors {
+    INSERT INTO t VALUES (1, 1, 1) ON CONFLICT (a, b) DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+@setup table
+test target-with-desc-errors {
+    INSERT INTO t VALUES (1, 1, 1) ON CONFLICT (a DESC) DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    ASC/DESC is not allowed in ON CONFLICT clause
+}
+
+@setup table
+test target-with-asc-errors {
+    INSERT INTO t VALUES (1, 1, 1) ON CONFLICT (a ASC) DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    ASC/DESC is not allowed in ON CONFLICT clause
+}
+
+@setup table
+test target-with-nulls-first-errors {
+    INSERT INTO t VALUES (1, 1, 1) ON CONFLICT (a NULLS FIRST) DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    NULLS FIRST/LAST is not allowed in ON CONFLICT clause
+}
+
+@setup table
+test target-with-a-where-matches-an-index-with-no-where {
+    INSERT INTO t VALUES (1, 2, 2) ON CONFLICT (a) WHERE b > 0 DO NOTHING;
+    SELECT a, b FROM t;
+}
+expect {
+    1|1
+}
+
+@compat-gap "syntax:on-conflict"
+test target-with-the-collation-of-the-index {
+    CREATE TABLE s (k text, v int);
+    CREATE UNIQUE INDEX s_k ON s (k);
+    INSERT INTO s VALUES ('x', 1);
+    INSERT INTO s VALUES ('x', 2) ON CONFLICT (k COLLATE "default") DO NOTHING;
+    SELECT k, v FROM s;
+}
+expect {
+    x|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a COLLATE in an ON CONFLICT target is not supported
+}
+
+# tursopg cannot make a partial index now: it reads the stored WHERE with
+# the SQLite parser (XX001). These two tests fail until that is fixed.
+test target-with-the-where-of-a-partial-index {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX p_a ON p (a) WHERE b > 0;
+    INSERT INTO p VALUES (1, 1);
+    INSERT INTO p VALUES (1, 2) ON CONFLICT (a) WHERE b > 0 DO NOTHING;
+    SELECT a, b FROM p;
+}
+expect {
+    1|1
+}

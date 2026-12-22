@@ -16,7 +16,7 @@ pub use crate::translate::optimizer::constraints::BinaryExprSide;
 use crate::{ast, Result};
 
 pub use ast::typed::{
-    AssignKind, AssignTarget, CallKind, CallResolution, CallSyntax, CallTarget, ExprClauseKind,
+    AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
     FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
     ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
@@ -30,10 +30,15 @@ pub trait DialectTyper {
     ///   Example: it decides which `lower` the call `lower('A')` means.
     /// - `usage_role`: the role that must have USAGE on the schema in `myschema.f()`. It can
     ///   change while the statement compiles, so read it at each lookup.
+    /// - `clock`: the start times of the statement and its transaction. Example:
+    ///   `'now'::timestamptz` is the start of the transaction. It has times only while core
+    ///   binds the text of a query that runs at once, and none for a definition that the schema
+    ///   stores, such as `DEFAULT 'today'`. So read it at each use.
     fn statement_typer(
         &self,
         search_order: &[NamespaceRef],
         usage_role: &UsageRole,
+        clock: &super::StatementClock,
     ) -> Box<dyn StatementTyper>;
 
     /// Resolves a column type written in DDL to a type and a collation.
@@ -177,10 +182,10 @@ pub struct HashKeys {
 /// The result of [DialectTyper::domain_constraints].
 #[derive(Debug, Clone)]
 pub struct DomainConstraints {
-    /// Checked before `checks`.
-    pub(crate) not_null: bool,
-    /// In the order in which they run.
-    pub(crate) checks: Vec<DomainCheck>,
+    /// Checked before the CHECK constraints.
+    pub not_null: bool,
+    /// The CHECK constraints, in run order.
+    pub checks: Vec<DomainCheck>,
 }
 
 /// One CHECK constraint of a domain.
@@ -229,7 +234,6 @@ pub trait StatementTyper {
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
-        shape: CallSyntax,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
 
