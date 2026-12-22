@@ -16,10 +16,8 @@
 //! schema state finds the index of the schema of each such row, see
 //! [`ClassCatalog::complete`].
 //!
-//! FIXME(pg-attribute): The privileges on a column are `attacl` of the row
-//! of the column in `pg_attribute`, which is not a stored catalog. Until it
-//! is one, the private table [`COLUMN_ACLS_TABLE_NAME`] has a row for each
-//! relation with such privileges.
+//! The columns of a relation and the privileges on them are in
+//! `pg_attribute`, see [`crate::attributes`].
 //!
 //! Core knows nothing of these tables. [`crate::catalog::PostgresDialect`]
 //! maintains them through the engine's catalog hooks: every statement that
@@ -63,11 +61,12 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{CatalogTable, PgClass, PgRewrite};
 
-use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
+use crate::acl::{Acl, Privileges, PUBLIC_OID};
+use crate::attributes::{self, AttrNumber, Attribute, Attributes};
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
+use crate::catalog_writer::{CatalogWriter, RowRegs};
 use crate::depends::{
     self, column_dependencies, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid,
     SequenceOwner, PG_CLASS_OID,
@@ -75,30 +74,16 @@ use crate::depends::{
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::function_catalog;
-use crate::indexes::{IndexKey, KeyType, NewIndex, NewIndexColumn};
+use crate::indexes::{key_type_of_column, IndexKey, NewIndex, NewIndexColumn};
 use crate::namespace::acl::emit_grant_schemas;
 use crate::namespace::{namespace_of_oid, namespace_oid};
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, PolicyDetails, TablePolicies};
 use crate::roles::predefined::privileges_on_all_relations;
 use crate::roles::{schema_roles, stored_role_id, RoleCatalog};
-use crate::schema_init::{is_stored_catalog_table, TableInit};
+use crate::schema_init::is_stored_catalog_table;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use turso_core::security::policy::RowPolicy;
-
-/// The private table of the privileges on columns: the oid of a relation,
-/// and the lists of its columns in the form of
-/// [`ColumnAcls::stored_text`]. A relation without such privileges has no
-/// row.
-const COLUMN_ACLS_TABLE_NAME: &str = "__turso_internal_column_acls";
-
-pub(crate) const TABLE_INIT: TableInit = TableInit {
-    table: COLUMN_ACLS_TABLE_NAME,
-    statements: &["CREATE TABLE __turso_internal_column_acls (         attrelid INTEGER PRIMARY KEY, attacls TEXT NOT NULL)"],
-};
-
-/// The position of `attacls` in [`COLUMN_ACLS_TABLE_NAME`].
-const COLUMN_ACLS_COLUMN: usize = 1;
 
 /// The columns of `pg_class`, in order.
 const CLASS_COLUMNS: [&str; 34] = [
@@ -247,11 +232,10 @@ pub(crate) struct RelationClass {
     /// The oid of the table of an index, 0 for any other relation. It is
     /// `indrelid` of the row of the index in `pg_index`.
     pub(crate) relindrelid: i64,
+    /// The columns: the rows of the relation in `pg_attribute`.
+    pub(crate) columns: Attributes,
     /// The privileges `GRANT` gave, None before the first `GRANT`.
     pub(crate) relacl: Option<Acl>,
-    /// The privileges `GRANT` gave on single columns: `attacl` of the rows
-    /// of the columns in `pg_attribute`.
-    pub(crate) attacls: ColumnAcls,
     /// Whether the table has row-level security.
     relrowsecurity: bool,
     /// The table's row-level security policies.
@@ -281,6 +265,15 @@ impl ClassCatalog {
     ) -> turso_core::Result<Self> {
         let mut catalog = self;
         let relations = RelationSchemas::new(schema);
+        // The checks below read the columns of the tables.
+        for class in catalog.classes() {
+            if class.relkind != RelationKind::Table {
+                continue;
+            }
+            if let Some(table) = schema.get_btree_table(class.relnamespace, &class.relname) {
+                class.columns.check_table(&class.relname, &table)?;
+            }
+        }
         catalog.set_index_engine_names(schema, &relations, index_keys)?;
         for (namespace, name) in relations.kinds.keys() {
             if catalog.get_by_name(*namespace, name).is_none() {
@@ -306,9 +299,9 @@ impl ClassCatalog {
                 relownedby: None,
                 engine_name: Some(name.to_string()),
                 relindrelid: 0,
+                columns: attributes::of_builtin_relation(builtin),
                 // initdb's privileges. pg_dump diffs these against pg_init_privs.
                 relacl: Acl::of_builtin_relation(builtin),
-                attacls: ColumnAcls::of_builtin_relation(builtin),
                 relrowsecurity: false,
                 relpolicies: TablePolicies::default(),
             });
@@ -369,11 +362,11 @@ impl ClassCatalog {
                         .filter(|index| !self.name_is_taken(namespace, index.name.as_str()))
                         .filter(|index| !taken.contains(&(namespace, index.name.key())))
                         .filter(|index| {
-                            index
-                                .columns
-                                .iter()
-                                .map(|column| column.expr.is_none().then_some(column.pos_in_table))
-                                .eq(key.positions.iter().copied())
+                            let numbers = index.columns.iter().map(|column| {
+                                let position = column.expr.is_none().then_some(column.pos_in_table);
+                                table_class.columns.key_number(position)
+                            });
+                            numbers.eq(key.numbers.iter().copied())
                         })
                         .min_by_key(|index| automatic_index_number(index.name.as_str()))
                         .ok_or_else(corrupt)?;
@@ -441,10 +434,7 @@ impl ClassCatalog {
                         .filter(|table| table.relkind == RelationKind::Table)
                         .filter(|table| table.relnamespace == class.relnamespace)
                         .ok_or_else(invalid)?;
-                    let table = schema
-                        .get_btree_table(class.relnamespace, &table_class.relname)
-                        .ok_or_else(invalid)?;
-                    if !(1..=table.columns().len() as i64).contains(&owner.column_number) {
+                    if table_class.columns.position(owner.column_number).is_none() {
                         return Err(invalid());
                     }
                 }
@@ -526,22 +516,20 @@ impl ClassCatalog {
         Ok(keys)
     }
 
-    /// Gives the relations the lists of their columns from `rows`, the
-    /// rows that [`column_acls_query`] read.
-    pub(crate) fn set_column_acls(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
-        for row in rows {
-            let corrupt = || {
+    /// Gives the relations their columns and the privileges on them from
+    /// `rows`, the rows that [`attributes::schema_state_query`] read.
+    pub(crate) fn set_columns(
+        &mut self,
+        rows: &[Vec<Value>],
+        roles: &RoleCatalog,
+    ) -> turso_core::Result<()> {
+        for (oid, columns) in attributes::columns_of_relations(rows, roles)? {
+            let class = self.by_oid.get_mut(&oid).ok_or_else(|| {
                 LimboError::Corrupt(format!(
-                    "{COLUMN_ACLS_TABLE_NAME} has an invalid row: {row:?}"
+                    "pg_attribute has rows for the relation {oid}, which has no row in pg_class"
                 ))
-            };
-            let [Value::Numeric(Numeric::Integer(oid)), Value::Text(text)] = row.as_slice() else {
-                return Err(corrupt());
-            };
-            let attacls = ColumnAcls::parse(text.as_str())
-                .filter(|attacls| !attacls.is_empty())
-                .ok_or_else(corrupt)?;
-            self.by_oid.get_mut(oid).ok_or_else(corrupt)?.attacls = attacls;
+            })?;
+            class.columns = columns;
         }
         Ok(())
     }
@@ -835,14 +823,14 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         relname,
         // The rows of pg_index have the table of each index.
         relindrelid: 0,
+        // The rows of pg_attribute have the columns and their privileges.
+        columns: Attributes::default(),
         relnamespace,
         relkind,
         relowner,
         // The rows of pg_depend have the owner of each sequence.
         relownedby: None,
         relacl,
-        // The rows of the private table have the lists of the columns.
-        attacls: ColumnAcls::default(),
         relrowsecurity,
         // The rows of pg_policy have the policies.
         relpolicies: TablePolicies::default(),
@@ -866,14 +854,6 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
             PgClass::NAME
         )
     })
-}
-
-/// The query that reads the lists of the columns of each relation, or None
-/// when the database has no table for them.
-pub(crate) fn column_acls_query(schema: &Schema) -> Option<String> {
-    schema
-        .has_table(NamespaceId::ROOT, COLUMN_ACLS_TABLE_NAME)
-        .then(|| format!("SELECT attrelid, attacls FROM {COLUMN_ACLS_TABLE_NAME}"))
 }
 
 /// Whether a statement does not see `row`, a stored row of `pg_class`.
@@ -958,21 +938,15 @@ pub(crate) fn owned_sequences(
     let Some(table) = catalog.get_by_name(namespace, table_name) else {
         return Vec::new();
     };
-    // The number of the column `column`. No sequence has the number 0, so
-    // a column that the table does not have owns none.
-    let column_number = column.map(|column| {
-        schema
-            .get_btree_table(namespace, table_name)
-            .and_then(|table| table.get_column(column).map(|(position, _)| position))
-            .map_or(0, |position| position as i64 + 1)
-    });
+    // A column that the table does not have owns no sequence.
+    let column_number = column.map(|column| table.columns.number_of(column));
     catalog
         .owned_by(table.oid)
         .filter(|owned| {
             column_number.is_none_or(|number| {
                 owned
                     .relownedby
-                    .is_some_and(|owner| owner.column_number == number)
+                    .is_some_and(|owner| Some(owner.column_number) == number)
             })
         })
         .map(|owned| owned.relname.clone())
@@ -1032,7 +1006,7 @@ pub(crate) fn role_has_column_privilege(
 ) -> bool {
     let Some(acl) = class_catalog(schema)
         .and_then(|catalog| catalog.get_by_name(namespace, name))
-        .and_then(|class| class.attacls.get(column))
+        .and_then(|class| class.columns.acl_of(column))
     else {
         return false;
     };
@@ -1062,9 +1036,11 @@ pub(crate) fn role_has_any_column_privilege(
     let roles = schema_roles(schema).oids_of_roles_used_by(role);
     !wanted.is_empty()
         && class
-            .attacls
+            .columns
+            .columns()
             .iter()
-            .any(|(_, acl)| acl.grants(&roles, wanted))
+            .filter_map(|column| column.acl.as_ref())
+            .any(|acl| acl.grants(&roles, wanted))
 }
 
 /// [`turso_core::Dialect::table_rls_enabled`] for the PostgreSQL frontend:
@@ -1148,8 +1124,15 @@ impl Catalog for PostgresCatalog {
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(index.namespace, index.table);
                     let row = new_index_of_statement(ctx, index)?;
-                    let key_numbers =
-                        crate::indexes::indkey(row.columns.iter().map(|column| column.position));
+                    let table_columns = rows.columns_of(index.namespace, index.table);
+                    let key_numbers = table_columns.key_numbers(&row);
+                    let table = ctx
+                        .schema
+                        .get_btree_table(index.namespace, index.table)
+                        .expect("the engine resolved the table of the index");
+                    let names = turso_pg_parser::stored_index_column_names(index.input)
+                        .map_err(crate::error::sql_parse_error)?;
+                    let columns = index_attributes(&table, &row, names);
                     let index_oid_reg = rows.new_relation(
                         program,
                         NewRelation {
@@ -1160,7 +1143,9 @@ impl Catalog for PostgresCatalog {
                                 table: index.table,
                                 indexed_table: IndexedTable::Oid(table_oid),
                                 row,
+                                key: key_numbers.clone(),
                             },
+                            columns: &columns,
                         },
                     )?;
                     // An index that is not the index of a constraint
@@ -1175,7 +1160,7 @@ impl Catalog for PostgresCatalog {
                             DependencyKind::Auto,
                         )
                         .collect();
-                        for uses in index_uses(ctx, index)? {
+                        for uses in index_uses(ctx, index, &table_columns)? {
                             dependencies.extend(uses.dependencies(
                                 address,
                                 Oid::Value(table_oid),
@@ -1199,6 +1184,7 @@ impl Catalog for PostgresCatalog {
                             sequence.namespace,
                             sequence.name,
                             NewRelationKind::Sequence,
+                            &sequence_attributes(),
                         ),
                     )?;
                     if let Some(oid_reg) = oid_reg {
@@ -1246,7 +1232,8 @@ impl Catalog for PostgresCatalog {
                 }
             }
             // FIXME(pg-views): the parser refuses both statements. A view gets
-            // its class row and the dependencies of its rule here.
+            // its class row and its rows of pg_attribute here. The types of
+            // the rows are those of the columns of its query.
             CatalogCmd::CreateView(_) => {
                 if writes_class_rows(ctx)? {
                     return Err(crate::error::not_supported("CREATE VIEW"));
@@ -1318,6 +1305,7 @@ impl Catalog for PostgresCatalog {
                     .expect("the PostgreSQL translator names each constraint that it adds");
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                    let columns = rows.columns_of(constraint.namespace, constraint.name);
                     let mut key = None;
                     if let Some(index) = constraint.automatic_index {
                         let set = constraint
@@ -1335,7 +1323,13 @@ impl Catalog for PostgresCatalog {
                                         table: constraint.name,
                                         indexed_table: IndexedTable::Oid(table_oid),
                                         row: row.clone(),
+                                        key: columns.key_numbers(&row),
                                     },
+                                    columns: &index_attributes(
+                                        constraint.table,
+                                        &row,
+                                        constraint_index_names(constraint.table, &row),
+                                    ),
                                 },
                             )?
                             .expect("the index of a constraint of a user table has a class row");
@@ -1351,11 +1345,12 @@ impl Catalog for PostgresCatalog {
                         program,
                         ctx,
                         constraint,
+                        &columns,
                         table_oid,
                         key.as_ref().map(|(row, oid_reg)| (row, *oid_reg)),
                     )?;
                     // A new CHECK constraint changes relchecks.
-                    rows.changed_table(
+                    rows.changed_checks(
                         program,
                         constraint.namespace,
                         constraint.name,
@@ -1367,9 +1362,8 @@ impl Catalog for PostgresCatalog {
                 // index name.
                 refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
             }
-            // The virtual catalog pg_attribute derives the columns from the
-            // schema. The row of the table has their number, and a default
-            // of the new column gets its row in pg_attrdef.
+            // The new column gets the next number that no column of the
+            // table had, and a default of it gets its row in pg_attrdef.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
                     refuse_changed_view_width(
@@ -1383,15 +1377,18 @@ impl Catalog for PostgresCatalog {
                 let class = class_catalog(ctx.schema)
                     .and_then(|classes| classes.get_by_name(column.namespace, column.name));
                 if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
-                    let columns = column.table.columns();
+                    let added = column
+                        .table
+                        .columns()
+                        .last()
+                        .expect("a table that gets a column has a column");
+                    let columns = class.columns.with_added(&class.relname, added)?;
+                    let attribute = columns.columns().last().expect("the new column is last");
+                    attributes::emit_added_attribute(program, ctx.schema, class.oid, attribute)?;
                     depends::emit_dependencies(
                         program,
                         ctx.schema,
-                        depends::column_type_dependencies(
-                            Oid::Value(class.oid),
-                            columns.len() as i64,
-                            columns.last(),
-                        ),
+                        depends::column_type_dependencies(Oid::Value(class.oid), [attribute]),
                     )?;
                     // PostgreSQL stores the default before it makes the
                     // NOT NULL constraint.
@@ -1401,11 +1398,24 @@ impl Catalog for PostgresCatalog {
                         class.oid,
                         column.namespace,
                         column.table,
+                        &columns,
                     )?;
-                    crate::constraints::emit_added_column_not_null(program, ctx, column, class)?;
-                }
-                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                    rows.changed_table(program, column.namespace, column.name, column.table);
+                    crate::constraints::emit_added_column_not_null(
+                        program,
+                        ctx,
+                        column,
+                        class,
+                        attribute.number,
+                    )?;
+                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                        let natts =
+                            ClassValue::Int(AttrNumber::stored_or_zero(columns.last_number()));
+                        let changes = vec![(COLUMN_RELNATTS, natts)];
+                        emit_class_row_update(program, &rows.writer, class, changes);
+                        rows.changed_checks(program, column.namespace, column.name, column.table);
+                    }
+                    let oid = class.oid;
+                    emit_catalog_apply(program, ColumnsSet { oid, columns }, vec![]);
                 }
             }
             // The statement drops the sequences that the column owns
@@ -1415,18 +1425,11 @@ impl Catalog for PostgresCatalog {
                     return Ok(());
                 }
                 refuse_changed_view_width(ctx.schema, column.namespace, column.name, column.table)?;
-                if ctx.origin != CmdOrigin::Engine && ctx.database_id == MAIN_DB_ID {
-                    emit_dropped_column_comments(program, ctx, column)?;
-                    emit_dropped_column_privileges(program, ctx, column)?;
-                }
-                emit_indkey_after_dropped_column(program, ctx, column)?;
-                if writes_class_rows(ctx)? {
-                    crate::attrdefs::emit_dropped_column_defaults(program, ctx.schema, column)?;
-                }
-                crate::constraints::emit_dropped_column(program, ctx.schema, column)?;
-                emit_dependencies_after_dropped_column(program, ctx, column)?;
-                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                    rows.changed_table(program, column.namespace, column.name, column.table);
+                // An engine table has no class row.
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(column.namespace, column.name));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    emit_dropped_column(program, ctx, column, class)?;
                 }
             }
             CatalogCmd::CreateTrigger(_)
@@ -1549,6 +1552,61 @@ pub(crate) fn refuse_constraint_name_of_table(
     Ok(())
 }
 
+/// The columns of a sequence, which is read as the row
+/// `(last_value, log_cnt, is_called)`.
+fn sequence_attributes() -> Attributes {
+    use crate::functions::lsyscache::{BOOLOID, INT8OID};
+    Attributes::of_new_relation(
+        AttrNumber::all()
+            .zip([
+                ("last_value", INT8OID),
+                ("log_cnt", INT8OID),
+                ("is_called", BOOLOID),
+            ])
+            .map(|(number, (name, oid))| Attribute {
+                not_null: true,
+                ..Attribute::of_type(
+                    number,
+                    name.to_string(),
+                    ast::ValueType {
+                        ty: ast::DialectType::plain(ast::TypeId(oid)),
+                        collation: ast::CollationId::NONE,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The columns of the new index `index` of `table`, with the names `names`.
+fn index_attributes(table: &BTreeTable, index: &NewIndex, names: Vec<String>) -> Attributes {
+    assert_eq!(
+        names.len(),
+        index.columns.len(),
+        "each key column of an index has a name"
+    );
+    Attributes::of_new_relation(
+        AttrNumber::all()
+            .zip(names.into_iter().zip(&index.columns))
+            .map(|(number, (name, column))| Attribute {
+                dimensions: column
+                    .position
+                    .map_or(0, |position| table.columns()[position].array_dimensions()),
+                ..Attribute::of_type(number, name, column.key_type)
+            })
+            .collect(),
+    )
+}
+
+/// The names of the columns of the index of a constraint: those of its key
+/// columns.
+fn constraint_index_names(table: &BTreeTable, index: &NewIndex) -> Vec<String> {
+    crate::constraints::key_columns(index)
+        .into_iter()
+        .map(|position| table.columns()[position].name.clone())
+        .collect()
+}
+
 /// Refuses a column change that would change an existing view's width.
 fn refuse_changed_view_width(
     schema: &Schema,
@@ -1613,17 +1671,24 @@ struct NewRelation<'a> {
     /// The name of the object in the schema, None when there is none.
     engine_name: Option<&'a str>,
     kind: NewRelationKind<'a>,
+    columns: &'a Attributes,
 }
 
 impl<'a> NewRelation<'a> {
     /// A relation that is not an index, named the same in PostgreSQL and in
     /// the schema.
-    fn of_relation(namespace: NamespaceId, name: &'a str, kind: NewRelationKind<'a>) -> Self {
+    fn of_relation(
+        namespace: NamespaceId,
+        name: &'a str,
+        kind: NewRelationKind<'a>,
+        columns: &'a Attributes,
+    ) -> Self {
         Self {
             namespace,
             name,
             engine_name: Some(name),
             kind,
+            columns,
         }
     }
 }
@@ -1631,8 +1696,6 @@ impl<'a> NewRelation<'a> {
 /// The kind of a new relation, with the data that only an index has.
 enum NewRelationKind<'a> {
     Table {
-        /// The number of columns: `relnatts`.
-        natts: usize,
         /// The number of CHECK constraints: `relchecks`.
         checks: usize,
         /// Whether the statement makes an index of a constraint of the
@@ -1647,6 +1710,8 @@ enum NewRelationKind<'a> {
         indexed_table: IndexedTable,
         /// What the row of the index in `pg_index` says.
         row: NewIndex,
+        /// The number of each key column, None for an expression: `indkey`.
+        key: Vec<Option<AttrNumber>>,
     },
 }
 
@@ -1679,8 +1744,8 @@ fn emit_new_table_rows(
     table: &CreateTable<'_>,
 ) -> turso_core::Result<()> {
     let btree = table.table;
+    let columns = Attributes::of_new_table(btree)?;
     let kind = NewRelationKind::Table {
-        natts: btree.columns().len(),
         checks: btree.check_constraints.len(),
         // The primary key of a rowid table has an index in pg_index and
         // none in the schema.
@@ -1690,7 +1755,7 @@ fn emit_new_table_rows(
         program,
         NewRelation {
             name: table.written_name.as_str(),
-            ..NewRelation::of_relation(table.namespace, table.name, kind)
+            ..NewRelation::of_relation(table.namespace, table.name, kind, &columns)
         },
     )?
     else {
@@ -1705,7 +1770,7 @@ fn emit_new_table_rows(
         kind: DependencyKind::Normal,
     };
     let of_types =
-        depends::column_type_dependencies(Oid::Register(table_oid_reg), 1, btree.columns());
+        depends::column_type_dependencies(Oid::Register(table_oid_reg), columns.columns());
     depends::emit_dependencies(
         program,
         rows.schema,
@@ -1719,6 +1784,7 @@ fn emit_new_table_rows(
         table_oid_reg,
         table.namespace,
         btree,
+        &columns,
     )?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
@@ -1730,11 +1796,12 @@ fn emit_new_table_rows(
     };
     // PostgreSQL makes the CHECK constraints, then the NOT NULL constraints,
     // then each index with its constraint, then the foreign keys.
-    crate::constraints::emit_new_table_checks(program, rows.ctx, table, table_oid_reg)?;
+    crate::constraints::emit_new_table_checks(program, rows.ctx, table, &columns, table_oid_reg)?;
     let not_null_names = crate::constraints::emit_new_table_not_nulls(
         program,
         rows.ctx,
         table,
+        &columns,
         table_oid_reg,
         &constraint_names,
     )?;
@@ -1766,7 +1833,13 @@ fn emit_new_table_rows(
                         table: table.name,
                         indexed_table: IndexedTable::Register(table_oid_reg),
                         row: index.clone(),
+                        key: columns.key_numbers(&index),
                     },
+                    columns: &index_attributes(
+                        btree,
+                        &index,
+                        constraint_index_names(btree, &index),
+                    ),
                 },
             )?
             .expect("the index of a constraint of a user table has a class row");
@@ -1777,8 +1850,8 @@ fn emit_new_table_rows(
             table.namespace,
             &name,
             table_oid_reg,
-            &index,
-            index_oid_reg,
+            &columns,
+            (&index, index_oid_reg),
         )?;
         constraint_keys.push((name, index, index_oid_reg));
         Ok(())
@@ -1794,7 +1867,7 @@ fn emit_new_table_rows(
                 position: Some(position),
                 descending: false,
                 nulls_first: false,
-                key_type: KeyType::of_column(&btree.columns()[position]),
+                key_type: key_type_of_column(&btree.columns()[position]),
             }],
             partial: false,
         };
@@ -1830,6 +1903,7 @@ fn emit_new_table_rows(
         program,
         rows.ctx,
         table,
+        &columns,
         table_oid_reg,
         &constraint_keys,
         &not_null_names,
@@ -1853,7 +1927,7 @@ fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> NewIndex {
             });
             new_index_column(
                 Some(position),
-                KeyType::of_column(table_column),
+                key_type_of_column(table_column),
                 Some(column.sort_order),
                 column.nulls_order,
             )
@@ -1872,6 +1946,7 @@ fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> NewIndex {
 fn index_uses(
     ctx: &CmdContext<'_>,
     index: &CreateIndex<'_>,
+    table_columns: &Attributes,
 ) -> turso_core::Result<Vec<ExpressionUses>> {
     let table = Table::BTree(
         ctx.schema
@@ -1892,19 +1967,17 @@ fn index_uses(
     let mut uses = Vec::new();
     let mut keys_uses = ExpressionUses::default();
     for (what, expr) in keys {
-        keys_uses.extend(ExpressionUses::of(ctx.analyze_new_expression(
-            index.namespace,
-            what,
-            expr,
-        )?)?);
+        keys_uses.extend(ExpressionUses::of(
+            ctx.analyze_new_expression(index.namespace, what, expr)?,
+            table_columns,
+        )?);
     }
     uses.push(keys_uses);
     if let Some((what, expr)) = predicate {
-        uses.push(ExpressionUses::of(ctx.analyze_new_expression(
-            index.namespace,
-            what,
-            expr,
-        )?)?);
+        uses.push(ExpressionUses::of(
+            ctx.analyze_new_expression(index.namespace, what, expr)?,
+            table_columns,
+        )?);
     }
     Ok(uses)
 }
@@ -1932,7 +2005,7 @@ fn new_index_of_statement(
                     let position = column.pos_in_table;
                     (
                         Some(position),
-                        KeyType::of_column(&table.columns()[position]),
+                        key_type_of_column(&table.columns()[position]),
                     )
                 }
                 Some(expr) => {
@@ -1945,7 +2018,7 @@ fn new_index_of_statement(
                     // refuses only a bound form that has no PostgreSQL type.
                     let ty = crate::ruleutils::bound_value_type(&analyzed, Some(&table))
                         .ok_or_else(|| not_supported("an index key of this expression"))?;
-                    (None, KeyType::of_value_type(ty))
+                    (None, ty)
                 }
             };
             Ok(new_index_column(
@@ -1969,7 +2042,7 @@ fn new_index_of_statement(
 /// order when the statement does not say where they go.
 fn new_index_column(
     position: Option<usize>,
-    key_type: KeyType,
+    key_type: ast::ValueType,
     order: Option<ast::SortOrder>,
     nulls: Option<ast::NullsOrder>,
 ) -> NewIndexColumn {
@@ -2078,144 +2151,34 @@ fn constraint_index_name(
     Ok(name)
 }
 
-/// Writes the new `indkey` of each index of the table that loses a column.
-/// The number of a column is its position in the table, so the columns
-/// after the dropped one get new numbers.
-fn emit_indkey_after_dropped_column(
+/// Emits the changes of the catalogs for a column that the table `class`
+/// loses. The row of the column stays in `pg_attribute`, marked as dropped, so
+/// the other columns keep their numbers and `relnatts` does not change.
+fn emit_dropped_column(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     column: &DropColumn<'_>,
+    class: &RelationClass,
 ) -> turso_core::Result<()> {
     let schema = ctx.schema;
-    let Some(classes) = class_catalog(schema) else {
-        return Ok(());
-    };
-    let (Some(table_class), Some(old_table)) = (
-        classes.get_by_name(column.namespace, column.name),
-        schema.get_btree_table(column.namespace, column.name),
-    ) else {
-        return Ok(());
-    };
-    let new_table = column.table;
-    // The position in the new table of the column at `position` in the old
-    // one. The statement drops each index on the dropped column.
-    let new_position = |position: usize| {
-        let name = &old_table.columns()[position].name;
-        new_table.get_column(name).map(|(position, _)| position)
-    };
-    for index in
-        crate::catalog::catalog_indexes_of(schema, column.namespace, &old_table, table_class.oid)
-    {
-        let old_positions: Vec<Option<usize>> = index.key_positions().collect();
-        let new_positions: Vec<Option<usize>> = old_positions
-            .iter()
-            .map(|position| position.and_then(new_position))
-            .collect();
-        // An index with a key on the dropped column goes away in this
-        // statement, with its row.
-        let lost_a_column = old_positions
-            .iter()
-            .zip(&new_positions)
-            .any(|(old, new)| old.is_some() && new.is_none());
-        if lost_a_column || new_positions == old_positions {
-            continue;
-        }
-        crate::indexes::emit_set_indkey(program, schema, index.oid, &new_positions)?;
-    }
-    Ok(())
-}
-
-/// Follows the drop of a column in pg_depend: the rows that name the
-/// column go away, and the rows that name a later column get the number
-/// that the column has now. The owners of the sequences of the schema
-/// state follow.
-fn emit_dependencies_after_dropped_column(
-    program: &mut ProgramBuilder,
-    ctx: &CmdContext<'_>,
-    column: &DropColumn<'_>,
-) -> turso_core::Result<()> {
-    if !writes_class_rows(ctx)? {
-        return Ok(());
-    }
-    // An engine table has no class row and no dependencies.
-    let Some(class) = class_catalog(ctx.schema)
-        .and_then(|catalog| catalog.get_by_name(column.namespace, column.name))
-    else {
-        return Ok(());
-    };
-    let column_number = column.column_index as i64 + 1;
-    depends::emit_dropped_column(program, ctx.schema, class.oid, column_number)?;
-    OwnerColumnsRenumbered {
-        table_oid: class.oid,
-        column_number,
-    }
-    .emit(program);
-    Ok(())
-}
-
-/// Deletes the comment of the column that `column.table` no longer has, and
-/// moves the comments of the later columns to the numbers those columns now
-/// have.
-fn emit_dropped_column_comments(
-    program: &mut ProgramBuilder,
-    ctx: &CmdContext<'_>,
-    column: &DropColumn<'_>,
-) -> turso_core::Result<()> {
-    // An engine table has no row and no comments.
-    let Some(class) = class_catalog(ctx.schema)
-        .and_then(|catalog| catalog.get_by_name(column.namespace, column.name))
-    else {
-        return Ok(());
-    };
-    let column_number = column.column_index as i64 + 1;
-    emit_delete_comments(
-        program,
-        ctx.schema,
-        class.oid,
-        Dropped::Column(column_number),
-    )
-}
-
-/// Removes the privileges on the columns that `column.name` no longer has,
-/// as PostgreSQL drops the `attacl` of a dropped column with its row.
-fn emit_dropped_column_privileges(
-    program: &mut ProgramBuilder,
-    ctx: &CmdContext<'_>,
-    column: &DropColumn<'_>,
-) -> turso_core::Result<()> {
-    let Some(class) = class_catalog(ctx.schema)
-        .and_then(|catalog| catalog.get_by_name(column.namespace, column.name))
-    else {
-        return Ok(());
-    };
-    let mut column_acls = class.attacls.clone();
-    for (name, _) in class.attacls.iter() {
-        if column.table.get_column(name).is_none() {
-            column_acls.drop_column(name);
-        }
-    }
-    if column_acls == class.attacls {
-        return Ok(());
-    }
+    let number = class.columns.number(column.column_index);
+    emit_delete_comments(program, schema, class.oid, Dropped::Column(number))?;
+    crate::attrdefs::emit_dropped_column_default(program, schema, class.oid, number)?;
+    crate::constraints::emit_dropped_column(program, schema, class.oid, number, column.table)?;
+    depends::emit_dropped_column(program, schema, class.oid, number)?;
+    attributes::emit_dropped_attribute(program, schema, class.oid, number)?;
     if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-        emit_class_row_set_acls(
-            program,
-            ctx.schema,
-            &rows.writer,
-            class,
-            (column.namespace, column.name),
-            class.relacl.as_ref(),
-            &column_acls,
-        )?;
+        rows.changed_checks(program, column.namespace, column.name, column.table);
     }
+    let columns = class.columns.without(number);
+    let oid = class.oid;
+    emit_catalog_apply(program, ColumnsSet { oid, columns }, vec![]);
     Ok(())
 }
 
-/// Stores the new name of column `old_name` of `table` in the class row
-/// that names the column: the row of the table, which has the privileges on
-/// the column. A column that keeps its name changes no row. The row of an
-/// owned sequence in pg_depend has the number of the column that owns it,
-/// which a new name does not change.
+/// Stores the new name of column `old_name` of `table`. A column that keeps
+/// its name changes no row. As in PostgreSQL, the columns of the indexes on
+/// the column keep their names.
 fn rename_column_in_class_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -2224,26 +2187,19 @@ fn rename_column_in_class_rows(
     old_name: &str,
     new_name: &str,
 ) -> turso_core::Result<()> {
-    if old_name == new_name {
+    // An engine table has no class row.
+    let class = class_catalog(ctx.schema).and_then(|catalog| catalog.get_by_name(namespace, table));
+    let (true, Some(class)) = (old_name != new_name && writes_class_rows(ctx)?, class) else {
         return Ok(());
-    }
-    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-        let class =
-            class_catalog(ctx.schema).and_then(|catalog| catalog.get_by_name(namespace, table));
-        if let Some(class) = class.filter(|class| class.attacls.get(old_name).is_some()) {
-            let mut column_acls = class.attacls.clone();
-            column_acls.rename_column(old_name, new_name);
-            emit_class_row_set_acls(
-                program,
-                ctx.schema,
-                &rows.writer,
-                class,
-                (namespace, table),
-                class.relacl.as_ref(),
-                &column_acls,
-            )?;
-        }
-    }
+    };
+    let number = class
+        .columns
+        .number_of(old_name)
+        .expect("core checks that a renamed column exists");
+    attributes::emit_renamed_attribute(program, ctx.schema, class.oid, number, new_name)?;
+    let columns = class.columns.with_name(&class.relname, number, new_name)?;
+    let oid = class.oid;
+    emit_catalog_apply(program, ColumnsSet { oid, columns }, vec![]);
     Ok(())
 }
 
@@ -2341,6 +2297,14 @@ impl<'a> ClassRowWriter<'a> {
         class_catalog(self.schema)
             .and_then(|catalog| catalog.get_by_name(namespace, name))
             .map_or(0, |class| class.oid)
+    }
+
+    /// The columns of the table that the schema calls `name`. An engine table
+    /// has no class row, and here no columns.
+    fn columns_of(&self, namespace: NamespaceId, name: &str) -> Attributes {
+        class_catalog(self.schema)
+            .and_then(|catalog| catalog.get_by_name(namespace, name))
+            .map_or_else(Attributes::default, |class| class.columns.clone())
     }
 
     /// Deletes the class row of a relation that the statement drops.
@@ -2495,10 +2459,10 @@ impl<'a> ClassRowWriter<'a> {
         }
     }
 
-    /// Writes `relnatts` and `relchecks` of the row of the table that the
-    /// schema calls `name` in `namespace`, when the statement changes them.
-    /// `table` is the table after the statement.
-    fn changed_table(
+    /// Writes `relchecks` of the row of the table that the schema calls
+    /// `name` in `namespace`, when the statement changes it. `table` is the
+    /// table after the statement.
+    fn changed_checks(
         &self,
         program: &mut ProgramBuilder,
         namespace: NamespaceId,
@@ -2512,17 +2476,9 @@ impl<'a> ClassRowWriter<'a> {
         ) else {
             return;
         };
-        let mut changes = Vec::new();
-        let (old_natts, natts) = (old_table.columns().len(), table.columns().len());
-        if old_natts != natts {
-            changes.push((COLUMN_RELNATTS, ClassValue::Int(natts as i64)));
-        }
-        let old_checks = old_table.check_constraints.len();
         let checks = table.check_constraints.len();
-        if old_checks != checks {
-            changes.push((COLUMN_RELCHECKS, ClassValue::Int(checks as i64)));
-        }
-        if !changes.is_empty() {
+        if old_table.check_constraints.len() != checks {
+            let changes = vec![(COLUMN_RELCHECKS, ClassValue::Int(checks as i64))];
             emit_class_row_update(program, &self.writer, class, changes);
         }
     }
@@ -2653,8 +2609,8 @@ fn translate_access_statement(
                     acl.change_owner(old_owner, new_owner);
                     acl
                 });
-                let mut column_acls = other.attacls.clone();
-                column_acls.change_owner(old_owner, new_owner);
+                let mut columns = other.columns.clone();
+                columns.change_acls(|_, acl| acl.change_owner(old_owner, new_owner));
                 emit_class_row_set_owner(
                     program,
                     schema,
@@ -2662,7 +2618,7 @@ fn translate_access_statement(
                     other,
                     owner,
                     acl.as_ref(),
-                    &column_acls,
+                    columns,
                 )?;
             }
             // The row type has the relation's owner.
@@ -2767,7 +2723,7 @@ fn translate_access_statement(
                 }
                 let column_grants = resolve_column_grants(schema, class, &column_privileges)?;
                 let mut acl = class.relacl.clone();
-                let mut column_acls = class.attacls.clone();
+                let mut table_columns = class.columns.clone();
                 // As in PostgreSQL, a statement that names no privilege of
                 // the relation, such as INSERT on a sequence, leaves its list
                 // as it is, even when it has none yet. Otherwise a relation
@@ -2788,11 +2744,9 @@ fn translate_access_statement(
                             // its columns. A GRANT on the relation leaves
                             // the columns as they are, because a check
                             // reads both lists.
-                            column_acls.revoke_on_all_columns(
-                                *grantee,
-                                named & Privileges::COLUMN,
-                                owner,
-                            );
+                            let on_columns = named & Privileges::COLUMN;
+                            table_columns
+                                .change_acls(|_, acl| acl.revoke(*grantee, on_columns, owner));
                         } else {
                             acl.grant(*grantee, named, owner);
                         }
@@ -2807,8 +2761,8 @@ fn translate_access_statement(
                                 .gives_any_of(&current_oids, Privileges::COLUMN)
                                 || on_all_relations.intersects(Privileges::COLUMN)
                                 || class
-                                    .attacls
-                                    .get(column)
+                                    .columns
+                                    .acl_of(column)
                                     .is_some_and(|acl| acl.gives_anything_to(&current_oids));
                             if has_something {
                                 continue;
@@ -2823,15 +2777,18 @@ fn translate_access_statement(
                             ));
                         }
                         for grantee in &grantees {
-                            if *revoke {
-                                column_acls.revoke(column, *grantee, *column_named, owner);
-                            } else {
-                                column_acls.grant(column, *grantee, *column_named, owner);
-                            }
+                            table_columns.change_acls(|name, acl| {
+                                if name != column {
+                                } else if *revoke {
+                                    acl.revoke(*grantee, *column_named, owner);
+                                } else if !column_named.is_empty() {
+                                    acl.grant(*grantee, *column_named, owner);
+                                }
+                            });
                         }
                     }
                 }
-                if acl == class.relacl && column_acls == class.attacls {
+                if acl == class.relacl && table_columns == class.columns {
                     continue;
                 }
                 emit_class_row_set_acls(
@@ -2841,7 +2798,7 @@ fn translate_access_statement(
                     class,
                     (*namespace, name),
                     acl.as_ref(),
-                    &column_acls,
+                    table_columns,
                 )?;
             }
         }
@@ -2909,8 +2866,7 @@ fn translate_access_statement(
                 program,
                 ctx,
                 &table,
-                *namespace,
-                class.oid,
+                class,
                 &row_policy,
                 oid_reg,
             )?;
@@ -3038,10 +2994,10 @@ fn sequence_owner(
         )
     };
     let catalog = class_catalog(schema).ok_or_else(undefined_table)?;
-    let table_oid = catalog
+    let class = catalog
         .get_by_name(namespace, &owner.table)
-        .map(|class| class.oid)
         .ok_or_else(undefined_table)?;
+    let table_oid = class.oid;
     let table = schema
         .get_btree_table(namespace, &owner.table)
         .ok_or_else(undefined_table)?;
@@ -3055,7 +3011,7 @@ fn sequence_owner(
             None,
         )
     })?;
-    let column_number = position as i64 + 1;
+    let column_number = class.columns.number(position);
     // PostgreSQL makes the sequence of an identity column an internal part
     // of the column, and records an automatic dependency for a sequence
     // that ALTER SEQUENCE ... OWNED BY gives to a column.
@@ -3222,12 +3178,16 @@ fn emit_class_row_insert(
         });
     }
     writer.insert(program, &row);
+    attributes::emit_new_attributes(program, ctx.schema, oid_reg, new.columns)?;
 
     // The oid of the table of an index, 0 for a relation that is not an
     // index. An index, and only an index, has a row in pg_index.
     let indexed_table_reg = match &new.kind {
         NewRelationKind::Index {
-            indexed_table, row, ..
+            indexed_table,
+            row,
+            key,
+            ..
         } => {
             let register = match *indexed_table {
                 IndexedTable::Register(register) => register,
@@ -3237,7 +3197,7 @@ fn emit_class_row_insert(
                     register
                 }
             };
-            crate::indexes::emit_new_index(program, ctx.schema, oid_reg, register, row)?;
+            crate::indexes::emit_new_index(program, ctx.schema, oid_reg, register, row, key)?;
             register
         }
         _ => {
@@ -3257,6 +3217,7 @@ fn emit_class_row_insert(
         name: new.name.to_string(),
         engine_name: new.engine_name.map(str::to_string),
         kind,
+        columns: new.columns.clone(),
     }
     .emit(program, oid_reg, engine_owner_reg, indexed_table_reg);
     Ok(Some(oid_reg))
@@ -3295,15 +3256,9 @@ fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
         RelationKind::Sequence => (0, b'n', 1, 1.0),
         RelationKind::View => (0, b'n', 0, -1.0),
     };
-    let (natts, checks, has_index) = match &new.kind {
-        NewRelationKind::Table {
-            natts,
-            checks,
-            has_index,
-        } => (*natts, *checks, *has_index),
-        // A sequence is read as the row `(last_value, log_cnt, is_called)`.
-        NewRelationKind::Sequence => (3, 0, false),
-        NewRelationKind::Index { row, .. } => (row.columns.len(), 0, false),
+    let (checks, has_index) = match &new.kind {
+        NewRelationKind::Table { checks, has_index } => (*checks, *has_index),
+        _ => (0, false),
     };
     // Every other column of a relation that a statement can create is 0:
     // it has no tablespace, no TOAST table, no triggers and
@@ -3327,7 +3282,10 @@ fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
         "relkind",
         ClassValue::Text(relkind_letter(kind).to_string()),
     );
-    set("relnatts", ClassValue::Int(natts as i64));
+    set(
+        "relnatts",
+        ClassValue::Int(AttrNumber::stored_or_zero(new.columns.last_number())),
+    );
     set("relchecks", ClassValue::Int(checks as i64));
     // FIXME(pg-rewrite): A view has an INSTEAD SELECT _RETURN rule in
     // PostgreSQL. A stored rule catalog should supply relhasrules.
@@ -3364,7 +3322,7 @@ fn emit_class_row_delete(
     class: &RelationClass,
     dropped: ClassDropped,
 ) -> turso_core::Result<()> {
-    emit_column_acls_row(program, schema, class, &ColumnAcls::default())?;
+    attributes::emit_delete_attributes(program, schema, class.oid, &class.columns)?;
     let row = emit_find_class_row(program, writer, class);
     writer.delete(program, &row);
     dropped.emit(program);
@@ -3381,7 +3339,7 @@ fn emit_class_row_update(
 ) {
     let row = emit_find_class_row(program, writer, class);
     let changed: Vec<usize> = changes.iter().map(|(column, _)| *column).collect();
-    writer.update(program, &row, &changed, Duplicates::Refuse, |program| {
+    writer.update(program, &row, &changed, |program| {
         for (column, value) in changes {
             emit_class_value(program, value, row.column(column));
         }
@@ -3410,7 +3368,7 @@ fn emit_find_class_row(
 }
 
 /// Sets the owner of the class row of `class` to `owner`, its access
-/// control list to `acl`, and the lists of its columns to `column_acls`.
+/// control list to `acl`, and its columns, whose lists differ, to `columns`.
 fn emit_class_row_set_owner(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -3418,7 +3376,7 @@ fn emit_class_row_set_owner(
     class: &RelationClass,
     owner: RoleId,
     acl: Option<&Acl>,
-    column_acls: &ColumnAcls,
+    columns: Attributes,
 ) -> turso_core::Result<()> {
     let owner_reg = program.alloc_register();
     program.emit_insn(Insn::Integer {
@@ -3434,16 +3392,16 @@ fn emit_class_row_set_owner(
             (COLUMN_RELACL, displayed_acl(schema, acl)),
         ],
     );
-    emit_column_acls_row(program, schema, class, column_acls)?;
+    emit_column_acl_rows(program, schema, class, &columns)?;
     let acl_reg = emit_acl(program, acl);
-    let column_acls_reg = emit_column_acls(program, column_acls);
-    OwnerSet { oid: class.oid }.emit(program, owner_reg, acl_reg, column_acls_reg);
+    let oid = class.oid;
+    OwnerSet { oid, columns }.emit(program, owner_reg, acl_reg);
     Ok(())
 }
 
 /// Sets the access control list of the class row of `class`, the relation
-/// that the schema calls `name` in `namespace`, to `acl`, and the lists of
-/// its columns to `column_acls`.
+/// that the schema calls `name` in `namespace`, to `acl`, and its columns,
+/// whose lists differ, to `columns`.
 fn emit_class_row_set_acls(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -3451,7 +3409,7 @@ fn emit_class_row_set_acls(
     class: &RelationClass,
     (namespace, name): (NamespaceId, &str),
     acl: Option<&Acl>,
-    column_acls: &ColumnAcls,
+    columns: Attributes,
 ) -> turso_core::Result<()> {
     if acl != class.relacl.as_ref() {
         emit_class_row_update(
@@ -3461,14 +3419,14 @@ fn emit_class_row_set_acls(
             vec![(COLUMN_RELACL, displayed_acl(schema, acl))],
         );
     }
-    emit_column_acls_row(program, schema, class, column_acls)?;
+    emit_column_acl_rows(program, schema, class, &columns)?;
     let acl_reg = emit_acl(program, acl);
-    let column_acls_reg = emit_column_acls(program, column_acls);
     AclsSet {
         namespace,
         name: name.to_string(),
+        columns,
     }
-    .emit(program, acl_reg, column_acls_reg);
+    .emit(program, acl_reg);
     Ok(())
 }
 
@@ -3478,58 +3436,37 @@ fn emit_class_row_set_acls(
 /// dropped, so a name always names the same role. NULL for no list.
 fn displayed_acl(schema: &Schema, acl: Option<&Acl>) -> ClassValue {
     acl.map_or(ClassValue::Null, |acl| {
-        ClassValue::Text(acl.display_text(&|oid| {
-            crate::catalog::role_name_by_oid(schema_roles(schema), oid)
-                .unwrap_or_else(|| oid.to_string())
-        }))
+        ClassValue::Text(acl_text_with_names(schema, acl))
     })
 }
 
-/// Writes the row of [`COLUMN_ACLS_TABLE_NAME`] of `class` for the lists
-/// `column_acls`: a relation whose columns have no list has no row. Writes
-/// nothing when the relation has these lists already.
-fn emit_column_acls_row(
+fn acl_text_with_names(schema: &Schema, acl: &Acl) -> String {
+    acl.display_text(&|oid| {
+        crate::catalog::role_name_by_oid(schema_roles(schema), oid)
+            .unwrap_or_else(|| oid.to_string())
+    })
+}
+
+/// Writes `attacl` of each column of `class` whose list in `columns` is not
+/// the one that it has.
+fn emit_column_acl_rows(
     program: &mut ProgramBuilder,
     schema: &Schema,
     class: &RelationClass,
-    column_acls: &ColumnAcls,
+    columns: &Attributes,
 ) -> turso_core::Result<()> {
-    if *column_acls == class.attacls {
-        return Ok(());
-    }
-    let writer = CatalogWriter::open_table(program, schema, COLUMN_ACLS_TABLE_NAME, 0)?
-        .ok_or_else(|| {
-            sqlstate_error(
-                ERRCODE_READ_ONLY_SQL_TRANSACTION,
-                format!("the database has no {COLUMN_ACLS_TABLE_NAME} table"),
-                None,
-            )
-        })?;
-    let oid_reg = program.alloc_register();
-    program.emit_int(class.oid, oid_reg);
-    if !class.attacls.is_empty() {
-        let row = writer.seek_row(
+    for (old, new) in class.columns.columns().iter().zip(columns.columns()) {
+        if old.acl == new.acl {
+            continue;
+        }
+        let text = new.acl.as_ref().map(|acl| acl_text_with_names(schema, acl));
+        attributes::emit_set_attribute_acl(
             program,
-            oid_reg,
-            format!(
-                "{COLUMN_ACLS_TABLE_NAME} has no row for the relation \"{}\"",
-                class.relname
-            ),
-        );
-        writer.delete(program, &row);
-    }
-    if !column_acls.is_empty() {
-        let row = writer.alloc_row(program);
-        program.emit_insn(Insn::Copy {
-            src_reg: oid_reg,
-            dst_reg: row.rowid,
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::String8 {
-            value: column_acls.stored_text(),
-            dest: row.column(COLUMN_ACLS_COLUMN),
-        });
-        writer.insert(program, &row);
+            schema,
+            class.oid,
+            new.number,
+            text.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -3541,6 +3478,7 @@ struct ClassCreated {
     name: String,
     engine_name: Option<String>,
     kind: RelationKind,
+    columns: Attributes,
 }
 
 impl ClassCreated {
@@ -3567,12 +3505,12 @@ impl ClassCreated {
             relname: self.name.clone(),
             engine_name: self.engine_name.clone(),
             relindrelid: read_back_integer(indexed_table)?,
+            columns: self.columns.clone(),
             relnamespace: self.namespace,
             relkind: self.kind,
             relowner: read_back_role(owner)?,
             relownedby: None,
             relacl: None,
-            attacls: ColumnAcls::default(),
             relrowsecurity: false,
             relpolicies: TablePolicies::default(),
         });
@@ -3684,29 +3622,17 @@ impl OwnerColumnSet {
     }
 }
 
-/// The sequences that a column of the table with the oid `table_oid` after
-/// the column with the number `column_number` owns, whose rows in
-/// `pg_depend` the statement set to the number that the column has now.
+/// The columns of the table with the oid `oid` after the statement.
 #[derive(Debug)]
-struct OwnerColumnsRenumbered {
-    table_oid: i64,
-    column_number: i64,
+struct ColumnsSet {
+    oid: i64,
+    columns: Attributes,
 }
 
-impl OwnerColumnsRenumbered {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
+impl ColumnsSet {
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
-        for owner in classes
-            .by_oid
-            .values_mut()
-            .filter_map(|class| class.relownedby.as_mut())
-        {
-            if owner.table_oid == self.table_oid && owner.column_number > self.column_number {
-                owner.column_number -= 1;
-            }
+        if let Some(class) = classes.by_oid.get_mut(&self.oid) {
+            class.columns = self.columns.clone();
         }
         Ok(())
     }
@@ -3717,31 +3643,25 @@ impl OwnerColumnsRenumbered {
 #[derive(Debug)]
 struct OwnerSet {
     oid: i64,
+    columns: Attributes,
 }
 
 impl OwnerSet {
-    /// `owner_reg` holds the new `relowner`, `acl_reg` the new `relacl` and
-    /// `column_acls_reg` the new lists of the columns.
-    fn emit(
-        self,
-        program: &mut ProgramBuilder,
-        owner_reg: usize,
-        acl_reg: usize,
-        column_acls_reg: usize,
-    ) {
-        emit_catalog_apply(program, self, vec![owner_reg, acl_reg, column_acls_reg]);
+    /// `owner_reg` holds the new `relowner` and `acl_reg` the new `relacl`.
+    fn emit(self, program: &mut ProgramBuilder, owner_reg: usize, acl_reg: usize) {
+        emit_catalog_apply(program, self, vec![owner_reg, acl_reg]);
     }
 
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
-        let [owner, acl, column_acls] = values else {
+        let [owner, acl] = values else {
             return Err(LimboError::InternalError(
-                "an owner change carries the new owner and the lists it leaves".to_string(),
+                "an owner change carries the new owner and the list it leaves".to_string(),
             ));
         };
         if let Some(class) = classes.by_oid.get_mut(&self.oid) {
             class.relowner = read_back_role(owner)?;
             class.relacl = read_back_acl(acl)?;
-            class.attacls = read_back_column_acls(column_acls)?;
+            class.columns = self.columns.clone();
         }
         Ok(())
     }
@@ -3752,24 +3672,24 @@ impl OwnerSet {
 struct AclsSet {
     namespace: NamespaceId,
     name: String,
+    columns: Attributes,
 }
 
 impl AclsSet {
-    /// `acl_reg` holds the new `relacl`, and `column_acls_reg` the new
-    /// lists of the columns.
-    fn emit(self, program: &mut ProgramBuilder, acl_reg: usize, column_acls_reg: usize) {
-        emit_catalog_apply(program, self, vec![acl_reg, column_acls_reg]);
+    /// `acl_reg` holds the new `relacl`.
+    fn emit(self, program: &mut ProgramBuilder, acl_reg: usize) {
+        emit_catalog_apply(program, self, vec![acl_reg]);
     }
 
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
-        let [acl, column_acls] = values else {
+        let [acl] = values else {
             return Err(LimboError::InternalError(
-                "a grant carries the lists it leaves".to_string(),
+                "a grant carries the list it leaves".to_string(),
             ));
         };
         if let Some(class) = classes.get_mut_by_name(self.namespace, &self.name) {
             class.relacl = read_back_acl(acl)?;
-            class.attacls = read_back_column_acls(column_acls)?;
+            class.columns = self.columns.clone();
         }
         Ok(())
     }
@@ -3874,7 +3794,7 @@ apply_to_class_catalog!(
     ClassRenamed,
     ClassEngineNameChanged,
     OwnerColumnSet,
-    OwnerColumnsRenumbered,
+    ColumnsSet,
     OwnerSet,
     AclsSet,
     RowSecuritySet,
@@ -3918,23 +3838,6 @@ fn read_back_acl(value: &Value) -> turso_core::Result<Option<Acl>> {
     }
 }
 
-/// The access control lists of the columns of a relation, or NULL for
-/// none, that the emitted instruction read back from a register.
-fn read_back_column_acls(value: &Value) -> turso_core::Result<ColumnAcls> {
-    match value {
-        Value::Null => Ok(ColumnAcls::default()),
-        Value::Text(text) => ColumnAcls::parse(text.as_str()).ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "the relation change read back invalid column access control lists {text:?}"
-            ))
-        }),
-        other => Err(LimboError::InternalError(format!(
-            "the relation change read back {other:?} where column access control lists were \
-             written"
-        ))),
-    }
-}
-
 /// Puts `acl` in the form with role oids, or NULL for none, in a new
 /// register. The change of the schema state reads it back.
 fn emit_acl(program: &mut ProgramBuilder, acl: Option<&Acl>) -> usize {
@@ -3949,20 +3852,6 @@ fn emit_acl(program: &mut ProgramBuilder, acl: Option<&Acl>) -> usize {
             acl_reg
         }
     }
-}
-
-/// Puts `column_acls` in their stored form, or NULL when no column has a
-/// list, in a new register. The change of the schema state reads it back.
-fn emit_column_acls(program: &mut ProgramBuilder, column_acls: &ColumnAcls) -> usize {
-    if column_acls.is_empty() {
-        let acls_reg = program.alloc_register();
-        program.emit_insn(Insn::Null {
-            dest: acls_reg,
-            dest_end: None,
-        });
-        return acls_reg;
-    }
-    program.emit_string8_new_reg(column_acls.stored_text())
 }
 
 #[cfg(test)]
@@ -3994,6 +3883,7 @@ mod tests {
             name: "t".to_string(),
             engine_name: Some("t".to_string()),
             kind: RelationKind::Table,
+            columns: Attributes::default(),
         };
         let mut classes = ClassCatalog::default();
 
@@ -4055,7 +3945,7 @@ mod tests {
         };
         let owner = |column_number| SequenceOwner {
             table_oid: TABLE_OID,
-            column_number,
+            column_number: AttrNumber::from_stored(column_number).unwrap(),
             kind: DependencyKind::Auto,
         };
         let owner_of_sequence = |classes: &ClassCatalog| {
@@ -4073,62 +3963,50 @@ mod tests {
             .collect();
         assert_eq!(owned, ["s"]);
 
-        // The table loses a column after the owner, the owner itself, and
-        // a column before the owner. Only the last one moves the owner.
-        for (dropped, expected) in [(4, 3), (3, 3), (1, 2)] {
-            OwnerColumnsRenumbered {
-                table_oid: TABLE_OID,
-                column_number: dropped,
-            }
-            .apply_to(&mut classes, &[])
-            .unwrap();
-            assert_eq!(owner_of_sequence(&classes), Some(owner(expected)));
-        }
-
         owned_by(None).apply_to(&mut classes, &[]).unwrap();
         assert_eq!(owner_of_sequence(&classes), None);
         assert_eq!(classes.owned_by(TABLE_OID).count(), 0);
     }
 
+    /// The column `a`, which everyone may read.
+    fn readable_column(owner: i64) -> Attributes {
+        let value_type = ast::ValueType {
+            ty: ast::DialectType::plain(ast::TypeId(crate::functions::lsyscache::INT8OID)),
+            collation: ast::CollationId::NONE,
+        };
+        let column = Attribute::of_type(AttrNumber::FIRST, "a".to_string(), value_type);
+        let mut columns = Attributes::of_new_relation(vec![column]);
+        columns.change_acls(|_, acl| acl.grant(PUBLIC_OID, Privileges::SELECT, owner));
+        columns
+    }
+
     #[test]
     fn owner_set_reads_back_the_owner_and_the_access_control_list() {
         let mut classes = table_and_sequence();
-        let acl = Acl::default_for(RelationKind::Table, role_oid(RoleId::from_stored(BOB)));
-        let owner_set = OwnerSet { oid: TABLE_OID };
-
-        let mut column_acls = ColumnAcls::default();
-        column_acls.grant(
-            "a",
-            PUBLIC_OID,
-            Privileges::SELECT,
-            role_oid(RoleId::from_stored(BOB)),
-        );
+        let owner = role_oid(RoleId::from_stored(BOB));
+        let acl = Acl::default_for(RelationKind::Table, owner);
+        let owner_set = OwnerSet {
+            oid: TABLE_OID,
+            columns: readable_column(owner),
+        };
 
         owner_set
             .apply_to(
                 &mut classes,
-                &[
-                    Value::from_i64(BOB),
-                    Value::build_text(acl.stored_text()),
-                    Value::build_text(column_acls.stored_text()),
-                ],
+                &[Value::from_i64(BOB), Value::build_text(acl.stored_text())],
             )
             .unwrap();
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert_eq!(table.relowner, RoleId::from_stored(BOB));
         assert_eq!(table.relacl.as_ref(), Some(&acl));
-        assert_eq!(table.attacls, column_acls);
+        assert_eq!(table.columns, readable_column(owner));
 
         owner_set
-            .apply_to(
-                &mut classes,
-                &[Value::from_i64(ALICE), Value::Null, Value::Null],
-            )
+            .apply_to(&mut classes, &[Value::from_i64(ALICE), Value::Null])
             .unwrap();
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert_eq!(table.relowner, RoleId::from_stored(ALICE));
         assert_eq!(table.relacl, None);
-        assert!(table.attacls.is_empty());
 
         let only_owner = owner_set.apply_to(&mut classes, &[Value::from_i64(BOB)]);
         assert!(matches!(only_owner, Err(LimboError::InternalError(_))));
@@ -4139,34 +4017,24 @@ mod tests {
         let mut classes = table_and_sequence();
         let owner = role_oid(RoleId::from_stored(ALICE));
         let acl = Acl::default_for(RelationKind::Table, owner);
-        let mut column_acls = ColumnAcls::default();
-        column_acls.grant("a", PUBLIC_OID, Privileges::SELECT, owner);
         let acl_set = AclsSet {
             namespace: NamespaceId::ROOT,
             name: "t".to_string(),
+            columns: readable_column(owner),
         };
 
         acl_set
-            .apply_to(
-                &mut classes,
-                &[
-                    Value::build_text(acl.stored_text()),
-                    Value::build_text(column_acls.stored_text()),
-                ],
-            )
+            .apply_to(&mut classes, &[Value::build_text(acl.stored_text())])
             .unwrap();
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert_eq!(table.relacl.as_ref(), Some(&acl));
-        assert_eq!(table.attacls, column_acls);
+        assert_eq!(table.columns, readable_column(owner));
 
-        acl_set
-            .apply_to(&mut classes, &[Value::Null, Value::Null])
-            .unwrap();
+        acl_set.apply_to(&mut classes, &[Value::Null]).unwrap();
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert_eq!(table.relacl, None);
-        assert!(table.attacls.is_empty());
 
-        let not_a_list = acl_set.apply_to(&mut classes, &[Value::from_i64(1), Value::Null]);
+        let not_a_list = acl_set.apply_to(&mut classes, &[Value::from_i64(1)]);
         assert!(matches!(not_a_list, Err(LimboError::InternalError(_))));
     }
 
@@ -4250,8 +4118,9 @@ mod tests {
         AclsSet {
             namespace: NamespaceId::ROOT,
             name: "missing".to_string(),
+            columns: Attributes::default(),
         }
-        .apply_to(&mut classes, &[Value::Null, Value::Null])
+        .apply_to(&mut classes, &[Value::Null])
         .unwrap();
 
         assert_eq!(classes.classes().count(), 2);
@@ -4269,6 +4138,7 @@ mod tests {
                 name: name.to_string(),
                 engine_name: Some(name.to_string()),
                 kind,
+                columns: Attributes::default(),
             }
             .apply_to(
                 &mut classes,

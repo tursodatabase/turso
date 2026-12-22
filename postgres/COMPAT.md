@@ -116,8 +116,14 @@ transaction, and schema loading rejects missing or orphaned user identities.
 `relnatts`, `relchecks` and `relhasindex` are stored: ADD COLUMN, DROP COLUMN
 and ADD CONSTRAINT update them, and `relhasindex` stays true after the last
 index of a table is dropped, as in PostgreSQL before a VACUUM. `relacl` is
-stored with role names, as `pg_namespace.nspacl` is. The privileges on columns
-are in a private table, because `pg_attribute` is not a stored catalog.
+stored with role names, as `pg_namespace.nspacl` is.
+`pg_attribute` is a stored table with one row for each column of each table,
+index and sequence. It also shows the rows of the built-in relations, which
+come from the running binary. `attacl` holds the privileges on a column. A
+column keeps its number: `ALTER TABLE ... DROP COLUMN` marks the row as
+dropped, as PostgreSQL does, and a new column gets a number that no column of
+the table had. A user table has no rows for its system columns, such as
+`ctid`, where PostgreSQL has six.
 Changes to built-in catalog definitions do not require file updates.
 Views report zero pages and an unknown row estimate (`reltuples = -1`). Stored
 relations report initial estimates; collected PostgreSQL planner statistics are
@@ -156,15 +162,13 @@ index, their sort order, their operator classes and their collations as in
 PostgreSQL. `indexprs` and `indpred` hold the expressions
 and the predicate in a form that only tursopg reads, and
 `pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
-them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
-`pg_attribute`, and `indkey` follows them.
+them.
 `pg_attrdef` is a stored table with one row for each column default and for
 each stored generated column. An identity column has no row, as in PostgreSQL.
 A default gets its oid when its column gets the default, and keeps it until
 the column or its table is dropped. `adbin` holds the default in a form that
 only tursopg reads, and `pg_get_expr(adbin, adrelid)` prints the default that
-the column has now. `ALTER TABLE ... DROP COLUMN` gives the later columns new
-numbers in `pg_attribute`, and `adnum` follows them.
+the column has now.
 `pg_policy` is a stored table with one row for each row-level security
 policy. `polqual` and `polwithcheck` hold the conditions in a form that only
 tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
@@ -176,9 +180,7 @@ FOREIGN KEY, CHECK and NOT NULL constraint of a table. A constraint gets its oid
 is made and keeps it. It also shows the rows of the constraints of
 PostgreSQL's system catalogs, which come from the running binary. `conkey` and
 `confkey` are arrays of column numbers, and `conindid` is the index that
-PostgreSQL chooses when it makes the constraint. `ALTER TABLE ... DROP COLUMN`
-gives the later columns new numbers in `pg_attribute`, and `conkey` and
-`confkey` follow them. `conbin` holds the expression of a CHECK in a form that
+PostgreSQL chooses when it makes the constraint. `conbin` holds the expression of a CHECK in a form that
 only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
 `conpfeqop`, `conppeqop` and `conffeqop` of a foreign key are NULL. The oids
 are in the order in which PostgreSQL makes the constraints of a table, but
@@ -228,9 +230,7 @@ sequence that a column owns depends on the column, with `deptype` `i` for the
 sequence of an identity column and `a` for the sequence of a serial column or
 of `ALTER SEQUENCE ... OWNED BY`. `pg_depend` also shows the rows of the
 objects of PostgreSQL itself, which come from the running binary.
-`refobjsubid` is the number of a column. `ALTER TABLE ... DROP COLUMN` gives
-the later columns new numbers in `pg_attribute`, and `refobjsubid` follows
-them. PostgreSQL has rows that tursopg does not have, such as the row of the
+`refobjsubid` is the number of a column. PostgreSQL has rows that tursopg does not have, such as the row of the
 row type of a table and the row of a sequence on its schema.
 `pg_depend` has the rows of each view's `_RETURN` rule: the rule is part of
 the view, and depends on each table and view that the view reads, as whole

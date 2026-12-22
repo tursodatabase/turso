@@ -42,11 +42,10 @@
 //! have no key, so a stored row has the next rowid of the table, and a
 //! statement finds the rows of an object with a scan.
 //!
-//! The number of a column is its position in the table. A statement that
-//! drops a column of a table deletes the rows that name the column, and
-//! writes the new `refobjsubid` of each row that names a later column.
+//! A statement that drops a column of a table deletes the rows that name
+//! the column. The other columns keep their numbers ([`AttrNumber`]).
 
-use turso_core::schema::{Column, Schema};
+use turso_core::schema::Schema;
 use turso_core::{
     ast, BranchOffset, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder,
     Result, Value, WalkControl,
@@ -64,8 +63,9 @@ use turso_core::schema::RelationKind;
 use turso_core::Connection;
 use turso_pg_catalog::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
 
+use crate::attributes::{AttrNumber, Attribute, Attributes};
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::catalog_writer::CatalogWriter;
 use crate::classes::RelationClass;
 use crate::error::dialect_error;
 use crate::functions::lsyscache::TypeLookup as _;
@@ -120,8 +120,8 @@ pub(crate) struct ObjectAddress {
     /// The oid of the catalog that lists the object.
     catalog_oid: i64,
     oid: Oid,
-    /// The number of a column of a table, 0 for the whole object.
-    column_number: i64,
+    /// The number of a column of a table, None for the whole object.
+    column_number: Option<AttrNumber>,
 }
 
 impl ObjectAddress {
@@ -129,7 +129,7 @@ impl ObjectAddress {
         Self {
             catalog_oid,
             oid,
-            column_number: 0,
+            column_number: None,
         }
     }
 
@@ -138,11 +138,10 @@ impl ObjectAddress {
         Self::whole(PG_CLASS_OID, oid)
     }
 
-    /// The column `column_number` of the table `table_oid`. The number 0
-    /// names the whole table.
-    pub(crate) fn column(table_oid: Oid, column_number: i64) -> Self {
+    /// The column `column_number` of the table `table_oid`.
+    pub(crate) fn column(table_oid: Oid, column_number: AttrNumber) -> Self {
         Self {
-            column_number,
+            column_number: Some(column_number),
             ..Self::relation(table_oid)
         }
     }
@@ -195,20 +194,21 @@ impl ObjectAddress {
 #[derive(Debug, Default)]
 pub(crate) struct ExpressionUses {
     objects: Vec<ObjectAddress>,
-    /// The numbers of the columns. The first column has 1.
-    columns: Vec<i64>,
+    /// The numbers of the columns.
+    columns: Vec<AttrNumber>,
 }
 
 impl ExpressionUses {
     /// The uses of `analyzed`, a stored expression that
     /// `analyze_new_expression` typed. A call of an SQL function is a use
     /// of the function and not of what its body uses.
-    pub(crate) fn of(mut analyzed: ast::Expr) -> Result<Self> {
+    /// `columns` has the columns of the table that the expression reads.
+    pub(crate) fn of(mut analyzed: ast::Expr, columns: &Attributes) -> Result<Self> {
         crate::ruleutils::keep_calls(&mut analyzed)?;
         let mut uses = Self::default();
         turso_core::walk_expr(&analyzed, &mut |node: &ast::Expr| {
             match node {
-                ast::Expr::Column { column, .. } => uses.add_column(*column as i64 + 1),
+                ast::Expr::Column { column, .. } => uses.add_column(columns.number(*column)),
                 ast::Expr::Typed(typed) => uses.add_typed(typed),
                 _ => {}
             }
@@ -272,7 +272,7 @@ impl ExpressionUses {
         }
     }
 
-    fn add_column(&mut self, number: i64) {
+    fn add_column(&mut self, number: AttrNumber) {
         if !self.columns.contains(&number) {
             self.columns.push(number);
         }
@@ -314,44 +314,41 @@ pub(crate) struct Dependency {
 
 /// The dependencies of `dependent` on each column of `columns` of the
 /// table `table_oid`: one for each number, or one on the whole table when
-/// there is no number. The number 0 also names the whole table.
+/// there is no number. An expression, which has no number, also depends on
+/// the whole table.
 pub(crate) fn column_dependencies(
     dependent: ObjectAddress,
     table_oid: Oid,
-    mut columns: Vec<i64>,
+    mut columns: Vec<Option<AttrNumber>>,
     kind: DependencyKind,
 ) -> impl Iterator<Item = Dependency> {
     if columns.is_empty() {
-        columns.push(0);
+        columns.push(None);
     }
     columns.sort_unstable();
     columns.dedup();
     columns.into_iter().map(move |column_number| Dependency {
         dependent,
-        referenced: ObjectAddress::column(table_oid, column_number),
+        referenced: ObjectAddress {
+            column_number,
+            ..ObjectAddress::relation(table_oid)
+        },
         kind,
     })
 }
 
 /// The dependencies of the columns `columns` of the table `table_oid` on
-/// their types. `first_number` is the number of the first column.
+/// their types.
 pub(crate) fn column_type_dependencies<'a>(
     table_oid: Oid,
-    first_number: i64,
-    columns: impl IntoIterator<Item = &'a Column>,
+    columns: impl IntoIterator<Item = &'a Attribute>,
 ) -> Vec<Dependency> {
     columns
         .into_iter()
-        .zip(first_number..)
-        .map(|(column, number)| {
-            let ty = column
-                .value_type()
-                .expect("the typer gives each column of a PostgreSQL table its type");
-            Dependency {
-                dependent: ObjectAddress::column(table_oid, number),
-                referenced: ObjectAddress::of_type(Oid::Value(i64::from(ty.ty.id.0))),
-                kind: DependencyKind::Normal,
-            }
+        .map(|column| Dependency {
+            dependent: ObjectAddress::column(table_oid, column.number),
+            referenced: ObjectAddress::of_type(Oid::Value(i64::from(column.value_type.ty.id.0))),
+            kind: DependencyKind::Normal,
         })
         .collect()
 }
@@ -360,8 +357,8 @@ pub(crate) fn column_type_dependencies<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SequenceOwner {
     pub(crate) table_oid: i64,
-    /// The number of the column in the table. The first column has 1.
-    pub(crate) column_number: i64,
+    /// The number of the column in the table.
+    pub(crate) column_number: AttrNumber,
     /// [`DependencyKind::Internal`] for the sequence of an identity column,
     /// [`DependencyKind::Auto`] for any other sequence.
     pub(crate) kind: DependencyKind,
@@ -403,7 +400,7 @@ pub(crate) fn relation_and_owner(row: &[Value]) -> Result<(i64, SequenceOwner)> 
         };
         let owner = SequenceOwner {
             table_oid: integer(table_oid).filter(|oid| *oid > 0)?,
-            column_number: integer(column_number).filter(|number| *number > 0)?,
+            column_number: AttrNumber::from_stored(integer(column_number)?)?,
             kind: kind_of(letter)?,
         };
         let relation_oid = integer(relation_oid).filter(|oid| *oid > 0)?;
@@ -418,8 +415,8 @@ pub(crate) struct Address {
     /// The oid of the catalog that lists the object.
     pub(crate) catalog_oid: i64,
     pub(crate) oid: i64,
-    /// The number of a column of a table, 0 for the whole object.
-    column_number: i64,
+    /// The number of a column of a table, None for the whole object.
+    column_number: Option<AttrNumber>,
 }
 
 impl Address {
@@ -427,7 +424,7 @@ impl Address {
         Self {
             catalog_oid,
             oid,
-            column_number: 0,
+            column_number: None,
         }
     }
 
@@ -436,7 +433,7 @@ impl Address {
     fn is_part_of(&self, object: &Address) -> bool {
         self.catalog_oid == object.catalog_oid
             && self.oid == object.oid
-            && (object.column_number == 0 || self.column_number == object.column_number)
+            && (object.column_number.is_none() || self.column_number == object.column_number)
     }
 }
 
@@ -496,12 +493,12 @@ impl DependCatalog {
                         dependent: Address {
                             catalog_oid: integer(classid)?,
                             oid: integer(objid)?,
-                            column_number: integer(objsubid)?,
+                            column_number: AttrNumber::from_stored_or_zero(integer(objsubid)?)?,
                         },
                         referenced: Address {
                             catalog_oid: integer(refclassid)?,
                             oid: integer(refobjid)?,
-                            column_number: integer(refobjsubid)?,
+                            column_number: AttrNumber::from_stored_or_zero(integer(refobjsubid)?)?,
                         },
                         kind,
                     })
@@ -648,11 +645,14 @@ pub(crate) fn object_description(
     let catalog = u32::try_from(object.catalog_oid).map_err(|_| missing())?;
     let oid = object.oid;
     match catalog {
-        PgClass::OID if object.column_number > 0 => {
+        PgClass::OID if object.column_number.is_some() => {
             let class = state.classes.get_by_oid(oid).ok_or_else(missing)?;
+            let name = object
+                .column_number
+                .and_then(|number| class.columns.name_of(number))
+                .ok_or_else(missing)?;
             Ok(format!(
-                "column {} of {}",
-                column_name(conn, class, object.column_number).ok_or_else(missing)?,
+                "column {name} of {}",
                 relation_description(conn, state, oid)?
             ))
         }
@@ -665,7 +665,10 @@ pub(crate) fn object_description(
                 .ok_or_else(missing)?;
             Ok(format!(
                 "default value for column {} of {}",
-                column_name(conn, class, default.column_number).ok_or_else(missing)?,
+                class
+                    .columns
+                    .name_of(default.column_number)
+                    .ok_or_else(missing)?,
                 relation_description(conn, state, default.table_oid)?
             ))
         }
@@ -796,11 +799,12 @@ pub(crate) fn refuse_drop_of_used_relation(
     };
     let mut target = Address::whole(i64::from(PgClass::OID), class.oid);
     if let DroppedRelation::Column { column, .. } = dropped {
-        let position = schema
-            .get_btree_table(namespace, relation)
-            .and_then(|table| Some(table.get_column(column)?.0))
-            .expect("a dropped column exists");
-        target.column_number = position as i64 + 1;
+        target.column_number = Some(
+            class
+                .columns
+                .number_of(column)
+                .expect("a dropped column exists"),
+        );
     }
     let mut dependents = state.depends.dependents(&[target]);
     if let Some(scope) = conn.removal_scope() {
@@ -852,15 +856,6 @@ fn typing_oid(oid: i64) -> Option<crate::typing::Oid> {
     crate::typing::Oid::try_from(oid).ok()
 }
 
-/// The name of column `column_number` of the table of `class`.
-fn column_name(conn: &Connection, class: &RelationClass, column_number: i64) -> Option<String> {
-    let table = conn
-        .current_schema()
-        .get_btree_table(class.relnamespace, class.engine_name.as_deref()?)?;
-    let position = usize::try_from(column_number.checked_sub(1)?).ok()?;
-    Some(table.columns().get(position)?.name.clone())
-}
-
 /// `getRelationDescription`: kind and name, qualified when the search path
 /// does not find it.
 pub(crate) fn relation_description(
@@ -910,7 +905,10 @@ enum DependsChange {
     /// catalog `catalog_oid` depend on.
     DependentsDeleted { catalog_oid: i64, oids: Vec<i64> },
     /// The statement dropped column `column_number` of table `table_oid`.
-    ColumnDropped { table_oid: i64, column_number: i64 },
+    ColumnDropped {
+        table_oid: i64,
+        column_number: AttrNumber,
+    },
 }
 
 impl CatalogApply for DependsChange {
@@ -962,21 +960,11 @@ impl CatalogApply for DependsChange {
                     let column = Address {
                         catalog_oid: PG_CLASS_OID,
                         oid: *table_oid,
-                        column_number: *column_number,
+                        column_number: Some(*column_number),
                     };
                     catalog
                         .rows
                         .retain(|row| row.dependent != column && row.referenced != column);
-                    for row in &mut catalog.rows {
-                        for address in [&mut row.dependent, &mut row.referenced] {
-                            if address.catalog_oid == PG_CLASS_OID
-                                && address.oid == *table_oid
-                                && address.column_number > *column_number
-                            {
-                                address.column_number -= 1;
-                            }
-                        }
-                    }
                 }
             }
             Ok(())
@@ -1029,9 +1017,15 @@ pub(crate) fn emit_dependencies(
         } = dependency;
         let integers = [
             (CLASSID_COLUMN, dependent.catalog_oid),
-            (OBJSUBID_COLUMN, dependent.column_number),
+            (
+                OBJSUBID_COLUMN,
+                AttrNumber::stored_or_zero(dependent.column_number),
+            ),
             (REFCLASSID_COLUMN, referenced.catalog_oid),
-            (REFOBJSUBID_COLUMN, referenced.column_number),
+            (
+                REFOBJSUBID_COLUMN,
+                AttrNumber::stored_or_zero(referenced.column_number),
+            ),
         ];
         for (column, value) in integers {
             program.emit_int(value, row.column(column));
@@ -1121,23 +1115,20 @@ pub(crate) fn emit_delete_dependencies_of(
     Ok(())
 }
 
-/// Emits the changes of the rows that name a column of the table with the
-/// oid `table_oid`, after the statement drops the column with the number
-/// `column_number`. The rows that name the dropped column go away: the
-/// statement drops the column, and the objects that depend on it. Each row
-/// that names a later column gets the number that the column has now. A row
-/// names a column as the object that depends, or as the object that it
-/// depends on.
+/// Emits the deletion of the rows that name the column `column_number` of the
+/// table with the oid `table_oid`, which the statement drops with the objects
+/// that depend on it. A row names a column as the object that depends, or as
+/// the object that it depends on.
 pub(crate) fn emit_dropped_column(
     program: &mut ProgramBuilder,
     schema: &Schema,
     table_oid: i64,
-    column_number: i64,
+    column_number: AttrNumber,
 ) -> Result<()> {
     let writer = CatalogWriter::open_existing(program, schema, catalog::<PgDepend>())?;
     let class_reg = emit_int_new_reg(program, PG_CLASS_OID);
     let table_reg = emit_int_new_reg(program, table_oid);
-    let number_reg = emit_int_new_reg(program, column_number);
+    let number_reg = emit_int_new_reg(program, column_number.stored());
     let sides = [
         (CLASSID_COLUMN, OBJID_COLUMN, OBJSUBID_COLUMN),
         (REFCLASSID_COLUMN, REFOBJID_COLUMN, REFOBJSUBID_COLUMN),
@@ -1146,39 +1137,8 @@ pub(crate) fn emit_dropped_column(
         writer.for_each_row(program, |program, row, next| {
             emit_skip_row_unless_equal(program, row.column(class_column), class_reg, next);
             emit_skip_row_unless_equal(program, row.column(oid_column), table_reg, next);
-            let number_of_row_reg = row.column(number_column);
-            program.emit_insn(Insn::Lt {
-                lhs: number_of_row_reg,
-                rhs: number_reg,
-                target_pc: next,
-                flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            let later_column = program.allocate_label();
-            program.emit_insn(Insn::Gt {
-                lhs: number_of_row_reg,
-                rhs: number_reg,
-                target_pc: later_column,
-                flags: CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
+            emit_skip_row_unless_equal(program, row.column(number_column), number_reg, next);
             writer.delete(program, row);
-            program.emit_insn(Insn::Goto { target_pc: next });
-
-            program.preassign_label_to_next_insn(later_column);
-            // No index of pg_depend is unique.
-            writer.update(
-                program,
-                row,
-                &[number_column],
-                Duplicates::Allow,
-                |program| {
-                    program.emit_insn(Insn::AddImm {
-                        register: number_of_row_reg,
-                        value: -1,
-                    });
-                },
-            );
         });
     }
     emit_catalog_apply(
@@ -1233,14 +1193,14 @@ mod tests {
         let auto = row([16385, 0, 16384, 2], "a");
         let owner = SequenceOwner {
             table_oid: 16384,
-            column_number: 2,
+            column_number: AttrNumber::from_stored(2).unwrap(),
             kind: DependencyKind::Auto,
         };
         assert_eq!(relation_and_owner(&auto).unwrap(), (16385, owner));
         let internal = row([16385, 0, 16384, 1], "i");
         let (_, owner) = relation_and_owner(&internal).unwrap();
         assert_eq!(owner.kind, DependencyKind::Internal);
-        assert_eq!(owner.column_number, 1);
+        assert_eq!(owner.column_number.stored(), 1);
     }
 
     #[test]
@@ -1272,8 +1232,12 @@ mod tests {
         let index = ObjectAddress::relation(Oid::Value(16390));
         let table = Oid::Value(16384);
         let numbers = |columns: Vec<i64>| -> Vec<i64> {
+            let columns = columns
+                .into_iter()
+                .map(|number| AttrNumber::from_stored_or_zero(number).unwrap())
+                .collect();
             column_dependencies(index, table, columns, DependencyKind::Auto)
-                .map(|dependency| dependency.referenced.column_number)
+                .map(|dependency| AttrNumber::stored_or_zero(dependency.referenced.column_number))
                 .collect()
         };
         assert_eq!(numbers(vec![3, 1, 3]), [1, 3]);

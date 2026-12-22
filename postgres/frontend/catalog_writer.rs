@@ -62,16 +62,6 @@ impl RowRegs {
     }
 }
 
-/// What a write does when a unique index already has the key of the row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Duplicates {
-    /// The statement fails, as in PostgreSQL.
-    Refuse,
-    /// The key is added without a check. For a statement that gives the row
-    /// with the same key another key, or deletes it, before it ends.
-    Allow,
-}
-
 impl CatalogWriter {
     /// Opens the stored table of `catalog` in the main database and its
     /// indexes for writing. None when the database has no such table, which
@@ -213,7 +203,7 @@ impl CatalogWriter {
     pub(crate) fn insert(&self, program: &mut ProgramBuilder, row: &RowRegs) {
         self.refuse_builtin_object(program, row);
         for index in &self.indexes {
-            self.insert_key(program, index, row, Duplicates::Refuse);
+            self.insert_key(program, index, row);
         }
         // The caller can take the rowid from a place that does not move the
         // table cursor, such as the oid counter, so the insert seeks.
@@ -229,7 +219,7 @@ impl CatalogWriter {
     /// statement. Fails when a unique index already has its key.
     pub(crate) fn insert_replacing_builtin(&self, program: &mut ProgramBuilder, row: &RowRegs) {
         for index in &self.indexes {
-            self.insert_key(program, index, row, Duplicates::Refuse);
+            self.insert_key(program, index, row);
         }
         self.write_row(
             program,
@@ -343,7 +333,6 @@ impl CatalogWriter {
         program: &mut ProgramBuilder,
         row: &RowRegs,
         changed: &[usize],
-        duplicates: Duplicates,
         change: impl FnOnce(&mut ProgramBuilder),
     ) {
         assert!(
@@ -372,7 +361,7 @@ impl CatalogWriter {
             self.refuse_builtin_object(program, row);
         }
         for index in changed_indexes() {
-            self.insert_key(program, index, row, duplicates);
+            self.insert_key(program, index, row);
         }
         // A PostgreSQL database is in MVCC mode, where an update is a delete
         // and an insert: the delete ends the old version of the row.
@@ -466,16 +455,10 @@ impl CatalogWriter {
         key_reg
     }
 
-    fn insert_key(
-        &self,
-        program: &mut ProgramBuilder,
-        index: &IndexCursor,
-        row: &RowRegs,
-        duplicates: Duplicates,
-    ) {
+    fn insert_key(&self, program: &mut ProgramBuilder, index: &IndexCursor, row: &RowRegs) {
         let key_reg = self.key(program, index, row);
         let key_len = index.columns.len() + 1;
-        if index.unique && duplicates == Duplicates::Refuse {
+        if index.unique {
             let no_conflict = program.allocate_label();
             program.emit_insn(Insn::NoConflict {
                 cursor_id: index.cursor,

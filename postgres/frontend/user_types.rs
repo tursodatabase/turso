@@ -31,6 +31,7 @@ use turso_pg_catalog::{
 };
 use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
 
+use crate::attributes::Attributes;
 use crate::catalog_columns::PrintedRow;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, RowRegs};
@@ -815,18 +816,12 @@ fn new_type_array_name(
     let moved = make_array_type_name(state, typnamespace, type_name, None);
     let types = open_writer::<PgType>(program, schema)?;
     let row = emit_seek(program, &types, stored.oid);
-    types.update(
-        program,
-        &row,
-        &[TYPNAME_COLUMN],
-        crate::catalog_writer::Duplicates::Refuse,
-        |program| {
-            program.emit_insn(Insn::String8 {
-                value: moved.clone(),
-                dest: row.column(TYPNAME_COLUMN),
-            })
-        },
-    );
+    types.update(program, &row, &[TYPNAME_COLUMN], |program| {
+        program.emit_insn(Insn::String8 {
+            value: moved.clone(),
+            dest: row.column(TYPNAME_COLUMN),
+        })
+    });
     emit_catalog_apply(
         program,
         TypeRenamed {
@@ -1009,18 +1004,12 @@ pub(crate) fn emit_rename_row_type(
     let types = open_writer::<PgType>(program, schema)?;
     for (oid, name) in renames {
         let row = emit_seek(program, &types, oid);
-        types.update(
-            program,
-            &row,
-            &[TYPNAME_COLUMN],
-            crate::catalog_writer::Duplicates::Refuse,
-            |program| {
-                program.emit_insn(Insn::String8 {
-                    value: name.to_string(),
-                    dest: row.column(TYPNAME_COLUMN),
-                })
-            },
-        );
+        types.update(program, &row, &[TYPNAME_COLUMN], |program| {
+            program.emit_insn(Insn::String8 {
+                value: name.to_string(),
+                dest: row.column(TYPNAME_COLUMN),
+            })
+        });
     }
     emit_catalog_apply(
         program,
@@ -1049,15 +1038,9 @@ pub(crate) fn emit_row_type_owner(
     let types = open_writer::<PgType>(program, schema)?;
     for oid in [stored.oid, stored.typarray] {
         let row = emit_seek(program, &types, oid);
-        types.update(
-            program,
-            &row,
-            &[TYPOWNER_COLUMN],
-            crate::catalog_writer::Duplicates::Refuse,
-            |program| {
-                program.emit_int(crate::catalog::role_oid(owner), row.column(TYPOWNER_COLUMN))
-            },
-        );
+        types.update(program, &row, &[TYPOWNER_COLUMN], |program| {
+            program.emit_int(crate::catalog::role_oid(owner), row.column(TYPOWNER_COLUMN))
+        });
     }
     emit_catalog_apply(
         program,
@@ -1428,6 +1411,8 @@ fn emit_create_domain(
                         turso_core::AnalyzedExpression::DomainCheck,
                         &expr,
                     )?,
+                    // A domain CHECK reads no column.
+                    &Attributes::default(),
                 )?);
                 ctx.check_domain_constraint(expr)?;
                 Some(condition)
@@ -1891,18 +1876,12 @@ fn emit_rename_enum_value(
     refuse_stored_expressions_with_label(ctx.schema, state, old)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     let row = emit_seek(program, &enums, renamed.oid);
-    enums.update(
-        program,
-        &row,
-        &[ENUMLABEL_COLUMN],
-        crate::catalog_writer::Duplicates::Refuse,
-        |program| {
-            program.emit_insn(Insn::String8 {
-                value: new.to_string(),
-                dest: row.column(ENUMLABEL_COLUMN),
-            })
-        },
-    );
+    enums.update(program, &row, &[ENUMLABEL_COLUMN], |program| {
+        program.emit_insn(Insn::String8 {
+            value: new.to_string(),
+            dest: row.column(ENUMLABEL_COLUMN),
+        })
+    });
     emit_catalog_apply(
         program,
         EnumLabelRenamed {

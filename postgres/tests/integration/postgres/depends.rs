@@ -200,7 +200,7 @@ fn a_dropped_column_takes_the_rows_that_name_it(db: TempDatabase) {
     create_objects(&pg);
 
     // The engine refuses to drop a column of an index. The columns after
-    // the dropped one get new numbers, and each row still names the same
+    // the dropped one keep their numbers, and each row still names the same
     // column.
     pg.execute("DROP INDEX child_note").unwrap();
     pg.execute("ALTER TABLE child DROP COLUMN note").unwrap();
@@ -269,4 +269,47 @@ fn a_rollback_takes_the_rows_of_its_statements(db: TempDatabase) {
     pg.execute("DROP TABLE child").unwrap();
     pg.execute("ROLLBACK").unwrap();
     assert_eq!(dependencies(&pg), OBJECT_DEPENDENCIES);
+}
+
+/// The DETAIL of the error of `sql`, which PostgreSQL 18.7 gives too.
+fn refusal(pg: &PgConnection, sql: &str) -> String {
+    let error = pg.execute(sql).unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01", "{sql}");
+    error
+        .detail
+        .clone()
+        .expect("the error names the dependents")
+}
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_names_the_column_after_another_column_is_dropped(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad')",
+        "CREATE SEQUENCE s",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        // The type is used by a column in the middle and by a last column.
+        "CREATE TABLE middle (a int, m mood, c int)",
+        "CREATE TABLE last (a int, b int, m mood)",
+        "CREATE TABLE d (a int, b int DEFAULT f(), c int DEFAULT nextval('s'))",
+        "ALTER TABLE middle DROP COLUMN a",
+        "ALTER TABLE last DROP COLUMN a",
+        "ALTER TABLE d DROP COLUMN a",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "DROP TYPE mood"),
+        "column m of table middle depends on type mood\n\
+         column m of table last depends on type mood"
+    );
+    assert_eq!(
+        refusal(&pg, "DROP FUNCTION f()"),
+        "default value for column b of table d depends on function f()"
+    );
+    assert_eq!(
+        refusal(&pg, "DROP SEQUENCE s"),
+        "default value for column c of table d depends on sequence s"
+    );
 }
