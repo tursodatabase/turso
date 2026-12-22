@@ -29,7 +29,7 @@ use crate::functions::error::{
     ERRCODE_SUBSTRING_ERROR,
 };
 use crate::functions::pqformat::Message;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     bit_in,
@@ -75,8 +75,6 @@ pub(super) const PORTS: &[Port] = ports![
     bitsetbit,
     bitgetbit,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `VARBITMAXLEN`: the largest count of bits of a bit string. It makes the
 /// count of bits plus 7 fit in an `int`.

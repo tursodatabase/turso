@@ -4428,48 +4428,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "phf"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
-dependencies = [
- "phf_macros",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_generator"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
-dependencies = [
- "phf_shared",
- "rand 0.8.6",
-]
-
-[[package]]
-name = "phf_macros"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f84ac04429c13a7ff43785d75ad27569f2951ce0ffd30a3321230db2fc727216"
-dependencies = [
- "phf_generator",
- "phf_shared",
- "proc-macro2",
- "quote",
- "syn 2.0.100",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
-dependencies = [
- "siphasher",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7459,6 +7417,7 @@ dependencies = [
  "hex",
  "parking_lot",
  "pg_query",
+ "postgres-types",
  "rustc-hash 2.1.1",
  "ryu",
  "serde",
@@ -7466,6 +7425,7 @@ dependencies = [
  "strum",
  "tempfile",
  "tracing",
+ "turso_ast",
  "turso_core",
  "turso_ext",
  "turso_macros",
@@ -7473,7 +7433,6 @@ dependencies = [
  "turso_pg_catalog",
  "turso_pg_client",
  "turso_pg_parser",
- "turso_pg_typing",
  "turso_pg_tz",
  "turso_sqlite",
 ]
@@ -7527,7 +7486,7 @@ version = "0.9.0-pre.10"
 dependencies = [
  "criterion",
  "pg_query",
- "phf",
+ "serde_json",
  "thiserror 2.0.16",
  "turso_ast",
  "turso_pg_catalog",
@@ -7593,15 +7552,6 @@ dependencies = [
  "turso_pg_catalog",
  "twox-hash",
  "zerocopy",
-]
-
-[[package]]
-name = "turso_pg_typing"
-version = "0.9.0-pre.10"
-dependencies = [
- "turso_ast",
- "turso_macros",
- "turso_pg_catalog",
 ]
 
 [[package]]

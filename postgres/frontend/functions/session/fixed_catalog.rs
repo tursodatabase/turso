@@ -8,9 +8,10 @@ use crate::typing::{Builtins, Catalog, TypeRow};
 use turso_core::Result;
 use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, PG_CATALOG_NAMESPACE};
 
-use super::{FixedSession, FuncCandidate, RangeVar, Session};
+use super::{CatalogLookup, FixedSession, FuncCandidate, RangeVar, SessionState};
 use crate::functions::call::INVALID_OID;
 use crate::functions::error::{ereport, SoftResult, ERRCODE_UNDEFINED_OBJECT};
+use crate::functions::lsyscache::TypeLookup;
 
 impl FixedSession {
     /// Gives the session the objects of `catalog`, for a test of a port
@@ -164,8 +165,7 @@ impl FixedCatalog {
     }
 }
 
-#[turso_macros::delegate(to = self.session)]
-impl Session for FixedCatalogSession {
+impl TypeLookup for FixedCatalogSession {
     fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
         if typid < FIRST_NORMAL_OBJECT_ID {
             return Ok(Builtins.type_by_oid(typid));
@@ -195,6 +195,21 @@ impl Session for FixedCatalogSession {
             .1)
     }
 
+    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>> {
+        Ok(self
+            .catalog
+            .namespaces
+            .iter()
+            .find(|(oid, _)| *oid == nspid)
+            .map(|(_, name)| name.clone()))
+    }
+}
+
+#[turso_macros::delegate(to = self.session)]
+impl SessionState for FixedCatalogSession {}
+
+#[turso_macros::delegate(to = self.session)]
+impl CatalogLookup for FixedCatalogSession {
     fn domain_check_constraints(&self, domain: Oid) -> Result<Vec<String>> {
         let mut names: Vec<String> = self
             .catalog
@@ -281,15 +296,6 @@ impl Session for FixedCatalogSession {
             .relation_row(relid)
             .expect("the relation exists")
             .visible)
-    }
-
-    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>> {
-        Ok(self
-            .catalog
-            .namespaces
-            .iter()
-            .find(|(oid, _)| *oid == nspid)
-            .map(|(_, name)| name.clone()))
     }
 
     fn funcname_get_candidates(

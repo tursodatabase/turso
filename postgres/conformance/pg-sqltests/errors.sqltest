@@ -179,15 +179,12 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:array-slice"
 test error-unsupported-array-slice-without-lower-bound {
     SELECT (ARRAY[1, 2, 3])[:2];
 }
 expect {
     {1,2}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:from-function"
 test error-unsupported-coalesce-in-from {

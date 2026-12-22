@@ -235,14 +235,6 @@ impl InsertFlags {
     }
 }
 
-/// The text of a CREATE TYPE statement: known when the statement is compiled,
-/// or built by the program into a register.
-#[derive(Clone, Debug)]
-pub enum TypeText {
-    Literal(String),
-    Register(usize),
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum RegisterOrLiteral<T: Copy + std::fmt::Display> {
     Register(usize),
@@ -337,6 +329,17 @@ pub struct SequenceComputeNextData {
     pub(crate) out_value_reg: usize,
 }
 
+/// Data for DropColumn instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct DropColumnData {
+    pub db: usize,
+    pub(crate) namespace: NamespaceId,
+    pub table: String,
+    pub(crate) column_index: usize,
+    /// The dialect's stored text without the column ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
+}
+
 /// Data for AddColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AddColumnData {
@@ -346,6 +349,8 @@ pub struct AddColumnData {
     pub column: Column,
     pub(crate) check_constraints: Vec<CheckConstraint>,
     pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
+    /// The dialect's stored text with the column ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for AddConstraint instruction (boxed to keep Insn small).
@@ -362,6 +367,9 @@ pub struct AddConstraintData {
     /// The automatic index of an added UNIQUE constraint, without its root
     /// page, and the register that has the root page.
     pub(crate) automatic_index: Option<(Arc<Index>, usize)>,
+    /// The dialect's stored text with the constraint
+    /// ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
@@ -413,8 +421,7 @@ pub struct AggStepData {
     pub(crate) acc_reg: usize,
     pub col: usize,
     /// The register of the second argument of the aggregate: the delimiter of group_concat, the
-    /// value of a JSON object, the fraction of a percentile, or for array_agg a register that
-    /// holds 1 when the argument is an array (0 or no register: it is not).
+    /// value of a JSON object, or the fraction of a percentile.
     pub(crate) delimiter: usize,
     pub func: AccumulatorFunc,
     /// The collation MIN, MAX, mode and percentile compare the argument with.
@@ -484,55 +491,6 @@ pub struct IvmSumFinalizeData {
     pub(crate) dest_reg: usize,
 }
 
-/// What `||` does with an array operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrayConcatMode {
-    /// Both operands are arrays.
-    Cat,
-    /// The left operand is an array and the right one an element.
-    Append,
-    /// The left operand is an element and the right one an array.
-    Prepend,
-}
-
-/// Data for ArrayEncode instruction (boxed to keep Insn small).
-#[derive(Debug, Clone)]
-pub struct ArrayEncodeData {
-    pub(crate) reg: usize,
-    /// The declared element type name, for error messages.
-    pub(crate) element_type: Arc<str>,
-    pub(crate) element_kind: crate::types::StrictType,
-    pub target: ArrayEncodeTarget,
-}
-
-/// Where the array an ArrayEncode builds goes, which its error for a value
-/// that is not an array names.
-#[derive(Debug, Clone)]
-pub enum ArrayEncodeTarget {
-    /// Column `col_name` of table `table_name`.
-    Column {
-        table_name: Arc<str>,
-        col_name: Arc<str>,
-    },
-    /// The result of a CAST to an array type.
-    Cast,
-    /// The key of an index lookup on an array column.
-    IndexKey,
-}
-
-impl std::fmt::Display for ArrayEncodeTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Column {
-                table_name,
-                col_name,
-            } => write!(f, "column {table_name}.{col_name}"),
-            Self::Cast => write!(f, "a cast"),
-            Self::IndexKey => write!(f, "an index key"),
-        }
-    }
-}
-
 /// Data for HashDistinct instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct HashDistinctData {
@@ -567,13 +525,19 @@ pub struct ConstraintInfo {
     /// Whether `violation_regs` hold the whole row, which PostgreSQL shows
     /// as "Failing row contains", and not the key of `column_names`. The
     /// names of the columns of the row are not kept: only the translation
-    /// reads them, see `emit_constraint_values_output`.
+    /// reads them, see `emit_typed_constraint_values_output`.
     pub(crate) row_values: bool,
-    pub(crate) foreign_key: Option<crate::ForeignKeyViolation>,
+    /// The side of the foreign key, for a foreign key constraint. It is
+    /// boxed, because few constraints are foreign keys, and inline it makes
+    /// each constraint 48 bytes larger.
+    pub(crate) foreign_key: Option<Box<crate::ForeignKeyViolation>>,
 }
 
 impl ConstraintInfo {
+    /// The violation names the table by its mangled name, so that a dialect with
+    /// namespaces can find it.
     pub(crate) fn primary_key<'a>(
+        namespace: crate::namespace::NamespaceId,
         table: &str,
         name: Option<String>,
         cols: impl IntoIterator<Item = &'a str>,
@@ -583,7 +547,7 @@ impl ConstraintInfo {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
             index_name: None,
-            table_name: Name::exact_str(table),
+            table_name: Name::exact_str(&crate::namespace::mangle_name(namespace, table)),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
@@ -591,7 +555,9 @@ impl ConstraintInfo {
         }
     }
 
+    /// As [Self::primary_key].
     pub(crate) fn unique_index(
+        namespace: crate::namespace::NamespaceId,
         table: &BTreeTable,
         index: &Index,
         regs: impl IntoIterator<Item = usize>,
@@ -605,7 +571,10 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.as_str().to_string()),
-            table_name: Name::exact_str(&table.name.rules().key(table.name.as_str())),
+            table_name: Name::exact_str(&crate::namespace::mangle_name(
+                namespace,
+                &table.name.rules().key(table.name.as_str()),
+            )),
             column_names: index
                 .columns
                 .iter()
@@ -661,7 +630,9 @@ impl ConstraintInfo {
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
-            foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
+            foreign_key: Some(Box::new(crate::ForeignKeyViolation::MissingParent {
+                parent_table,
+            })),
         }
     }
 }
@@ -1109,49 +1080,6 @@ pub enum Insn {
         pc_if_empty: BranchOffset,
     },
 
-    /// Jump to `target_pc` if the cursor's current record contains a field at
-    /// the given column index.  Falls through when the record has fewer fields
-    /// (a "short record" from before ALTER TABLE ADD COLUMN).
-    ///
-    /// # Why this instruction exists
-    ///
-    /// SQLite's `Column` instruction has a P4 operand that holds an optional
-    /// constant default value.  When a record is shorter than expected (because
-    /// the column was added after the row was written), Column writes P4 into
-    /// the destination register.  Because P4 must be a compile-time constant,
-    /// SQLite enforces this in `sqlite3AlterFinishAddColumn`:
-    ///
-    /// ```c
-    /// rc = sqlite3ValueFromExpr(db, pDflt, SQLITE_UTF8, SQLITE_AFF_BLOB, &pVal);
-    /// if( !pVal ){
-    ///     sqlite3ErrorIfNotEmpty(pParse, zDb, zTab,
-    ///         "Cannot add a column with non-constant default");
-    /// }
-    /// ```
-    ///
-    /// PostgreSQL takes a different approach: it stores the evaluated default
-    /// in `pg_attribute.attmissingval` (for non-volatile expressions) or
-    /// rewrites the entire table (for volatile ones).  This lets Postgres
-    /// accept `ALTER TABLE ADD COLUMN x DEFAULT now()`.
-    ///
-    /// We want the same flexibility as Postgres.  Custom types with ENCODE
-    /// make this need appear sooner: even when the DEFAULT is a constant
-    /// (which SQLite requires), the stored value must be ENCODE(DEFAULT) —
-    /// an arbitrary SQL expression applied to that constant.  For example,
-    /// `DEFAULT ('Hello')` with `ENCODE (lower(value))` needs to store
-    /// `'hello'`.  Since the ENCODE expression can be complex (CASE, function
-    /// calls, etc.), it cannot always be constant-folded into a P4 value.
-    ///
-    /// `ColumnHasField` lets us detect short records at runtime and branch to
-    /// bytecode that computes the encoded default dynamically, without
-    /// restricting what expressions ENCODE (or future non-constant defaults)
-    /// may contain.
-    ColumnHasField {
-        cursor_id: CursorID,
-        column: usize,
-        target_pc: BranchOffset,
-    },
-
     /// Jump if the value is NULL or has type `value_type`. The value is the
     /// one in `reg`, except when `column` names a cursor and a record column
     /// that the cursor's current row stores: then the serial type in the
@@ -1170,136 +1098,6 @@ pub enum Insn {
         /// Check generated columns after their values have been computed.
         check_generated: bool, // P3
         table_reference: Arc<BTreeTable>, // P4
-    },
-
-    /// Converts the value in `reg` as a STRICT column storing `storage_class`
-    /// does, and fails with "cannot store <kind> value <description>" when it
-    /// can't: '5' becomes 5 for INTEGER, 'abc' is an error. NULL is left as it is.
-    ConvertToType {
-        reg: usize,
-        storage_class: crate::types::StorageClass,
-        description: String,
-    },
-
-    /// Replaces the value in `reg` with what `function` gives for it and for
-    /// the `param_count` values that start at `params_reg`. NULL is left as it
-    /// is. `function` is the ENCODE or COERCE of a type that is written
-    /// in Rust, and `description` names the type and the conversion.
-    TypeConversion {
-        function: crate::types::ConversionFn,
-        reg: usize,
-        params_reg: usize,
-        param_count: usize,
-        description: String,
-    },
-
-    /// Parse a JSON text array into a native record-format BLOB, validating
-    /// and coercing each element against the declared type using STRICT
-    /// type-checking logic (apply_affinity_char + value_type check).
-    /// Input: reg = JSON text like `'[1,2,3]'`. Output: reg = record-format BLOB.
-    /// Raises SQLITE_CONSTRAINT on type mismatch.
-    ArrayEncode {
-        data: Box<ArrayEncodeData>,
-    },
-
-    /// Convert a native record-format BLOB back to PostgreSQL-style array text for display.
-    /// Input: reg = record-format BLOB. Output: reg = PG array text like '{1,2,3}'.
-    ArrayDecode {
-        reg: usize,
-        /// Writes each element, when the type of the elements has an OUTPUT.
-        element_output: Option<crate::types::TextOutput>,
-    },
-
-    /// Replace a non-NULL value with its text written by the OUTPUT of its type.
-    ValueOutput {
-        reg: usize,
-        output: crate::types::TextOutput,
-    },
-
-    /// Access element at index from a record-format array BLOB.
-    /// If array is NULL or index out of bounds, dest = NULL. An array of more than one dimension
-    /// gives NULL for one subscript, as PostgreSQL does, unless `inner` says that the caller
-    /// subscripts the result again: then it gives the inner array.
-    ArrayElement {
-        array_reg: usize,
-        index_reg: usize,
-        dest: usize,
-        inner: bool,
-        /// The subscripts of the type of the operand, when it is a text of a type that has them.
-        subscript: Option<crate::types::Subscript>,
-    },
-
-    /// Get the number of elements in a record-format array BLOB.
-    /// If input is NULL, dest = 0.
-    ArrayLength {
-        reg: usize,
-        dest: usize,
-    },
-
-    /// Get the number of elements of an array that are not arrays, whatever its dimensions.
-    /// If the value is not an array, dest = NULL.
-    ArrayLeafCount {
-        reg: usize,
-        dest: usize,
-    },
-
-    /// Get the leaf of the array in `reg` that is number `index_reg`, counted from 1.
-    ArrayLeaf {
-        reg: usize,
-        index_reg: usize,
-        dest: usize,
-    },
-
-    /// Replace the leaves of the array in `reg` with the elements of the array in `leaves_reg`,
-    /// which has as many. The array keeps its dimensions and its lower bounds.
-    ArraySetLeaves {
-        reg: usize,
-        leaves_reg: usize,
-    },
-
-    /// Create an array from contiguous registers (static count).
-    /// Reads `count` values from start_reg..start_reg+count,
-    /// serializes via ImmutableRecord, stores Value::Blob in dest.
-    /// `elements_are_arrays` says that the operands are arrays, which the type of the expression
-    /// decides; the dimensions of the result are then one more than those of the operands.
-    MakeArray {
-        start_reg: usize,
-        count: usize,
-        elements_are_arrays: bool,
-        dest: usize,
-    },
-
-    /// Extract a field from a struct blob by field index.
-    /// If src_reg is NULL, dest = NULL.
-    StructField {
-        src_reg: usize,
-        field_index: usize,
-        dest: usize,
-    },
-
-    /// Pack a tag index and a value into a union blob.
-    /// Format: [tag_index: 1 byte][record-format value].
-    UnionPack {
-        tag_index: u8,
-        value_reg: usize,
-        dest: usize,
-    },
-
-    /// Extract the tag name from a union blob as text.
-    /// Reads the tag index byte, looks up the name via tag_names.
-    /// If src_reg is NULL, dest = NULL. Otherwise dest = tag name as Text.
-    UnionTag {
-        src_reg: usize,
-        dest: usize,
-        tag_names: Arc<[String]>,
-    },
-
-    /// Extract the value from a union blob if the tag index matches.
-    /// If tag matches, dest = extracted value. If mismatch or NULL, dest = NULL.
-    UnionExtract {
-        src_reg: usize,
-        expected_tag: u8,
-        dest: usize,
     },
 
     /// Read `registers[amount]` bytes at `registers[offset]` within column `column`
@@ -1338,24 +1136,6 @@ pub enum Insn {
         column: usize,
         dest: usize,
     },
-    /// `lhs || rhs` where an operand is an array: array_cat, array_append or array_prepend, as the
-    /// types of the operands say.
-    ArrayConcat {
-        lhs: usize,
-        rhs: usize,
-        dest: usize,
-        mode: ArrayConcatMode,
-    },
-
-    /// Set element at index in a record-format array BLOB.
-    /// Extracts all elements, replaces element at index, rebuilds blob.
-    ArraySetElement {
-        array_reg: usize,
-        index_reg: usize,
-        value_reg: usize,
-        dest: usize,
-    },
-
     // Make a record and write it to destination register.
     MakeRecord {
         start_reg: u32, // P1
@@ -2008,13 +1788,6 @@ pub enum Insn {
         /// The name of the trigger being dropped
         trigger_name: String,
     },
-    /// Drop a custom type from the in-memory schema
-    DropType {
-        /// The database within which this type needs to be dropped
-        db: usize,
-        /// The name of the type being dropped
-        type_name: String,
-    },
     /// Add a fully-configured sequence to the in-memory schema.
     /// Emitted by CREATE SEQUENCE after ParseSchema has added the backing table.
     AddSequence {
@@ -2151,22 +1924,16 @@ pub enum Insn {
         /// by `SequenceBeginInnerTx`). Empty blob means "no outer tx".
         saved_outer_reg: usize,
     },
-    /// Add a custom type to the in-memory schema by parsing its CREATE TYPE SQL
-    AddType {
-        /// The database within which this type needs to be added
-        db: usize,
-        /// The full CREATE TYPE SQL string
-        sql: TypeText,
-    },
     /// Make the change `apply` to the dialect's state in the in-memory
     /// schema of database `db`, after the statement wrote the same change to
     /// the dialect's own tables. `value_regs` name the registers whose
     /// values `apply` gets, such as the id a created relation was stored
-    /// under.
+    /// under. `bound_expressions` says whether stored expressions are bound again.
     CatalogApply {
         db: usize,
         apply: Arc<dyn crate::dialect::CatalogApply>,
         value_regs: Vec<usize>,
+        bound_expressions: crate::dialect::BoundExpressions,
     },
 
     /// Close a cursor.
@@ -2408,10 +2175,7 @@ pub enum Insn {
         data: Box<RenameTableData>,
     },
     DropColumn {
-        db: usize,
-        namespace: NamespaceId,
-        table: String,
-        column_index: usize,
+        data: Box<DropColumnData>,
     },
     AddColumn {
         data: Box<AddColumnData>,
@@ -2776,29 +2540,11 @@ impl InsnVariants {
             InsnVariants::Last => execute::op_last,
             InsnVariants::Column => execute::op_column,
             InsnVariants::ColumnRange => execute::op_column_range,
-            InsnVariants::ColumnHasField => execute::op_column_has_field,
             InsnVariants::IsType => execute::op_is_type,
             InsnVariants::TypeCheck => execute::op_type_check,
-            InsnVariants::ConvertToType => execute::op_convert_to_type,
-            InsnVariants::TypeConversion => execute::op_type_conversion,
-            InsnVariants::ArrayEncode => execute::op_array_encode,
-            InsnVariants::ArrayDecode => execute::op_array_decode,
-            InsnVariants::ValueOutput => execute::op_value_output,
-            InsnVariants::ArrayElement => execute::op_array_element,
-            InsnVariants::ArrayLength => execute::op_array_length,
-            InsnVariants::ArrayLeafCount => execute::op_array_leaf_count,
-            InsnVariants::ArrayLeaf => execute::op_array_leaf,
-            InsnVariants::ArraySetLeaves => execute::op_array_set_leaves,
-            InsnVariants::MakeArray => execute::op_make_array,
-            InsnVariants::StructField => execute::op_struct_field,
-            InsnVariants::UnionPack => execute::op_union_pack,
-            InsnVariants::UnionTag => execute::op_union_tag,
-            InsnVariants::UnionExtract => execute::op_union_extract,
             InsnVariants::BlobRead => execute::op_blob_read,
             InsnVariants::BlobWrite => execute::op_blob_write,
             InsnVariants::BlobLen => execute::op_blob_len,
-            InsnVariants::ArrayConcat => execute::op_array_concat,
-            InsnVariants::ArraySetElement => execute::op_array_set_element,
             InsnVariants::MakeRecord => execute::op_make_record,
             InsnVariants::ResultRow => execute::op_result_row,
             InsnVariants::Next => execute::op_next,
@@ -2882,7 +2628,6 @@ impl InsnVariants {
             InsnVariants::ResetSorter => execute::op_reset_sorter,
             InsnVariants::DropTable => execute::op_drop_table,
             InsnVariants::DropTrigger => execute::op_drop_trigger,
-            InsnVariants::DropType => execute::op_drop_type,
             InsnVariants::AddSequence => execute::op_add_sequence,
             InsnVariants::DropSequence => execute::op_drop_sequence,
             InsnVariants::AddNamespace => execute::op_add_namespace,
@@ -2893,7 +2638,6 @@ impl InsnVariants {
             InsnVariants::SequenceRegisterAllocation => execute::op_sequence_register_allocation,
             InsnVariants::SequenceBeginInnerTx => execute::op_sequence_begin_inner_tx,
             InsnVariants::SequenceCommitInnerTx => execute::op_sequence_commit_inner_tx,
-            InsnVariants::AddType => execute::op_add_type,
             InsnVariants::CatalogApply => execute::op_catalog_apply,
             InsnVariants::DropView => execute::op_drop_view,
             InsnVariants::Close => execute::op_close,
@@ -3043,7 +2787,6 @@ impl Insn {
             | Self::DropView { .. }
             | Self::DropIndex { .. }
             | Self::DropTrigger { .. }
-            | Self::DropType { .. }
             | Self::AddSequence { .. }
             | Self::DropSequence { .. }
             | Self::AddNamespace { .. }
@@ -3054,7 +2797,6 @@ impl Insn {
             | Self::SequenceRegisterAllocation { .. }
             | Self::SequenceBeginInnerTx { .. }
             | Self::SequenceCommitInnerTx { .. }
-            | Self::AddType { .. }
             | Self::CatalogApply { .. }
             | Self::ParseSchema { .. }
             | Self::PopulateMaterializedViews { .. }

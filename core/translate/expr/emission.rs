@@ -176,7 +176,6 @@ pub fn process_returning_clause(
                     implicit_column_name,
                     written_name: None,
                     contains_aggregates: false,
-                    values_type: None,
                     value_type: resolver.typing.value_type(expr, Some(&*table_references)),
                     name_source: NameSource::of(expr, Some(&*table_references)),
                 };
@@ -211,7 +210,6 @@ pub fn process_returning_clause(
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
-                        values_type: None,
                         name_source: NameSource::Expression,
                     });
                 }

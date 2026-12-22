@@ -6,7 +6,7 @@ use crate::ast::{
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, DeleteStmt, DropIndexStmt, DropTableStmt,
     DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TableConstraint,
     TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt,
-    TriggerTiming, UpdateStmt,
+    TriggerTiming, UpdateStmt, UpsertClause,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, TransactionState};
@@ -422,7 +422,7 @@ pub fn generate_insert<C: Capabilities>(
 
     // --- Upsert ---
     let upsert = if ctx.gen_bool_with_prob(insert_config.upsert_probability) {
-        generate_upsert(generator, ctx, &table, &columns)?
+        generate_upsert(generator, ctx, &table, &columns, values.len())?
     } else {
         None
     };
@@ -749,42 +749,6 @@ fn generate_update_sets<C: Capabilities>(
         };
         let col = &col;
 
-        // For array columns, 50% chance of read-modify-write expression
-        if col.data_type.is_array() && ctx.gen_bool_with_prob(0.5) {
-            let col_name = col.name.clone();
-            let col_data_type = col.data_type;
-            let variant = ctx.gen_range(3);
-            let col_ref = Expr::column_ref(ctx, None, col_name.clone());
-            let array_expr = match variant {
-                0 => {
-                    // array_append(col, <literal>)
-                    let elem_type = col_data_type
-                        .array_element_type()
-                        .unwrap_or(DataType::Integer);
-                    let lit = generate_literal(ctx, elem_type, generator.policy());
-                    let lit_expr = Expr::literal(ctx, lit);
-                    Expr::function_call(ctx, "ARRAY_APPEND".to_string(), vec![col_ref, lit_expr])
-                }
-                1 => {
-                    // array_remove(col, <literal>)
-                    let elem_type = col_data_type
-                        .array_element_type()
-                        .unwrap_or(DataType::Integer);
-                    let lit = generate_literal(ctx, elem_type, generator.policy());
-                    let lit_expr = Expr::literal(ctx, lit);
-                    Expr::function_call(ctx, "ARRAY_REMOVE".to_string(), vec![col_ref, lit_expr])
-                }
-                _ => {
-                    // array_cat(col, <array_literal>)
-                    let lit = generate_literal(ctx, col_data_type, generator.policy());
-                    let lit_expr = Expr::literal(ctx, lit);
-                    Expr::function_call(ctx, "ARRAY_CAT".to_string(), vec![col_ref, lit_expr])
-                }
-            };
-            sets.push((col_name, array_expr));
-            continue;
-        }
-
         // When FROM is active, try referencing a FROM-side column
         if !from_tables.is_empty() && ctx.gen_bool_with_prob(from_ref_prob) {
             if let Some(expr) = generate_from_column_ref(ctx, col, &from_tables, generator.policy())
@@ -836,15 +800,14 @@ fn generate_from_column_ref(
     // Try to find a type-compatible column
     let compatible: Vec<_> = columns
         .iter()
-        .filter(|c| c.data_type == target_col.data_type && !c.data_type.is_array())
+        .filter(|c| c.data_type == target_col.data_type)
         .collect();
-    let non_array: Vec<_> = columns.iter().filter(|c| !c.data_type.is_array()).collect();
     let source_col = if compatible.is_empty() {
         if policy.dialect == Dialect::Postgres {
             return None;
         }
-        // Fall back to any non-array column
-        ctx.choose(&non_array)?
+        // Fall back to any column
+        ctx.choose(columns)?
     } else {
         ctx.choose(&compatible)?
     };
@@ -896,10 +859,7 @@ fn pg_from_column_expr(
         | DataType::Real
         | DataType::Blob
         | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => &[BinOp::Add, BinOp::Sub, BinOp::Mul],
+        | DataType::Any => &[BinOp::Add, BinOp::Sub, BinOp::Mul],
     };
     let op = operators[ctx.gen_range(operators.len())];
     Expr::binary_op(ctx, col_ref, op, literal)
@@ -1254,20 +1214,9 @@ pub fn generate_create_table<C: Capabilities>(
 
     // Generate additional columns
     for _ in 1..num_cols {
-        let data_type = if create_table_config.array_column_probability > 0.0
-            && ctx.gen_bool_with_prob(create_table_config.array_column_probability)
-        {
-            // Pick an array type
-            let array_types = [
-                DataType::IntegerArray,
-                DataType::RealArray,
-                DataType::TextArray,
-            ];
-            *ctx.choose(&array_types).unwrap()
-        } else if postgres {
+        let data_type = if postgres {
             PG_TYPES[ctx.gen_range(PG_TYPES.len())]
         } else {
-            // Pick a non-array type
             let base_types = [
                 DataType::Integer,
                 DataType::Real,
@@ -1315,15 +1264,7 @@ pub fn generate_create_table<C: Capabilities>(
         // copies from a REAL column as an INTEGER, while Turso and SQLite 3.54
         // keep the REAL.
         let generated = if default.is_none()
-            && !matches!(
-                data_type,
-                DataType::Any
-                    | DataType::Blob
-                    | DataType::Null
-                    | DataType::IntegerArray
-                    | DataType::RealArray
-                    | DataType::TextArray
-            )
+            && !matches!(data_type, DataType::Any | DataType::Blob | DataType::Null)
             && ctx.gen_bool_with_prob(create_table_config.generated_column_probability)
         {
             generate_gencol_expr(generator, ctx, &columns).ok()
@@ -1372,7 +1313,7 @@ pub fn generate_create_table<C: Capabilities>(
         let eligible: Vec<String> = table
             .columns
             .iter()
-            .filter(|c| c.generated.is_none() && !c.data_type.is_array())
+            .filter(|c| c.generated.is_none())
             .map(|c| c.name.clone())
             .collect();
         if eligible.len() >= 2 {
@@ -1421,9 +1362,7 @@ pub fn generate_create_table<C: Capabilities>(
         }
     }
 
-    // Force STRICT when any column has an array type (arrays require STRICT tables).
-    let has_array_column = columns.iter().any(|c| c.data_type.is_array());
-    let strict = has_array_column || ctx.gen_bool_with_prob(create_table_config.strict_probability);
+    let strict = ctx.gen_bool_with_prob(create_table_config.strict_probability);
 
     // STRICT tables allow only INT, INTEGER, REAL, TEXT, BLOB and ANY:
     // convert the other types to Integer and declare an untyped column ANY.
@@ -2152,6 +2091,7 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
             Stmt::Insert(mut stmt) => {
                 stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                stmt.upsert = without_upsert_in_trigger_body(ctx, policy, stmt.upsert);
                 ctx.remember_trigger_insert_target(stmt.table.clone());
                 Ok(TriggerStmt::Insert(stmt))
             }
@@ -2192,6 +2132,25 @@ pub(super) fn without_replace_in_trigger_body(
         return None;
     }
     conflict
+}
+
+/// `upsert`, or no ON CONFLICT clause while the policy avoids
+/// [`KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite`]. A trigger
+/// body runs once for each row of the statement that fires it, also in a
+/// transaction that starts after CREATE TRIGGER, so the check of
+/// [`generate_upsert`] when the generator writes the body is not enough. In a
+/// trigger body, DO NOTHING shows the gap too.
+fn without_upsert_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    upsert: Option<UpsertClause>,
+) -> Option<UpsertClause> {
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    if upsert.is_some() && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    upsert
 }
 
 /// The qualified name of the table `name` in `database`, as
@@ -2370,14 +2329,11 @@ fn generate_update_from_where_clause<C: Capabilities>(
     let comparable_pairs: Vec<_> = target_table
         .columns
         .iter()
-        .filter(|target_col| !target_col.data_type.is_array())
         .flat_map(|target_col| {
             from_table
                 .columns
                 .iter()
-                .filter(move |source_col| {
-                    source_col.data_type == target_col.data_type && !source_col.data_type.is_array()
-                })
+                .filter(move |source_col| source_col.data_type == target_col.data_type)
                 .map(move |source_col| (target_col, source_col))
         })
         .collect();
@@ -2541,15 +2497,10 @@ fn generate_check_constraint<C: Capabilities>(
             };
             Ok(Some(expr))
         }
-        // Blob, Null, Numeric, Any and array types don't have useful check constraints
-        DataType::Blob
-        | DataType::Null
-        | DataType::Numeric
-        | DataType::Any
-        | DataType::Boolean
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => Ok(None),
+        // Blob, Null, Numeric, Any and Boolean don't have useful check constraints
+        DataType::Blob | DataType::Null | DataType::Numeric | DataType::Any | DataType::Boolean => {
+            Ok(None)
+        }
     }
 }
 
@@ -2569,12 +2520,7 @@ fn generate_gencol_expr<C: Capabilities>(
 ) -> Result<Expr, GenError> {
     let scope_cols: Vec<ColumnDef> = existing_cols
         .iter()
-        .filter(|c| {
-            !matches!(
-                c.data_type,
-                DataType::Blob | DataType::IntegerArray | DataType::RealArray | DataType::TextArray
-            )
-        })
+        .filter(|c| c.data_type != DataType::Blob)
         .map(|c| ColumnDef::new(c.name.clone(), c.data_type))
         .collect();
 

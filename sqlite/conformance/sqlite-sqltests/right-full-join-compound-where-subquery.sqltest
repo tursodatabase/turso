@@ -1,0 +1,73 @@
+@database :memory:
+
+# The loop for the unmatched rows of a RIGHT or FULL JOIN evaluates its own copy
+# of each WHERE subquery. In these cases the subquery is a UNION ALL.
+
+test full-join-copied-scalar-subquery-is-a-union-all {
+    CREATE TABLE l1(x INTEGER);
+    CREATE TABLE r1(x INTEGER);
+    INSERT INTO l1 VALUES (3);
+    INSERT INTO r1 VALUES (1), (2);
+    SELECT r1.x FROM l1 FULL JOIN r1 ON false
+    WHERE r1.x = (SELECT 2 UNION ALL SELECT 1);
+}
+expect {
+    2
+}
+
+test right-join-copied-scalar-subquery-is-a-union-all {
+    CREATE TABLE l2(x INTEGER);
+    CREATE TABLE r2(x INTEGER);
+    INSERT INTO r2 VALUES (1), (2);
+    SELECT r2.x FROM l2 RIGHT JOIN r2 ON false
+    WHERE r2.x = (SELECT 2 UNION ALL SELECT 1);
+}
+expect {
+    2
+}
+
+test full-join-copied-correlated-scalar-subquery-is-a-union-all {
+    CREATE TABLE l3(x INTEGER);
+    CREATE TABLE r3(x INTEGER);
+    CREATE TABLE n3(v INTEGER);
+    INSERT INTO l3 VALUES (3);
+    INSERT INTO r3 VALUES (1), (2), (5);
+    INSERT INTO n3 VALUES (2);
+    SELECT r3.x FROM l3 FULL JOIN r3 ON false
+    WHERE r3.x = (SELECT v FROM n3 WHERE v = r3.x UNION ALL SELECT 1)
+    ORDER BY 1;
+}
+expect {
+    1
+    2
+}
+
+test full-join-copied-exists-subquery-is-a-union-all {
+    CREATE TABLE l4(x INTEGER);
+    CREATE TABLE r4(x INTEGER);
+    CREATE TABLE n4(v INTEGER);
+    INSERT INTO l4 VALUES (3);
+    INSERT INTO r4 VALUES (1), (2);
+    INSERT INTO n4 VALUES (2);
+    SELECT l4.x, r4.x FROM l4 FULL JOIN r4 ON false
+    WHERE EXISTS (SELECT 1 FROM n4 UNION ALL SELECT 1 FROM l4 WHERE x = 99)
+    ORDER BY 1, 2;
+}
+expect {
+    |1
+    |2
+    3|
+}
+
+test right-join-copied-in-subquery-is-a-union-all {
+    CREATE TABLE l5(x INTEGER);
+    CREATE TABLE r5(x INTEGER);
+    INSERT INTO r5 VALUES (1), (2), (7);
+    SELECT r5.x FROM l5 RIGHT JOIN r5 ON false
+    WHERE r5.x IN (SELECT 2 UNION ALL SELECT 7)
+    ORDER BY 1;
+}
+expect {
+    2
+    7
+}

@@ -43,7 +43,7 @@ use crate::functions::oid::{oidrecv, oidsend};
 use crate::functions::quote::{quote_all_identifiers, quote_identifier};
 use crate::functions::session::{RangeVar, Session};
 use crate::functions::varlena::split_identifier_string;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     regclassin,
@@ -79,8 +79,6 @@ pub(super) const PORTS: &[Port] = ports![
     regrolerecv,
     regrolesend,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The soft form of an input function: the value of the text, or the soft
 /// error of the text. The outer `Err` is an error that PostgreSQL raises
@@ -372,7 +370,7 @@ fn regprocedureout(call: &Call<'_>) -> Result<Value> {
 /// argument types, such as `abs(integer)`, with the schema when the search
 /// path does not find the function; the number for an oid that no function
 /// has.
-fn format_procedure(session: &dyn Session, procedure_oid: Oid) -> Result<String> {
+pub(crate) fn format_procedure(session: &dyn Session, procedure_oid: Oid) -> Result<String> {
     let Some(proname) = session.get_func_name(procedure_oid)? else {
         return Ok(procedure_oid.to_string());
     };
@@ -623,7 +621,7 @@ fn parse_name_and_arg_types(
 }
 
 /// `FUNC_MAX_ARGS`: the most arguments that a function can have.
-const FUNC_MAX_ARGS: usize = 100;
+pub(crate) const FUNC_MAX_ARGS: usize = 100;
 
 /// `parseDashOrOid`: for `-`, `InvalidOid`; for a text of only digits, the
 /// oid that `oidin` reads, or its soft error. None for another text.

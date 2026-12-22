@@ -15,7 +15,6 @@ use turso_core::schema::{Schema, Sequence};
 use turso_core::{CmpInsFlags, CollationSeq, Insn, ProgramBuilder, Result};
 use turso_pg_catalog::PgSequence;
 
-use crate::catalog::pg_type_oid;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
 
@@ -29,6 +28,10 @@ const SEQCACHE_COLUMN: usize = 6;
 const SEQCYCLE_COLUMN: usize = 7;
 
 const BIGINT_OID: i64 = 20;
+/// `int2`.
+const SMALLINT_OID: i64 = 21;
+/// `int4`.
+const INTEGER_OID: i64 = 23;
 
 /// Emits the insertion of the row of a new sequence whose relation has the
 /// oid in `oid_reg`. A database without the stored table gets no row.
@@ -39,6 +42,7 @@ pub(crate) fn emit_insert_sequence_row(
     sequence: &Sequence,
     data_type: Option<&ast::Type>,
 ) -> Result<()> {
+    let type_oid = sequence_type_oid(schema, data_type)?;
     let Some(writer) = CatalogWriter::open(program, schema, catalog::<PgSequence>())? else {
         return Ok(());
     };
@@ -54,7 +58,7 @@ pub(crate) fn emit_insert_sequence_row(
         extra_amount: 0,
     });
     for (column, value) in [
-        (SEQTYPID_COLUMN, sequence_type_oid(data_type)),
+        (SEQTYPID_COLUMN, type_oid),
         (SEQSTART_COLUMN, sequence.start_value),
         (SEQINCREMENT_COLUMN, sequence.increment_by),
         (SEQMAX_COLUMN, sequence.max_value),
@@ -94,21 +98,32 @@ pub(crate) fn emit_delete_sequence_row(
 }
 
 /// The oid of the type that `data_type` names: bigint when the statement names
-/// none, and else the type of `AS`, a column or an identity.
-fn sequence_type_oid(data_type: Option<&ast::Type>) -> i64 {
+/// none, and else the type of `AS`, a column or an identity. Port of the check of
+/// `AS` in init_params: a type that is not int2, int4 or int8 fails with 22023.
+fn sequence_type_oid(schema: &Schema, data_type: Option<&ast::Type>) -> Result<i64> {
     let Some(data_type) = data_type else {
-        return BIGINT_OID;
+        return Ok(BIGINT_OID);
     };
-    let oid = pg_type_oid(&data_type.name).unwrap_or_else(|| {
-        panic!(
-            "the translator names a registered type, not {}",
-            data_type.name
-        )
-    });
-    assert!(
-        matches!(data_type.name.as_str(), "int2" | "int4" | "int8"),
-        "a sequence has one of the three integer types, not {}",
-        data_type.name
-    );
-    oid
+    // The translator writes a type of a schema other than pg_catalog as it is, so the type
+    // is looked up in the schemas of this database.
+    let typer = match crate::schema_state::schema_state(schema) {
+        Some(state) => state.typer(),
+        None => crate::typer::PgTyper::of_no_database(),
+    };
+    let ty = turso_core::dialect::DialectTyper::type_of_declaration(
+        typer,
+        data_type,
+        None,
+        // The name of a type of another schema is qualified.
+        &[],
+        &turso_core::UsageRole::none(),
+    )?;
+    let oid = i64::from(ty.ty.id.0);
+    if !matches!(oid, SMALLINT_OID | INTEGER_OID | BIGINT_OID) {
+        return Err(crate::functions::error::ereport(
+            turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+            "sequence type must be smallint, integer, or bigint",
+        ));
+    }
+    Ok(oid)
 }

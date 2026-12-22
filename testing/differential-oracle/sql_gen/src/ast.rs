@@ -437,11 +437,6 @@ impl Expr {
                 .or_else(|| i.list.iter().find_map(|e| e.unordered_limit_reason())),
             Expr::IsNull(i) => i.expr.unordered_limit_reason(),
             Expr::Parenthesized(e) => e.unordered_limit_reason(),
-            Expr::ArrayLiteral(a) => a.elements.iter().find_map(|e| e.unordered_limit_reason()),
-            Expr::ArraySubscript(a) => a
-                .array
-                .unordered_limit_reason()
-                .or_else(|| a.index.unordered_limit_reason()),
             Expr::ColumnRef(_) | Expr::Literal(_) => None,
             // Stubs: never instantiated
             Expr::WindowFunction(_) | Expr::Collate(_) | Expr::Raise(_) => None,
@@ -494,14 +489,6 @@ impl Expr {
             }),
             Expr::IsNull(i) => i.expr.non_unique_order_by_reason(schema),
             Expr::Parenthesized(e) => e.non_unique_order_by_reason(schema),
-            Expr::ArrayLiteral(a) => a
-                .elements
-                .iter()
-                .find_map(|e| e.non_unique_order_by_reason(schema)),
-            Expr::ArraySubscript(a) => a
-                .array
-                .non_unique_order_by_reason(schema)
-                .or_else(|| a.index.non_unique_order_by_reason(schema)),
             Expr::ColumnRef(_) | Expr::Literal(_) => None,
             Expr::WindowFunction(_) | Expr::Collate(_) | Expr::Raise(_) => None,
         }
@@ -549,8 +536,6 @@ impl Expr {
             // Subqueries have their own scope — aggregates inside them don't
             // affect the outer query's aggregate/non-aggregate classification.
             Expr::Subquery(_) | Expr::InSubquery(_) | Expr::Exists(_) => false,
-            Expr::ArrayLiteral(a) => a.elements.iter().any(|e| e.contains_aggregate()),
-            Expr::ArraySubscript(a) => a.array.contains_aggregate() || a.index.contains_aggregate(),
             Expr::ColumnRef(_) | Expr::Literal(_) => false,
             // Stubs: never instantiated
             Expr::WindowFunction(_) | Expr::Collate(_) | Expr::Raise(_) => false,
@@ -586,10 +571,6 @@ impl Expr {
                         .is_some_and(|e| e.contains_column_ref())
             }
             Expr::Subquery(_) | Expr::InSubquery(_) | Expr::Exists(_) => false,
-            Expr::ArrayLiteral(a) => a.elements.iter().any(|e| e.contains_column_ref()),
-            Expr::ArraySubscript(a) => {
-                a.array.contains_column_ref() || a.index.contains_column_ref()
-            }
             Expr::Literal(_) => false,
             // Stubs: never instantiated
             Expr::WindowFunction(_) | Expr::Collate(_) | Expr::Raise(_) => false,
@@ -629,10 +610,6 @@ impl Expr {
                     || c.else_clause
                         .as_ref()
                         .is_some_and(|e| e.contains_scalar_subquery())
-            }
-            Expr::ArrayLiteral(a) => a.elements.iter().any(|e| e.contains_scalar_subquery()),
-            Expr::ArraySubscript(a) => {
-                a.array.contains_scalar_subquery() || a.index.contains_scalar_subquery()
             }
             Expr::ColumnRef(_) | Expr::Literal(_) | Expr::InSubquery(_) | Expr::Exists(_) => false,
             // Stubs: never instantiated
@@ -1804,10 +1781,6 @@ pub enum Expr {
     IsNull(Box<IsNullExpr>),
     Exists(Box<ExistsExpr>),
     Parenthesized(Box<Expr>),
-    /// ARRAY[expr, expr, ...] — array literal constructor
-    ArrayLiteral(ArrayLiteralExpr),
-    /// `expr[n]` — array subscript
-    ArraySubscript(Box<ArraySubscriptExpr>),
     /// `func(args) OVER (PARTITION BY ... ORDER BY ...)`.
     WindowFunction(Box<WindowFunctionExpr>),
     /// expr COLLATE collation_name
@@ -1833,8 +1806,6 @@ impl fmt::Display for Expr {
             Expr::IsNull(i) => write!(f, "{i}"),
             Expr::Exists(e) => write!(f, "{e}"),
             Expr::Parenthesized(e) => write!(f, "({e})"),
-            Expr::ArrayLiteral(a) => write!(f, "{a}"),
-            Expr::ArraySubscript(a) => write!(f, "{a}"),
             Expr::WindowFunction(w) => write!(f, "{w}"),
             Expr::Raise(r) => write!(f, "{r}"),
             // Stubs
@@ -1941,6 +1912,7 @@ impl Expr {
     /// Create a subquery (records to context).
     pub(crate) fn subquery(ctx: &mut Context, select: SelectStmt) -> Self {
         ctx.record(ExprKind::Subquery);
+        ctx.record_expression_subquery();
         Expr::Subquery(Box::new(select))
     }
 
@@ -2021,6 +1993,7 @@ impl Expr {
     /// Create an EXISTS expression (records to context).
     pub(crate) fn exists(ctx: &mut Context, subquery: SelectStmt, negated: bool) -> Self {
         ctx.record(ExprKind::Exists);
+        ctx.record_expression_subquery();
         Expr::Exists(Box::new(ExistsExpr { subquery, negated }))
     }
 
@@ -2032,6 +2005,7 @@ impl Expr {
         negated: bool,
     ) -> Self {
         ctx.record(ExprKind::InSubquery);
+        ctx.record_expression_subquery();
         Expr::InSubquery(Box::new(InSubqueryExpr {
             expr,
             subquery,
@@ -2074,18 +2048,6 @@ impl Expr {
     pub(crate) fn raise(ctx: &mut Context, action: RaiseAction) -> Self {
         ctx.record(ExprKind::Raise);
         Expr::Raise(Box::new(RaiseExpr { action }))
-    }
-
-    /// Create an array literal expression (records to context).
-    pub(crate) fn array_literal(ctx: &mut Context, elements: Vec<Expr>) -> Self {
-        ctx.record(ExprKind::ArrayLiteral);
-        Expr::ArrayLiteral(ArrayLiteralExpr { elements })
-    }
-
-    /// Create an array subscript expression (records to context).
-    pub(crate) fn array_subscript(ctx: &mut Context, array: Expr, index: Expr) -> Self {
-        ctx.record(ExprKind::ArraySubscript);
-        Expr::ArraySubscript(Box::new(ArraySubscriptExpr { array, index }))
     }
 }
 
@@ -2226,10 +2188,6 @@ pub enum BinOp {
     IsNotDistinctFrom,
     // Pattern matching (stub — weight 0)
     Regexp,
-    // Array operators
-    ArrayContains,
-    ContainedBy,
-    ArrayOverlap,
 }
 
 impl fmt::Display for BinOp {
@@ -2261,9 +2219,6 @@ impl fmt::Display for BinOp {
             BinOp::IsDistinctFrom => write!(f, "IS DISTINCT FROM"),
             BinOp::IsNotDistinctFrom => write!(f, "IS NOT DISTINCT FROM"),
             BinOp::Regexp => write!(f, "REGEXP"),
-            BinOp::ArrayContains => write!(f, "@>"),
-            BinOp::ContainedBy => write!(f, "<@"),
-            BinOp::ArrayOverlap => write!(f, "&&"),
         }
     }
 }
@@ -2310,11 +2265,6 @@ impl BinOp {
             BinOp::LeftShift,
             BinOp::RightShift,
         ]
-    }
-
-    /// Returns array operators (excludes ContainedBy — no parser support for `<@`).
-    pub(crate) fn array() -> &'static [BinOp] {
-        &[BinOp::ArrayContains, BinOp::ArrayOverlap]
     }
 
     /// Returns true if this is a comparison operator.
@@ -2720,38 +2670,6 @@ impl fmt::Display for RaiseExpr {
         };
         let message = Literal::Text(message.clone());
         write!(f, "RAISE({keyword}, {message})")
-    }
-}
-
-/// An array literal expression: ARRAY[expr, expr, ...]
-#[derive(Debug, Clone)]
-pub struct ArrayLiteralExpr {
-    elements: Vec<Expr>,
-}
-
-impl fmt::Display for ArrayLiteralExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ARRAY[")?;
-        for (i, elem) in self.elements.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "{elem}")?;
-        }
-        write!(f, "]")
-    }
-}
-
-/// An array subscript expression: `expr[index]`
-#[derive(Debug, Clone)]
-pub struct ArraySubscriptExpr {
-    array: Expr,
-    index: Expr,
-}
-
-impl fmt::Display for ArraySubscriptExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}[{}]", self.array, self.index)
     }
 }
 

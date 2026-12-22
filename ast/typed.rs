@@ -160,24 +160,6 @@ pub enum SqlValueFunction {
 // The types that core and the dialect's typer pass to each other.
 // The hook traits are in `core/dialect/typer.rs`.
 
-/// The syntax of a call besides its name and arguments. It limits which functions match.
-/// Example: `f(*)` can only be an aggregate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallSyntax {
-    /// `f(*)`.
-    pub star: bool,
-    /// `f(DISTINCT ...)`.
-    pub distinct: bool,
-    /// `f(... ORDER BY ...)`.
-    pub ordered: bool,
-    /// `f(...) WITHIN GROUP (ORDER BY ...)`.
-    pub within_group: bool,
-    /// `f(...) FILTER (WHERE ...)`.
-    pub filter: bool,
-    /// `f(...) OVER ...`.
-    pub over: bool,
-}
-
 /// The result of `StatementTyper::resolve_call`: the function that a call means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallResolution {
@@ -268,6 +250,9 @@ pub enum ResultListUse {
     Query,
     /// An arm of a set operation.
     SetOperationArm,
+    /// The query of a subquery that is an input of a set operation
+    /// ([crate::SelectTable::Select::set_operation_input]).
+    SetOperationInput,
     /// The source of an INSERT.
     InsertSource,
 }
@@ -393,6 +378,8 @@ pub enum Unresolved {
     },
     /// `ROW(args)` or `(a, b)`.
     Row(Vec<Expr>),
+    /// `ARRAY[a, b]`. In `ARRAY[[1, 2], [3, 4]]` each inner array is an element.
+    Array(Vec<Expr>),
     /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`.
     BitString(String),
     /// `CURRENT_DATE` and the other keyword functions.
@@ -653,8 +640,12 @@ pub enum Typed {
         collation: CollationId,
     },
     /// A call of an SQL function before it is inlined. Example: `add1(x)` with the body `$1 + 1`.
-    /// `call` is the [Typed::Func] or [Typed::Op], which a printer shows.
-    /// `body` is the bound function body, which replaces the node.
+    /// `call` is the [Typed::Func] or [Typed::Op], which a printer shows. It holds the only copy
+    /// of the arguments.
+    /// `body` is the bound function body. Each `$n` in it is a [Typed::Param]. Inlining puts
+    /// argument n in place of each `$n` and the body in place of the node. The body does not
+    /// hold copies of the arguments, so that a call nested in an argument is kept one time and
+    /// not one time for each level of calls around it.
     InlinableCall { call: Expr, body: Expr },
 }
 
@@ -713,10 +704,7 @@ impl Typed {
             | Typed::ScalarArrayOp { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. } => plain(boolean, CollationId::NONE),
-            Typed::InlinableCall { call, body: _ } => match call {
-                Expr::Typed(call) => call.value_type(boolean),
-                _ => unreachable!("the call of an inlinable call is a typed node"),
-            },
+            Typed::InlinableCall { call, body: _ } => inlinable_call_node(call).value_type(boolean),
         }
     }
 
@@ -1239,8 +1227,13 @@ impl Typed {
             | Typed::Collate { arg, .. }
             | Typed::BooleanTest { arg, .. }
             | Typed::RowNullTest { arg, .. }
-            | Typed::ArraySubLink { subquery: arg, .. }
-            | Typed::InlinableCall { call: _, body: arg } => visit(arg),
+            | Typed::ArraySubLink { subquery: arg, .. } => visit(arg),
+            Typed::InlinableCall { call, body } => {
+                // The arguments and the body, which reads them as `$n`. The call node itself
+                // is not a child, because the body is what runs.
+                inlinable_call_node(call).for_each_child(&mut *visit);
+                visit(body);
+            }
             Typed::SubscriptingRef {
                 container,
                 upper,
@@ -1333,8 +1326,11 @@ impl Typed {
             | Typed::Collate { arg, .. }
             | Typed::BooleanTest { arg, .. }
             | Typed::RowNullTest { arg, .. }
-            | Typed::ArraySubLink { subquery: arg, .. }
-            | Typed::InlinableCall { call: _, body: arg } => visit(arg)?,
+            | Typed::ArraySubLink { subquery: arg, .. } => visit(arg)?,
+            Typed::InlinableCall { call, body } => {
+                inlinable_call_node_mut(call).for_each_child_mut(&mut *visit)?;
+                visit(body)?;
+            }
             Typed::SubscriptingRef {
                 container,
                 upper,
@@ -1368,6 +1364,22 @@ impl Typed {
     }
 }
 
+/// The [Typed::Func] or [Typed::Op] of the `call` of a [Typed::InlinableCall].
+fn inlinable_call_node(call: &Expr) -> &Typed {
+    match call {
+        Expr::Typed(call) => call,
+        _ => unreachable!("the call of an inlinable call is a typed node"),
+    }
+}
+
+/// [inlinable_call_node] for a mutable call.
+fn inlinable_call_node_mut(call: &mut Expr) -> &mut Typed {
+    match call {
+        Expr::Typed(call) => call,
+        _ => unreachable!("the call of an inlinable call is a typed node"),
+    }
+}
+
 impl Unresolved {
     /// Calls `visit` on each direct sub-expression, in the order that they
     /// are written.
@@ -1386,7 +1398,8 @@ impl Unresolved {
             Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg),
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
-            | Unresolved::Row(args) => args.iter().for_each(visit),
+            | Unresolved::Row(args)
+            | Unresolved::Array(args) => args.iter().for_each(visit),
             Unresolved::BetweenSymmetric {
                 lhs, start, end, ..
             } => {
@@ -1431,7 +1444,8 @@ impl Unresolved {
             Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
-            | Unresolved::Row(args) => {
+            | Unresolved::Row(args)
+            | Unresolved::Array(args) => {
                 for arg in args {
                     visit(arg)?;
                 }
@@ -1489,7 +1503,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 13, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 14, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1559,6 +1573,7 @@ mod tests {
                 3,
             ),
             (Unresolved::Row(vec![m(1), m(2)]), 2),
+            (Unresolved::Array(vec![m(1), m(2)]), 2),
             (Unresolved::BitString("b0101".into()), 0),
             (
                 Unresolved::SqlValueFunction {
@@ -1603,6 +1618,7 @@ mod tests {
             Unresolved::MinMax { .. } => "MinMax",
             Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
             Unresolved::Row(_) => "Row",
+            Unresolved::Array(_) => "Array",
             Unresolved::BitString(_) => "BitString",
             Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
             Unresolved::Subscript { .. } => "Subscript",

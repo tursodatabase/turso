@@ -14,11 +14,9 @@ use turso_core::{Result, Value};
 
 use crate::functions::call::Call;
 use crate::functions::datum;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![quote_ident, quote_literal, quote_nullable];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The category of a key word: the third field of `PG_KEYWORD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +57,7 @@ pub(super) fn quote_all_identifiers(call: &Call<'_>) -> bool {
 /// `quote_identifier`: `ident` as it must be written in a statement. The
 /// result has double quotes when `ident` is not a lowercase identifier, or
 /// when it is a key word that an identifier cannot be.
-pub(super) fn quote_identifier(ident: &str, quote_all_identifiers: bool) -> Cow<'_, str> {
+pub(crate) fn quote_identifier(ident: &str, quote_all_identifiers: bool) -> Cow<'_, str> {
     let bytes = ident.as_bytes();
     let mut safe = matches!(bytes.first(), Some(b'a'..=b'z' | b'_'))
         && bytes

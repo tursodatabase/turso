@@ -1,5 +1,5 @@
 //! What a port can read of the session that runs it: PostgreSQL's settings
-//! (GUC variables) and the clock of the transaction.
+//! (GUC variables), the clock of the transaction and the catalog.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,18 +10,25 @@ use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, PG_CATALOG_NAMESPACE};
 use turso_pg_tz::FoundZone;
 
 use crate::functions::error::{ereport, SoftResult, ERRCODE_FEATURE_NOT_SUPPORTED};
+use crate::functions::lsyscache::TypeLookup;
 
 #[cfg(test)]
 mod fixed_catalog;
 #[cfg(test)]
 pub(crate) use fixed_catalog::{FixedCatalog, FixedCatalogSession};
 
-/// The session of a call.
+/// The session of a call: its settings and clock, and the lookups in the
+/// catalog that its search path and its role decide.
+pub(crate) trait Session: SessionState + CatalogLookup {}
+
+impl<T: SessionState + CatalogLookup + ?Sized> Session for T {}
+
+/// The settings and the clock of a session.
 ///
 /// A timestamp here is a `TimestampTz` of PostgreSQL: microseconds since
 /// 2000-01-01 00:00:00 UTC.
 #[turso_macros::delegatable(module = crate::functions::session)]
-pub(crate) trait Session {
+pub(crate) trait SessionState {
     /// The value of the setting `name`, as `SHOW` gives it: PostgreSQL's
     /// `GetConfigOption`. The name is in lowercase. None when the session
     /// has no setting with the name.
@@ -38,7 +45,12 @@ pub(crate) trait Session {
 
     /// `GetCurrentTimestamp`: the time of the clock at the call.
     fn clock_timestamp(&self) -> i64;
+}
 
+/// The lookups in the catalog that a port makes: by oid, or by a name that
+/// the search path finds.
+#[turso_macros::delegatable(module = crate::functions::session)]
+pub(crate) trait CatalogLookup: TypeLookup {
     /// `parseTypeString` of `parse_type.c`: the type and the type modifier
     /// that the text `str` names. The text is read as the SQL grammar reads
     /// a type name (`int`, `character varying(4)`, `pg_catalog.int4[]`,
@@ -98,10 +110,6 @@ pub(crate) trait Session {
     /// search path. The relation exists.
     fn relation_is_visible(&self, relid: Oid) -> Result<bool>;
 
-    /// `get_namespace_name` of `lsyscache.c`: the name of the schema with
-    /// the oid `nspid`, or None when no schema has the oid.
-    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>>;
-
     /// `FuncnameGetCandidates(names, nargs, NIL, false, false, false,
     /// missing_ok)` of `namespace.c`: the functions that the name `names`
     /// (one, two or three names) finds, with no expansion of VARIADIC or of
@@ -155,17 +163,6 @@ pub(crate) trait Session {
     /// role `roleid`, or None when no role has the oid.
     fn get_user_name_from_id(&self, roleid: Oid) -> Result<Option<String>>;
 
-    /// `SearchSysCache1(TYPEOID, typid)`: the pg_type row with the oid
-    /// `typid`, or None when no type has the oid. The functions of
-    /// [crate::functions::lsyscache] ask the session only for the oid of a type that a
-    /// user created: a built-in oid names the same row in every database.
-    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>>;
-
-    /// `TypeIsVisible` of `namespace.c`: whether the name of the type
-    /// `typid` without its schema finds this type through the search path.
-    /// The type exists.
-    fn type_is_visible(&self, typid: Oid) -> Result<bool>;
-
     /// The names of the CHECK constraints of the domain `domain` alone, not
     /// of its base domains, in the order of their names: the rows of
     /// pg_constraint with `contypid` = `domain` and `contype` = `c`, as
@@ -188,9 +185,9 @@ pub(crate) trait Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FuncCandidate {
     /// The oid of the function.
-    pub(super) oid: Oid,
+    pub(crate) oid: Oid,
     /// The types of its arguments.
-    pub(super) args: Vec<Oid>,
+    pub(crate) args: Vec<Oid>,
 }
 
 /// A relation name as SQL writes it: PostgreSQL's `RangeVar` node, of
@@ -198,29 +195,29 @@ pub(crate) struct FuncCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RangeVar {
     /// The name of the database, or None.
-    pub(super) catalogname: Option<String>,
+    pub(crate) catalogname: Option<String>,
     /// The name of the schema, or None.
-    pub(super) schemaname: Option<String>,
-    pub(super) relname: String,
+    pub(crate) schemaname: Option<String>,
+    pub(crate) relname: String,
 }
 
 /// An enum: its pg_type row and its pg_enum rows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnumType {
     /// The oid of the pg_type row.
-    pub(super) oid: Oid,
+    pub(crate) oid: Oid,
     /// The name of the type as `format_type_be` gives it.
-    pub(super) name: String,
+    pub(crate) name: String,
     /// The rows of pg_enum of the type, in the order of `enumsortorder`.
-    pub(super) labels: Vec<EnumLabel>,
+    pub(crate) labels: Vec<EnumLabel>,
 }
 
 /// A row of pg_enum.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnumLabel {
-    pub(super) oid: Oid,
-    pub(super) sort_order: f32,
-    pub(super) label: String,
+    pub(crate) oid: Oid,
+    pub(crate) sort_order: f32,
+    pub(crate) label: String,
 }
 
 impl EnumType {
@@ -303,7 +300,7 @@ pub(crate) struct ProcDescription {
 impl ProcDescription {
     /// The description of the pg_proc row `row`, with the pg_aggregate row
     /// `aggregate` of an aggregate.
-    fn of_row(row: &ProcRow, aggregate: Option<AggregateRow>) -> Self {
+    pub(crate) fn of_row(row: &ProcRow, aggregate: Option<AggregateRow>) -> Self {
         let argtypes = row
             .proallargtypes
             .as_deref()
@@ -337,7 +334,7 @@ impl ProcDescription {
 
 /// The constants of `text`, literal constants with `, ` between two of
 /// them. A constant in quotes can hold `, `.
-fn split_constant_list(text: &str) -> Vec<String> {
+pub(crate) fn split_constant_list(text: &str) -> Vec<String> {
     let mut constants = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -383,7 +380,28 @@ impl Default for FixedSession {
     }
 }
 
-impl Session for FixedSession {
+impl TypeLookup for FixedSession {
+    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
+        if typid < FIRST_NORMAL_OBJECT_ID {
+            return Ok(Builtins.type_by_oid(typid));
+        }
+        Err(no_catalog())
+    }
+
+    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
+        if typid < FIRST_NORMAL_OBJECT_ID {
+            let row = Builtins.type_by_oid(typid).expect("the type exists");
+            return Ok(row.typnamespace == PG_CATALOG_NAMESPACE);
+        }
+        Err(no_catalog())
+    }
+
+    fn get_namespace_name(&self, _nspid: Oid) -> Result<Option<String>> {
+        Err(no_catalog())
+    }
+}
+
+impl SessionState for FixedSession {
     fn setting(&self, name: &str) -> Option<String> {
         self.settings.get(name).cloned()
     }
@@ -403,7 +421,9 @@ impl Session for FixedSession {
     fn clock_timestamp(&self) -> i64 {
         self.now
     }
+}
 
+impl CatalogLookup for FixedSession {
     fn enum_type(&self, type_oid: Oid) -> Option<Arc<EnumType>> {
         self.enums
             .iter()
@@ -416,21 +436,6 @@ impl Session for FixedSession {
             .iter()
             .find(|enum_type| enum_type.label_by_oid(label).is_some())
             .cloned()
-    }
-
-    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
-        if typid < FIRST_NORMAL_OBJECT_ID {
-            return Ok(Builtins.type_by_oid(typid));
-        }
-        Err(no_catalog())
-    }
-
-    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
-        if typid < FIRST_NORMAL_OBJECT_ID {
-            let row = Builtins.type_by_oid(typid).expect("the type exists");
-            return Ok(row.typnamespace == PG_CATALOG_NAMESPACE);
-        }
-        Err(no_catalog())
     }
 
     fn domain_check_constraints(&self, _domain: Oid) -> Result<Vec<String>> {
@@ -476,10 +481,6 @@ impl Session for FixedSession {
     }
 
     fn relation_is_visible(&self, _relid: Oid) -> Result<bool> {
-        Err(no_catalog())
-    }
-
-    fn get_namespace_name(&self, _nspid: Oid) -> Result<Option<String>> {
         Err(no_catalog())
     }
 

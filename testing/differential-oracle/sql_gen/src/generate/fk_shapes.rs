@@ -430,12 +430,12 @@ fn make_composite_primary_key<C: Capabilities>(
     table.constraints.push(TableConstraint::PrimaryKey(key));
 }
 
-/// The columns of `table` that a key can use: not generated, not arrays.
+/// The columns of `table` that a key can use: not generated.
 fn key_eligible_columns(table: &NewTable) -> Vec<String> {
     table
         .columns
         .iter()
-        .filter(|c| c.generated.is_none() && !c.data_type.is_array())
+        .filter(|c| c.generated.is_none())
         .map(|c| c.name.clone())
         .collect()
 }

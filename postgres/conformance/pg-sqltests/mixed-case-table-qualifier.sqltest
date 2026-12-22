@@ -1,0 +1,82 @@
+# A stored expression can qualify a column with the name of its own table. A quoted
+# name keeps its case, so "T".a names table "T" and t.a does not.
+# The expected answers come from PostgreSQL 18.7.
+
+@database :memory:
+
+test check-qualified-by-mixed-case-table {
+    CREATE TABLE "T" (a int, CHECK ("T".a > 0));
+    INSERT INTO "T" VALUES (1);
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '"T"'::regclass;
+    SELECT * FROM "T";
+}
+expect {
+    CHECK ((a > 0))
+    1
+}
+
+test check-qualified-by-mixed-case-table-then-insert {
+    CREATE TABLE "T" (a int, CHECK ("T".a > 0));
+    INSERT INTO "T" VALUES (0);
+}
+@sqlstate 23514
+expect error {
+    new row for relation "T" violates check constraint "T_a_check"
+}
+
+test check-qualified-by-schema-and-mixed-case-table {
+    CREATE SCHEMA s;
+    CREATE TABLE s."T" (a int, CHECK (s."T".a > 0));
+    INSERT INTO s."T" VALUES (1);
+    SELECT * FROM s."T";
+}
+expect {
+    1
+}
+
+test check-qualified-by-other-case-of-table {
+    CREATE TABLE "T" (a int, CHECK (t.a > 0));
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "t"
+}
+
+test generated-column-qualified-by-mixed-case-table {
+    CREATE TABLE "T" (a int, b int GENERATED ALWAYS AS ("T".a + 1) STORED);
+    INSERT INTO "T" (a) VALUES (1);
+    SELECT * FROM "T";
+}
+expect {
+    1|2
+}
+
+test partial-index-qualified-by-mixed-case-table {
+    CREATE TABLE "T" (a int);
+    CREATE INDEX i ON "T" (a) WHERE "T".a > 0;
+    INSERT INTO "T" VALUES (1);
+    SELECT pg_get_indexdef('i'::regclass);
+}
+expect {
+    CREATE INDEX i ON public."T" USING btree (a) WHERE (a > 0)
+}
+
+test index-expression-qualified-by-mixed-case-table {
+    CREATE TABLE "T" (a int);
+    CREATE INDEX i ON "T" (("T".a + 1));
+    INSERT INTO "T" VALUES (1);
+    SELECT pg_get_indexdef('i'::regclass);
+}
+expect {
+    CREATE INDEX i ON public."T" USING btree (((a + 1)))
+}
+
+test rename-to-mixed-case-table-of-qualified-check {
+    CREATE TABLE t (a int, CHECK (t.a > 0));
+    ALTER TABLE t RENAME TO "T";
+    INSERT INTO "T" VALUES (1);
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '"T"'::regclass;
+}
+expect {
+    CHECK ((a > 0))
+}

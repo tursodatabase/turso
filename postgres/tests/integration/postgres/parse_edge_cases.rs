@@ -9,7 +9,7 @@ use turso_core::StepResult;
 fn pg_exec(db: &TempDatabase, sql: &str) -> Result<(), String> {
     let conn = db.connect_postgres();
     // Use query_runner to exercise the same path as the REPL.
-    let runner = conn.query_runner(sql.as_bytes());
+    let runner = conn.query_runner(sql);
     let mut got_result = false;
     let mut first_err = None;
     for result in runner {
@@ -134,7 +134,7 @@ fn test_pg_parse_basic_statements_work(db: TempDatabase) {
         "SELECT * FROM test;",
         "SELECT id, name FROM test WHERE id = 1;",
     ] {
-        let runner = conn.query_runner(sql.as_bytes());
+        let runner = conn.query_runner(sql);
         for result in runner {
             assert!(
                 result.is_ok(),
@@ -170,7 +170,7 @@ fn test_pg_parse_expressions_work(db: TempDatabase) {
         "SELECT NOT TRUE;",
     ];
     for sql in &expressions {
-        let runner = conn.query_runner(sql.as_bytes());
+        let runner = conn.query_runner(sql);
         for result in runner {
             assert!(
                 result.is_ok(),
@@ -190,7 +190,7 @@ fn test_pg_parse_multi_statement(db: TempDatabase) {
     let conn = db.connect_postgres();
 
     let sql = "SELECT 1; SELECT 2; SELECT 3;";
-    let runner = conn.query_runner(sql.as_bytes());
+    let runner = conn.query_runner(sql);
     let results: Vec<_> = runner.collect();
     assert_eq!(results.len(), 3, "expected 3 results for 3 statements");
     for (i, result) in results.iter().enumerate() {
@@ -204,7 +204,7 @@ fn test_pg_parse_empty_statements(db: TempDatabase) {
     let conn = db.connect_postgres();
 
     for sql in &["", "   ", "\n\n", "\t"] {
-        let runner = conn.query_runner(sql.as_bytes());
+        let runner = conn.query_runner(sql);
         let results: Vec<_> = runner.collect();
         assert!(
             results.is_empty(),

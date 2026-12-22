@@ -1,0 +1,205 @@
+# The input and output of the reg types and the functions that look up an
+# object of the catalog by its name: regclass, regtype, regproc,
+# regprocedure, regnamespace, regrole, to_regclass and its relatives,
+# format_type, pg_input_is_valid, to_char and aclitem.
+
+@database :memory:
+
+test regclass-of-a-table-name {
+    CREATE TABLE rl_t (a int);
+    SELECT 'rl_t'::regclass;
+    SELECT 'public.rl_t'::regclass;
+    SELECT 'rl_t'::regclass::oid = (SELECT oid FROM pg_class WHERE relname = 'rl_t');
+}
+expect {
+    rl_t
+    rl_t
+    t
+}
+
+test regclass-of-a-catalog {
+    SELECT 'pg_class'::regclass;
+}
+expect {
+    pg_class
+}
+
+test regclass-output-has-the-schema-when-the-search-path-does-not-find-the-table {
+    CREATE SCHEMA rl_s;
+    CREATE TABLE rl_s.rl_u (a int);
+    SELECT 'rl_s.rl_u'::regclass;
+    SELECT oid::regclass FROM pg_class WHERE relname = 'rl_u';
+}
+expect {
+    rl_s.rl_u
+    rl_s.rl_u
+}
+
+test regclass-finds-a-table-of-the-first-schema-of-the-search-path {
+    CREATE SCHEMA rl_s;
+    CREATE TABLE rl_s.rl_u (a int);
+    SET search_path = rl_s, public;
+    SELECT 'rl_u'::regclass;
+    SELECT oid::regclass FROM pg_class WHERE relname = 'rl_u';
+}
+expect {
+    rl_u
+    rl_u
+}
+
+test regclass-of-a-missing-table {
+    SELECT 'rl_nosuch'::regclass;
+}
+@sqlstate 42P01
+expect error {
+    relation "rl_nosuch" does not exist
+}
+
+test regclass-of-a-table-of-a-missing-schema {
+    SELECT 'rl_nosuch.t'::regclass;
+}
+@sqlstate 42P01
+expect error {
+    relation "rl_nosuch.t" does not exist
+}
+
+test regclass-of-a-name-of-four-parts {
+    SELECT 'x.y.z.w'::regclass;
+}
+@sqlstate 42601
+expect error {
+    improper relation name \(too many dotted names\): x\.y\.z\.w
+}
+
+test to-regclass-of-a-missing-name-is-null {
+    CREATE TABLE rl_t (a int);
+    SELECT to_regclass('rl_nosuch') IS NULL, to_regclass('rl_nosuch.t') IS NULL, to_regclass('rl_t') IS NOT NULL;
+}
+expect {
+    t|t|t
+}
+
+test regtype-of-type-names {
+    SELECT 'int4'::regtype, 'integer[]'::regtype, 'character varying'::regtype;
+}
+expect {
+    integer|integer[]|character varying
+}
+
+test regtype-of-a-missing-type {
+    SELECT 'rl_nosuch'::regtype;
+}
+@sqlstate 42704
+expect error {
+    type "rl_nosuch" does not exist
+}
+
+test to-regtype-of-type-names {
+    SELECT to_regtype('int4'), to_regtype('rl_nosuch') IS NULL, to_regtype('integer[]');
+}
+expect {
+    integer|t|integer[]
+}
+
+test format-type-with-a-type-modifier {
+    SELECT format_type(23, -1), format_type(1043, 14), format_type(1700, 655366), format_type(1007, -1);
+}
+expect {
+    integer|character varying(10)|numeric(10,2)|integer[]
+}
+
+test regproc-and-regprocedure-of-function-names {
+    SELECT 'now'::regproc, 'pg_catalog.now'::regproc, 'abs(int4)'::regprocedure;
+}
+expect {
+    now|now|abs(integer)
+}
+
+test regnamespace-of-schema-names {
+    CREATE SCHEMA rl_s;
+    SELECT 'pg_catalog'::regnamespace, 'rl_s'::regnamespace::text;
+}
+expect {
+    pg_catalog|rl_s
+}
+
+test regnamespace-of-a-missing-schema {
+    SELECT 'rl_nosuch'::regnamespace;
+}
+@sqlstate 3F000
+expect error {
+    schema "rl_nosuch" does not exist
+}
+
+test regrole-of-a-role-name {
+    CREATE ROLE rl_role;
+    SELECT 'rl_role'::regrole, to_regrole('rl_nosuch') IS NULL;
+}
+expect {
+    rl_role|t
+}
+
+test regrole-of-a-missing-role {
+    SELECT 'rl_nosuch'::regrole;
+}
+@sqlstate 42704
+expect error {
+    role "rl_nosuch" does not exist
+}
+
+test pg-input-is-valid-of-a-type-name {
+    SELECT pg_input_is_valid('42', 'int4'), pg_input_is_valid('x', 'int4'), pg_input_is_valid('2020-01-01', 'date');
+}
+expect {
+    t|f|t
+}
+
+test to-char-of-a-timestamp-and-of-a-number {
+    SELECT to_char(timestamp '2020-03-04 05:06:07', 'YYYY-MM-DD HH24:MI:SS'), to_char(1234.5, '9G999D99');
+}
+expect {
+    2020-03-04 05:06:07| 1,234.50
+}
+
+test aclitem-input-and-output {
+    CREATE ROLE rl_acl_role;
+    SELECT 'rl_acl_role=r/postgres'::aclitem;
+}
+expect {
+    rl_acl_role=r/postgres
+}
+
+test pg-get-expr-checks-its-relation {
+    CREATE TABLE ge_c (a int CHECK (a > 0), b int DEFAULT 7);
+    SELECT pg_get_expr(adbin, 0), pg_get_expr(adbin, 4000000000) IS NULL FROM pg_attrdef WHERE adrelid = 'ge_c'::regclass;
+}
+expect {
+    7|t
+}
+
+test pg-get-expr-without-a-relation-refuses-variables {
+    CREATE TABLE ge_c (a int CHECK (a > 0));
+    SELECT pg_get_expr(conbin, 0) FROM pg_constraint WHERE conrelid = 'ge_c'::regclass;
+}
+@sqlstate 22023
+expect error {
+    expression contains variables
+}
+
+# A serial column makes its sequence before its table. The table is
+# prepared after that, and its error removes the sequence again.
+test serial-sequence-is-gone-when-the-table-fails {
+    CREATE TABLE sr_bad (id serial, b sr_nosuchtype);
+}
+@sqlstate 42704
+expect error {
+    type "sr_nosuchtype" does not exist
+}
+
+test serial-sequence-of-a-failed-table-does-not-exist {
+    CREATE TABLE sr_bad (id serial, b int CHECK (b > 'x'));
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}

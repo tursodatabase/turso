@@ -93,6 +93,11 @@ pub struct GroupByMetadata {
 pub(super) struct EmitGroupBy;
 impl EmitGroupBy {
     /// Initialize resources needed for GROUP BY processing
+    #[turso_macros::spec(requires:
+        // The sorter key zips the GROUP BY terms with these orders.
+        group_by.sort_order.len() == group_by.exprs.len()
+            && group_by.nulls_order.len() == group_by.exprs.len()
+    )]
     pub(super) fn init<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
@@ -406,6 +411,11 @@ fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Resu
     Ok(leaf_columns)
 }
 
+#[turso_macros::spec(
+    requires: non_aggregate_expressions.is_empty(),
+    ensures: |out| out.is_err()
+        || group_by_exprs_come_first(non_aggregate_expressions, &group_by.exprs),
+)]
 fn collect_non_aggregate_expressions<'a>(
     non_aggregate_expressions: &mut Vec<(&'a ast::Expr, bool)>,
     group_by: &'a GroupBy,
@@ -455,6 +465,17 @@ fn collect_non_aggregate_expressions<'a>(
         }
     }
     Ok(())
+}
+
+/// Checks the order that [TranslateCtx::non_aggregate_expressions] has: the
+/// GROUP BY terms come first, in the order of the GROUP BY clause.
+#[cfg(anodized_panic)]
+fn group_by_exprs_come_first(exprs: &[(&ast::Expr, bool)], group_by_exprs: &[ast::Expr]) -> bool {
+    exprs.len() >= group_by_exprs.len()
+        && exprs
+            .iter()
+            .zip(group_by_exprs)
+            .all(|((expr, _), group_expr)| std::ptr::eq(*expr, group_expr))
 }
 
 fn expr_contains(expr: &ast::Expr, part: &ast::Expr) -> bool {

@@ -215,15 +215,6 @@ pub enum Stmt {
 
     /// `CREATE VIRTUAL TABLE`
     CreateVirtualTable(CreateVirtualTable),
-    /// `CREATE TYPE`
-    CreateType {
-        /// `IF NOT EXISTS`
-        if_not_exists: bool,
-        /// type name
-        type_name: String,
-        /// type body
-        body: CreateTypeBody,
-    },
     /// `CREATE ROLE`
     CreateRole {
         /// role name
@@ -272,20 +263,12 @@ pub enum Stmt {
         /// The functions to drop, as the statement names them.
         functions: Vec<FunctionSignature>,
     },
-    /// `CREATE DOMAIN`
-    CreateDomain {
-        /// `IF NOT EXISTS`
-        if_not_exists: bool,
-        /// domain name
-        domain_name: String,
-        /// base type (primitive or another domain/custom type)
-        base_type: String,
-        /// default expression
-        default: Option<Box<Expr>>,
-        /// NOT NULL constraint
-        not_null: bool,
-        /// CHECK constraints
-        constraints: Vec<DomainConstraint>,
+    /// A statement that only the dialect's catalog knows, such as PostgreSQL's
+    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it a write transaction,
+    /// the catalog's instructions and a new schema cookie.
+    DialectCatalog {
+        /// The statement text as the frontend got it. The catalog parses it again.
+        sql: String,
     },
     /// `DELETE`
     Delete {
@@ -335,27 +318,6 @@ pub enum Stmt {
         if_exists: bool,
         /// view name
         view_name: QualifiedName,
-    },
-    /// `ALTER TYPE`
-    AlterType {
-        /// type name
-        type_name: String,
-        /// what changes
-        body: AlterTypeBody,
-    },
-    /// `DROP TYPE`
-    DropType {
-        /// `IF EXISTS`
-        if_exists: bool,
-        /// type name
-        type_name: String,
-    },
-    /// `DROP DOMAIN`
-    DropDomain {
-        /// `IF EXISTS`
-        if_exists: bool,
-        /// domain name
-        domain_name: String,
     },
     /// `INSERT`
     Insert {
@@ -537,19 +499,6 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
-/// What the engine tells a dialect while the dialect types a bound expression.
-pub trait TypingContext {
-    /// The type of this column, or None if the engine doesn't know it.
-    fn column_type(&self, table: TableInternalId, column: usize) -> Option<DialectType>;
-
-    /// Whether the engine can run `function` with `arg_count` arguments.
-    fn has_function(&self, function: FunctionId, arg_count: usize) -> bool;
-
-    /// Whether the engine reads a call of `name` with `arg_count` arguments
-    /// as a call of an SQL function that a user defined.
-    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool;
-}
-
 /// Returns the types of the columns and subqueries that a bound expression reads.
 /// The typer calls it to type a column reference.
 pub trait ColumnTypes {
@@ -558,18 +507,17 @@ pub trait ColumnTypes {
 
     /// The result column types of the subquery behind an [Expr::SubqueryResult].
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ValueType>;
+
+    /// The number of query levels between a column of `table` and the expression that reads
+    /// it: 0 for a table of the expression's own query, 1 for the query around it.
+    fn column_level(&self, table: TableInternalId) -> usize;
+
+    /// The tables of the queries around the subquery behind an [Expr::SubqueryResult] that the
+    /// subquery and the subqueries in it read.
+    fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId>;
 }
 
 /// SQL expression
-/// Pre-resolved field/variant index for FieldAccess expressions.
-/// Populated during binding so that translation can emit instructions directly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum FieldAccessResolution {
-    StructField { field_index: usize },
-    UnionVariant { tag_index: u8 },
-}
-
 // https://sqlite.org/syntax/expr.html
 //
 // Large and rare parts, such as subqueries and window definitions, are boxed.
@@ -597,9 +545,6 @@ pub enum Expr {
     Register {
         /// The register.
         register: usize,
-        /// The custom type of the column value the register holds, so
-        /// that operators on it work as they do on the column.
-        custom_type: Option<Box<Type>>,
     },
     /// An aggregate call that an enclosing query computes, written in a
     /// subquery that reads its value. Not SQL syntax. Like SQLite's
@@ -631,15 +576,6 @@ pub enum Expr {
     DoublyQualified(Name, Name, Name),
     /// `EXISTS` subquery
     Exists(Box<Select>),
-    /// Struct/union field access (produced by translator, not parser directly)
-    FieldAccess {
-        /// base expression (e.g., column reference)
-        base: Box<Expr>,
-        /// field or variant name
-        field: Name,
-        /// the field or variant, found when the expression is bound
-        resolved: FieldAccessResolution,
-    },
     /// call to a built-in function
     FunctionCall {
         /// function name
@@ -787,35 +723,6 @@ pub enum Expr {
     },
     /// `DEFAULT` keyword in INSERT VALUES
     Default,
-    /// `ARRAY[expr, ...]` array literal
-    Array {
-        /// elements of the array
-        elements: Vec<Box<Expr>>,
-    },
-    /// `expr[index]` subscript/element access
-    Subscript {
-        /// base expression (the array)
-        base: Box<Expr>,
-        /// index expression
-        index: Box<Expr>,
-    },
-    /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
-    TypedConst { value: Literal, ty: DialectType },
-    /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
-    /// Operators and casts are calls too. Not SQL syntax. The arguments are
-    /// typed nodes or columns.
-    TypedCall {
-        function: FunctionId,
-        args: Vec<Box<Expr>>,
-        /// The result type. PostgreSQL keeps no modifier for it.
-        result: TypeId,
-        /// The engine's comparison operator that gives the same result as
-        /// the call on its two arguments, or None. The optimizer uses a call
-        /// with a comparison as that operator, for example to seek an index.
-        /// PostgreSQL's planner finds it from the operator of an OpExpr in
-        /// pg_amop.
-        comparison: Option<Operator>,
-    },
     /// Syntax that a typed dialect resolves from types. Binding replaces it with [Expr::Typed].
     /// Example: PostgreSQL's `a + b` chooses its operator from the types of `a` and `b`.
     Unresolved(Box<Unresolved>),
@@ -859,8 +766,6 @@ pub enum ParameterKind {
     /// it. A statement binds the parameters of the other kinds, and the
     /// Variable opcode reads them.
     CallerColumn {
-        /// The custom type of the column value.
-        custom_type: Option<Box<Type>>,
         /// The collation of the column. Comparisons of the parameter use it
         /// like they use a column's collation.
         collation: Option<Box<str>>,
@@ -899,18 +804,11 @@ impl Parameter {
     }
 
     /// A parameter that stands for a column of the caller of a subprogram,
-    /// with the given custom type and collation, or for the rowid when
-    /// `is_rowid` is true.
-    pub fn for_column(
-        index: NonZeroU32,
-        custom_type: Option<Type>,
-        collation: Option<&str>,
-        is_rowid: bool,
-    ) -> Self {
+    /// with the given collation, or for the rowid when `is_rowid` is true.
+    pub fn for_column(index: NonZeroU32, collation: Option<&str>, is_rowid: bool) -> Self {
         Self {
             index,
             kind: ParameterKind::CallerColumn {
-                custom_type: custom_type.map(Box::new),
                 collation: collation.map(Into::into),
                 is_rowid,
                 dialect_type: None,
@@ -924,7 +822,6 @@ impl Parameter {
         Self {
             index,
             kind: ParameterKind::CallerColumn {
-                custom_type: None,
                 collation: None,
                 is_rowid: false,
                 dialect_type: Some(dialect_type),
@@ -944,15 +841,6 @@ impl Parameter {
         match self.kind {
             ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Declared(_) => true,
             ParameterKind::Named(_) | ParameterKind::CallerColumn { .. } => false,
-        }
-    }
-
-    /// The custom type of the column that the parameter stands for, if any.
-    pub fn custom_type(&self) -> Option<&Type> {
-        match &self.kind {
-            ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
-            ParameterKind::Declared(ty) => Some(ty),
-            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
         }
     }
 
@@ -1015,12 +903,9 @@ impl Expr {
         Expr::Binary(Box::new(lhs), operator, Box::new(rhs))
     }
 
-    /// A register that holds no custom-type value.
+    /// The value in `register`.
     pub fn register(register: usize) -> Expr {
-        Expr::Register {
-            register,
-            custom_type: None,
-        }
+        Expr::Register { register }
     }
 
     pub fn not_null(expr: Expr) -> Expr {
@@ -1225,10 +1110,6 @@ pub enum Operator {
     RightShift,
     /// `-`
     Subtract,
-    /// `@>` array contains
-    ArrayContains,
-    /// `&&` array overlap
-    ArrayOverlap,
 }
 
 impl Operator {
@@ -1243,38 +1124,6 @@ impl Operator {
                 | Operator::Equals
                 | Operator::NotEquals
         )
-    }
-
-    /// Whether the operator compares an array's elements with other values or
-    /// puts values into one array, when one of its operands is an array.
-    /// `||` of an array and a value appends the value; `||` of two values
-    /// that are not arrays joins text.
-    pub const fn compares_or_combines_array_elements(&self) -> bool {
-        match self {
-            Self::ArrayContains | Self::ArrayOverlap | Self::Concat => true,
-            Self::Add
-            | Self::And
-            | Self::ArrowRight
-            | Self::ArrowRightShift
-            | Self::BitwiseAnd
-            | Self::BitwiseOr
-            | Self::BitwiseNot
-            | Self::Equals
-            | Self::Divide
-            | Self::Greater
-            | Self::GreaterEquals
-            | Self::Is
-            | Self::IsNot
-            | Self::LeftShift
-            | Self::Less
-            | Self::LessEquals
-            | Self::Modulus
-            | Self::Multiply
-            | Self::NotEquals
-            | Self::Or
-            | Self::RightShift
-            | Self::Subtract => false,
-        }
     }
 
     /// Returns true if this operator is a comparison operator that may need affinity conversion
@@ -1517,6 +1366,9 @@ pub enum SelectTable {
         select: Select,
         alias: Option<As>,
         lateral: bool,
+        /// The subquery is an input of a set operation, written as a subquery because it has
+        /// its own ORDER BY, LIMIT, OFFSET or WITH. The SQLite parser writes false.
+        set_operation_input: bool,
     },
     /// subquery
     Sub(FromClause, Option<As>),
@@ -1530,7 +1382,7 @@ pub struct TableCallColumns {
     /// `WITH ORDINALITY`: one more column, the number of the row.
     pub ordinality: bool,
     /// The column alias list `AS t(a, b)`.
-    aliases: Vec<Name>,
+    pub aliases: Vec<Name>,
     /// The column definition list `AS t(a int, b text)`, for a function that
     /// returns `record`.
     pub definitions: Vec<ColumnDefinition>,
@@ -1686,14 +1538,6 @@ impl Name {
         Self {
             value: NameText::const_new(""),
             quote: None,
-        }
-    }
-    /// Create a name parsed from a bracket-quoted identifier (`[name]`),
-    /// remembering the bracket quoting so the name renders back as written.
-    pub fn bracketed(s: String) -> Self {
-        Self {
-            value: NameText::from(s),
-            quote: Some('['),
         }
     }
     /// Parse name from the string (e.g. handle quoting and handle escaped quotes)
@@ -2113,89 +1957,6 @@ pub enum PolicyCommand {
     Update,
     /// `FOR DELETE`
     Delete,
-}
-
-/// Operator mapping in a `CREATE TYPE` body
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TypeOperator {
-    /// operator symbol: "+", "-", "*", "/", "%"
-    pub op: String,
-    /// function name to call, or None for naked operators (use the base type's operator)
-    pub func_name: Option<String>,
-}
-
-/// A parameter in a `CREATE TYPE` definition, with an optional type annotation.
-/// e.g. `value text` or `maxlen integer` or just `maxlen` (untyped, backward compat).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TypeParam {
-    pub name: String,
-    /// Type annotation. None means untyped (backward compat).
-    pub ty: Option<String>,
-}
-
-/// A single named CHECK constraint on a domain
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DomainConstraint {
-    /// CONSTRAINT name (optional)
-    pub name: Option<String>,
-    /// CHECK expression using `value` placeholder
-    pub check: Box<Expr>,
-}
-
-/// Body of a `CREATE TYPE` statement
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum CreateTypeBody {
-    /// `CREATE TYPE name AS STRUCT(field1 type1, field2 type2, ...)`
-    Struct(Vec<TypeField>),
-    /// `CREATE TYPE name AS UNION(variant1 type1, variant2 type2, ...)`
-    Union(Vec<TypeField>),
-    /// `CREATE TYPE name AS ENUM ('label1' [= id1], 'label2' [= id2], ...)
-    /// [IDENTITY n]`. The labels are in the order the type sorts its values.
-    Enum {
-        labels: Vec<EnumLabel>,
-        /// A number that tells this type from every other enum type, and
-        /// stays the same when its labels change. The statement does not
-        /// have to give one.
-        identity: Option<u64>,
-    },
-}
-
-/// What `ALTER TYPE` changes in an enum type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum AlterTypeBody {
-    /// `ADD VALUE [IF NOT EXISTS] 'label' [BEFORE 'other' | AFTER 'other']`.
-    /// Without a position the label is the last one.
-    AddValue {
-        label: String,
-        if_not_exists: bool,
-        position: Option<EnumPosition>,
-    },
-    /// `RENAME VALUE 'from' TO 'to'`
-    RenameValue { from: String, to: String },
-}
-
-/// Where `ALTER TYPE ... ADD VALUE` puts the new label, next to an
-/// existing one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum EnumPosition {
-    Before(String),
-    After(String),
-}
-
-/// A label of an enum type, as `'ok' = 5` in `ENUM ('sad' = 3, 'ok' = 5)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EnumLabel {
-    pub label: String,
-    /// The integer a column stores for the label. Without one, the label gets
-    /// the id after the one before it, and the first label gets 1.
-    pub id: Option<i64>,
 }
 
 /// `CREATE TABLE` body
@@ -2898,23 +2659,9 @@ pub struct CommonTableExpr {
     pub select: Select,
 }
 
-/// A field in a STRUCT or UNION type declaration, e.g. `x INT` in `STRUCT(x INT, y TEXT)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TypeField {
-    /// field/variant name
-    pub name: Name,
-    /// field/variant type (recursive — allows nested STRUCT/UNION)
-    pub field_type: Type,
-}
-
 /// The most dimensions an array type can have. A column stores its number of
 /// dimensions in three bits.
 pub const MAX_ARRAY_DIMENSIONS: u32 = 7;
-
-/// The most dimensions that an array value has, and the most subscripts that
-/// one subscript expression takes, as in PostgreSQL.
-pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
 
 /// Column type
 // https://sqlite.org/syntax/type-name.html
@@ -2947,6 +2694,9 @@ pub enum TypeSize {
     MaxSize(Box<Expr>),
     /// precision
     TypeSize(Box<Expr>, Box<Expr>),
+    /// Three or more modifiers, as in `numeric(1, 2, 3)`. Only the PostgreSQL parser writes
+    /// them, because there a type's typmodin function decides how many modifiers it takes.
+    Modifiers(Vec<Box<Expr>>),
 }
 
 /// Transaction types

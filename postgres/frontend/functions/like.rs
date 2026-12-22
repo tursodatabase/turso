@@ -36,7 +36,7 @@ use crate::functions::error::{
 use crate::functions::pg_locale::{
     pg_newlocale_from_collation, pg_strncoll, str_tolower, PgLocale,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     namelike,
@@ -52,8 +52,6 @@ pub(super) const PORTS: &[Port] = ports![
     like_escape,
     like_escape_bytea,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `name LIKE text`.
 fn namelike(call: &Call<'_>) -> Result<Value> {
