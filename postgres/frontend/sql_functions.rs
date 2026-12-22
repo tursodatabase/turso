@@ -533,14 +533,14 @@ pub(crate) fn create_statement(
             }
         }
     }
-    let body = Box::new(definition.body.clone());
+    let inlined_expression = Some(Box::new(definition.body.clone()));
     crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
     Ok(ast::Stmt::CreateFunction {
         or_replace: stmt.or_replace,
         name: qualified_name(&schema_name, &stmt.name),
         argument_count,
         types: None,
-        body,
+        inlined_expression,
         sql: stmt.sql.clone(),
     })
 }
