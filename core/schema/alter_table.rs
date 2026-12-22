@@ -5,7 +5,7 @@ use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
     extract_view_columns, takes_renamed_column_name, ViewColumnSchema, ViewTable,
 };
-use crate::translate::expr::{walk_expr_mut, WalkControl};
+use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
 use crate::util::normalize_ident;
 use crate::{
     schema::{Column, Schema},
@@ -151,6 +151,42 @@ mod rename_column_view {
         }
     }
 
+    /// The FROM items of one SELECT of a view body, for
+    /// [resolve_order_by_term].
+    struct ViewOrderByScope<'a> {
+        sources: &'a [ViewSourceInfo],
+        /// The qualifiers that name this database, as
+        /// [ViewColumnRename::local_qualifiers] has them.
+        local_qualifiers: &'a [String],
+    }
+
+    impl OrderByScope for ViewOrderByScope<'_> {
+        fn source_count(&self) -> usize {
+            self.sources.len()
+        }
+
+        fn has_column(&self, source: usize, column: &str) -> bool {
+            self.sources[source].columns_before.contains(column)
+        }
+
+        fn is_named(&self, source: usize, database: Option<&str>, qualifier: &str) -> bool {
+            let source = &self.sources[source];
+            match database {
+                None => source.matches_qualified(qualifier, self.local_qualifiers),
+                Some(database) => {
+                    self.local_qualifiers.iter().any(|local| local == database)
+                        && source.matches_qualified(qualifier, &[database.to_string()])
+                }
+            }
+        }
+
+        fn renames_column(&self, source: usize) -> bool {
+            let source = &self.sources[source];
+            // The rename map of a source has no key but the renamed column.
+            source.is_target_table || !source.rename_map.is_empty()
+        }
+    }
+
     /// The rename of the column `old_column` of the table `target_table` to
     /// `new_column` in the SQL of a view, and in the views that view reads.
     struct ViewColumnRename<'a> {
@@ -262,29 +298,72 @@ mod rename_column_view {
                 }
             }
 
-            let mut scope_sources = self.rewrite_one_select(
-                &mut select.body.select,
-                &ctes,
-                outer_scopes,
-                &mut changed,
-            )?;
-
-            for compound in &mut select.body.compounds {
-                let compound_sources = self.rewrite_one_select(
-                    &mut compound.select,
+            // The sources of each SELECT of the compound, in order. The FROM
+            // clauses come first, so that the ORDER BY terms resolve with the
+            // result columns from before the rename changes them.
+            let mut select_sources = Vec::with_capacity(1 + select.body.compounds.len());
+            for one_select in one_selects_mut(&mut select.body) {
+                select_sources.push(self.rewrite_from_of(
+                    one_select,
                     &ctes,
                     outer_scopes,
                     &mut changed,
+                )?);
+            }
+            let order_by_terms: Vec<Option<OrderByTerm>> = {
+                let scopes: Vec<Option<ViewOrderByScope>> = select_sources
+                    .iter()
+                    .map(|sources| {
+                        sources.as_deref().map(|sources| ViewOrderByScope {
+                            sources,
+                            local_qualifiers: &self.local_qualifiers,
+                        })
+                    })
+                    .collect();
+                select
+                    .order_by
+                    .iter()
+                    .map(|sorted_col| {
+                        resolve_order_by_term(
+                            self.schema.ident_rules(),
+                            &select.body,
+                            &scopes,
+                            &sorted_col.expr,
+                            self.old_column,
+                        )
+                    })
+                    .collect()
+            };
+            for (one_select, sources) in one_selects_mut(&mut select.body).zip(&select_sources) {
+                self.rewrite_one_select_exprs(
+                    one_select,
+                    sources.as_deref(),
+                    outer_scopes,
+                    &mut changed,
                 )?;
-                if scope_sources.is_none() {
-                    scope_sources = compound_sources;
+            }
+            let scope_sources = select_sources.iter().flatten().next();
+
+            for (sorted_col, term) in select.order_by.iter_mut().zip(order_by_terms) {
+                let sources = match term {
+                    Some(OrderByTerm::Kept) => continue,
+                    Some(OrderByTerm::NewName) => {
+                        rename_order_by_name(
+                            &mut sorted_col.expr,
+                            ast::Name::exact(self.new_column.to_string()),
+                        );
+                        changed = true;
+                        continue;
+                    }
+                    Some(OrderByTerm::Select(index)) => select_sources[index].as_ref(),
+                    None => scope_sources,
+                };
+                if let Some(sources) = sources {
+                    self.rewrite_expr(&mut sorted_col.expr, sources, outer_scopes, &mut changed)?;
                 }
             }
 
-            if let Some(ref sources) = scope_sources {
-                for sorted_col in &mut select.order_by {
-                    self.rewrite_expr(&mut sorted_col.expr, sources, outer_scopes, &mut changed)?;
-                }
+            if let Some(sources) = scope_sources {
                 if let Some(ref mut limit) = select.limit {
                     self.rewrite_expr(&mut limit.expr, sources, outer_scopes, &mut changed)?;
                     if let Some(ref mut offset) = limit.offset {
@@ -296,7 +375,9 @@ mod rename_column_view {
             Ok(changed)
         }
 
-        fn rewrite_one_select(
+        /// Rewrites the FROM clause of `one_select`, and returns its FROM
+        /// items, or None for a VALUES.
+        fn rewrite_from_of(
             &mut self,
             one_select: &mut ast::OneSelect,
             ctes: &HashMap<String, ViewSourceInfo>,
@@ -304,22 +385,37 @@ mod rename_column_view {
             changed: &mut bool,
         ) -> Result<Option<Vec<ViewSourceInfo>>> {
             match one_select {
+                ast::OneSelect::Select { from, .. } => Ok(Some(match from {
+                    Some(from_clause) => {
+                        self.rewrite_from_clause(from_clause, ctes, outer_scopes, changed)?
+                    }
+                    None => Vec::new(),
+                })),
+                ast::OneSelect::Values(_) => Ok(None),
+            }
+        }
+
+        /// Rewrites the expressions of `one_select` outside its FROM clause,
+        /// with the FROM items `sources` that [Self::rewrite_from_of] gave.
+        fn rewrite_one_select_exprs(
+            &mut self,
+            one_select: &mut ast::OneSelect,
+            sources: Option<&[ViewSourceInfo]>,
+            outer_scopes: &[&[ViewSourceInfo]],
+            changed: &mut bool,
+        ) -> Result<()> {
+            match one_select {
                 ast::OneSelect::Select {
                     columns,
-                    from,
+                    from: _,
                     where_clause,
                     group_by,
                     window_clause,
                     distinctness,
                 } => {
-                    let sources = if let Some(ref mut from_clause) = from {
-                        self.rewrite_from_clause(from_clause, ctes, outer_scopes, changed)?
-                    } else {
-                        Vec::new()
-                    };
-
+                    let sources = sources.expect("a SELECT has FROM items");
                     let mut rewrite = |expr: &mut ast::Expr| {
-                        self.rewrite_expr(expr, &sources, outer_scopes, changed)
+                        self.rewrite_expr(expr, sources, outer_scopes, changed)
                     };
                     for col in columns {
                         if let ast::ResultColumn::Expr(expr, _) = col {
@@ -351,8 +447,6 @@ mod rename_column_view {
                             rewrite(&mut sorted.expr)?;
                         }
                     }
-
-                    Ok(Some(sources))
                 }
                 ast::OneSelect::Values(values) => {
                     for row in values {
@@ -360,9 +454,9 @@ mod rename_column_view {
                             self.rewrite_expr(expr, &[], outer_scopes, changed)?;
                         }
                     }
-                    Ok(None)
                 }
             }
+            Ok(())
         }
 
         fn rewrite_from_clause(
@@ -1111,53 +1205,305 @@ pub(crate) fn output_column_aliases(
         .collect()
 }
 
-/// Returns true when `expr` is a bare identifier that names the renamed column
-/// and resolves to one of the SELECT's output column aliases (in the body or
-/// any compound arm). Per SQLite's ORDER BY resolution rules, such a reference
-/// is to the alias label, not to a FROM-clause column, so a column rename
-/// must leave it alone.
-///
-/// Cheap in the common case: short-circuits before scanning aliases when the
-/// expr is not a bare identifier or does not match `old_col`.
-pub(crate) fn is_order_by_alias_ref(
-    rules: &dyn IdentRules,
-    body: &ast::SelectBody,
-    expr: &ast::Expr,
-    old_col: &str,
-) -> bool {
-    let name = match expr {
-        ast::Expr::Id(n) | ast::Expr::Name(n) => n.as_str(),
-        _ => return false,
-    };
-    if !same(rules, name, old_col) {
-        return false;
-    }
-    one_select_has_explicit_alias(rules, &body.select, name)
-        || body
-            .compounds
-            .iter()
-            .any(|c| one_select_has_explicit_alias(rules, &c.select, name))
+/// How SQLite decides an ORDER BY term that reads the renamed column, see
+/// [resolve_order_by_term].
+pub(crate) enum OrderByTerm {
+    /// The term is the name of an output column whose name the rename does
+    /// not change: an output column alias, or a column of a `*` that does
+    /// not take the new name. SQLite does not resolve such a term in a FROM
+    /// clause, so the rename leaves it alone.
+    Kept,
+    /// The term is the name of a column of a `*` that takes the new name, and
+    /// no column has the name after the rename. The rename gives the term the
+    /// new name with [rename_order_by_name], so that the term still names
+    /// that column.
+    NewName,
+    /// The SELECT of the compound at this index, 0 for the first, decides
+    /// the term. The rename resolves the term in the FROM clause of that
+    /// SELECT.
+    Select(usize),
 }
 
-// Only user-provided aliases (`AS x` or elided form) block ORDER BY rewriting.
-// `As::ImplicitColumnName` is synthesized by the parser from the original
-// expression text to label unaliased columns and is decoupled from the
-// underlying expression — it must not be treated as an alias for rename
-// purposes, since SQLite rewrites such ORDER BY refs along with the column.
-fn one_select_has_explicit_alias(
+/// The FROM items of one SELECT, with the column names from before the
+/// rename, as [resolve_order_by_term] sees them. Names are normalized.
+pub(crate) trait OrderByScope {
+    /// The number of FROM items.
+    fn source_count(&self) -> usize;
+    /// Whether the FROM item at `source` has a column named `column`.
+    fn has_column(&self, source: usize, column: &str) -> bool;
+    /// Whether `qualifier` names the FROM item at `source`, when the
+    /// database qualifier `database` is written before it or None is.
+    fn is_named(&self, source: usize, database: Option<&str>, qualifier: &str) -> bool;
+    /// Whether the column of the FROM item at `source` that has the name of
+    /// the renamed column takes the new name. That is so for the renamed
+    /// column itself, and for a column of a view or subquery that reads it.
+    fn renames_column(&self, source: usize) -> bool;
+}
+
+/// How SQLite decides the ORDER BY term `term` of a SELECT with `body`, when
+/// the term reads a column named `old_col`. `scopes` has the FROM items of
+/// each SELECT of `body`, in order, or None for a VALUES. `body` must have
+/// the result columns from before the rename. Returns None when the term
+/// does not read `old_col`, or when no SELECT decides it.
+///
+/// SQLite tries the SELECTs of a compound from left to right
+/// (resolveCompoundOrderBy in resolve.c), and the first SELECT that resolves
+/// the term decides it. A term that is a bare name first matches the name of
+/// an output column (resolveAsName): an output column alias, or a column of
+/// a `*`. Else the term matches a result column that is the same expression
+/// (sqlite3ExprCompare) when the names of both resolve in the FROM clause of
+/// the SELECT. A SELECT that is not a compound decides its ORDER BY terms in
+/// the same way.
+///
+/// SQLite does not change a term that names a column of a `*`, so after the
+/// rename, such a term can sort by another column, or SQLite refuses the
+/// rename. When the column of the `*` takes the new name, as the renamed
+/// column does, or a column of a view or subquery that reads it, and no
+/// column has the name after the rename, Turso changes the term with the
+/// column, so that the term still sorts by the same column. When a column
+/// still has the name, Turso keeps the term, as SQLite does.
+pub(crate) fn resolve_order_by_term(
     rules: &dyn IdentRules,
-    one_select: &ast::OneSelect,
+    body: &ast::SelectBody,
+    scopes: &[Option<impl OrderByScope>],
+    term: &ast::Expr,
+    old_col: &str,
+) -> Option<OrderByTerm> {
+    if !crate::util::check_expr_references_column(term, old_col) {
+        return None;
+    }
+    let term = skip_parens_and_collate(term);
+    let decision = one_selects(body).zip(scopes).enumerate().find_map(
+        |(index, (one_select, scope))| match (one_select, scope) {
+            (ast::OneSelect::Select { columns, .. }, Some(scope)) => {
+                resolve_order_by_term_in(rules, index, columns, scope, term)
+            }
+            _ => None,
+        },
+    )?;
+    // SQLite keeps the term, and accepts the rename when the term still
+    // names a column after it. Turso then keeps the term too.
+    if let (OrderByTerm::NewName, ast::Expr::Id(name) | ast::Expr::Name(name)) = (&decision, term) {
+        if name_resolves_after_rename(rules, body, scopes, &normalize_ident(rules, name.as_str())) {
+            return Some(OrderByTerm::Kept);
+        }
+    }
+    Some(decision)
+}
+
+/// Whether, after the rename, the name `name` still names an output column
+/// of a SELECT of `body`, or for a SELECT that is not a compound, a column of
+/// its FROM items. Columns that take the new name no longer count. `scopes`
+/// has the FROM items of each SELECT of `body`, as [resolve_order_by_term]
+/// has them.
+fn name_resolves_after_rename(
+    rules: &dyn IdentRules,
+    body: &ast::SelectBody,
+    scopes: &[Option<impl OrderByScope>],
     name: &str,
 ) -> bool {
-    let ast::OneSelect::Select { columns, .. } = one_select else {
-        return false;
-    };
-    columns.iter().any(|col| match col {
-        ast::ResultColumn::Expr(_, Some(alias)) if alias.is_explicit() => {
-            same(rules, alias.name().as_str(), name)
-        }
-        _ => false,
+    let compound = !body.compounds.is_empty();
+    one_selects(body).zip(scopes).any(|(one_select, scope)| {
+        let (ast::OneSelect::Select { columns, .. }, Some(scope)) = (one_select, scope) else {
+            return false;
+        };
+        // A FROM item, or the one that `qualifier` names, whose column
+        // of the name keeps the name.
+        let keeps_name = |qualifier: Option<&ast::Name>| {
+            let qualifier = qualifier.map(|qualifier| normalize_ident(rules, qualifier.as_str()));
+            (0..scope.source_count()).any(|source| {
+                qualifier
+                    .as_deref()
+                    .is_none_or(|qualifier| scope.is_named(source, None, qualifier))
+                    && scope.has_column(source, name)
+                    && !scope.renames_column(source)
+            })
+        };
+        let output_has_name = columns.iter().any(|column| match column {
+            ast::ResultColumn::Expr(_, Some(alias)) if alias.is_explicit() => {
+                same(rules, alias.name().as_str(), name)
+            }
+            // A compound term matches a result column that is the same
+            // column of a FROM item.
+            ast::ResultColumn::Expr(expr, _) => {
+                compound
+                    && match skip_parens_and_collate(expr) {
+                        ast::Expr::Id(column) | ast::Expr::Name(column) => {
+                            same(rules, column.as_str(), name) && keeps_name(None)
+                        }
+                        ast::Expr::Qualified(qualifier, column) => {
+                            same(rules, column.as_str(), name) && keeps_name(Some(qualifier))
+                        }
+                        _ => false,
+                    }
+            }
+            ast::ResultColumn::Star => keeps_name(None),
+            ast::ResultColumn::TableStar(qualifier) => keeps_name(Some(qualifier)),
+        });
+        output_has_name || (!compound && keeps_name(None))
     })
+}
+
+/// How the SELECT at `index`, with the result columns `columns` and the FROM
+/// items `scope`, decides the ORDER BY term `term`, a term without
+/// parentheses or COLLATE around it. None when the SELECT does not resolve
+/// the term.
+///
+/// Only user-provided aliases (`AS x` or elided form) are aliases here.
+/// `As::ImplicitColumnName` is synthesized by the parser from the original
+/// expression text to label unaliased columns and is decoupled from the
+/// underlying expression. SQLite rewrites ORDER BY refs to such a column along
+/// with the column.
+fn resolve_order_by_term_in(
+    rules: &dyn IdentRules,
+    index: usize,
+    columns: &[ast::ResultColumn],
+    scope: &impl OrderByScope,
+    term: &ast::Expr,
+) -> Option<OrderByTerm> {
+    if let ast::Expr::Id(name) | ast::Expr::Name(name) = term {
+        let name = normalize_ident(rules, name.as_str());
+        // A `*` has a column of each column of the FROM items that it reads.
+        let star_column = |qualifier: Option<&ast::Name>| {
+            let qualifier = qualifier.map(|qualifier| normalize_ident(rules, qualifier.as_str()));
+            (0..scope.source_count())
+                .find(|&source| {
+                    qualifier
+                        .as_deref()
+                        .is_none_or(|qualifier| scope.is_named(source, None, qualifier))
+                        && scope.has_column(source, &name)
+                })
+                .map(|source| {
+                    if scope.renames_column(source) {
+                        OrderByTerm::NewName
+                    } else {
+                        OrderByTerm::Kept
+                    }
+                })
+        };
+        let by_name = columns.iter().find_map(|column| match column {
+            ast::ResultColumn::Expr(_, Some(alias)) if alias.is_explicit() => {
+                same(rules, alias.name().as_str(), &name).then_some(OrderByTerm::Kept)
+            }
+            ast::ResultColumn::Expr(..) => None,
+            ast::ResultColumn::Star => star_column(None),
+            ast::ResultColumn::TableStar(qualifier) => star_column(Some(qualifier)),
+        });
+        if by_name.is_some() {
+            return by_name;
+        }
+    }
+    let term_source = order_by_column_source(rules, scope, term);
+    let canonical_term = canonical_order_by_expr(rules, scope, term)?;
+    columns
+        .iter()
+        .any(|column| match column {
+            ast::ResultColumn::Expr(expr, _) => canonical_order_by_expr(rules, scope, expr)
+                .is_some_and(|canonical| {
+                    crate::util::exprs_are_equivalent_as_written(&canonical_term, &canonical)
+                }),
+            ast::ResultColumn::Star => term_source.is_some(),
+            ast::ResultColumn::TableStar(qualifier) => {
+                term_source.as_ref().is_some_and(|(source, _)| {
+                    scope.is_named(*source, None, &normalize_ident(rules, qualifier.as_str()))
+                })
+            }
+        })
+        .then_some(OrderByTerm::Select(index))
+}
+
+/// `expr` without the parentheses and COLLATE around it, and with each
+/// column reference in one form for the FROM item of `scope` and the column
+/// that it names. So two expressions that SQLite resolves to the same
+/// columns compare equal. None when a column reference outside subqueries
+/// names no FROM item of `scope`, or more than one.
+fn canonical_order_by_expr(
+    rules: &dyn IdentRules,
+    scope: &impl OrderByScope,
+    expr: &ast::Expr,
+) -> Option<ast::Expr> {
+    let mut canonical = skip_parens_and_collate(expr).clone();
+    let mut resolved = true;
+    walk_expr_mut(
+        &mut canonical,
+        &mut |e: &mut ast::Expr| -> Result<WalkControl> {
+            if let Some((source, column)) = order_by_column_source(rules, scope, e) {
+                *e = ast::Expr::Qualified(
+                    ast::Name::exact(source.to_string()),
+                    ast::Name::exact(column),
+                );
+            } else if matches!(
+                e,
+                ast::Expr::Id(_)
+                    | ast::Expr::Name(_)
+                    | ast::Expr::Qualified(..)
+                    | ast::Expr::DoublyQualified(..)
+            ) {
+                resolved = false;
+            }
+            Ok(WalkControl::Continue)
+        },
+    )
+    .expect("the closure does not fail");
+    resolved.then_some(canonical)
+}
+
+/// The FROM item of `scope` that the column reference `expr` names, by its
+/// index, and the normalized name of the column. None when `expr` is not a
+/// column reference, or when no FROM item has the column, or more than one.
+fn order_by_column_source(
+    rules: &dyn IdentRules,
+    scope: &impl OrderByScope,
+    expr: &ast::Expr,
+) -> Option<(usize, String)> {
+    let (database, qualifier, column) = match expr {
+        ast::Expr::Id(column) | ast::Expr::Name(column) => (None, None, column),
+        ast::Expr::Qualified(qualifier, column) => (None, Some(qualifier), column),
+        ast::Expr::DoublyQualified(database, qualifier, column) => {
+            (Some(database), Some(qualifier), column)
+        }
+        _ => return None,
+    };
+    let normalize = |name: &ast::Name| normalize_ident(rules, name.as_str());
+    let database = database.map(normalize);
+    let qualifier = qualifier.map(normalize);
+    let column = normalize(column);
+    let mut sources = (0..scope.source_count()).filter(|&source| {
+        scope.has_column(source, &column)
+            && qualifier
+                .as_deref()
+                .is_none_or(|qualifier| scope.is_named(source, database.as_deref(), qualifier))
+    });
+    let source = sources.next()?;
+    sources.next().is_none().then_some((source, column))
+}
+
+/// The SELECTs of the compound `body`, in order.
+pub(crate) fn one_selects(body: &ast::SelectBody) -> impl Iterator<Item = &ast::OneSelect> {
+    std::iter::once(&body.select).chain(body.compounds.iter().map(|compound| &compound.select))
+}
+
+/// The SELECTs of the compound `body`, in order, to change them.
+fn one_selects_mut(body: &mut ast::SelectBody) -> impl Iterator<Item = &mut ast::OneSelect> {
+    std::iter::once(&mut body.select).chain(
+        body.compounds
+            .iter_mut()
+            .map(|compound| &mut compound.select),
+    )
+}
+
+/// Gives the name in `term`, an ORDER BY term that [OrderByTerm::NewName]
+/// decides, the name `new_name`. The parentheses and COLLATE around the name
+/// stay.
+pub(crate) fn rename_order_by_name(term: &mut ast::Expr, new_name: ast::Name) {
+    match term {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            rename_order_by_name(&mut exprs[0], new_name)
+        }
+        ast::Expr::Collate(inner, _) => rename_order_by_name(inner, new_name),
+        ast::Expr::Id(name) | ast::Expr::Name(name) => *name = new_name,
+        _ => crate::turso_assert!(false, "OrderByTerm::NewName decides only a name"),
+    }
 }
 
 pub fn rewrite_select_table_refs(

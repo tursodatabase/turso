@@ -125,3 +125,504 @@ expect {
     CREATE VIEW v4 AS SELECT main.t.q FROM t, w AS t
     1|1|1|1
 }
+
+# An ORDER BY term that names an alias of the result sorts by that alias. So
+# the rename keeps it, also when the alias has the name of the renamed
+# column.
+test rename-column-keeps-order-by-term-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+    SELECT * FROM v;
+}
+expect {
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY a
+    10
+    20
+}
+
+# SQLite skips parentheses and COLLATE around an ORDER BY term, so these
+# terms name the alias too, in a view and in a trigger. The trigger also has
+# a compound SELECT, as the tests that follow it.
+test rename-column-keeps-order-by-term-in-parentheses-or-with-collate-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE VIEW v AS SELECT b AS a FROM t ORDER BY (a);
+    CREATE VIEW w AS SELECT b AS a FROM t ORDER BY a COLLATE nocase;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    10
+    20
+    10
+    20
+}
+
+test rename-column-keeps-order-by-term-of-a-trigger-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE TABLE log(x, y);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT b AS a, 0 FROM t ORDER BY (a);
+        INSERT INTO log SELECT b AS a, 1 FROM t ORDER BY a COLLATE nocase;
+        INSERT INTO log SELECT a, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT x, y FROM log ORDER BY rowid;
+}
+expect {
+    10|0
+    20|0
+    10|1
+    20|1
+    1|20
+    1|20
+    2|10
+    2|10
+}
+
+# In a compound SELECT, SQLite tries the SELECTs from left to right. The
+# first SELECT with an alias of the name, or with a result column of the
+# name, decides. So the rename changes a term that a column of the first
+# SELECT names, also when a later SELECT has an alias of that name. A result
+# column `a + 0` is not a column of the name, so the alias of the second
+# SELECT decides.
+test rename-column-changes-order-by-term-of-a-compound-that-a-column-names-first {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW v AS SELECT a, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    CREATE VIEW w AS SELECT a AS x, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    1|20
+    1|20
+    2|10
+    2|10
+    1|20
+    1|20
+    2|10
+    2|10
+}
+
+test rename-column-keeps-order-by-term-of-a-compound-that-an-alias-names-first {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW w AS SELECT a + 0, b FROM t UNION ALL SELECT a, b AS a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM w;
+}
+expect {
+    2|10
+    2|10
+    1|20
+    1|20
+}
+
+test rename-column-keeps-order-by-term-of-a-compound-in-parentheses-that-names-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE TABLE log(x);
+    CREATE TABLE go(g);
+    CREATE VIEW v AS SELECT a AS a FROM t UNION ALL SELECT c FROM u ORDER BY (a);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT a AS a FROM t UNION ALL SELECT c FROM u ORDER BY (a);
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+    SELECT * FROM v;
+    SELECT x FROM log ORDER BY rowid;
+}
+expect {
+    CREATE VIEW v AS SELECT q AS a FROM t UNION ALL SELECT c FROM u ORDER BY (a)
+    1
+    2
+    6
+    7
+    1
+    2
+    6
+    7
+}
+
+# The SELECT that decides the term also decides whether the term names the
+# renamed column: the rename resolves the term in the FROM clause of that
+# SELECT. A `*` that has a column of the name decides too.
+test rename-column-keeps-order-by-term-that-a-select-of-another-table-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE VIEW v AS SELECT b FROM t UNION ALL SELECT a FROM u ORDER BY a;
+    CREATE VIEW w AS SELECT b, 0 FROM t UNION ALL SELECT * FROM u ORDER BY a;
+    CREATE VIEW x AS SELECT u.* FROM u UNION ALL SELECT a, b FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    SELECT * FROM w;
+    SELECT * FROM x;
+}
+expect {
+    3
+    5
+    10
+    20
+    3|7
+    5|6
+    10|0
+    20|0
+    1|20
+    2|10
+    3|7
+    5|6
+}
+
+test rename-column-changes-order-by-term-that-a-later-select-of-the-table-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE VIEW v AS SELECT c FROM u UNION ALL SELECT a FROM t ORDER BY a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+}
+expect {
+    1
+    2
+    6
+    7
+}
+
+test rename-column-resolves-order-by-term-of-a-trigger-compound-in-the-deciding-select {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE TABLE log(x);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT b FROM t UNION ALL SELECT a FROM u UNION ALL SELECT c AS a FROM u ORDER BY a;
+        INSERT INTO log SELECT c FROM u UNION ALL SELECT a FROM t ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT x FROM log ORDER BY rowid;
+}
+expect {
+    3
+    5
+    6
+    7
+    10
+    20
+    1
+    2
+    6
+    7
+}
+
+# A term of any shape resolves in the first SELECT whose result has the same
+# expression, with the names of both resolved in the FROM clause of that
+# SELECT. A qualified term also matches a column of a `*`.
+test rename-column-resolves-qualified-order-by-term-in-the-deciding-select {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE VIEW v1 AS SELECT c FROM u UNION ALL SELECT a FROM t ORDER BY t.a;
+    CREATE VIEW v2 AS SELECT c FROM u UNION ALL SELECT a FROM t ORDER BY (t.a);
+    CREATE VIEW v3 AS SELECT c FROM u UNION ALL SELECT a FROM t ORDER BY main.t.a;
+    CREATE VIEW v4 AS SELECT c FROM u UNION ALL SELECT y.a FROM t AS y ORDER BY y.a;
+    CREATE VIEW v5 AS SELECT c, a FROM u UNION ALL SELECT * FROM t ORDER BY t.a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v1', 'v3', 'v4', 'v5') ORDER BY name;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+    SELECT * FROM v3;
+    SELECT * FROM v4;
+    SELECT * FROM v5;
+}
+expect {
+    CREATE VIEW v1 AS SELECT c FROM u UNION ALL SELECT q FROM t ORDER BY t.q
+    CREATE VIEW v3 AS SELECT c FROM u UNION ALL SELECT q FROM t ORDER BY main.t.q
+    CREATE VIEW v4 AS SELECT c FROM u UNION ALL SELECT y.q FROM t AS y ORDER BY y.q
+    CREATE VIEW v5 AS SELECT c, a FROM u UNION ALL SELECT * FROM t ORDER BY t.q
+    1
+    2
+    6
+    7
+    1
+    2
+    6
+    7
+    1
+    2
+    6
+    7
+    1
+    2
+    6
+    7
+    1|20
+    2|10
+    6|5
+    7|3
+}
+
+test rename-column-resolves-expression-order-by-term-in-the-deciding-select {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE VIEW v1 AS SELECT b FROM t UNION ALL SELECT a + 1 FROM u ORDER BY a + 1;
+    CREATE VIEW v2 AS SELECT a + 1 FROM t UNION ALL SELECT c FROM u ORDER BY a + 1;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+}
+expect {
+    4
+    6
+    10
+    20
+    2
+    3
+    6
+    7
+}
+
+# A `qualifier.*` has only the columns of the FROM item that the qualifier
+# names. Here x has no column a, so the alias of the second SELECT decides
+# the term, and the rename keeps it.
+test rename-column-keeps-order-by-term-that-a-star-of-another-table-does-not-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE x(p, r);
+    INSERT INTO x VALUES (100, 200);
+    CREATE TABLE log(m, n);
+    CREATE TABLE go(g);
+    CREATE VIEW v AS SELECT x.* FROM x, t UNION ALL SELECT b AS a, 0 FROM t ORDER BY a;
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT x.* FROM x, t UNION ALL SELECT b AS a, 0 FROM t ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM v;
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    10|0
+    20|0
+    100|200
+    100|200
+    10|0
+    20|0
+    100|200
+    100|200
+}
+
+test rename-column-keeps-order-by-term-that-a-later-select-names-beside-a-star {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (2, 10), (1, 20);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE TABLE x(c);
+    INSERT INTO x VALUES (9);
+    CREATE TABLE log(n);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT x.* FROM t, x UNION ALL SELECT a FROM u ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT n FROM log;
+}
+expect {
+    3
+    5
+    9
+    9
+}
+
+# A column of a `*` also takes the new name when it reads the renamed
+# column through a view or a subquery. Turso then gives the term the new
+# name, so that the term still names the column. SQLite keeps the term and
+# refuses the rename, because the term names no column after it.
+@skip-if sqlite "sqlite keeps the term and refuses the rename"
+test rename-column-changes-order-by-term-that-a-star-of-a-view-or-subquery-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vv AS SELECT a, b FROM t;
+    CREATE VIEW vv2 AS SELECT * FROM vv;
+    CREATE TABLE log(x, y);
+    CREATE TABLE go(g);
+    CREATE VIEW w1 AS SELECT b, 0 FROM t UNION ALL SELECT * FROM vv2 ORDER BY a;
+    CREATE VIEW w2 AS SELECT b, 0 FROM t UNION ALL SELECT * FROM (SELECT * FROM vv) ORDER BY a;
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT b, 0 FROM t UNION ALL SELECT * FROM vv ORDER BY a;
+        INSERT INTO log SELECT b, 0 FROM t UNION ALL SELECT vv2.* FROM vv2 ORDER BY (a);
+        INSERT INTO log SELECT b, 0 FROM t UNION ALL SELECT * FROM (SELECT a, b FROM t) ORDER BY a;
+        INSERT INTO log SELECT b, 0 FROM t UNION ALL SELECT * FROM (SELECT * FROM vv) ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM w1;
+    SELECT * FROM w2;
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1|20
+    2|10
+    10|0
+    20|0
+    1|20
+    2|10
+    10|0
+    20|0
+    1|20
+    2|10
+    10|0
+    20|0
+    1|20
+    2|10
+    10|0
+    20|0
+    1|20
+    2|10
+    10|0
+    20|0
+    1|20
+    2|10
+    10|0
+    20|0
+}
+
+# A TEMP trigger finds the view in main, as when it reads it.
+@skip-if sqlite "sqlite keeps the term and refuses the rename"
+test rename-column-changes-order-by-term-that-a-star-of-a-view-names-in-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vv AS SELECT a, b FROM t;
+    CREATE TABLE go(g);
+    CREATE TEMP TABLE log(x, y);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT b, 0 FROM t UNION ALL SELECT * FROM vv ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1|20
+    2|10
+    10|0
+    20|0
+}
+
+# A TEMP table can have the name of a table of main. The rename of its
+# column does not change a TEMP trigger that reads the table of main, also
+# through a view of main.
+test rename-column-of-a-temp-table-keeps-order-by-term-that-a-star-of-a-view-of-main-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vv AS SELECT a, b FROM t;
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE go(g);
+    CREATE TEMP TABLE log(x, y);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT b, 0 FROM main.t UNION ALL SELECT * FROM vv ORDER BY a;
+    END;
+    ALTER TABLE temp.t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1|20
+    2|10
+    10|0
+    20|0
+}
+
+# A term that names a column of a `*` stays when a column still has the
+# name after the rename, here u.a. SQLite keeps the term too, and the term
+# then sorts by that column.
+test rename-column-keeps-order-by-term-that-another-star-column-names-after-the-rename {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (9, 10), (8, 20);
+    CREATE TABLE log(w, x, y, z);
+    CREATE TABLE go(g);
+    CREATE VIEW v AS SELECT * FROM t, u WHERE t.b = u.c ORDER BY a;
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT * FROM t, u WHERE t.b = u.c ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    2|20|8|20
+    1|10|9|10
+    2|20|8|20
+    1|10|9|10
+}
+
+# A column of a view that an alias names keeps its name. So the term that a
+# `*` of the view names stays, as in SQLite.
+test rename-column-keeps-order-by-term-that-a-star-of-a-view-with-an-alias-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vva AS SELECT a AS a, b FROM t;
+    CREATE TABLE log(x, y);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT b, 0 FROM t UNION ALL SELECT * FROM vva ORDER BY a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1|20
+    2|10
+    10|0
+    20|0
+}
+
+test rename-column-resolves-order-by-terms-of-trigger-compounds-in-the-deciding-select {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6), (3, 7);
+    CREATE TABLE log(x);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT c FROM u UNION ALL SELECT a FROM t ORDER BY t.a;
+        INSERT INTO log SELECT b FROM t UNION ALL SELECT a + 1 FROM u ORDER BY a + 1;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT x FROM log ORDER BY rowid;
+}
+expect {
+    1
+    2
+    6
+    7
+    4
+    6
+    10
+    20
+}
