@@ -1795,6 +1795,9 @@ fn wire_conditions_of_every_kind_report_bool() {
             let text = c.query_single_text(sql);
             assert!(text == "t" || text == "f", "{sql} printed {text}");
             c.send_extended(sql, true);
+            // Without a Sync the server sends no ReadyForQuery, and the read waits
+            // for its 5 second timeout.
+            c.send_message(b'S', &[]);
             let response = c.read_until_ready();
             assert_eq!(
                 extract_row_description_oids(&response),
