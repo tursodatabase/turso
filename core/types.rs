@@ -2179,6 +2179,14 @@ mod immutable_record {
         total: usize,
     }
 
+    impl RecordSize {
+        /// The number of bytes of the record.
+        #[inline]
+        pub(crate) const fn total(&self) -> usize {
+            self.total
+        }
+    }
+
     /// Returns the size of the record of `values`, or `TooBig` if the record is
     /// larger than a blob can be.
     #[inline]
@@ -2456,7 +2464,8 @@ mod immutable_record {
 }
 
 #[cfg(test)]
-use immutable_record::{append_record, record_size};
+pub(crate) use immutable_record::append_record;
+pub(crate) use immutable_record::{copy_to_uninit, record_size, write_record, RecordSize};
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
