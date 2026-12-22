@@ -353,6 +353,14 @@ pub fn translate_condition_expr(
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
+    if resolver.catalog.dialect.and_or_skip_right_operand() {
+        if let Some(value) = typed::decided_and_or(expr, resolver)? {
+            let reg = program.alloc_register();
+            program.emit_int(i64::from(value), reg);
+            emit_cond_jump(program, condition_metadata, reg);
+            return Ok(());
+        }
+    }
     let expr = simplified_and_or(expr);
     if resolver.resolve_cached_expr_reg(expr).is_some() {
         let reg = program.alloc_register();

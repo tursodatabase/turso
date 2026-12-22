@@ -187,6 +187,10 @@ fn translate_expr_by_kind(
         ast::Expr::Binary(lhs, operator @ (ast::Operator::And | ast::Operator::Or), rhs)
             if resolver.catalog.dialect.and_or_skip_right_operand() =>
         {
+            if let Some(value) = typed::decided_and_or(expr, resolver)? {
+                program.emit_int(i64::from(value), target_register);
+                return Ok(target_register);
+            }
             typed::translate_and_or(
                 program,
                 referenced_tables,

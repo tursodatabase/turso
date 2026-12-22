@@ -841,6 +841,74 @@ pub(super) fn translate_and_or(
     Ok(target_register)
 }
 
+/// The value of an AND or OR of typed operands that a written TRUE or FALSE decides, so that no
+/// operand has to run. As in PostgreSQL's simplify_and_arguments and simplify_or_arguments:
+/// - `x AND false` is false, and `x OR true` is true. `x` does not run.
+/// - The operands are read from the left, so a constant call before the TRUE or FALSE runs:
+///   `1 / 0 = 1 OR true` fails, and `true OR 1 / 0 = 1` is true.
+// FIXME(pg-const-fold): sees only a written TRUE or FALSE. PostgreSQL computes `1 = 2` first, so
+// `a AND 1 = 2 AND 1 / 0 = 1` is false there. A constant folder in the planner replaces this.
+pub(super) fn decided_and_or(expr: &ast::Expr, resolver: &Resolver) -> Result<Option<bool>> {
+    let ast::Expr::Binary(lhs, operator @ (ast::Operator::And | ast::Operator::Or), rhs) = expr
+    else {
+        return Ok(None);
+    };
+    let decides = *operator == ast::Operator::Or;
+    let left = known_boolean(lhs, resolver)?;
+    if left == Some(decides) {
+        return Ok(left);
+    }
+    let right = known_boolean(rhs, resolver)?;
+    if left.is_some()
+        || (right == Some(decides) && !contains_constant(lhs, resolver, is_constant_call)?)
+    {
+        return Ok(right);
+    }
+    Ok(None)
+}
+
+/// The value of a written TRUE or FALSE, or of a NOT, AND or OR that one decides.
+fn known_boolean(expr: &ast::Expr, resolver: &Resolver) -> Result<Option<bool>> {
+    match expr {
+        ast::Expr::Typed(typed) => Ok(match typed.as_ref() {
+            ast::Typed::Const {
+                value: ast::Datum::Integer(value),
+                ..
+            } => Some(*value != 0),
+            _ => None,
+        }),
+        ast::Expr::Unary(UnaryOperator::Not, arg) => {
+            Ok(known_boolean(arg, resolver)?.map(|value| !value))
+        }
+        _ => decided_and_or(expr, resolver),
+    }
+}
+
+/// Whether a constant that `matches` accepts is in `expr`.
+fn contains_constant(
+    expr: &ast::Expr,
+    resolver: &Resolver,
+    matches: impl Fn(&ast::Expr) -> bool,
+) -> Result<bool> {
+    let mut found = false;
+    walk_expr(expr, &mut |part| {
+        found = found || (part.is_constant(resolver) && matches(part));
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+/// Whether the constant `expr` calls a function, so that it can fail. A literal and a parameter
+/// do not.
+fn is_constant_call(expr: &ast::Expr) -> bool {
+    !matches!(expr, ast::Expr::Typed(typed)
+        if matches!(typed.as_ref(), ast::Typed::Const { .. } | ast::Typed::Param { .. }))
+}
+
 /// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
 /// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
 pub(crate) fn translate_row_count(

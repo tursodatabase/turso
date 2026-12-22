@@ -79,6 +79,84 @@ expect error {
     division by zero
 }
 
+setup false_and_zero {
+    CREATE TABLE z (a boolean, b int);
+    INSERT INTO z VALUES (false, 0);
+}
+
+# A written TRUE or FALSE decides an AND or OR, so no other operand runs,
+# also not an operand before it.
+@setup false_and_zero
+test or-true-skips-the-left-operand {
+    SELECT 1 / b = 1 OR true, 1 / b = 1 AND false, coalesce(1 / b = 1 OR true, false) FROM z;
+}
+expect {
+    t|f|t
+}
+
+@setup false_and_zero
+test or-true-in-where-skips-the-left-operand {
+    SELECT b FROM z WHERE 1 / b = 1 OR true;
+}
+expect {
+    0
+}
+
+@setup false_and_zero
+test written-true-or-false-skips-a-constant-error-after-it {
+    SELECT NOT a AND false AND 1 / 0 = 1, a OR true OR 1 / 0 = 1,
+        a OR NOT (b = 1 AND false) OR 1 / 0 = 1 FROM z;
+}
+expect {
+    f|t|t
+}
+
+@setup false_and_zero
+test constant-error-before-a-written-false {
+    SELECT NOT a AND 1 / 0 = 1 AND false FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-in-a-case-before-a-written-true {
+    SELECT CASE WHEN a THEN true ELSE 1 / 0 = 1 END OR true FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# PostgreSQL computes `1 = 2` first and finds false. tursopg finds only a
+# written TRUE or FALSE.
+@compat-gap "syntax:constant-folding"
+@setup false_and_zero
+test constant-error-after-a-constant-comparison-that-is-false {
+    SELECT NOT a AND 1 = 2 AND 1 / 0 = 1 FROM z;
+}
+expect {
+    f
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+# tursopg splits a WHERE at each AND and computes the constants of every part.
+@compat-gap "syntax:constant-folding"
+@setup false_and_zero
+test constant-error-after-a-written-false-in-where {
+    SELECT b FROM z WHERE NOT a AND false AND 1 / 0 = 1;
+}
+expect {
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
 # tursopg runs a subquery of the result columns before it computes the
 # columns, so the error occurs although the left operand is false.
 @compat-gap "syntax:scalar-subquery"
