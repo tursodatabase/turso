@@ -11,12 +11,15 @@ test json-column-cannot-be-sorted {
 }
 expect error {}
 
+@compat-gap "type:index-key-order"
 test json-column-cannot-be-indexed {
     CREATE TABLE docs (id integer PRIMARY KEY, body json);
     CREATE INDEX docs_body ON docs (body);
 }
 @sqlstate 42704
 expect error {data type json has no default operator class for access method "btree"}
+@sqlstate 42883
+expect @tursopg error {}
 
 test column-of-a-domain-over-json-cannot-be-sorted {
     CREATE DOMAIN json_doc AS json;
@@ -26,6 +29,7 @@ test column-of-a-domain-over-json-cannot-be-sorted {
 }
 expect error {}
 
+@compat-gap "type:index-key-order"
 test column-of-a-domain-over-json-cannot-be-indexed {
     CREATE DOMAIN json_doc AS json;
     CREATE TABLE docs (id integer PRIMARY KEY, body json_doc);
@@ -33,24 +37,35 @@ test column-of-a-domain-over-json-cannot-be-indexed {
 }
 @sqlstate 42704
 expect error {data type json_doc has no default operator class for access method "btree"}
+@sqlstate 42883
+expect @tursopg error {}
 
+@compat-gap "type:index-key-order"
 test json-column-cannot-be-a-primary-key {
     CREATE TABLE docs (body json PRIMARY KEY);
 }
 @sqlstate 42704
 expect error {data type json has no default operator class for access method "btree"}
+@sqlstate 42883
+expect @tursopg error {}
 
+@compat-gap "type:index-key-order"
 test json-column-cannot-be-in-a-unique-constraint {
     CREATE TABLE docs (id integer, body json, UNIQUE (id, body));
 }
 @sqlstate 42704
 expect error {data type json has no default operator class for access method "btree"}
+@sqlstate 42883
+expect @tursopg error {}
 
+@compat-gap "type:index-key-order"
 test json-column-cannot-be-in-a-primary-key {
     CREATE TABLE docs (id integer, body json, PRIMARY KEY (id, body));
 }
 @sqlstate 42704
 expect error {data type json has no default operator class for access method "btree"}
+@sqlstate 42883
+expect @tursopg error {}
 
 # PostgreSQL makes the indexes of a new table after it checks the CHECK
 # constraints, and before it adds the foreign keys.
@@ -60,8 +75,11 @@ test check-constraint-fails-before-a-json-key {
 @sqlstate 42804
 expect error {argument of CHECK must be type boolean, not type integer}
 
+@compat-gap "type:index-key-order"
 test json-key-fails-before-a-foreign-key {
     CREATE TABLE docs (parent integer REFERENCES nosuch (id), body json UNIQUE);
 }
 @sqlstate 42704
 expect error {data type json has no default operator class for access method "btree"}
+@sqlstate 42883
+expect @tursopg error {}

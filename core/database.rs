@@ -826,9 +826,6 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
-    /// The ranks of the enum types of this database, shared by all of its
-    /// schemas.
-    enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -964,7 +961,7 @@ impl Database {
     ) -> Result<Self> {
         let opts = options.db_opts;
         let dialect = options.dialect.clone();
-        if opts.enable_custom_types && !dialect.requires_custom_types() {
+        if opts.enable_custom_types {
             return Err(LimboError::InvalidArgument(
                 CUSTOM_TYPES_REMOVED.to_string(),
             ));
@@ -1003,21 +1000,16 @@ impl Database {
             None
         };
 
-        let enable_custom_types = opts.enable_custom_types || dialect.requires_custom_types();
-
-        let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
             allocators: options.allocators.clone(),
             path,
             wal_path,
             schema: Arc::new(Mutex::new(Arc::new({
-                let mut schema = dialect.new_schema(enable_custom_types)?;
-                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                let mut schema = dialect.new_schema()?;
                 schema.set_dialect(Arc::clone(&dialect));
                 schema
             }))),
-            enum_ranks,
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -1845,7 +1837,6 @@ impl Database {
                         pager,
                         &syms,
                         &dialect,
-                        conn.experimental_custom_types_enabled(),
                     );
 
                     match result {
@@ -3890,13 +3881,8 @@ impl Database {
         f(schema)
     }
 
-    /// An empty schema for this database, which shares the ranks of its enum
-    /// types with the others.
     pub(crate) fn new_schema(&self) -> Result<Schema> {
-        let mut schema = self
-            .dialect
-            .new_schema(self.experimental_custom_types_enabled())?;
-        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        let mut schema = self.dialect.new_schema()?;
         schema.set_dialect(Arc::clone(&self.dialect));
         Ok(schema)
     }
@@ -3994,10 +3980,6 @@ impl Database {
 
     pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.opts.enable_index_method
-    }
-
-    pub(crate) fn experimental_custom_types_enabled(&self) -> bool {
-        self.opts.enable_custom_types || self.dialect.requires_custom_types()
     }
 
     pub(crate) fn experimental_encryption_enabled(&self) -> bool {

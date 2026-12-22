@@ -143,6 +143,14 @@ impl ColumnTypes for Cx {
         assert!(!self.subquery.is_empty(), "the case has no subquery");
         self.subquery.clone()
     }
+
+    fn column_level(&self, _table: TableInternalId) -> usize {
+        0
+    }
+
+    fn subquery_outer_tables(&self, _subquery_id: TableInternalId) -> Vec<TableInternalId> {
+        Vec::new()
+    }
 }
 
 static CX: Cx = Cx {
@@ -307,9 +315,7 @@ pub(super) fn sql_value(function: SqlValueFunction, precision: Option<i32>) -> E
 }
 
 pub(super) fn array(elements: Vec<Expr>) -> Expr {
-    Expr::Array {
-        elements: elements.into_iter().map(Box::new).collect(),
-    }
+    unresolved(Unresolved::Array(elements))
 }
 
 pub(super) fn in_list(lhs: Expr, rhs: Vec<Expr>) -> Expr {
@@ -516,7 +522,7 @@ fn bind(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(),
                 bind(typer, item, cx)?;
             }
         }
-        Expr::Array { elements } | Expr::Parenthesized(elements) => {
+        Expr::Parenthesized(elements) => {
             for element in elements {
                 bind(typer, element, cx)?;
             }
@@ -533,11 +539,13 @@ fn bind_cast_operand(
     operand: &mut Expr,
     cx: &Cx,
 ) -> Result<(), LimboError> {
-    if let Expr::Array { elements } = operand {
-        for element in elements {
-            bind_cast_operand(typer, element, cx)?;
+    if let Expr::Unresolved(node) = operand {
+        if let Unresolved::Array(elements) = &mut **node {
+            for element in elements {
+                bind_cast_operand(typer, element, cx)?;
+            }
+            return Ok(());
         }
-        return Ok(());
     }
     bind(typer, operand, cx)
 }

@@ -30,6 +30,8 @@ pub struct CallContext<'a> {
     /// For session settings and the frontend's own state ([Connection::context]).
     /// Example: the `TimeZone` setting, which `now()::text` reads.
     pub connection: &'a Arc<Connection>,
+    /// When the statement and its transaction started (`statement_timestamp()`, `now()`).
+    pub times: super::StatementTimes,
 }
 
 /// A scalar function, or an operation that has no function.

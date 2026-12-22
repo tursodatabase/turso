@@ -60,24 +60,23 @@ mod cell;
 pub mod errcodes;
 mod float_out;
 mod pinned;
+mod stored_row;
 mod text_out;
 
 pub use builtin_catalog::{
-    BuiltinCatalog, BuiltinRows, CatalogTable, ObjectCatalog, RowObject, RowSink,
+    column_position, BuiltinCatalog, BuiltinRows, CatalogTable, ObjectCatalog, RowObject, RowSink,
 };
 pub use float_out::{float4_text, float8_text, float_numeric_text, printf_g};
 pub use generated::*;
 pub use pinned::PinRule;
+pub use stored_row::StoredValue;
 pub use text_out::push_array;
 
 /// The oid of the schema pg_catalog in `pg_namespace`.
 pub const PG_CATALOG_NAMESPACE: Oid = 11;
 
-/// The oid of the built-in row of `pg_database` that the ports read for the
-/// database of a session (`MyDatabaseId` of PostgreSQL). It is the row of
-/// `postgres`, the database that `initdb` makes for connections. The table
-/// `pg_database` of the frontend does not show this row: it shows a row of
-/// its own, with another oid and another locale.
+/// The `pg_database` oid of the session's database. A tursopg file holds one database:
+/// the built-in `postgres` row, renamed to the database's name.
 pub const MY_DATABASE_ID: Oid = 5;
 
 impl PgType {
@@ -96,6 +95,14 @@ impl PgType {
         });
         INDEX.get(&namespace)?.get(name).copied()
     }
+}
+
+/// The SQL body text of a built-in function. None when it has no `prosqlbody`.
+pub fn sql_body_text(function: Oid) -> Option<&'static str> {
+    PG_PROC_SQL_BODIES
+        .binary_search_by_key(&function, |(oid, _)| *oid)
+        .ok()
+        .map(|position| PG_PROC_SQL_BODIES[position].1)
 }
 
 /// Whether the object with the oid `oid` in the catalog with the oid
@@ -398,9 +405,9 @@ mod tests {
     fn a_catalog_has_the_sql_of_a_sqlite_table() {
         assert_eq!(
             PgCast::CREATE_SQL,
-            "CREATE TABLE pg_cast(oid oid PRIMARY KEY, castsource oid NOT NULL, \
-             casttarget oid NOT NULL, castfunc oid NOT NULL, \
-             castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT"
+            "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
+             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
+             castcontext TEXT NOT NULL, castmethod TEXT NOT NULL) STRICT"
         );
         assert_eq!(
             PgCast::INDEX_SQL,
@@ -414,7 +421,9 @@ mod tests {
                 "CREATE INDEX pg_depend_reference_index ON pg_depend(refclassid, refobjid, refobjsubid)",
             ]
         );
-        assert!(PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid oid NOT NULL,"));
+        assert!(
+            PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid INTEGER NOT NULL,")
+        );
         // pg_proc has the unique index on its name and argument types.
         assert_eq!(
             PgProc::INDEX_SQL,
@@ -444,17 +453,6 @@ mod tests {
             .collect()
     }
 
-    /// The column names of a `CREATE_SQL`, which the generator writes as
-    /// `CREATE TABLE name(column TYPE ..., column TYPE ...) STRICT`.
-    fn column_names(create_sql: &str) -> Vec<&str> {
-        let (_, columns) = create_sql.split_once('(').unwrap();
-        let columns = columns.strip_suffix(") STRICT").unwrap();
-        columns
-            .split(", ")
-            .map(|column| column.split(' ').next().unwrap())
-            .collect()
-    }
-
     #[test]
     fn each_catalog_is_a_builtin_catalog_with_its_sql() {
         assert_eq!(BUILTIN_CATALOGS.len(), 64);
@@ -462,6 +460,7 @@ mod tests {
             .iter()
             .find(|table| table.name == "pg_proc")
             .unwrap();
+        assert_eq!(proc.columns, PgProc::COLUMNS);
         assert_eq!(proc.create_sql, PgProc::CREATE_SQL);
         assert_eq!(proc.index_sql, PgProc::INDEX_SQL);
         assert_eq!(proc.rows.len(), PG_PROC.len());
@@ -492,14 +491,14 @@ mod tests {
         }
     }
 
-    /// A built-in row has one value for each column of `CREATE_SQL`, and a
+    /// A built-in row has one value for each column, and a
     /// catalog whose key is its `oid` has its rows in oid order.
     #[test]
     fn each_builtin_row_fits_the_table() {
         let mut oid_catalogs = 0;
         for table in &BUILTIN_CATALOGS {
-            let columns = column_names(table.create_sql);
-            let oid_is_key = columns[0] == "oid" && table.rows.key_columns() == [0];
+            let columns = table.columns;
+            let oid_is_key = columns[0].0 == "oid" && table.rows.key_columns() == [0];
             if oid_is_key {
                 oid_catalogs += 1;
             }
@@ -564,6 +563,43 @@ mod tests {
         assert_eq!(PgDescription::ROWS.key_range(&[2200, 2615, 0]).len(), 1);
     }
 
+    /// A pg_type row read from the values of a built-in row has its fields, and
+    /// writes the same values.
+    #[test]
+    fn a_stored_type_row_reads_back_the_values_that_it_writes() {
+        fn stored(cell: &Cell) -> StoredValue<'_> {
+            match cell {
+                Cell::Null => StoredValue::Null,
+                Cell::Integer(integer) => StoredValue::Integer(*integer),
+                Cell::Real(real) => StoredValue::Real(*real),
+                Cell::Text(text) => StoredValue::Text(text),
+            }
+        }
+        let mut read = 0;
+        for (index, builtin) in PG_TYPE.iter().enumerate() {
+            let mut cells = Vec::new();
+            PG_TYPE_CATALOG.rows.row(index, &mut cells);
+            let values: Vec<StoredValue> = cells.iter().map(stored).collect();
+            let Some(row) = PgType::from_values(&values) else {
+                // A stored row cannot hold an aclitem[].
+                assert!(builtin.typacl.is_some(), "{}", builtin.typname);
+                continue;
+            };
+            read += 1;
+            assert_eq!(row.as_ref(), *builtin);
+            let mut written = Vec::new();
+            row.write_values(&mut written);
+            assert_eq!(written, cells, "{}", builtin.typname);
+        }
+        assert!(read > 600, "{read} rows were read");
+        assert_eq!(PgType::from_values(&[StoredValue::Integer(16)]), None);
+        assert_eq!(
+            column_position(PgType::COLUMNS, "typname"),
+            1,
+            "the position of a column"
+        );
+    }
+
     #[test]
     fn known_builtin_rows_have_their_values() {
         let table = |name: &str| BUILTIN_CATALOGS.iter().find(|t| t.name == name).unwrap();
@@ -580,9 +616,10 @@ mod tests {
         assert_eq!(bool_type[1], text("bool"));
         // typbyval is a bool, typcategory a "char" and typinput a regproc.
         let column = |name: &str, column: &str| {
-            column_names(table(name).create_sql)
+            table(name)
+                .columns
                 .iter()
-                .position(|c| *c == column)
+                .position(|(c, _)| *c == column)
                 .unwrap()
         };
         assert_eq!(bool_type[column("pg_type", "typbyval")], int(1));

@@ -245,6 +245,7 @@ expect {
     "$user", public
 }
 
+@compat-gap "syntax:search-path"
 test show-search-path-after-set {
     SET search_path TO public, pg_catalog;
     SHOW search_path;
@@ -255,6 +256,8 @@ expect {
     public, pg_catalog
     public
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test show-search-path-after-set-config {
     SELECT set_config('search_path', '', false);
@@ -762,6 +765,7 @@ expect {
     1
 }
 
+@compat-gap "syntax:search-path"
 test current-schemas-existing-unique-and-explicit-catalog {
     CREATE SCHEMA sp_list;
     SET search_path TO missing_schema, sp_list, public, sp_list, information_schema;
@@ -776,6 +780,8 @@ expect {
     {public,pg_catalog,sp_list}|{public,pg_catalog,sp_list}
     {}|{pg_catalog}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test current-schemas-setting-rollback-and-schema-drop {
     CREATE SCHEMA sp_live;

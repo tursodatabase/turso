@@ -562,7 +562,6 @@ expect {
 }
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-with-a-nul-escape-before-a-syntax-error-reports-the-escape {
     SELECT set_config('request.jwt.claims', '{"a": "\u0000", "email": }', false);
     SELECT auth.email();
@@ -570,10 +569,6 @@ test auth-email-of-claims-with-a-nul-escape-before-a-syntax-error-reports-the-es
 @sqlstate 22P05
 expect error {
     unsupported Unicode escape sequence
-}
-@sqlstate 22P02
-expect @tursopg error {
-    invalid input syntax for type json
 }
 
 @setup auth_functions
@@ -637,7 +632,6 @@ expect error {
 }
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-checks-the-token-after-a-number-before-the-size-of-the-number {
     SELECT set_config('request.jwt.claims', '{"n": 1e131072 "\u0000", "email": "user@example.com"}', false);
     SELECT auth.email();
@@ -645,10 +639,6 @@ test auth-email-checks-the-token-after-a-number-before-the-size-of-the-number {
 @sqlstate 22P05
 expect error {
     unsupported Unicode escape sequence
-}
-@sqlstate 22P02
-expect @tursopg error {
-    invalid input syntax for type json
 }
 
 @setup auth_functions
@@ -838,7 +828,6 @@ expect {
 # the SQLSTATE 0A000, not 42P17. So the tursopg blocks of the next two tests
 # differ from PostgreSQL in the SQLSTATE.
 @setup auth_functions
-@compat-gap "syntax:create-index"
 test auth-uid-in-an-index-expression-errors {
     CREATE TABLE notes (owner uuid);
     CREATE INDEX notes_owner ON notes ((auth.uid()));
@@ -847,23 +836,14 @@ test auth-uid-in-an-index-expression-errors {
 expect error {
     index
 }
-@sqlstate 0A000
-expect @tursopg error {
-    index
-}
 
 @setup auth_functions
-@compat-gap "syntax:create-index"
 test auth-uid-in-a-partial-index-predicate-errors {
     CREATE TABLE notes (owner uuid);
     CREATE INDEX notes_owner ON notes (owner) WHERE owner = auth.uid();
 }
 @sqlstate 42P17
 expect error {
-    index
-}
-@sqlstate 0A000
-expect @tursopg error {
     index
 }
 
@@ -896,6 +876,7 @@ expect {
 }
 
 @setup auth_functions
+@compat-gap "syntax:function-name"
 test auth-function-name-with-a-dot-in-quotes-is-not-an-auth-function {
     SELECT "auth.uid"();
 }
@@ -903,12 +884,13 @@ test auth-function-name-with-a-dot-in-quotes-is-not-an-auth-function {
 expect error {
     function auth\.uid\(\) does not exist
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: auth\.uid
+    the function name auth\.uid, which has a dot in one part, is not supported
 }
 
 @setup auth_functions
+@compat-gap "syntax:function-name"
 test auth-function-name-with-a-dot-in-pg-catalog-is-not-an-auth-function {
     SELECT pg_catalog."auth.uid"();
 }
@@ -916,9 +898,9 @@ test auth-function-name-with-a-dot-in-pg-catalog-is-not-an-auth-function {
 expect error {
     function pg_catalog\.auth\.uid\(\) does not exist
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: auth\.uid
+    the function name pg_catalog\.auth\.uid, which has a dot in one part, is not supported
 }
 
 @setup auth_functions
@@ -946,10 +928,6 @@ test auth-function-name-in-uppercase-quotes-is-not-an-auth-function {
 @sqlstate 42883
 expect error {
     function auth\.UID\(\) does not exist
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: auth\.UID
 }
 
 @setup auth_functions
@@ -1100,10 +1078,8 @@ expect {
 }
 
 # The call is printed as schema and function. A column name with a dot and a
-# string that looks like the call are printed as they were written. tursopg
-# shows the rest of the condition as the engine stores it.
+# string that looks like the call are printed as they were written.
 @setup auth_functions
-@compat-gap "function:pg_get_constraintdef"
 test auth-uid-in-a-check-constraint-is-printed-as-schema-and-function {
     CREATE TABLE notes (
         "owner.id" uuid,
@@ -1113,7 +1089,4 @@ test auth-uid-in-a-check-constraint-is-printed-as-schema-and-function {
 }
 expect {
     CHECK ((("owner.id" = auth.uid()) AND (("owner.id")::text <> '"auth.uid" ()'::text)))
-}
-expect @tursopg {
-    CHECK (("owner.id" = auth.uid()) AND (CAST ("owner.id" AS text) != '"auth.uid" ()'))
 }

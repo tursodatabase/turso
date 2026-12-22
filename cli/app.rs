@@ -1878,9 +1878,6 @@ impl Limbo {
         // FIXME: At this point, SQLite executes the following:
         // sqlite3_exec(p->db, "SAVEPOINT dump; PRAGMA writable_schema=ON", 0, 0, 0);
         // we don't have those yet, so don't.
-        // Emit CREATE TYPE statements from __turso_internal_types before table DDL,
-        // so that tables referencing custom types can be restored correctly.
-        Self::dump_custom_types(&conn, out)?;
         let q_tables = r#"
         SELECT name, sql
         FROM sqlite_schema
@@ -1964,36 +1961,6 @@ impl Limbo {
                     Self::write_sql_value_from_value(out, v).map_err(|e| io_error(e, "write"))?;
                 }
                 out.write_all(b");\n").map_err(|e| io_error(e, "write"))?;
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dump_custom_types<W: Write>(conn: &Arc<Connection>, out: &mut W) -> anyhow::Result<()> {
-        // Check if the internal types table exists before querying it.
-        let check = format!(
-            "SELECT 1 FROM sqlite_schema WHERE name='{}' AND type='table'",
-            turso_core::schema::TURSO_TYPES_TABLE_NAME
-        );
-        let mut has_types = false;
-        if let Some(mut rows) = conn.query(&check)? {
-            rows.run_with_row_callback(|_| {
-                has_types = true;
-                Ok(())
-            })?;
-        }
-        if !has_types {
-            return Ok(());
-        }
-        let q = format!(
-            "SELECT sql FROM {} ORDER BY rowid",
-            turso_core::schema::TURSO_TYPES_TABLE_NAME
-        );
-        if let Some(mut rows) = conn.query(&q)? {
-            rows.run_with_row_callback(|row| {
-                let sql: &str = row.get::<&str>(0)?;
-                writeln!(out, "{sql};").map_err(|e| io_error(e, "write"))?;
                 Ok(())
             })?;
         }
@@ -2590,11 +2557,8 @@ fn sql_key_ranges(sql: &str, keys: &mut Vec<std::ops::Range<usize>>) {
                 value(false)
             }
             (State::PragmaName { .. }, TokenType::TK_EQ | TokenType::TK_LP) => State::None,
-            // `schema.name` and `[name]`.
-            (
-                state @ State::PragmaName { .. },
-                TokenType::TK_DOT | TokenType::TK_LBRACKET | TokenType::TK_RBRACKET,
-            ) => state,
+            // `schema.name`.
+            (state @ State::PragmaName { .. }, TokenType::TK_DOT) => state,
             (State::PragmaName { .. }, _) => State::PragmaName {
                 // The pragma name can be quoted, in any letter case.
                 hexkey: token_type != TokenType::TK_ILLEGAL

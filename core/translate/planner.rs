@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Valid ways to refer to the rowid of a btree table.
-pub(crate) const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
+pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
 /// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
 /// an equivalent call is there, as SQLite's analyzeAggregate adds it to the
@@ -1353,6 +1353,7 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
 }
 
 pub(super) fn parse_row_id<F>(
+    dialect: &dyn crate::Dialect,
     column_name: &str,
     table_id: TableInternalId,
     fn_check: F,
@@ -1360,10 +1361,7 @@ pub(super) fn parse_row_id<F>(
 where
     F: FnOnce() -> bool,
 {
-    if ROWID_STRS
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(column_name))
-    {
+    if names_row_id(dialect, column_name) {
         if fn_check() {
             crate::bail_parse_error!("ROWID is ambiguous");
         }
@@ -1374,6 +1372,14 @@ where
         }));
     }
     Ok(None)
+}
+
+/// Whether `name` reads the rowid of a table that has no column with that name.
+pub(super) fn names_row_id(dialect: &dyn crate::Dialect, name: &str) -> bool {
+    dialect
+        .row_id_names()
+        .iter()
+        .any(|row_id_name| row_id_name.eq_ignore_ascii_case(name))
 }
 
 #[allow(clippy::type_complexity)]

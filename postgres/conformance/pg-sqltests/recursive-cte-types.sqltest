@@ -1,0 +1,122 @@
+# A recursive query takes the type of each column from its non-recursive
+# term, and the recursive term must give the same type. UNION finds the rows
+# that it saw before with the equality of the type of each column.
+# PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+test recursive-union-finds-equal-numerics {
+    WITH RECURSIVE t(n) AS (SELECT 1.0::numeric UNION SELECT CASE WHEN n < 3 THEN n + 1 ELSE 1.00 END FROM t) SELECT * FROM t;
+}
+expect {
+    1.0
+    2.0
+    3.0
+}
+
+test recursive-union-finds-equal-intervals {
+    WITH RECURSIVE t(d) AS (SELECT '1 day'::interval UNION SELECT '24 hours'::interval FROM t) SELECT * FROM t;
+}
+expect {
+    1 day
+}
+
+test recursive-union-all-of-json-compares-no-rows {
+    WITH RECURSIVE t(x) AS (SELECT '{"a":1}'::json UNION ALL SELECT x FROM t WHERE false) SELECT * FROM t;
+}
+expect {
+    {"a":1}
+}
+
+test recursive-union-of-json-has-no-equality {
+    WITH RECURSIVE t(x) AS (SELECT '{"a":1}'::json UNION SELECT x FROM t) SELECT * FROM t;
+}
+@sqlstate 42883
+expect error {
+    could not identify an equality operator for type json
+}
+
+# bit has a btree operator class and no hash operator class.
+test recursive-union-needs-a-hash-operator-class {
+    WITH RECURSIVE t(x) AS (SELECT B'1' UNION SELECT x FROM t) SELECT * FROM t;
+}
+@sqlstate 0A000
+expect error {
+    could not implement recursive UNION
+}
+
+# xid has a hash operator class and no btree operator class. The engine finds
+# equal rows only in an index, and an index needs an order.
+@compat-gap "type:xid"
+test recursive-union-of-a-type-with-only-a-hash-operator-class {
+    WITH RECURSIVE t(x) AS (SELECT '1'::xid UNION SELECT x FROM t) SELECT * FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+test recursive-query-with-values-as-the-non-recursive-term {
+    WITH RECURSIVE t(n, s) AS (VALUES (1, 'a'), (2, 'b') UNION ALL SELECT n + 2, s || s FROM t WHERE n < 4) SELECT * FROM t ORDER BY n;
+}
+expect {
+    1|a
+    2|b
+    3|aa
+    4|bb
+    5|aaaa
+}
+
+test recursive-query-with-a-set-operation-as-the-non-recursive-term {
+    WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT 1.5 UNION ALL SELECT n + 10 FROM t WHERE n < 20) SELECT n FROM t ORDER BY n;
+}
+expect {
+    1
+    1.5
+    11
+    11.5
+    21
+    21.5
+}
+
+test recursive-term-converts-to-the-type-of-the-non-recursive-term {
+    WITH RECURSIVE t(n) AS (SELECT 1::bigint UNION ALL SELECT 2 FROM t WHERE n < 2) SELECT n, pg_typeof(n) FROM t;
+    WITH RECURSIVE t(s) AS (SELECT NULL UNION ALL SELECT 'x' FROM t WHERE s IS NULL) SELECT s, pg_typeof(s) FROM t;
+    WITH RECURSIVE t(s) AS (SELECT 'a'::varchar(3) UNION ALL SELECT (s || 'b')::varchar(3) FROM t WHERE length(s) < 3) SELECT s FROM t;
+}
+expect {
+    1|bigint
+    2|bigint
+    |text
+    x|text
+    a
+    ab
+    abb
+}
+
+test recursive-term-with-a-wider-type {
+    WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1::bigint FROM t WHERE n < 3) SELECT * FROM t;
+}
+@sqlstate 42804
+expect error {
+    recursive query "t" column 1 has type integer in non-recursive term but type bigint overall
+}
+
+test recursive-term-with-another-type-modifier {
+    WITH RECURSIVE t(n) AS (SELECT 1::numeric(5,2) UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t;
+}
+@sqlstate 42804
+expect error {
+    recursive query "t" column 1 has type numeric\(5,2\) in non-recursive term but type numeric overall
+}
+
+test recursive-term-with-another-collation {
+    WITH RECURSIVE t(s) AS (SELECT 'b'::text UNION ALL SELECT s COLLATE "C" FROM t WHERE false) SELECT s FROM t;
+}
+@sqlstate 42P21
+expect error {
+    recursive query "t" column 1 has collation "default" in non-recursive term but collation "C" overall
+}

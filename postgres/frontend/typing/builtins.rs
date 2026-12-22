@@ -6,8 +6,7 @@ use std::sync::LazyLock;
 
 use turso_pg_catalog::{
     PgAggregate, PgAmop, PgCast, PgCollation, PgNamespace, PgOpclass, PgOperator, PgProc, PgRange,
-    PgType, PG_AMOP, PG_AMPROC, PG_CAST, PG_COLLATION, PG_NAMESPACE, PG_OPCLASS, PG_OPERATOR,
-    PG_PROC, PG_RANGE, PG_TYPE,
+    PgType, PG_AMOP, PG_AMPROC, PG_CAST, PG_COLLATION, PG_NAMESPACE, PG_OPERATOR, PG_PROC, PG_TYPE,
 };
 
 use crate::typing::catalog::{
@@ -37,11 +36,6 @@ impl Catalog for Builtins {
 
     fn type_by_name(&self, name: &str, namespace: Oid) -> Option<Oid> {
         INDEXES.types_by_name.get(&(name, namespace)).copied()
-    }
-
-    /// A built-in relation has its row type in the built-in pg_type rows.
-    fn relation_lacks_row_type(&self, _name: &str, _namespace: Oid) -> bool {
-        false
     }
 
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow> {
@@ -86,15 +80,6 @@ impl Catalog for Builtins {
         })
     }
 
-    fn opclasses_of_method(&self, method: Oid) -> Vec<OpclassRow> {
-        let mut rows: Vec<&PgOpclass> = PG_OPCLASS
-            .iter()
-            .filter(|row| row.opcmethod == method)
-            .collect();
-        rows.sort_by_key(|row| (row.opcname, row.opcnamespace));
-        rows.into_iter().map(opclass_row).collect()
-    }
-
     fn opclass_by_oid(&self, oid: Oid) -> Option<OpclassRow> {
         PgOpclass::by_oid(oid).map(opclass_row)
     }
@@ -136,13 +121,6 @@ impl Catalog for Builtins {
         PgRange::by_rngtypid(range).map(range_row)
     }
 
-    fn range_by_multirange(&self, multirange: Oid) -> Option<RangeRow> {
-        PG_RANGE
-            .iter()
-            .find(|row| row.rngmultitypid == multirange)
-            .map(range_row)
-    }
-
     fn collation_by_oid(&self, oid: Oid) -> Option<CollationRow> {
         PgCollation::by_oid(oid).map(collation_row)
     }
@@ -155,10 +133,12 @@ impl Catalog for Builtins {
     }
 }
 
-fn type_row(row: &'static PgType) -> TypeRow {
+/// The typer's row of the pg_type row `row`, which is a built-in row or a row
+/// that a statement stored.
+pub(crate) fn type_row<S: Clone + Into<Cow<'static, str>>>(row: &PgType<S>) -> TypeRow {
     TypeRow {
         oid: row.oid,
-        typname: Cow::Borrowed(row.typname),
+        typname: row.typname.clone().into(),
         typnamespace: row.typnamespace,
         typlen: row.typlen,
         typbyval: row.typbyval,
@@ -204,7 +184,9 @@ fn proc_row(row: &'static PgProc) -> ProcRow {
         proargtypes: Cow::Borrowed(row.proargtypes),
         proallargtypes: row.proallargtypes.map(Cow::Borrowed),
         proargmodes: row.proargmodes.map(Cow::Borrowed),
-        proargnames: row.proargnames.map(Cow::Borrowed),
+        proargnames: row
+            .proargnames
+            .map(|names| names.iter().copied().map(Cow::Borrowed).collect()),
         proargdefaults: row.proargdefaults.map(Cow::Borrowed),
     }
 }

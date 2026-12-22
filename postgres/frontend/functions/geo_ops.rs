@@ -61,7 +61,7 @@ use crate::functions::float::{
 use crate::functions::numutils::isspace;
 use crate::functions::pqformat::Message;
 use crate::functions::varlena::palloc;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     box_in,
@@ -274,8 +274,6 @@ pub(super) const PORTS: &[Port] = ports![
     circle_poly,
     poly_circle,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// A `point`: the C struct `Point`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

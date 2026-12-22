@@ -35,12 +35,7 @@ pub(super) fn generate_upsert<C: Capabilities>(
     let Some(target) = ctx.choose(&keys).cloned() else {
         return Ok(None);
     };
-    let settable: Vec<ColumnDef> = table
-        .columns
-        .iter()
-        .filter(|c| !c.data_type.is_array())
-        .cloned()
-        .collect();
+    let settable: Vec<ColumnDef> = table.columns.clone();
     if settable.is_empty() || ctx.gen_bool_with_prob(config.upsert_do_nothing_probability) {
         return Ok(Some(UpsertClause {
             target,

@@ -1,0 +1,382 @@
+@database :memory:
+
+# The form of a query of WITH RECURSIVE that reads itself: PostgreSQL's
+# checkWellFormedRecursion and makeDependencyGraph (parse_cte.c). The expected
+# values are those of PostgreSQL 18.
+
+setup y {
+    CREATE TABLE y (a int);
+    INSERT INTO y VALUES (1), (2);
+}
+
+test recursive-reference-in-the-non-recursive-term {
+    WITH RECURSIVE x(n) AS (SELECT n FROM x UNION ALL SELECT 1) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within its non-recursive term
+}
+
+test recursive-reference-in-a-left-set-operation-is-in-the-non-recursive-term {
+    WITH RECURSIVE x(n) AS ((SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) UNION ALL SELECT 5) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within its non-recursive term
+}
+
+test recursive-reference-in-the-middle-of-three-terms {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3 UNION ALL SELECT n + 2 FROM x WHERE n < 3) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within its non-recursive term
+}
+
+test two-terms-on-the-left-of-the-recursive-term {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT n + 10 FROM x WHERE n < 20) SELECT count(*), sum(n) FROM x;
+}
+expect {
+    6|69
+}
+
+@setup y
+test recursive-reference-in-an-in-subquery {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT a FROM y WHERE a IN (SELECT n FROM x)) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within a subquery
+}
+
+test recursive-reference-in-a-scalar-subquery {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT (SELECT n FROM x LIMIT 1)) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within a subquery
+}
+
+test recursive-reference-in-exists-after-a-valid-reference {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3 AND EXISTS (SELECT 1 FROM x)) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within a subquery
+}
+
+test recursive-reference-in-the-with-clause-of-the-recursive-query {
+    WITH RECURSIVE x(n) AS (WITH q AS (SELECT n FROM x) SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within a subquery
+}
+
+test recursive-reference-in-the-order-by-of-the-recursive-query {
+    WITH RECURSIVE x(n) AS (SELECT 0 UNION SELECT 1 ORDER BY (SELECT n FROM x)) SELECT * FROM x;
+}
+@sqlstate 0A000
+expect error {
+    ORDER BY in a recursive query is not implemented
+}
+
+@setup y
+test recursive-reference-on-the-nullable-side-of-a-left-join {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT x.n + 1 FROM y LEFT JOIN x ON x.n = y.a WHERE x.n < 3) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within an outer join
+}
+
+@setup y
+test recursive-reference-on-the-nullable-side-of-a-right-join {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT x.n + 1 FROM x RIGHT JOIN y ON x.n = y.a WHERE x.n < 3) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within an outer join
+}
+
+@setup y
+test recursive-reference-in-a-full-join {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT x.n + 1 FROM x FULL JOIN y ON x.n = y.a WHERE x.n < 3) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within an outer join
+}
+
+@setup y
+test recursive-reference-on-the-preserved-side-of-a-left-join {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT x.n + 1 FROM x LEFT JOIN y ON x.n = y.a WHERE x.n < 3) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup y
+test recursive-reference-on-the-preserved-side-of-a-right-join {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT x.n + 1 FROM y RIGHT JOIN x ON x.n = y.a WHERE x.n < 3) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup y
+test recursive-reference-in-an-inner-join {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT x.n + 1 FROM x JOIN y ON x.n = y.a) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+
+test two-recursive-references-in-from {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT a.n + 1 FROM x a, x b WHERE a.n < 3) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear more than once
+}
+
+test two-recursive-references-in-a-recursive-term-that-is-a-union {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM x WHERE n < 3 UNION ALL SELECT n + 2 FROM x WHERE n < 3)) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear more than once
+}
+
+@setup y
+test recursive-query-that-changes-data {
+    WITH RECURSIVE x(n) AS (INSERT INTO y SELECT n FROM x RETURNING a) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "x" must not contain data-modifying statements
+}
+
+test recursive-query-that-is-not-a-union {
+    WITH RECURSIVE x(n) AS (SELECT n FROM x) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "x" does not have the form non-recursive-term UNION \[ALL\] recursive-term
+}
+
+test recursive-query-that-is-an-intersect {
+    WITH RECURSIVE x(n) AS (SELECT 1 INTERSECT SELECT n + 1 FROM x) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "x" does not have the form non-recursive-term UNION \[ALL\] recursive-term
+}
+
+test recursive-reference-on-the-right-of-except {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT 3 EXCEPT SELECT n + 1 FROM x WHERE n < 3)) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within EXCEPT
+}
+
+test recursive-reference-in-except-all {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM x WHERE n < 3 EXCEPT ALL SELECT 3)) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within EXCEPT
+}
+
+test recursive-reference-in-intersect-all {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM x WHERE n < 3 INTERSECT ALL SELECT 2)) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    recursive reference to query "x" must not appear within INTERSECT
+}
+
+test two-queries-that-read-each-other {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM z WHERE n < 3), z(n) AS (SELECT n FROM x) SELECT * FROM x;
+}
+@sqlstate 0A000
+expect error {
+    mutual recursion between WITH items is not implemented
+}
+
+test two-queries-of-with-recursive-with-the-same-name {
+    WITH RECURSIVE x(n) AS (SELECT 1), x(n) AS (SELECT 2) SELECT * FROM x;
+}
+@sqlstate 42712
+expect error {
+    WITH query name "x" specified more than once
+}
+
+test two-queries-of-with-with-the-same-name {
+    WITH x(n) AS (SELECT 1), x(n) AS (SELECT 2) SELECT * FROM x;
+}
+@sqlstate 42712
+expect error {
+    WITH query name "x" specified more than once
+}
+
+# A name with a schema is not the name of a query of WITH.
+test recursive-query-name-with-a-schema-is-a-table {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM public.x) SELECT * FROM x;
+}
+@sqlstate 42P01
+expect error {
+}
+
+test with-clause-of-the-recursive-query-gives-the-non-recursive-term {
+    WITH RECURSIVE x(n) AS (WITH q AS (SELECT 7 AS n) SELECT n FROM q UNION ALL SELECT n + 1 FROM x WHERE n < 9) SELECT * FROM x;
+}
+expect {
+    7
+    8
+    9
+}
+
+# The inner WITH gives the name x to another query, so the query does not
+# read itself.
+test inner-with-takes-the-name-of-the-recursive-query {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (WITH x AS (SELECT 5 AS n) SELECT n + 1 FROM x)) SELECT * FROM x;
+}
+expect {
+    1
+    6
+}
+
+test recursive-query-reads-a-recursive-query-before-it {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3), z(n) AS (SELECT n FROM x UNION ALL SELECT n + 10 FROM z WHERE n < 20) SELECT count(*), sum(n) FROM z;
+}
+expect {
+    9|108
+}
+
+test recursive-query-reads-a-query-after-it {
+    WITH RECURSIVE z(n) AS (SELECT n FROM x UNION ALL SELECT n + 1 FROM z WHERE n < 3), x(n) AS (SELECT 1) SELECT * FROM z;
+}
+expect {
+    1
+    2
+    3
+}
+
+test non-recursive-term-with-its-own-order-by-and-limit {
+    WITH RECURSIVE x(n) AS ((SELECT 1 ORDER BY 1 LIMIT 1) UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+
+# FIXME(pg-recursive-union): the engine runs the recursive term one time for
+# each row. PostgreSQL runs it one time for each iteration, on all the rows of
+# the iteration before.
+
+@compat-gap "syntax:recursive-cte"
+test recursive-term-that-is-a-union {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION (SELECT 2 UNION SELECT n + 1 FROM r WHERE n < 3)) SELECT n FROM r ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a recursive term that is a set operation is not supported
+}
+
+@compat-gap "syntax:recursive-cte"
+test recursive-term-that-is-an-except {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM x WHERE n < 3 EXCEPT SELECT 3)) SELECT * FROM x;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a recursive term that is a set operation is not supported
+}
+
+@compat-gap "syntax:recursive-cte"
+test recursive-reference-on-the-right-of-intersect {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT 2 INTERSECT SELECT n + 1 FROM x WHERE n < 3)) SELECT * FROM x;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a recursive term that is a set operation is not supported
+}
+
+@compat-gap "syntax:recursive-cte"
+test recursive-term-with-its-own-limit {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM x WHERE n < 3 LIMIT 1)) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ORDER BY, LIMIT, OFFSET or WITH in the recursive term of a recursive query is not supported
+}
+
+@compat-gap "syntax:recursive-cte"
+test recursive-reference-in-a-with-clause-of-the-recursive-term {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (WITH q AS (SELECT n FROM x) SELECT n + 1 FROM q WHERE n < 3)) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ORDER BY, LIMIT, OFFSET or WITH in the recursive term of a recursive query is not supported
+}
+
+@compat-gap "syntax:recursive-cte"
+test recursive-reference-in-a-from-subquery {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT * FROM x) s WHERE n < 3) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a recursive reference in a subquery of the recursive term is not supported
+}
+
+# FIXME(pg-with-scope): the engine decides from the text whether a query
+# reads itself, and there a query of an inner WITH does not see the queries
+# after it.
+@compat-gap "syntax:recursive-cte"
+test inner-with-recursive-gives-the-name-to-a-later-query {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (WITH RECURSIVE q AS (SELECT n FROM x), x AS (SELECT 5 AS n) SELECT n + 1 FROM q WHERE n < 7)) SELECT * FROM x;
+}
+expect {
+    1
+    6
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a WITH RECURSIVE in query "x" that has a query with the name "x" is not supported
+}

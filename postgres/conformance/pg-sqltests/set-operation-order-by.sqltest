@@ -34,6 +34,35 @@ expect {
     9
 }
 
+# The set operation casts column a to numeric. The column keeps its name.
+@setup t
+test order-by-the-name-of-a-column-that-the-set-operation-casts {
+    SELECT a FROM t UNION SELECT 1.5 ORDER BY a;
+    SELECT a, b FROM t UNION ALL SELECT 9::bigint, 'q' ORDER BY a DESC, b;
+    SELECT x.a FROM (SELECT a FROM t UNION SELECT 1.5) x ORDER BY a DESC;
+}
+expect {
+    1
+    1.5
+    2
+    9|q
+    2|y
+    2|z
+    1|x
+    2
+    1.5
+    1
+}
+
+@setup t
+test order-by-the-name-of-a-column-of-the-second-select-only {
+    SELECT 1.5 UNION SELECT a FROM t ORDER BY a;
+}
+@sqlstate 42703
+expect error {
+    column "a" does not exist
+}
+
 @setup t
 test order-by-the-number-of-a-column {
     SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY 2 DESC, 1;

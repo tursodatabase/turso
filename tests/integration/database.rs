@@ -1021,52 +1021,6 @@ fn test_do_open_skips_registry() {
     );
 }
 
-/// Division by zero is a dialect property: a dialect that overrides
-/// `errors_on_zero_divisor()` to return `true` raises `LimboError::DivisionByZero`;
-/// the default SQLite dialect returns NULL. A NULL dividend returns NULL in
-/// both cases.
-#[test]
-fn test_errors_on_zero_divisor_dialect() {
-    use crate::common::TempDatabase;
-    use std::sync::Arc;
-    use turso_core::{Dialect, LimboError};
-
-    struct DivisionRaisesErrorDialect;
-    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
-    impl Dialect for DivisionRaisesErrorDialect {
-        fn errors_on_zero_divisor(&self) -> bool {
-            true
-        }
-    }
-
-    let raising = TempDatabase::builder()
-        .with_dialect(Arc::new(DivisionRaisesErrorDialect))
-        .build();
-    let conn = raising.connect_limbo();
-    for sql in ["SELECT 1/0", "SELECT 1 % 0", "SELECT 1/0.0"] {
-        let err = conn.execute(sql).expect_err(sql);
-        assert!(
-            matches!(err, LimboError::DivisionByZero),
-            "{sql}: expected DivisionByZero, got {err:?}"
-        );
-    }
-    let mut stmt = conn.prepare("SELECT NULL/0").unwrap();
-    let rows = stmt.run_collect_rows().unwrap();
-    assert!(matches!(rows[0][0], turso_core::Value::Null));
-
-    let defaulted = TempDatabase::builder().build();
-    let conn = defaulted.connect_limbo();
-    for sql in ["SELECT 1/0", "SELECT 1 % 0", "SELECT 1/0.0"] {
-        let mut stmt = conn.prepare(sql).unwrap();
-        let rows = stmt.run_collect_rows().unwrap();
-        assert!(
-            matches!(rows[0][0], turso_core::Value::Null),
-            "{sql}: default must return NULL, got {:?}",
-            rows[0][0]
-        );
-    }
-}
-
 #[test]
 fn registered_internal_vtab_is_visible_to_connections() {
     let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());

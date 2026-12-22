@@ -695,13 +695,18 @@ currently returns no rows.
 missing trigger OIDs and NULL arguments. PostgreSQL triggers are not currently
 supported, so no trigger definitions are available.
 
-`pg_partition_ancestors(regclass)` works in the `FROM` clause and returns no
-rows, because partitioned tables are not supported. It also works as a whole
-item of a select list, as in `SELECT a, pg_partition_ancestors(b) FROM t`. In
-a select list it is not supported inside an expression, next to `*`, an
-aggregate, a window function, `GROUP BY`, `DISTINCT ON` or a second
-set-returning function. `generate_series` and `unnest` are supported in the
-`FROM` clause only.
+`pg_partition_ancestors(regclass)` works in the `FROM` clause and in a select
+list. It returns no rows, because partitioned tables are not supported.
+
+A set-returning function, such as `generate_series` or `unnest`, works in the
+`FROM` clause and as a whole item of the select list of a `SELECT`, as in
+`SELECT a, generate_series(1, b) FROM t`. Each row of the `FROM` clause gives
+one row for each row of the function. In a select list the call is not
+supported inside an expression, next to a second set-returning function, an
+aggregate, a window function, `GROUP BY`, `HAVING` or `DISTINCT ON`, when
+the function returns several columns, or when an argument has a subquery. A
+set-returning function is not supported in `ORDER BY`, in `GROUP BY` or in
+the row of `INSERT ... VALUES`.
 
 `pg_catalog.pg_rewrite` exposes the hidden system column `tableoid` for rule
 discovery. The catalog currently returns no rows. Select `tableoid` explicitly;

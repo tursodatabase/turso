@@ -36,8 +36,6 @@ expect {
     2|parname|text|t
 }
 
-# tursopg has no aclitem type, so a column of ACLs has the type text.
-@compat-gap "type:_aclitem"
 test pg-parameter-acl-paracl-is-an-array-of-aclitem {
     SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
     FROM pg_attribute
@@ -45,7 +43,4 @@ test pg-parameter-acl-paracl-is-an-array-of-aclitem {
 }
 expect {
     3|paracl|aclitem[]|f
-}
-expect @tursopg {
-    3|paracl|text|f
 }

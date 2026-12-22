@@ -17,14 +17,16 @@ use crate::functions::datum;
 use crate::functions::error::{SoftResult, ERRCODE_FEATURE_NOT_SUPPORTED};
 use crate::functions::lsyscache::get_type_input_info;
 use crate::functions::regproc::soft_input_function;
-use crate::functions::{ports, row_ports, set_ports, Port, RowPort, SetPort};
+use crate::functions::{ports, Port};
 
-pub(super) const PORTS: &[Port] =
-    ports![pg_num_nulls, pg_num_nonnulls, pg_typeof, pg_input_is_valid];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
-pub(super) const ROW_PORTS: &[RowPort] = row_ports![pg_input_error_info];
+pub(super) const PORTS: &[Port] = ports![
+    pg_num_nulls,
+    pg_num_nonnulls,
+    pg_typeof,
+    pg_input_is_valid,
+    ; row:
+    pg_input_error_info,
+];
 
 /// `num_nulls(VARIADIC "any")`: the number of NULL arguments.
 fn pg_num_nulls(call: &Call<'_>) -> Result<Value> {

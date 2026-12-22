@@ -441,7 +441,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    casts of type t2 are not supported
+    the row type of the relation "t2" is not supported
 }
 
 @compat-gap "type:row-type-of-view"
@@ -455,7 +455,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "type:array-of-enum"
 test cast-to-the-array-type-of-an-enum {
     CREATE TYPE mood AS ENUM ('a', 'b');
     SELECT '{a}'::_mood;
@@ -463,12 +462,7 @@ test cast-to-the-array-type-of-an-enum {
 expect {
     {a}
 }
-@sqlstate 0A000
-expect @tursopg error {
-    casts of type _mood are not supported
-}
 
-@compat-gap "type:money"
 test table-named-real-does-not-hide-the-type-of-a-money-column {
     CREATE TABLE "real" (x int);
     CREATE TABLE m (v money);
@@ -477,10 +471,6 @@ test table-named-real-does-not-hide-the-type-of-a-money-column {
 }
 expect {
     1|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    unsupported PostgreSQL type: money
 }
 
 test table-named-regproc-does-not-hide-the-type {
@@ -526,6 +516,17 @@ expect error {
     type "pg_catalog.nosuch" does not exist
 }
 
+# The row type of a table is a composite type, which a call of one
+# argument does not take as the target of a cast (FuncNameAsType), so the
+# call finds the function.
+test a-call-with-the-name-of-a-table-calls-the-function {
+    CREATE TABLE upper (a int);
+    SELECT upper('a');
+}
+expect {
+    A
+}
+
 @compat-gap "type:row-type-of-table"
 test cast-to-a-table-on-the-search-path {
     CREATE SCHEMA s;
@@ -538,7 +539,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    casts of type foo are not supported
+    the row type of the relation "foo" is not supported
 }
 
 test cast-to-a-type-in-pg-toast-schema-does-not-exist {
@@ -562,7 +563,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    casts of type cardinal_number are not supported
+    a value of the domain cardinal_number is not supported
 }
 
 test regtype-of-an-information-schema-type {
@@ -573,14 +574,11 @@ expect {
 }
 
 # D-45: wrong arg type to function
-@compat-gap "function:lower"
 test wrong-arg-type-to-function {
     SELECT lower(1, 2);
 }
 @sqlstate 42883
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
 
 # D-46: column count mismatch on insert
 @setup t_id
@@ -608,14 +606,11 @@ test check-named-column-level {
 expect error {}
 
 # D-48: RAISE-style error via invalid regex
-@compat-gap "operator:text ~ text"
 test raise-style-error-via-invalid-regex {
     SELECT 'a' ~ '(';
 }
 @sqlstate 2201B
 expect error {}
-expect @tursopg {
-}
 
 test quoted-upper-case-built-in-type-in-cast {
     SELECT 1::"INT4";
@@ -665,7 +660,6 @@ expect error {
     type "smallint" does not exist
 }
 
-@compat-gap "type:array-of-relation-row"
 test regtype-of-the-array-name-of-a-table {
     CREATE TABLE tt (x int);
     SELECT '_tt'::regtype;
@@ -673,7 +667,41 @@ test regtype-of-the-array-name-of-a-table {
 expect {
     tt[]
 }
+
+# FIXME(pg-parse-depth): pg_query sends the parse tree as a protobuf
+# message, and its decoder stops at 100 levels of nested messages, which a
+# sum nested 47 deep has. PostgreSQL parses it.
+@compat-gap "syntax:nested-expression"
+test a-sum-nested-47-deep {
+    SELECT 1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1)))))))))))))))))))))))))))))))))))))))))))))));
+}
+expect {
+    48
+}
 @sqlstate 0A000
-expect @tursopg error {
-    a regtype of the row type of the relation "_tt"
+expect @tursopg error {}
+
+# The keys of a unique jsonb column and of a unique int[] column. PostgreSQL
+# compares them with the btree operator class of the type (jsonb_ops,
+# array_ops). A .sqltest does not compare the DETAIL:
+# constraint_details_show_uuid_boolean_and_array_values_as_output_text
+# (postgres/frontend/tests/embedded_errors.rs) checks it.
+test a-duplicate-jsonb-key-violates-its-unique-constraint {
+    CREATE TABLE t_j (j jsonb UNIQUE);
+    INSERT INTO t_j VALUES ('{"a":1}');
+    INSERT INTO t_j VALUES ('{"a":1}');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_j_j_key"
+}
+
+test a-duplicate-int-array-key-violates-its-unique-constraint {
+    CREATE TABLE t_arr (a INT[] UNIQUE, ids uuid[], n INT CHECK (n > 0));
+    INSERT INTO t_arr VALUES ('{1,2}', NULL, 1);
+    INSERT INTO t_arr VALUES ('{1,2}', NULL, 1);
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_arr_a_key"
 }

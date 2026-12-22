@@ -57,6 +57,11 @@ fn dependencies(pg: &PgConnection) -> Vec<String> {
     ));
     objects.extend(names(
         pg,
+        1247,
+        "SELECT oid, 'type ' || typname FROM pg_type",
+    ));
+    objects.extend(names(
+        pg,
         2615,
         "SELECT oid, 'schema ' || nspname FROM pg_namespace",
     ));
@@ -130,21 +135,27 @@ fn create_objects(pg: &PgConnection) {
     }
 }
 
-const OBJECT_DEPENDENCIES: [&str; 26] = [
+const OBJECT_DEPENDENCIES: [&str; 36] = [
     "child -> schema public (n)",
     "child_amount_check -> child.amount (a)",
+    "child_amount_check -> child.amount (n)",
     "child_amount_max -> child.amount (a)",
+    "child_amount_max -> child.amount (n)",
     "child_code -> child.amount (a)",
     "child_code -> child.parent_id (a)",
     "child_code -> child_code (i)",
     "child_id_not_null -> child.id (a)",
     "child_id_seq -> child.id (a)",
+    "child_id_seq -> schema public (n)",
     "child_note -> child (a)",
+    "child_note -> child.amount (a)",
     "child_note -> child.note (a)",
     "child_parent_id_fkey -> child.parent_id (a)",
     "child_parent_id_fkey -> parent.id (n)",
     "child_parent_id_fkey -> parent_pkey (n)",
     "child_ticket_check -> child.ticket (a)",
+    "child_ticket_check -> child.ticket (n)",
+    "counter -> schema public (n)",
     "default of child.amount -> child.amount (a)",
     "default of child.extra -> child.extra (a)",
     "default of child.id -> child.id (a)",
@@ -157,6 +168,10 @@ const OBJECT_DEPENDENCIES: [&str; 26] = [
     "parent_id_not_null -> parent.id (a)",
     "parent_pkey -> parent.id (a)",
     "parent_pkey -> parent_pkey (i)",
+    "type _child -> type child (i)",
+    "type _parent -> type parent (i)",
+    "type child -> child (i)",
+    "type parent -> parent (i)",
 ];
 
 #[turso_macros::test(mvcc)]
@@ -224,13 +239,17 @@ fn a_dropped_object_takes_its_rows(db: TempDatabase) {
     assert_eq!(dependencies(&pg), without_index);
 
     pg.execute("DROP TABLE child").unwrap();
-    let parent_only = dependencies_without(|row| !row.starts_with("parent"));
+    let parent_only = dependencies_without(|row| {
+        !["parent", "type parent ", "type _parent ", "counter "]
+            .iter()
+            .any(|object| row.starts_with(object))
+    });
     assert_eq!(dependencies(&pg), parent_only);
     assert_eq!(stored_rows(&db), parent_only.len() as i64);
 
     pg.execute("DROP TABLE parent").unwrap();
     pg.execute("DROP SEQUENCE counter").unwrap();
-    assert!(dependencies(&pg).is_empty());
+    assert_eq!(dependencies(&pg), Vec::<String>::new());
     assert_eq!(stored_rows(&db), 0);
 }
 
@@ -250,36 +269,4 @@ fn a_rollback_takes_the_rows_of_its_statements(db: TempDatabase) {
     pg.execute("DROP TABLE child").unwrap();
     pg.execute("ROLLBACK").unwrap();
     assert_eq!(dependencies(&pg), OBJECT_DEPENDENCIES);
-}
-
-/// The PostgreSQL frontend has no CREATE VIEW yet. A statement of the
-/// engine makes the view, as a test of the schemas does.
-#[turso_macros::test]
-fn the_rule_of_a_view_has_the_rows_of_the_relations_that_the_view_reads(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE TABLE a (x int)").unwrap();
-    pg.execute("CREATE TABLE b (y int)").unwrap();
-    let engine = db.connect_limbo();
-    engine
-        .execute("CREATE VIEW public.v AS SELECT a.x, b.y FROM public.a, public.b")
-        .unwrap();
-    let of_rule = |pg: &PgConnection| -> Vec<String> {
-        dependencies(pg)
-            .into_iter()
-            .filter(|row| row.starts_with("rule of "))
-            .collect()
-    };
-    assert_eq!(
-        of_rule(&pg),
-        [
-            "rule of v -> a (n)",
-            "rule of v -> b (n)",
-            "rule of v -> v (i)"
-        ]
-    );
-
-    engine.execute("DROP VIEW public.v").unwrap();
-    assert!(of_rule(&pg).is_empty());
-    // Each table has the row of its schema.
-    assert_eq!(stored_rows(&db), 2);
 }

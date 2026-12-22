@@ -31,7 +31,7 @@ use crate::functions::float::float8out_internal;
 use crate::functions::pg_strong_random::pg_strong_random;
 use crate::functions::pseudotypes::void;
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 use pg_prng::{
     pg_prng_double, pg_prng_double_normal, pg_prng_fseed, pg_prng_int64_range, pg_prng_seed,
@@ -39,8 +39,6 @@ use pg_prng::{
 };
 
 pub(super) const PORTS: &[Port] = ports![setseed, drandom, drandom_normal, int4random, int8random];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The generator that all the random functions of one session share: the
 /// static variables `prng_state` and `prng_seed_set` of the C file. It is
