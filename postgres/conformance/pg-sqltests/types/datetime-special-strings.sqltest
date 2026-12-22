@@ -244,10 +244,7 @@ expect @tursopg error {
     the constant 'tomorrow', whose value depends on the time of the transaction, is not supported
 }
 
-# PostgreSQL analyzes the body of an SQL function at each call, also for a
-# DEFAULT that calls it. tursopg binds the body inside the stored DEFAULT,
-# with no clock.
-@compat-gap "type:clock-constant"
+# The INSERT reads the body of f, so 'today' is the day of the INSERT.
 test create-table-with-default-function-that-reads-today {
     CREATE FUNCTION f() RETURNS date LANGUAGE sql AS $$ SELECT 'today'::date $$;
     CREATE TABLE t (id int, d date DEFAULT f());
@@ -257,12 +254,8 @@ test create-table-with-default-function-that-reads-today {
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the constant 'today', whose value depends on the time of the transaction, is not supported
-}
 
-# As in the test above, but the policy reads 'today' only after the function changes.
+# The policy reads 'today' only after the function changes.
 @compat-gap "type:clock-constant"
 test select-with-a-policy-whose-function-starts-to-read-today {
     CREATE FUNCTION f() RETURNS date LANGUAGE sql AS $$ SELECT current_date $$;

@@ -2444,11 +2444,16 @@ pub(super) fn column_default_expr(column: &Column, resolver: &Resolver) -> Resul
 
 /// The bound DEFAULT that a statement stores in `column`: the one of the
 /// column, else the one of its type or domain. None when it has neither.
+/// Owned when the statement bound it, as for a DEFAULT that calls an SQL function.
 pub(super) fn bound_column_default<'a>(
     column: &'a Column,
     resolver: &Resolver,
 ) -> Result<Option<Cow<'a, Expr>>> {
-    if let Some(default) = column.bound_default() {
+    if let Some(default) = column.default_bound.as_deref() {
+        let with_bodies = resolver.typing.bind_function_bodies(default, resolver)?;
+        return Ok(Some(with_bodies.map_or(Cow::Borrowed(default), Cow::Owned)));
+    }
+    if let Some(default) = column.default.as_deref() {
         return Ok(Some(Cow::Borrowed(default)));
     }
     Ok(resolver
@@ -2859,7 +2864,7 @@ pub struct ColMapping<'a> {
     /// If None, a NULL will be emitted for the column, unless it has a default value.
     /// The dialect decides whether a NULL rowid alias gets a generated key.
     value_index: Option<usize>,
-    type_default: Option<&'a Expr>,
+    statement_default: Option<&'a Expr>,
     /// Register where the value will be stored for insertion into the table.
     pub register: usize,
 }
@@ -2877,9 +2882,9 @@ struct InsertColumns {
 #[derive(Default)]
 struct InsertColumn {
     value_index: Option<usize>,
-    // Column defaults are already bound in the schema. A domain default
-    // needs the statement's resolver.
-    type_default: Option<Box<Expr>>,
+    // Set when the schema's bound DEFAULT is not what the statement computes. A domain default
+    // and a DEFAULT that calls an SQL function need the statement's resolver.
+    statement_default: Option<Box<Expr>>,
 }
 
 impl InsertColumns {
@@ -2904,9 +2909,9 @@ impl InsertColumns {
         for (input, column) in record.iter_mut().zip(table.columns()) {
             // A generated column and a hidden column take no default.
             let takes_default = !column.is_generated() && !column.hidden();
-            if input.value_index.is_none() && takes_default && column.bound_default().is_none() {
-                if let Some(default) = bound_column_default(column, resolver)? {
-                    input.type_default = Some(Box::new(default.into_owned()));
+            if input.value_index.is_none() && takes_default {
+                if let Some(Cow::Owned(default)) = bound_column_default(column, resolver)? {
+                    input.statement_default = Some(Box::new(default));
                 }
             }
         }
@@ -3002,7 +3007,7 @@ fn build_insertion<'a>(
             value_index,
             ..
         } => InsertionKey::RowidAlias(ColMapping {
-            type_default: columns.record[*column_index].type_default.as_deref(),
+            statement_default: columns.record[*column_index].statement_default.as_deref(),
             column: &table_columns[*column_index],
             value_index: *value_index,
             register,
@@ -3023,7 +3028,7 @@ fn build_insertion<'a>(
         .map(|(i, c)| ColMapping {
             column: c,
             value_index: columns.record[i].value_index,
-            type_default: columns.record[i].type_default.as_deref(),
+            statement_default: columns.record[i].statement_default.as_deref(),
             register: layout.to_register(base_reg, i),
         })
         .collect::<smallvec::SmallVec<[_; 4]>>();
@@ -3221,7 +3226,7 @@ fn translate_rows_base<'short, 'long: 'short>(
             col.column,
             col.register,
             col.value_index,
-            col.type_default,
+            col.statement_default,
             &mut translate_value_fn,
             resolver,
             default_load,
@@ -3244,7 +3249,7 @@ fn translate_key(
             rowid_alias_column.column,
             rowid_alias_column.register,
             rowid_alias_column.value_index,
-            rowid_alias_column.type_default,
+            rowid_alias_column.statement_default,
             &mut translate_value_fn,
             resolver,
             DefaultLoad::IntoColumnRegister,
@@ -3284,7 +3289,7 @@ fn translate_column(
     column: &Column,
     column_register: usize,
     value_index: Option<usize>,
-    type_default: Option<&Expr>,
+    statement_default: Option<&Expr>,
     translate_value_fn: &mut impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
     default_load: DefaultLoad,
@@ -3302,7 +3307,7 @@ fn translate_column(
             program,
             column,
             column_register,
-            type_default,
+            statement_default,
             resolver,
             default_load,
         )?;
@@ -3315,11 +3320,11 @@ fn translate_column_default(
     program: &mut ProgramBuilder,
     column: &Column,
     column_register: usize,
-    type_default: Option<&Expr>,
+    statement_default: Option<&Expr>,
     resolver: &Resolver,
     default_load: DefaultLoad,
 ) -> Result<()> {
-    let default_expr = column.bound_default().or(type_default);
+    let default_expr = statement_default.or_else(|| column.bound_default());
     let Some(default_expr) = default_expr else {
         program.emit_insn(Insn::Null {
             dest: column_register,

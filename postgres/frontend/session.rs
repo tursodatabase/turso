@@ -4601,8 +4601,9 @@ mod tests {
         );
     }
 
-    /// A reopen binds a called function's body with no search path, so an unqualified call in the
-    /// body would fail. The definition is refused up front.
+    /// A reopen binds the body of a function in a CHECK with no search path, so an unqualified
+    /// call in the body would fail. The definition is refused up front. INSERT binds the body of a
+    /// function in a DEFAULT with the session's search path, so there the call works.
     #[test]
     fn stored_expression_with_a_body_that_calls_a_function_without_a_schema_is_refused() {
         let conn = test_connection();
@@ -4613,28 +4614,13 @@ mod tests {
              CREATE TABLE a (id int)",
         )
         .unwrap();
-        for (sql, place) in [
-            ("CREATE TABLE t (id int, b int DEFAULT f(1))", "a DEFAULT"),
-            (
-                "CREATE TABLE t (id int, b int DEFAULT public.f(1))",
-                "a DEFAULT",
-            ),
-            ("ALTER TABLE a ADD COLUMN b int DEFAULT f(1)", "a DEFAULT"),
-            (
-                "CREATE TABLE t (id int CHECK (f(id) > 0))",
-                "a CHECK constraint",
-            ),
-        ] {
-            let error = conn.execute(sql).unwrap_err();
-            assert_eq!(
-                (error.sqlstate, error.message.as_str()),
-                (
-                    "0A000",
-                    format!("function g is not supported in {place}").as_str()
-                ),
-                "{sql}"
-            );
-        }
+        let error = conn
+            .execute("CREATE TABLE t (id int CHECK (f(id) > 0))")
+            .unwrap_err();
+        assert_eq!(
+            (error.sqlstate, error.message.as_str()),
+            ("0A000", "function g is not supported in a CHECK constraint")
+        );
         conn.execute(
             "CREATE TABLE t (id int CHECK (f2(id) > 0), b int DEFAULT f2(1)); \
              INSERT INTO t (id) VALUES (1)",
@@ -4649,6 +4635,13 @@ mod tests {
                  CONSTRAINT t_id_check CHECK (public.f2(id) > 0), b int DEFAULT public.f2(1))",
             ]
         );
+        conn.execute(
+            "CREATE TABLE d (id int, b int DEFAULT f(1), c int DEFAULT public.f(2)); \
+             INSERT INTO d (id) VALUES (1); \
+             ALTER TABLE d ADD COLUMN e int DEFAULT f(3)",
+        )
+        .unwrap();
+        assert_eq!(rows_and_sorts(&conn, "SELECT * FROM d").0, ["1 4 7 10"]);
     }
 
     /// DEFAULT and CHECK use the function's current body, as in PostgreSQL. The schema rebinds
@@ -4715,9 +4708,9 @@ mod tests {
         );
     }
 
-    /// A reopen binds the same DEFAULT and would fail. Functions and tables stay unchanged.
+    /// A reopen binds the same CHECK and would fail. Functions and tables stay unchanged.
     #[test]
-    fn function_change_that_a_stored_default_cannot_be_bound_after_is_refused() {
+    fn function_change_that_a_stored_check_cannot_be_bound_after_is_refused() {
         const REFUSED: &str = "a change after which a stored expression of a table cannot be \
                                bound is not supported: malformed database schema (r) - function \
                                g(integer) does not exist";
@@ -4750,7 +4743,8 @@ mod tests {
                     "CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 3'; \
                      CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'; \
                      CREATE FUNCTION f2(x int) RETURNS int LANGUAGE sql AS 'SELECT public.g(x) + 1'; \
-                     CREATE TABLE r (id int, b int DEFAULT f(1), c int DEFAULT f2(1))",
+                     CREATE TABLE r (id int, b int DEFAULT f(1), c int DEFAULT f2(1), \
+                     CHECK (f(id) < 100), CHECK (f2(id) < 100))",
                 )
                 .unwrap();
                 // The new body calls g unqualified, and the schema binds with no search path.
@@ -4770,7 +4764,7 @@ mod tests {
                 let error = conn.execute("DROP FUNCTION g(int)").unwrap_err();
                 assert_eq!(error.sqlstate, "0A000", "mvcc {mvcc}: {error}");
                 old_results(&conn, 2);
-                // The DEFAULT of r calls f itself.
+                // The DEFAULT and the CHECK of r call f itself.
                 let error = conn.execute("DROP FUNCTION f(int)").unwrap_err();
                 assert_eq!(error.sqlstate, "2BP01", "mvcc {mvcc}: {error}");
                 old_results(&conn, 3);
@@ -4779,8 +4773,48 @@ mod tests {
         }
     }
 
+    /// INSERT reads the body of a function in a DEFAULT, so a new body can call `g` unqualified:
+    /// the session finds it on its search path, also after a reopen.
+    #[test]
+    fn default_uses_the_new_body_of_a_replaced_function() {
+        for mvcc in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("function-change-in-default.db");
+            let connect = || {
+                if mvcc {
+                    connect_to_file(&path)
+                } else {
+                    connect_to_file_without_mvcc(&path)
+                }
+            };
+            connect()
+                .execute(
+                    "CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 3'; \
+                     CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'; \
+                     CREATE TABLE r (id int, b int DEFAULT f(1)); \
+                     INSERT INTO r (id) VALUES (1); \
+                     CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql \
+                     AS 'SELECT g(x) + 1'; \
+                     INSERT INTO r (id) VALUES (2)",
+                )
+                .unwrap();
+            let conn = connect();
+            // PostgreSQL tracks no dependency for a call in a body, so it drops g.
+            conn.execute("INSERT INTO r (id) VALUES (3); DROP FUNCTION g(int)")
+                .unwrap();
+            let error = conn.execute("INSERT INTO r (id) VALUES (4)").unwrap_err();
+            assert_eq!(error.sqlstate, "42883", "mvcc {mvcc}: {error}");
+            assert_eq!(
+                rows_and_sorts(&conn, "SELECT id, b FROM r ORDER BY id").0,
+                ["1 2", "2 4", "3 4"],
+                "mvcc {mvcc}"
+            );
+        }
+    }
+
     /// `nv`'s body names a sequence unqualified. The session finds it on its search path, a load
-    /// does not. Without the refusal, ADD COLUMN stored the DEFAULT and the next open failed.
+    /// does not. A load binds the body for a CHECK, but not for a DEFAULT. Without the refusal,
+    /// ADD CONSTRAINT stored the CHECK and the next open failed.
     #[test]
     fn statement_whose_stored_expression_a_load_cannot_bind_is_refused() {
         const REFUSED: &str = "a change after which a stored expression of a table cannot be \
@@ -4800,18 +4834,14 @@ mod tests {
                 conn.execute(
                     "CREATE SEQUENCE s; \
                      CREATE FUNCTION nv() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$; \
-                     CREATE FUNCTION nv2() RETURNS bigint LANGUAGE sql \
-                     AS $$ SELECT nextval('public.s') $$; \
                      CREATE TABLE t (v text)",
                 )
                 .unwrap();
                 for (sql, table) in [
-                    ("ALTER TABLE t ADD COLUMN id bigint DEFAULT nv()", "t"),
                     (
                         "ALTER TABLE t ADD CONSTRAINT c CHECK (length(v) < nv() + 9)",
                         "t",
                     ),
-                    ("CREATE TABLE u (id bigint DEFAULT nv())", "u"),
                     ("CREATE TABLE u (id bigint CHECK (id < nv()))", "u"),
                 ] {
                     let error = conn.execute(sql).unwrap_err();
@@ -4829,7 +4859,7 @@ mod tests {
                     assert_eq!(error.sqlstate, "42P01", "mvcc {mvcc}: {sql}: {error}");
                 }
                 conn.execute(
-                    "ALTER TABLE t ADD COLUMN id bigint DEFAULT nv2(); \
+                    "ALTER TABLE t ADD COLUMN id bigint DEFAULT nv(); \
                      INSERT INTO t (v) VALUES ('b'); \
                      CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'",
                 )
@@ -5134,10 +5164,10 @@ mod tests {
         );
     }
 
-    /// The bound DEFAULT inlines an SQL function's body. The analyzed form keeps the call,
-    /// because PostgreSQL prints `dep(1)`, not `(1 + 1)`.
+    /// The schema keeps the call of an SQL function in a DEFAULT, and INSERT reads the body.
+    /// PostgreSQL also prints `dep(1)`, not `(1 + 1)`.
     #[test]
-    fn analysis_keeps_the_call_that_the_bind_of_a_statement_inlines() {
+    fn default_keeps_the_call_of_an_sql_function() {
         use turso_core::ast;
         let conn = test_connection();
         conn.execute(
@@ -5159,12 +5189,7 @@ mod tests {
                 };
                 match &**typed {
                     ast::Typed::Func { .. } => calls.push("call"),
-                    ast::Typed::InlinableCall { call, body: _ } => {
-                        let is_call = matches!(call, ast::Expr::Typed(call)
-                            if matches!(**call, ast::Typed::Func { .. }));
-                        assert!(is_call, "the node keeps the call of the function");
-                        calls.push("call with its body");
-                    }
+                    ast::Typed::InlinableCall { .. } => calls.push("call with its body"),
                     _ => {}
                 }
                 Ok(turso_core::WalkControl::Continue)
@@ -5172,8 +5197,7 @@ mod tests {
             .unwrap();
             calls
         };
-        // The bound form that INSERT runs has no call: the body is inlined.
-        assert_eq!(calls(column.bound_default().unwrap()), [] as [&str; 0]);
+        assert_eq!(calls(column.bound_default().unwrap()), ["call"]);
         let analyzed = conn
             .inner()
             .analyze_stored_expression(
@@ -5183,7 +5207,7 @@ mod tests {
                 column.default.as_deref().unwrap(),
             )
             .unwrap();
-        assert_eq!(calls(&analyzed), ["call with its body"]);
+        assert_eq!(calls(&analyzed), ["call"]);
     }
 
     /// Stored expressions that call user functions bind at open, after the functions load.

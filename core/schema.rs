@@ -3115,8 +3115,6 @@ impl Schema {
                 .map_err(|err| malformed(name, err))?;
                 Ok(expr)
             };
-            // FIXME(pg-fmgr-sql): binds a DEFAULT and its SQL function bodies once, with no role.
-            // PostgreSQL binds each body at each call, as the caller. Bind per statement instead.
             let bind_default = |expr: &Expr, column: &Column, name: &str| -> Result<Expr> {
                 let mut expr = expr.clone();
                 crate::translate::expr::bind_column_default(

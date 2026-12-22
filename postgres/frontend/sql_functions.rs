@@ -179,9 +179,15 @@ pub(crate) fn create_statement(
     // PostgreSQL checks the types after the existing-function checks, then the body.
     let has_polymorphic_argument =
         typer.check_sql_function_types(definition.return_type, &definition.argument_types)?;
-    check_body_does_not_call_itself(&definition.body, &schema_name, &stmt.name, argument_count)?;
     if let Some(existing) = existing {
         refuse_replace_of_function_that_an_index_uses(conn, &schema, existing)?;
+    } else {
+        check_body_does_not_call_itself(
+            &definition.body,
+            &schema_name,
+            &stmt.name,
+            argument_count,
+        )?;
     }
     let types = (!has_polymorphic_argument).then(|| ast::FunctionTypes {
         parameters: definition
@@ -203,9 +209,10 @@ pub(crate) fn create_statement(
     })
 }
 
-/// Fails when the body of `name` calls `name` itself.
+/// Fails when the body of the new function `name` calls `name` itself. `CREATE OR REPLACE
+/// FUNCTION` does not need this check: the body finds the function, and a call of it fails.
 // FIXME(pg-fmgr-sql): PostgreSQL accepts a recursive SQL function (a call fails with 54001).
-// We inline each call, which never ends. An SQL function executor replaces this refusal.
+// We check the body before the function exists. An SQL function executor replaces this refusal.
 fn check_body_does_not_call_itself(
     body: &ast::Expr,
     schema: &str,

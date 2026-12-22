@@ -25,8 +25,7 @@ use crate::security::roles::RoleId;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    bind_column_default, bind_stored_generated_column, bind_stored_self_reference, walk_expr,
-    DefaultBind, SelfReference, WalkControl,
+    bind_stored_generated_column, bind_stored_self_reference, walk_expr, SelfReference, WalkControl,
 };
 use crate::translate::plan::{ColumnUsedMask, NonFromClauseSubquery, SubqueryState};
 use crate::translate::row_security::translate_access_statement;
@@ -495,9 +494,9 @@ pub(super) fn require_write_privileges(
     select_columns(&target, columns, read);
 }
 
-/// Binds the DEFAULT, CHECK, generated column and index expressions of `table` again, with the
-/// SQL function bodies bound as the statement's role, and refuses the write when one does not
-/// bind. Example: `DEFAULT f()`, where the body of f calls `app.g()` and the role has no USAGE
+/// Binds the CHECK, generated column and index expressions of `table` again, with the SQL
+/// function bodies bound as the statement's role, and refuses the write when one does not
+/// bind. Example: `CHECK (f(a))`, where the body of f calls `app.g($1)` and the role has no USAGE
 /// on `app`.
 // FIXME(pg-fmgr-sql): workaround. The schema binds these expressions once, with no role
 // (Schema::bind_schema_expressions), and the statement runs that form. PostgreSQL binds an
@@ -533,10 +532,6 @@ pub(super) fn bind_stored_expressions_as_caller(
                 bind(&check.expr, SelfReference::Check)?;
             }
             for (position, column) in btree.columns().iter().enumerate() {
-                if let Some(default) = column.default.as_deref() {
-                    let bind = DefaultBind::Stored;
-                    bind_column_default(&mut default.clone(), bind, column, resolver)?;
-                }
                 if let GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } =
                     column.generated_type()
                 {
@@ -560,8 +555,8 @@ pub(super) fn bind_stored_expressions_as_caller(
         })
         .map_err(|cause| {
             LimboError::NotSupported(format!(
-                "a write by a role that cannot bind an SQL function body of the table's DEFAULT, \
-                 CHECK, generated column or index expressions is not supported: {cause}"
+                "a write by a role that cannot bind an SQL function body of the table's CHECK, \
+                 generated column or index expressions is not supported: {cause}"
             ))
         })
 }

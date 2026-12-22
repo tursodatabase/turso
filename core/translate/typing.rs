@@ -350,6 +350,19 @@ impl TyperHandle {
         Ok(())
     }
 
+    /// Calls [crate::translate::expr::bind_function_bodies]. SQLite has no SQL functions, so
+    /// without a typer the result is None.
+    pub(super) fn bind_function_bodies(
+        &self,
+        default: &Expr,
+        resolver: &crate::translate::emitter::Resolver,
+    ) -> Result<Option<Expr>> {
+        match self.0.as_deref() {
+            Some(typing) => crate::translate::expr::bind_function_bodies(default, resolver, typing),
+            None => Ok(None),
+        }
+    }
+
     /// Returns NULL cast to the column's type, for a column with no DEFAULT that INSERT does not
     /// set. The cast runs the domain's checks. Example: with `CREATE DOMAIN d AS int NOT NULL`
     /// and a column of type `d`, `INSERT INTO t DEFAULT VALUES` fails.
