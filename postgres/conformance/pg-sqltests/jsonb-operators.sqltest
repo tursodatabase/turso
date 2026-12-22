@@ -283,8 +283,6 @@ expect {
     pear
 }
 
-# TODO let generated columns use frontend functions
-@compat-gap "syntax:generated-column"
 test jsonb-arrow-in-added-generated-column {
     CREATE TABLE gen_items_2 (data text);
     ALTER TABLE gen_items_2 ADD COLUMN dims text GENERATED ALWAYS AS (data::jsonb -> 'dims') STORED;
@@ -294,8 +292,6 @@ test jsonb-arrow-in-added-generated-column {
 expect {
     [1]
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # Known differences of -> and ->>
 
