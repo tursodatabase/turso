@@ -133,7 +133,7 @@ pub(super) fn bind_delete(
     )?;
 
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),

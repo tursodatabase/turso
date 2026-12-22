@@ -239,6 +239,9 @@ fn parse_joins(
 #[derive(Debug)]
 pub(crate) struct CteScope<'a> {
     definitions: Vec<CteDefinition>,
+    /// The body of a CTE can name every CTE of the clause, and not only the CTEs before it.
+    /// See [crate::dialect::Dialect::plain_with_query_sees_itself_and_later_queries].
+    bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
     /// The tables of the queries around the query that has the WITH clause.
     /// See [crate::dialect::Dialect::cte_body_sees_queries_around_its_use].
@@ -282,8 +285,14 @@ impl<'a> CteScope<'a> {
         with: With,
         outer: Option<&'a CteScope<'a>>,
         outer_query_refs: &[OuterQueryReference],
+        resolver: &Resolver,
         binder: &mut BindContext<'_>,
     ) -> Result<Self> {
+        let bodies_see_all = with.recursive
+            || resolver
+                .catalog
+                .dialect
+                .plain_with_query_sees_itself_and_later_queries();
         let mut definitions = Vec::with_capacity(with.ctes.len());
         for cte in with.ctes {
             let name = normalize_ident(binder.rules, cte.tbl_name.as_str());
@@ -293,12 +302,14 @@ impl<'a> CteScope<'a> {
             {
                 crate::bail_parse_error!("duplicate WITH table name: {}", cte.tbl_name.as_str());
             }
-            let references_itself = RecursiveRefCounter {
-                cte_name: &name,
-                rules: binder.rules,
-            }
-            .count_select(&cte.select, &mut RecursiveRefScope::new())
-                > 0;
+            // In PostgreSQL's `WITH t AS (SELECT a + 1 AS a FROM t)` the inner `t` is a table.
+            let references_itself = bodies_see_all
+                && RecursiveRefCounter {
+                    cte_name: &name,
+                    rules: binder.rules,
+                }
+                .count_select(&cte.select, &mut RecursiveRefScope::new())
+                    > 0;
             definitions.push(CteDefinition {
                 cte_id: binder.alloc_cte_id(),
                 name,
@@ -316,6 +327,7 @@ impl<'a> CteScope<'a> {
         }
         Ok(Self {
             definitions,
+            bodies_see_all,
             outer,
             outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
         })
@@ -329,6 +341,8 @@ impl<'a> CteScope<'a> {
             if let Some(definition) = scope
                 .definitions
                 .iter()
+                // While the body of a CTE is bound, only the CTEs before it can have the name.
+                .take_while(|definition| scope.bodies_see_all || !definition.being_bound.get())
                 .find(|definition| definition.name == name)
             {
                 return Some((definition, scope));
@@ -725,7 +739,7 @@ fn bind_recursive_cte(
     let ctes = select
         .with
         .clone()
-        .map(|with| CteScope::new(with, body_scope.ctes, outer_query_refs, binder))
+        .map(|with| CteScope::new(with, body_scope.ctes, outer_query_refs, resolver, binder))
         .transpose()?;
     let body_scope = &BindScope {
         ctes: ctes.as_ref().or(body_scope.ctes),

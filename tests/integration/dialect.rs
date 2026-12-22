@@ -2795,6 +2795,10 @@ mod typing {
             turso_core::dialect::CompoundOrderByTerms::FirstArmName
         }
 
+        fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
+            false
+        }
+
         fn typer<'a>(
             &'a self,
             _schema: Option<&'a turso_core::schema::Schema>,
@@ -7420,6 +7424,60 @@ fn typer_runs_recursive_ctes() {
             "ORDER BY in a recursive query is not implemented",
         );
     }
+}
+
+/// Without RECURSIVE, a WITH query sees only earlier queries. Its own name and later
+/// names mean tables, or queries of an outer WITH.
+#[test]
+fn plain_with_query_sees_only_the_queries_before_it() {
+    let (_dialect, _db, conn) = typed_db("plain_with_query_sees_only_the_queries_before_it.db");
+    conn.execute("CREATE TABLE x (n INTEGER)").unwrap();
+    conn.execute("INSERT INTO x VALUES (10), (20)").unwrap();
+    conn.execute("CREATE TABLE b (v INTEGER)").unwrap();
+    conn.execute("INSERT INTO b VALUES (7)").unwrap();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The query reads the table with its own name.
+    check(
+        "WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x",
+        &["11", "21"],
+    );
+    // `a` reads the table `b`. The outer SELECT reads the query `b`.
+    check(
+        "WITH a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT a.v, b.v FROM a, b",
+        &["7|1"],
+    );
+    // No table has the name.
+    for sql in [
+        "WITH y(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM y WHERE n < 3) SELECT n FROM y",
+        "WITH a AS (SELECT v FROM c), c AS (SELECT 1 AS v) SELECT v FROM a",
+    ] {
+        let error = conn.prepare(sql).err().map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("no such table")),
+            "{sql}: {error:?}"
+        );
+    }
+    // With RECURSIVE each query sees all queries.
+    check(
+        "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT n FROM x",
+        &["1", "2", "3"],
+    );
+    check(
+        "WITH RECURSIVE a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT v FROM a",
+        &["1"],
+    );
+    // A later name is an outer WITH query before it is a table.
+    check(
+        "WITH b AS (SELECT 5 AS v) SELECT av, bv FROM (WITH a AS (SELECT v FROM b), b AS (SELECT 6 AS v) SELECT a.v AS av, b.v AS bv FROM a, b) s",
+        &["5|6"],
+    );
+    // The inner `x` reads the outer `x`.
+    check(
+        "WITH x AS (SELECT 1 AS n) SELECT n FROM (WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x) s",
+        &["2"],
+    );
 }
 
 /// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
