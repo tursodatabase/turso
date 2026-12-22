@@ -34,9 +34,9 @@ endif
 
 # Ask Cargo for its target directory, because CARGO_TARGET_DIR,
 # CARGO_BUILD_TARGET_DIR and the configuration files of Cargo can all set it.
-TARGET_ROOT := $(shell cd $(ROOT_DIR) && cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+TARGET_ROOT := $(shell $(ROOT_DIR)/scripts/cargo-target-dir)
 ifeq ($(TARGET_ROOT),)
-    $(error cargo metadata printed no target directory)
+    $(error scripts/cargo-target-dir printed no directory)
 endif
 TURSODB := $(TARGET_ROOT)/$(TARGET_DIR)/tursodb
 TEST_RUNNER := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest
