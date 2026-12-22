@@ -11,7 +11,7 @@ use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
-    UnaryOperator, Unresolved, ValueType,
+    UnaryOperator, Unresolved,
 };
 use turso_pg_catalog::PG_CATALOG_NAMESPACE;
 use turso_pg_parser::errcodes;
@@ -522,7 +522,10 @@ impl ParseState<'_> {
         subquery: Expr,
     ) -> Result<Expr> {
         let Expr::SubqueryResult { subquery_id, .. } = subquery else {
-            unreachable!("name binding replaces the subquery with its result");
+            // In the condition of a policy, the one value of `(SELECT value)` is here. ANY and ALL
+            // of one row are the comparison with that row.
+            let (mut comparisons, _) = self.sublink_comparisons(name, left, vec![subquery])?;
+            return Ok(comparisons.remove(0));
         };
         let (lhs, query_type) = self.transform_any_all_sublink(name, all, left, subquery_id)?;
         Ok(Expr::SubqueryResult {
@@ -544,12 +547,25 @@ impl ParseState<'_> {
         lhs: Expr,
         subquery_id: ast::TableInternalId,
     ) -> Result<(Expr, SubqueryType)> {
-        let columns = self.cx.subquery_columns(subquery_id);
+        // PostgreSQL reads each column as a PARAM_SUBLINK Param. Core reads it as this CaseTest,
+        // and a cast can wrap it. Example: in `1.5 IN (SELECT int4col ..)`, numeric(CaseTest).
+        let columns = self
+            .cx
+            .subquery_columns(subquery_id)
+            .into_iter()
+            .map(|column| {
+                typed(Typed::CaseTest {
+                    ty: column.ty,
+                    collation: column.collation,
+                })
+            })
+            .collect();
         let is_row = is_row_expr(&lhs);
-        let (comparisons, any_column) = self.sublink_comparisons(opname, lhs, &columns)?;
+        let (comparisons, any_column) = self.sublink_comparisons(opname, lhs, columns)?;
         let mut lefts = Vec::with_capacity(comparisons.len());
         let mut tests = Vec::with_capacity(comparisons.len());
-        for comparison in comparisons {
+        for mut comparison in comparisons {
+            self.assign_expr_collations(&mut comparison)?;
             let (operator, function, left, value, _, input_collation) = op_parts(comparison);
             lefts.push(left);
             tests.push(InSubqueryColumnTest {
@@ -1340,33 +1356,22 @@ impl ParseState<'_> {
         }))
     }
 
-    /// The comparisons of [Self::transform_any_all_sublink]: `lefthand opname column` for each of
-    /// the subquery's columns. A row compares each field with one column. The flag is
-    /// [ast::SubqueryRowTest::any_column].
+    /// The test of an ANY or ALL sublink for one row of the subquery: `lefthand opname column` for
+    /// each of `right_list`, the subquery's columns. A row compares each field with one column.
+    /// The flag is [ast::SubqueryRowTest::any_column].
     fn sublink_comparisons(
         &mut self,
         opname: &OperatorName,
         lefthand: Expr,
-        columns: &[ValueType],
+        right_list: Vec<Expr>,
     ) -> Result<(Vec<Expr>, bool)> {
         let left_list = if is_row_expr(&lefthand) {
             row_args(lefthand)
         } else {
             vec![lefthand]
         };
-        // PostgreSQL reads each column as a PARAM_SUBLINK Param. Core reads it as this CaseTest,
-        // and a cast can wrap it. Example: in `1.5 IN (SELECT int4col ..)`, numeric(CaseTest).
-        let right_list: Vec<Expr> = columns
-            .iter()
-            .map(|column| {
-                typed(Typed::CaseTest {
-                    ty: column.ty,
-                    collation: column.collation,
-                })
-            })
-            .collect();
         check_sublink_column_count(left_list.len(), right_list.len())?;
-        let (mut comparisons, interpretation) =
+        let (comparisons, interpretation) =
             self.row_comparison_columns(opname, left_list, right_list)?;
         // `(a, b) = (x, y)` is `a = x AND b = y`, and `(a, b) <> (x, y)` is `a <> x OR b <> y`.
         let any_column = match interpretation {
@@ -1382,9 +1387,6 @@ impl ParseState<'_> {
                 .into());
             }
         };
-        for comparison in &mut comparisons {
-            self.assign_expr_collations(comparison)?;
-        }
         Ok((comparisons, any_column))
     }
 }
