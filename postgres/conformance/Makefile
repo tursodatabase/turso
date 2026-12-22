@@ -31,8 +31,12 @@ else
     RUNNER_TARGET_DIR := $(TARGET_DIR)
 endif
 
-# Honor a CARGO_TARGET_DIR override; default to the workspace target dir.
-TARGET_ROOT := $(or $(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
+# Ask Cargo for its target directory, because CARGO_TARGET_DIR,
+# CARGO_BUILD_TARGET_DIR and the configuration files of Cargo can all set it.
+TARGET_ROOT := $(shell cd $(ROOT_DIR) && cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+ifeq ($(TARGET_ROOT),)
+    $(error cargo metadata printed no target directory)
+endif
 TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
@@ -61,9 +65,13 @@ build build-tursopg build-runner:
 else
 # Build both tursopg and the sqltest runner. One cargo command builds
 # turso_core once. Two commands build it two times, because the packages turn
-# on different features of it.
+# on different features of it. One command cannot build two profiles.
+ifeq ($(RUNNER_PROFILE),$(CARGO_PROFILE))
 build:
 	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --package sqltest-pg
+else
+build: build-tursopg build-runner
+endif
 
 # Build the tursopg server binary
 build-tursopg:
@@ -71,7 +79,7 @@ build-tursopg:
 
 # Build the sqltest runner
 build-runner:
-	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(RUNNER_PROFILE)
+	cd $(ROOT_DIR) && cargo build $(RUNNER_PROFILE) --package sqltest-pg
 endif
 
 # Check syntax of all test files

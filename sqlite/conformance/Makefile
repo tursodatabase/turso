@@ -32,8 +32,12 @@ else
     RUNNER_TARGET_DIR := $(TARGET_DIR)
 endif
 
-# Honor a CARGO_TARGET_DIR override; default to the workspace target dir.
-TARGET_ROOT := $(or $(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
+# Ask Cargo for its target directory, because CARGO_TARGET_DIR,
+# CARGO_BUILD_TARGET_DIR and the configuration files of Cargo can all set it.
+TARGET_ROOT := $(shell cd $(ROOT_DIR) && cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+ifeq ($(TARGET_ROOT),)
+    $(error cargo metadata printed no target directory)
+endif
 TURSODB := $(TARGET_ROOT)/$(TARGET_DIR)/tursodb
 TEST_RUNNER := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest
 
@@ -61,7 +65,7 @@ build-tursodb:
 
 # Build the test runner
 build-runner:
-	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(RUNNER_PROFILE)
+	cd $(ROOT_DIR) && cargo build $(RUNNER_PROFILE) --package sqltest-sqlite
 
 # Build JavaScript bindings (requires Node.js and yarn)
 JS_DIR := $(ROOT_DIR)/bindings/javascript
