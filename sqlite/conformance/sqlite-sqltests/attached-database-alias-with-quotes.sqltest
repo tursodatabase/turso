@@ -1,0 +1,92 @@
+@database :memory:
+@skip-file-if mvcc "attach is not supported for mvcc"
+
+# A schema change in an attached database reads the new rows of its
+# sqlite_schema with a query that names the database. The query did not
+# quote the name, so the statement failed with a syntax error when the alias
+# of ATTACH needs quotes, such as "my db".
+
+test create-in-attached-database-whose-alias-has-a-space {
+    ATTACH ':memory:' AS "my db";
+    CREATE TABLE "my db".t(a);
+    INSERT INTO "my db".t VALUES (1);
+    CREATE INDEX "my db".i ON t(a);
+    SELECT name FROM "my db".sqlite_schema ORDER BY name;
+    SELECT a FROM "my db".t;
+}
+expect {
+    i
+    t
+    1
+}
+
+test create-in-attached-databases-whose-aliases-need-quotes {
+    ATTACH ':memory:' AS "order";
+    ATTACH ':memory:' AS "1-db";
+    ATTACH ':memory:' AS "a""b";
+    CREATE TABLE "order".t(a);
+    CREATE TABLE "1-db".t(a);
+    CREATE TABLE "a""b".t(a);
+    SELECT count(*) FROM "order".sqlite_schema;
+    SELECT count(*) FROM "1-db".sqlite_schema;
+    SELECT count(*) FROM "a""b".sqlite_schema;
+}
+expect {
+    1
+    1
+    1
+}
+
+# ALTER TABLE in such a database, also in a transaction.
+test alter-table-in-attached-database-whose-alias-has-a-space {
+    ATTACH ':memory:' AS "my db";
+    CREATE TABLE "my db".t(a, b);
+    INSERT INTO "my db".t VALUES (1, 2);
+    BEGIN;
+    ALTER TABLE "my db".t RENAME COLUMN a TO z;
+    ALTER TABLE "my db".t RENAME TO u;
+    COMMIT;
+    SELECT z, b FROM "my db".u;
+}
+expect {
+    1|2
+}
+
+# ADD COLUMN, DROP COLUMN and RENAME COLUMN that a view uses write the new
+# rows with a statement that names the database too.
+test alter-table-columns-in-attached-database-whose-alias-has-a-space {
+    ATTACH ':memory:' AS "my db";
+    CREATE TABLE "my db".t(a, b);
+    INSERT INTO "my db".t VALUES (1, 2);
+    CREATE VIEW "my db".v AS SELECT a FROM t;
+    ALTER TABLE "my db".t ADD COLUMN c DEFAULT 7;
+    ALTER TABLE "my db".t DROP COLUMN b;
+    ALTER TABLE "my db".t RENAME COLUMN a TO z;
+    PRAGMA "my db".table_info(t);
+    SELECT sql FROM "my db".sqlite_schema WHERE name = 'v';
+    SELECT * FROM "my db".v;
+    SELECT * FROM "my db".t;
+}
+expect {
+    0|z||0||0
+    1|c||0|7|0
+    CREATE VIEW v AS SELECT z FROM t
+    1
+    1|7
+}
+
+# Without quotes, the name [x] is the name x in square brackets, so ALTER
+# TABLE changed the stored table t of the database x.
+test alter-table-in-attached-database-whose-alias-has-square-brackets {
+    ATTACH ':memory:' AS x;
+    ATTACH ':memory:' AS "[x]";
+    CREATE TABLE x.t(k, l);
+    CREATE TABLE "[x]".t(a);
+    ALTER TABLE "[x]".t ADD COLUMN b;
+    SELECT sql LIKE '%(k, l)' FROM x.sqlite_schema WHERE name = 't';
+    SELECT sql LIKE '%(a, b)' FROM "[x]".sqlite_schema WHERE name = 't';
+}
+expect {
+    1
+    1
+}
