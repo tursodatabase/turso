@@ -4,9 +4,9 @@ use crate::error::sqlstate_error;
 use turso_core::dialect::{Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
-    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
+    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GENERATED_ALWAYS,
+    ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -147,6 +147,11 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 "INSERT has more target columns than expressions"
             },
             None,
+        ),
+        Refusal::InsertIntoGeneratedColumn { column } => sqlstate_error(
+            ERRCODE_GENERATED_ALWAYS,
+            format!("cannot insert a non-DEFAULT value into column \"{column}\""),
+            Some(format!("Column \"{column}\" is a generated column.")),
         ),
     }
 }

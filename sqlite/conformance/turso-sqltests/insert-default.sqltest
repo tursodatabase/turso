@@ -99,3 +99,12 @@ expect {
     1|10|1
     2|2|20
 }
+
+# sqlite3 also refuses this statement: it has no DEFAULT in VALUES.
+test default-for-a-generated-column-errors {
+    CREATE TABLE g (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED, c INT DEFAULT 5);
+    INSERT INTO g (a, b) VALUES (1, DEFAULT);
+}
+expect error {
+    cannot INSERT into generated column "b"
+}

@@ -75,6 +75,8 @@ pub enum Refusal<'a> {
         columns: usize,
         values: usize,
     },
+    /// An INSERT gives the generated column `column` a value other than DEFAULT.
+    InsertIntoGeneratedColumn { column: &'a str },
 }
 
 impl Refusal<'_> {
@@ -100,7 +102,8 @@ impl Refusal<'_> {
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
             | Self::ReservedObjectName { .. }
-            | Self::InsertValueCount { .. } => LimboError::ParseError,
+            | Self::InsertValueCount { .. }
+            | Self::InsertIntoGeneratedColumn { .. } => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -184,6 +187,9 @@ impl Refusal<'_> {
                 "table {} has {columns} columns but {values} values were supplied",
                 table.legacy_name()
             ),
+            Self::InsertIntoGeneratedColumn { column } => {
+                format!("cannot INSERT into generated column \"{column}\"")
+            }
         })
     }
 }

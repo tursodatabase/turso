@@ -442,6 +442,10 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn insert_counts_generated_columns(&self) -> bool {
+        false
+    }
+
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::Refuse
     }

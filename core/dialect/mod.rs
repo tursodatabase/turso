@@ -817,6 +817,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// DEFAULT, and rejects a NULL key.
     fn generates_integer_primary_keys(&self) -> bool;
 
+    /// Whether a generated column has a place among the values of an INSERT, where it takes
+    /// only DEFAULT.
+    ///
+    /// In PostgreSQL it does: `INSERT INTO t VALUES (1, DEFAULT, 3)` when the second column is
+    /// generated. SQLite leaves it out: `INSERT INTO t VALUES (1, 3)`. There, a column list
+    /// that names it is an error, also with DEFAULT.
+    fn insert_counts_generated_columns(&self) -> bool;
+
     /// Whether the triggers that a statement fires at the same time run in
     /// the order of their names.
     ///

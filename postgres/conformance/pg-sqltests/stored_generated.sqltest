@@ -445,13 +445,96 @@ expect {
     b|s|t
 }
 
-@skip-if postgres "tursopg rejects positional INSERT on tables with generated columns as unsupported (0A000); PostgreSQL rejects with a column-count mismatch error instead"
-test stored-generated-column-positional-insert-rejected {
-    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int);
-    INSERT INTO t VALUES (1, 3);
+setup positional {
+    CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int DEFAULT 1);
 }
-@sqlstate 0A000
-expect error {}
+
+@setup positional
+test insert-without-a-column-list-computes-the-generated-column {
+    INSERT INTO g VALUES (1);
+    INSERT INTO g VALUES (2, DEFAULT);
+    INSERT INTO g VALUES (3, DEFAULT, 5);
+    INSERT INTO g VALUES (4, DEFAULT, 6), (5, DEFAULT, DEFAULT);
+    INSERT INTO g DEFAULT VALUES;
+    SELECT * FROM g ORDER BY a;
+}
+expect {
+    1|2|1
+    2|4|1
+    3|6|5
+    4|8|6
+    5|10|1
+    ||1
+}
+
+@setup positional
+test insert-from-a-query-computes-the-generated-column {
+    INSERT INTO g SELECT 1;
+    INSERT INTO g SELECT 2 UNION SELECT 3;
+    SELECT * FROM g ORDER BY a;
+}
+expect {
+    1|2|1
+    2|4|1
+    3|6|1
+}
+
+test insert-default-into-a-generated-column-that-is-first {
+    CREATE TABLE f (b int GENERATED ALWAYS AS (a * 2) STORED, a int, c int DEFAULT 1);
+    INSERT INTO f VALUES (DEFAULT, 1);
+    INSERT INTO f VALUES (DEFAULT, 2, 3) RETURNING *;
+    SELECT * FROM f ORDER BY a;
+}
+expect {
+    4|2|3
+    2|1|1
+    4|2|3
+}
+
+@setup positional
+test insert-without-a-column-list-into-the-generated-column-errors {
+    INSERT INTO g VALUES (1, 2);
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "b"
+}
+
+@setup positional
+test insert-one-row-of-several-into-the-generated-column-errors {
+    INSERT INTO g VALUES (1, DEFAULT, 3), (4, 8, 5);
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "b"
+}
+
+@setup positional
+test insert-from-a-query-into-the-generated-column-errors {
+    INSERT INTO g SELECT 1, 2, 3;
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "b"
+}
+
+@setup positional
+test insert-with-a-column-list-into-the-generated-column-errors {
+    INSERT INTO g (a, b) VALUES (1, 2);
+}
+@sqlstate 428C9
+expect error {
+    cannot insert a non-DEFAULT value into column "b"
+}
+
+@setup positional
+test insert-more-values-than-columns-with-a-generated-column-errors {
+    INSERT INTO g VALUES (1, 2, 3, 4);
+}
+@sqlstate 42601
+expect error {
+    INSERT has more expressions than target columns
+}
 
 test insert-positional-default-into-regular-columns {
     CREATE TABLE t (a int DEFAULT 7, b int);

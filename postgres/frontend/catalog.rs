@@ -794,6 +794,10 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn insert_counts_generated_columns(&self) -> bool {
+        true
+    }
+
     // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
     // byte order of their names: `tgname` has the collation C, so `"B"` and
     // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
