@@ -121,6 +121,21 @@ impl Dialect for SqliteDialect {
         table_sql_for_replay(self, sql)
     }
 
+    fn stores_table_as_rows(&self, _stored_name: &str, _body: &CreateTableBody) -> bool {
+        false
+    }
+
+    fn table_from_rows(
+        &self,
+        _schema: &Schema,
+        stored_name: &str,
+        _root_page: i64,
+    ) -> Result<BTreeTable> {
+        Err(LimboError::Corrupt(format!(
+            "the table {stored_name} has no SQL text"
+        )))
+    }
+
     fn format_table_sql(
         &self,
         _input: &str,

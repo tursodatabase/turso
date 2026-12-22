@@ -773,6 +773,12 @@ fn automatic_index_number(name: &str) -> u64 {
 
 /// The class of `row`, a row that [`schema_state_query`] read. An index
 /// gets its table and its name in the schema later.
+/// The schema and the name in `row`, a whole stored row of `pg_class`.
+pub(crate) fn stored_relation_name(row: &[Value]) -> Option<(NamespaceId, String)> {
+    let namespace = stored_namespace(row.get(COLUMN_RELNAMESPACE)?.as_int()?)?;
+    Some((namespace, row.get(COLUMN_RELNAME)?.to_text()?.to_string()))
+}
+
 fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<RelationClass> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgClass::NAME));
     let integer = |position: usize| {

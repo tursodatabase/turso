@@ -20,7 +20,9 @@ use turso_core::{
     CatalogApply, Dialect, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder, Row, SchemaLoad,
     Value, MAIN_DB_ID,
 };
-use turso_pg_catalog::{CatalogTable, PgConstraint, PgEnum, PgNamespace, PgType};
+use turso_pg_catalog::{
+    CatalogTable, PgAttribute, PgClass, PgConstraint, PgEnum, PgNamespace, PgType,
+};
 
 use crate::attrdefs::{self, ColumnDefaults};
 use crate::attributes;
@@ -49,6 +51,8 @@ pub(crate) struct SchemaState {
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
     pub(crate) types: Arc<TypeCatalog>,
     pub(crate) depends: Arc<DependCatalog>,
+    /// Only while a load or a log replay builds the tables, before `classes`.
+    pub(crate) relations: Option<Arc<attributes::StoredRelations>>,
     /// The schemas that the typer knows, with their pg_namespace oids.
     namespaces: Arc<[(Oid, String)]>,
     /// Rebuilt on every change of the state, so it never reads old rows.
@@ -255,6 +259,7 @@ impl SchemaStateLoad {
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
             types,
             depends: Arc::new(std::mem::take(&mut self.depends)),
+            relations: None,
             namespaces: Arc::default(),
             typer: Arc::new(PgTyper::new(PgCatalog::default())),
         };
@@ -279,6 +284,8 @@ pub(crate) const RECOVERED_TABLES: &[&str] = &[
     PgType::NAME,
     PgEnum::NAME,
     PgConstraint::NAME,
+    PgClass::NAME,
+    PgAttribute::NAME,
 ];
 
 /// Applies rows of [`RECOVERED_TABLES`]: the rows that a logical log
@@ -302,6 +309,7 @@ pub(crate) fn apply_recovered_rows(
                 namespace_acls: Arc::default(),
                 types: Arc::default(),
                 depends: Arc::default(),
+                relations: None,
                 namespaces: Arc::default(),
                 typer: Arc::new(PgTyper::new(PgCatalog::default())),
             };
@@ -345,6 +353,15 @@ pub(crate) fn apply_recovered_rows(
         }
     }
     state.types = Arc::new(state.types.with_changed_rows(rows)?);
+    let mut relations = state
+        .relations
+        .take()
+        .unwrap_or_else(|| Arc::new(attributes::StoredRelations::of_classes(&state.classes)));
+    let changed = Arc::make_mut(&mut relations);
+    for row in rows {
+        changed.apply(row)?;
+    }
+    state.relations = Some(relations);
     state.namespaces = namespaces.into();
     state.make_typer_of_namespaces();
     schema.dialect_schema = Some(Arc::new(state));

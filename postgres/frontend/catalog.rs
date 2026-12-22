@@ -172,6 +172,79 @@ impl Dialect for PostgresDialect {
         ))
     }
 
+    // SPIKE: a user table whose columns have only NOT NULL and COLLATE.
+    fn stores_table_as_rows(
+        &self,
+        stored_name: &str,
+        body: &turso_core::ast::CreateTableBody,
+    ) -> bool {
+        use turso_core::ast::{ColumnConstraint, CreateTableBody};
+        let CreateTableBody::ColumnsAndConstraints {
+            columns,
+            constraints,
+            ..
+        } = body
+        else {
+            return false;
+        };
+        is_engine_name_of_user_table(stored_name)
+            && constraints.is_empty()
+            && columns
+                .iter()
+                .flat_map(|column| &column.constraints)
+                .all(|constraint| {
+                    matches!(
+                        constraint.constraint,
+                        ColumnConstraint::NotNull { .. } | ColumnConstraint::Collate { .. }
+                    )
+                })
+    }
+
+    fn table_from_rows(
+        &self,
+        schema: &Schema,
+        stored_name: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable> {
+        let (namespace, name) = schema.demangle_name(stored_name);
+        let no_rows =
+            || LimboError::Corrupt(format!("the table {stored_name} has no catalog rows"));
+        let state = crate::schema_state::schema_state(schema).ok_or_else(no_rows)?;
+        let columns = match &state.relations {
+            Some(relations) => relations.columns_of(namespace, name),
+            None => state
+                .classes
+                .get_by_relname(namespace, name)
+                .map(|class| class.columns.columns().to_vec()),
+        }
+        .ok_or_else(no_rows)?;
+        let columns = columns
+            .into_iter()
+            .map(|column| {
+                let ty = column.value_type.ty;
+                let type_name = crate::sql_functions::schema_typer(schema)
+                    .typer()
+                    .format_type_with_typemod(
+                        turso_pg_catalog::Oid::from(ty.id.0),
+                        ty.modifier.0,
+                    )?;
+                Ok(turso_core::schema::Column::from_row(
+                    column.name,
+                    type_name,
+                    column.value_type,
+                    column.dimensions,
+                    column.not_null,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(BTreeTable::from_rows(
+            self.ident_rules(),
+            root_page,
+            stored_name.to_string(),
+            columns.into_iter().collect(),
+        ))
+    }
+
     fn format_table_sql(
         &self,
         input: &str,

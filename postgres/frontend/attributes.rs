@@ -492,6 +492,90 @@ pub(crate) fn columns_of_relations(
     Ok(relations)
 }
 
+/// The relations and columns in the rows of `pg_class` and `pg_attribute`
+/// that a load or a log replay gives, before [`crate::classes::ClassCatalog`]
+/// can be built. A table is built from them without SQL.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoredRelations {
+    names: BTreeMap<i64, (NamespaceId, String)>,
+    /// By the oid of the relation and the number. None for a dropped column.
+    columns: BTreeMap<(i64, AttrNumber), Option<Attribute>>,
+}
+
+impl StoredRelations {
+    pub(crate) fn of_classes(classes: &crate::classes::ClassCatalog) -> Self {
+        let mut relations = Self::default();
+        for class in classes.classes() {
+            relations
+                .names
+                .insert(class.oid, (class.relnamespace, class.relname.clone()));
+            for column in class.columns.columns() {
+                relations
+                    .columns
+                    .insert((class.oid, column.number), Some(column.clone()));
+            }
+        }
+        relations
+    }
+
+    pub(crate) fn apply(&mut self, row: &turso_core::dialect::SchemaStateRow) -> Result<()> {
+        let corrupt = || LimboError::Corrupt(format!("the log has an invalid row: {row:?}"));
+        if row.table == turso_pg_catalog::PgClass::NAME {
+            self.names.remove(&row.rowid);
+            if let Some(values) = &row.values {
+                let relation = crate::classes::stored_relation_name(values).ok_or_else(corrupt)?;
+                self.names.insert(row.rowid, relation);
+            }
+        } else if row.table == PgAttribute::NAME {
+            let number = AttrNumber::from_stored(row.rowid % 65536).ok_or_else(corrupt)?;
+            let key = (row.rowid / 65536, number);
+            self.columns.remove(&key);
+            if let Some(values) = &row.values {
+                let positions = [
+                    ATTRELID,
+                    ATTNUM,
+                    ATTNAME,
+                    ATTTYPID,
+                    ATTTYPMOD,
+                    ATTCOLLATION,
+                    ATTNDIMS,
+                    ATTNOTNULL,
+                    ATTHASDEF,
+                    ATTIDENTITY,
+                    ATTGENERATED,
+                    ATTISDROPPED,
+                ];
+                // The privileges name roles, which a replay does not have.
+                let stored: Vec<Value> = positions
+                    .iter()
+                    .map(|position| values.get(*position).cloned().ok_or_else(corrupt))
+                    .chain([Ok(Value::Null)])
+                    .collect::<Result<_>>()?;
+                let stored = stored_attribute(&stored, &RoleCatalog::default())?;
+                self.columns
+                    .insert(key, (!stored.dropped).then_some(stored.attribute));
+            }
+        }
+        Ok(())
+    }
+
+    /// The live columns of the relation `name`.
+    pub(crate) fn columns_of(&self, namespace: NamespaceId, name: &str) -> Option<Vec<Attribute>> {
+        let oid = self
+            .names
+            .iter()
+            .find(|(_, (other, relname))| *other == namespace && relname == name)
+            .map(|(oid, _)| *oid)?;
+        Some(
+            self.columns
+                .range((oid, AttrNumber::FIRST)..)
+                .take_while(|((other, _), _)| *other == oid)
+                .filter_map(|(_, column)| column.clone())
+                .collect(),
+        )
+    }
+}
+
 /// A row that [`schema_state_query`] read.
 struct StoredAttribute {
     relation_oid: i64,
