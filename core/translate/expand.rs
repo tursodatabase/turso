@@ -1549,6 +1549,7 @@ fn parse_subquery_table(
 ) -> Result<()> {
     let ast::SelectTable::Select {
         alias: maybe_alias,
+        columns,
         lateral,
         ..
     } = &mut *table
@@ -1556,6 +1557,7 @@ fn parse_subquery_table(
         unreachable!("the table is a subquery");
     };
     let maybe_alias = maybe_alias.take();
+    let columns = std::mem::take(columns);
     let lateral = *lateral && !table_references.joined_tables().is_empty();
     let subplan = bind_subquery_table(
         table,
@@ -1566,7 +1568,14 @@ fn parse_subquery_table(
         from_scope,
         connection,
     )?;
-    add_subquery_table(subplan, maybe_alias, table_references, resolver, binder)
+    add_subquery_table(
+        subplan,
+        maybe_alias,
+        &columns,
+        table_references,
+        resolver,
+        binder,
+    )
 }
 
 /// Binds the query of a subquery table in a FROM clause. It takes the table
@@ -1671,6 +1680,7 @@ fn bind_lateral_subquery(
 fn add_subquery_table(
     subplan: Plan,
     maybe_alias: Option<ast::As>,
+    column_names: &[ast::Name],
     table_references: &mut TableReferences,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
@@ -1688,12 +1698,23 @@ fn add_subquery_table(
         .as_ref()
         .map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()))
         .unwrap_or_else(|| format!("(subquery-{cur_table_index})"));
+    if !column_names.is_empty() {
+        resolver.catalog.dialect.checks().check_column_list_length(
+            crate::dialect::NamedQuery::Subquery(&identifier),
+            column_names.len(),
+            subplan.select_result_columns().len(),
+        )?;
+    }
+    let column_names: Vec<String> = column_names
+        .iter()
+        .map(|name| name.as_str().to_string())
+        .collect();
     let mut joined_table = JoinedTable::new_subquery_from_plan(
         identifier,
         subplan,
         None,
         binder.table_reference_counter.next(),
-        None, // No explicit columns for regular subqueries
+        (!column_names.is_empty()).then_some(column_names.as_slice()),
         OutputColumnNames::AsWritten,
         None,  // Regular inline subqueries don't have a CTE identity
         false, // No materialize hint for inline subqueries

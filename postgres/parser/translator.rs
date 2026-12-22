@@ -2463,6 +2463,7 @@ impl PostgreSQLTranslator {
                             select: Box::new(ast::SelectTable::Select {
                                 select: self.translate_select(select_stmt)?,
                                 alias: None,
+                                columns: vec![],
                                 lateral: false,
                                 set_operation_input: false,
                             }),
@@ -2940,6 +2941,7 @@ impl PostgreSQLTranslator {
                 select: Box::new(ast::SelectTable::Select {
                     select: self.translate_select(stmt)?,
                     alias: None,
+                    columns: vec![],
                     lateral: false,
                     set_operation_input: !is_set_operation(stmt),
                 }),
@@ -3156,10 +3158,14 @@ impl PostgreSQLTranslator {
                 ));
             }
         };
-        let mut select = self.translate_select(select_stmt)?;
-        if let Some(alias) = &range_sub.alias {
-            rename_result_columns(&mut select, &alias.aliasname, alias_column_names(alias)?)?;
-        }
+        let select = self.translate_select(select_stmt)?;
+        let columns = match &range_sub.alias {
+            Some(alias) => alias_column_names(alias)?
+                .into_iter()
+                .map(exact_name)
+                .collect(),
+            None => vec![],
+        };
         let alias = range_sub
             .alias
             .as_ref()
@@ -3167,6 +3173,7 @@ impl PostgreSQLTranslator {
         Ok(ast::SelectTable::Select {
             select,
             alias,
+            columns,
             lateral: range_sub.lateral,
             set_operation_input: false,
         })
@@ -5272,125 +5279,6 @@ fn alias_column_names(alias: &pg_query::protobuf::Alias) -> Result<Vec<String>, 
             _ => Err(ParseError::internal_error("invalid column alias")),
         })
         .collect()
-}
-
-fn rename_result_columns(
-    select: &mut ast::Select,
-    alias: &str,
-    mut names: Vec<String>,
-) -> Result<(), ParseError> {
-    if names.is_empty() {
-        return Ok(());
-    }
-    if let Some(columns) = result_column_names(select) {
-        if names.len() > columns.len() {
-            return Err(ParseError::sqlstate(
-                ERRCODE_INVALID_COLUMN_REFERENCE,
-                format!(
-                    "table \"{alias}\" has {} columns available but {} columns specified",
-                    columns.len(),
-                    names.len()
-                ),
-            ));
-        }
-        for column in columns.into_iter().skip(names.len()) {
-            names.push(column.ok_or_else(|| {
-                ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "a column alias list shorter than the subquery's unnamed columns is not supported",
-                )
-            })?);
-        }
-    }
-    let words: Vec<String> = select
-        .to_string()
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .map(str::to_lowercase)
-        .collect();
-    let cte_name = std::iter::once(alias.to_string())
-        .chain((0..).map(|i| format!("__column_alias_list_{i}")))
-        .find(|name| !words.contains(&name.to_lowercase()))
-        .expect("an unused name exists");
-    let inner = std::mem::replace(
-        select,
-        ast::Select {
-            with: None,
-            body: ast::SelectBody {
-                select: ast::OneSelect::Values(vec![]),
-                compounds: vec![],
-            },
-            order_by: vec![],
-            limit: None,
-        },
-    );
-    *select = ast::Select {
-        with: Some(ast::With {
-            recursive: false,
-            ctes: vec![ast::CommonTableExpr {
-                tbl_name: exact_name(&cte_name),
-                columns: names
-                    .iter()
-                    .map(|name| ast::IndexedColumn {
-                        col_name: exact_name(name),
-                        collation_name: None,
-                        order: None,
-                    })
-                    .collect(),
-                materialized: ast::Materialized::Any,
-                select: inner,
-            }],
-        }),
-        body: ast::SelectBody {
-            select: ast::OneSelect::Select {
-                distinctness: None,
-                columns: vec![ast::ResultColumn::Star],
-                from: Some(ast::FromClause {
-                    select: Box::new(ast::SelectTable::Table(
-                        ast::QualifiedName::single(exact_name(&cte_name)),
-                        None,
-                        None,
-                    )),
-                    joins: vec![],
-                }),
-                where_clause: None,
-                group_by: None,
-                window_clause: vec![],
-            },
-            compounds: vec![],
-        },
-        order_by: vec![],
-        limit: None,
-    };
-    Ok(())
-}
-
-fn result_column_names(select: &ast::Select) -> Option<Vec<Option<String>>> {
-    match &select.body.select {
-        ast::OneSelect::Values(rows) => Some(
-            (1..=rows.first()?.len())
-                .map(|i| Some(format!("column{i}")))
-                .collect(),
-        ),
-        ast::OneSelect::Select { columns, .. } => columns
-            .iter()
-            .map(|column| match column {
-                ast::ResultColumn::Expr(
-                    _,
-                    Some(
-                        ast::As::As(name)
-                        | ast::As::Elided(name)
-                        | ast::As::ImplicitColumnName(name),
-                    ),
-                ) => Some(Some(name.as_str().to_string())),
-                ast::ResultColumn::Expr(expr, None) => Some(match expr.as_ref() {
-                    ast::Expr::Id(name) | ast::Expr::Qualified(_, name) => {
-                        Some(name.as_str().to_string())
-                    }
-                    _ => None,
-                }),
-                _ => None,
-            })
-            .collect(),
-    }
 }
 
 /// The column that the expression of the CHECK constraint `constraint` names,
@@ -9722,34 +9610,16 @@ mod tests {
     }
 
     #[test]
-    fn from_column_alias_lists_rename_columns() {
-        let translate = |sql: &str| {
-            PostgreSQLTranslator::new()
-                .translate(&crate::parse(sql).unwrap())
-                .map(|stmt| stmt.to_string())
-        };
-        for (sql, expected) in [
-            (
-                "SELECT * FROM (SELECT 1, 2) AS s(p, q)",
-                "SELECT * FROM (WITH s (p, q) AS (SELECT 1, 2) SELECT * FROM s) s",
-            ),
-            (
-                "SELECT * FROM (VALUES (1, 2)) AS v(a)",
-                "SELECT * FROM (WITH v (a, column2) AS (VALUES (1, 2)) SELECT * FROM v) v",
-            ),
-            (
-                "SELECT * FROM (SELECT * FROM v) AS v(a)",
-                "SELECT * FROM (WITH __column_alias_list_0 (a) AS (SELECT * FROM v) SELECT * FROM __column_alias_list_0) v",
-            ),
+    fn subquery_keeps_its_column_list() {
+        for sql in [
+            "SELECT * FROM (SELECT 1, 2) s (p, q)",
+            "SELECT * FROM (SELECT * FROM v) v (a)",
         ] {
-            assert_eq!(translate(sql).unwrap(), expected, "{sql}");
+            let stmt = PostgreSQLTranslator::new()
+                .translate(&crate::parse(sql).unwrap())
+                .unwrap();
+            assert_eq!(stmt.to_string(), sql);
         }
-        assert_eq!(
-            translate("SELECT * FROM (SELECT 1) AS s(a, b)")
-                .unwrap_err()
-                .to_string(),
-            "table \"s\" has 1 columns available but 2 columns specified"
-        );
     }
 
     #[test]

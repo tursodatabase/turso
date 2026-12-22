@@ -168,6 +168,7 @@ impl LateralSelect {
             LateralForm::Lateral => ast::SelectTable::Select {
                 select: self.lateral_subquery(join, None),
                 alias: Some(alias(&join.alias)),
+                columns: vec![],
                 lateral: true,
                 set_operation_input: false,
             },
@@ -214,6 +215,7 @@ impl LateralSelect {
             select: Box::new(ast::SelectTable::Select {
                 select: self.lateral_subquery(join, Some(ast::Indexed::NotIndexed)),
                 alias: Some(alias(LATERAL_ROWS_ALIAS)),
+                columns: vec![],
                 lateral: false,
                 set_operation_input: false,
             }),
