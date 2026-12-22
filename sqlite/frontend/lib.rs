@@ -453,6 +453,14 @@ impl Dialect for SqliteDialect {
 
 /// SQLite accepts each of these statements.
 impl DialectChecks for SqliteDialect {
+    // A bare column of a query that groups reads one row of the group.
+    fn check_ungrouped_columns<'a>(
+        &self,
+        _first_ungrouped: &dyn Fn() -> Result<Option<turso_core::dialect::UngroupedColumn<'a>>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn validate_attach(&self) -> Result<()> {
         Ok(())
     }

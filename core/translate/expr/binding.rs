@@ -12,7 +12,7 @@ use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
     ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
-    ResolvedColumn, SubqueryOrigin,
+    Plan, ResolvedColumn, SelectPlan, SubqueryOrigin, SubqueryState,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -159,12 +159,11 @@ pub(crate) enum FinishMode {
 pub(crate) struct QueryBindContext {
     /// The subqueries of the query. Binding a subquery expression adds it here.
     pub(in crate::translate) subqueries: std::cell::RefCell<Vec<NonFromClauseSubquery>>,
-    /// The clause, text and id of the first copy of each scalar subquery bound
-    /// in the query, so that a later copy can name it as its
-    /// [NonFromClauseSubquery::same_query].
-    #[allow(clippy::type_complexity)]
-    first_scalar_subqueries:
-        std::cell::RefCell<Vec<(SubqueryOrigin, ast::Select, TableInternalId)>>,
+    /// The subqueries of the query as the statement writes them. A scalar subquery that is
+    /// written twice in one clause is here once.
+    written_subqueries: std::cell::RefCell<Vec<WrittenSubquery>>,
+    /// Whether the query has a GROUP BY clause.
+    has_group_by: bool,
     /// The aggregates of the query, as SQLite's AggInfo. Binding an aggregate
     /// call that the query computes adds it here.
     pub(in crate::translate) aggregates: std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>,
@@ -187,15 +186,129 @@ pub(crate) struct QueryBindContext {
     pub(in crate::translate) set_returning_scan: std::cell::Cell<Option<TableInternalId>>,
 }
 
+/// A subquery expression before binding, for [QueryBindContext::written_subqueries].
+#[derive(Debug)]
+struct WrittenSubquery {
+    id: TableInternalId,
+    clause: SubqueryOrigin,
+    /// The variant of the expression: `(SELECT b)` and `EXISTS (SELECT b)` differ.
+    kind: std::mem::Discriminant<Expr>,
+    select: ast::Select,
+}
+
 impl QueryBindContext {
     /// The context of a SELECT whose WINDOW clause has `named_windows`.
     pub(in crate::translate) fn select(
         named_windows: Vec<crate::translate::plan::NamedWindowDef>,
+        has_group_by: bool,
     ) -> Self {
         QueryBindContext {
             windows: std::cell::RefCell::new((Vec::new(), named_windows)),
+            has_group_by,
             ..QueryBindContext::default()
         }
+    }
+
+    /// Pairs each subquery with the first GROUP BY subquery that is the same query.
+    /// PostgreSQL treats the two as equal expressions, so it accepts
+    /// `SELECT (SELECT t.a) + 1 FROM t GROUP BY (SELECT a) + 1`.
+    pub(in crate::translate) fn subqueries_of_group_by(
+        &self,
+    ) -> Vec<(TableInternalId, TableInternalId)> {
+        let written = self.written_subqueries.borrow();
+        let written_in_group_by = |id: TableInternalId| {
+            let subquery = written.iter().find(|written| written.id == id)?;
+            written
+                .iter()
+                .find(|grouped| {
+                    grouped.clause == SubqueryOrigin::SelectGroupBy
+                        && grouped.kind == subquery.kind
+                        && (grouped.select == subquery.select
+                            || self.differ_only_in_column_names(grouped, subquery))
+                })
+                .map(|grouped| grouped.id)
+        };
+        self.subqueries
+            .borrow()
+            .iter()
+            .filter_map(|subquery| {
+                let first = subquery.same_query.unwrap_or(subquery.internal_id);
+                Some((subquery.internal_id, written_in_group_by(first)?))
+            })
+            .collect()
+    }
+
+    /// Whether the select lists and the WHERE clauses of two bound subqueries read the same
+    /// columns, as in `(SELECT b)` and `(SELECT t.b)`, and the other clauses are written the same.
+    fn differ_only_in_column_names(&self, a: &WrittenSubquery, b: &WrittenSubquery) -> bool {
+        let mut b_as_a = b.select.clone();
+        let (
+            ast::OneSelect::Select {
+                columns,
+                where_clause,
+                ..
+            },
+            ast::OneSelect::Select {
+                columns: b_columns,
+                where_clause: b_where_clause,
+                ..
+            },
+        ) = (&a.select.body.select, &mut b_as_a.body.select)
+        else {
+            return false;
+        };
+        b_where_clause.clone_from(where_clause);
+        b_columns.clone_from(columns);
+        if a.select != b_as_a {
+            return false;
+        }
+        let subqueries = self.subqueries.borrow();
+        let plan_of = |written: &WrittenSubquery| {
+            let subquery = subqueries.iter().find(|s| s.internal_id == written.id)?;
+            match &subquery.state {
+                SubqueryState::Unevaluated { plan: Some(plan) } => match &**plan {
+                    Plan::Select(select) => Some(select),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let (Some(a), Some(b)) = (plan_of(a), plan_of(b)) else {
+            return false;
+        };
+        // The two FROM clauses are the same, but each has its own table ids.
+        let table_of_a = |id: TableInternalId| {
+            let position = b.joined_tables().iter().position(|t| t.internal_id == id);
+            position.map_or(id, |position| a.joined_tables()[position].internal_id)
+        };
+        let same_expr = |a: &Expr, b: &Expr| {
+            let mut b = b.clone();
+            let _ = walk_expr_mut(&mut b, &mut |e: &mut Expr| -> Result<WalkControl> {
+                if let Expr::Column { table, .. } | Expr::RowId { table, .. } = e {
+                    *table = table_of_a(*table);
+                }
+                Ok(WalkControl::Continue)
+            });
+            crate::util::exprs_are_equivalent_as_written(a, &b)
+        };
+        let same_names = a.result_columns.len() == b.result_columns.len()
+            && a.result_columns
+                .iter()
+                .zip(&b.result_columns)
+                .all(|(x, y)| x.name(&a.table_references) == y.name(&b.table_references));
+        let exprs = |select: &SelectPlan| -> Vec<Expr> {
+            let clauses = select.bound_clauses.iter();
+            // An EXISTS subquery keeps its select list only in `columns_as_written`.
+            (clauses.flat_map(|clauses| &clauses.columns_as_written))
+                .chain(select.result_columns.iter().map(|column| &column.expr))
+                .chain(select.where_clause.iter().map(|term| &term.expr))
+                .cloned()
+                .collect()
+        };
+        let (a_exprs, b_exprs) = (exprs(a), exprs(b));
+        same_names
+            && a_exprs.len() == b_exprs.len()
+            && a_exprs.iter().zip(&b_exprs).all(|(x, y)| same_expr(x, y))
     }
 }
 
@@ -2444,9 +2557,9 @@ fn move_argument_subqueries(
     if let (Some(query), Some(owner_query)) = (scope.query, owner_clause.query) {
         let moved = query.subqueries.borrow_mut().split_off(subqueries_before);
         query
-            .first_scalar_subqueries
+            .written_subqueries
             .borrow_mut()
-            .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
+            .retain(|written| moved.iter().all(|m| m.internal_id != written.id));
         for mut subquery in moved {
             subquery.same_query = None;
             subquery.origin = owner_clause.clause;
@@ -3480,6 +3593,8 @@ fn bind_subquery(
         }
         _ => crate::alloc::vec![],
     };
+    let kind = std::mem::discriminant(&*expr);
+    let is_scalar = matches!(expr, Expr::Subquery(_));
     let mut is_array = false;
     let (select, lhs, not_in, is_exists) = match std::mem::take(expr) {
         Expr::Exists(select) => (select, None, false, true),
@@ -3530,22 +3645,25 @@ fn bind_subquery(
     };
     // Equal scalar subqueries of one clause share one evaluation. `ARRAY(SELECT x FROM u)` shares
     // none, because its value differs from `(SELECT x FROM u)`.
-    let same_query = if lhs.is_none() && !is_exists && !is_array {
-        let first = &query.first_scalar_subqueries;
-        let found = first
-            .borrow()
-            .iter()
-            .find(|(clause, first, _)| *clause == scope.clause && *first == *select)
-            .map(|(_, _, id)| *id);
-        if found.is_none() {
-            first
-                .borrow_mut()
-                .push((scope.clause, (*select).clone(), subquery_id));
-        }
-        found
-    } else {
-        None
-    };
+    let written = &query.written_subqueries;
+    let same_query = written
+        .borrow()
+        .iter()
+        .find(|first| {
+            is_scalar
+                && first.kind == kind
+                && first.clause == scope.clause
+                && first.select == *select
+        })
+        .map(|first| first.id);
+    if same_query.is_none() && (is_scalar || query.has_group_by) {
+        written.borrow_mut().push(WrittenSubquery {
+            id: subquery_id,
+            clause: scope.clause,
+            kind,
+            select: (*select).clone(),
+        });
+    }
     let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
     // Like SQLite's multiSelect, only a UNION ALL codes its arms as EXISTS
     // queries. The other compound operators need the values of the columns.

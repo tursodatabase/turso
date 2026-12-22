@@ -1090,12 +1090,13 @@ mod tests {
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
             "CREATE TABLE pg_enum (oid oid, enumtypid oid, enumsortorder float4, \
-             enumlabel name, tableoid oid HIDDEN)"
+             enumlabel name, tableoid oid HIDDEN, PRIMARY KEY (oid))"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
             "CREATE TABLE pg_init_privs (objoid oid, classoid oid, objsubid int4, \
-             privtype char, initprivs _aclitem, tableoid oid HIDDEN)"
+             privtype char, initprivs _aclitem, tableoid oid HIDDEN, \
+             PRIMARY KEY (objoid, classoid, objsubid))"
         );
         assert_eq!(
             catalog::<PgInitPrivs>().create_sql[0],

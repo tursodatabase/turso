@@ -438,6 +438,13 @@ impl Dialect for DialectThatCannotParse {
 /// dialect parses no statement that reaches the other checks, so they accept,
 /// as in SQLite.
 impl DialectChecks for DialectThatCannotParse {
+    fn check_ungrouped_columns<'a>(
+        &self,
+        _first_ungrouped: &dyn Fn() -> Result<Option<crate::dialect::UngroupedColumn<'a>>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn validate_attach(&self) -> Result<()> {
         Ok(())
     }

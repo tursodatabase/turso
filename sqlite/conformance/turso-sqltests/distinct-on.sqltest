@@ -509,11 +509,31 @@ expect error {
 }
 
 @setup rows
-test key-that-reads-a-column-outside-group-by-is-refused {
-    SELECT DISTINCT ON (b) a, count(*) FROM t GROUP BY a;
+test key-that-reads-a-column-outside-group-by-has-the-value-of-the-select-list {
+    INSERT INTO t VALUES (4, 10, 's');
+    SELECT a, b, count(*) FROM t GROUP BY a ORDER BY a;
+    SELECT DISTINCT ON (b) a, b, count(*) FROM t GROUP BY a ORDER BY b DESC, a;
+    SELECT DISTINCT ON (b) a, b, count(*) FROM t GROUP BY a ORDER BY b DESC, a DESC;
+    SELECT DISTINCT ON (b + 1) a, count(*) FROM t GROUP BY a ORDER BY b + 1, a;
 }
-expect error {
-    a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported
+expect {
+    |1|2
+    1|10|2
+    2|30|2
+    3||2
+    4|10|1
+    2|30|2
+    1|10|2
+    |1|2
+    3||2
+    2|30|2
+    4|10|1
+    |1|2
+    3||2
+    3|2
+    |2
+    1|2
+    2|2
 }
 
 @setup rows

@@ -196,16 +196,30 @@ impl VirtualTable {
         if let ast::Cmd::Stmt(ast::Stmt::CreateTable {
             body:
                 ast::CreateTableBody::ColumnsAndConstraints {
-                    columns, options, ..
+                    columns,
+                    constraints,
+                    options,
                 },
             ..
         }) = crate::dialect::parse_statement(dialect, &schema)?.ok_or_else(|| {
             LimboError::ParseError("Failed to parse schema from virtual table module".to_string())
         })? {
-            Ok((
-                Self::columns_from_definitions(table, &columns, dialect.typer(None))?,
-                options.contains_strict(),
-            ))
+            let mut columns = Self::columns_from_definitions(table, &columns, dialect.typer(None))?;
+            for constraint in &constraints {
+                if let ast::TableConstraint::PrimaryKey { columns: key, .. } =
+                    &constraint.constraint
+                {
+                    for column in columns.iter_mut() {
+                        if key.iter().any(|key| {
+                            matches!(&*key.expr, ast::Expr::Id(name)
+                                if name.as_str().eq_ignore_ascii_case(&column.name))
+                        }) {
+                            column.set_primary_key(true);
+                        }
+                    }
+                }
+            }
+            Ok((columns, options.contains_strict()))
         } else {
             Err(LimboError::ParseError(
                 "Failed to parse schema from virtual table module".to_string(),

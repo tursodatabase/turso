@@ -34,9 +34,10 @@ use turso_core::{
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType, PG_ATTRIBUTE};
 use turso_pg_parser::quote_identifier;
@@ -959,6 +960,29 @@ impl DialectChecks for PostgresDialect {
             ));
         }
         Ok(())
+    }
+
+    // check_ungrouped_columns_walker of parse_agg.c.
+    fn check_ungrouped_columns<'a>(
+        &self,
+        first_ungrouped: &dyn Fn() -> Result<Option<turso_core::dialect::UngroupedColumn<'a>>>,
+    ) -> Result<()> {
+        let Some(turso_core::dialect::UngroupedColumn {
+            table,
+            column,
+            from_outer_query,
+        }) = first_ungrouped()?
+        else {
+            return Ok(());
+        };
+        let message = if from_outer_query {
+            format!("subquery uses ungrouped column \"{table}.{column}\" from outer query")
+        } else {
+            format!(
+                "column \"{table}.{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
+            )
+        };
+        Err(sqlstate_error(ERRCODE_GROUPING_ERROR, message, None))
     }
 
     fn validate_attach(&self) -> Result<()> {

@@ -51,6 +51,7 @@ mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
 pub(crate) mod typing;
+mod ungrouped_columns;
 mod update;
 mod upsert;
 mod user_function;
