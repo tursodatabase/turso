@@ -276,10 +276,6 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn relation_names_unique_across_kinds(&self) -> bool {
-        false
-    }
-
     fn catalog(&self) -> &dyn Catalog {
         &SqliteCatalog
     }
@@ -507,6 +503,10 @@ impl DialectChecks for SqliteDialect {
         _table: &str,
         _is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_taken_relation_name(&self, _name: &str) -> Result<()> {
         Ok(())
     }
 

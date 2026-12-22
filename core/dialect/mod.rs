@@ -474,12 +474,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// a name that looks like a mangled name is an ordinary name.
     fn supports_namespaces(&self) -> bool;
 
-    /// Whether a relation name is unique within its schema across kinds, so
-    /// that a table and a sequence cannot share one. PostgreSQL's are.
-    /// SQLite lets a sequence take a table's name, and keeps its own rules
-    /// for tables, views and indexes.
-    fn relation_names_unique_across_kinds(&self) -> bool;
-
     /// Where the dialect stores the objects of a database. SQLite stores them
     /// as rows of `sqlite_schema`, with [`SqliteCatalog`].
     fn catalog(&self) -> &dyn Catalog;

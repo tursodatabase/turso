@@ -661,10 +661,6 @@ impl Dialect for PostgresDialect {
         crate::identifiers::PostgresIdentRules::get()
     }
 
-    fn relation_names_unique_across_kinds(&self) -> bool {
-        true
-    }
-
     fn catalog(&self) -> &dyn turso_core::Catalog {
         &crate::classes::PostgresCatalog
     }
@@ -1332,6 +1328,12 @@ impl DialectChecks for PostgresDialect {
             format!("relation \"{relation}\" does not exist"),
             None,
         ))
+    }
+
+    fn check_taken_relation_name(&self, name: &str) -> Result<()> {
+        Err(LimboError::DuplicateTable(format!(
+            "relation \"{name}\" already exists"
+        )))
     }
 }
 

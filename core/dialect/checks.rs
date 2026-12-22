@@ -75,6 +75,14 @@ pub trait DialectChecks {
         is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()>;
 
+    /// Called when a statement gives a relation the name `name`, and another relation of the
+    /// schema (table, index, view or sequence) already has it.
+    ///
+    /// PostgreSQL fails with [crate::LimboError::DuplicateTable]. Example: `CREATE SEQUENCE s`,
+    /// then `CREATE TABLE s (a int)`. SQLite accepts it here, and has its own checks for tables,
+    /// views and indexes in core.
+    fn check_taken_relation_name(&self, name: &str) -> Result<()>;
+
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
     /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
     /// name there.
