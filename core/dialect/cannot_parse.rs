@@ -197,10 +197,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        false
-    }
-
     fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         false
     }

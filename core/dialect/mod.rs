@@ -354,14 +354,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// exist.
     fn qualified_column_uses_nearest_table_only(&self) -> bool;
 
-    /// Whether the arguments of a table function can only name columns of the
-    /// tables listed before it in FROM.
-    ///
-    /// SQLite looks in every table of the query, so `json_each(value)` reads
-    /// `json_each.value` and `json_each(t.x), t` is accepted. PostgreSQL only
-    /// lets a function in FROM read the tables to its left.
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool;
-
     /// Whether the ON, USING or NATURAL condition of a join can only name the
     /// tables listed since the last comma in FROM.
     ///
