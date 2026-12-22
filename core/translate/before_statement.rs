@@ -21,13 +21,13 @@ use rustc_hash::FxHashMap as HashMap;
 use crate::{
     alloc::TryClone,
     ast::{Expr, RefAct, TableInternalId},
-    schema::{FromClauseSubquery, Table},
+    schema::{FromClauseSubquery, ResolvedFkRef, Table},
     translate::{
         emitter::{Resolver, TranslateCtx},
         plan::{
-            plan_has_outer_scope_dependency, JoinedTable, NameSource, NonFromClauseSubquery,
-            Operation, OutputColumnNames, Plan, QueryDestination, ResultSetColumn, SelectPlan,
-            SubqueryState, TableReferences,
+            plan_has_outer_scope_dependency, ColumnMask, JoinedTable, NameSource,
+            NonFromClauseSubquery, Operation, OutputColumnNames, Plan, QueryDestination,
+            ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
         },
         subquery::materialize_shared_cte,
     },
@@ -38,6 +38,15 @@ use crate::{
 /// The number of rows that the planner assumes a statement writes. The number
 /// is not known when the subqueries are planned.
 const WRITTEN_ROWS: f64 = 1000.0;
+
+/// How a statement or a foreign key action changes the rows that a table has.
+/// A new row starts no foreign key action, so the default is right for an INSERT.
+#[derive(Debug, Default)]
+pub(super) struct RowChanges {
+    pub(super) deletes: bool,
+    /// The positions of the columns that get a new value.
+    pub(super) updates: ColumnMask,
+}
 
 /// The tables that a statement can change, and the copies of them that its
 /// subqueries read.
@@ -55,9 +64,11 @@ pub(super) struct TablesBeforeStatement {
 
 impl TablesBeforeStatement {
     /// Returns None in a dialect whose subqueries see the changes of their own
-    /// statement.
+    /// statement. `changes` says how the statement changes the rows that
+    /// `target` had before it.
     pub(super) fn of_statement(
         target: &JoinedTable,
+        changes: RowChanges,
         resolver: &Resolver,
         connection: &Connection,
     ) -> Result<Option<Self>> {
@@ -69,37 +80,61 @@ impl TablesBeforeStatement {
         {
             return Ok(None);
         }
-        let mut changed = vec![(target.namespace, target.table.legacy_name())];
+        // A foreign key action can change a child table, and that change can
+        // start an action on a table that refers to the child. Example: ON
+        // DELETE SET NULL changes a key that another table refers to with ON
+        // UPDATE CASCADE. So a table is visited again when it has new changes.
+        let mut changed = vec![(target.namespace, target.table.legacy_name(), changes)];
+        let mut to_visit = vec![0];
         let mut has_trigger = false;
-        let mut next = 0;
-        while let Some((namespace, name)) = changed.get(next).cloned() {
-            next += 1;
+        while let Some(index) = to_visit.pop() {
+            let (namespace, name, changes) = &changed[index];
+            let namespace = *namespace;
             let referencing = resolver.with_schema(namespace.database_id, |schema| {
                 has_trigger |= schema
-                    .get_triggers_for_table(namespace.id, &name)
+                    .get_triggers_for_table(namespace.id, name)
                     .next()
                     .is_some();
                 connection
                     .foreign_keys_enabled()
-                    .then(|| schema.resolved_fks_referencing(namespace.id, &name))
+                    .then(|| schema.resolved_fks_referencing(namespace.id, name))
                     .transpose()
             })?;
+            let mut child_changes = vec![];
             for reference in referencing.into_iter().flatten() {
-                let has_action = [reference.fk.on_delete, reference.fk.on_update]
-                    .iter()
-                    .any(|action| !matches!(action, RefAct::NoAction | RefAct::Restrict));
-                let child = (
+                child_changes.push((
                     NamespaceRef {
                         database_id: namespace.database_id,
                         id: reference.child_namespace,
                     },
                     reference.child_table.name.key().to_string(),
-                );
-                if has_action && !changed.contains(&child) {
-                    changed.push(child);
+                    changes.of_child(&reference)?,
+                ));
+            }
+            for (namespace, name, changes) in child_changes {
+                if !changes.any() {
+                    continue;
+                }
+                let known = changed
+                    .iter()
+                    .position(|(other, other_name, _)| *other == namespace && *other_name == name);
+                match known {
+                    Some(index) => {
+                        if changed[index].2.add(&changes)? && !to_visit.contains(&index) {
+                            to_visit.push(index);
+                        }
+                    }
+                    None => {
+                        to_visit.push(changed.len());
+                        changed.push((namespace, name, changes));
+                    }
                 }
             }
         }
+        let changed = changed
+            .into_iter()
+            .map(|(namespace, name, _)| (namespace, name))
+            .collect();
         Ok(Some(Self {
             changed,
             has_trigger,
@@ -340,5 +375,47 @@ impl TablesBeforeStatement {
             materialize_shared_cte(program, &mut copy, &mut t_ctx)?;
         }
         Ok(())
+    }
+}
+
+impl RowChanges {
+    fn any(&self) -> bool {
+        self.deletes || !self.updates.is_empty()
+    }
+
+    /// How the actions of the foreign key `reference` change the child table
+    /// when the rows of the parent table have these changes.
+    fn of_child(&self, reference: &ResolvedFkRef) -> Result<Self> {
+        let mut child = Self::default();
+        let mut updates_key = false;
+        if self.deletes {
+            match reference.fk.on_delete {
+                RefAct::Cascade => child.deletes = true,
+                RefAct::SetNull | RefAct::SetDefault => updates_key = true,
+                RefAct::NoAction | RefAct::Restrict => {}
+            }
+        }
+        match reference.fk.on_update {
+            RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => {
+                updates_key |= !self.updates.is_empty()
+                    && reference.parent_key_may_change(&self.updates, &reference.parent_table)?;
+            }
+            RefAct::NoAction | RefAct::Restrict => {}
+        }
+        if updates_key {
+            for column in reference.columns.iter() {
+                child.updates.set(column.child_pos)?;
+            }
+        }
+        Ok(child)
+    }
+
+    /// Adds `other`, and returns whether it has changes that `self` did not have.
+    fn add(&mut self, other: &Self) -> Result<bool> {
+        let is_new = (other.deletes && !self.deletes)
+            || other.updates.iter().any(|column| !self.updates.get(column));
+        self.deletes |= other.deletes;
+        self.updates.union_with(&other.updates)?;
+        Ok(is_new)
     }
 }

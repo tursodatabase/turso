@@ -4,7 +4,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
-use crate::translate::before_statement::TablesBeforeStatement;
+use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
@@ -533,7 +533,11 @@ fn prepare_delete_plan(
     let mut before_statement = if returning.subqueries.is_empty() {
         None
     } else {
-        TablesBeforeStatement::of_statement(target, resolver, connection)?
+        let changes = RowChanges {
+            deletes: true,
+            ..RowChanges::default()
+        };
+        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
     };
     if let Some(before_statement) = &mut before_statement {
         before_statement.read_copies(&mut returning.subqueries, program, resolver)?;

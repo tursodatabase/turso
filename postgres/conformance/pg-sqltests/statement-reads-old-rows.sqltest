@@ -223,6 +223,61 @@ expect {
     12|2
 }
 
+# These statements start no foreign key action, so c does not change.
+@setup parent-and-child
+test insert-returning-a-child-table {
+    INSERT INTO p VALUES (3) RETURNING k, (SELECT count(*) FROM c), (SELECT count(*) FROM c WHERE c.pk = p.k);
+}
+expect {
+    3|3|0
+}
+
+test update-of-another-column-returning-a-child-table {
+    CREATE TABLE p (k int PRIMARY KEY, a int);
+    CREATE TABLE c (pk int REFERENCES p (k) ON DELETE CASCADE ON UPDATE SET NULL);
+    INSERT INTO p VALUES (1, 0), (2, 0);
+    INSERT INTO c VALUES (1), (2), (2);
+    UPDATE p SET a = 5 RETURNING k, a, (SELECT count(pk) FROM c), (SELECT count(*) FROM c WHERE c.pk = p.k);
+    SELECT count(pk) FROM c;
+}
+expect {
+    1|5|3|1
+    2|5|3|2
+    3
+}
+
+# The first conflict changes k, and ON UPDATE SET NULL changes c.
+test on-conflict-changes-the-child-table-that-returning-reads {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE c (pk int REFERENCES p (k) ON UPDATE SET NULL);
+    INSERT INTO p VALUES (1, 1), (2, 2);
+    INSERT INTO c VALUES (1), (2), (2);
+    INSERT INTO p VALUES (1, 7), (2, 8) ON CONFLICT (id) DO UPDATE SET k = excluded.k RETURNING id, k, (SELECT count(pk) FROM c);
+    SELECT count(pk) FROM c;
+}
+expect {
+    1|7|3
+    2|8|3
+    0
+}
+
+# DELETE sets c.pk to NULL, and that change sets g.cpk to NULL.
+test delete-returning-a-table-that-two-foreign-keys-change {
+    CREATE TABLE p (k int PRIMARY KEY);
+    CREATE TABLE c (pk int UNIQUE REFERENCES p (k) ON DELETE SET NULL);
+    CREATE TABLE g (cpk int REFERENCES c (pk) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1), (2);
+    INSERT INTO g VALUES (1), (2), (2);
+    DELETE FROM p RETURNING k, (SELECT count(cpk) FROM g), (SELECT count(*) FROM g WHERE g.cpk <= p.k);
+    SELECT count(cpk) FROM g;
+}
+expect {
+    1|3|1
+    2|3|3
+    0
+}
+
 # ON CONFLICT DO UPDATE.
 
 @setup rows

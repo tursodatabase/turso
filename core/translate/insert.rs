@@ -6,7 +6,7 @@ use crate::ast::{
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
-use crate::translate::before_statement::TablesBeforeStatement;
+use crate::translate::before_statement::{RowChanges, TablesBeforeStatement};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -623,7 +623,15 @@ pub(super) fn compile_insert(
     let mut before_statement = if returning.subqueries.is_empty() && !has_do_update {
         None
     } else {
-        TablesBeforeStatement::of_statement(target, resolver, connection)?
+        let changes = RowChanges {
+            updates: do_updates
+                .iter()
+                .flatten()
+                .flat_map(BoundDoUpdate::updated_columns)
+                .try_collect()?,
+            ..RowChanges::default()
+        };
+        TablesBeforeStatement::of_statement(target, changes, resolver, connection)?
     };
     if let Some(before_statement) = &mut before_statement {
         before_statement.read_copies(&mut returning.subqueries, program, resolver)?;

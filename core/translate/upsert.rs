@@ -327,6 +327,11 @@ pub(super) struct BoundDoUpdate {
 }
 
 impl BoundDoUpdate {
+    /// The positions of the columns that SET names.
+    pub(super) fn updated_columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.assignments.iter().map(|(column, _)| *column)
+    }
+
     /// Makes the subqueries of the arm read tables as they were before the
     /// statement.
     pub(super) fn read_copies(
