@@ -165,11 +165,11 @@ impl Dialect for PostgresDialect {
 
     fn compile_trigger_body(
         &self,
-        _schema: &Schema,
+        schema: &Schema,
         trigger: &turso_core::schema::Trigger,
         builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
-        crate::trigger_body::compile_trigger_body(trigger, builder)
+        crate::trigger_body::compile_trigger_body(schema, trigger, builder)
     }
 
     fn parse_internal_column_definition(
@@ -3257,7 +3257,7 @@ fn language_oid(name: &str) -> i64 {
 /// The `pg_proc` rows of the functions that users defined with CREATE
 /// FUNCTION.
 fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
-    use turso_pg_parser::translator::FunctionBody;
+    use crate::sql_functions::Body;
 
     let schema = conn.current_schema();
     let Some(state) = crate::schema_state::schema_state(&schema) else {
@@ -3295,8 +3295,8 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::Null
             };
             let language = language_oid(match definition.body {
-                FunctionBody::Sql(_) => "sql",
-                FunctionBody::Plpgsql => "plpgsql",
+                Body::Sql(_) => "sql",
+                Body::Trigger(_) => "plpgsql",
             });
             Some(vec![
                 Value::from_i64(function.oid),                                   // oid

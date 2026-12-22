@@ -394,9 +394,8 @@ compiler, such as `42601` for a syntax error. With `check_function_bodies`
 off, PostgreSQL does not compile the body and accepts the function. tursopg
 needs the compiled body, so it compiles the body also then.
 
-The body can only return `NEW`, `OLD` or `NULL`. tursopg cannot run a
-trigger function yet: a statement that fires a trigger fails with `0A000`
-(see `CREATE TRIGGER`). PostgreSQL refuses a call of a trigger function in SQL with
+The body can only return `NEW`, `OLD` or `NULL`, and a trigger runs it (see
+`CREATE TRIGGER`). PostgreSQL refuses a call of a trigger function in SQL with
 `0A000` when the call runs, and refuses many uses of its result before that.
 tursopg refuses each call with `0A000` when it prepares the statement, also
 a call that does not run.
@@ -407,6 +406,8 @@ These are errors with SQLSTATE `0A000`:
   `RETURNS SETOF trigger`.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
   statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+- A body without `RETURN`. PostgreSQL accepts it, and fails with `2F005`
+  when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
 - A function whose compilation looks up an object, such as a variable of a
   type in a schema other than `pg_catalog` and `public`, or a result type
@@ -464,9 +465,33 @@ The trigger is listed in `pg_trigger`, and `pg_get_triggerdef` gives its
 statement. It depends on its function and on its table in `pg_depend`. A
 trigger name is unique for each table.
 
-tursopg cannot run a trigger function yet. A statement that fires the
-trigger fails with `0A000` when it is prepared, also when it changes no row.
-`TRUNCATE` fires no trigger, as in PostgreSQL.
+A statement that fires the trigger runs the function for each row, before
+it writes or deletes the row. The triggers of a row run in the order of
+their names. The first `RETURN` of the function decides what the statement
+does with the row:
+
+| `RETURN` | `INSERT` | `UPDATE` | `DELETE` |
+|---|---|---|---|
+| `NEW` | inserts the row | updates the row | skips the row |
+| `OLD` | skips the row | writes the old row | deletes the row |
+| `NULL` | skips the row | skips the row | skips the row |
+
+`OLD` is `NULL` in an `INSERT` trigger, and `NEW` is `NULL` in a `DELETE`
+trigger. A row that the statement skips is not changed and not counted,
+and the later triggers of the row do not run. An `UPDATE` that writes the
+old row counts it, and the later triggers read the old row in `NEW`.
+
+On a table with an integer primary key, a statement that fires a `BEFORE
+UPDATE` trigger whose function returns `OLD` fails with `0A000` when it is
+prepared. In tursopg, such a key is the rowid of the table, and a trigger
+cannot set it, so the row cannot keep its old key. `TRUNCATE` fires no
+trigger, as in PostgreSQL.
+
+A foreign key action, such as `ON DELETE CASCADE` or `ON UPDATE CASCADE`,
+fires the triggers of the child table. When such a trigger skips the child
+row, PostgreSQL completes the statement and keeps the row without its
+parent. tursopg checks the foreign key after the action, and the statement
+fails with `23503`.
 
 The errors are those of PostgreSQL: `42P01` for a table that does not exist,
 `42809` for a view, a sequence, an index or a materialized view, `42883` for
