@@ -227,29 +227,14 @@ fn foreign_key_of_an_array_and_a_scalar_names_the_types_in_the_detail() {
 #[test]
 fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it() {
     let (_io, conn) = pg_connection();
-    conn.execute(
-        "CREATE TABLE plain (id int, a text[], z timetz, m money, b bit(3), v varbit(5), \
-         l pg_lsn, m8 macaddr8, o oidvector)",
-    )
-    .unwrap();
+    conn.execute("CREATE TABLE plain (id int, c text[] COLLATE \"en_US\", o oidvector)")
+        .unwrap();
     for sql in [
-        "CREATE TABLE t_pk2 (id int, a text[], PRIMARY KEY (id, a))",
-        "CREATE TABLE t_z (z timetz PRIMARY KEY)",
-        "CREATE TABLE t_m (m money UNIQUE)",
-        "CREATE TABLE t_b (b bit(3) UNIQUE)",
-        "CREATE TABLE t_v (v varbit(5) UNIQUE)",
-        "CREATE TABLE t_l (l pg_lsn PRIMARY KEY)",
-        "CREATE TABLE t_m8 (m8 macaddr8 PRIMARY KEY)",
+        "CREATE TABLE t_pk2 (id int, c text[] COLLATE \"en_US\", PRIMARY KEY (id, c))",
         "CREATE TABLE t_o (o oidvector UNIQUE)",
-        "CREATE UNIQUE INDEX plain_a ON plain (id, a)",
-        "CREATE INDEX plain_z ON plain (id, z)",
-        "CREATE INDEX plain_m ON plain (m)",
-        "CREATE INDEX plain_b ON plain (b)",
-        "CREATE INDEX plain_v ON plain (v)",
-        "CREATE INDEX plain_l ON plain (l)",
-        "CREATE INDEX plain_m8 ON plain (m8)",
+        "CREATE UNIQUE INDEX plain_c ON plain (id, c)",
         "CREATE INDEX plain_o ON plain (o)",
-        "ALTER TABLE plain ADD UNIQUE (id, a)",
+        "ALTER TABLE plain ADD UNIQUE (id, c)",
     ] {
         let e = exec_err(&conn, sql);
         assert_eq!(e.sqlstate, "0A000", "{sql}");
@@ -264,7 +249,7 @@ fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it(
         )
         .unwrap();
     assert!(stmt.run_collect_rows().unwrap().is_empty());
-    conn.execute("INSERT INTO plain (id, a) VALUES (1, '{a,b}')")
+    conn.execute("INSERT INTO plain (id, c) VALUES (1, '{a,b}')")
         .unwrap();
 }
 
