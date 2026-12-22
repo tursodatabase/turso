@@ -33,7 +33,7 @@ use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeNa
 
 use crate::catalog_columns::PrintedRow;
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, RowRegs};
+use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
@@ -1176,16 +1176,8 @@ fn emit_type_row(
     stored.write_values(&mut PrintedRow(&mut values));
     // The rowid holds the oid, so the `oid` column is NULL.
     for (position, value) in values.into_iter().enumerate().skip(1) {
-        match value {
-            Value::Null => {}
-            Value::Numeric(Numeric::Integer(value)) => {
-                program.emit_int(value, row.column(position))
-            }
-            Value::Text(text) => program.emit_insn(Insn::String8 {
-                value: text.as_str().to_string(),
-                dest: row.column(position),
-            }),
-            other => unreachable!("a pg_type row of a user holds {other:?}"),
+        if !matches!(value, Value::Null) {
+            emit_stored_value(program, value, row.column(position));
         }
     }
     row

@@ -21,10 +21,7 @@ use turso_core::{
         StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
-    schema::{
-        BTreeTable, ForeignKey, Index, IndexColumn, Schema, Sequence, Table, UniqueSet,
-        AUTOINCREMENT_SEQ_PREFIX,
-    },
+    schema::{BTreeTable, ForeignKey, Index, IndexColumn, Schema, Table, UniqueSet},
     security::policy::RowPolicy,
     security::roles::RoleId,
     walk_expr, Connection, Dialect, DialectChecks, DialectError, Func, IOResult, LimboError,
@@ -38,7 +35,7 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_catalog::{CatalogTable, PgDatabase, PgType, PG_ATTRIBUTE};
+use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -1548,7 +1545,6 @@ macro_rules! snapshot_catalogs {
 }
 
 snapshot_catalogs! {
-    (1249, "pg_attribute", PgAttributeTable, Table, false),
     (1261, "pg_auth_members", PgAuthMembersTable, Table, true),
 
     (12043, "pg_indexes", PgIndexesTable, View, false),
@@ -1600,24 +1596,6 @@ pub(crate) static BUILTIN_CATALOGS: LazyLock<Vec<(i64, &'static str, RelationKin
         }));
         catalogs
     });
-
-/// The exposed columns, excluding hidden implementation and system columns.
-fn builtin_catalog_columns(schema: &Schema, name: &str) -> Vec<turso_core::schema::Column> {
-    // A catalog with a stored table has the columns of its overlay, which
-    // a statement reads. The stored table declares another type for some.
-    if let Some(columns) = crate::catalog_table::overlay_columns(name) {
-        return columns;
-    }
-    let table = schema
-        .get_table(NamespaceId::ROOT, name)
-        .unwrap_or_else(|| panic!("the catalog {name} is registered"));
-    table
-        .columns()
-        .iter()
-        .filter(|column| !column.hidden())
-        .cloned()
-        .collect()
-}
 
 /// The `(oid, name)` of each schema that `pg_namespace` lists: the built-in
 /// schemas in the order of their oids, then the schemas that the database
@@ -1722,6 +1700,26 @@ fn column_index<T: SnapshotRows>(name: &str) -> usize {
 
 fn namespace_names(conn: &Connection) -> HashMap<i64, String> {
     schema_names(conn).collect()
+}
+
+/// The attributes of the columns of `relation`, a table, in the
+/// order of the columns, as its rows of `pg_attribute` have them.
+fn relation_attributes(
+    schema: &Schema,
+    relation: &InformationSchemaRelation,
+) -> Vec<crate::attributes::Attribute> {
+    let class = crate::classes::class_catalog(schema)
+        .and_then(|classes| classes.get_by_oid(relation.oid))
+        .expect("a relation of information_schema has a class row");
+    // FIXME(pg-views): the parser refuses CREATE VIEW, so no view has a
+    // class row. PostgreSQL gives a view its rows of pg_attribute, and
+    // information_schema.columns reads them.
+    assert!(!relation.is_view, "no statement makes a view");
+    let table = schema
+        .get_btree_table(class.relnamespace, &class.relname)
+        .expect("information_schema lists the tables of the schema");
+    crate::attributes::table_attributes(&table)
+        .expect("each column of a table of a user has a type")
 }
 
 fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelation> {
@@ -2149,16 +2147,6 @@ impl SnapshotRows for InformationSchemaColumnsTable {
     const ESTIMATED_ROWS: u32 = 1000;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let attrelid = column_index::<PgAttributeTable>("attrelid");
-        let attname = column_index::<PgAttributeTable>("attname");
-        let atttypid = column_index::<PgAttributeTable>("atttypid");
-        let attnum = column_index::<PgAttributeTable>("attnum");
-        let atttypmod = column_index::<PgAttributeTable>("atttypmod");
-        let attnotnull = column_index::<PgAttributeTable>("attnotnull");
-        let attidentity = column_index::<PgAttributeTable>("attidentity");
-        let attgenerated = column_index::<PgAttributeTable>("attgenerated");
-        let integer = |value: &Value| value.as_int().expect("catalog numbers are integers");
-        let text = |value: &Value| value.to_text().expect("catalog names are text").to_string();
         let nullable_integer = |value: Option<i64>| value.map_or(Value::Null, Value::from_i64);
 
         let catalog = current_database_name(conn);
@@ -2182,32 +2170,19 @@ impl SnapshotRows for InformationSchemaColumnsTable {
                 ((entry.table_oid, entry.column_number), text)
             })
             .collect();
-        let mut attributes: HashMap<i64, Vec<Vec<Value>>> = HashMap::default();
-        for row in PgAttributeTable::load_rows(conn) {
-            if integer(&row[attnum]) > 0 {
-                attributes
-                    .entry(integer(&row[attrelid]))
-                    .or_default()
-                    .push(row);
-            }
-        }
 
         let mut rows = Vec::new();
         for relation in information_schema_relations(conn) {
-            let mut relation_attributes = attributes.remove(&relation.oid).unwrap_or_default();
-            relation_attributes.sort_by_key(|row| integer(&row[attnum]));
-            for attribute in relation_attributes {
-                let ordinal = integer(&attribute[attnum]);
-                let type_oid =
-                    Oid::try_from(integer(&attribute[atttypid])).expect("atttypid is an oid");
+            for (ordinal, attribute) in (1..).zip(relation_attributes(&schema, &relation)) {
+                let type_oid = attribute.ty.ty.id.0;
                 let column_type = column_type(&namespaces, user_types.as_deref(), &typer, type_oid);
                 // _pg_truetypmod: a domain column uses the domain's typtypmod.
                 let true_typmod = match &column_type.domain {
                     Some((_, _, _, typtypmod)) => i64::from(*typtypmod),
-                    None => integer(&attribute[atttypmod]),
+                    None => i64::from(attribute.ty.ty.modifier.0),
                 };
                 let facts = type_facts(column_type.true_type, true_typmod);
-                let not_null = integer(&attribute[attnotnull]) != 0
+                let not_null = attribute.not_null
                     || column_type
                         .domain
                         .as_ref()
@@ -2220,8 +2195,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
                     ),
                     None => (Value::Null, Value::Null, Value::Null),
                 };
-                let identity = text(&attribute[attidentity]);
-                let generated = !text(&attribute[attgenerated]).is_empty();
+                let generated = attribute.generated;
                 let definition = defaults.get(&(relation.oid, ordinal)).cloned();
                 let (column_default, generation_expression) = if generated {
                     (None, definition)
@@ -2233,7 +2207,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
                     Value::build_text(catalog.clone()),
                     Value::build_text(relation.schema.clone()),
                     Value::build_text(relation.name.clone()),
-                    attribute[attname].clone(),
+                    Value::build_text(attribute.name),
                     Value::from_i64(ordinal),
                     optional_text(column_default),
                     Value::build_text(if not_null { "NO" } else { "YES" }),
@@ -2264,11 +2238,15 @@ impl SnapshotRows for InformationSchemaColumnsTable {
                     Value::Null,
                     Value::build_text(ordinal.to_string()),
                     Value::build_text("NO"),
-                    Value::build_text(if identity.is_empty() { "NO" } else { "YES" }),
-                    match identity.as_str() {
-                        "a" => Value::build_text("ALWAYS"),
-                        "d" => Value::build_text("BY DEFAULT"),
-                        _ => Value::Null,
+                    Value::build_text(if attribute.identity.is_some() {
+                        "YES"
+                    } else {
+                        "NO"
+                    }),
+                    match attribute.identity {
+                        Some(ast::IdentityKind::Always) => Value::build_text("ALWAYS"),
+                        Some(ast::IdentityKind::ByDefault) => Value::build_text("BY DEFAULT"),
+                        None => Value::Null,
                     },
                     Value::Null,
                     Value::Null,
@@ -2283,383 +2261,6 @@ impl SnapshotRows for InformationSchemaColumnsTable {
         }
         rows
     }
-}
-
-/// Virtual table implementation for pg_catalog.pg_attribute
-/// Maps column information to PostgreSQL's pg_attribute
-#[derive(Debug)]
-struct PgAttributeTable;
-
-impl SnapshotRows for PgAttributeTable {
-    const NAME: &'static str = "pg_attribute";
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 1000.0;
-    const ESTIMATED_ROWS: u32 = 1000;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        let mut rows = Vec::new();
-        // Without the frontend state, there are no user types.
-        let user_types =
-            crate::schema_state::schema_state(&schema).map(|state| state.types.clone());
-        let attribute_row = |relation_oid: i64,
-                             position: usize,
-                             column: AttributeColumn,
-                             extras: &AttributeExtras| {
-            attribute_row(
-                relation_oid,
-                position,
-                &column,
-                extras,
-                user_types.as_deref(),
-            )
-        };
-
-        let roles = schema_roles(&schema);
-        let classes = crate::classes::class_catalog(&schema);
-        // The attacl of `column`, given its relation's column ACLs.
-        let column_acl = |acls: Option<&crate::acl::ColumnAcls>, column: &str| {
-            acls.and_then(|acls| acls.get(column))
-                .map_or(Value::Null, |acl| {
-                    Value::build_text(acl.display_text(&|oid| {
-                        role_name_by_oid(roles, oid).unwrap_or_else(|| oid.to_string())
-                    }))
-                })
-        };
-        for (namespace, name, table, table_oid) in user_tables_with_oids(&schema) {
-            let column_acls = classes
-                .and_then(|catalog| catalog.get_by_name(namespace, &name))
-                .map(|class| &class.attacls);
-            for (position, column) in table.columns().iter().enumerate() {
-                let acl = column_acl(column_acls, &column.name);
-                let extras = AttributeExtras {
-                    has_default: (column.default.is_some() && column.identity.is_none())
-                        || column.is_stored_generated(),
-                    identity: match column.identity {
-                        Some(ast::IdentityKind::Always) => "a",
-                        Some(ast::IdentityKind::ByDefault) => "d",
-                        None => "",
-                    },
-                    generated: if column.is_stored_generated() {
-                        "s"
-                    } else {
-                        ""
-                    },
-                    acl,
-                };
-                rows.push(attribute_row(table_oid, position, column.into(), &extras));
-            }
-        }
-
-        for rule in view_rules(&schema) {
-            for (position, column) in rule.view.columns.iter().enumerate() {
-                rows.push(attribute_row(
-                    rule.view_oid,
-                    position,
-                    column.into(),
-                    &AttributeExtras::NONE,
-                ));
-            }
-        }
-        for index in catalog_indexes(&schema) {
-            let classes = crate::classes::class_catalog(&schema).expect("indexes have classes");
-            let class = classes
-                .get_by_oid(index.table_oid)
-                .expect("an index has a table");
-            let table = schema
-                .get_btree_table(class.relnamespace, &class.relname)
-                .expect("an index has a table");
-            for (position, indexed) in index.columns.iter().enumerate() {
-                let column = match &indexed.bound_expression {
-                    // ConstructTupleDescriptor: an expression column gets the expression's type,
-                    // typmod and collation, and no dimensions. Its name comes later (row_queries).
-                    Some(expression) => AttributeColumn {
-                        name: None,
-                        value_type: Some(index_expression_type(&schema, &table, expression)),
-                        dimensions: 0,
-                        not_null: false,
-                    },
-                    // FIXME(pg-catalog): PostgreSQL index attributes have no NOT NULL
-                    // constraint. A stored pg_attribute should own this flag.
-                    None => AttributeColumn {
-                        name: Some(&indexed.name),
-                        not_null: false,
-                        ..(&table.columns()[indexed.position]).into()
-                    },
-                };
-                rows.push(attribute_row(
-                    index.oid,
-                    position,
-                    column,
-                    &AttributeExtras::NONE,
-                ));
-            }
-        }
-        let sequence = crate::catalog_columns::typed_columns(
-            "CREATE TABLE sequence_columns (last_value int8, log_cnt int8, is_called bool)",
-        );
-        for (oid, _, _) in sequence_catalog_entries(&schema) {
-            for (position, column) in sequence.iter().enumerate() {
-                rows.push(attribute_row(
-                    oid,
-                    position,
-                    column.into(),
-                    &AttributeExtras::NONE,
-                ));
-            }
-        }
-        for &(oid, name, _, _) in BUILTIN_CATALOGS.iter() {
-            let column_acls = classes
-                .and_then(|catalog| catalog.get_by_oid(oid))
-                .map(|class| &class.attacls);
-            // PG_ATTRIBUTE is in the order of attrelid.
-            let first = PG_ATTRIBUTE.partition_point(|row| i64::from(row.attrelid) < oid);
-            let builtin_rows = PG_ATTRIBUTE[first..]
-                .iter()
-                .take_while(|row| i64::from(row.attrelid) == oid);
-            for (position, column) in builtin_catalog_columns(&schema, name).iter().enumerate() {
-                let extras = AttributeExtras {
-                    acl: column_acl(column_acls, &column.name),
-                    ..AttributeExtras::NONE
-                };
-                let column = AttributeColumn {
-                    dimensions: bootstrap_dimensions(column),
-                    // The overlay of a catalog declares no NOT NULL, so
-                    // the flag comes from PostgreSQL's row of the column.
-                    not_null: builtin_rows
-                        .clone()
-                        .find(|row| row.attname == column.name)
-                        .expect("a column of a built-in relation is a column of PostgreSQL")
-                        .attnotnull,
-                    ..column.into()
-                };
-                rows.push(attribute_row(oid, position, column, &extras));
-            }
-        }
-        rows
-    }
-
-    /// Names the expression columns of indexes from the index's stored text.
-    fn row_queries(conn: &Connection, rows: &[Vec<Value>]) -> Vec<RowQuery> {
-        let schema = conn.current_schema();
-        let Some(classes) = crate::classes::class_catalog(&schema) else {
-            return Vec::new();
-        };
-        let mut queries = Vec::new();
-        for (position, row) in rows.iter().enumerate() {
-            if row[ATTRIBUTE_ATTNAME] != expression_column_name_cell() {
-                continue;
-            }
-            let index = row[ATTRIBUTE_ATTRELID]
-                .as_int()
-                .expect("attrelid is an oid");
-            let class = classes
-                .get_by_oid(index)
-                .expect("a column of an expression belongs to an index of the schema");
-            let engine_name = class
-                .engine_name
-                .as_deref()
-                .expect("an index with an expression has a schema object");
-            let stored_name = turso_core::namespace::mangle_name(class.relnamespace, engine_name);
-            let attnum = row[ATTRIBUTE_ATTNUM].as_int().expect("attnum is a number");
-            queries.push(RowQuery {
-                row: position,
-                sql: format!(
-                    "SELECT sql, {attnum} FROM sqlite_schema WHERE type = 'index' AND name = '{}'",
-                    stored_name.replace('\'', "''")
-                ),
-                fill: index_expression_column_name,
-            });
-        }
-        queries
-    }
-}
-
-/// pg_attribute column positions that [PgAttributeTable::row_queries] reads.
-const ATTRIBUTE_ATTRELID: usize = 0;
-const ATTRIBUTE_ATTNAME: usize = 1;
-const ATTRIBUTE_ATTNUM: usize = 4;
-
-/// Placeholder until [PgAttributeTable::row_queries] fills the name.
-fn expression_column_name_cell() -> Value {
-    crate::catalog_columns::unsupported_cell("the name of an expression column of an index")
-}
-
-/// Fills an index expression column's attname from the index's stored text, as
-/// ChooseIndexColumnNames does from the statement.
-fn index_expression_column_name(row: &turso_core::Row, cells: &mut [Value]) -> Result<()> {
-    let sql = row.get::<&str>(0)?;
-    let attnum = row.get::<i64>(1)?;
-    let stored = decode_stored_pg_schema_sql(sql)
-        .expect("an index with an expression keeps the PostgreSQL text of its statement");
-    let names = turso_pg_parser::stored_index_column_names(stored).map_err(sql_parse_error)?;
-    let name = usize::try_from(attnum - 1)
-        .ok()
-        .and_then(|position| names.into_iter().nth(position))
-        .expect("the stored text has each column of the index");
-    cells[ATTRIBUTE_ATTNAME] = Value::build_text(name);
-    Ok(())
-}
-
-/// pg_attribute values that only a table column can have.
-struct AttributeExtras {
-    has_default: bool,
-    identity: &'static str,
-    generated: &'static str,
-    /// attacl as text. Null when no role has a privilege on the column alone.
-    acl: Value,
-}
-
-impl AttributeExtras {
-    /// For columns of catalogs, views, indexes and sequences.
-    const NONE: Self = Self {
-        has_default: false,
-        identity: "",
-        generated: "",
-        acl: Value::Null,
-    };
-}
-
-/// What a pg_attribute row shows of a relation's column.
-struct AttributeColumn<'a> {
-    /// None for an index expression column. A query fills it later
-    /// ([PgAttributeTable::row_queries]).
-    name: Option<&'a str>,
-    /// None when core has no type for the column.
-    value_type: Option<ast::ValueType>,
-    dimensions: u32,
-    not_null: bool,
-}
-
-impl<'a> From<&'a turso_core::schema::Column> for AttributeColumn<'a> {
-    fn from(column: &'a turso_core::schema::Column) -> Self {
-        Self {
-            name: Some(&column.name),
-            value_type: column.value_type(),
-            dimensions: column.array_dimensions(),
-            not_null: column.notnull(),
-        }
-    }
-}
-
-/// The attndims of a column of a built-in catalog. As DefineAttr of
-/// bootstrap.c does, a column of an array type has 1 dimension.
-fn bootstrap_dimensions(column: &turso_core::schema::Column) -> u32 {
-    let ty = column
-        .value_type()
-        .expect("a column of a built-in catalog has a type");
-    let row = PgType::by_oid(ty.ty.id.0).expect("a catalog column has a built-in type");
-    u32::from(row.typelem != 0 && row.typlen < 0)
-}
-
-/// exprType, exprTypmod and exprCollation of a bound index key.
-fn index_expression_type(
-    schema: &Schema,
-    table: &BTreeTable,
-    expression: &ast::Expr,
-) -> ast::ValueType {
-    crate::schema_state::schema_state(schema)
-        .expect("a loaded schema has the dialect's state")
-        .typer()
-        .typer()
-        .statement()
-        .value_type(expression, &IndexedTable(table))
-        .unwrap_or_else(|error| panic!("a bound key of an index has a type: {error}"))
-}
-
-/// The columns of a bound index key: those bound to [ast::TableInternalId::SELF_TABLE].
-struct IndexedTable<'a>(&'a BTreeTable);
-
-impl ast::ColumnTypes for IndexedTable<'_> {
-    fn column_type(&self, table: ast::TableInternalId, column: usize) -> ast::ValueType {
-        assert!(
-            table.is_self_table(),
-            "a key of an index reads only its table"
-        );
-        self.0.columns()[column]
-            .value_type()
-            .expect("each column of a table of a user has a type")
-    }
-
-    fn subquery_columns(&self, _: ast::TableInternalId) -> Vec<ast::ValueType> {
-        unreachable!("a key of an index has no subquery")
-    }
-
-    fn column_level(&self, _: ast::TableInternalId) -> usize {
-        0
-    }
-
-    fn subquery_outer_tables(&self, _: ast::TableInternalId) -> Vec<ast::TableInternalId> {
-        unreachable!("a key of an index has no subquery")
-    }
-}
-
-fn attribute_row(
-    relation_oid: i64,
-    position: usize,
-    column: &AttributeColumn,
-    extras: &AttributeExtras,
-    user_types: Option<&crate::user_types::TypeCatalog>,
-) -> Vec<Value> {
-    let char_text = |value: char| Value::build_text(value.to_string());
-    let [typid, len, typmod, byval, align, storage, collation] = match column.value_type {
-        Some(ty) => {
-            let oid = ty.ty.id.0;
-            let row = match user_types.and_then(|types| types.by_oid(oid)) {
-                Some(stored) => stored.as_ref(),
-                None => *PgType::by_oid(oid).expect("the type of a column is in pg_type"),
-            };
-            let (typlen, typbyval, typalign, typstorage) =
-                (row.typlen, row.typbyval, row.typalign, row.typstorage);
-            [
-                Value::from_i64(i64::from(oid)),
-                Value::from_i64(i64::from(typlen)),
-                Value::from_i64(i64::from(ty.ty.modifier.0)),
-                Value::from_i64(i64::from(typbyval)),
-                char_text(typalign),
-                char_text(typstorage),
-                Value::from_i64(i64::from(ty.collation.0)),
-            ]
-        }
-        // FIXME(pg-typer-hooks): core does not type view columns, index
-        // expressions, or virtual table columns that the typer refuses. Reading them fails.
-        None => std::array::from_fn(|_| {
-            crate::catalog_columns::unsupported_cell(
-                "the type of a column that is not a column of a table",
-            )
-        }),
-    };
-    let attname = match column.name {
-        Some(name) => Value::build_text(name.to_string()),
-        None => expression_column_name_cell(),
-    };
-    vec![
-        Value::from_i64(relation_oid),                  // attrelid
-        attname,                                        // attname
-        typid,                                          // atttypid
-        len,                                            // attlen
-        Value::from_i64(position as i64 + 1),           // attnum
-        typmod,                                         // atttypmod
-        Value::from_i64(i64::from(column.dimensions)),  // attndims
-        byval,                                          // attbyval
-        align,                                          // attalign
-        storage,                                        // attstorage
-        Value::build_text(""),                          // attcompression
-        Value::from_i64(i64::from(column.not_null)),    // attnotnull
-        Value::from_i64(i64::from(extras.has_default)), // atthasdef
-        Value::from_i64(0),                             // atthasmissing
-        Value::build_text(extras.identity),             // attidentity
-        Value::build_text(extras.generated),            // attgenerated
-        Value::from_i64(0),                             // attisdropped
-        Value::from_i64(1),                             // attislocal
-        Value::from_i64(0),                             // attinhcount
-        collation,                                      // attcollation
-        Value::Null,                                    // attstattarget
-        extras.acl.clone(),                             // attacl
-        Value::Null,                                    // attoptions
-        Value::Null,                                    // attfdwoptions
-        Value::Null,                                    // attmissingval
-    ]
 }
 
 pub(crate) const SUPERUSER_OID: i64 = 10;
@@ -3481,32 +3082,6 @@ fn attrdef_entry(schema: &Schema, default: crate::attrdefs::ColumnDefault) -> Op
         namespace,
         generated,
     })
-}
-
-/// The sequences the catalogs list, each with its stored oid and its
-/// namespace, so a join on them agrees across catalogs.
-fn sequence_catalog_entries(schema: &Schema) -> Vec<(i64, NamespaceId, &Sequence)> {
-    let mut sequences = Vec::new();
-    for namespace in namespaces_sorted(schema) {
-        let mut named: Vec<_> = schema
-            .sequences_by_name(namespace)
-            .iter()
-            .filter(|(name, _)| !name.starts_with(AUTOINCREMENT_SEQ_PREFIX))
-            .collect();
-        named.sort_by_key(|(name, _)| *name);
-        sequences.extend(
-            named
-                .into_iter()
-                .map(|(name, sequence)| (namespace, name, sequence.as_ref())),
-        );
-    }
-    sequences
-        .into_iter()
-        .map(|(namespace, name, sequence)| {
-            let oid = relation_oid(schema, namespace, name);
-            (oid, namespace, sequence)
-        })
-        .collect()
 }
 
 /// Virtual table implementation for pg_catalog.pg_sequences
@@ -4648,7 +4223,6 @@ fn catalog_index(
                 name: column.name.clone(),
                 position,
                 expression: None,
-                bound_expression: None,
                 order: SortOrder::Asc,
                 nulls_order: NullsOrder::Last,
             }],
@@ -4684,8 +4258,7 @@ fn catalog_index(
         columns: index
             .columns
             .iter()
-            .enumerate()
-            .map(|(key, column)| {
+            .map(|column| {
                 let expression = column.expression();
                 CatalogIndexColumn {
                     name: if expression.is_some() {
@@ -4695,7 +4268,6 @@ fn catalog_index(
                     },
                     position: column.pos_in_table,
                     expression: expression.cloned().map(Box::new),
-                    bound_expression: index.bound_key_expr(key).cloned(),
                     order: column.order,
                     nulls_order: index_columns_nulls_order(column, btree, for_constraint),
                 }
@@ -4735,8 +4307,6 @@ struct CatalogIndexColumn {
     position: usize,
     /// The expression of the key, as the engine keeps it. None for a column.
     expression: Option<Box<ast::Expr>>,
-    /// `expression` as the schema load bound it.
-    bound_expression: Option<ast::Expr>,
     order: SortOrder,
     nulls_order: NullsOrder,
 }
@@ -4917,8 +4487,8 @@ mod tests {
 
     #[test]
     fn column_index_finds_a_column_by_its_name() {
-        assert_eq!(column_index::<PgAttributeTable>("attrelid"), 0);
-        assert_eq!(column_index::<PgAttributeTable>("attname"), 1);
+        assert_eq!(column_index::<PgDatabaseTable>("oid"), 0);
+        assert_eq!(column_index::<PgDatabaseTable>("datname"), 1);
     }
     use tempfile::tempdir;
     use turso_core::{ConnectOpts, SessionRole};
@@ -5211,7 +4781,6 @@ mod tests {
     #[test]
     fn catalogs_registered_at_open_survive_schema_refresh() {
         let catalog_names = [
-            "pg_attribute",
             "pg_roles",
             "pg_auth_members",
             "pg_am",

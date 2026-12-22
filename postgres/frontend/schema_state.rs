@@ -23,6 +23,7 @@ use turso_core::{
 use turso_pg_catalog::{CatalogTable, PgConstraint, PgEnum, PgNamespace, PgType};
 
 use crate::attrdefs::{self, ColumnDefaults};
+use crate::attributes;
 use crate::auth_members;
 use crate::catalog::PostgresDialect;
 use crate::catalog_table::TOMBSTONE_TABLE_NAME;
@@ -132,7 +133,7 @@ enum Table {
     Memberships,
     /// `pg_class`, for the relations.
     Classes,
-    /// The private table of the privileges on columns.
+    /// `pg_attribute`, for the privileges on columns.
     ColumnAcls,
     /// `pg_index`, for the table and the key of each index.
     Indexes,
@@ -172,7 +173,7 @@ impl Table {
     fn query(self, schema: &Schema) -> Option<String> {
         match self {
             Table::Classes => classes::schema_state_query(schema),
-            Table::ColumnAcls => classes::column_acls_query(schema),
+            Table::ColumnAcls => attributes::column_acls_query(schema),
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
             Table::Depends => depends::schema_state_query(schema),
@@ -220,7 +221,7 @@ impl LoadStep for SchemaStateLoad {
         let TableRows { table, rows } = self.reading.as_ref().expect("rows belong to a statement");
         match table {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows, &self.roles)?,
-            Table::ColumnAcls => self.classes.set_column_acls(rows)?,
+            Table::ColumnAcls => self.classes.set_column_acls(rows, &self.roles)?,
             Table::Indexes => self.index_keys = self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
             Table::Depends => self.classes.set_sequence_owners(rows)?,

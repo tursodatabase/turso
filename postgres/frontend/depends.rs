@@ -48,8 +48,8 @@
 
 use turso_core::schema::{Column, Schema};
 use turso_core::{
-    ast, BranchOffset, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder,
-    Result, Value, WalkControl,
+    ast, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
+    WalkControl,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgOperator, PgPolicy,
@@ -65,7 +65,9 @@ use turso_core::Connection;
 use turso_pg_catalog::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
 
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::catalog_writer::{
+    emit_int_new_reg, emit_skip_row_unless_equal, CatalogWriter, Duplicates,
+};
 use crate::classes::RelationClass;
 use crate::error::dialect_error;
 use crate::functions::lsyscache::TypeLookup as _;
@@ -1195,29 +1197,6 @@ pub(crate) fn emit_dropped_column(
         vec![],
     );
     Ok(())
-}
-
-fn emit_int_new_reg(program: &mut ProgramBuilder, value: i64) -> usize {
-    let reg = program.alloc_register();
-    program.emit_int(value, reg);
-    reg
-}
-
-/// Emits a jump to `next` unless the registers `value_reg` and
-/// `expected_reg` hold equal values.
-fn emit_skip_row_unless_equal(
-    program: &mut ProgramBuilder,
-    value_reg: usize,
-    expected_reg: usize,
-    next: BranchOffset,
-) {
-    program.emit_insn(Insn::Ne {
-        lhs: value_reg,
-        rhs: expected_reg,
-        target_pc: next,
-        flags: CmpInsFlags::default().jump_if_null(),
-        collation: CollationSeq::for_internal_values(),
-    });
 }
 
 #[cfg(test)]

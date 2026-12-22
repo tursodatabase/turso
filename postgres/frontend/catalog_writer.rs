@@ -13,8 +13,8 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
     to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, HaltAction,
-    IdxInsertFlags, InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result,
-    MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    IdxInsertFlags, InsertFlags, Insn, LimboError, Numeric, ProgramBuilder, RegisterOrLiteral,
+    Result, Value, MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
@@ -561,5 +561,51 @@ pub(crate) fn emit_text_around_oid(
         lhs: dest,
         rhs: end_reg,
         dest,
+    });
+}
+
+/// Emits `value` into the register `dest`. `value` is a value of a row of
+/// a catalog in the form of the built-in rows, as `write_values` of the
+/// struct of the catalog writes it.
+pub(crate) fn emit_stored_value(program: &mut ProgramBuilder, value: Value, dest: usize) {
+    match value {
+        Value::Null => program.emit_insn(Insn::Null {
+            dest,
+            dest_end: None,
+        }),
+        Value::Numeric(Numeric::Integer(value)) => program.emit_insn(Insn::Integer { value, dest }),
+        Value::Numeric(Numeric::Float(value)) => program.emit_insn(Insn::Real {
+            value: f64::from(value),
+            dest,
+        }),
+        Value::Text(text) => program.emit_insn(Insn::String8 {
+            value: text.as_str().to_string(),
+            dest,
+        }),
+        Value::Blob(_) => unreachable!("a row of a catalog holds no blob"),
+    }
+}
+
+/// Emits `value` into a new register, and returns the register.
+pub(crate) fn emit_int_new_reg(program: &mut ProgramBuilder, value: i64) -> usize {
+    let reg = program.alloc_register();
+    program.emit_int(value, reg);
+    reg
+}
+
+/// Emits a jump to `next` unless the registers `value_reg` and
+/// `expected_reg` hold equal values.
+pub(crate) fn emit_skip_row_unless_equal(
+    program: &mut ProgramBuilder,
+    value_reg: usize,
+    expected_reg: usize,
+    next: BranchOffset,
+) {
+    program.emit_insn(Insn::Ne {
+        lhs: value_reg,
+        rhs: expected_reg,
+        target_pc: next,
+        flags: CmpInsFlags::default().jump_if_null(),
+        collation: CollationSeq::for_internal_values(),
     });
 }

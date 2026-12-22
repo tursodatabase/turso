@@ -116,8 +116,21 @@ transaction, and schema loading rejects missing or orphaned user identities.
 `relnatts`, `relchecks` and `relhasindex` are stored: ADD COLUMN, DROP COLUMN
 and ADD CONSTRAINT update them, and `relhasindex` stays true after the last
 index of a table is dropped, as in PostgreSQL before a VACUUM. `relacl` is
-stored with role names, as `pg_namespace.nspacl` is. The privileges on columns
-are in a private table, because `pg_attribute` is not a stored catalog.
+stored with role names, as `pg_namespace.nspacl` is.
+`pg_attribute` is a stored catalog with the 25 PostgreSQL 18 columns and a
+hidden `tableoid`. The stored table has the name, the columns and the indexes
+of PostgreSQL's `pg_attribute`, and it holds the rows of the columns of the
+user tables, indexes and sequences. DDL updates the stored rows in the
+same transaction. A read adds the PostgreSQL 18 rows of the columns of each
+built-in relation that `pg_class` shows. The rows of the system columns
+(`ctid`, `xmin`, `tableoid` and the others, with `attnum` below 1) are not
+shown, because tursopg has no such columns. `attacl` holds the privileges on
+a column, stored with role names as `relacl` is. DROP COLUMN deletes the row
+of the column and gives the later columns new numbers, where PostgreSQL keeps
+the row with `attisdropped`. A column of a user relation has `attlen`,
+`attbyval`, `attalign` and `attstorage` of its type, an empty
+`attcompression`, and a NULL `attstattarget`, `attoptions`, `attfdwoptions`
+and `attmissingval`.
 Changes to built-in catalog definitions do not require file updates.
 Views report zero pages and an unknown row estimate (`reltuples = -1`). Stored
 relations report initial estimates; collected PostgreSQL planner statistics are

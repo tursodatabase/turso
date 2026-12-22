@@ -2,6 +2,7 @@
 
 mod acl;
 mod attrdefs;
+mod attributes;
 mod auth_members;
 mod backend_functions;
 mod catalog;
