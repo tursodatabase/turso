@@ -804,6 +804,21 @@ pub(super) fn translate_and_or(
     let lhs_reg = program.alloc_register();
     let rhs_reg = program.alloc_register();
     let done = program.allocate_label();
+    // PostgreSQL computes constants when it plans the statement, so a constant in `rhs` that
+    // fails, such as `1 / 0`, fails the statement even when `lhs` decides. It drops `rhs` when
+    // `lhs` is a constant that decides, as in `1 = 2 AND 1 / 0 = 1`.
+    let outer_operands = program.operands_with_constants_computed.len();
+    if !resolver
+        .catalog
+        .dialect
+        .evaluates_failing_constants_when_reached()
+        && !lhs.is_constant(resolver)
+        && !program
+            .operands_with_constants_computed
+            .contains(&operand_address(rhs))
+    {
+        emit_constant_parts(program, referenced_tables, rhs, resolver)?;
+    }
     translate_expr(program, referenced_tables, lhs, lhs_reg, resolver)?;
     // The result when `lhs` decides it.
     program.emit_int(i64::from(!is_and), target_register);
@@ -820,10 +835,10 @@ pub(super) fn translate_and_or(
             jump_if_null: false,
         }
     });
-    // A constant in `rhs` is computed once before the first row, even when `lhs` decides.
-    // PostgreSQL computes constants when it plans: `SELECT a AND 1 / 0 = 1 FROM z` fails
-    // when `z` has no rows.
     translate_expr(program, referenced_tables, rhs, rhs_reg, resolver)?;
+    program
+        .operands_with_constants_computed
+        .truncate(outer_operands);
     program.emit_insn(if is_and {
         Insn::And {
             lhs: lhs_reg,
@@ -839,6 +854,107 @@ pub(super) fn translate_and_or(
     });
     program.preassign_label_to_next_insn(done);
     Ok(target_register)
+}
+
+/// Computes the constants in `expr` that PostgreSQL computes when it plans the statement, and
+/// drops the values. In `b = 1 / 0`, this is `1 / 0`.
+// FIXME(pg-const-fold): hand-codes that eval_const_expressions computes a constant even where the
+// row does not need it. A constant folder in the planner replaces this, and also covers a CASE or
+// COALESCE that is not in an AND or OR: `CASE WHEN a THEN 1 / 0 END` fails in PostgreSQL.
+#[inline(never)]
+fn emit_constant_parts(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    resolver: &Resolver,
+) -> Result<()> {
+    walk_expr(expr, &mut |part| {
+        if decided_and_or(part, resolver)?.is_some() {
+            return Ok(WalkControl::SkipChildren);
+        }
+        if part.is_constant(resolver) {
+            if is_constant_call(part) {
+                let reg = program.alloc_register();
+                translate_expr(program, referenced_tables, part, reg, resolver)?;
+            }
+            return Ok(WalkControl::SkipChildren);
+        }
+        match part {
+            ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, rhs) => {
+                program
+                    .operands_with_constants_computed
+                    .push(operand_address(rhs));
+                Ok(WalkControl::Continue)
+            }
+            ast::Expr::Typed(typed)
+                if matches!(
+                    typed.as_ref(),
+                    ast::Typed::Case { .. } | ast::Typed::Coalesce { .. }
+                ) =>
+            {
+                for operand in operands_that_are_not_dropped(typed, resolver)? {
+                    emit_constant_parts(program, referenced_tables, operand, resolver)?;
+                }
+                Ok(WalkControl::SkipChildren)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(())
+}
+
+/// The operands of a CASE or COALESCE that PostgreSQL keeps when it plans the statement.
+/// - `CASE WHEN false THEN x ELSE y END` keeps `y`, and `coalesce(1, x)` keeps `1`.
+/// - After a condition or argument that PostgreSQL may compute, such as `b = 1 + 1`, the list
+///   ends, because the operands after it may be dropped.
+fn operands_that_are_not_dropped<'a>(
+    typed: &'a ast::Typed,
+    resolver: &Resolver,
+) -> Result<Vec<&'a ast::Expr>> {
+    let mut operands = Vec::new();
+    let is_known_value = |expr: &ast::Expr| {
+        matches!(expr, ast::Expr::Typed(typed)
+        if matches!(typed.as_ref(), ast::Typed::Const { value, .. } if !value.is_null()))
+    };
+    match typed {
+        ast::Typed::Case {
+            arg,
+            whens,
+            default,
+            ..
+        } => {
+            operands.extend(arg);
+            let constant_arg = arg.as_ref().is_some_and(|arg| arg.is_constant(resolver));
+            for (condition, result) in whens {
+                operands.push(condition);
+                match known_boolean(condition, resolver)? {
+                    Some(false) => {}
+                    Some(true) => {
+                        operands.push(result);
+                        return Ok(operands);
+                    }
+                    None if constant_arg
+                        || contains_constant(condition, resolver, |c| !is_known_value(c))? =>
+                    {
+                        return Ok(operands)
+                    }
+                    None => operands.push(result),
+                }
+            }
+            operands.extend(default);
+        }
+        ast::Typed::Coalesce { args, .. } => {
+            for arg in args {
+                operands.push(arg);
+                if is_known_value(arg) || contains_constant(arg, resolver, |c| !is_known_value(c))?
+                {
+                    break;
+                }
+            }
+        }
+        _ => unreachable!("only a CASE or COALESCE drops operands"),
+    }
+    Ok(operands)
 }
 
 /// The value of an AND or OR of typed operands that a written TRUE or FALSE decides, so that no
@@ -900,6 +1016,10 @@ fn contains_constant(
         })
     })?;
     Ok(found)
+}
+
+fn operand_address(operand: &ast::Expr) -> usize {
+    std::ptr::from_ref(operand).addr()
 }
 
 /// Whether the constant `expr` calls a function, so that it can fail. A literal and a parameter

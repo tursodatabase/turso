@@ -84,6 +84,243 @@ setup false_and_zero {
     INSERT INTO z VALUES (false, 0);
 }
 
+# The constant also fails where the engine computes constants for each row.
+@setup false_and_zero
+test constant-error-on-the-right-in-a-coalesce-argument {
+    SELECT coalesce(a AND 1 / 0 = 1, true) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-of-or-in-a-coalesce-argument {
+    SELECT coalesce(NOT a OR 1 / 0 = 1, true) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-a-case-condition {
+    SELECT CASE WHEN a AND 1 / 0 = 1 THEN 1 ELSE 2 END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-a-case-result {
+    SELECT CASE WHEN b = 0 THEN a AND 1 / 0 = 1 END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# Only a part of the right operand is constant.
+@setup false_and_zero
+test constant-error-inside-the-right-operand {
+    SELECT coalesce(a AND b + 1 / 0 = 1, true) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-in-and-under-not-on-the-right {
+    SELECT coalesce(a AND NOT (b = 1 AND 1 / 0 = 1), true) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-in-the-first-condition-of-a-case-on-the-right {
+    SELECT a AND CASE WHEN 1 / 0 = b THEN true END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-in-the-first-argument-of-a-coalesce-on-the-right {
+    SELECT a AND coalesce(1 / 0 = b, true) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-a-from-subquery {
+    SELECT x FROM (SELECT a AND 1 / 0 = 1 AS x FROM z LIMIT 1) s;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-a-cte {
+    WITH c AS MATERIALIZED (SELECT a AND 1 / 0 = 1 AS x FROM z) SELECT x FROM c;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-a-union {
+    SELECT a AND 1 / 0 = 1 FROM z UNION SELECT true;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-check {
+    CREATE TABLE c (a boolean, x boolean CHECK (coalesce(a AND 1 / 0 = 1, true)));
+    INSERT INTO c VALUES (false, true);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-insert-select {
+    INSERT INTO z SELECT a AND 1 / 0 = 1, 5 FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-insert-returning {
+    INSERT INTO z VALUES (false, 1) RETURNING a AND 1 / 0 = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-update-returning {
+    UPDATE z SET b = 1 RETURNING a AND 1 / 0 = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-delete-returning {
+    DELETE FROM z RETURNING a AND 1 / 0 = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-on-the-right-in-on-conflict-do-update {
+    CREATE UNIQUE INDEX zb ON z (b);
+    INSERT INTO z VALUES (true, 0) ON CONFLICT (b) DO UPDATE SET a = z.a AND 1 / 0 = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# A constant left operand that decides drops the constant on the right.
+@setup false_and_zero
+test constant-left-operand-that-decides {
+    SELECT coalesce(false AND 1 / 0 = 1, true), coalesce(true OR 1 / 0 = 1, false),
+        coalesce(1 = 2 AND 1 / 0 = 1, true), coalesce(1 = 1 OR 1 / 0 = 1, false),
+        coalesce(a AND (1 = 2 AND 1 / 0 = 1), true) FROM z;
+}
+expect {
+    f|t|f|t|f
+}
+
+@setup false_and_zero
+test constant-error-in-a-later-branch-of-a-case-on-the-right {
+    SELECT a AND CASE WHEN b = 0 THEN 1 / 0 = 1 END FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-in-a-later-argument-of-a-coalesce-on-the-right {
+    SELECT a AND coalesce(NULLIF(b = 0, true), 1 / 0 = 1) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# PostgreSQL drops a CASE branch that a constant condition excludes, and the
+# arguments of COALESCE after a constant that is not NULL.
+@setup false_and_zero
+test constant-error-that-case-or-coalesce-excludes-on-the-right {
+    SELECT a AND CASE WHEN false THEN 1 / 0 = 1 ELSE true END,
+        a AND CASE WHEN false THEN 1 / 0 = b ELSE b = 0 END,
+        NOT a AND CASE 1 WHEN 2 THEN 1 / 0 = b ELSE b = 0 END,
+        a AND coalesce(true, 1 / 0 = b) FROM z;
+}
+expect {
+    f|f|t|f
+}
+
+# The code for nested operands grows with their number only.
+@setup false_and_zero
+test constant-error-in-nested-right-operands {
+    SELECT coalesce(a AND (1 = 1 AND (2 = 2 AND (3 = 3 AND (4 = 4 AND (5 = 5 AND (6 = 6 AND (7
+        = 7 AND (8 = 8 AND (9 = 9 AND (10 = 10 AND (11 = 11 AND (12 = 12 AND (13 = 13 AND
+        (14 = 14 AND (15 = 15 AND (16 = 16 AND (17 = 17 AND (18 = 18 AND (19 = 19 AND (20 =
+        20 AND (21 = 21 AND (22 = 22 AND (23 = 23 AND (24 = 24 AND (25 = 25 AND (26 = 26
+        AND (27 = 27 AND (28 = 28 AND (29 = 29 AND (30 = 30 AND (1 / 0 =
+        1))))))))))))))))))))))))))))))), true) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup false_and_zero
+test constant-error-in-nested-right-operands-that-read-a-column {
+    SELECT coalesce(a AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b
+        = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0
+        AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b
+        = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0 AND (b = 0
+        AND (b = 0 AND (1 / 0 = 1))))))))))))))))))))))))))))))), true) FROM z;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# The rest of the right operand is still skipped.
+@setup false_and_zero
+test right-operand-that-fails-for-the-row-in-a-coalesce-argument {
+    SELECT coalesce(a AND 1 / b = 1 + 1, true), CASE WHEN a AND 1 / b = 1 + 1 THEN 1 ELSE 2 END
+    FROM z;
+}
+expect {
+    f|2
+}
+
 # A written TRUE or FALSE decides an AND or OR, so no other operand runs,
 # also not an operand before it.
 @setup false_and_zero

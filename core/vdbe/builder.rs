@@ -365,6 +365,9 @@ pub struct ProgramBuilder {
     /// The register that a [ast::Typed::CaseTest] node reads: the operand of
     /// the CASE, or the element of the array cast, that is compiled now.
     pub(crate) case_test_register: Option<usize>,
+    /// The addresses of the right operands of AND and OR whose constants an AND or OR around
+    /// them already computed.
+    pub(crate) operands_with_constants_computed: Vec<usize>,
     /// The domains whose CHECK constraints are compiled now, innermost last, each with the
     /// register of the value it tests. [ast::Typed::CoerceToDomainValue] reads the last one.
     pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
@@ -911,6 +914,7 @@ impl ProgramBuilder {
             required_permissions: Vec::new(),
             subprogram_depth,
             case_test_register: None,
+            operands_with_constants_computed: Vec::new(),
             open_domains: Vec::new(),
         }
     }
