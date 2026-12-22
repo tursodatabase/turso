@@ -15,35 +15,41 @@ use crate::{
     Connection, Result, MAIN_DB_ID,
 };
 
-/// `CREATE [OR REPLACE] FUNCTION`. With `types`, binds and types the body first, as PostgreSQL
-/// validates SQL functions. Without types, fails when `body` cannot compile in place of a call.
+/// `CREATE [OR REPLACE] FUNCTION`. With `types`, binds and types the
+/// inlined expression first, as PostgreSQL validates SQL functions. Without
+/// types, fails when the engine cannot compile `inlined_expression` in place
+/// of a call, so the catalog stores no function that every call of would
+/// fail. Without an inlined expression, the frontend refuses each call of
+/// the function, and there is nothing to check.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn translate_create_function(
     or_replace: bool,
     name: &ast::QualifiedName,
     argument_count: usize,
-    body: &ast::Expr,
+    inlined_expression: Option<&ast::Expr>,
     types: Option<&ast::FunctionTypes>,
     sql: &str,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    match types {
-        Some(types) => {
-            crate::turso_assert_eq!(
-                types.parameters.len(),
-                argument_count,
-                "the statement declares the type of each parameter"
-            );
-            check_typed_sql_function_body(body, types, resolver)?;
+    if let Some(expression) = inlined_expression {
+        match types {
+            Some(types) => {
+                crate::turso_assert_eq!(
+                    types.parameters.len(),
+                    argument_count,
+                    "the statement declares the type of each parameter"
+                );
+                check_typed_sql_function_body(expression, types, resolver)?;
+            }
+            None => check_sql_function_body(
+                name.name.as_str(),
+                expression,
+                &*resolver.catalog.dialect,
+                resolver.catalog.symbol_table,
+            )?,
         }
-        None => check_sql_function_body(
-            name.name.as_str(),
-            body,
-            &*resolver.catalog.dialect,
-            resolver.catalog.symbol_table,
-        )?,
     }
     let cmd = CatalogCmd::CreateFunction(CreateFunction {
         or_replace,

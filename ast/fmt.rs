@@ -682,12 +682,13 @@ impl WriteSql for Stmt {
             Self::Grant(grant) => grant.write_sql(s, context),
             // The frontend's text of the statement, `sql`, is in another
             // syntax, so the function is written as the engine has it: the
-            // parameters by their numbers, and the body that reads them.
+            // parameters by their numbers, and the inlined expression that
+            // reads them.
             Self::CreateFunction {
                 or_replace,
                 name,
                 argument_count,
-                body,
+                inlined_expression,
                 types: _,
                 sql: _,
             } => {
@@ -706,8 +707,13 @@ impl WriteSql for Stmt {
                     s.text(&format!("?{position}"))?;
                 }
                 s.punct(")")?;
-                s.text("RETURN")?;
-                body.write_sql(s, context)
+                match inlined_expression {
+                    Some(expression) => {
+                        s.text("RETURN")?;
+                        expression.write_sql(s, context)
+                    }
+                    None => Ok(()),
+                }
             }
             Self::DropFunction {
                 if_exists,
