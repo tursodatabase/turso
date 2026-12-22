@@ -528,8 +528,7 @@ pub(super) fn bind_stored_expressions_as_caller(
     // PostgreSQL stores the objects that the expression itself names, so only the function
     // bodies need USAGE.
     resolver
-        .catalog
-        .without_usage_checks(|| -> Result<()> {
+        .in_stored_expression(|| -> Result<()> {
             for check in &btree.check_constraints {
                 bind(&check.expr, SelfReference::Check)?;
             }

@@ -347,6 +347,9 @@ pub struct ProgramBuilder {
     /// Counter for CTE identity tracking. Each CTE definition gets a unique ID
     /// so that multiple references to the same CTE can share materialized data.
     pub(crate) next_cte_id: usize,
+    /// When the statement and its transaction started, read while this program was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
     /// Counter for subquery numbering in EXPLAIN QUERY PLAN output.
     next_subquery_eqp_id: usize,
     /// Whether the schema this program was translated against has any
@@ -903,6 +906,7 @@ impl ProgramBuilder {
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
             next_cte_id: 0,
+            statement_times_at_compile: None,
             materialized_ctes: HashMap::default(),
             subquery_result_regs: HashMap::default(),
             maps: None,
@@ -2847,6 +2851,7 @@ impl ProgramBuilder {
             write_databases: self.write_databases,
             read_databases: self.read_databases,
             destroys_btree,
+            statement_times_at_compile: self.statement_times_at_compile,
         };
         Ok(prepared)
     }

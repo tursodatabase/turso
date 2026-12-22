@@ -19,7 +19,16 @@ pub(crate) enum SettingScope {
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     time_zone: Mutex<Option<(String, Arc<FoundZone>)>>,
-    prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    /// Each statement of `PREPARE`, with the start of the transaction of the `PREPARE`.
+    prepared: Mutex<
+        HashMap<
+            String,
+            (
+                turso_pg_parser::prepared::PgPrepareStmt,
+                turso_core::WallClockInstant,
+            ),
+        >,
+    >,
     /// The text of the CREATE FUNCTION statement that the session translated
     /// last, with what the statement defines. The engine gives only the
     /// text back when it stores the function, and with this the frontend
@@ -51,24 +60,32 @@ impl PgSessionState {
         }
     }
 
-    /// Keeps a statement of `PREPARE`. Fails when the session has one with
-    /// the name.
+    /// Keeps a statement of `PREPARE`, which runs in the transaction that starts at
+    /// `transaction`. Fails when the session has one with the name.
     pub(crate) fn prepare(
         &self,
         stmt: turso_pg_parser::prepared::PgPrepareStmt,
+        transaction: turso_core::WallClockInstant,
     ) -> Result<(), turso_pg_parser::ParseError> {
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.contains_key(&stmt.name) {
             return Err(turso_pg_parser::prepared::already_prepared(&stmt.name));
         }
-        prepared.insert(stmt.name.clone(), stmt);
+        prepared.insert(stmt.name.clone(), (stmt, transaction));
         Ok(())
     }
 
+    /// The statement of `PREPARE` with the start of the transaction of the `PREPARE`.
     pub(crate) fn prepared(
         &self,
         name: &str,
-    ) -> Result<turso_pg_parser::prepared::PgPrepareStmt, turso_pg_parser::ParseError> {
+    ) -> Result<
+        (
+            turso_pg_parser::prepared::PgPrepareStmt,
+            turso_core::WallClockInstant,
+        ),
+        turso_pg_parser::ParseError,
+    > {
         self.prepared
             .lock()
             .unwrap()

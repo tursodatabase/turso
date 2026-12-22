@@ -371,7 +371,8 @@ fn translate_subquery_result_expr(
         SubqueryType::In {
             cursor_id,
             affinity_str,
-            tests: _tests,
+            tests,
+            scan,
         } => {
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
@@ -441,7 +442,27 @@ fn translate_subquery_result_expr(
                 label_skip_row
             };
 
-            if *not_in {
+            if *scan {
+                let [test] = tests.as_slice() else {
+                    unreachable!("the typer refuses a row on the left side of IN (subquery)");
+                };
+                typed::emit_in_subquery_scan(
+                    program,
+                    referenced_tables,
+                    resolver,
+                    (lhs_columns[0], lhs_column_regs_start),
+                    (*cursor_id, test),
+                    typed::InScanTargets {
+                        found: if *not_in {
+                            label_skip_row
+                        } else {
+                            label_include_row
+                        },
+                        null: label_null_result,
+                        not_found: label_on_no_null,
+                    },
+                )?;
+            } else if *not_in {
                 // NOT IN: skip row if value is found
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,

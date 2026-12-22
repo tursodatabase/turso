@@ -77,6 +77,7 @@ impl ParseState<'_> {
                     cursor_id,
                     affinity_str,
                     tests: _tests,
+                    scan,
                 } = query_type
                 else {
                     unreachable!("only an IN subquery has a left side");
@@ -90,6 +91,7 @@ impl ParseState<'_> {
                         cursor_id,
                         affinity_str,
                         tests,
+                        scan,
                     },
                 })
             }
@@ -334,11 +336,12 @@ impl ParseState<'_> {
         }
         let [comparison] = <[Expr; 1]>::try_from(comparisons)
             .expect("one comparison for a left side that is not a row");
-        let (operator, _, left, value, _, input_collation) = op_parts(comparison);
+        let (operator, function, left, value, _, input_collation) = op_parts(comparison);
         Ok((
             left,
             vec![InSubqueryColumnTest {
                 operator,
+                function,
                 input_collation,
                 value,
             }],

@@ -92,12 +92,14 @@ impl DialectTyper for PgTyper {
         &self,
         search_order: &[NamespaceRef],
         usage_role: &turso_core::UsageRole,
+        clock: &turso_core::dialect::StatementClock,
     ) -> Box<dyn StatementTyper> {
         // A constant such as `'t'::regclass` looks up its name with the statement's search path.
-        let typer = TyperState::for_catalog(
+        let typer = TyperState::for_statement(
             &self.catalog,
             search_path(search_order),
             UsageCheck::Statement(usage_role.clone()),
+            clock.clone(),
         );
         Box::new(PgStatementTyper(typer.statement()))
     }
@@ -207,9 +209,10 @@ impl DialectTyper for PgTyper {
         if order.collation != ast::CollationId::NONE && order.collation != input_collation {
             return Ok(None);
         }
-        // FIXME(pg-opfamily): a cross-type member such as int8 = int4 gets an index search only
-        // when core's order matches. An index that keeps the cross-type comparison replaces
-        // this.
+        // FIXME(pg-opfamily): SLOW. This refuses the index for `timestamp = date`, `timestamp >
+        // timestamptz` and `float8 = float4`, so the query reads every row. PostgreSQL uses the
+        // index. Return the comparison function of the two types (`family_compare`) and let the
+        // index search call it. See https://github.com/tursodatabase/turso/issues/14119
         if member.key != member.probe
             && !(order.native_order
                 && self.engine_order_across(
@@ -503,6 +506,8 @@ fn engine_orders_as(compare: ast::FunctionId, collation: ast::CollationId) -> Re
 /// As [engine_orders_as], for a cross-type `compare`: integers against integers, and name
 /// against text under C. Each function listed here has a test in [tests].
 // FIXME(pg-catalog): hand-codes the same fact as [engine_orders_as], for a pair of types.
+// FIXME(pg-opfamily): a pair that is not in this list gets no index search, only because core
+// cannot call its function. See https://github.com/tursodatabase/turso/issues/14119
 fn engine_orders_across(compare: ast::FunctionId, collation: ast::CollationId) -> bool {
     use comparison_functions::*;
     match compare.0 {

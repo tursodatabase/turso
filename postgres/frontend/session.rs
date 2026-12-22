@@ -848,13 +848,15 @@ fn execute_prepared(
     pg_conn: &Arc<PgConnectionInner>,
     execute: &PgExecuteStmt,
 ) -> Result<crate::Statement> {
-    let prepared = session_state(&pg_conn.conn)?
+    let (prepared, transaction) = session_state(&pg_conn.conn)?
         .prepared(&execute.name)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
     let tag = CommandTag::of(
         &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
     );
     let stmt = prepare_statement_inner(pg_conn, &prepared.query, &prepared.parameter_types)?;
+    stmt.check_constants_read_in(transaction)
+        .map_err(crate::Error::into_core_error)?;
     let parameter_types = crate::values::TextType::of_parameters(&stmt);
     let Some(arguments) = execute_arguments_query(pg_conn, execute, &parameter_types)? else {
         return Ok(stmt.with_executed_tag(tag));
@@ -1668,7 +1670,7 @@ impl DeferredOperation {
                     }
                     FrontendStmt::Prepare(stmt) => {
                         session_state(conn)?
-                            .prepare(stmt.clone())
+                            .prepare(stmt.clone(), conn.transaction_start())
                             .map_err(|e| translation_error(conn, e))?;
                         return Ok(None);
                     }

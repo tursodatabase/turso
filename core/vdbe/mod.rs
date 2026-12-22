@@ -2713,6 +2713,9 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     destroys_btree: bool,
+    /// When the statement and its transaction started, read while this program was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
 }
 
 /// An [AtomicBool] that a clone copies. [PreparedProgram] derives `Clone`,

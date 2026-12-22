@@ -48,6 +48,21 @@ expect {
     1|2
 }
 
+@setup rows
+@compat-gap "syntax:alter-table"
+test stored-generated-column-on-a-table-with-rows {
+    ALTER TABLE t ADD COLUMN g int GENERATED ALWAYS AS (a * 2) STORED;
+    SELECT a, g FROM t ORDER BY a;
+}
+expect {
+    1|2
+    2|4
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ADD COLUMN of a stored generated column on a table that has rows is not supported
+}
+
 test stored-generated-column-on-an-empty-table {
     CREATE TABLE e (a int);
     ALTER TABLE e ADD COLUMN g int GENERATED ALWAYS AS (a * 2) STORED;

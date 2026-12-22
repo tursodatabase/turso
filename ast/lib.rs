@@ -887,6 +887,10 @@ pub enum SubqueryType {
         /// The typer's comparison for each subquery column. Empty in SQLite, which compares
         /// by `affinity_str`.
         tests: Vec<InSubqueryColumnTest>,
+        /// True when the probe calls the function of each test on every stored value, because
+        /// a search of the ephemeral index cannot run the operator. No other index is searched
+        /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
+        scan: bool,
     },
 }
 

@@ -16,7 +16,7 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
-use crate::translate::typing::StatementTypingState;
+use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
 use crate::AggregateClause;
 
@@ -1166,8 +1166,9 @@ fn bind_and_type(
                     "a column that JOIN USING merges from several tables",
                 ));
             }
-            // A result column alias, already replaced with the column's typed value: `ORDER BY m`.
-            Expr::Typed(_) | Expr::SubqueryResult { .. } => return Ok(()),
+            // A result column alias, already replaced with a copy of the column's typed value:
+            // `SELECT m IS NULL AS g FROM t ORDER BY g`.
+            other if is_typed_node(other) => return Ok(()),
             other => {
                 let node: &'static str = (&*other).into();
                 return Err(crate::dialect::typer::typer_gap_error(&format!(
@@ -3379,7 +3380,12 @@ fn add_aggregate_of_query<'s>(
         // (analyze.c, parseCheckAggregates). tursopg does not compute such an
         // aggregate, so the code that reads it reports the misuse (42803).
         // Adding the aggregate to this query would replace this arm.
-        SubqueryOrigin::SelectOrderBy if resolver.catalog.dialect.sort_term_allows_aggregate() => {
+        SubqueryOrigin::SelectOrderBy
+            if resolver
+                .catalog
+                .dialect
+                .having_or_sort_aggregate_makes_query_grouped() =>
+        {
             return Ok(owner_clause);
         }
         _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
@@ -3593,6 +3599,7 @@ fn bind_subquery(
                 affinity_str: Arc::default(),
                 // The typer writes the comparison when it types the node.
                 tests: Vec::new(),
+                scan: false,
             }
         } else {
             SubqueryType::RowValue {
@@ -3607,6 +3614,7 @@ fn bind_subquery(
             cursor_id: 0,
             affinity_str: Arc::default(),
             tests: Vec::new(),
+            scan: false,
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.
