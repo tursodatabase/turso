@@ -14,14 +14,15 @@ use crate::{
     Connection, Result, MAIN_DB_ID,
 };
 
-/// `CREATE [OR REPLACE] FUNCTION`. With `types`, the body is first bound and typed
-/// with the declared types, as PostgreSQL does with check_function_bodies on.
+/// `CREATE [OR REPLACE] FUNCTION`. With `types`, the inlined expression is first bound and
+/// typed with the declared types, as PostgreSQL does with check_function_bodies on. A function
+/// without an inlined expression has nothing to check: the frontend refuses each call of it.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn translate_create_function(
     or_replace: bool,
     name: &ast::QualifiedName,
     argument_count: usize,
-    body: &ast::Expr,
+    inlined_expression: Option<&ast::Expr>,
     types: Option<&ast::FunctionTypes>,
     sql: &str,
     resolver: &Resolver,
@@ -34,11 +35,13 @@ pub(super) fn translate_create_function(
             argument_count,
             "the statement declares the type of each parameter"
         );
-        // Each call types the text of the body again, so `SELECT 'today'::date` in it is the day
-        // of the call.
-        resolver.typing.with_clock(Some(connection), || {
-            check_typed_sql_function_body(body, types, resolver)
-        })?;
+        if let Some(expression) = inlined_expression {
+            // Each call types the text of the body again, so `SELECT 'today'::date` in it is the
+            // day of the call.
+            resolver.typing.with_clock(Some(connection), || {
+                check_typed_sql_function_body(expression, types, resolver)
+            })?;
+        }
     }
     let cmd = CatalogCmd::CreateFunction(CreateFunction {
         or_replace,

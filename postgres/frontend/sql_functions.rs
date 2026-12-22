@@ -191,14 +191,14 @@ pub(crate) fn create_statement(
             .collect(),
         result: ast::DialectType::plain(ast::TypeId(definition.return_type)),
     });
-    let body = Box::new(definition.body.clone());
+    let inlined_expression = Some(Box::new(definition.body.clone()));
     crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
     Ok(ast::Stmt::CreateFunction {
         or_replace: stmt.or_replace,
         name: qualified_name(&schema_name, &stmt.name),
         argument_count,
-        body,
         types,
+        inlined_expression,
         sql: stmt.sql.clone(),
     })
 }
