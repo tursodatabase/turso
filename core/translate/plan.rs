@@ -14,6 +14,7 @@ use crate::{
         Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
+        before_statement::TablesBeforeStatement,
         collate::{expr_text_collation, CollationSeq},
         emitter::{Resolver, UpdateRowSource},
         expr::{
@@ -1567,6 +1568,9 @@ pub(crate) struct DeletePlan {
     /// [crate::translate::emitter::delete::delete_fires_triggers]). False for
     /// a TRUNCATE: PostgreSQL never fires row triggers for TRUNCATE.
     pub(super) fires_triggers: bool,
+    /// The copies that the RETURNING subqueries read, in a dialect whose
+    /// subqueries read tables as they were before the statement.
+    pub(super) before_statement: Option<TablesBeforeStatement>,
 }
 
 #[derive(Debug, Clone)]
@@ -1639,6 +1643,9 @@ pub(crate) struct UpdatePlan {
     pub(super) safety: DmlSafety,
     /// The checks of row-level security that each new row must pass.
     pub(super) row_checks: Vec<crate::translate::row_security::RowCheck>,
+    /// The copies that the RETURNING subqueries read, in a dialect whose
+    /// subqueries read tables as they were before the statement.
+    pub(super) before_statement: Option<TablesBeforeStatement>,
 }
 
 impl UpdatePlan {
@@ -2574,6 +2581,11 @@ impl TableReferences {
                     only_proves_partial_index: proves_partial_index,
                 });
         }
+    }
+
+    /// Returns a mutable reference to the [OuterQueryReference]s in the query plan.
+    pub(super) fn outer_query_refs_mut(&mut self) -> &mut [OuterQueryReference] {
+        &mut self.outer_query_refs
     }
 
     /// Returns an immutable reference to the [OuterQueryReference]s in the query plan.
@@ -3995,7 +4007,7 @@ impl JoinedTable {
         }
     }
 
-    fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
+    pub(super) fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
             && crate::schema::ident::same(self.table.ident_rules(), self.table.name(), table_name)
@@ -5390,6 +5402,22 @@ impl NonFromClauseSubquery {
     pub(super) fn reads_outer_row(&self) -> bool {
         matches!(&self.state, SubqueryState::Unevaluated { plan: Some(plan) }
             if plan_has_outer_scope_dependency(plan))
+    }
+
+    /// Whether this RETURNING subquery runs again for each row that the
+    /// statement writes to `target`, and not only for the first row. It does
+    /// when its result can change between the rows.
+    pub(super) fn runs_for_each_returned_row(
+        &self,
+        target: &JoinedTable,
+        resolver: &Resolver,
+    ) -> bool {
+        self.correlated
+            || (!resolver
+                .facts()
+                .writes
+                .subqueries_read_tables_before_statement
+                && self.reads_table(target.namespace, target.table.name()))
     }
 
     /// Returns the loop index where the subquery should be evaluated in this join order.

@@ -92,3 +92,194 @@ expect {
     12|1
     13|2
 }
+
+# RETURNING.
+
+@setup rows
+test insert-returning-subqueries-of-its-table {
+    INSERT INTO t VALUES (4, (SELECT count(*) FROM t)), (5, 5)
+    RETURNING id, a, (SELECT count(*) FROM t), (SELECT p.a FROM t p WHERE p.id = t.id - 1);
+}
+expect {
+    4|3|3|3
+    5|5|3|
+}
+
+@setup rows
+test insert-select-returning-a-count-of-its-table {
+    INSERT INTO t SELECT id + 3, a FROM t RETURNING id, (SELECT count(*) FROM t);
+}
+expect {
+    4|3
+    5|3
+    6|3
+}
+
+@setup rows
+test update-returning-subqueries-of-its-table {
+    UPDATE t SET a = a * 10 RETURNING id, a, (SELECT sum(a) FROM t), (SELECT p.a FROM t p WHERE p.id = t.id), a IN (SELECT a FROM t);
+}
+expect {
+    1|10|6|1|f
+    2|20|6|2|f
+    3|30|6|3|f
+}
+
+@setup rows
+test update-from-returning-a-subquery-of-its-table {
+    CREATE TABLE u (id int, b int);
+    INSERT INTO u VALUES (1, 10), (2, 20);
+    UPDATE t SET a = u.b FROM u WHERE u.id = t.id RETURNING t.id, t.a, (SELECT sum(a) FROM t);
+}
+expect {
+    1|10|6
+    2|20|6
+}
+
+@setup rows
+test delete-returning-subqueries-of-its-table {
+    DELETE FROM t WHERE id > 1 RETURNING id, (SELECT count(*) FROM t), (SELECT p.a FROM t p WHERE p.id = t.id - 1);
+}
+expect {
+    2|3|1
+    3|3|2
+}
+
+# The inner subquery reads a row of the outer one.
+@setup rows
+test delete-returning-a-subquery-in-a-subquery-of-its-table {
+    DELETE FROM t RETURNING id, (SELECT sum((SELECT count(*) + p.a FROM t q WHERE q.id < p.id)) FROM t p WHERE p.id <= t.id);
+}
+expect {
+    1|1
+    2|4
+    3|9
+}
+
+@setup rows
+test delete-returning-a-recursive-query-of-its-table {
+    DELETE FROM t RETURNING id, (WITH RECURSIVE r(n) AS (SELECT min(id) FROM t UNION ALL SELECT n + 1 FROM r WHERE n < (SELECT max(id) FROM t)) SELECT count(*) FROM r);
+}
+expect {
+    1|3
+    2|3
+    3|3
+}
+
+# No row is written, so the subquery that gives two rows does not run.
+@setup rows
+test update-of-no-row-returning-a-subquery-with-many-rows {
+    UPDATE t SET a = 0 WHERE id = 77 RETURNING (SELECT p.a FROM t p);
+}
+expect {
+}
+
+# The key of the row and the key of the subquery have different types.
+test delete-returning-a-lookup-by-a-key-of-another-type {
+    CREATE TABLE t (id bigint PRIMARY KEY, up int, n numeric);
+    INSERT INTO t VALUES (1, 2, 2.0), (2, 3, 1.50), (3, NULL, 3);
+    DELETE FROM t RETURNING id, (SELECT p.id FROM t p WHERE p.id = t.up), (SELECT p.id FROM t p WHERE p.n = t.up);
+}
+expect {
+    1|2|1
+    2|3|3
+    3||
+}
+
+test delete-returning-a-lookup-by-a-key-with-a-collation {
+    CREATE TABLE t (s text COLLATE "C", r text COLLATE "C");
+    INSERT INTO t VALUES ('a', 'B'), ('B', 'a'), ('b', 'A');
+    DELETE FROM t RETURNING s, (SELECT count(*) FROM t p WHERE p.s = t.r), (SELECT count(*) FROM t p WHERE p.s < t.r);
+}
+expect {
+    a|1|0
+    B|1|1
+    b|0|0
+}
+
+# ON DELETE CASCADE and ON UPDATE CASCADE change c, and RETURNING reads c.
+setup parent-and-child {
+    CREATE TABLE p (k int PRIMARY KEY);
+    CREATE TABLE c (pk int REFERENCES p (k) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO c VALUES (1), (2), (2);
+}
+
+@setup parent-and-child
+test delete-returning-a-table-that-a-foreign-key-changes {
+    DELETE FROM p RETURNING k, (SELECT count(*) FROM c), (SELECT count(*) FROM c WHERE c.pk = p.k);
+}
+expect {
+    1|3|1
+    2|3|2
+}
+
+@setup parent-and-child
+test update-returning-a-table-that-a-foreign-key-changes {
+    UPDATE p SET k = k + 10 RETURNING k, (SELECT max(pk) FROM c);
+}
+expect {
+    11|2
+    12|2
+}
+
+# ON CONFLICT DO UPDATE.
+
+@setup rows
+test on-conflict-set-to-a-subquery-of-its-table {
+    INSERT INTO t VALUES (7, 100), (1, 0), (2, 0) ON CONFLICT (id) DO UPDATE SET a = (SELECT sum(a) FROM t) + 10;
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|16
+    2|16
+    3|3
+    7|100
+}
+
+@setup rows
+test on-conflict-set-to-a-row-that-excluded-selects {
+    INSERT INTO t VALUES (1, 2), (2, 1), (3, 1) ON CONFLICT (id) DO UPDATE SET a = (SELECT p.a FROM t p WHERE p.id = excluded.a) * 100;
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|200
+    2|100
+    3|100
+}
+
+@setup rows
+test on-conflict-where-with-a-subquery-of-its-table {
+    INSERT INTO t VALUES (7, 100), (1, 0) ON CONFLICT (id) DO UPDATE SET a = 5 WHERE (SELECT count(*) FROM t) = 3;
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|5
+    2|2
+    3|3
+    7|100
+}
+
+@setup rows
+test on-conflict-returning-subqueries-of-its-table {
+    INSERT INTO t VALUES (7, 100), (1, 50) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING id, a, (SELECT sum(a) FROM t), (SELECT p.a FROM t p WHERE p.id = t.id);
+}
+expect {
+    7|100|6|
+    1|50|6|1
+}
+
+# The first conflict changes k from 1 to 11, and ON UPDATE CASCADE changes c.
+# The SELECT reads c as it was before.
+test on-conflict-changes-the-table-that-the-insert-reads {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE c (id int PRIMARY KEY, pk int REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 1), (2, 2);
+    INSERT INTO c VALUES (1, 1), (2, 1);
+    INSERT INTO p SELECT id, pk + 10 * id FROM c ON CONFLICT (id) DO UPDATE SET k = excluded.k;
+    SELECT id, k FROM p ORDER BY id;
+}
+expect {
+    1|11
+    2|21
+}
