@@ -4638,10 +4638,7 @@ fn op_transaction_inner(
                         }
                     } else if statement_writes_db && in_explicit_txn {
                         if !state.has_stmt_transaction {
-                            state.has_stmt_transaction = true;
-                            state.fk_deferred_violations_when_stmt_started =
-                                connection.deferred_fk_violations();
-                            state.clear_fk_immediate_violations();
+                            state.save_connection_state_for_stmt_rollback(connection);
                         }
                         if let Some(mv_store) = mv_store.as_ref() {
                             // Attached MVCC DB: open an MvStore savepoint.

@@ -2176,6 +2176,13 @@ impl ProgramState {
             }
         }
 
+        self.save_connection_state_for_stmt_rollback(connection);
+        Ok(IOResult::Done(()))
+    }
+
+    /// Marks the statement subtransaction as open, and saves the state of the
+    /// connection that `end_statement` gives back when the statement rolls back.
+    fn save_connection_state_for_stmt_rollback(&mut self, connection: &Connection) {
         self.has_stmt_transaction = true;
 
         // Store the deferred foreign key violations at the start of the statement.
@@ -2185,7 +2192,6 @@ impl ProgramState {
         // Reset immediate foreign key violations for this statement. If any
         // remain when the statement completes, the statement rolls back.
         self.fk_violations.clear();
-        Ok(IOResult::Done(()))
     }
 
     /// End a statement subtransaction.
@@ -2369,11 +2375,6 @@ impl ProgramState {
     /// Sets the statement's immediate FK violation state.
     pub(crate) fn set_fk_immediate_violations(&mut self, violations: StmtFkViolations) {
         self.fk_violations = violations;
-    }
-
-    /// Resets the statement's immediate FK violation state to empty.
-    fn clear_fk_immediate_violations(&mut self) {
-        self.fk_violations.clear();
     }
 
     /// Keeps the RESTRICT violation that `FkRestrict` found in place of the
