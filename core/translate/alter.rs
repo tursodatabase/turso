@@ -343,6 +343,10 @@ fn emit_if_table_has_rows(
 
 /// Validate NOT NULL and CHECK constraints for a new or altered column by
 /// scanning each existing row, computing virtual generated columns as needed.
+/// - `null_is_constraint_error`: a NULL in a NOT NULL column fails with the NOT NULL
+///   constraint error that names the table and the column. Otherwise it fails with SQLite's
+///   plain "NOT NULL constraint failed" of ADD COLUMN.
+#[expect(clippy::too_many_arguments)]
 fn emit_column_constraints_validation(
     program: &mut ProgramBuilder,
     table: &BTreeTable,
@@ -351,6 +355,7 @@ fn emit_column_constraints_validation(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
+    null_is_constraint_error: bool,
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let has_notnull = column.notnull();
@@ -424,7 +429,22 @@ fn emit_column_constraints_validation(
                 )?;
             }
 
-            if has_notnull {
+            if has_notnull && null_is_constraint_error {
+                program.emit_insn(Insn::HaltIfNull {
+                    constraint_info: Some(Box::new(crate::vdbe::insn::ConstraintInfo::not_null(
+                        &table.name.key(),
+                        column.name.as_str(),
+                    ))),
+                    target_reg: result_reg,
+                    err_code: crate::error::SQLITE_CONSTRAINT_NOTNULL,
+                    description: compact_str::format_compact!(
+                        "{}.{}",
+                        table.name.key(),
+                        column.name
+                    ),
+                    on_error: crate::error::ErrorAction::Abort,
+                });
+            } else if has_notnull {
                 let notnull_passed = program.allocate_label();
                 program.emit_insn(Insn::NotNull {
                     reg: result_reg,
@@ -1035,12 +1055,26 @@ pub(super) fn translate_alter_table(
                 }
             }
             if is_stored {
-                emit_halt_if_table_has_rows(
-                    program,
-                    &original_btree,
-                    database_id,
-                    "cannot add a STORED column",
-                )?;
+                if column.value_type().is_some() {
+                    // FIXME(pg-table-rewrite): PostgreSQL computes the stored column for
+                    // each existing row. This rewrite only copies old values. A rewrite
+                    // that computes generated columns would replace this refusal.
+                    emit_if_table_has_rows(program, &original_btree, database_id, |program| {
+                        program.emit_insn(Insn::NotSupported {
+                            message: "ADD COLUMN of a stored generated column on a table \
+                                      that has rows is not supported"
+                                .to_string(),
+                        });
+                        Ok(())
+                    })?;
+                } else {
+                    emit_halt_if_table_has_rows(
+                        program,
+                        &original_btree,
+                        database_id,
+                        "cannot add a STORED column",
+                    )?;
+                }
             }
 
             let mut computes_default_for_existing_rows = false;
@@ -1128,6 +1162,11 @@ pub(super) fn translate_alter_table(
                 )?;
             }
 
+            if computes_default_for_existing_rows {
+                // Report errors as errors of existing rows, as PostgreSQL's "check
+                // constraint ... is violated by some row".
+                program.flags.set_checks_existing_rows(true);
+            }
             emit_column_constraints_validation(
                 program,
                 &btree,
@@ -1136,6 +1175,7 @@ pub(super) fn translate_alter_table(
                 resolver,
                 connection,
                 namespace,
+                computes_default_for_existing_rows,
             )?;
 
             // The dialect adds the column to its stored text, with the schema of each
@@ -1803,6 +1843,7 @@ pub(super) fn translate_alter_table(
                     resolver,
                     connection,
                     namespace,
+                    false,
                 )?;
                 if rewrites_physical_layout {
                     let original_columns = original_btree.columns();
