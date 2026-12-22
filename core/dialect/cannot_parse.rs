@@ -418,10 +418,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }

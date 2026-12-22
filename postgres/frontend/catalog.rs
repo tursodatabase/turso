@@ -804,10 +804,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
-        true
-    }
-
     fn converts_values_before_not_null(&self) -> bool {
         true
     }

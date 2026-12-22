@@ -776,13 +776,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL's float4 and float8 have NaN as a value.
     fn nan_is_a_value(&self) -> bool;
 
-    /// Whether `ALTER TABLE ADD COLUMN` with a non-constant default works on
-    /// a table that has rows.
-    ///
-    /// PostgreSQL rewrites the table and computes the default for each
-    /// existing row. SQLite raises an error unless the table is empty.
-    fn add_column_computes_default_for_existing_rows(&self) -> bool;
-
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL. SQLite names only the columns.
