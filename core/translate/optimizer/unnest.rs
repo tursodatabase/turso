@@ -131,6 +131,7 @@ use smallvec::SmallVec;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::Plan;
 
+use super::constraints::SeekValue;
 use crate::function::AggFunc;
 use crate::schema::Table;
 use crate::sync::Arc;
@@ -403,7 +404,11 @@ fn search_key_is_unique_in_outer_table(
             .iter()
             .enumerate()
             .filter_map(|(position, constraint)| match &constraint.eq {
-                Some((ast::Operator::Equals, expr, _)) => {
+                Some(SeekValue {
+                    operator: ast::Operator::Equals,
+                    expr,
+                    ..
+                }) => {
                     let collation = index
                         .as_ref()
                         .and_then(|index| index.columns.get(position))

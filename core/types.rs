@@ -5,6 +5,7 @@ use either::Either;
 use turso_ext::{AggCtx, ContextDestructor, FinalizeFunction, StepFunction, ValueDestructor};
 
 use crate::alloc::*;
+use crate::dialect::DialectOrdering;
 use crate::error::LimboError;
 use crate::ext::{ExtValue, ExtValueType};
 use crate::index_method::IndexMethodCursor;
@@ -2732,6 +2733,13 @@ pub struct KeyInfo {
     pub nulls_order: Option<crate::ast::NullsOrder>,
 }
 
+impl KeyInfo {
+    /// Whether this compares a key with a searched value of another type.
+    pub(crate) fn is_cross_type(&self) -> bool {
+        matches!(&self.collation, CollationSeq::Dialect(order) if order.is_cross_type())
+    }
+}
+
 #[cfg(not(nightly))]
 pub type IndexKeyInfo = Vec<KeyInfo>;
 #[cfg(nightly)]
@@ -2837,6 +2845,31 @@ impl IndexInfo {
     ) -> Result<Self, TryReserveError> {
         let (key_info, has_rowid, num_cols, is_unique) = Self::parts_of_index(index);
         Self::new_in(key_info, has_rowid, num_cols, is_unique, alloc)
+    }
+
+    /// The key info for a search of `index` with a key of `orders.len()` values. `orders` has the
+    /// order of each value whose type is not the type of its column, and None for the others.
+    pub(crate) fn for_search(
+        index: &Index,
+        orders: std::vec::Vec<Option<DialectOrdering>>,
+    ) -> Result<Self, TryReserveError> {
+        let (key_info, has_rowid, _, is_unique) = Self::parts_of_index(index);
+        let num_cols = orders.len();
+        let key_info = key_info
+            .zip(orders.into_iter().chain(std::iter::repeat_with(|| None)))
+            .map(|(column, order)| match order {
+                Some(order) => KeyInfo {
+                    collation: CollationSeq::Dialect(Arc::new(order)),
+                    ..column
+                },
+                None => column,
+            });
+        Self::new(key_info, has_rowid, num_cols, is_unique)
+    }
+
+    /// Whether a value of a search with this key info has another type than its column.
+    pub(crate) fn is_cross_type(&self) -> bool {
+        self.key_info.iter().any(KeyInfo::is_cross_type)
     }
 
     /// Whether this IndexInfo is equal to the one that
@@ -2983,13 +3016,15 @@ fn cmp_with_sort(cmp: Ordering, a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Or
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RecordCompare {
+pub(crate) enum RecordCompare<'a> {
     /// Optimization: the first rhs value is this integer.
     Int {
         rhs_first_value: i64,
     },
     String,
     Generic,
+    /// The comparison of [SeekKey::Search]. It uses this key info, not the one of the index.
+    Search(&'a IndexInfo),
 }
 
 pub(crate) fn compare_record<V, I>(
@@ -3006,7 +3041,7 @@ where
     comparer.compare_payload(left_payload, right_values, index_info, tie_breaker)
 }
 
-impl RecordCompare {
+impl RecordCompare<'_> {
     /// The comparison on the serialized bytes of a record. The seek loops
     /// compare the cells of a page where they lie, without a copy into the
     /// cursor's record buffer.
@@ -3034,6 +3069,9 @@ impl RecordCompare {
             RecordCompare::Generic => {
                 compare_payload_generic(left_payload, right_values, index_info, 0, tie_breaker)
             }
+            RecordCompare::Search(order) => {
+                compare_payload_generic(left_payload, right_values, order, 0, tie_breaker)
+            }
         }
     }
 }
@@ -3041,7 +3079,7 @@ impl RecordCompare {
 pub(crate) fn find_compare<V, I>(
     mut right_values: Peekable<I>,
     index_info: &IndexInfo,
-) -> RecordCompare
+) -> RecordCompare<'static>
 where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V>,
@@ -4250,13 +4288,20 @@ impl SeekOp {
 pub enum SeekKey<'a> {
     TableRowId(i64),
     IndexKey(ImmutableRecordRef<'a>),
+    /// The values of a search, where a value can have another type than its column.
+    /// Example: a `date` in a search of an index on a `timestamp` column.
+    Search {
+        values: ImmutableRecordRef<'a>,
+        /// See [IndexInfo::for_search].
+        order: &'a Arc<IndexInfo>,
+    },
 }
 
 impl<'a> SeekKey<'a> {
     pub fn index_record(&self) -> Option<&ImmutableRecordRef<'a>> {
         match self {
             Self::TableRowId(_) => None,
-            Self::IndexKey(record) => Some(record),
+            Self::IndexKey(record) | Self::Search { values: record, .. } => Some(record),
         }
     }
 }

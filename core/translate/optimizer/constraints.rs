@@ -75,7 +75,7 @@ pub struct Constraint {
     /// When set, `get_constraining_expr` uses this instead of looking up in where_clause.
     /// This is needed because multi-index branches come from sub-expressions of an OR/AND,
     /// not directly from a top-level WHERE term. Boxed for the same reason as `expr`.
-    pub(super) constraining_expr: Option<Box<(ast::Operator, ast::Expr, Affinity)>>,
+    pub(super) constraining_expr: Option<Box<SeekValue>>,
     /// A bitmask representing the set of tables that appear on the *constraining* side
     /// of the comparison expression. For example, in SELECT * FROM t1,t2,t3 WHERE t1.x = t2.x + t3.x,
     /// the lhs_mask contains t2 and t3. Thus, this constraint can only be used if t2 and t3
@@ -127,6 +127,9 @@ pub struct Constraint {
     /// The typer chose the operator of the term, so `collation` is the order
     /// of the column's type. See [KeyUse::typed].
     typed: bool,
+    /// How a search compares the column with the constraining expression, when that has another
+    /// type. Boxed, because few constraints have it.
+    pub(super) cross_type: Option<Box<ast::CrossTypeOrder>>,
     /// Whether the constraining expression calls a volatile function, such as
     /// `random()`. A term the loop evaluates for each row then compares the
     /// column with a different value in each row.
@@ -177,7 +180,7 @@ impl Constraint {
         where_clause: &[WhereTerm],
         referenced_tables: Option<&TableReferences>,
         resolver: Option<&Resolver>,
-    ) -> (ast::Operator, ast::Expr, Affinity) {
+    ) -> SeekValue {
         // For multi-index branches, use the pre-computed constraining expression
         if let Some(constraining) = &self.constraining_expr {
             return constraining.as_ref().clone();
@@ -209,13 +212,15 @@ impl Constraint {
         if affinity.expr_needs_no_affinity_change(constraining) {
             affinity = Affinity::Blob;
         }
-        (
-            self.operator
+        SeekValue {
+            operator: self
+                .operator
                 .as_ast_operator()
                 .expect("a constraint of a comparison of two values has an operator"),
-            constraining.clone(),
+            expr: constraining.clone(),
             affinity,
-        )
+            cross_type: self.cross_type.as_deref().copied(),
+        }
     }
 
     pub(super) fn get_constraining_expr_ref<'a>(
@@ -261,6 +266,10 @@ impl Constraint {
             && self.table_col_pos.is_some()
             && self.lhs_mask.is_empty()
             && !self.constraining_expr_is_volatile
+            // FIXME(pg-opfamily): SLOW. `a = 1 AND date_col IN ('2000-01-01'::timestamp, ..)`
+            // searches an index on (a, date_col) only for a. The loop over the values of a key
+            // with several columns assumes that they have the order of the column.
+            && self.cross_type.is_none()
             && in_list_operands(&where_clause[self.where_clause_pos.0].expr).is_some()
     }
 
@@ -1079,6 +1088,7 @@ pub(super) fn table_constraints_from_where_clause(
                     null_matching: key_use.null_matching,
                     collation: key_use.collation,
                     typed: key_use.typed,
+                    cross_type: key_use.cross_type.map(Box::new),
                     constraining_expr_is_volatile: is_volatile(constraining)?,
                 });
             }
@@ -1156,6 +1166,7 @@ pub(super) fn table_constraints_from_where_clause(
                         null_matching: false,
                         collation: key_use.collation,
                         typed: key_use.typed,
+                        cross_type: key_use.cross_type.map(Box::new),
                         constraining_expr_is_volatile: rhs_is_volatile,
                     });
                 }
@@ -1257,6 +1268,7 @@ pub(super) fn table_constraints_from_where_clause(
                         // The typer does not choose the operator of
                         // `x IN (SELECT y ...)`.
                         typed: false,
+                        cross_type: None,
                         constraining_expr_is_volatile: false,
                     });
                 }
@@ -1493,14 +1505,24 @@ pub struct RangeConstraintRef {
     pub(super) upper_bound: Option<usize>,
 }
 
+/// A value that a search compares with one column of the index.
+#[derive(Debug, Clone)]
+pub(in crate::translate) struct SeekValue {
+    pub(in crate::translate) operator: ast::Operator,
+    pub(in crate::translate) expr: ast::Expr,
+    pub(in crate::translate) affinity: Affinity,
+    /// See [Constraint::cross_type].
+    pub(in crate::translate) cross_type: Option<ast::CrossTypeOrder>,
+}
+
 #[derive(Debug, Clone)]
 /// Represent seek range which can be used in query planning to emit range scan over table or index
 pub struct SeekRangeConstraint {
     pub sort_order: SortOrder,
     pub nulls_order: ast::NullsOrder,
-    pub(in crate::translate) eq: Option<(ast::Operator, ast::Expr, Affinity)>,
-    pub(in crate::translate) lower_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
-    pub(in crate::translate) upper_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
+    pub(in crate::translate) eq: Option<SeekValue>,
+    pub(in crate::translate) lower_bound: Option<SeekValue>,
+    pub(in crate::translate) upper_bound: Option<SeekValue>,
     /// For `x IN (...)`: the values of the IN. The search reads them in a loop
     /// and seeks once for each value. Then `eq` holds `x = x`, and the key
     /// gets the IN value, not the expression in `eq`.
@@ -1508,11 +1530,7 @@ pub struct SeekRangeConstraint {
 }
 
 impl SeekRangeConstraint {
-    fn new_eq(
-        sort_order: SortOrder,
-        nulls_order: ast::NullsOrder,
-        eq: (ast::Operator, ast::Expr, Affinity),
-    ) -> Self {
+    fn new_eq(sort_order: SortOrder, nulls_order: ast::NullsOrder, eq: SeekValue) -> Self {
         Self {
             sort_order,
             nulls_order,
@@ -1525,8 +1543,8 @@ impl SeekRangeConstraint {
     fn new_range(
         sort_order: SortOrder,
         nulls_order: ast::NullsOrder,
-        lower_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
-        upper_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
+        lower_bound: Option<SeekValue>,
+        upper_bound: Option<SeekValue>,
     ) -> Self {
         turso_assert!(lower_bound.is_some() || upper_bound.is_some());
         Self {
@@ -1571,11 +1589,17 @@ impl RangeConstraintRef {
                 in_values: Some(InSeekSource::LiteralList {
                     values: rhs.into_iter().cloned().collect(),
                     affinity,
+                    cross_type: None,
                 }),
                 ..SeekRangeConstraint::new_eq(
                     self.sort_order,
                     self.nulls_order,
-                    (ast::Operator::Equals, lhs.clone(), affinity),
+                    SeekValue {
+                        operator: ast::Operator::Equals,
+                        expr: lhs.clone(),
+                        affinity,
+                        cross_type: None,
+                    },
                 )
             };
         }
@@ -2344,7 +2368,8 @@ pub(super) fn convert_to_vtab_constraint(
         .filter_map(|(i, constraint)| {
             // SQLite does not show an outer-join-incompatible term to xBestIndex.
             // The `usable` field in ConstraintInfo only reports input readiness.
-            if !constraint.outer_join_compatible {
+            // A virtual table compares values of one type only.
+            if !constraint.outer_join_compatible || constraint.cross_type.is_some() {
                 return None;
             }
             let table_col_pos = constraint.table_col_pos?;
@@ -2515,6 +2540,7 @@ impl AccessMethodSearch<'_, '_> {
                     affinity,
                     null_matching,
                     typed,
+                    cross_type,
                 },
             table_col_pos,
             constraining_expr,
@@ -2554,9 +2580,14 @@ impl AccessMethodSearch<'_, '_> {
         }
 
         // Store the pre-computed constraining expression for multi-index branches
-        let stored_constraining_expr = operator
-            .as_ast_operator()
-            .map(|ast_op| Box::new((ast_op, constraining_expr.clone(), affinity)));
+        let stored_constraining_expr = operator.as_ast_operator().map(|operator| {
+            Box::new(SeekValue {
+                operator,
+                expr: constraining_expr.clone(),
+                affinity,
+                cross_type,
+            })
+        });
 
         let constraint = Constraint {
             where_clause_pos: (where_term_idx, side),
@@ -2573,6 +2604,7 @@ impl AccessMethodSearch<'_, '_> {
             null_matching,
             collation,
             typed,
+            cross_type: cross_type.map(Box::new),
             constraining_expr_is_volatile: is_volatile,
         };
 

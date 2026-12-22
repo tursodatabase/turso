@@ -772,6 +772,7 @@ fn emit_group_aggregate_rows(
                         target_pc: empty_label,
                         eq_only: false,
                         null_matching_mask: Default::default(),
+                        search_order: None,
                     });
                     // Positioned before the group: no values.
                     program.emit_insn(Insn::IdxLT {
@@ -779,6 +780,7 @@ fn emit_group_aggregate_rows(
                         start_reg: value_key_start,
                         num_regs: k,
                         target_pc: empty_label,
+                        search_order: None,
                     });
                     program.emit_insn(Insn::Column {
                         cursor_id: multiset.index_cursor_id(),

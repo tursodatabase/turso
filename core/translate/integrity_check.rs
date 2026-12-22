@@ -558,6 +558,7 @@ fn translate_integrity_check_for_schema(
                         start_reg: key_start_reg,
                         num_regs: bound_index.columns.len(),
                         target_pc: unique_ok,
+                        search_order: None,
                     });
                     program.emit_string8(
                         format!(

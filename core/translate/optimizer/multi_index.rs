@@ -292,6 +292,7 @@ fn in_seek_source_from_expr(
         } => Some(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity: chosen.affinity,
+            cross_type: chosen.cross_type,
         }),
         ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::In { cursor_id, .. },
@@ -300,6 +301,7 @@ fn in_seek_source_from_expr(
             not_in: _not_in,
         } => Some(InSeekSource::Subquery {
             cursor_id: *cursor_id,
+            cross_type: chosen.cross_type,
         }),
         _ => None,
     }

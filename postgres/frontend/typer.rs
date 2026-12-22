@@ -207,24 +207,38 @@ impl DialectTyper for PgTyper {
         if order.collation != ast::CollationId::NONE && order.collation != input_collation {
             return Ok(None);
         }
-        // FIXME(pg-opfamily): SLOW. This refuses the index for `timestamp = date`, `timestamp >
-        // timestamptz` and `float8 = float4`, so the query reads every row. PostgreSQL uses the
-        // index. Return the comparison function of the two types (`family_compare`) and let the
-        // index search call it. See https://github.com/tursodatabase/turso/issues/14119
-        if member.key != member.probe
-            && !(order.native_order
+        let engine_compares = member.key == member.probe
+            || (order.native_order
                 && self.engine_order_across(
                     member.family,
                     member.key,
                     member.probe,
                     order.collation,
-                ))
-        {
-            return Ok(None);
-        }
+                ));
+        let cross_type = if engine_compares {
+            None
+        } else {
+            let function = self
+                .typer
+                .family_compare(member.family, member.key, member.probe)
+                .filter(|function| cross_type_comparison_cannot_fail(*function));
+            let Some(function) = function else {
+                return Ok(None);
+            };
+            Some(ast::CrossTypeOrder {
+                function,
+                key,
+                value: ast::ValueType {
+                    ty: ast::DialectType::plain(member.probe),
+                    collation: input_collation,
+                },
+                collation: input_collation,
+            })
+        };
         Ok(Some(KeySearch {
             strategy: member.strategy,
             order,
+            cross_type,
         }))
     }
 
@@ -353,6 +367,14 @@ impl DialectTyper for PgTyper {
 
     fn compare_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectCompareFunc>> {
         crate::runtime::comparison_code(self, function)
+    }
+
+    fn search_func(
+        &self,
+        function: ast::FunctionId,
+        connection: &Arc<turso_core::Connection>,
+    ) -> Result<Arc<dyn DialectCompareFunc>> {
+        crate::runtime::search_code(self, function, connection)
     }
 
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
@@ -504,8 +526,7 @@ fn engine_orders_as(compare: ast::FunctionId, collation: ast::CollationId) -> Re
 /// As [engine_orders_as], for a cross-type `compare`: integers against integers, and name
 /// against text under C. Each function listed here has a test in [tests].
 // FIXME(pg-catalog): hand-codes the same fact as [engine_orders_as], for a pair of types.
-// FIXME(pg-opfamily): a pair that is not in this list gets no index search, only because core
-// cannot call its function. See https://github.com/tursodatabase/turso/issues/14119
+// A search calls the function of a pair that is not in this list.
 fn engine_orders_across(compare: ast::FunctionId, collation: ast::CollationId) -> bool {
     use comparison_functions::*;
     match compare.0 {
@@ -577,8 +598,26 @@ pub(crate) fn comparison_cannot_fail(
             )
         })()
         .unwrap_or(false),
-        _ => false,
+        _ => cross_type_comparison_cannot_fail(compare),
     }
+}
+
+/// Whether the port of the cross-type `compare` never fails. They compare a value outside the
+/// range of the other type as a value above or below all others.
+// FIXME(pg-catalog): hand-codes the same fact as [comparison_cannot_fail].
+pub(crate) fn cross_type_comparison_cannot_fail(compare: ast::FunctionId) -> bool {
+    use comparison_functions::*;
+    matches!(
+        compare.0,
+        BTFLOAT48CMP
+            | BTFLOAT84CMP
+            | DATE_CMP_TIMESTAMP
+            | DATE_CMP_TIMESTAMPTZ
+            | TIMESTAMP_CMP_DATE
+            | TIMESTAMP_CMP_TIMESTAMPTZ
+            | TIMESTAMPTZ_CMP_DATE
+            | TIMESTAMPTZ_CMP_TIMESTAMP
+    )
 }
 
 /// The pg_proc oids of the btree comparison functions that the functions above know.
@@ -615,6 +654,14 @@ mod comparison_functions {
     pub(super) const BTINT42CMP: Oid = 2191;
     pub(super) const BTINT28CMP: Oid = 2192;
     pub(super) const BTINT82CMP: Oid = 2193;
+    pub(super) const BTFLOAT48CMP: Oid = 2194;
+    pub(super) const BTFLOAT84CMP: Oid = 2195;
+    pub(super) const DATE_CMP_TIMESTAMP: Oid = 2344;
+    pub(super) const DATE_CMP_TIMESTAMPTZ: Oid = 2357;
+    pub(super) const TIMESTAMP_CMP_DATE: Oid = 2370;
+    pub(super) const TIMESTAMPTZ_CMP_DATE: Oid = 2383;
+    pub(super) const TIMESTAMP_CMP_TIMESTAMPTZ: Oid = 2526;
+    pub(super) const TIMESTAMPTZ_CMP_TIMESTAMP: Oid = 2533;
     pub(super) const BTARRAYCMP: Oid = 382;
     pub(super) const JSONB_CMP: Oid = 4044;
 }
@@ -1153,6 +1200,33 @@ mod tests {
             let collation = ast::CollationId(collation);
             assert!(!engine_orders_as(ast::FunctionId(BTTEXTCMP), collation).unwrap());
         }
+    }
+
+    /// An index search with a value of another type runs the function of the pair, or core compares
+    /// the stored values. A btree pair for which neither is possible reads the whole index.
+    #[test]
+    fn each_btree_comparison_of_two_types_serves_an_index_search() {
+        /// The btree access method.
+        const BTREE: Oid = 403;
+        let c_collation = ast::CollationId(950);
+        let mut pairs = 0;
+        for row in &turso_pg_catalog::PG_AMPROC {
+            let is_btree = turso_pg_catalog::PG_OPFAMILY
+                .iter()
+                .any(|family| family.oid == row.amprocfamily && family.opfmethod == BTREE);
+            if !is_btree || row.amprocnum != 1 || row.amproclefttype == row.amprocrighttype {
+                continue;
+            }
+            let compare = ast::FunctionId(row.amproc);
+            assert!(
+                engine_orders_across(compare, c_collation)
+                    || cross_type_comparison_cannot_fail(compare),
+                "function {}",
+                row.amproc
+            );
+            pairs += 1;
+        }
+        assert_eq!(pairs, 16);
     }
 
     /// int2, int4 and int8 compare with int8 in integer_ops. oid, date, time, timestamp and bool

@@ -1,6 +1,7 @@
 use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::BitSet;
+use crate::types::IndexInfo;
 use crate::vdbe::{
     builder::CursorType,
     insn::{
@@ -1169,6 +1170,7 @@ fn insn_to_row(
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
             }
             | Insn::SeekGE {
                 is_index: _,
@@ -1176,6 +1178,7 @@ fn insn_to_row(
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
                 ..
             }
             | Insn::SeekLE {
@@ -1184,6 +1187,7 @@ fn insn_to_row(
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
                 ..
             }
             | Insn::SeekLT {
@@ -1192,6 +1196,7 @@ fn insn_to_row(
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
             } => (
                 match insn {
                     Insn::SeekGT { .. } => "SeekGT",
@@ -1203,7 +1208,7 @@ fn insn_to_row(
                 *cursor_id as i64,
                 target_pc.as_debug_int() as i64,
                 *start_reg as i64,
-                Value::build_text(""),
+                Value::build_text(cross_type_functions(search_order.as_deref())),
                 0,
                 format!("key=[{}..{}]", start_reg, start_reg + num_regs - 1),
             ),
@@ -1236,24 +1241,28 @@ fn insn_to_row(
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
             }
             | Insn::IdxGE {
                 cursor_id,
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
             }
             | Insn::IdxLE {
                 cursor_id,
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
             }
             | Insn::IdxLT {
                 cursor_id,
                 start_reg,
                 num_regs,
                 target_pc,
+                search_order,
             } => (
                 match insn {
                     Insn::IdxGT { .. } => "IdxGT",
@@ -1265,7 +1274,7 @@ fn insn_to_row(
                 *cursor_id as i64,
                 target_pc.as_debug_int() as i64,
                 *start_reg as i64,
-                Value::build_text(""),
+                Value::build_text(cross_type_functions(search_order.as_deref())),
                 0,
                 format!("key=[{}..{}]", start_reg, start_reg + num_regs - 1),
             ),
@@ -2923,6 +2932,17 @@ pub(super) fn insn_to_str(
         p5,
         manual_comment.map_or(comment.to_string(), |mc| format!("{comment}; {mc}"))
     )
+}
+
+/// The comparison functions that a search calls for the values that have another type than their
+/// column. Empty when it calls none.
+fn cross_type_functions(search_order: Option<&IndexInfo>) -> String {
+    let functions = search_order
+        .into_iter()
+        .flat_map(|order| order.key_info.iter())
+        .filter(|key| key.is_cross_type())
+        .map(|key| key.collation.name());
+    functions.collect::<Vec<_>>().join(", ")
 }
 
 /// The operand that names `counter` in `FkCounter` and `FkIfZero`. The

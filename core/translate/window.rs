@@ -2512,6 +2512,7 @@ fn emit_window_full_scan(
         target_pc: label_break,
         eq_only: false,
         null_matching_mask: Default::default(),
+        search_order: None,
     });
     program.preassign_label_to_next_insn(label_loop);
     program.emit_insn(Insn::RowId {
@@ -3523,6 +3524,7 @@ fn emit_function_inverse(
                 target_pc: label_skip,
                 eq_only: false,
                 null_matching_mask: Default::default(),
+                search_order: None,
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: state.cursor,

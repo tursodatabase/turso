@@ -5,7 +5,7 @@
 //! runs the port of `lower`. One executor runs every aggregate, as nodeAgg.c does.
 
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::functions::arrayfuncs::{
     accum_array_result_any, array_get_element, array_get_slice, construct_empty_array,
@@ -467,9 +467,8 @@ pub(crate) fn comparison_code(
         row.prorettype, INT4OID,
         "a btree comparison function returns int4"
     );
-    // FIXME(pg-typer-hooks): a key comparison gets no session, so it fails with 0A000 for a
-    // stable function such as timestamp_cmp_timestamptz, which reads TimeZone. A
-    // `DialectCompareFunc` that gets the session replaces this refusal.
+    // Stored keys need an order that no session setting changes. Only a search can call a stable
+    // function ([search_code]).
     if row.provolatile != 'i' {
         return Err(unsupported(format!(
             "a comparison of keys with the function {}, which reads the session, is not supported",
@@ -490,6 +489,70 @@ pub(crate) fn comparison_code(
         port,
         session: ImmutableSession { row, lookups },
     }))
+}
+
+/// [turso_core::dialect::DialectTyper::search_func]: as [comparison_code], and also the port of a
+/// stable function, which reads the settings of `connection` at each call.
+pub(crate) fn search_code(
+    typer: &PgTyper,
+    function: ast::FunctionId,
+    connection: &Arc<Connection>,
+) -> Result<Arc<dyn DialectCompareFunc>> {
+    let row = PgProc::by_oid(function.0).unwrap_or_else(|| {
+        panic!(
+            "a search names the comparison function {}, which has no row",
+            function.0
+        )
+    });
+    if row.provolatile == 'i' {
+        return comparison_code(typer, function);
+    }
+    let port =
+        crate::functions::implementation(row.oid).ok_or_else(|| not_supported_function(row))?;
+    Ok(Arc::new(SessionComparison {
+        row,
+        port,
+        connection: Arc::downgrade(connection),
+    }))
+}
+
+/// A stable btree comparison function with a port, such as `timestamp_cmp_timestamptz`.
+struct SessionComparison {
+    row: &'static PgProc,
+    port: PgFunction,
+    /// Weak, so that a program that the connection keeps does not keep the connection.
+    connection: Weak<Connection>,
+}
+
+impl std::fmt::Debug for SessionComparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionComparison")
+            .field("function", &self.row.proname)
+            .finish()
+    }
+}
+
+impl DialectCompareFunc for SessionComparison {
+    fn compare(
+        &self,
+        site: &CallSite,
+        lhs: ValueRef<'_>,
+        rhs: ValueRef<'_>,
+    ) -> Result<std::cmp::Ordering> {
+        let connection = self
+            .connection
+            .upgrade()
+            .expect("a statement that runs has a connection");
+        let session = ConnectionSession::of(&connection)?;
+        let args = [Value::try_from(lhs)?, Value::try_from(rhs)?];
+        let site = site_of(site);
+        let result = (self.port)(&Call::new(&site, &session, &args))?;
+        Ok(datum::get_int32(&result).cmp(&0))
+    }
+
+    fn infallible(&self, _site: &CallSite) -> bool {
+        crate::typer::cross_type_comparison_cannot_fail(ast::FunctionId(self.row.oid))
+    }
 }
 
 /// An immutable btree comparison function with a port.

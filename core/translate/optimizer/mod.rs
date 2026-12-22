@@ -37,7 +37,8 @@ use crate::{
         optimizer::{
             access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
             constraints::{
-                ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, TableConstraints,
+                ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, SeekValue,
+                TableConstraints,
             },
             cost::RowCountEstimate,
             multi_index::{MultiIndexBranchAccessParams, MultiIndexBranchParams},
@@ -3504,9 +3505,14 @@ fn operation_for_unmatched_right_rows(
         AccessMethodParams::InSeek {
             index,
             affinity,
+            cross_type,
             where_term_idx,
         } => {
-            let source = in_seek_source(&original_where_clause[where_term_idx].expr, affinity)?;
+            let source = in_seek_source(
+                &original_where_clause[where_term_idx].expr,
+                affinity,
+                cross_type,
+            )?;
             where_clause_for_unmatched_rows[where_term_idx].consumed = true;
             Ok(Operation::Search(Search::InSeek { index, source }))
         }
@@ -3956,9 +3962,11 @@ fn apply_table_access_plan(
             AccessMethodParams::InSeek {
                 index,
                 affinity,
+                cross_type,
                 where_term_idx,
             } => {
-                let source = in_seek_source(&where_clause[*where_term_idx].expr, *affinity)?;
+                let source =
+                    in_seek_source(&where_clause[*where_term_idx].expr, *affinity, *cross_type)?;
                 let is_outer_join = table_references.joined_tables()[table_idx]
                     .join_info
                     .as_ref()
@@ -4170,7 +4178,7 @@ fn btree_search_operation(
         return Ok(Operation::Search(Search::RowidEq {
             cmp_expr: constraints[eq.constraint_pos]
                 .get_constraining_expr(where_clause, Some(table_references), Some(resolver))
-                .1,
+                .expr,
         }));
     }
     Ok(Operation::Search(Search::Seek {
@@ -4186,11 +4194,16 @@ fn btree_search_operation(
     }))
 }
 
-fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
+fn in_seek_source(
+    in_expr: &Expr,
+    affinity: Affinity,
+    cross_type: Option<ast::CrossTypeOrder>,
+) -> Result<InSeekSource> {
     if let Some((_, values)) = crate::translate::expr::in_list_operands(in_expr) {
         return Ok(InSeekSource::LiteralList {
             values: values.into_iter().cloned().collect(),
             affinity,
+            cross_type,
         });
     }
     match in_expr {
@@ -4201,6 +4214,7 @@ fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
             not_in: _not_in,
         } => Ok(InSeekSource::Subquery {
             cursor_id: *cursor_id,
+            cross_type,
         }),
         _ => Err(LimboError::InternalError(
             "InSeek where term is not an InList or SubqueryResult expression".into(),
@@ -4262,8 +4276,8 @@ fn build_vtab_scan_op(
         {
             where_term.consumed = true;
         }
-        let (_, expr, _) = constraint.get_constraining_expr(where_clause, referenced_tables, None);
-        constraints[zero_based_argv_index] = Some(expr);
+        let value = constraint.get_constraining_expr(where_clause, referenced_tables, None);
+        constraints[zero_based_argv_index] = Some(value.expr);
         arg_count += 1;
     }
 
@@ -5134,11 +5148,13 @@ fn equality_seek_def(prefix: Vec<SeekRangeConstraint>, iter_dir: IterationDirect
             last_component: SeekKeyComponent::None,
             op: start_op,
             affinity: Affinity::Blob,
+            cross_type: None,
         },
         end: SeekKey {
             last_component: SeekKeyComponent::None,
             op: end_op,
             affinity: Affinity::Blob,
+            cross_type: None,
         },
     }
 }
@@ -5165,25 +5181,30 @@ fn equality_seek_def(prefix: Vec<SeekRangeConstraint>, iter_dir: IterationDirect
 /// where a forwards scan starts, and GT finds the first key that is less than
 /// the bound value.
 fn range_seek_key(
-    bound: Option<(ast::Operator, ast::Expr, Affinity)>,
+    bound: Option<SeekValue>,
     is_lower_bound: bool,
     iter_dir: IterationDirection,
     is_start: bool,
 ) -> Result<SeekKey> {
-    let (last_component, includes_bound_value, affinity) = match bound {
-        Some((op, expr, affinity)) => {
-            let includes_bound_value = match (op, is_lower_bound) {
+    let (last_component, includes_bound_value, affinity, cross_type) = match bound {
+        Some(value) => {
+            let includes_bound_value = match (value.operator, is_lower_bound) {
                 (ast::Operator::Greater, true) | (ast::Operator::Less, false) => false,
                 (ast::Operator::GreaterEquals, true) | (ast::Operator::LessEquals, false) => true,
                 (op, _) => {
                     crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op)
                 }
             };
-            (SeekKeyComponent::Expr(expr), includes_bound_value, affinity)
+            (
+                SeekKeyComponent::Expr(value.expr),
+                includes_bound_value,
+                value.affinity,
+                value.cross_type,
+            )
         }
         // Without a bound, the key is the prefix, and the range has every key
         // that starts with it.
-        None => (SeekKeyComponent::None, true, Affinity::Blob),
+        None => (SeekKeyComponent::None, true, Affinity::Blob, None),
     };
     // The seek finds the first key in the range: a key equal to the start key
     // only if the range includes the bound value. The scan ends at the first
@@ -5200,6 +5221,7 @@ fn range_seek_key(
         last_component,
         op,
         affinity,
+        cross_type,
     })
 }
 

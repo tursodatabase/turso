@@ -2015,7 +2015,10 @@ impl BTreeCursor {
         let ret = return_if_io!(match &key {
             SeekKey::TableRowId(rowid) => self.tablebtree_seek(*rowid, op),
             SeekKey::IndexKey(index_key) => {
-                self.indexbtree_seek(index_key, op)
+                self.indexbtree_seek(index_key, None, op)
+            }
+            SeekKey::Search { values, order } => {
+                self.indexbtree_seek(values, Some(order), op)
             }
         });
         self.valid_state = CursorValidState::Valid;
@@ -2330,16 +2333,20 @@ impl BTreeCursor {
     fn indexbtree_move_to(
         &mut self,
         index_key: &ImmutableRecordRef<'_>,
+        order: Option<&IndexInfo>,
         cmp: SeekOp,
     ) -> IOResultOr<()> {
         let mut key_values = InlineValues::new();
         index_key.get_values_inline(&mut key_values)?;
-        let record_comparer = {
-            let index_info = self
-                .index_info
-                .as_ref()
-                .expect("indexbtree_move_to: index_info required");
-            find_compare(key_values.iter().peekable(), index_info)
+        let record_comparer = match order {
+            Some(order) => RecordCompare::Search(order),
+            None => {
+                let index_info = self
+                    .index_info
+                    .as_ref()
+                    .expect("indexbtree_move_to: index_info required");
+                find_compare(key_values.iter().peekable(), index_info)
+            }
         };
         self.indexbtree_move_to_internal(cmp, record_comparer, &key_values)
     }
@@ -2381,7 +2388,7 @@ impl BTreeCursor {
     fn indexbtree_move_to_internal(
         &mut self,
         cmp: SeekOp,
-        record_comparer: RecordCompare,
+        record_comparer: RecordCompare<'_>,
         key_values: &[ValueRef<'_>],
     ) -> IOResultOr<()> {
         tracing::debug!("Using record comparison strategy: {:?}", record_comparer);
@@ -2469,7 +2476,7 @@ impl BTreeCursor {
         cmp: SeekOp,
         old_top_idx: usize,
         cell_count: usize,
-        record_comparer: RecordCompare,
+        record_comparer: RecordCompare<'_>,
         key_values: &[ValueRef<'_>],
         tie_breaker: Ordering,
         state: &mut InteriorPageBinarySearchState,
@@ -2911,16 +2918,20 @@ impl BTreeCursor {
     fn indexbtree_seek(
         &mut self,
         key: &ImmutableRecordRef<'_>,
+        order: Option<&IndexInfo>,
         seek_op: SeekOp,
     ) -> IOResultOr<SeekResult> {
         let mut key_values = InlineValues::new();
         key.get_values_inline(&mut key_values)?;
-        let record_comparer = {
-            let index_info = self
-                .index_info
-                .as_ref()
-                .expect("indexbtree_seek: index_info required");
-            find_compare(key_values.iter().peekable(), index_info)
+        let record_comparer = match order {
+            Some(order) => RecordCompare::Search(order),
+            None => {
+                let index_info = self
+                    .index_info
+                    .as_ref()
+                    .expect("indexbtree_seek: index_info required");
+                find_compare(key_values.iter().peekable(), index_info)
+            }
         };
 
         tracing::debug!(
@@ -2960,7 +2971,7 @@ impl BTreeCursor {
     fn indexbtree_seek_internal(
         &mut self,
         seek_op: SeekOp,
-        record_comparer: RecordCompare,
+        record_comparer: RecordCompare<'_>,
         key_values: &[ValueRef<'_>],
     ) -> IOResultOr<SeekResult> {
         if matches!(
@@ -3044,7 +3055,7 @@ impl BTreeCursor {
         seek_op: SeekOp,
         old_top_idx: usize,
         key_values: &[ValueRef<'_>],
-        record_comparer: RecordCompare,
+        record_comparer: RecordCompare<'_>,
         state: &mut LeafPageBinarySearchState,
     ) -> IOResultOr<SeekResult> {
         if matches!(seek_op, SeekOp::GE { eq_only: true }) {
@@ -3071,7 +3082,7 @@ impl BTreeCursor {
         seek_op: SeekOp,
         old_top_idx: usize,
         key_values: &[ValueRef<'_>],
-        record_comparer: RecordCompare,
+        record_comparer: RecordCompare<'_>,
         state: &mut LeafPageBinarySearchState,
     ) -> IOResultOr<SeekResult> {
         let seek_op = if EXACT_FORWARD {
@@ -3183,7 +3194,7 @@ impl BTreeCursor {
             payload: &[u8],
             key_values: &[ValueRef],
             seek_op: SeekOp,
-            record_comparer: &RecordCompare,
+            record_comparer: &RecordCompare<'_>,
             index_info: &IndexInfo,
         ) -> Result<(Ordering, bool)> {
             let tie_breaker = get_tie_breaker_from_seek_op(seek_op);
@@ -3253,7 +3264,12 @@ impl BTreeCursor {
                 MoveToState::MoveToPage => {
                     let ret = match &key {
                         SeekKey::TableRowId(rowid_key) => self.tablebtree_move_to(*rowid_key, cmp),
-                        SeekKey::IndexKey(index_key) => self.indexbtree_move_to(index_key, cmp),
+                        SeekKey::IndexKey(index_key) => {
+                            self.indexbtree_move_to(index_key, None, cmp)
+                        }
+                        SeekKey::Search { values, order } => {
+                            self.indexbtree_move_to(values, Some(order), cmp)
+                        }
                     };
                     return_if_io!(ret);
                     self.move_to_state = MoveToState::Start;

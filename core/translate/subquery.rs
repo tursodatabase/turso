@@ -847,7 +847,7 @@ fn typed_in_subquery_collation(
     let search = |key: ast::ValueType, key_side: BinaryExprSide| -> Result<Option<KeyOrder>> {
         Ok(typer
             .key_search(test.operator, test.input_collation, key, key_side)?
-            .filter(|search| search.strategy == Strategy::Equal)
+            .filter(|search| search.strategy == Strategy::Equal && search.cross_type.is_none())
             .map(|search| search.order))
     };
     // The optimizer can also search an index on the left side with each stored value,

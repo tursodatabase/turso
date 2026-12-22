@@ -68,6 +68,20 @@ pub struct ValueType {
     pub collation: CollationId,
 }
 
+/// How to compare the keys of an index with a searched value of another type.
+/// Example: `ts = '2000-01-05'::date` searches an index on a timestamp column with PostgreSQL's
+/// function `timestamp_cmp_date`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CrossTypeOrder {
+    /// The comparison function. Its first argument is the index key.
+    pub function: FunctionId,
+    pub key: ValueType,
+    pub value: ValueType,
+    /// The function's input collation.
+    pub collation: CollationId,
+}
+
 /// How `left IN (subquery)` compares its left side with one column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

@@ -47,6 +47,10 @@ pub(crate) fn checked_setting(value: Option<&str>) -> turso_core::Result<Option<
             found
         }
     };
+    // FIXME(pg-time-zones): a zone whose offset changes also needs a change of the index search
+    // (`PgTyper::key_search`). When clocks go forward in New York, the timestamps 02:30 and 03:30
+    // are one `timestamptz`. So a UNIQUE timestamp index can have two rows for one `timestamptz`,
+    // and is not in the order of `timestamp_cmp_timestamptz` between 02:00 and 04:00.
     if found.zone().fixed_offset().map(|offset| offset.utc_offset) != Some(0) {
         return Err(unsupported(found.name()));
     }

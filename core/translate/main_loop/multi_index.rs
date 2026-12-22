@@ -198,6 +198,11 @@ fn emit_in_seek_multi_index_branch(
     if let Some(branch_cursor_id) = branch_cursor_id {
         let branch_loop_start = program.allocate_label();
         let branch_next = program.allocate_label();
+        let index = branch
+            .index
+            .as_ref()
+            .expect("a branch with an index cursor has an index");
+        let search_order = search_order(index, [source.cross_type()], &t_ctx.resolver)?;
         program.emit_insn(Insn::SeekGE {
             cursor_id: branch_cursor_id,
             start_reg: seek_reg,
@@ -206,6 +211,7 @@ fn emit_in_seek_multi_index_branch(
             is_index: true,
             eq_only: false,
             null_matching_mask: Default::default(),
+            search_order: search_order.clone(),
         });
         program.preassign_label_to_next_insn(branch_loop_start);
         program.emit_insn(Insn::IdxGT {
@@ -213,6 +219,7 @@ fn emit_in_seek_multi_index_branch(
             start_reg: seek_reg,
             num_regs: 1,
             target_pc: next_value_label,
+            search_order,
         });
         program.emit_insn(Insn::IdxRowId {
             cursor_id: branch_cursor_id,

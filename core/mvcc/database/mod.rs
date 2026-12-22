@@ -53,7 +53,10 @@ use crate::Result;
 #[cfg(feature = "conn_raw_api")]
 use crate::Value;
 use crate::{io::FileSyncType, io_yield_one, return_if_io};
-use crate::{turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable};
+use crate::{
+    turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable,
+    turso_debug_assert,
+};
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -246,6 +249,10 @@ impl SortableIndexKey {
     /// first columns are different integers without a call.
     #[inline(always)]
     fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        turso_debug_assert!(
+            !other.metadata.is_cross_type(),
+            "the key of a search must be on the left side"
+        );
         if let Some(ordering) = self.compare_first_integers(other) {
             return Ok(ordering);
         }
@@ -370,7 +377,10 @@ impl SortableIndexKey {
             let lhs_value = lhs.next().expect("we already checked length")?;
             let rhs_value = rhs.next().expect("we already checked length")?;
 
-            let cmp = try_cmp_in_column(&lhs_value, &rhs_value, &self.metadata.key_info[i])?;
+            // The key of a search is `self`, and the order of a search takes the key of the index
+            // first ([crate::ast::CrossTypeOrder]).
+            let cmp =
+                try_cmp_in_column(&rhs_value, &lhs_value, &self.metadata.key_info[i])?.reverse();
 
             if cmp != std::cmp::Ordering::Equal {
                 return Ok(cmp);
@@ -593,14 +603,14 @@ fn first_text_range(payload: &[u8]) -> Option<std::ops::Range<usize>> {
 impl<K: Borrow<SortableIndexKey>> Equivalent<IndexKeyProbe<K>> for Arc<SortableIndexKey> {
     #[inline]
     fn equivalent(&self, probe: &IndexKeyProbe<K>) -> bool {
-        **self == *probe.key.borrow()
+        *probe.key.borrow() == **self
     }
 }
 
 impl<K: Borrow<SortableIndexKey>> Comparable<IndexKeyProbe<K>> for Arc<SortableIndexKey> {
     /// `Ord` makes this the reverse of the order of the probe relative to the map key.
     #[inline]
-    #[turso_macros::spec(ensures: |out| *out == (**self).cmp(probe.key.borrow()))]
+    #[turso_macros::spec(ensures: |out| *out == probe.key.borrow().cmp(self).reverse())]
     fn compare(&self, probe: &IndexKeyProbe<K>) -> std::cmp::Ordering {
         probe.cmp(self).reverse()
     }

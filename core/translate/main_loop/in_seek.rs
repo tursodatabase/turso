@@ -34,15 +34,10 @@ pub(super) fn emit_in_seek_start(
     let next_value = program.allocate_label();
     let seek_reg = program.alloc_register();
     emit_in_seek_key(program, source_cursor_id, next_value, seek_reg);
-    if index.is_none() {
-        program.emit_insn(Insn::SeekRowid {
-            cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),
-            src_reg: seek_reg,
-            target_pc: next_value,
-        });
-    } else {
+    if let Some(index) = index {
         let index_cursor_id =
             index_cursor_id.expect("an indexed IN search must have an index cursor");
+        let search_order = search_order(index, [source.cross_type()], resolver)?;
         program.emit_insn(Insn::SeekGE {
             cursor_id: index_cursor_id,
             start_reg: seek_reg,
@@ -51,6 +46,7 @@ pub(super) fn emit_in_seek_start(
             is_index: true,
             eq_only: false,
             null_matching_mask: Default::default(),
+            search_order: search_order.clone(),
         });
         program.preassign_label_to_next_insn(loop_start);
         program.emit_insn(Insn::IdxGT {
@@ -58,10 +54,17 @@ pub(super) fn emit_in_seek_start(
             start_reg: seek_reg,
             num_regs: 1,
             target_pc: next_value,
+            search_order,
         });
         if let Some(table_cursor_id) = table_cursor_id {
             program.emit_deferred_seek(index_cursor_id, table_cursor_id);
         }
+    } else {
+        program.emit_insn(Insn::SeekRowid {
+            cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),
+            src_reg: seek_reg,
+            target_pc: next_value,
+        });
     }
 
     Ok(InSeekMetadata {
@@ -138,7 +141,11 @@ pub(super) fn open_in_seek_source_cursor(
     key_pos: usize,
 ) -> Result<CursorID> {
     match source {
-        InSeekSource::LiteralList { values, affinity } => {
+        InSeekSource::LiteralList {
+            values,
+            affinity,
+            cross_type,
+        } => {
             let label_once_end = if values.iter().all(|value| value.is_constant(resolver)) {
                 let label_once_end = program.allocate_label();
                 program.emit_insn(Insn::Once {
@@ -148,10 +155,17 @@ pub(super) fn open_in_seek_source_cursor(
             } else {
                 None
             };
-            let collation = index
-                .as_ref()
-                .and_then(|idx| idx.columns.get(key_pos))
-                .map_or(CollationSeq::BINARY, |c| c.collation.clone());
+            let collation = match cross_type {
+                Some(order) => dialect_key_collation(
+                    resolver.catalog.typer(),
+                    order.value,
+                    KeyRequirement::Order,
+                )?,
+                None => index
+                    .as_ref()
+                    .and_then(|idx| idx.columns.get(key_pos))
+                    .map_or(CollationSeq::BINARY, |c| c.collation.clone()),
+            };
             let ephemeral_index = Arc::new(Index {
                 name: Ident::internal(String::new()),
                 table_name: String::new(),
@@ -223,7 +237,7 @@ pub(super) fn open_in_seek_source_cursor(
             }
             Ok(eph_cursor)
         }
-        InSeekSource::Subquery { cursor_id } => Ok(*cursor_id),
+        InSeekSource::Subquery { cursor_id, .. } => Ok(*cursor_id),
     }
 }
 

@@ -13,7 +13,8 @@ fn assert_seeks_index(conn: &Connection, sql: &str, index: &str) -> Vec<Value> {
     rows
 }
 
-/// Whether the program of `sql` seeks `index`, and the first column's values.
+/// Whether the program of `sql` starts or ends its read of `index` at a key, and the first
+/// column's values.
 fn seeks_index(conn: &Connection, sql: &str, index: &str) -> (bool, Vec<Value>) {
     let mut stmt = conn.inner().prepare(sql).unwrap();
     let program = stmt.get_program();
@@ -44,7 +45,11 @@ fn seeks_index(conn: &Connection, sql: &str, index: &str) -> (bool, Vec<Value>) 
             is_index: true,
             cursor_id,
             ..
-        } => cursor_index(*cursor_id).as_deref() == Some(index),
+        }
+        | Insn::IdxGE { cursor_id, .. }
+        | Insn::IdxGT { cursor_id, .. }
+        | Insn::IdxLE { cursor_id, .. }
+        | Insn::IdxLT { cursor_id, .. } => cursor_index(*cursor_id).as_deref() == Some(index),
         _ => false,
     });
     let rows = stmt
@@ -555,6 +560,102 @@ fn an_in_subquery_of_numeric_values_searches_in_the_order_of_numeric() {
         (false, ids(&[2])),
         "{not_in}"
     );
+}
+
+/// A search value of another type than the key. PostgreSQL 18.7 has an Index Cond for each of
+/// these with `enable_seqscan` off, and gives the same rows.
+#[test]
+fn a_comparison_with_a_value_of_another_type_seeks_the_index_of_the_column() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE cx (id int PRIMARY KEY, d date, ts timestamp, tz timestamptz, f4 float4, \
+         f8 float8)",
+        "INSERT INTO cx VALUES \
+         (1, '2000-01-04', '2000-01-04', '2000-01-04', 1.1, 1.1), \
+         (2, '2000-01-05', '2000-01-05', '2000-01-05', 1.5, 1.5), \
+         (3, '2000-01-06', '2000-01-05 12:00', '2000-01-05 12:00', 'NaN', 'NaN'), \
+         (4, NULL, NULL, NULL, NULL, NULL)",
+        "CREATE INDEX cx_d ON cx (d)",
+        "CREATE INDEX cx_ts ON cx (ts DESC)",
+        "CREATE INDEX cx_tz ON cx (tz)",
+        "CREATE INDEX cx_f4 ON cx (f4)",
+        "CREATE INDEX cx_f8 ON cx (f8 DESC)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (key, value) in [
+        ("d", "'2000-01-05'::timestamp"),
+        ("d", "'2000-01-05'::timestamptz"),
+        ("ts", "'2000-01-05'::date"),
+        ("ts", "'2000-01-05'::timestamptz"),
+        ("tz", "'2000-01-05'::date"),
+        ("tz", "'2000-01-05'::timestamp"),
+        ("f4", "1.5::float8"),
+        ("f8", "1.5::float4"),
+    ] {
+        for (operator, flipped, expected) in [
+            ("=", "=", ids(&[2])),
+            ("<", ">", ids(&[1])),
+            ("<=", ">=", ids(&[1, 2])),
+            (">", "<", ids(&[3])),
+            (">=", "<=", ids(&[2, 3])),
+        ] {
+            for condition in [
+                format!("{key} {operator} {value}"),
+                format!("{value} {flipped} {key}"),
+            ] {
+                let sql = format!("SELECT id FROM cx WHERE {condition}");
+                let mut rows = assert_seeks_index(&conn, &sql, &format!("cx_{key}"));
+                rows.sort_by_key(|id| id.as_int());
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+    }
+    // 1.1::float4 is not 1.1::float8.
+    let sql = "SELECT id FROM cx WHERE f8 = 1.1::float4";
+    assert_eq!(assert_seeks_index(&conn, sql, "cx_f8"), ids(&[]), "{sql}");
+    let sql = "SELECT id FROM cx WHERE ts > now()";
+    assert_eq!(assert_seeks_index(&conn, sql, "cx_ts"), ids(&[]), "{sql}");
+    let sql = "SELECT b.id FROM cx a JOIN cx b ON b.ts = a.d WHERE a.id = 2";
+    assert_eq!(assert_seeks_index(&conn, sql, "cx_ts"), ids(&[2]), "{sql}");
+}
+
+/// The search finds the rows in the B-tree and the rows that are only in the MVCC store.
+#[test]
+fn a_search_with_a_value_of_another_type_reads_checkpointed_and_new_rows() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE mx (id int PRIMARY KEY, ts timestamp)",
+        "CREATE INDEX mx_ts ON mx (ts)",
+        "INSERT INTO mx VALUES (1, '2000-01-04'), (3, '2000-01-05'), (5, '2000-01-06')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    conn.inner()
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    for sql in [
+        "INSERT INTO mx VALUES (2, '2000-01-04 12:00'), (4, '2000-01-05'), (6, '2000-01-07')",
+        "DELETE FROM mx WHERE id = 5",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for value in ["'2000-01-05'::date", "'2000-01-05'::timestamptz"] {
+        for (condition, expected) in [
+            (format!("ts = {value} ORDER BY id"), ids(&[3, 4])),
+            (format!("ts < {value} ORDER BY ts"), ids(&[1, 2])),
+            (format!("ts < {value} ORDER BY ts DESC"), ids(&[2, 1])),
+            (format!("ts >= {value} ORDER BY ts, id"), ids(&[3, 4, 6])),
+            (format!("ts > {value} ORDER BY ts DESC"), ids(&[6])),
+        ] {
+            let sql = format!("SELECT id FROM mx WHERE {condition}");
+            assert_eq!(assert_seeks_index(&conn, &sql, "mx_ts"), expected, "{sql}");
+        }
+    }
 }
 
 /// A set-returning call in a select list runs inside the FROM loops, like ProjectSet. psql's

@@ -71,7 +71,7 @@ use crate::{
     get_cursor, info, is_attached_db,
     storage::wal::CheckpointResult,
     turso_assert,
-    types::{AggContext, Cursor, SeekKey, SeekOp, SumAggState, Value, ValueType},
+    types::{AggContext, Cursor, IndexInfo, SeekKey, SeekOp, SumAggState, Value, ValueType},
     util::{cast_real_to_integer, checked_cast_text_to_numeric},
     vdbe::{
         builder::CursorType,
@@ -6145,7 +6145,15 @@ fn count_deferred_seek(state: &mut ProgramState) {
 pub(super) enum OpSeekKey {
     TableRowId(i64),
     IndexKeyFromRegister(usize),
-    IndexKeyUnpacked { start_reg: usize, num_regs: usize },
+    IndexKeyUnpacked {
+        start_reg: usize,
+        num_regs: usize,
+    },
+    /// See [SeekKey::Search].
+    Search {
+        values: ImmutableRecord,
+        order: Arc<IndexInfo>,
+    },
 }
 
 #[derive(Debug)]
@@ -6168,13 +6176,14 @@ pub(super) fn op_seek(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
-    let (cursor_id, is_index, start_reg, num_regs, target_pc) = match insn {
+    let (cursor_id, is_index, start_reg, num_regs, target_pc, search_order) = match insn {
         Insn::SeekGE {
             cursor_id,
             is_index,
             start_reg,
             num_regs,
             target_pc,
+            search_order,
             ..
         }
         | Insn::SeekLE {
@@ -6183,6 +6192,7 @@ pub(super) fn op_seek(
             start_reg,
             num_regs,
             target_pc,
+            search_order,
             ..
         }
         | Insn::SeekGT {
@@ -6191,6 +6201,7 @@ pub(super) fn op_seek(
             start_reg,
             num_regs,
             target_pc,
+            search_order,
             ..
         }
         | Insn::SeekLT {
@@ -6199,8 +6210,16 @@ pub(super) fn op_seek(
             start_reg,
             num_regs,
             target_pc,
+            search_order,
             ..
-        } => (cursor_id, *is_index, *start_reg, *num_regs, target_pc),
+        } => (
+            cursor_id,
+            *is_index,
+            *start_reg,
+            *num_regs,
+            target_pc,
+            search_order,
+        ),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
     assert!(
@@ -6251,6 +6270,16 @@ pub(super) fn op_seek(
         Insn::SeekLT { .. } => SeekOp::LT,
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
+    if let (Some(order), OpSeekState::Start) = (search_order, &state.seek_state) {
+        let values = &state.registers[start_reg..start_reg + num_regs];
+        state.seek_state = OpSeekState::Seek {
+            key: OpSeekKey::Search {
+                values: ImmutableRecord::from_registers(values, num_regs)?,
+                order: Arc::clone(order),
+            },
+            op,
+        };
+    }
     match seek_internal(
         program,
         state,
@@ -6500,6 +6529,17 @@ fn seek_internal(
                                 IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
                             }
                         }
+                        OpSeekKey::Search { values, order } => {
+                            let cursor = get_cursor!(state, cursor_id).as_btree_mut();
+                            let key = SeekKey::Search {
+                                values: values.as_record_ref(),
+                                order,
+                            };
+                            match cursor.seek(key, *op)? {
+                                IOResult::Done(seek_result) => seek_result,
+                                IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
+                            }
+                        }
                         OpSeekKey::IndexKeyUnpacked {
                             start_reg,
                             num_regs,
@@ -6671,6 +6711,7 @@ pub(super) fn op_idx_ge(
             start_reg,
             num_regs,
             target_pc,
+            search_order,
         },
         insn
     );
@@ -6680,6 +6721,7 @@ pub(super) fn op_idx_ge(
         *cursor_id,
         *start_reg..*start_reg + *num_regs,
         *target_pc,
+        search_order,
         std::cmp::Ordering::is_ge,
     )
 }
@@ -6714,6 +6756,7 @@ pub(super) fn op_idx_le(
             start_reg,
             num_regs,
             target_pc,
+            search_order,
         },
         insn
     );
@@ -6723,6 +6766,7 @@ pub(super) fn op_idx_le(
         *cursor_id,
         *start_reg..*start_reg + *num_regs,
         *target_pc,
+        search_order,
         std::cmp::Ordering::is_le,
     )
 }
@@ -6740,6 +6784,7 @@ pub(super) fn op_idx_gt(
             start_reg,
             num_regs,
             target_pc,
+            search_order,
         },
         insn
     );
@@ -6749,6 +6794,7 @@ pub(super) fn op_idx_gt(
         *cursor_id,
         *start_reg..*start_reg + *num_regs,
         *target_pc,
+        search_order,
         std::cmp::Ordering::is_gt,
     )
 }
@@ -6766,6 +6812,7 @@ pub(super) fn op_idx_lt(
             start_reg,
             num_regs,
             target_pc,
+            search_order,
         },
         insn
     );
@@ -6775,6 +6822,7 @@ pub(super) fn op_idx_lt(
         *cursor_id,
         *start_reg..*start_reg + *num_regs,
         *target_pc,
+        search_order,
         std::cmp::Ordering::is_lt,
     )
 }
@@ -6789,6 +6837,7 @@ fn op_idx_compare(
     cursor_id: usize,
     key_regs: std::ops::Range<usize>,
     target_pc: crate::vdbe::BranchOffset,
+    search_order: &Option<Arc<IndexInfo>>,
     jump: fn(std::cmp::Ordering) -> bool,
 ) -> InsnResult {
     if !target_pc.is_offset() {
@@ -6801,7 +6850,7 @@ fn op_idx_compare(
         let ord = compare_record(
             idx_payload,
             registers_to_ref_values(&state.registers[key_regs]),
-            index_info,
+            search_order.as_deref().unwrap_or(index_info),
             tie_breaker,
         )?;
 

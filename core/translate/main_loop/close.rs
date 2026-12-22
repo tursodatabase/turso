@@ -936,9 +936,9 @@ fn replace_subquery_output(
                 found |= replace_in_source(source, subquery_id, old_query_type, new_query_type)?;
             }
             for expr in [
-                key.eq.as_mut().map(|value| &mut value.1),
-                key.lower_bound.as_mut().map(|value| &mut value.1),
-                key.upper_bound.as_mut().map(|value| &mut value.1),
+                key.eq.as_mut().map(|value| &mut value.expr),
+                key.lower_bound.as_mut().map(|value| &mut value.expr),
+                key.upper_bound.as_mut().map(|value| &mut value.expr),
             ]
             .into_iter()
             .flatten()
@@ -968,7 +968,7 @@ fn replace_subquery_output(
                 }
                 Ok(found)
             }
-            InSeekSource::Subquery { cursor_id } => {
+            InSeekSource::Subquery { cursor_id, .. } => {
                 // An IN search stores only its result cursor. The old result
                 // identifies the search that must use the new cursor.
                 let (
@@ -1199,7 +1199,11 @@ pub(super) fn emit_autoindex(
         .take(num_seek_keys)
         .all(|col| col.collation == CollationSeq::BINARY)
         && seek_def.start.op.eq_only()
-        && (0..num_seek_keys).all(|i| !seek_def.is_null_matching_key_component(i));
+        && (0..num_seek_keys).all(|i| !seek_def.is_null_matching_key_component(i))
+        // The filter hashes stored values, and equal values of two types differ there.
+        && seek_def
+            .iter_cross_type(&seek_def.start)
+            .all(|order| order.is_none());
     if use_bloom_filter {
         program.emit_insn(Insn::FilterAdd {
             cursor_id: index_cursor_id,

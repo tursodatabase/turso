@@ -5,9 +5,9 @@ pub mod keyword;
 pub mod typed;
 
 pub use typed::{
-    BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InSubqueryColumnTest,
-    OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId, TypeMod, Typed, Unresolved,
-    ValueType,
+    BooleanTest, CoercionForm, CollationId, CrossTypeOrder, Datum, DialectType, FunctionId,
+    InSubqueryColumnTest, OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId,
+    TypeMod, Typed, Unresolved, ValueType,
 };
 
 use std::{num::NonZeroU32, sync::Arc};

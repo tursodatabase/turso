@@ -121,6 +121,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                             start_reg: self.start_reg,
                             num_regs: 1,
                             target_pc: self.loop_end,
+                            search_order: None,
                         });
                     } else {
                         self.program.emit_insn(Insn::Rewind {
@@ -140,6 +141,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                             start_reg: self.start_reg,
                             num_regs: 1,
                             target_pc: self.loop_end,
+                            search_order: None,
                         });
                     } else {
                         self.program.emit_insn(Insn::Last {
@@ -238,6 +240,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }
         }
 
+        let search_order = self.search_order(&self.seek_def.start, num_regs)?;
         // To skip IN values, a seek that misses must stop on the row after
         // the key, so it is not an `=` seek. When no row comes after the key,
         // no value that is left can match.
@@ -254,6 +257,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 target_pc: seek_end,
                 eq_only: eq_only && eq_only_allowed,
                 null_matching_mask,
+                search_order,
             }),
             SeekOp::GT => self.program.emit_insn(Insn::SeekGT {
                 is_index: self.is_index,
@@ -261,6 +265,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 start_reg: self.start_reg,
                 num_regs,
                 target_pc: self.loop_end,
+                search_order,
             }),
             SeekOp::LE { eq_only } => self.program.emit_insn(Insn::SeekLE {
                 is_index: self.is_index,
@@ -270,6 +275,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 target_pc: seek_end,
                 eq_only: eq_only && eq_only_allowed,
                 null_matching_mask,
+                search_order,
             }),
             SeekOp::LT => self.program.emit_insn(Insn::SeekLT {
                 is_index: self.is_index,
@@ -277,6 +283,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 start_reg: self.start_reg,
                 num_regs,
                 target_pc: self.loop_end,
+                search_order,
             }),
         };
 
@@ -300,6 +307,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                             start_reg: self.start_reg,
                             num_regs: 1,
                             target_pc: self.loop_end,
+                            search_order: None,
                         });
                     }
                 }
@@ -313,6 +321,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                             start_reg: self.start_reg,
                             num_regs: 1,
                             target_pc: self.loop_end,
+                            search_order: None,
                         });
                     }
                 }
@@ -355,7 +364,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
 
         let mut end_target = self.loop_end;
         if let Some(skip) = self.in_values_skip.take() {
-            end_target = self.emit_in_values_skip(&skip, loop_start);
+            end_target = self.emit_in_values_skip(&skip, loop_start)?;
         }
         self.program.preassign_label_to_next_insn(loop_start);
         let mut rowid_reg = None;
@@ -385,30 +394,35 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             };
         }
 
+        let search_order = self.search_order(&self.seek_def.end, num_regs)?;
         match (self.is_index, self.seek_def.end.op) {
             (true, SeekOp::GE { .. }) => self.program.emit_insn(Insn::IdxGE {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
                 target_pc: end_target,
+                search_order,
             }),
             (true, SeekOp::GT) => self.program.emit_insn(Insn::IdxGT {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
                 target_pc: end_target,
+                search_order,
             }),
             (true, SeekOp::LE { .. }) => self.program.emit_insn(Insn::IdxLE {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
                 target_pc: end_target,
+                search_order,
             }),
             (true, SeekOp::LT) => self.program.emit_insn(Insn::IdxLT {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
                 target_pc: end_target,
+                search_order,
             }),
             (false, SeekOp::GE { .. }) => self.program.emit_insn(Insn::Ge {
                 lhs: rowid_reg.unwrap(),
@@ -450,6 +464,15 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         Ok(())
     }
 
+    /// The order in which the search compares the index with the first `columns` values of `key`.
+    fn search_order(&self, key: &SeekKey, columns: usize) -> Result<Option<Arc<IndexInfo>>> {
+        let Some(index) = self.seek_index else {
+            return Ok(None);
+        };
+        let cross_types = self.seek_def.iter_cross_type(key).take(columns);
+        search_order(index, cross_types, &self.t_ctx.resolver)
+    }
+
     /// Emit the code that skips the IN values that cannot match, out of the
     /// way of the loop, and return its label. The cursor is on the row after
     /// the key.
@@ -457,7 +480,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         &mut self,
         skip: &InValuesSkip,
         loop_start: BranchOffset,
-    ) -> BranchOffset {
+    ) -> Result<BranchOffset> {
         let skip_label = self.program.allocate_label();
         self.program.emit_insn(Insn::Goto {
             target_pc: loop_start,
@@ -465,11 +488,13 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         self.program.preassign_label_to_next_insn(skip_label);
         // The row has other values in the key columns before the IN column.
         if skip.key_pos > 0 {
+            let search_order = self.search_order(&self.seek_def.start, skip.key_pos)?;
             self.program.emit_insn(Insn::IdxGT {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs: skip.key_pos,
                 target_pc: skip.values_end,
+                search_order,
             });
         }
         let row_value_reg = self.program.alloc_register();
@@ -525,11 +550,12 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             target_pc: skip.values_end,
             eq_only: false,
             null_matching_mask: Default::default(),
+            search_order: None,
         });
         self.program.emit_insn(Insn::Goto {
             target_pc: skip.next_value,
         });
-        skip_label
+        Ok(skip_label)
     }
 
     pub(super) fn emit(mut self, loop_start: BranchOffset, use_bloom_filter: bool) -> Result<()> {
