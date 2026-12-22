@@ -28,6 +28,10 @@ env:
   # that work lands inside a measurement depends on wall-clock time.
   # -1 turns the timer off.
   MIMALLOC_PURGE_DELAY: "-1"
+  # The benchmark targets that run in several jobs (see the discover job). The
+  # stable build puts them into an archive of their own, so that these jobs,
+  # which take the longest, do not download the other binaries.
+  SPLIT_BENCHMARKS: fts_benchmark|hash_join_sql_benchmark|prepare_benchmark
 
 jobs:
   memory:
@@ -113,13 +117,17 @@ jobs:
               "(^|:)([^j:][^:]*)?$"
             ]
           }'
+          if [ "$(jq -r 'keys | join("|")' <<< "$splits")" != "$SPLIT_BENCHMARKS" ]; then
+            echo "SPLIT_BENCHMARKS must name the targets of splits, in sorted order." >&2
+            exit 1
+          fi
           shards=$(jq -c --argjson splits "$splits" '
             [.[] as $bench
               | if $splits[$bench] then
                   $splits[$bench] | to_entries[]
-                  | {bench: $bench, name: "\($bench) (\(.key + 1)/\($splits[$bench] | length))", filter: .value}
+                  | {bench: $bench, name: "\($bench) (\(.key + 1)/\($splits[$bench] | length))", filter: .value, archive: "split"}
                 else
-                  {bench: $bench, name: $bench, filter: ""}
+                  {bench: $bench, name: $bench, filter: "", archive: "other"}
                 end]' <<< "$json")
           printf 'Benchmark jobs:\n'
           jq -r '.[] | "  \(.name)  \(.filter)"' <<< "$shards"
@@ -187,16 +195,34 @@ jobs:
           # binaries are mostly the same bytes. A zip compresses each file
           # on its own (~2 GB); zstd with long-distance matching stores the
           # shared parts once. Every benchmark job downloads this archive.
-          tar -cf - -C target codspeed | zstd -q -3 -T0 --long=31 -o codspeed-benchmarks.tar.zst
-          ls -lh codspeed-benchmarks.tar.zst
+          mkdir -p archives/split archives/other
+          (cd target && find codspeed -type f) > files.txt
+          grep -E "/($SPLIT_BENCHMARKS)$" files.txt > split.txt
+          grep -vE "/($SPLIT_BENCHMARKS)$" files.txt > other.txt
+          for group in split other; do
+            tar -cf - -C target -T "$group.txt" | zstd -q -3 -T0 --long=31 -o "archives/$group/codspeed-benchmarks.tar.zst"
+          done
+          ls -lh archives/*/
 
-      - name: Upload benchmark binaries
-        id: upload_artifact
+      - name: Upload the binaries of the split benchmarks
+        id: upload_split
         if: steps.build_benchmarks.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}
-          path: codspeed-benchmarks.tar.zst
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-split
+          path: archives/split/codspeed-benchmarks.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+          # Already compressed.
+          compression-level: 0
+
+      - name: Upload the other benchmark binaries
+        id: upload_other
+        if: steps.build_benchmarks.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-other
+          path: archives/other/codspeed-benchmarks.tar.zst
           if-no-files-found: error
           retention-days: 1
           # Already compressed.
@@ -205,7 +231,7 @@ jobs:
       - name: Record build status
         id: build_status
         if: always()
-        run: echo "built=${{ steps.build_benchmarks.outcome == 'success' && steps.upload_artifact.outcome == 'success' }}" >> "$GITHUB_OUTPUT"
+        run: echo "built=${{ steps.build_benchmarks.outcome == 'success' && steps.upload_split.outcome == 'success' && steps.upload_other.outcome == 'success' }}" >> "$GITHUB_OUTPUT"
 
   build-nightly:
     name: "Build benchmarks (nightly)"
@@ -322,7 +348,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v8.0.2
         with:
-          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-${{ matrix.shard.archive }}
 
       - name: Test benchmark binaries archive
         id: test_archive
@@ -340,7 +366,7 @@ jobs:
         if: steps.download_binaries.outcome == 'failure' || steps.test_archive.outcome == 'failure'
         uses: actions/download-artifact@v8.0.2
         with:
-          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-${{ matrix.shard.archive }}
 
       # tar keeps the executable bits, so no chmod is needed.
       - name: Unpack benchmark binaries
