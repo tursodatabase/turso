@@ -1152,3 +1152,179 @@ expect {
     a|1
     b|1
 }
+
+# =============================================================================
+# JSON text of a virtual generated column in the hash join payload
+# =============================================================================
+# The hash build computes jr.b and stores it in the payload, a record that has
+# no place for the JSON subtype. The probe side must still read jr.b as JSON,
+# as it does when it reads jr.b from the table.
+
+setup hash-join-json-generated-column {
+    CREATE TABLE jl(k);
+    CREATE TABLE jr(k, a, b AS (json_array(a)));
+    INSERT INTO jl VALUES (1), (2);
+    INSERT INTO jr VALUES (1, 1), (3, 3);
+}
+
+@setup hash-join-json-generated-column
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-uses-a-hash-join {
+    EXPLAIN QUERY PLAN SELECT json_array(jr.b) FROM jr JOIN jl ON jl.k = jr.k;
+}
+expect pattern {
+    HASH JOIN jl
+}
+
+@setup hash-join-json-generated-column
+test hash-join-json-generated-column-inner {
+    SELECT json_array(jr.b) FROM jr JOIN jl ON jl.k = jr.k;
+}
+expect {
+    [[1]]
+}
+
+@setup hash-join-json-generated-column
+test hash-join-json-generated-column-left {
+    SELECT json_array(jr.b), jl.k FROM jr LEFT JOIN jl ON jl.k = jr.k ORDER BY jr.k;
+}
+expect {
+    [[1]]|1
+    [[3]]|
+}
+
+# JOIN and LEFT JOIN use a hash join. RIGHT JOIN and FULL OUTER JOIN use nested
+# loops, so they only check the results.
+@setup hash-join-json-generated-column
+@var join_type { JOIN | LEFT JOIN | RIGHT JOIN | FULL OUTER JOIN }
+matrix hash-join-json-generated-column-matrix {
+    SELECT jl.k, jr.k, json_array(jr.b), jr.b -> '$[0]'
+    FROM jr $join_type jl ON jl.k = jr.k
+    ORDER BY 1, 2;
+}
+
+# Enough rows to spill the hash table in debug builds (32KB budget), so the
+# payload of JOIN and LEFT JOIN also goes through the spill files and the grace
+# loop. Release builds, which CI uses, do not spill here:
+# test_spilled_hash_join_keeps_json_subtype in tests/integration/statement.rs
+# covers the spill in every build. The setup does not use generate_series,
+# which the SQLite oracle of the matrix lacks.
+setup hash-join-json-generated-column-spill {
+    CREATE TABLE jl(k);
+    CREATE TABLE jr(k, a, pad, b AS (json_array(a, pad)));
+    INSERT INTO jl
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v FROM s WHERE v % 3 <> 0;
+    INSERT INTO jr
+    WITH RECURSIVE s(v) AS (SELECT 2 UNION ALL SELECT v + 1 FROM s WHERE v < 3001)
+    SELECT v, v, hex(zeroblob(50)) FROM s WHERE v % 5 <> 0;
+}
+
+@setup hash-join-json-generated-column-spill
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-spill-left-uses-a-hash-join {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
+    FROM jr LEFT JOIN jl ON jl.k = jr.k;
+}
+expect pattern {
+    HASH JOIN jl
+}
+
+@setup hash-join-json-generated-column-spill
+test hash-join-json-generated-column-spill-inner {
+    SELECT count(*), sum(json_array(jr.b) = '[' || jr.b || ']')
+    FROM jr JOIN jl ON jl.k = jr.k;
+}
+expect {
+    1599|1599
+}
+
+# RIGHT JOIN and FULL OUTER JOIN use nested loops, so they only check the
+# results.
+@setup hash-join-json-generated-column-spill
+@var join_type { JOIN | LEFT JOIN | RIGHT JOIN | FULL OUTER JOIN }
+matrix hash-join-json-generated-column-spill-matrix {
+    SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
+    FROM jr $join_type jl ON jl.k = jr.k;
+}
+
+# A hash join can first store its build input from a join prefix in an
+# ephemeral table: a.v is computed there and stored in a record, which has no
+# place for the JSON subtype either. The probe side must still read a.v as JSON.
+setup hash-join-json-generated-column-materialized {
+    CREATE TABLE a(k INTEGER PRIMARY KEY, s, v AS (json_array(s)));
+    CREATE TABLE b(k INTEGER PRIMARY KEY);
+    CREATE TABLE c(u, r);
+    CREATE TABLE d(x);
+    INSERT INTO a VALUES (1, 1);
+    INSERT INTO b VALUES (1);
+    INSERT INTO c VALUES (1, 0);
+    INSERT INTO d VALUES (1);
+    ANALYZE;
+}
+
+@setup hash-join-json-generated-column-materialized
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-materialized-plan {
+    EXPLAIN QUERY PLAN
+    SELECT json_array(a.v), json_array(b.k)
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect pattern {
+    MATERIALIZE hash build input for b
+}
+
+@setup hash-join-json-generated-column-materialized
+test hash-join-json-generated-column-materialized {
+    SELECT json_array(a.v), json_array(b.k), a.v -> '$[0]'
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect {
+    [[1]]|[1]|1
+}
+
+# Enough rows to spill the hash table built from the materialized input in
+# debug builds. test_spilled_materialized_hash_join_keeps_json_subtype in
+# tests/integration/statement.rs covers the spill in every build.
+setup hash-join-json-generated-column-materialized-spill {
+    CREATE TABLE a(k INTEGER PRIMARY KEY, s, pad, v AS (json_array(s, pad)));
+    CREATE TABLE b(k INTEGER PRIMARY KEY);
+    CREATE TABLE c(u, r);
+    CREATE TABLE d(x);
+    INSERT INTO a
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v, v, hex(zeroblob(50)) FROM s WHERE v % 7 <> 0;
+    INSERT INTO b
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v FROM s;
+    INSERT INTO c
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v, v % 2 FROM s;
+    INSERT INTO d VALUES (1);
+    ANALYZE;
+}
+
+@setup hash-join-json-generated-column-materialized-spill
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-materialized-spill-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), sum(json_array(a.v) = '[' || a.v || ']')
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect pattern {
+    MATERIALIZE hash build input for b
+}
+
+@setup hash-join-json-generated-column-materialized-spill
+test hash-join-json-generated-column-materialized-spill {
+    SELECT count(*), sum(json_array(a.v) = '[' || a.v || ']')
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect {
+    2572|2572
+}

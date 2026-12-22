@@ -1802,6 +1802,7 @@ fn reuse_materialized_cte(
             cursor_id: dup_cursor_id,
             table: cte_info.table.clone(),
             rowid_mode: super::plan::EphemeralRowidMode::Auto,
+            subtype_columns: Vec::new(),
         };
     }
 
@@ -2313,6 +2314,7 @@ fn emit_materialized_subquery_table(
             cursor_id,
             table: ephemeral_table.clone(),
             rowid_mode: EphemeralRowidMode::Auto,
+            subtype_columns: Vec::new(),
         };
     }
 
