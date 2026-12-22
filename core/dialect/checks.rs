@@ -83,6 +83,14 @@ pub trait DialectChecks {
     /// views and indexes in core.
     fn check_taken_relation_name(&self, name: &str) -> Result<()>;
 
+    /// Called when a PRIMARY KEY or UNIQUE constraint of CREATE TABLE or ALTER TABLE names
+    /// `column` a second time. `is_primary_key` says which of the two the constraint is.
+    ///
+    /// PostgreSQL fails with [crate::LimboError::DuplicateColumn]. Example:
+    /// `CREATE TABLE t (a int, UNIQUE (a, a))`. SQLite accepts it, and makes an index with the
+    /// column twice.
+    fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()>;
+
     /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
     /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
     /// name there.

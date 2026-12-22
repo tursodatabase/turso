@@ -1323,6 +1323,17 @@ impl DialectChecks for PostgresDialect {
             "relation \"{name}\" already exists"
         )))
     }
+
+    fn check_repeated_key_column(&self, column: &str, is_primary_key: bool) -> Result<()> {
+        let constraint = if is_primary_key {
+            "primary key"
+        } else {
+            "unique"
+        };
+        Err(LimboError::DuplicateColumn(format!(
+            "column \"{column}\" appears twice in {constraint} constraint"
+        )))
+    }
 }
 
 /// Whether `index` is the only index of the parent table with which Turso can

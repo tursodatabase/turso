@@ -92,9 +92,6 @@ pub struct PostgreSQLTranslator {
     existing_generated_columns: Vec<String>,
     /// None when nothing is known about the schema, as in tests.
     constraint_name_use: Option<ConstraintNameCheck>,
-    /// Whether the translator refuses a UNIQUE constraint that names a column
-    /// twice.
-    refuses_repeated_unique_column: bool,
     /// True when CREATE TABLE drops a UNIQUE constraint that repeats the PRIMARY KEY columns.
     merges_unique_with_primary_key: bool,
     /// The types that PREPARE declares for `$1`, `$2` and so on.
@@ -137,17 +134,6 @@ impl PostgreSQLTranslator {
         name_use: impl Fn(Option<&str>, &str, &str) -> NameUse + 'static,
     ) -> Self {
         self.constraint_name_use = Some(Box::new(name_use));
-        self
-    }
-
-    /// A translator that refuses a UNIQUE constraint that names a column twice,
-    /// as PostgreSQL does.
-    ///
-    /// Only the translator of the statements that a client sends makes this
-    /// check. A table that an older version stored can have such a constraint.
-    /// The schema load translates that table again, and the load must not fail.
-    pub fn with_repeated_unique_column_check(mut self) -> Self {
-        self.refuses_repeated_unique_column = true;
         self
     }
 
@@ -581,8 +567,9 @@ impl PostgreSQLTranslator {
                                 } else {
                                     Some(exact_name(constraint.conname.clone()))
                                 },
-                                constraint: self
-                                    .unique_constraint(&extract_key_columns(&constraint.keys)?)?,
+                                constraint: unique_constraint(&extract_key_columns(
+                                    &constraint.keys,
+                                )?),
                             });
                         }
                         ConstrType::ConstrForeign => {
@@ -1578,11 +1565,7 @@ impl PostgreSQLTranslator {
         let (table_constraint, columns, label) = match contype {
             ConstrType::ConstrUnique => {
                 let columns = extract_key_columns(&constraint.keys)?;
-                (
-                    self.unique_constraint(&columns)?,
-                    Some(columns.join("_")),
-                    "key",
-                )
+                (unique_constraint(&columns), Some(columns.join("_")), "key")
             }
             ConstrType::ConstrForeign => {
                 let fk = extract_foreign_key(constraint)?;
@@ -1681,33 +1664,6 @@ impl PostgreSQLTranslator {
         names.checks.insert(name.clone());
         names.used.insert(name.clone());
         name
-    }
-
-    /// The engine's UNIQUE table constraint on `columns`. With
-    /// `with_repeated_unique_column_check`, a column that `columns` names twice
-    /// is an error, as in PostgreSQL.
-    fn unique_constraint(&self, columns: &[String]) -> Result<ast::TableConstraint, ParseError> {
-        if self.refuses_repeated_unique_column {
-            for (position, column) in columns.iter().enumerate() {
-                if columns[..position].iter().any(|earlier| earlier == column) {
-                    return Err(ParseError::sqlstate(
-                        ERRCODE_DUPLICATE_COLUMN,
-                        format!("column \"{column}\" appears twice in unique constraint"),
-                    ));
-                }
-            }
-        }
-        Ok(ast::TableConstraint::Unique {
-            columns: columns
-                .iter()
-                .map(|column| ast::SortedColumn {
-                    expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
-                    order: None,
-                    nulls: None,
-                })
-                .collect(),
-            conflict_clause: None,
-        })
     }
 
     /// The name of the constraint of type `contype` that ALTER TABLE ADD
@@ -5390,6 +5346,21 @@ fn result_column_names(select: &ast::Select) -> Option<Vec<Option<String>>> {
                 _ => None,
             })
             .collect(),
+    }
+}
+
+/// The engine's UNIQUE table constraint on `columns`.
+fn unique_constraint(columns: &[String]) -> ast::TableConstraint {
+    ast::TableConstraint::Unique {
+        columns: columns
+            .iter()
+            .map(|column| ast::SortedColumn {
+                expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
+                order: None,
+                nulls: None,
+            })
+            .collect(),
+        conflict_clause: None,
     }
 }
 

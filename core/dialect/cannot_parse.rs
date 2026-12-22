@@ -480,6 +480,10 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_repeated_key_column(&self, _column: &str, _is_primary_key: bool) -> Result<()> {
+        Ok(())
+    }
+
     fn check_row_count_column(
         &self,
         _clauses: &[&str],
