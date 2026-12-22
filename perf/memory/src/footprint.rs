@@ -1,8 +1,9 @@
 //! Workloads that keep many databases, connections, prepared statements,
-//! sorted rows or joined rows in memory at the same time. The peak memory of
-//! such a workload grows with the memory that one database, connection,
-//! statement, sorted row or joined row keeps, so the CodSpeed benchmarks in
-//! `codspeed/benches/footprint.rs` show changes of that memory.
+//! sorted rows, joined rows or foreign key reads in memory at the same time.
+//! The peak memory of such a workload grows with the memory that one
+//! database, connection, statement, sorted row, joined row or foreign key
+//! read keeps, so the CodSpeed benchmarks in `codspeed/benches/footprint.rs`
+//! show changes of that memory.
 
 use anyhow::Result;
 use turso::{Connection, Database};
@@ -16,7 +17,8 @@ const ROWS: usize = 100;
 /// that a connection accepts.
 const SPILL_CACHE_PAGES: i64 = 200;
 
-/// A WAL database with one table of [ROWS] rows.
+/// A WAL database with one table of [ROWS] rows, or the MVCC database of
+/// [Self::with_parent_rows].
 pub struct FootprintFixture {
     /// `None` only while the fixture is dropped, so that the database closes
     /// before its files are removed.
@@ -50,6 +52,37 @@ impl FootprintFixture {
         conn.execute("INSERT INTO u SELECT id, value FROM t", ())
             .await?;
         Ok(fixture)
+    }
+
+    /// Creates an MVCC database at `path` with a table `parent` of `rows`
+    /// rows, and an empty table `child` whose rows reference a row of
+    /// `parent`, for [Self::read_parent_rows]. A database file that is
+    /// already there is removed first.
+    pub async fn with_parent_rows(path: &str, rows: usize) -> Result<Self> {
+        clean_db_files(path);
+        let db = turso::Builder::new_local(path).build().await?;
+        let conn = db.connect()?;
+        conn.pragma_update("journal_mode", "'mvcc'").await?;
+        conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)", ())
+            .await?;
+        conn.execute(
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))",
+            (),
+        )
+        .await?;
+        conn.execute("BEGIN", ()).await?;
+
+        for id in 0..rows {
+            conn.execute("INSERT INTO parent VALUES (?)", (id as i64,))
+                .await?;
+        }
+
+        conn.execute("COMMIT", ()).await?;
+
+        Ok(Self {
+            db: Some(db),
+            path: path.to_string(),
+        })
     }
 
     /// Opens `count` connections and reads the table with each of them, so
@@ -115,6 +148,22 @@ impl FootprintFixture {
             "SELECT t.name, u.id FROM t JOIN u ON t.value = u.value",
         )
         .await
+    }
+
+    /// Inserts one child row for each row of `parent` in one transaction of
+    /// the database of [Self::with_parent_rows]. The foreign key check of each
+    /// child row reads its parent key, and the transaction keeps each key that
+    /// it read, to check it again at COMMIT. The transaction stays open until
+    /// the end. Returns the number of child rows.
+    pub async fn read_parent_rows(&self) -> Result<usize> {
+        let conn = self.db().connect()?;
+        conn.execute("PRAGMA foreign_keys = ON", ()).await?;
+        conn.execute("BEGIN CONCURRENT", ()).await?;
+        let children = conn
+            .execute("INSERT INTO child SELECT id, id FROM parent", ())
+            .await?;
+
+        Ok(children as usize)
     }
 
     fn db(&self) -> &Database {
