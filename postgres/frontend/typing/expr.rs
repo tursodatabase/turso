@@ -195,18 +195,13 @@ impl ParseState<'_> {
                 all,
                 left,
                 right,
-            } => {
-                // Name binding binds the subquery of `x < ANY (SELECT ..)` as a row value.
-                if let Expr::SubqueryResult {
-                    subquery_id,
-                    query_type: SubqueryType::RowValue { .. },
-                    ..
-                } = right
-                {
-                    return self.transform_quantified_sublink(&name, all, left, subquery_id);
-                }
-                self.make_scalar_array_op(&name, !all, left, right)
-            }
+            } => self.make_scalar_array_op(&name, !all, left, right),
+            Unresolved::QuantifiedSubLink {
+                name,
+                all,
+                left,
+                subquery,
+            } => self.transform_quantified_sublink(&name, all, left, subquery),
             Unresolved::BooleanTest { arg, test } => {
                 let clausename = match test {
                     BooleanTest::IsTrue => "IS TRUE",
@@ -524,8 +519,11 @@ impl ParseState<'_> {
         name: &OperatorName,
         all: bool,
         left: Expr,
-        subquery_id: ast::TableInternalId,
+        subquery: Expr,
     ) -> Result<Expr> {
+        let Expr::SubqueryResult { subquery_id, .. } = subquery else {
+            unreachable!("name binding replaces the subquery with its result");
+        };
         let (lhs, query_type) = self.transform_any_all_sublink(name, all, left, subquery_id)?;
         Ok(Expr::SubqueryResult {
             subquery_id,

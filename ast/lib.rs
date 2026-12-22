@@ -889,7 +889,7 @@ impl Expr {
             Expr::Unresolved(node) => match &**node {
                 Unresolved::ArraySubLink(_) => true,
                 // A subquery on the right side is a child: `Expr::Subquery`.
-                Unresolved::Quantified { .. } => false,
+                Unresolved::Quantified { .. } | Unresolved::QuantifiedSubLink { .. } => false,
                 Unresolved::Operator { .. }
                 | Unresolved::BooleanTest { .. }
                 | Unresolved::NullIf { .. }
