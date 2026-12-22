@@ -3358,7 +3358,7 @@ fn build_constraint_violation_error(
         violation.kind = info.kind;
         violation.table_name = Some(info.table_name.as_str().to_string());
         violation.constraint_name.clone_from(&info.constraint_name);
-        violation.index_name.clone_from(&info.index_name);
+        violation.index.clone_from(&info.index);
         violation.column_names = info
             .column_names
             .iter()

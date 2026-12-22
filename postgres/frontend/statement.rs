@@ -414,7 +414,7 @@ impl Statement {
             },
         }
         .map_err(|error| {
-            crate::catalog::name_violated_key(self.inner.get_connection(), error).into()
+            crate::catalog::describe_violated_key(self.inner.get_connection(), error).into()
         });
         self.finish_step(result, was_in_tx, waker)
     }

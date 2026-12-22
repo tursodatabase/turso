@@ -315,6 +315,68 @@ fn constraint_details_show_the_label_of_an_enum_key() {
     }
 }
 
+/// The keys are as PostgreSQL 18.7 prints them, without the COLLATE.
+#[test]
+fn constraint_details_show_the_keys_as_postgres_prints_them() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE DOMAIN di AS int",
+        "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1'",
+        r#"CREATE TABLE t (s text, n int, "Q x" int PRIMARY KEY)"#,
+        "INSERT INTO t VALUES ('a', 1, 1)",
+        "CREATE TABLE dup (s text, n int)",
+        "INSERT INTO dup VALUES ('a', 1), ('a', 1)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let insert = "INSERT INTO t VALUES ('a', 1, 2)";
+    for (index, sql, detail) in [
+        (
+            None,
+            "INSERT INTO t VALUES ('b', 2, 1)",
+            r#"Key ("Q x")=(1) already exists."#,
+        ),
+        (
+            Some(r#"CREATE UNIQUE INDEX u ON t (lower(s) COLLATE "C")"#),
+            insert,
+            "Key (lower(s))=(a) already exists.",
+        ),
+        (
+            Some(r#"CREATE UNIQUE INDEX u ON t (s COLLATE "C", (n + 1), (n::text), (s || 'b'))"#),
+            insert,
+            "Key (s, (n + 1), (n::text), (s || 'b'::text))=(a, 2, 1, ab) already exists.",
+        ),
+        (
+            Some("CREATE UNIQUE INDEX u ON t ((n::di))"),
+            insert,
+            "Key ((n::di))=(1) already exists.",
+        ),
+        (
+            Some("CREATE UNIQUE INDEX u ON t (f(n))"),
+            insert,
+            "Key (f(n))=(2) already exists.",
+        ),
+        (
+            None,
+            r#"CREATE UNIQUE INDEX d ON dup (upper(s) COLLATE "C", (n * 2))"#,
+            "Key (upper(s), (n * 2))=(A, 2) is duplicated.",
+        ),
+    ] {
+        if let Some(index) = index {
+            conn.execute(index).unwrap();
+        }
+        let e = exec_err(&conn, sql);
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some(detail),
+            "{sql}"
+        );
+        if index.is_some() {
+            conn.execute("DROP INDEX u").unwrap();
+        }
+    }
+}
+
 #[test]
 fn foreign_key_of_incomparable_types_names_the_first_pair_that_fails_in_the_detail() {
     let (_io, conn) = pg_connection();

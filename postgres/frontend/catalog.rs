@@ -4560,18 +4560,17 @@ impl CatalogIndex {
     }
 }
 
-/// Adds the name of the PRIMARY KEY or UNIQUE constraint to `error` when core does
-/// not know it. An unnamed constraint has its index's name from the class row.
-pub(crate) fn name_violated_key(conn: &Connection, mut error: LimboError) -> LimboError {
+/// Completes a PRIMARY KEY or UNIQUE `error`: the name of the constraint when core does not know
+/// it, and the keys as PostgreSQL's `BuildIndexValueDescription` prints them.
+/// Example: `Key (lower(s))=(a) already exists.`
+pub(crate) fn describe_violated_key(conn: &Connection, mut error: LimboError) -> LimboError {
     let LimboError::ConstraintViolation(violation) = &mut error else {
         return error;
     };
-    if violation.constraint_name.is_some()
-        || !matches!(
-            violation.kind,
-            turso_core::ConstraintKind::PrimaryKey | turso_core::ConstraintKind::Unique
-        )
-    {
+    if !matches!(
+        violation.kind,
+        turso_core::ConstraintKind::PrimaryKey | turso_core::ConstraintKind::Unique
+    ) {
         return error;
     }
     // Only a violation with a table name can be matched to a constraint.
@@ -4580,20 +4579,54 @@ pub(crate) fn name_violated_key(conn: &Connection, mut error: LimboError) -> Lim
     };
     let schema = conn.current_schema();
     let (namespace, table) = schema.demangle_name(table);
-    let classes = crate::classes::class_catalog(&schema)
-        .expect("a PostgreSQL database has the class catalog");
-    let table_class = classes
-        .get_by_name(namespace, table)
-        .expect("a table with a key has a class row");
-    let index = classes
-        .indexes_of(table_class.oid)
-        .find(|index| match &violation.index_name {
-            Some(name) => index.engine_name.as_deref() == Some(name.as_str()),
-            // A rowid table's key has no index in core's schema.
-            None => index.engine_name.is_none(),
-        })
-        .expect("the index of a key has a class row");
-    violation.constraint_name = Some(index.relname.clone());
+    if violation.constraint_name.is_none() {
+        // An unnamed constraint has its index's name from the class row.
+        let classes = crate::classes::class_catalog(&schema)
+            .expect("a PostgreSQL database has the class catalog");
+        let table_class = classes
+            .get_by_name(namespace, table)
+            .expect("a table with a key has a class row");
+        let index = classes
+            .indexes_of(table_class.oid)
+            .find(|index| match &violation.index {
+                Some(violated) => index.engine_name.as_deref() == Some(violated.name.as_str()),
+                // A rowid table's key has no index in core's schema.
+                None => index.engine_name.is_none(),
+            })
+            .expect("the index of a key has a class row");
+        violation.constraint_name = Some(index.relname.clone());
+    }
+    let table = schema
+        .get_table(namespace, table)
+        .expect("a table with a key is in the schema");
+    let mode = PrintMode {
+        pretty: true,
+        relation: crate::ruleutils::NamedRelation::Own,
+    };
+    let columns = violation.index.iter().flat_map(|index| &index.columns);
+    let expressions = columns
+        .map(IndexColumn::expression)
+        .chain(std::iter::repeat(None));
+    let keys = violation
+        .column_names
+        .iter()
+        .zip(expressions)
+        .map(|(name, expression)| match expression {
+            Some(expression) => crate::ruleutils::print_index_key(
+                conn,
+                namespace,
+                &table,
+                without_collate(expression),
+                mode,
+            ),
+            None => Ok(quote_identifier(name)),
+        });
+    match keys.collect::<turso_core::Result<Vec<_>>>() {
+        Ok(keys) => violation.column_names = keys,
+        // No DETAIL is better than a wrong one. Example: a failed CREATE UNIQUE INDEX on a user
+        // function, whose name has no schema until the index is stored.
+        Err(_) => violation.values.clear(),
+    }
     error
 }
 
