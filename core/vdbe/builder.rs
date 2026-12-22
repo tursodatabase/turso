@@ -2429,6 +2429,11 @@ impl ProgramBuilder {
         Ok(schema_cookie)
     }
 
+    /// Whether the program starts with a `Transaction` instruction.
+    pub(crate) fn uses_transaction(&self) -> bool {
+        !matches!(self.txn_mode, TransactionMode::None)
+    }
+
     pub(crate) fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
         // Just override the transaction mode when it is None
         if matches!(self.txn_mode, TransactionMode::None) {
