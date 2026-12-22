@@ -1019,6 +1019,8 @@ pub enum ScalarFunc {
     Unhex,
     GetByte,
     SetByte,
+    BooleanToInt,
+    IntToBoolean,
     ZeroBlob,
     LastInsertRowid,
     Replace,
@@ -1119,6 +1121,8 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::Unhex => true,
             ScalarFunc::GetByte => true,
             ScalarFunc::SetByte => true,
+            ScalarFunc::BooleanToInt => true,
+            ScalarFunc::IntToBoolean => true,
             ScalarFunc::ZeroBlob => true,
             ScalarFunc::LastInsertRowid => false,
             ScalarFunc::Replace => true,
@@ -1192,6 +1196,7 @@ impl ScalarFunc {
             | Self::Subtype
             | Self::Unicode
             | Self::GetByte
+            | Self::BooleanToInt
             | Self::ConnTxnId
             | Self::IsAutocommit
             | Self::SequenceWatermark
@@ -1229,6 +1234,7 @@ impl ScalarFunc {
             | Self::TursoVersion
             | Self::SqliteSourceId
             | Self::Hex
+            | Self::IntToBoolean
             | Self::Printf
             | Self::TableColumnsJsonArray
             | Self::BinRecordJsonObject
@@ -1311,6 +1317,8 @@ impl Display for ScalarFunc {
             Self::Unhex => "unhex",
             Self::GetByte => "get_byte",
             Self::SetByte => "set_byte",
+            Self::BooleanToInt => "boolean_to_int",
+            Self::IntToBoolean => "int_to_boolean",
             Self::ZeroBlob => "zeroblob",
             Self::LastInsertRowid => "last_insert_rowid",
             Self::Replace => "replace",
@@ -1475,6 +1483,7 @@ impl ScalarFunc {
             Self::Gcd | Self::Lcm | Self::Repeat => &[2],
             Self::Lpad | Self::Rpad => &[2, 3],
             Self::TestUintEncode | Self::StringReverse => &[1],
+            Self::BooleanToInt | Self::IntToBoolean => &[1],
             // Sequence functions
             Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],

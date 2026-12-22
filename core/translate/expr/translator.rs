@@ -1470,6 +1470,8 @@ fn translate_function_call_expr(
                 | ScalarFunc::Printf
                 | ScalarFunc::GetByte
                 | ScalarFunc::SetByte
+                | ScalarFunc::BooleanToInt
+                | ScalarFunc::IntToBoolean
                 | ScalarFunc::TestUintEncode
                 | ScalarFunc::StringReverse
                 | ScalarFunc::Gcd
