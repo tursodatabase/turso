@@ -35,7 +35,9 @@ struct Args {
     #[command(subcommand)]
     subcommand: Option<SubCmd>,
 
-    /// Simulation mode (fast, chaos, schema-clone-faults, btree-rebalance/btree-rekey, recovery-heavy, fts-merge, fts-snapshots, fts-recovery, ragnarök/ragnarok)
+    /// Simulation mode (fast, chaos, schema-clone-faults,
+    /// btree-rebalance/btree-rekey, foreign-keys, recovery-heavy, fts-merge,
+    /// fts-snapshots, fts-recovery, ragnarök/ragnarok)
     #[arg(long, default_value = "fast")]
     mode: String,
     /// Pick the workloads, the connection count and the fault probabilities from the seed
@@ -276,6 +278,7 @@ fn run_multiprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyh
         "chaos" => 10_000_000,
         "schema-clone-faults" => 10_000,
         "btree-rebalance" | "btree-rekey" => 500_000,
+        "foreign-keys" => 100_000,
         "ragnarök" | "ragnarok" => 1_000_000,
         mode => return Err(anyhow::anyhow!("Unknown mode: {}", mode)),
     };
@@ -470,6 +473,13 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         );
     }
 
+    if whopper.stats.fk_checks > 0 {
+        println!(
+            "\n{} foreign key checks, {} read-write conflicts",
+            whopper.stats.fk_checks, whopper.stats.read_write_conflicts
+        );
+    }
+
     if args.elle.is_some() {
         println!("\nElle history exported to: {}", args.elle_output);
     }
@@ -564,6 +574,13 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
         let p: Vec<Box<dyn Property>> = vec![Box::new(IntegrityCheckProperty)];
 
         (w, p, vec![], vec![])
+    } else if args.mode == "foreign-keys" {
+        let p: Vec<Box<dyn Property>> = vec![
+            Box::new(IntegrityCheckProperty),
+            Box::new(ChildRowsHaveParents::default()),
+        ];
+
+        (fk_sim_workloads(), p, fk_sim_schema(), vec![])
     } else {
         let allow_passive_checkpoint =
             !args.enable_mvcc || args.enable_experimental_mvcc_passive_checkpoint;
@@ -604,6 +621,8 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (10, Box::new(IntegrityCheckWorkload)),
             (15, Box::new(ScanSimWriteWorkload)),
             (8, Box::new(ScanSimCompareWorkload)),
+            (15, Box::new(ForeignKeyWriteWorkload)),
+            (8, Box::new(ForeignKeyCheckWorkload)),
         ];
         let w = match swarm {
             Some(swarm) => {
@@ -630,11 +649,13 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             Box::new(SnapshotStabilityProperty::new()),
             Box::new(RolledBackInsertsNotVisible::new()),
             Box::new(ScanConsistencyProperty),
+            Box::new(ChildRowsHaveParents::default()),
         ];
 
         let mut extra_schema = fts_sim_schema();
         extra_schema.extend(upsert_sim_schema());
         extra_schema.extend(scan_sim_schema());
+        extra_schema.extend(fk_sim_schema());
         (w, p, extra_schema, vec![])
     }
 }
@@ -685,6 +706,7 @@ fn build_inprocess_opts(
         "chaos" => WhopperOpts::chaos(),
         "schema-clone-faults" => WhopperOpts::schema_clone_faults(),
         "btree-rebalance" | "btree-rekey" => WhopperOpts::btree_rebalance(),
+        "foreign-keys" => WhopperOpts::foreign_keys(),
         "ragnarök" | "ragnarok" => WhopperOpts::ragnarok(),
         "recovery-heavy" => WhopperOpts::recovery_heavy(),
         mode => return Err(anyhow::anyhow!("Unknown mode: {}", mode)),
@@ -882,6 +904,7 @@ mod tests {
             ["whopper", "--swarm", "--mode", "fts-merge"],
             ["whopper", "--swarm", "--mode", "btree-rebalance"],
             ["whopper", "--swarm", "--mode", "schema-clone-faults"],
+            ["whopper", "--swarm", "--mode", "foreign-keys"],
             ["whopper", "--swarm", "--mode", "recovery-heavy"],
             ["whopper", "--swarm", "--elle", "list-append"],
         ] {

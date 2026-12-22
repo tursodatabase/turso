@@ -46,6 +46,36 @@ On pushes to main, each iteration uses a new random seed.
 If an iteration fails, the log ends with the command that repeats the run.
 CI does not run swarm profiles in multiprocess mode, because some of these runs take about one hour.
 
+## Foreign keys
+
+Every simulator connection enforces foreign keys (`PRAGMA foreign_keys = ON`).
+The default workloads of the `fast`, `chaos`, and `ragnarok` modes write a parent table and two child tables.
+The parent table `fk_parent` has an `INTEGER PRIMARY KEY` and a `UNIQUE` text key.
+Each child table refers to the parent table by both keys:
+
+- `fk_child_cascade`: both foreign keys cascade on delete and update.
+- `fk_child_set_null`: the foreign key on the rowid sets NULL on delete and cascades on update. The foreign key on the text key has no action, so a parent row with such child rows cannot be deleted, and its text key cannot change.
+
+The `ForeignKeyWrite` workload inserts, upserts, and deletes child rows, changes the foreign keys of child rows, deletes parent rows, changes both parent keys, and updates parent columns that are not keys.
+It uses 12 parent keys and 24 child IDs, so transactions often change the same rows.
+Each statement checks in its WHERE clause that it keeps the foreign keys valid in its own view of the database.
+A concurrent transaction can still delete the parent row or change its key.
+Then the COMMIT of one of the two transactions must fail with `ReadWriteConflict`: COMMIT checks again what the foreign key checks of the transaction read.
+
+The `ForeignKeyCheck` workload runs `PRAGMA foreign_key_check` or a query that looks up the parent row of each child row.
+The `ChildRowsHaveParents` property fails the run if either finds a child row without a parent row.
+A check in a transaction can read the writes of a transaction that is committing, so its result counts only when its own transaction commits.
+The output counts the foreign key checks and the COMMITs that failed with `ReadWriteConflict`.
+
+With the default workloads, a `ReadWriteConflict` is rare, because the transactions write many other tables too.
+The `foreign-keys` mode writes only the foreign key tables, and most of its MVCC runs have at least one `ReadWriteConflict`:
+
+```bash
+cargo run --release -p turso_whopper -- --mode foreign-keys --enable-mvcc
+```
+
+CI runs this mode with 100 random seeds on stable and nightly Rust.
+
 ## FTS in WAL and MVCC
 
 These profiles test full-text search (FTS) in WAL and MVCC.

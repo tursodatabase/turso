@@ -445,6 +445,18 @@ impl WhopperOpts {
         }
     }
 
+    /// Create options for "foreign-keys" mode: no tables other than the ones
+    /// of the foreign key workload.
+    pub fn foreign_keys() -> Self {
+        Self {
+            schema_bias: SchemaBias {
+                num_tables_range: 0..=0,
+                ..SchemaBias::default()
+            },
+            ..Self::fast()
+        }
+    }
+
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
@@ -574,6 +586,10 @@ pub struct Stats {
     pub checkpoint_probes: usize,
     /// Completed comparisons between the access paths of `scan_sim`
     pub scan_checks: usize,
+    /// Completed checks for child rows without a parent row
+    pub fk_checks: usize,
+    /// Commits that failed with `ReadWriteConflict`
+    pub read_write_conflicts: usize,
 }
 
 /// Result of a single simulation step.
@@ -1748,6 +1764,9 @@ impl Whopper {
                     ),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create fiber connection {}: {}", i, e))?;
+            // The foreign key workload needs enforced foreign keys. No other
+            // table has one.
+            conn.set_foreign_keys_enabled(true);
             self.context.fibers.push(SimulatorFiber {
                 connection: conn,
                 yield_injector: Arc::new(SimulatorYieldInjector::new(fiber_yield_seed(

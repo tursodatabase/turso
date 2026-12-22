@@ -80,6 +80,12 @@ pub fn run_worker(
         connections[0].execute("PRAGMA journal_mode = 'mvcc'")?;
     }
 
+    // The foreign key workload needs enforced foreign keys. No other table has
+    // one.
+    for connection in &connections {
+        connection.set_foreign_keys_enabled(true);
+    }
+
     let telemetry = worker_startup_telemetry(&db)?;
 
     // Signal ready
