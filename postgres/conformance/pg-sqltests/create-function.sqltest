@@ -3171,7 +3171,6 @@ expect {
     1|2
 }
 
-@compat-gap "syntax:create-function"
 test select-of-a-column-whose-default-calls-a-function-that-now-calls-itself {
     CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
     CREATE TABLE t (a int, b int DEFAULT g(1));
@@ -3181,10 +3180,6 @@ test select-of-a-column-whose-default-calls-a-function-that-now-calls-itself {
 }
 expect {
     1|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a call of the SQL function g that calls itself is not supported
 }
 
 test added-column-with-a-default-that-calls-a-function-keeps-its-values {
