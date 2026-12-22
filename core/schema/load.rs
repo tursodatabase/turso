@@ -254,7 +254,7 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
         let first = SchemaRowsPart::first(dialect.as_ref());
         steps.push(Box::new(SchemaRows::new(conn.clone(), first)));
         if first == SchemaRowsPart::StateTables {
-            steps.push(Box::new(SchemaStateRows {
+            steps.push(Box::new(StateTableRows {
                 dialect: dialect.clone(),
                 tables: None,
                 reading: None,
@@ -343,7 +343,7 @@ impl LoadStep for SchemaRows {
 /// Reads every row of the dialect's state tables, which [`SchemaRows`] built, and gives
 /// them to [`crate::dialect::Dialect::apply_schema_state_rows`]. Part of the workaround
 /// of [`SchemaRowsPart`].
-struct SchemaStateRows {
+struct StateTableRows {
     dialect: Arc<dyn crate::dialect::Dialect>,
     /// The state tables not read yet. None before the first call of `next_query`.
     tables: Option<Vec<&'static str>>,
@@ -352,7 +352,7 @@ struct SchemaStateRows {
     rows: Vec<crate::dialect::SchemaStateRow>,
 }
 
-impl LoadStep for SchemaStateRows {
+impl LoadStep for StateTableRows {
     fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
         let schema = load.schema();
         let tables = self.tables.get_or_insert_with(|| {

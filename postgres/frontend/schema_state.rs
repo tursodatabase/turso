@@ -94,7 +94,7 @@ pub(crate) fn schema_state(schema: &Schema) -> Option<&SchemaState> {
 pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
     vec![
         Box::new(namespace::NamespaceRows::default()),
-        Box::new(SchemaStateRows::default()),
+        Box::new(SchemaStateLoad::default()),
     ]
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 /// classes and the schemas come after the roles, which their privileges
 /// name.
 #[derive(Default)]
-struct SchemaStateRows {
+struct SchemaStateLoad {
     reading: Option<TableRows>,
     classes: ClassCatalog,
     /// The key of each index, by oid, from `pg_index`.
@@ -187,7 +187,7 @@ impl Table {
     }
 }
 
-impl LoadStep for SchemaStateRows {
+impl LoadStep for SchemaStateLoad {
     fn next_query(&mut self, load: &mut SchemaLoad) -> turso_core::Result<Option<LoadQuery>> {
         let schema = load.schema();
         let read = self.reading.as_ref().map(|reading| reading.table);
@@ -238,7 +238,7 @@ impl LoadStep for SchemaStateRows {
     }
 }
 
-impl SchemaStateRows {
+impl SchemaStateLoad {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
         // The read of the state tables before the tables made the types.
         let types = schema_state(load.schema())
