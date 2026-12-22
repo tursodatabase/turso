@@ -732,23 +732,6 @@ pub trait Dialect: Send + Sync + 'static {
     ///   reaches the call. Its planner never sees the statement.
     fn binding_stops_at_first_error(&self) -> bool;
 
-    /// Whether an ORDER BY or DISTINCT ON term can call an aggregate when the
-    /// query has no GROUP BY and no aggregate in its result columns or HAVING.
-    /// - In SQLite it cannot. A query is an aggregate query when it has a
-    ///   GROUP BY or an aggregate in its result columns (resolve.c, resolveSelectStep, which
-    ///   sets SF_Aggregate before it resolves the ORDER BY). An aggregate in
-    ///   the ORDER BY of another query is a misuse, which the code that reads
-    ///   it reports (expr.c, TK_AGG_FUNCTION).
-    /// - In PostgreSQL, an aggregate is allowed in ORDER BY and DISTINCT ON
-    ///   (parse_agg.c, check_agglevels_and_constraints, EXPR_KIND_ORDER_BY and
-    ///   EXPR_KIND_DISTINCT_ON). It sets p_hasAggs, and transformSelectStmt
-    ///   (analyze.c) then checks the query as an aggregate query
-    ///   (parseCheckAggregates).
-    ///
-    /// When this is true, binding does not report such an aggregate as a
-    /// misuse.
-    fn sort_term_allows_aggregate(&self) -> bool;
-
     /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
     /// an aggregate there aggregates over all the joined rows.
     /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
@@ -764,17 +747,26 @@ pub trait Dialect: Send + Sync + 'static {
     /// `UPDATE t SET a = nope1 WHERE nope2`, SQLite reports `nope1` and PostgreSQL `nope2`.
     fn update_clause_order(&self) -> [UpdateClause; 3];
 
-    /// Whether a HAVING clause makes the query an aggregate query when the
-    /// query has no GROUP BY and no aggregate in its result columns.
-    /// - In SQLite it does not. A query is an aggregate query when it has a
+    /// Whether a HAVING clause, or an aggregate in an ORDER BY or DISTINCT ON
+    /// term, makes the query an aggregate query when the query has no GROUP
+    /// BY and no aggregate in its result columns.
+    /// - In SQLite neither does. A query is an aggregate query when it has a
     ///   GROUP BY or an aggregate in its result columns (resolve.c,
-    ///   resolveSelectStep). Otherwise HAVING is an error: "HAVING clause on
-    ///   a non-aggregate query".
-    /// - In PostgreSQL it does. The query is grouped into one group, even
-    ///   when HAVING calls no aggregate (analyze.c, transformSelectStmt, and
-    ///   parse_agg.c, parseCheckAggregates, which checks a query that has
-    ///   havingQual), so `SELECT 1 FROM t HAVING true` returns one row.
-    fn having_makes_query_grouped(&self) -> bool;
+    ///   resolveSelectStep, which sets SF_Aggregate before it resolves the
+    ///   ORDER BY). Otherwise HAVING is an error: "HAVING clause on a
+    ///   non-aggregate query", and an aggregate in the ORDER BY is a misuse,
+    ///   which the code that reads it reports (expr.c, TK_AGG_FUNCTION).
+    /// - In PostgreSQL both do. An aggregate is allowed in ORDER BY and
+    ///   DISTINCT ON (parse_agg.c, check_agglevels_and_constraints,
+    ///   EXPR_KIND_ORDER_BY and EXPR_KIND_DISTINCT_ON) and sets p_hasAggs.
+    ///   transformSelectStmt (analyze.c) then checks a query that has
+    ///   p_hasAggs or havingQual as an aggregate query (parseCheckAggregates),
+    ///   even when HAVING calls no aggregate, so `SELECT 1 FROM t HAVING true`
+    ///   returns one row.
+    ///
+    /// When this is true, binding does not report an aggregate in ORDER BY
+    /// or DISTINCT ON as a misuse.
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool;
 
     /// Whether a constant expression that can raise an error, such as
     /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.

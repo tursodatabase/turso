@@ -538,10 +538,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn sort_term_allows_aggregate(&self) -> bool {
-        true
-    }
-
     fn update_from_set_computes_aggregates(&self) -> bool {
         false
     }
@@ -552,7 +548,7 @@ impl Dialect for PostgresDialect {
         [Where, Returning, Set]
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
         true
     }
 

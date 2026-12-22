@@ -401,10 +401,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn sort_term_allows_aggregate(&self) -> bool {
-        false
-    }
-
     fn update_from_set_computes_aggregates(&self) -> bool {
         true
     }
@@ -414,7 +410,7 @@ impl Dialect for DialectThatCannotParse {
         [Set, Returning, Where]
     }
 
-    fn having_makes_query_grouped(&self) -> bool {
+    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool {
         false
     }
 
