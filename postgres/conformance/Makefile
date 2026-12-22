@@ -33,15 +33,26 @@ endif
 
 # Ask Cargo for its target directory, because CARGO_TARGET_DIR,
 # CARGO_BUILD_TARGET_DIR and the configuration files of Cargo can all set it.
-TARGET_ROOT := $(shell $(ROOT_DIR)/scripts/cargo-target-dir)
+# $(shell) does not get variables from the make command line, so pass them.
+TARGET_ROOT := $(shell cd $(ROOT_DIR) && $(foreach v,CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR,$(if $($(v)),$(v)="$($(v))")) scripts/cargo-target-dir)
 ifeq ($(TARGET_ROOT),)
     $(error scripts/cargo-target-dir printed no directory)
 endif
+# Cargo reads a relative directory from the current directory, which is not the
+# same in all recipes. Give all of them the absolute path.
+override CARGO_TARGET_DIR := $(TARGET_ROOT)
+export CARGO_TARGET_DIR
 TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
 FUZZ_ARGS ?= --cases 100
-SQLTEST := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest-pg
+# `cargo run` finds the runner that it built, also when a setting such as
+# CARGO_BUILD_TARGET changes the path. See PREBUILT below.
+ifdef PREBUILT
+    SQLTEST := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest-pg
+else
+    SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(RUNNER_PROFILE)
+endif
 
 # Test corpora (relative to this directory)
 PG_TESTS := pg-sqltests

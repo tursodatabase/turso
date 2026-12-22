@@ -34,12 +34,23 @@ endif
 
 # Ask Cargo for its target directory, because CARGO_TARGET_DIR,
 # CARGO_BUILD_TARGET_DIR and the configuration files of Cargo can all set it.
-TARGET_ROOT := $(shell $(ROOT_DIR)/scripts/cargo-target-dir)
+# $(shell) does not get variables from the make command line, so pass them.
+TARGET_ROOT := $(shell cd $(ROOT_DIR) && $(foreach v,CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR,$(if $($(v)),$(v)="$($(v))")) scripts/cargo-target-dir)
 ifeq ($(TARGET_ROOT),)
     $(error scripts/cargo-target-dir printed no directory)
 endif
+# Cargo reads a relative directory from the current directory, which is not the
+# same in all recipes. Give all of them the absolute path.
+override CARGO_TARGET_DIR := $(TARGET_ROOT)
+export CARGO_TARGET_DIR
 TURSODB := $(TARGET_ROOT)/$(TARGET_DIR)/tursodb
-TEST_RUNNER := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest
+# `cargo run` finds the runner that it built, also when a setting such as
+# CARGO_BUILD_TARGET changes the path. See PREBUILT below.
+ifdef PREBUILT
+    TEST_RUNNER := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest
+else
+    TEST_RUNNER := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest $(RUNNER_PROFILE)
+endif
 
 # Test corpora (relative to this directory)
 SQLITE_TESTS := sqlite-sqltests
