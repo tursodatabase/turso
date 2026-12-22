@@ -331,3 +331,52 @@ fn check_reopen(
     let db = db.reopen();
     check(&db.connect_postgres(), "after the reopen");
 }
+
+/// GRANT ON SCHEMA public stores a row for the built-in schema `public`.
+#[test]
+fn recovery_reads_a_table_of_an_enum_of_public_after_grant_on_public() {
+    check_reopen(
+        &[],
+        &[
+            "GRANT USAGE ON SCHEMA public TO PUBLIC",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE t (m mood PRIMARY KEY)",
+            "INSERT INTO t VALUES ('ok'), ('sad')",
+        ],
+        &[("SELECT m::text AS label FROM t ORDER BY m", "sad ; ok")],
+        &[],
+    );
+}
+
+/// One transaction of the log has the GRANT, the type and the table.
+#[test]
+fn recovery_reads_a_table_of_an_enum_of_public_after_grant_in_the_same_transaction() {
+    check_reopen(
+        &[],
+        &[
+            "BEGIN",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "GRANT USAGE ON SCHEMA public TO PUBLIC",
+            "CREATE TABLE t (m mood PRIMARY KEY)",
+            "INSERT INTO t VALUES ('ok'), ('sad')",
+            "COMMIT",
+        ],
+        &[("SELECT m::text AS label FROM t ORDER BY m", "sad ; ok")],
+        &[],
+    );
+}
+
+/// The file has the GRANT, and the log has the type and the table.
+#[test]
+fn recovery_reads_a_table_of_an_enum_of_public_after_grant_in_the_file() {
+    check_reopen(
+        &["GRANT USAGE ON SCHEMA public TO PUBLIC"],
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE t (m mood PRIMARY KEY)",
+            "INSERT INTO t VALUES ('ok'), ('sad')",
+        ],
+        &[("SELECT m::text AS label FROM t ORDER BY m", "sad ; ok")],
+        &[],
+    );
+}

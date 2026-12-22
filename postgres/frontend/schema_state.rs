@@ -280,9 +280,11 @@ pub(crate) const RECOVERED_TABLES: &[&str] = &[
     PgConstraint::NAME,
 ];
 
-/// Applies the rows of [`RECOVERED_TABLES`] that a logical log transaction
-/// wrote or deleted, and rebuilds the typer. Only schemas and types change,
-/// because stored table text names only those. The load reads the rest again.
+/// Applies rows of [`RECOVERED_TABLES`]: the rows that a logical log
+/// transaction wrote or deleted, or all rows at the snapshot of a passive
+/// checkpoint or of a schema load. Then rebuilds the typer. Only schemas and
+/// types change, because stored table text names only those. The load reads
+/// the rest again.
 pub(crate) fn apply_recovered_rows(
     schema: &mut Schema,
     rows: &[SchemaStateRow],
@@ -310,34 +312,35 @@ pub(crate) fn apply_recovered_rows(
         LimboError::Corrupt(format!("the logical log has an invalid row: {row:?}"))
     };
     let mut namespaces = state.namespaces.to_vec();
-    for row in rows {
-        match (row.table, row.values.as_deref()) {
-            (PgNamespace::NAME, values) => {
-                namespaces.retain(|(oid, _)| i64::from(*oid) != row.rowid);
-                if let Some(values) = values {
-                    let name = values.get(namespace::NAME_COLUMN).and_then(Value::to_text);
-                    let oid = Oid::try_from(row.rowid).ok();
-                    let (Some(oid), Some(name)) = (oid, name) else {
-                        return Err(corrupt(row));
-                    };
-                    namespaces.push((oid, name.to_string()));
-                }
-            }
-            // A pg_namespace tombstone is a built-in schema that a statement dropped.
-            (TOMBSTONE_TABLE_NAME, Some(values)) => {
-                let (Some(catalog), Some(oid)) = (
-                    values.first().and_then(Value::as_int),
-                    values.get(1).and_then(Value::as_int),
-                ) else {
-                    return Err(corrupt(row));
-                };
-                if catalog == i64::from(PgNamespace::OID) {
-                    namespaces.retain(|(other, _)| i64::from(*other) != oid);
-                }
-            }
-            // No statement deletes a tombstone, and the rowid does not say which row comes back.
-            (TOMBSTONE_TABLE_NAME, None) => return Err(corrupt(row)),
-            _ => {}
+    // A pg_namespace tombstone hides the built-in row of a schema. A stored row with the
+    // same oid replaces the built-in row: the first GRANT or REVOKE on `public` writes
+    // both. So the tombstones apply before the stored rows, as in
+    // `Schema::load_namespace_names`, and the result does not depend on the order of the
+    // tables in `rows`. A passive checkpoint gives the stored rows first.
+    for row in rows.iter().filter(|row| row.table == TOMBSTONE_TABLE_NAME) {
+        // No statement deletes a tombstone, and the rowid does not say which row comes back.
+        let Some(values) = row.values.as_deref() else {
+            return Err(corrupt(row));
+        };
+        let (Some(catalog), Some(oid)) = (
+            values.first().and_then(Value::as_int),
+            values.get(1).and_then(Value::as_int),
+        ) else {
+            return Err(corrupt(row));
+        };
+        if catalog == i64::from(PgNamespace::OID) {
+            namespaces.retain(|(other, _)| i64::from(*other) != oid);
+        }
+    }
+    for row in rows.iter().filter(|row| row.table == PgNamespace::NAME) {
+        namespaces.retain(|(oid, _)| i64::from(*oid) != row.rowid);
+        if let Some(values) = row.values.as_deref() {
+            let name = values.get(namespace::NAME_COLUMN).and_then(Value::to_text);
+            let oid = Oid::try_from(row.rowid).ok();
+            let (Some(oid), Some(name)) = (oid, name) else {
+                return Err(corrupt(row));
+            };
+            namespaces.push((oid, name.to_string()));
         }
     }
     state.types = Arc::new(state.types.with_changed_rows(rows)?);
