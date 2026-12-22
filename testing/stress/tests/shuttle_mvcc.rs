@@ -206,6 +206,213 @@ fn shuttle_test_lost_updates_slow() {
     runner.run(|| shuttle::future::block_on(lost_updates_scenario(12, 60)));
 }
 
+/// Workers insert child rows, delete parent rows and change parent keys in
+/// concurrent transactions. The COMMIT of one of two transactions that
+/// conflict fails, so no child row is left without its parent row (#5955).
+/// With `child_indexes`, the checks of a parent row probe an index on each
+/// foreign key of the child table. Without, they scan the child table.
+async fn foreign_key_orphans_scenario(num_workers: usize, rounds: usize, child_indexes: bool) {
+    let (db, _dir) = setup_mvcc_db(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+         CREATE TABLE child(
+             id INTEGER PRIMARY KEY,
+             parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE,
+             parent_code TEXT REFERENCES parent(code) ON DELETE CASCADE);
+         INSERT INTO parent VALUES (1, 'a'), (2, 'b');",
+    )
+    .await;
+
+    if child_indexes {
+        let conn = db.connect().unwrap();
+
+        for sql in [
+            "CREATE INDEX child_parent_id ON child(parent_id)",
+            "CREATE INDEX child_parent_code ON child(parent_code)",
+        ] {
+            conn.execute(sql, ()).await.unwrap();
+        }
+    }
+
+    for round in 0..rounds {
+        let barrier = Arc::new(Barrier::new(num_workers));
+        let mut handles = Vec::new();
+
+        for worker in 0..num_workers {
+            let conn = db.connect().unwrap();
+            conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+            let barrier = barrier.clone();
+            let parent = 1 + (round + worker / 2) % 2;
+            let code = if parent == 1 { "a" } else { "b" };
+            let statements = if worker % 2 == 0 {
+                let id = 100 + round * num_workers + worker;
+
+                vec![format!(
+                    "INSERT INTO child VALUES ({id}, {parent}, NULL), ({}, NULL, '{code}')",
+                    id + 10_000
+                )]
+            } else if worker % 4 == 1 {
+                vec![format!("DELETE FROM parent WHERE id = {parent}")]
+            } else {
+                vec![format!(
+                    "UPDATE parent SET code = '{code}x' WHERE id = {parent}"
+                )]
+            };
+            // The two workers of a pair take turns: both take their snapshot
+            // before the other workers write, only one of them does, or none
+            // does. A worker that does not takes it at its first statement.
+            let early_snapshot = match (round + worker / 2) % 4 {
+                0 => true,
+                1 => worker % 2 == 0,
+                2 => worker % 2 == 1,
+                _ => false,
+            };
+            handles.push(turso_stress::future::spawn(async move {
+                conn.execute("BEGIN CONCURRENT", ()).await.unwrap();
+
+                if early_snapshot {
+                    query_i64(&conn, "SELECT count(*) FROM parent").await;
+                }
+
+                barrier.wait();
+                let mut result = Ok(0);
+
+                for sql in &statements {
+                    result = conn.execute(sql, ()).await;
+
+                    if result.is_err() {
+                        break;
+                    }
+                }
+
+                if result.is_ok() {
+                    result = conn.execute("COMMIT", ()).await;
+                }
+
+                match result {
+                    Ok(_) => false,
+                    Err(turso::Error::BusySnapshot(message))
+                        if message.starts_with("could not serialize access") =>
+                    {
+                        let _ = conn.execute("ROLLBACK", ()).await;
+                        true
+                    }
+                    Err(turso::Error::Error(message)) if message == "Write-write conflict" => {
+                        let _ = conn.execute("ROLLBACK", ()).await;
+                        true
+                    }
+                    Err(turso::Error::Constraint(message))
+                        if message.contains("FOREIGN KEY constraint failed") =>
+                    {
+                        let _ = conn.execute("ROLLBACK", ()).await;
+                        false
+                    }
+                    Err(turso::Error::Busy(_) | turso::Error::BusySnapshot(_)) => {
+                        let _ = conn.execute("ROLLBACK", ()).await;
+                        false
+                    }
+                    Err(error) => panic!("unexpected error: {error:?}"),
+                }
+            }));
+        }
+
+        let mut conflicted = Vec::with_capacity(num_workers);
+
+        for handle in handles {
+            conflicted.push(handle.await.unwrap());
+        }
+
+        // Workers 2k and 2k + 1 write the same parent. A conflict fails one of
+        // the two, never both.
+        for pair in conflicted.chunks_exact(2) {
+            assert!(
+                !(pair[0] && pair[1]),
+                "round {round}: both transactions of a conflicting pair failed"
+            );
+        }
+
+        let conn = db.connect().unwrap();
+        let orphans = query_i64(
+            &conn,
+            "SELECT count(*) FROM child WHERE \
+             (parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM parent)) \
+             OR (parent_code IS NOT NULL AND parent_code NOT IN (SELECT code FROM parent))",
+        )
+        .await;
+        assert_eq!(orphans, 0, "round {round} left child rows without a parent");
+        // Bring the parents back for the next round.
+        conn.execute("DELETE FROM child", ()).await.unwrap();
+        conn.execute("DELETE FROM parent", ()).await.unwrap();
+        conn.execute("INSERT INTO parent VALUES (1, 'a'), (2, 'b')", ())
+            .await
+            .unwrap();
+    }
+}
+
+#[test]
+fn shuttle_test_foreign_key_orphans() {
+    let scheduler = RandomScheduler::new(100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(|| shuttle::future::block_on(foreign_key_orphans_scenario(4, 4, true)));
+}
+
+#[test]
+fn shuttle_test_foreign_key_orphans_without_child_indexes() {
+    let scheduler = RandomScheduler::new(100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(|| shuttle::future::block_on(foreign_key_orphans_scenario(4, 4, false)));
+}
+
+/// Workers insert child rows of one parent row while another worker updates a
+/// column of the parent that is not a key. Neither conflicts with the other, so
+/// every transaction commits.
+async fn foreign_key_no_false_conflict_scenario(num_child_writers: usize, rounds: usize) {
+    let (db, _dir) = setup_mvcc_db(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1, 'a');",
+    )
+    .await;
+
+    for round in 0..rounds {
+        let barrier = Arc::new(Barrier::new(num_child_writers + 1));
+        let mut handles = Vec::new();
+
+        for worker in 0..=num_child_writers {
+            let conn = db.connect().unwrap();
+            conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+            let barrier = barrier.clone();
+            let sql = if worker == 0 {
+                format!("UPDATE parent SET name = 'round {round}' WHERE id = 1")
+            } else {
+                let id = 100 + round * num_child_writers + worker;
+                format!("INSERT INTO child VALUES ({id}, 1)")
+            };
+            handles.push(turso_stress::future::spawn(async move {
+                conn.execute("BEGIN CONCURRENT", ()).await.unwrap();
+                query_i64(&conn, "SELECT count(*) FROM parent").await;
+                barrier.wait();
+                conn.execute(&sql, ()).await.unwrap();
+                conn.execute("COMMIT", ()).await.unwrap();
+            }));
+        }
+
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
+
+    let conn = db.connect().unwrap();
+    let children = query_i64(&conn, "SELECT count(*) FROM child").await;
+    assert_eq!(children, (num_child_writers * rounds) as i64);
+}
+
+#[test]
+fn shuttle_test_foreign_key_no_false_conflict() {
+    let scheduler = RandomScheduler::new(100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(|| shuttle::future::block_on(foreign_key_no_false_conflict_scenario(3, 4)));
+}
+
 async fn snapshot_isolation_scenario(num_writers: usize, num_readers: usize, writer_rounds: i64) {
     let (db, _dir) = setup_mvcc_db("CREATE TABLE t(id INTEGER PRIMARY KEY, val INTEGER)").await;
 
