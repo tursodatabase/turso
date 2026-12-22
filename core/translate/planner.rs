@@ -1220,31 +1220,14 @@ pub(super) fn append_vtab_predicates_to_where_clause(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let reads_only_earlier_tables = resolver
-        .catalog
-        .dialect
-        .table_function_arguments_read_only_earlier_tables();
     for mut expr in vtab_predicates.drain(..) {
         let table_function = vtab_predicate_table_id(&expr)
             .expect("a table-function argument must constrain its hidden column");
-        let hidden_tables = if reads_only_earlier_tables {
-            tables_from(table_references, table_function)
-        } else {
-            Vec::new()
-        };
         let argument_scope = BindScope {
             completion: crate::translate::expr::FinishMode::Place(
                 crate::dialect::ExprClauseKind::FromFunction,
             ),
-            ..if reads_only_earlier_tables {
-                BindScope {
-                    aliases: &[],
-                    hidden_tables: &hidden_tables,
-                    ..*scope
-                }
-            } else {
-                *scope
-            }
+            ..*scope
         };
         bind_names_and_subqueries(
             &mut expr,
@@ -1274,16 +1257,6 @@ pub(super) fn append_vtab_predicates_to_where_clause(
         });
     }
     Ok(())
-}
-
-/// The table `first` and every table listed after it.
-fn tables_from(table_references: &TableReferences, first: TableInternalId) -> Vec<TableInternalId> {
-    table_references
-        .joined_tables()
-        .iter()
-        .skip_while(|table| table.internal_id != first)
-        .map(|table| table.internal_id)
-        .collect()
 }
 
 /// Get the source table from `hidden_column = +(argument)`.

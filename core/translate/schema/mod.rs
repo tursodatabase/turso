@@ -2944,32 +2944,25 @@ pub(super) fn emit_schema_cookie(resolver: &Resolver, program: &mut ProgramBuild
     });
 }
 
-/// Whether a relation of `namespace` already has `name`, in a dialect whose
-/// relation names are unique per schema across kinds. Ok(true) when
-/// `if_not_exists` makes the statement skip; an error when the name is
-/// taken and the statement has no IF NOT EXISTS; Ok(false) when the name
-/// is free, or the dialect keeps its own, kind-specific rules.
+/// Whether CREATE ... IF NOT EXISTS must do nothing because a relation of `namespace` already
+/// has `name`. Without `if_not_exists`, a taken name is an error. A dialect can accept a taken
+/// name ([crate::dialect::DialectChecks::check_taken_relation_name]), and then this is false.
 pub(super) fn relation_name_is_taken(
     resolver: &Resolver,
     namespace: NamespaceRef,
     name: &str,
     if_not_exists: bool,
 ) -> Result<bool> {
-    if !resolver
-        .catalog
-        .dialect
-        .relation_names_unique_across_kinds()
-    {
-        return Ok(false);
-    }
     let taken = resolver.with_schema(namespace.database_id, |schema| {
         schema.relation_kind(namespace.id, name).is_some()
     });
     if !taken {
         return Ok(false);
     }
-    if if_not_exists {
-        return Ok(true);
+    let checks = resolver.catalog.dialect.checks();
+    match checks.check_taken_relation_name(name) {
+        Ok(()) => Ok(false),
+        Err(LimboError::DuplicateTable(_)) if if_not_exists => Ok(true),
+        Err(error) => Err(error),
     }
-    bail_error!(DuplicateTable, "relation \"{name}\" already exists")
 }

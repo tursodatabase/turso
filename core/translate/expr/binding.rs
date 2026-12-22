@@ -3387,7 +3387,12 @@ fn add_aggregate_of_query<'s>(
         // (analyze.c, parseCheckAggregates). tursopg does not compute such an
         // aggregate, so the code that reads it reports the misuse (42803).
         // Adding the aggregate to this query would replace this arm.
-        SubqueryOrigin::SelectOrderBy if resolver.catalog.dialect.sort_term_allows_aggregate() => {
+        SubqueryOrigin::SelectOrderBy
+            if resolver
+                .catalog
+                .dialect
+                .having_or_sort_aggregate_makes_query_grouped() =>
+        {
             return Ok(owner_clause);
         }
         _ if resolver.catalog.dialect.binding_stops_at_first_error() => {

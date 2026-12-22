@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, StoredNames, TableChange, TempTriggerOfRenamedTable,
+    DropColumn, NewOwner, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames,
+    TableChange, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -690,28 +690,20 @@ pub(super) fn translate_alter_table(
             // A REFERENCES clause of the dropped column goes away with the
             // column. A FOREIGN KEY table constraint on it refuses the drop or
             // goes away too, as the dialect says.
-            match resolver.catalog.dialect.drop_column_in_table_foreign_key() {
-                DropColumnInTableForeignKey::Refuse => {
-                    if let Some(child) = btree
-                        .foreign_keys
-                        .iter()
-                        .filter(|fk| fk.placement == ConstraintPlacement::Table)
-                        .find_map(|fk| {
-                            fk.child_columns.iter().find(|c| {
-                                crate::schema::ident::same(
-                                    resolver.schema().ident_rules(),
-                                    c,
-                                    column_name,
-                                )
-                            })
-                        })
-                    {
-                        return Err(LimboError::UndefinedColumn(format!(
-                            "error in table {table_name} after drop column: unknown column \"{child}\" in foreign key definition"
-                        )));
-                    }
-                }
-                DropColumnInTableForeignKey::DropConstraint => {}
+            let foreign_key_column = btree
+                .foreign_keys
+                .iter()
+                .filter(|fk| fk.placement == ConstraintPlacement::Table)
+                .flat_map(|fk| &fk.child_columns)
+                .find(|c| {
+                    crate::schema::ident::same(resolver.schema().ident_rules(), c, column_name)
+                });
+            if let Some(column) = foreign_key_column {
+                resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_drop_of_foreign_key_column(table_name, column)?;
             }
             btree.drop_foreign_keys_of_column(column_name);
 
@@ -1061,25 +1053,11 @@ pub(super) fn translate_alter_table(
                 // bare identifiers qualify. Anything else — (5 + 3), random(),
                 // CURRENT_TIMESTAMP — is permitted only if the table is empty,
                 // checked at runtime (mirroring SQLite's sqlite3ErrorIfNotEmpty).
-                // PostgreSQL instead writes the default into every existing row.
+                // A typed column takes any default, and each existing row stores it (below).
                 let has_non_constant_default = column
                     .default
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
-                // FIXME(pg-attmissingval): older rows have no value for the new column, and
-                // core cannot store a typed value for them as PostgreSQL's attmissingval does.
-                // So each row gets the typed default, which costs a table rewrite.
-                let typed_default = column.default.is_some() && column.value_type().is_some();
-                let rewrites_rows = connection
-                    .dialect()
-                    .add_column_computes_default_for_existing_rows();
-                if typed_default && !rewrites_rows {
-                    return Err(LimboError::NotSupported(
-                        "ADD COLUMN with a DEFAULT, in a typed dialect that does not \
-                         compute the default for the rows that exist"
-                            .to_string(),
-                    ));
-                }
                 // As PostgreSQL: existing rows get NULL cast to the column's domain, so the
                 // domain constraints run. `ADD COLUMN c d` fails when d is NOT NULL.
                 let domain_without_default = column.default.is_none()
@@ -1088,12 +1066,12 @@ pub(super) fn translate_alter_table(
                         Some(ast::Expr::Typed(typed))
                             if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                     );
+                // FIXME(pg-attmissingval): older rows have no value for the new column, and
+                // core cannot store a typed value for them as PostgreSQL's attmissingval does.
+                // So each row gets the typed default, which costs a table rewrite.
                 // As PostgreSQL: `ADD COLUMN c int NOT NULL` fails when the table has rows.
-                computes_default_for_existing_rows = rewrites_rows
-                    && (has_non_constant_default
-                        || typed_default
-                        || domain_without_default
-                        || column.notnull());
+                computes_default_for_existing_rows = column.value_type().is_some()
+                    && (column.default.is_some() || domain_without_default || column.notnull());
                 // A default computed for each row is checked for NULL row by row
                 // in emit_column_constraints_validation.
                 let needs_notnull_check = column.notnull()
