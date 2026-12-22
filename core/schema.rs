@@ -7470,6 +7470,24 @@ pub enum ForeignKeyTargetProblem<'a> {
     ColumnsInOtherOrder { table: &'a str },
 }
 
+impl ForeignKeyTargetProblem<'_> {
+    /// Whether the foreign key cannot reference the relation at all, whatever its columns are.
+    pub(crate) fn is_of_the_relation(&self) -> bool {
+        match self {
+            Self::MissingRelation { .. }
+            | Self::ViewOrSequence { .. }
+            | Self::Index { .. }
+            | Self::VirtualTable { .. } => true,
+            Self::NoPrimaryKey { .. }
+            | Self::MissingColumn { .. }
+            | Self::RepeatedColumn
+            | Self::ColumnCountMismatch
+            | Self::NoMatchingUniqueKey { .. }
+            | Self::ColumnsInOtherOrder { .. } => false,
+        }
+    }
+}
+
 /// A single resolved foreign key where `parent_table == target`.
 ///
 /// Child column names live in `fk.child_columns` — not duplicated here.

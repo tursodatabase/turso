@@ -740,21 +740,32 @@ fn validate(
         // Rules for new tables only: VACUUM creates the tables the database
         // already has as nested statements, and those may break these rules.
         if !is_nested {
-            // Checked here rather than in `create_table` so that databases
-            // where older Turso versions stored such tables still open.
-            for constraint in constraints {
-                if let ast::TableConstraint::ForeignKey {
-                    columns, clause, ..
-                } = &constraint.constraint
-                {
-                    check_foreign_key_columns_exist(
-                        resolver.dialect.as_ref(),
-                        &table,
-                        columns,
-                        clause,
+            // Each UNIQUE and PRIMARY KEY constraint gets an index, so the
+            // dialect checks the types of its columns as in CREATE INDEX.
+            // PostgreSQL makes the indexes after it checks the CHECK
+            // constraints. Then it checks the targets of the foreign keys. This
+            // code gives the errors in the same order.
+            for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
+                if let Some((_, column)) = table.get_column(&key.name) {
+                    check_index_key_column_type(column, binder, connection.mvcc_enabled())?;
+                }
+            }
+            // The table's rows are in rowid order, which orders alias values as integers.
+            if let Some((_, column)) = table.get_rowid_alias_column() {
+                if let Some(ty) = column.value_type() {
+                    check_index_key_column_type(column, binder, connection.mvcc_enabled())?;
+                    // FIXME(pg-opfamily): a table's rows are in rowid order, and no typed
+                    // comparison can change it. PostgreSQL keeps a primary key in an index.
+                    crate::translate::collate::engine_order_collation(
+                        resolver.typer(),
+                        ty,
+                        crate::dialect::KeyRequirement::Order,
                     )?;
                 }
             }
+            // Checked here rather than in `create_table` so that databases
+            // where older Turso versions stored such tables still open.
+            check_foreign_keys(&table, namespace, binder, connection)?;
             if !table.has_rowid {
                 if table.has_autoincrement {
                     bail_parse_error!("AUTOINCREMENT is not allowed on WITHOUT ROWID tables");
@@ -786,52 +797,24 @@ fn validate(
                     bail_parse_error!("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
                 }
             }
-            // Each UNIQUE and PRIMARY KEY constraint gets an index, so the
-            // dialect checks the types of its columns as in CREATE INDEX.
-            // PostgreSQL makes the indexes after it checks the CHECK
-            // constraints. Then it checks the targets of the foreign keys. This
-            // code gives the errors in the same order.
-            for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
-                if let Some((_, column)) = table.get_column(&key.name) {
-                    check_index_key_column_type(column, binder, connection.mvcc_enabled())?;
-                }
-            }
-            // The table's rows are in rowid order, which orders alias values as integers.
-            if let Some((_, column)) = table.get_rowid_alias_column() {
-                if let Some(ty) = column.value_type() {
-                    check_index_key_column_type(column, binder, connection.mvcc_enabled())?;
-                    // FIXME(pg-opfamily): a table's rows are in rowid order, and no typed
-                    // comparison can change it. PostgreSQL keeps a primary key in an index.
-                    crate::translate::collate::engine_order_collation(
-                        resolver.typer(),
-                        ty,
-                        crate::dialect::KeyRequirement::Order,
-                    )?;
-                }
-            }
-            check_foreign_key_targets(&table, namespace, binder, connection)?;
         }
     }
     Ok(())
 }
 
-/// Lets the dialect refuse a foreign key of the new table `table` that
-/// references a table or columns that cannot be its parent key, or columns
-/// whose types cannot be compared with the types of its own columns, and
-/// checks that the role may reference the parent table.
-fn check_foreign_key_targets(
+/// Fails when the new table `table` has a foreign key with a problem of
+/// [check_foreign_key_columns] or with types that cannot be compared, or when
+/// the role may not reference the parent table.
+fn check_foreign_keys(
     table: &BTreeTable,
     namespace: NamespaceRef,
     binder: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let checks = binder.catalog.dialect.checks();
     let schema = binder.catalog.schema();
     let typer = binder.catalog.typer_if_any();
     for fk in &table.foreign_keys {
-        checks.check_foreign_key_target(&|| {
-            foreign_key_target_problem(fk, table, true, namespace, binder)
-        })?;
+        check_foreign_key_columns(fk, table, true, namespace, binder)?;
         check_references_privilege(fk, namespace.database_id, binder, connection)?;
         // PostgreSQL checks the privilege before the types.
         if references_new_table(fk, table, namespace) {
@@ -925,35 +908,46 @@ pub(super) fn check_references_privilege(
     )
 }
 
-/// Fails with the error of `dialect` when `columns`, the child columns of a
-/// FOREIGN KEY table constraint, or the columns of its `ON DELETE SET NULL
-/// (..)` in `clause`, name a column that `table` does not have, or when such
-/// a SET column is not one of `columns`.
-pub(super) fn check_foreign_key_columns_exist(
+/// Checks the parent table of `fk`, a foreign key of `table`, then the columns
+/// of `table` that it names, then the parent columns. PostgreSQL gives the
+/// errors in this order (ATAddForeignKeyConstraint). For `table_is_new`, see
+/// [foreign_key_target_problem].
+pub(super) fn check_foreign_key_columns(
+    fk: &ForeignKey,
+    table: &BTreeTable,
+    table_is_new: bool,
+    namespace: NamespaceRef,
+    binder: &Resolver,
+) -> Result<()> {
+    let checks = binder.catalog.dialect.checks();
+    let problem = || foreign_key_target_problem(fk, table, table_is_new, namespace, binder);
+    checks
+        .check_foreign_key_target(&|| problem().filter(|problem| problem.is_of_the_relation()))?;
+    check_foreign_key_columns_exist(binder.catalog.dialect.as_ref(), table, fk)?;
+    checks.check_foreign_key_target(&problem)
+}
+
+/// Fails with the error of `dialect` when a child column of `fk`, or a column
+/// of its `ON DELETE SET NULL (..)`, is not a column of `table`, or when such a
+/// SET column is not a child column of `fk`.
+fn check_foreign_key_columns_exist(
     dialect: &dyn crate::dialect::Dialect,
     table: &BTreeTable,
-    columns: &[ast::IndexedColumn],
-    clause: &ast::ForeignKeyClause,
+    fk: &ForeignKey,
 ) -> Result<()> {
     use crate::dialect::Refusal;
-    let names = columns.iter().map(|c| &c.col_name);
-    if let Some(unknown) = names
-        .chain(clause.on_delete_set_columns())
-        .find(|name| table.get_column(name.as_str()).is_none())
+    let set_columns = fk.on_delete_set_columns.iter();
+    if let Some(unknown) = (fk.child_columns.iter())
+        .chain(set_columns.clone())
+        .find(|name| table.get_column(name).is_none())
     {
-        return Err(dialect.refusal_error(Refusal::MissingForeignKeyColumn {
-            column: unknown.as_str(),
-        }));
+        return Err(dialect.refusal_error(Refusal::MissingForeignKeyColumn { column: unknown }));
     }
     let rules = table.name.rules();
-    if let Some(outside) = clause.on_delete_set_columns().find(|set| {
-        !columns
-            .iter()
-            .any(|c| crate::schema::ident::same(rules, c.col_name.as_str(), set.as_str()))
+    if let Some(outside) = set_columns.clone().find(|set| {
+        !(fk.child_columns.iter()).any(|column| crate::schema::ident::same(rules, column, set))
     }) {
-        return Err(dialect.refusal_error(Refusal::DeleteSetColumnNotInKey {
-            column: outside.as_str(),
-        }));
+        return Err(dialect.refusal_error(Refusal::DeleteSetColumnNotInKey { column: outside }));
     }
     Ok(())
 }
@@ -963,7 +957,7 @@ pub(super) fn check_foreign_key_columns_exist(
 /// foreign key can reference `table` before the schema has it. If
 /// `table_is_new` is false, the schema has `table` and its unique indexes, as
 /// for ALTER TABLE.
-pub(super) fn foreign_key_target_problem<'a>(
+fn foreign_key_target_problem<'a>(
     fk: &'a ForeignKey,
     table: &BTreeTable,
     table_is_new: bool,

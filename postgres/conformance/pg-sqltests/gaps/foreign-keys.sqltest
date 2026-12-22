@@ -575,3 +575,66 @@ test fk-on-delete-set-null-column-list-in-create-schema-has-a-quoted-column {
 expect {
     1|t
 }
+
+# PostgreSQL looks at the parent table of a key before the columns of the key, and at the
+# keys one after the other.
+test fk-to-a-missing-table-with-a-set-column-outside-the-key {
+    CREATE TABLE c (a int, b int, FOREIGN KEY (a) REFERENCES nosuch ON DELETE SET NULL (b));
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+
+test fk-to-a-missing-table-with-a-missing-column {
+    CREATE TABLE c (a int, FOREIGN KEY (zz) REFERENCES nosuch);
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+
+test added-fk-to-a-missing-table-with-a-set-column-outside-the-key {
+    CREATE TABLE c (a int, b int);
+    ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES nosuch ON DELETE SET NULL (b);
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+
+test fk-to-a-sequence-with-a-missing-column {
+    CREATE SEQUENCE s;
+    CREATE TABLE c (a int, FOREIGN KEY (zz) REFERENCES s);
+}
+@sqlstate 42809
+expect error {
+    referenced relation "s" is not a table
+}
+
+test fk-with-a-missing-column-after-an-fk-to-a-missing-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (a int, FOREIGN KEY (a) REFERENCES nosuch, FOREIGN KEY (zz) REFERENCES p);
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+
+test fk-with-a-missing-column-and-a-missing-parent-column {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (a int, FOREIGN KEY (yy) REFERENCES p (zz));
+}
+@sqlstate 42703
+expect error {
+    column "yy" referenced in foreign key constraint does not exist
+}
+
+test fk-to-a-table-without-a-key-with-a-set-column-outside-the-key {
+    CREATE TABLE p (id int);
+    CREATE TABLE c (a int, b int, FOREIGN KEY (a) REFERENCES p ON DELETE SET NULL (b));
+}
+@sqlstate 42P10
+expect error {
+    column "b" referenced in ON DELETE SET action must be part of foreign key
+}
