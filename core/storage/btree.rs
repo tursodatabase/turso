@@ -69,10 +69,9 @@ use std::{
     sync::Arc,
 };
 
-/// Maximum number of key values to store on the stack when converting registers to ValueRefs
-/// during seeking. Since we use a SmallVec it'll gracefully fall back to heap allocating beyond
-/// this threshold.
-const STACK_ALLOC_KEY_VALS_MAX: usize = 16;
+/// The values of the key of a seek. A key with more than 16 values uses the heap.
+/// Fill it in its place: the compiler copies all its bytes when `collect` returns it.
+type KeyValues<'a> = SmallVec<[ValueRef<'a>; 16]>;
 
 #[inline(always)]
 fn write_varint_to_vec(value: u64, payload: &mut crate::alloc::Vec<u8>) -> Result<()> {
@@ -2340,10 +2339,10 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_move_to_unpacked: index_info required");
 
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        let mut key_values = KeyValues::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         self.indexbtree_move_to_internal(cmp, record_comparer, &key_values)
     }
@@ -2568,11 +2567,10 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_seek_unpacked: index_info required");
 
-        // SmallVec stores up to MAX_STACK_KEY_VALUES on the stack, spilling to heap only if exceeded
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        let mut key_values = KeyValues::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         tracing::debug!(
             "Using record comparison strategy for seek: {:?}",
