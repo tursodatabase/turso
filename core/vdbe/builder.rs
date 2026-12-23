@@ -1481,7 +1481,10 @@ impl ProgramBuilder {
             .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
         // Any function can raise at runtime, and so can a sequence
         // next-value check; see Self::may_abort.
-        if matches!(insn, Insn::Function { .. } | Insn::SequenceComputeNext { .. }) {
+        if matches!(
+            insn,
+            Insn::Function { .. } | Insn::SequenceComputeNext { .. }
+        ) {
             self.emitted_function_call = true;
         }
 
