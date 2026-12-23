@@ -85,6 +85,10 @@ pub trait AggregateState: Debug + Send + Sync {
     /// `direct_args` are the direct arguments of a call with WITHIN GROUP, and empty for other
     /// calls. Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
     fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value>;
+
+    /// The aggregate's value so far. More rows can come after this, so do not throw away the
+    /// state. `sum(x) OVER (ORDER BY y)` needs this to give a running total.
+    fn value(&mut self, context: &CallContext<'_>) -> Result<Value>;
 }
 
 /// The rows of one call of a function in FROM.
@@ -162,6 +166,32 @@ pub enum NodeOp {
     },
     /// Checks a LIMIT or OFFSET value. Returns a non-negative count, or NULL for no limit.
     LimitOffsetCheck { clause: &'static str },
+    /// Checks a frame offset. Runs once per query. Gives back the offset to use: a row count for
+    /// ROWS, a group count for GROUPS, and a value for [NodeOp::RangeBound] for RANGE. Example:
+    /// `ROWS -1 PRECEDING` fails with 22013 in PostgreSQL. Same job as PostgreSQL's
+    /// calculate_frame_offsets.
+    FrameOffset {
+        mode: ast::FrameMode,
+        bound: FrameBoundPosition,
+    },
+    /// Is this row inside the RANGE bound? Takes three arguments: the row's ORDER BY value, the
+    /// current row's ORDER BY value, and the offset. Example: with `RANGE 2 PRECEDING` and
+    /// current value 10, a row with 8 is inside and a row with 7 is not.
+    RangeBound {
+        bound: FrameBoundPosition,
+        preceding: bool,
+        order: ast::SortOrder,
+        nulls: Option<ast::NullsOrder>,
+        key: ast::TypeId,
+        offset: ast::TypeId,
+    },
+    /// Checks the count n of `nth_value(x, n)`. Returns n, or NULL when the result is NULL.
+    /// Example: `nth_value(x, 0)` fails with 22016 in PostgreSQL.
+    NthValueCount,
+    /// The value of `ntile(n)`. Takes n, the number of rows in the partition, and the number of
+    /// rows before the current row, counted from the first row where n is not NULL.
+    /// Example: `ntile(0)` fails with 22014 in PostgreSQL.
+    Ntile,
     /// [ast::Typed::Relabel] to `ty`. See [super::DialectTyper::relabel_changes_stored_form].
     Relabel { ty: ast::TypeId },
     /// Fails when the value of an [ast::Typed::CoerceToDomain] is NULL.
@@ -315,6 +345,13 @@ impl PartialEq for DialectAggregateState {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.as_ref(), other.0.as_ref())
     }
+}
+
+/// The start or the end of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBoundPosition {
+    Start,
+    End,
 }
 
 /// The array operations of one node, as its instructions store them.
