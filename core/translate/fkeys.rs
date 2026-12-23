@@ -239,6 +239,26 @@ pub(super) fn open_read_table(
     tcur
 }
 
+/// Ends the use of `cursor_id`, which a check of `fk_ref` opened on the child
+/// table or on the parent table of the key.
+///
+/// The check runs for each row that the statement writes, and it opens the
+/// cursor each time. OpenRead keeps a cursor that is open on the same b-tree,
+/// which costs much less than a new cursor. So the cursor stays open until the
+/// statement ends. SQLite does this for the scans of child rows only. But when
+/// the key references its own table, the statement writes the table that the
+/// cursor reads. Then each write would save the position of the open cursor,
+/// so the cursor is closed.
+pub(super) fn close_probe_cursor(
+    program: &mut ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    cursor_id: usize,
+) {
+    if fk_ref.is_self_referencing() {
+        program.emit_insn(Insn::Close { cursor_id });
+    }
+}
+
 /// Copy the first `len` registers of the key starting at `src_start` to a
 /// fresh block and apply the affinities of the comparison that `search`
 /// selects for those key columns. As in SQLite, a comparison without
@@ -312,9 +332,7 @@ where
     program.preassign_label_to_next_insn(lbl_found);
     on_found(program)?;
 
-    // Join & close once
     program.preassign_label_to_next_insn(lbl_join);
-    program.emit_insn(Insn::Close { cursor_id: icur });
     Ok(())
 }
 
@@ -414,7 +432,7 @@ where
     });
 
     program.preassign_label_to_next_insn(done);
-    program.emit_insn(Insn::Close { cursor_id: icur });
+    close_probe_cursor(program, fk_ref, icur);
     Ok(())
 }
 
@@ -553,7 +571,7 @@ where
     });
 
     program.preassign_label_to_next_insn(done);
-    program.emit_insn(Insn::Close { cursor_id: ccur });
+    close_probe_cursor(program, fk_ref, ccur);
     Ok(())
 }
 
@@ -1606,11 +1624,11 @@ pub(super) fn emit_fk_child_new_key_check(
             rowid_reg: tmp,
             target_pc: violation,
         });
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
         program.preassign_label_to_next_insn(violation);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         emit_missing_parent(program)?;
     } else {
         let idx = fk_ref
@@ -1654,6 +1672,7 @@ pub(super) fn emit_fk_child_new_key_check(
             |_| Ok(()),
             &emit_missing_parent,
         )?;
+        close_probe_cursor(program, fk_ref, icur);
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
     }
 

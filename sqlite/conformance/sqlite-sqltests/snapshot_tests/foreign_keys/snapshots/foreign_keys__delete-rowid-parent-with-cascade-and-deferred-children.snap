@@ -14,12 +14,12 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4                 p5  comment
-   0  Init            0  29   0                      0  Start at 29
+   0  Init            0  27   0                      0  Start at 27
    1  OpenWrite       0   2   0                      0  root=2; iDb=0
-   2  SeekRowid       0   1  28                      0  if (r[1]!=cursor 0 for table p_rowid.rowid) goto 28
+   2  SeekRowid       0   1  26                      0  if (r[1]!=cursor 0 for table p_rowid.rowid) goto 26
    3  RowId           0   2   0                      0  r[2]=p_rowid.rowid
    4    RowId         0   3   0                      0  r[3]=p_rowid.rowid
-   5    IsNull        3  15   0                      0  if (r[3]==NULL) goto 15
+   5    IsNull        3  14   0                      0  if (r[3]==NULL) goto 14
    6    OpenRead      1   4   0  k(2,B)              0  =c_deferred, root=4, iDb=0
    7    Rewind        1  14   0                      0  Rewind  c_deferred
    8      Column      1   0   4                      0  r[4]=c_deferred.pid
@@ -28,24 +28,22 @@ addr  opcode         p1  p2  p3  p4                 p5  comment
   11      Goto        0  13   0                      0
   12      FkCounter   1   1   0                      0
   13    Next          1   8   0                      0
-  14    Close         1   0   0                      0
-  15    RowId         0   5   0                      0  r[5]=p_rowid.rowid
-  16    IsNull        5  26   0                      0  if (r[5]==NULL) goto 26
-  17    OpenRead      2   3   0  k(2,B,B)            0  =c_rowid, root=3, iDb=0
-  18    Rewind        2  25   0                      0  Rewind  c_rowid
-  19      Column      2   1   6                      0  r[6]=c_rowid.pid
-  20      IsNull      6  24   0                      0  if (r[6]==NULL) goto 24
-  21      Eq          6   5  23  Binary              0  if r[6]==r[5] goto 23
-  22      Goto        0  24   0                      0
-  23      FkCounter   1   0   0                      0
-  24    Next          2  19   0                      0
-  25    Close         2   0   0                      0
-  26    Delete        0   0   0  p_rowid             0
-  27    Program       5  28   1  fk cascade delete   0  subprogram=fk cascade delete
-  28    Halt          0   0   0                      0
-  29    Transaction   0   2  12                      0  iDb=0 tx_mode=Write
-  30    Integer       1   1   0                      0  r[1]=1
-  31    Goto          0   1   0                      0
+  14    RowId         0   5   0                      0  r[5]=p_rowid.rowid
+  15    IsNull        5  24   0                      0  if (r[5]==NULL) goto 24
+  16    OpenRead      2   3   0  k(2,B,B)            0  =c_rowid, root=3, iDb=0
+  17    Rewind        2  24   0                      0  Rewind  c_rowid
+  18      Column      2   1   6                      0  r[6]=c_rowid.pid
+  19      IsNull      6  23   0                      0  if (r[6]==NULL) goto 23
+  20      Eq          6   5  22  Binary              0  if r[6]==r[5] goto 22
+  21      Goto        0  23   0                      0
+  22      FkCounter   1   0   0                      0
+  23    Next          2  18   0                      0
+  24    Delete        0   0   0  p_rowid             0
+  25    Program       5  26   1  fk cascade delete   0  subprogram=fk cascade delete
+  26    Halt          0   0   0                      0
+  27    Transaction   0   2  12                      0  iDb=0 tx_mode=Write
+  28    Integer       1   1   0                      0  r[1]=1
+  29    Goto          0   1   0                      0
    0    Init          0   1   0                      0  Start at 1
    1    Null          0   1   0                      0  r[1]=NULL
    2    OpenRead      0   3   0  k(2,B,B)            0  table=c_rowid, root=3, iDb=0
@@ -57,20 +55,18 @@ addr  opcode         p1  p2  p3  p4                 p5  comment
    8    RowSetAdd     1   2   0                      0
    9  Next            0   4   0                      1
   10  OpenWrite       0   3   0                      0  root=3; iDb=0
-  11  RowSetRead      1  27   6                      0
-  12  NotExists       0  26   6                      0
-  13  FkIfZero       25   0   0                      0
+  11  RowSetRead      1  25   6                      0
+  12  NotExists       0  24   6                      0
+  13  FkIfZero       23   0   0                      0
   14  Column          0   1   7                      0  r[7]=c_rowid.pid
-  15  IsNull          7  25   0                      0  if (r[7]==NULL) goto 25
+  15  IsNull          7  23   0                      0  if (r[7]==NULL) goto 23
   16  OpenRead        1   2   0  k(2,B,B)            0  =p_rowid, root=2, iDb=0
   17  Copy            7   8   0                      0  r[8]=r[7]
-  18  MustBeInt       8  22   0                      0
-  19  NotExists       1  22   8                      0
-  20  Close           1   0   0                      0
-  21  Goto            0  25   0                      0
-  22  Close           1   0   0                      0
-  23  FkIfZero       25   0   0                      0
-  24  FkCounter      -1   0   0                      0
-  25  Delete          0   0   0  c_rowid             0
-  26  Goto            0  11   0                      0
-  27  Halt            0   0   0  fk action           0
+  18  MustBeInt       8  21   0                      0
+  19  NotExists       1  21   8                      0
+  20  Goto            0  23   0                      0
+  21  FkIfZero       23   0   0                      0
+  22  FkCounter      -1   0   0                      0
+  23  Delete          0   0   0  c_rowid             0
+  24  Goto            0  11   0                      0
+  25  Halt            0   0   0  fk action           0
