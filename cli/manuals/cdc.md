@@ -69,6 +69,12 @@ Turn off CDC for the current connection:
 PRAGMA capture_data_changes_conn('off');
 ```
 
+A transaction that captured changes must end before you can turn off CDC, use
+another CDC table, or rename the CDC table. Inside such a transaction these
+statements return an error, and the transaction stays open. You can still change
+the capture mode. If the transaction drops the CDC table, it no longer has captured
+changes, unless a `ROLLBACK TO` can still bring them back.
+
 ## CDC Table Structure
 
 The CDC table (default name: `turso_cdc`) contains the following columns:

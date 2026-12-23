@@ -133,6 +133,41 @@ expect {
     0
 }
 
+# A transaction that captured no change can use another CDC table. The changes
+# and their COMMIT record then go to that table.
+@setup cdc
+test cdc-table-change-before-first-captured-change {
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (1, 1);
+    ROLLBACK TO s1;
+    PRAGMA capture_data_changes_conn('full,other_cdc');
+    INSERT INTO t VALUES (2, 2);
+    RELEASE s1;
+    SELECT count(*) FROM turso_cdc;
+    SELECT change_id, change_txn_id, change_type FROM other_cdc ORDER BY change_id;
+}
+expect {
+    0
+    1|1|1
+    2|1|2
+}
+
+# The mode can change, because the table stays the same.
+@setup cdc
+test cdc-mode-change-after-captured-change {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    PRAGMA capture_data_changes_conn('id,TURSO_CDC');
+    INSERT INTO t VALUES (2, 2);
+    COMMIT;
+    SELECT change_id, change_txn_id, change_type FROM turso_cdc ORDER BY change_id;
+}
+expect {
+    1|1|1
+    2|1|1
+    3|1|2
+}
+
 # DROP TABLE removes the captured changes, so CDC can be turned off.
 @setup cdc
 test cdc-off-after-drop-of-cdc-table {
@@ -203,6 +238,20 @@ expect {
     2|1|2
 }
 
+# ROLLBACK TO can bring back the dropped table and the change in it. That change
+# needs a COMMIT record, so CDC must stay on.
+@setup cdc
+test cdc-off-refused-when-dropped-cdc-table-can-come-back {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    SAVEPOINT s1;
+    DROP TABLE turso_cdc;
+    PRAGMA capture_data_changes_conn('off');
+}
+expect error {
+    cannot turn off CDC or change its table in a transaction that captured changes
+}
+
 @setup cdc
 test cdc-commit-after-rollback-of-dropped-cdc-table {
     BEGIN;
@@ -216,4 +265,20 @@ test cdc-commit-after-rollback-of-dropped-cdc-table {
 expect {
     1|1|1
     2|1|2
+}
+
+# RELEASE of the inner savepoint leaves an outer one that can still bring the
+# table back.
+@setup cdc
+test cdc-off-refused-after-release-of-inner-savepoint {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    SAVEPOINT s1;
+    SAVEPOINT s2;
+    DROP TABLE turso_cdc;
+    RELEASE s2;
+    PRAGMA capture_data_changes_conn('off');
+}
+expect error {
+    cannot turn off CDC or change its table in a transaction that captured changes
 }
