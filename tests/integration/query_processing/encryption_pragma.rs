@@ -722,3 +722,32 @@ fn encryption_pragma_assignments_are_not_read_only() {
         assert!(!stmt.get_program().prepared().is_readonly(), "{sql}");
     }
 }
+
+/// The check in translate sees only the statements of the user, so the
+/// check also runs when a statement starts to write. A frontend creates its
+/// internal tables with statements of the engine. `PRAGMA journal_mode`
+/// writes page 1 without a write transaction, so it checks on its own.
+#[test]
+fn incomplete_encryption_setup_refuses_writes_of_engine_statements() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute(cipher_sql(CIPHER)).unwrap();
+        for sql in ["CREATE TABLE t(v TEXT)", "PRAGMA journal_mode = 'mvcc'"] {
+            let mut engine = conn.prepare_engine_schema_statement(sql).unwrap();
+            let error = engine.run_ignore_rows().unwrap_err().to_string();
+            assert!(
+                error.contains("encryption setup is incomplete"),
+                "{sql}: {error}"
+            );
+            drop(engine);
+            assert_eq!(env.size(), 0, "{sql}");
+        }
+
+        conn.execute(key_sql(KEY)).unwrap();
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
