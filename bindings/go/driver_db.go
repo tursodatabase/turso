@@ -227,56 +227,6 @@ func (c *tursoDbConnection) ExecContext(ctx context.Context, query string, args 
 	return c.execLocked(ctx, query, args)
 }
 
-// execLocked runs one or more SQL statements on c.
-// Caller must hold c.mu and have checked that c is open.
-func (c *tursoDbConnection) execLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	// Multi-statement support for Exec-family
-	var res tursoDbResult
-	offset := 0
-	first := true
-	for {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		rest := query[offset:]
-		if strings.TrimSpace(rest) == "" {
-			break
-		}
-		stmt, tail, err := turso_connection_prepare_first(c.conn, rest)
-		if err != nil {
-			return nil, err
-		}
-		if stmt == nil {
-			break
-		}
-		// Calculate absolute offset advance
-		offset += tail
-
-		// Bind only for the first statement
-		if first {
-			if err := bindArgs(stmt, args); err != nil {
-				_ = turso_statement_finalize(stmt)
-				turso_statement_deinit(stmt)
-				return nil, err
-			}
-		}
-		// Execute statement fully
-		affected, err := c.executeFully(ctx, stmt)
-		if err == nil {
-			res.recordStatement(c.conn, affected)
-		}
-		// finalize and deinit regardless of status
-		_ = turso_statement_finalize(stmt)
-		turso_statement_deinit(stmt)
-		if err != nil {
-			return nil, err
-		}
-		first = false
-		// continue with the rest of the query string
-	}
-	return &res, nil
-}
-
 func (c *tursoDbConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -284,42 +234,6 @@ func (c *tursoDbConnection) QueryContext(ctx context.Context, query string, args
 		return nil, err
 	}
 	return c.queryLocked(ctx, query, args)
-}
-
-// queryLocked prepares and binds a query statement on c.
-// Caller must hold c.mu and have checked that c is open.
-func (c *tursoDbConnection) queryLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	// Only single-statement queries supported here
-	stmt, err := turso_connection_prepare_single(c.conn, query)
-	if err != nil {
-		return nil, err
-	}
-	if err := bindArgs(stmt, args); err != nil {
-		_ = turso_statement_finalize(stmt)
-		turso_statement_deinit(stmt)
-		return nil, err
-	}
-	// Return rows wrapper; do not step yet, leave cursor before first row
-	return &tursoDbRows{
-		conn: c,
-		stmt: stmt,
-	}, nil
-}
-
-func (c *tursoDbConnection) checkOpen() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.checkOpenLocked()
-}
-
-func (c *tursoDbConnection) checkOpenLocked() error {
-	if c.closed || c.conn == nil {
-		return ErrTursoConnClosed
-	}
-	return nil
 }
 
 // SetBusyTimeout sets the busy timeout for this connection in milliseconds.
@@ -345,6 +259,19 @@ func (c *tursoDbConnection) GetBusyTimeout() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.busyTimeout
+}
+
+func (c *tursoDbConnection) checkOpen() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.checkOpenLocked()
+}
+
+func (c *tursoDbConnection) checkOpenLocked() error {
+	if c.closed || c.conn == nil {
+		return ErrTursoConnClosed
+	}
+	return nil
 }
 
 // --- Connector Pattern ---
@@ -486,6 +413,79 @@ func (s *tursoDbStatement) QueryContext(ctx context.Context, args []driver.Named
 		return nil, ErrTursoStmtClosed
 	}
 	return s.conn.QueryContext(ctx, s.sql, args)
+}
+
+// execLocked runs one or more SQL statements on c.
+// Caller must hold c.mu and have checked that c is open.
+func (c *tursoDbConnection) execLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	// Multi-statement support for Exec-family
+	var res tursoDbResult
+	offset := 0
+	first := true
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rest := query[offset:]
+		if strings.TrimSpace(rest) == "" {
+			break
+		}
+		stmt, tail, err := turso_connection_prepare_first(c.conn, rest)
+		if err != nil {
+			return nil, err
+		}
+		if stmt == nil {
+			break
+		}
+		// Calculate absolute offset advance
+		offset += tail
+
+		// Bind only for the first statement
+		if first {
+			if err := bindArgs(stmt, args); err != nil {
+				_ = turso_statement_finalize(stmt)
+				turso_statement_deinit(stmt)
+				return nil, err
+			}
+		}
+		// Execute statement fully
+		affected, err := c.executeFully(ctx, stmt)
+		if err == nil {
+			res.recordStatement(c.conn, affected)
+		}
+		// finalize and deinit regardless of status
+		_ = turso_statement_finalize(stmt)
+		turso_statement_deinit(stmt)
+		if err != nil {
+			return nil, err
+		}
+		first = false
+		// continue with the rest of the query string
+	}
+	return &res, nil
+}
+
+// queryLocked prepares and binds a query statement on c.
+// Caller must hold c.mu and have checked that c is open.
+func (c *tursoDbConnection) queryLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// Only single-statement queries supported here
+	stmt, err := turso_connection_prepare_single(c.conn, query)
+	if err != nil {
+		return nil, err
+	}
+	if err := bindArgs(stmt, args); err != nil {
+		_ = turso_statement_finalize(stmt)
+		turso_statement_deinit(stmt)
+		return nil, err
+	}
+	// Return rows wrapper; do not step yet, leave cursor before first row
+	return &tursoDbRows{
+		conn: c,
+		stmt: stmt,
+	}, nil
 }
 
 // --- driver.Rows ---
