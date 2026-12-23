@@ -873,7 +873,6 @@ impl LimboError {
             | Self::SchemaUpdated
             | Self::SchemaConflict
             | Self::Page1NotAlloc
-            | Self::LiveQueryInvalidated(..)
             | Self::TxTerminated
             | Self::WriteWriteConflict
             | Self::CommitDependencyAborted
@@ -890,6 +889,8 @@ impl LimboError {
             | Self::DependentObjects(..)
             | Self::UndefinedObject { .. }
             | Self::WrongObjectType(..) => false,
+            #[cfg(feature = "live-queries")]
+            Self::LiveQueryInvalidated(..) => false,
         }
     }
 
