@@ -193,7 +193,15 @@ fn index_key_with_collate_is_kept_after_reopening() {
             ["1", "3", "5", "2", "4"],
             "mvcc {mvcc}"
         );
-        assert_eq!(engine_rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+        if mvcc {
+            // The check reads the database file, which gets the keys at a checkpoint.
+            conn.inner()
+                .checkpoint(turso_core::CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(integrity_check(&conn), ["ok"], "mvcc {mvcc}");
     }
 }
 
