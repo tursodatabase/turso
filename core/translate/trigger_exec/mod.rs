@@ -33,10 +33,9 @@ use crate::turso_assert;
 use crate::util::rewrite_select_expressions;
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::{BranchOffset, PreparedProgram};
-use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Result};
+use crate::{bail_error, CaptureDataChangesInfo, Connection, Result};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 mod builder;
 use builder::CompiledTriggerBody;
@@ -177,13 +176,7 @@ impl<'r> TriggerFactory<'r> {
         time: TriggerTime,
     ) -> Result<FiringTriggers> {
         let (event, set_columns) = statement.trigger_event();
-        let connection = self
-            .resolver
-            .fork_shared
-            .trigger_bodies
-            .settings()
-            .connection
-            .clone();
+        let connection = self.resolver.fork_shared.trigger_bodies.connection();
         let triggers = get_triggers_including_temp(
             self.resolver,
             statement.namespace,
@@ -262,7 +255,7 @@ fn compile_body(
 /// assignment to NEW sets.
 fn assigned_column<'a>(table: &'a BTreeTable, column: &ast::Name) -> Result<(usize, &'a Column)> {
     let Some(found) = table.get_column(column.as_str()) else {
-        bail_parse_error!("no such column: NEW.{}", column.as_str());
+        bail_error!(UndefinedColumn, "no such column: NEW.{}", column.as_str());
     };
     Ok(found)
 }
@@ -279,7 +272,9 @@ pub(super) struct TriggerBodies(RefCell<TriggerBodiesState>);
 struct TriggerBodiesState {
     /// What a body takes from the program of the statement. None for a
     /// resolver that does not compile a statement, which fires no trigger.
-    settings: Option<Rc<BodySettings>>,
+    /// The settings are inline, so that a statement that fires no trigger,
+    /// as most statements, makes no allocation for them.
+    settings: Option<BodySettings>,
     /// The nesting level of the program whose statement the resolver
     /// compiles now: 0 for the program of the top-level statement.
     program_depth: usize,
@@ -295,6 +290,7 @@ struct TriggerBodiesState {
 
 /// What a trigger body takes from the program of the statement that fires
 /// it, as a nested program of the statement.
+#[derive(Clone)]
 struct BodySettings {
     connection: Arc<Connection>,
     ident_rules: &'static dyn IdentRules,
@@ -366,12 +362,12 @@ impl TriggerBodies {
     /// `program`, the program of the top-level statement, which runs on
     /// `connection`. Each nested program of the statement has these settings.
     pub(super) fn compile_for(&self, connection: &Arc<Connection>, program: &ProgramBuilder) {
-        self.0.borrow_mut().settings = Some(Rc::new(BodySettings {
+        self.0.borrow_mut().settings = Some(BodySettings {
             connection: connection.clone(),
             ident_rules: program.ident_rules(),
             capture_data_changes_info: program.capture_data_changes_info().clone(),
             mvcc_enabled: program.is_mvcc_enabled(),
-        }));
+        });
     }
 
     /// Runs `compile`, which compiles a statement of a program at the nesting
@@ -389,12 +385,24 @@ impl TriggerBodies {
         result
     }
 
-    fn settings(&self) -> Rc<BodySettings> {
+    /// A copy of the settings, for the compilation of a body.
+    fn settings(&self) -> BodySettings {
         self.0
             .borrow()
             .settings
             .clone()
             .expect("a statement that fires a trigger has the settings of its program")
+    }
+
+    /// The connection of the settings, on which the statement runs.
+    fn connection(&self) -> Arc<Connection> {
+        self.0
+            .borrow()
+            .settings
+            .as_ref()
+            .expect("a statement that fires a trigger has the settings of its program")
+            .connection
+            .clone()
     }
 
     /// The nesting level of a body that the program of the statement that the
@@ -1032,12 +1040,7 @@ fn emit_trigger_when_clause(
     let mut subqueries = Vec::new();
     // The statement that fires the trigger runs on the connection of the
     // bodies, which the factory also reads (see TriggerFactory::of).
-    let connection = resolver
-        .fork_shared
-        .trigger_bodies
-        .settings()
-        .connection
-        .clone();
+    let connection = resolver.fork_shared.trigger_bodies.connection();
     plan_subqueries_in_expr_without_from_clause(
         program,
         &mut subqueries,
@@ -1166,7 +1169,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     .iter()
                     .any(|s| crate::schema::ident::same(table.name.rules(), s, name))
             {
-                crate::bail_parse_error!("no such column: {}", name);
+                bail_error!(UndefinedColumn, "no such column: {}", name);
             }
             return Ok(());
         }
@@ -1203,7 +1206,12 @@ fn rewrite_trigger_expr_single_for_when_clause(
                 return Ok(());
             }
             if !allow_non_trigger_qualified {
-                bail_parse_error!("no such column: {}.{}", ns.as_str(), col.as_str());
+                bail_error!(
+                    UndefinedColumn,
+                    "no such column: {}.{}",
+                    ns.as_str(),
+                    col.as_str()
+                );
             }
         }
         _ => {}
@@ -1243,7 +1251,7 @@ fn resolve_row_reference<'a>(
     {
         return Ok(Some((row, None)));
     }
-    bail_parse_error!("no such column: {ns}.{col}");
+    bail_error!(UndefinedColumn, "no such column: {ns}.{col}");
 }
 
 /// A reference to NEW or OLD, as [resolve_row_reference] resolves it: the

@@ -556,6 +556,7 @@ fn cmd_describe_table_extended(conn: &Connection, table_name: &str, w: &mut dyn 
                 "u" => "UNIQUE",
                 "c" => "CHECK",
                 "f" => "FOREIGN KEY",
+                "n" => "NOT NULL",
                 _ => &ctype,
             };
             constraints.push(format!("{name} ({kind})"));

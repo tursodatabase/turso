@@ -681,6 +681,9 @@ fn supported_key_collation(collation: CollationSeq) -> Result<CollationSeq> {
     if collation.is_custom() {
         return unsupported("custom collations on grouping or dedup keys");
     }
+    if matches!(collation, CollationSeq::Dialect(_)) {
+        return unsupported("grouping or dedup keys that only the dialect can compare");
+    }
     Ok(collation)
 }
 

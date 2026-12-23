@@ -22,7 +22,7 @@ fn test_pg_object_catalog_column_counts(db: TempDatabase) {
         ("pg_conversion", 8),
         ("pg_range", 7),
         ("pg_event_trigger", 7),
-        ("pg_subscription", 17),
+        ("pg_subscription", 18),
         ("pg_largeobject_metadata", 3),
         ("pg_amop", 9),
         ("pg_amproc", 6),
@@ -91,7 +91,7 @@ fn test_physical_catalog_boolean_metadata(db: TempDatabase) {
              WHERE c.relname IN ('indexed', 'plain') ORDER BY c.relname",
         )
         .unwrap();
-    assert_eq!(booleans.get_column_decltype(1).as_deref(), Some("BOOLEAN"));
+    assert_eq!(booleans.get_column_decltype(1).as_deref(), Some("bool"));
     assert_eq!(
         booleans.run_collect_rows().unwrap(),
         vec![
@@ -346,7 +346,7 @@ fn catalogs_report_the_same_objects_after_open_and_after_the_schema_is_read_agai
     assert_eq!(after_open, after_reading_again);
 }
 
-/// Every user table needs a row in the classes table. A file where one is
+/// Every user table needs a row in the stored table of pg_class. A file where one is
 /// missing is corrupt: open must fail, and so must a reload.
 #[test]
 fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_read_again() {
@@ -354,14 +354,12 @@ fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_rea
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE docs (id int)").unwrap();
     conn.inner()
-        .prepare_engine_schema_statement(
-            "DELETE FROM __turso_internal_classes WHERE relname = 'docs'",
-        )
+        .prepare_engine_schema_statement("DELETE FROM pg_class WHERE relname = 'docs'")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
     let expected = format!(
-        "relation \"docs\" of namespace {} has no row in __turso_internal_classes",
+        "relation \"docs\" of namespace {} has no row in pg_class",
         public_namespace(&conn)
     );
 

@@ -1395,6 +1395,38 @@ fn test_interrupt_between_steps_rolls_back_returning_insert() {
     assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM t"), 0);
 }
 
+/// An interrupt before the first step of a statement stops that step. The
+/// next step runs the statement, which then makes its registers and cursor
+/// slots, although its state is not `Init` any more.
+#[test]
+fn test_statement_interrupted_before_its_first_step_runs_at_the_next_step() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+
+    let mut stmt = conn.prepare("SELECT a, a + 1 FROM t").unwrap();
+    stmt.interrupt();
+    match stmt.step().unwrap() {
+        StepResult::Interrupt => {}
+        other => panic!("expected the interrupted statement to stop; got {other:?}"),
+    }
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(
+            row.get_values()
+                .map(|value| value.as_int().expect("an integer column"))
+                .collect::<Vec<_>>(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, vec![vec![1, 2], vec![2, 3]]);
+}
+
 #[test]
 fn test_interrupt_while_mvcc_commit_waits_on_fsync_lets_commit_finish() -> anyhow::Result<()> {
     use crate::queued_io::{QueuedIo, QueuedIoOpKind};

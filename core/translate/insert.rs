@@ -276,7 +276,8 @@ pub(super) fn bind_insert_statement(
         s.get_table(namespace.id, table_name.as_str())
     }) {
         Some(table) => table,
-        None => crate::bail_parse_error!(
+        None => crate::bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&tbl_name)
         ),
@@ -319,7 +320,8 @@ pub(super) fn bind_insert_statement(
         allow_dbpage_write
     } else {
         if table.btree().is_none() {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                UndefinedTable,
                 "no such table: {}",
                 crate::util::table_name_for_error(&tbl_name)
             );
@@ -479,6 +481,14 @@ pub(super) fn bind_insert_statement(
     };
     let targets = bind_insert_columns(&table, columns, num_values)?;
     let value_sources = if let InsertSource::Query(query) = &mut source {
+        // The typer converts each value to its column's type, for any table.
+        resolver
+            .typing
+            .assign_insert_source(&mut query.plan, &|position| {
+                targets
+                    .get(position)
+                    .and_then(|target| target.column(&table))
+            })?;
         let targets = if table.is_strict() && !connection.writes_stored_values() {
             targets.iter().map(|target| target.column(&table)).collect()
         } else {
@@ -502,6 +512,23 @@ pub(super) fn bind_insert_statement(
     } else {
         Vec::new()
     };
+    let upserts = if upsert_actions.is_empty() {
+        turso_assert!(
+            do_updates.is_empty()
+                && reachable_upserts.is_empty()
+                && upsert_row_checks.conflicting_row.is_empty()
+                && upsert_row_checks.updated_row.is_empty(),
+            "an INSERT without ON CONFLICT clauses has no upsert state"
+        );
+        None
+    } else {
+        Some(Box::new(BoundUpserts {
+            upsert_actions,
+            do_updates,
+            reachable_upserts,
+            upsert_row_checks,
+        }))
+    };
     Ok(BoundInsert {
         value_sources,
         table_name: tbl_name.name,
@@ -512,12 +539,9 @@ pub(super) fn bind_insert_statement(
         table_references,
         returning,
         allow_dbpage_write,
-        upsert_actions,
-        do_updates,
-        reachable_upserts,
+        upserts,
         constraints,
         row_checks,
-        upsert_row_checks,
     })
 }
 
@@ -532,11 +556,21 @@ pub(super) struct BoundInsert {
     pub(super) table_references: TableReferences,
     pub(super) returning: BoundReturning,
     allow_dbpage_write: bool,
+    /// The bound ON CONFLICT clauses. None for an INSERT without one, which
+    /// is most INSERTs: see [BoundUpserts].
+    upserts: Option<Box<BoundUpserts>>,
+    constraints: ConstraintsToCheck,
+    row_checks: Vec<row_security::RowCheck>,
+}
+
+/// The ON CONFLICT clauses of an INSERT, bound. Each INSERT is bound into a
+/// boxed [BoundInsert], and the four lists take 120 bytes, so an INSERT
+/// without the clauses keeps none of them.
+#[derive(Default)]
+struct BoundUpserts {
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     do_updates: Vec<Option<BoundDoUpdate>>,
     reachable_upserts: Vec<bool>,
-    constraints: ConstraintsToCheck,
-    row_checks: Vec<row_security::RowCheck>,
     upsert_row_checks: row_security::UpsertRowChecks,
 }
 
@@ -557,13 +591,16 @@ pub(super) fn compile_insert(
         mut table_references,
         mut returning,
         allow_dbpage_write,
+        upserts,
+        constraints,
+        row_checks,
+    } = bound;
+    let BoundUpserts {
         upsert_actions,
         mut do_updates,
         reachable_upserts,
-        constraints,
-        row_checks,
         upsert_row_checks,
-    } = bound;
+    } = upserts.map(|upserts| *upserts).unwrap_or_default();
     let target = &table_references.joined_tables()[0];
     let table = target.table.clone();
     let namespace = target.namespace;
@@ -2568,6 +2605,9 @@ fn bound_column_default<'a>(
     if let Some(default) = column.bound_default() {
         return Ok(Some(Cow::Borrowed(default)));
     }
+    if let Some(null) = resolver.typing.implicit_null_default(column, resolver)? {
+        return Ok(Some(Cow::Owned(null)));
+    }
     let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
         return Ok(None);
     };
@@ -2575,7 +2615,12 @@ fn bound_column_default<'a>(
         return Ok(None);
     };
     let mut default = default.clone();
-    crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+    crate::translate::expr::bind_column_default(
+        &mut default,
+        crate::translate::expr::DefaultBind::Use,
+        column,
+        resolver,
+    )?;
     Ok(Some(Cow::Owned(default)))
 }
 
@@ -2634,8 +2679,28 @@ fn bind_insert_values(
                             // No tables are in scope, so a double-quoted name is a
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
-                            for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
+                            let value_scope = BindScope {
+                                completion: crate::translate::expr::FinishMode::ByCaller,
+                                ..*scope
+                            };
+                            // FIXME(pg-insert-row): PostgreSQL types the whole row before it
+                            // casts, so `VALUES ($1, $1)` into int and text columns fails with
+                            // 42P08. Bind the whole row first, then cast.
+                            for row in values_expr.iter_mut() {
+                                for (position, expr) in row.iter_mut().enumerate() {
+                                    bind_and_rewrite_expr(
+                                        expr,
+                                        Some(&mut no_tables),
+                                        &value_scope,
+                                        resolver,
+                                    )?;
+                                    // Convert each value to its target column's type.
+                                    resolver.typing.assign_insert_value(
+                                        expr,
+                                        || insert_target_column(table, columns, position),
+                                        Some(&no_tables),
+                                    )?;
+                                }
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2850,8 +2915,10 @@ pub(super) struct Insertion<'a> {
     generate_rowid_on_null: bool,
     /// The column values that will be fed to the MakeRecord instruction to insert the row.
     /// If the table has a rowid alias column, it will also be included in this record,
-    /// but a NULL will be stored for it.
-    col_mappings: Vec<ColMapping<'a>>,
+    /// but a NULL will be stored for it. The mappings of a table of up to four
+    /// columns are inline, so that the insert into such a table does not
+    /// allocate them.
+    col_mappings: smallvec::SmallVec<[ColMapping<'a>; 4]>,
     /// The register that will contain the record built using the MakeRecord instruction.
     record_reg: usize,
     /// Base register of the contiguous column block. Non-virtual columns occupy
@@ -2970,7 +3037,10 @@ pub struct ColMapping<'a> {
 struct InsertColumns {
     rowid: BoundRowid,
     targets: Vec<InsertTarget>,
-    record: Vec<InsertColumn>,
+    /// One entry for each column of the table. The entries of a table of up
+    /// to four columns are inline, so that the bind of an insert into such a
+    /// table does not allocate them.
+    record: smallvec::SmallVec<[InsertColumn; 4]>,
 }
 
 #[derive(Default)]
@@ -2988,7 +3058,7 @@ impl InsertColumns {
         rowid: BoundRowid,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let mut record: Vec<_> = table
+        let mut record: smallvec::SmallVec<[_; 4]> = table
             .columns()
             .iter()
             .map(|_| InsertColumn::default())
@@ -3001,7 +3071,9 @@ impl InsertColumns {
             }
         }
         for (input, column) in record.iter_mut().zip(table.columns()) {
-            if input.value_index.is_none() && column.bound_default().is_none() {
+            // A generated column and a hidden column take no default.
+            let takes_default = !column.is_generated() && !column.hidden();
+            if input.value_index.is_none() && takes_default && column.bound_default().is_none() {
                 if let Some(default) = bound_column_default(column, table.is_strict(), resolver)? {
                     input.type_default = Some(Box::new(default.into_owned()));
                 }
@@ -3098,7 +3170,8 @@ fn bind_insert_columns(
             {
                 Ok(InsertTarget::Rowid(name))
             } else {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    UndefinedColumn,
                     "table {} has no column named {}",
                     &table.legacy_name(),
                     key
@@ -3153,7 +3226,7 @@ fn build_insertion<'a>(
             type_default: columns.record[i].type_default.as_deref(),
             register: layout.to_register(base_reg, i),
         })
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
 
     Ok(Insertion {
         key: insertion_key,

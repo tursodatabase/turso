@@ -290,11 +290,16 @@ fn vacuum_temp_db_encryption(
     let Some(cipher_mode) = source_conn.get_encryption_cipher_mode() else {
         return Ok((None, None));
     };
-    let encryption_key = source_conn.encryption_key.clone().ok_or_else(|| {
-        LimboError::InternalError(
-            "encrypted in-place VACUUM temp database requires source encryption key".to_string(),
-        )
-    })?;
+    let encryption_key = source_conn
+        .encryption_key
+        .as_deref()
+        .cloned()
+        .ok_or_else(|| {
+            LimboError::InternalError(
+                "encrypted in-place VACUUM temp database requires source encryption key"
+                    .to_string(),
+            )
+        })?;
     let encryption_opts = EncryptionOpts {
         cipher: cipher_mode.to_string(),
         hexkey: hex::encode(encryption_key.as_slice()),
@@ -1567,6 +1572,10 @@ fn coalesce_frame_runs(mut pairs: Vec<(PageRef, u64)>) -> Vec<(u64, Vec<PageRef>
 /// temp WAL (temp-WAL-only invariant). Returns the pre-allocated
 /// per-page `PageRef`s in logical page-id order plus the aggregate
 /// completion covering every run.
+#[turso_macros::spec(ensures: |out| out.as_ref().map_or(true, |(pages, _)| {
+    pages.len() == (batch_end - batch_start) as usize
+        && pages.iter().zip(batch_start..).all(|(p, id)| p.get().id() == id as usize)
+}))]
 fn start_temp_batch_reads(
     temp_pager: &Pager,
     batch_start: u32,

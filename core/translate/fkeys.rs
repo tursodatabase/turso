@@ -15,7 +15,8 @@ use crate::translate::emitter::{
 };
 use crate::translate::expr::expr_type::column_custom_type_of;
 use crate::translate::expr::{
-    emit_constraint_values_output, emit_stored_column, translate_expr, BindScope,
+    emit_constraint_values_output, emit_stored_column, translate_expr,
+    translate_expr_no_constant_opt, BindScope, NoConstantOptReason,
 };
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
@@ -1206,10 +1207,12 @@ fn child_index_for_fk(
     database_id: usize,
     fk_ref: &ResolvedFkRef,
 ) -> Option<Arc<Index>> {
-    let casts_child_values = fk_ref
-        .columns
-        .iter()
-        .any(|column| matches!(column.comparison, ForeignKeyComparison::CastChild { .. }));
+    let casts_child_values = fk_ref.columns.iter().any(|column| {
+        matches!(
+            column.comparison,
+            ForeignKeyComparison::CastChild { .. } | ForeignKeyComparison::CastChildToType { .. }
+        )
+    });
 
     if casts_child_values {
         return None;
@@ -1479,8 +1482,11 @@ pub(super) fn emit_fk_child_new_key_check(
                 rhs: parent_reg,
                 target_pc: self_mismatch,
                 flags: CmpInsFlags::default().jump_if_null(),
+                // A typed parent key orders by its operator class. Under that order, a child
+                // value compared as stored ([ForeignKeyComparison::StoredValues]) equals the
+                // parent value.
                 collation: match (write, &column.parent.collation) {
-                    (_, collation @ CollationSeq::Type(_))
+                    (_, collation @ (CollationSeq::Type(_) | CollationSeq::Dialect(_)))
                     | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
                     (ChildRowWrite::Insert { .. }, CollationSeq::Text(_)) => {
                         CollationSeq::for_internal_values()
@@ -1970,17 +1976,26 @@ fn generate_fk_action_stmt(
     // `child_col1 = ?1 AND child_col2 = ?2 ...`. As in SQLite's
     // `fkActionTrigger`, the OLD key value is the left operand of each `=`,
     // so the collation and the affinity of its parameter decide the
-    // comparison.
+    // comparison. In a typed dialect, the parameter has the parent key column's type.
     let mut conditions: Option<Expr> = None;
 
     for (i, (column, child_col)) in fk_ref.columns.iter().zip(child_cols.iter()).enumerate() {
-        let condition = Expr::Binary(
-            Box::new(Expr::Parameter(action_old_key_parameter(
-                fk_ref, column, i, schema,
-            )?)),
-            ast::Operator::Equals,
-            Box::new(action_child_key(column, child_col)),
-        );
+        let condition = match typed_key_parameter(&fk_ref.parent_table, column.parent.pos, i + 1) {
+            // FIXME(pg-catalog): PostgreSQL compares with the key's stored operator (conpfeqop).
+            // Here the typer resolves `=`. An operator node of pfeqop replaces this.
+            Some(parameter) => Expr::Unresolved(Box::new(ast::Unresolved::Operator {
+                name: ast::OperatorName::unqualified("="),
+                left: Some(Expr::Parameter(parameter)),
+                right: action_child_key(column, child_col),
+            })),
+            None => Expr::Binary(
+                Box::new(Expr::Parameter(action_old_key_parameter(
+                    fk_ref, column, i, schema,
+                )?)),
+                ast::Operator::Equals,
+                Box::new(action_child_key(column, child_col)),
+            ),
+        };
         conditions = Some(match conditions {
             None => condition,
             Some(conditions) => Expr::Binary(
@@ -2023,13 +2038,23 @@ fn generate_fk_action_stmt(
                     // action assigns it to the child column with the
                     // dialect's cast, as PostgreSQL does.
                     let column = &fk_ref.columns[i];
+                    let index = child_cols.len() + i + 1;
 
-                    Expr::Parameter(ast::Parameter::for_column(
-                        fk_param(child_cols.len() + i + 1),
-                        action_parameter_type(&fk_ref.parent_table, column.parent.pos, schema)?,
-                        None,
-                        false,
-                    ))
+                    Expr::Parameter(
+                        match typed_key_parameter(&fk_ref.parent_table, column.parent.pos, index) {
+                            Some(parameter) => parameter,
+                            None => ast::Parameter::for_column(
+                                fk_param(index),
+                                action_parameter_type(
+                                    &fk_ref.parent_table,
+                                    column.parent.pos,
+                                    schema,
+                                )?,
+                                None,
+                                false,
+                            ),
+                        },
+                    )
                 }
                 RefAct::SetDefault => fk_ref
                     .child_table
@@ -2084,6 +2109,9 @@ fn action_old_key_parameter(
     let collation = match column.child_search_collation() {
         CollationSeq::Text(collation) => Some(collation.name()),
         CollationSeq::Type(_) => None,
+        CollationSeq::Dialect(_) => {
+            unreachable!("a typed key compares with a typed parameter")
+        }
     };
 
     Ok(ast::Parameter::for_column(
@@ -2091,6 +2119,19 @@ fn action_old_key_parameter(
         custom_type,
         collation.as_deref(),
         column.parent.is_rowid,
+    ))
+}
+
+/// In a typed dialect, the parameter `$index` for a key value of the column at `pos`, with the
+/// column's type. None in SQLite.
+fn typed_key_parameter(table: &BTreeTable, pos: usize, index: usize) -> Option<ast::Parameter> {
+    let value_type = table.columns()[pos].value_type()?;
+    Some(ast::Parameter::for_typed_column(
+        fk_param(index),
+        ast::DialectType {
+            id: value_type.ty.id,
+            modifier: ast::TypeMod::NONE,
+        },
     ))
 }
 
@@ -2105,6 +2146,10 @@ fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
         ForeignKeyComparison::CastChild { to } => Expr::Cast {
             expr: Box::new(child_key),
             type_name: Some(cast_type(to)),
+        },
+        ForeignKeyComparison::CastChildToType { to } => Expr::Cast {
+            expr: Box::new(child_key),
+            type_name: Some(to.clone()),
         },
         ForeignKeyComparison::StoredValues | ForeignKeyComparison::Converted(_) => child_key,
     }
@@ -2487,11 +2532,11 @@ fn emit_fk_referenced_parent_violation(
             .collect(),
         violation_regs: parent_key_regs.into(),
         row_values: false,
-        foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
+        foreign_key: Some(Box::new(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
             restrict: fails_at_once,
-        }),
+        })),
     };
     emit_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
 
@@ -2795,6 +2840,9 @@ pub(super) fn emit_child_key_in_parent_form(
             ForeignKeyComparison::CastChild { to } => {
                 emit_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
             }
+            ForeignKeyComparison::CastChildToType { to } => {
+                emit_typed_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
+            }
         }
     }
 
@@ -2826,6 +2874,11 @@ pub(super) fn emit_child_value_in_parent_form(
             emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
             Ok(dest)
         }
+        ForeignKeyComparison::CastChildToType { to } => {
+            let dest = program.alloc_register();
+            emit_typed_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
+            Ok(dest)
+        }
     }
 }
 
@@ -2846,6 +2899,11 @@ fn emit_child_value_in_search_form(
         ForeignKeyComparison::CastChild { to } => {
             let dest = program.alloc_register();
             emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
+            Ok(dest)
+        }
+        ForeignKeyComparison::CastChildToType { to } => {
+            let dest = program.alloc_register();
+            emit_typed_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
             Ok(dest)
         }
     }
@@ -2882,6 +2940,7 @@ fn emit_child_value_cast(
 /// The type named `name`, without type modifiers, as a CAST names it.
 fn cast_type(name: &str) -> ast::Type {
     ast::Type {
+        namespace: None,
         name: name.to_string(),
         size: None,
         array_dimensions: 0,
@@ -2927,6 +2986,44 @@ fn emit_conversion_call(
         reg: dest,
         target_pc: no_match,
     });
+}
+
+/// Casts the child key value of `column` in `src` into `dest` (can be `src`) to the type
+/// `to` with the typer's cast ([ForeignKeyComparison::CastChildToType]).
+fn emit_typed_child_value_cast(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_table: &BTreeTable,
+    column: &ForeignKeyColumn,
+    to: &ast::Type,
+    src: usize,
+    dest: usize,
+) -> Result<()> {
+    let typing = resolver.typing.typer();
+    // The register holds a stored child column value, so cast from the child column's type.
+    let child_type = child_table.columns()[column.child_pos]
+        .value_type()
+        .expect("every column of a typed table has a type");
+    let mut cast = Expr::Cast {
+        expr: Box::new(Expr::Typed(Box::new(ast::Typed::ExecParam {
+            register: src,
+            ty: child_type.ty,
+            collation: child_type.collation,
+        }))),
+        type_name: Some(to.clone()),
+    };
+    typing.type_node(&mut cast, None)?;
+    typing.finish_expr(&mut cast, crate::dialect::ExprClauseKind::Result, None)?;
+    // `src` holds the current row's value, so the cast must not be hoisted as a constant.
+    translate_expr_no_constant_opt(
+        program,
+        None,
+        &cast,
+        dest,
+        resolver,
+        NoConstantOptReason::RegisterReuse,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

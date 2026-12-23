@@ -665,6 +665,7 @@ impl Fuzzer {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         };
         match check_differential(
             &self.turso_conn,
@@ -682,6 +683,11 @@ impl Fuzzer {
             OracleResult::Skipped(reason) => {
                 executed_sql.push(format!("-- {label} SKIPPED ({reason}): {sql}"));
                 return Ok(());
+            }
+            OracleResult::AcceptedGap(gap) => {
+                unreachable!(
+                    "the statement has no turso_overflow_gap, so the oracle cannot accept {gap:?}"
+                )
             }
             OracleResult::Pass
             | OracleResult::PassWithUnnestingInvariant
@@ -996,6 +1002,15 @@ impl Fuzzer {
                     push_warning_comments(executed_sql, i, &reason);
                     executed_sql.push(format!("-- SKIPPED: {}", stmt.sql));
                     tracing::debug!("Skipped generated statement {i}: {reason}");
+                    continue;
+                }
+                OracleResult::AcceptedGap(gap) => {
+                    stats.statements_executed += 1;
+                    *stats.accepted_gap_differences.entry(gap).or_default() += 1;
+                    // SQLite did not run the statement, so a replay of the
+                    // history must not run it either.
+                    executed_sql.push(format!("-- KNOWN GAP {gap:?}: {}", stmt.sql));
+                    tracing::debug!("Accepted known gap {gap:?} at statement {i}");
                     continue;
                 }
                 OracleResult::Warning(reason) => {

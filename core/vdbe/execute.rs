@@ -19,7 +19,7 @@ use crate::schema::alter_table::{
     rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
     rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
     rewrite_inline_col_fk_target_if_needed, rewrite_select_namespace_table_refs,
-    rewrite_select_table_refs, rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename,
+    rewrite_select_table_refs, rewrite_trigger_table_refs, rewrite_view_sql_for_column_rename,
     RewrittenView,
 };
 use crate::schema::ident::{Ident, IdentRules};
@@ -59,8 +59,8 @@ use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
-    record_column_type, registers_to_ref_values, DeferredSeekState, EndStatement, OpHashBuildState,
-    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
+    OpHashBuildState, OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -867,7 +867,7 @@ pub(super) fn op_compare(
             (start_reg_a..start_reg_a + count + 1).map(|idx| state.registers[idx].get_value());
         let b_range =
             (start_reg_b..start_reg_b + count + 1).map(|idx| state.registers[idx].get_value());
-        let cmp = compare_immutable(a_range, b_range, key_info);
+        let cmp = compare_immutable(a_range, b_range, key_info)?;
 
         state.last_compare = Some(cmp);
         state.pc += 1;
@@ -1176,7 +1176,11 @@ fn op_comparison_slow(
                 // expression translation only uses it with Eq/Ne, RANGE
                 // boundary tests use it with relational operators so that
                 // NULL peer groups compare consistently.
-                let order = collation.compare(lhs_value.as_value_ref(), rhs_value.as_value_ref());
+                let (lhs, rhs) = (lhs_value.as_value_ref(), rhs_value.as_value_ref());
+                let order = match collation {
+                    CollationSeq::Dialect(ordering) => ordering.compare(lhs, rhs)?,
+                    _ => collation.compare(lhs, rhs),
+                };
                 comparison_matches_order(op, order)
             } else {
                 jump_if_null
@@ -1190,10 +1194,11 @@ fn op_comparison_slow(
     // converted values are only compared, and the registers keep their values:
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
-    let converts_operands = !matches!(
-        collation,
-        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
-    );
+    let converts_operands = match collation {
+        CollationSeq::Type(ordering) => !ordering.compares_operands_unconverted(),
+        CollationSeq::Text(_) => true,
+        CollationSeq::Dialect(_) => false,
+    };
     let (new_lhs, new_rhs) = if converts_operands {
         (
             affinity.convert_for_compare(lhs_value),
@@ -1554,7 +1559,7 @@ pub(super) fn op_vopen(
     };
     let slot = state
         .cursors
-        .get_mut(*cursor_id)
+        .get(*cursor_id)
         .unwrap_or_else(|| panic!("cursor id {} out of bounds", *cursor_id));
     // A correlated subquery runs VOpen again for each outer row. The VFilter
     // after VOpen starts a new scan, so an open cursor is kept with its
@@ -1566,7 +1571,7 @@ pub(super) fn op_vopen(
         ),
         _ => {
             let cursor = virtual_table.open(connection.clone())?;
-            slot.replace(Cursor::Virtual(cursor));
+            state.cursors[*cursor_id].replace(Cursor::Virtual(Box::new(cursor)));
         }
     }
     state.pc += 1;
@@ -4121,7 +4126,7 @@ pub(crate) fn halt(
             // errors (e.g. WriteWriteConflict) to the writer's own step
             // instead of whichever sibling happens to finish last.
             if let Some(cdc_info) = state.pending_cdc_info.take() {
-                connection.set_capture_data_changes_info(cdc_info);
+                connection.set_capture_data_changes_info(*cdc_info);
             }
             if program.change_cnt_on {
                 connection.set_changes(state.n_change.load(Ordering::SeqCst));
@@ -4142,7 +4147,7 @@ pub(crate) fn halt(
         index_method_register_transaction_all(state, connection)?;
         // Apply deferred CDC state after successful statement completion
         if let Some(cdc_info) = state.pending_cdc_info.take() {
-            connection.set_capture_data_changes_info(cdc_info);
+            connection.set_capture_data_changes_info(*cdc_info);
         }
         if program.change_cnt_on {
             connection.set_changes(state.n_change.load(Ordering::SeqCst));
@@ -4199,7 +4204,7 @@ fn build_constraint_violation_error(
                 .collect();
             violation.row_values = info.row_values;
         }
-        violation.foreign_key.clone_from(&info.foreign_key);
+        violation.foreign_key = info.foreign_key.as_deref().cloned();
         violation.existing_row = program.checks_existing_rows;
     }
     LimboError::ConstraintViolation(Box::new(violation))
@@ -4227,15 +4232,20 @@ pub(super) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
 /// across resumptions and avoids attachment-order ambiguity.
 #[inline]
 pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IOResultOr<()> {
-    if state.index_methods_finalized || !has_index_method_work(state) {
+    if state
+        .index_methods
+        .as_deref()
+        .is_some_and(|index_methods| index_methods.finalized)
+        || !has_index_method_work(state)
+    {
         return Ok(IOResult::Done(()));
     }
     return stage_statement_all_cold(state);
 
     #[inline(never)]
     fn stage_statement_all_cold(state: &mut ProgramState) -> IOResultOr<()> {
-        while state.index_method_finalize_cursor < state.cursors.len() {
-            let cursor_id = state.index_method_finalize_cursor;
+        while state.index_methods_mut().finalize_cursor < state.cursors.len() {
+            let cursor_id = state.index_methods_mut().finalize_cursor;
             if matches!(
                 state.cursors[cursor_id].as_ref(),
                 Some(Cursor::IndexMethod(_))
@@ -4257,18 +4267,19 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
                     IOResult::Done(()) => {}
                     IOResult::IO(io) => return Ok(IOResult::IO(io)),
                 }
-                state.index_method_finalize_cursor += 1;
+                state.index_methods_mut().finalize_cursor += 1;
                 crate::mvcc::yield_points::inject_io_yield!(
                     context,
                     crate::index_method::IndexMethodYieldPoint::AfterPrepareStatement
                 );
                 continue;
             }
-            state.index_method_finalize_cursor += 1;
+            state.index_methods_mut().finalize_cursor += 1;
         }
 
-        let subprogram_keys = state
-            .index_method_finalize_subprogram_keys
+        let index_methods = state.index_methods.get_or_insert_with(Box::default);
+        let subprogram_keys = index_methods
+            .finalize_subprogram_keys
             .get_or_insert_with(|| {
                 let mut keys = state
                     .subprogram_stmt_cache
@@ -4278,20 +4289,20 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
                 keys.sort_unstable();
                 keys
             });
-        while state.index_method_finalize_subprogram < subprogram_keys.len() {
-            let key = subprogram_keys[state.index_method_finalize_subprogram];
+        while index_methods.finalize_subprogram < subprogram_keys.len() {
+            let key = subprogram_keys[index_methods.finalize_subprogram];
             let statement = state
                 .subprogram_stmt_cache
                 .as_deref_mut()
                 .and_then(|cache| cache.get_mut(&key))
                 .expect("finalization key must reference a cached subprogram");
             match statement.prepare_index_methods()? {
-                IOResult::Done(()) => state.index_method_finalize_subprogram += 1,
+                IOResult::Done(()) => index_methods.finalize_subprogram += 1,
                 IOResult::IO(io) => return Ok(IOResult::IO(io)),
             }
         }
 
-        state.index_methods_finalized = true;
+        index_methods.finalized = true;
         Ok(IOResult::Done(()))
     }
 }
@@ -4305,8 +4316,9 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
             continue;
         };
         let Some(context) = state
-            .index_method_contexts
-            .get(cursor_id)
+            .index_methods
+            .as_deref()
+            .and_then(|index_methods| index_methods.contexts.get(cursor_id))
             .and_then(Option::as_ref)
         else {
             // Every opcode that installs an index-method cursor builds its
@@ -4319,8 +4331,10 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
         };
         cursor.abort_statement(context);
     }
-    for (cursor, context) in &mut state.closed_index_method_cursors {
-        cursor.abort_statement(context);
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        for (cursor, context) in &mut index_methods.closed_cursors {
+            cursor.abort_statement(context);
+        }
     }
     for statement in state
         .subprogram_stmt_cache
@@ -4329,10 +4343,9 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
     {
         statement.abort_index_methods();
     }
-    state.index_method_finalize_cursor = 0;
-    state.index_method_finalize_subprogram_keys = None;
-    state.index_method_finalize_subprogram = 0;
-    state.index_methods_finalized = false;
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        index_methods.restart_finalization();
+    }
 }
 
 /// Publish safe in-memory state after a durable autocommit outcome.
@@ -4346,7 +4359,10 @@ pub(crate) fn index_method_on_transaction_committed_all(
             .iter()
             .filter(|cursor| matches!(cursor, Some(Cursor::IndexMethod(_))))
             .count(),
-        closed_cursors = state.closed_index_method_cursors.len(),
+        closed_cursors = state
+            .index_methods
+            .as_deref()
+            .map_or(0, |index_methods| index_methods.closed_cursors.len()),
         subprograms = state
             .subprogram_stmt_cache
             .as_ref()
@@ -4362,8 +4378,9 @@ pub(crate) fn index_method_on_transaction_committed_all(
             continue;
         };
         let Some(context) = state
-            .index_method_contexts
-            .get(cursor_id)
+            .index_methods
+            .as_deref()
+            .and_then(|index_methods| index_methods.contexts.get(cursor_id))
             .and_then(Option::as_ref)
         else {
             // Every opcode that installs an index-method cursor builds its
@@ -4376,8 +4393,10 @@ pub(crate) fn index_method_on_transaction_committed_all(
         };
         cursor.on_transaction_committed(context);
     }
-    for (cursor, context) in &mut state.closed_index_method_cursors {
-        cursor.on_transaction_committed(context);
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        for (cursor, context) in &mut index_methods.closed_cursors {
+            cursor.on_transaction_committed(context);
+        }
     }
     for statement in state
         .subprogram_stmt_cache
@@ -4427,11 +4446,13 @@ fn register_index_method_transactions(
         );
         registered += 1;
     }
-    for (cursor, context) in state.closed_index_method_cursors.drain(..) {
-        connection.register_index_method_transaction_cursor(
-            crate::index_method::TransactionIndexMethodCursor { cursor, context },
-        );
-        registered += 1;
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        for (cursor, context) in index_methods.closed_cursors.drain(..) {
+            connection.register_index_method_transaction_cursor(
+                crate::index_method::TransactionIndexMethodCursor { cursor, context },
+            );
+            registered += 1;
+        }
     }
     for statement in state
         .subprogram_stmt_cache
@@ -4452,7 +4473,10 @@ fn register_index_method_transactions(
 /// every statement has none, and every halt calls the hooks.
 #[inline]
 fn has_index_method_work(state: &ProgramState) -> bool {
-    !state.closed_index_method_cursors.is_empty()
+    state
+        .index_methods
+        .as_deref()
+        .is_some_and(|index_methods| !index_methods.closed_cursors.is_empty())
         || state
             .subprogram_stmt_cache
             .as_ref()
@@ -5956,7 +5980,10 @@ pub(super) fn op_savepoint(
             match release_result {
                 SavepointResult::NotFound => {
                     mark_unlikely();
-                    return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                    return Err(LimboError::UndefinedSavepoint {
+                        name: name.to_string(),
+                    }
+                    .into());
                 }
                 SavepointResult::Release => {
                     let _ = conn.release_named_savepoint_frame(name);
@@ -5997,7 +6024,10 @@ pub(super) fn op_savepoint(
 
             let Some(deferred_fk_snapshot) = deferred_fk_snapshot else {
                 mark_unlikely();
-                return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                return Err(LimboError::UndefinedSavepoint {
+                    name: name.to_string(),
+                }
+                .into());
             };
             let frame_info = conn.rollback_named_savepoint_frame(name);
             mirror_named_savepoint_to_active_non_main_databases(
@@ -6585,14 +6615,19 @@ pub(super) fn op_real(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Real { value, dest }, insn);
-    state.registers.set_float(
-        *dest,
-        Double::non_nan(*value).expect("f64 passed to op_real should be a valid Double"),
-    );
+    let value = Double::non_nan(*value).unwrap_or_else(|| {
+        // Only a dialect whose floats have NaN can have a NaN constant.
+        turso_assert!(
+            connection.dialect_ref().nan_is_a_value(),
+            "f64 passed to op_real should be a valid Double"
+        );
+        Double::new(*value)
+    });
+    state.registers.set_float(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -7804,6 +7839,9 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.try_reserve_exact(1)?;
             payload.push(Value::Blob(crate::alloc::vec![]));
         }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
+        }
         AggFunc::External(_) => {
             mark_unlikely();
             return Err(LimboError::InternalError(
@@ -7848,6 +7886,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
 ///   payload `Vec` (one push per row); the leading slots hold a running count and, for the
 ///   ordered-set aggregates, the collation / percentile fraction to use at finalize time.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::AggAccumulate)]
+#[turso_macros::spec(maintains: agg_payload_has_init_shape(func, payload))]
 fn update_agg_payload(
     func: &AggFunc,
     arg: &Value,                // first argument
@@ -8129,6 +8168,9 @@ fn update_agg_payload(
             acc.exec_group_concat(arg)?;
             *count = count.checked_add(1).or_overflow()?;
         }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
+        }
         AggFunc::External(_) => {
             mark_unlikely();
             return Err(LimboError::InternalError(
@@ -8233,6 +8275,24 @@ fn update_agg_payload(
         }
     }
     Ok(())
+}
+
+/// Returns true if the slots that `update_agg_payload` reads as counters hold
+/// integers, as `init_agg_payload` writes them.
+#[cfg(anodized_panic)]
+fn agg_payload_has_init_shape(func: &AggFunc, payload: &[Value]) -> bool {
+    let integers = |range: std::ops::Range<usize>| {
+        payload.len() >= range.end
+            && payload[range]
+                .iter()
+                .all(|v| matches!(v, Value::Numeric(Numeric::Integer(_))))
+    };
+    match func {
+        AggFunc::Count | AggFunc::Count0 => integers(0..1),
+        AggFunc::Avg => integers(2..5),
+        AggFunc::Sum | AggFunc::Total => integers(2..7),
+        _ => true,
+    }
 }
 
 /// Max limit of aggregate Vecs we keep around to reuse their allocations. This is a very naive
@@ -8606,6 +8666,9 @@ fn finalize_agg_payload(
                     ordered_set_percentile_cont(values, fraction)
                 }
             }
+        }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -9634,6 +9697,9 @@ fn inverse_agg_payload(
             // frames, so reaching this arm is a planner regression.
             unreachable!("planner should reject moving-start frame over non-invertible {func}");
         }
+        AggFunc::Dialect(_) => {
+            unreachable!("a dialect aggregate keeps its own state")
+        }
         AggFunc::External(_) => {
             unreachable!("planner rejects moving-start frames over external aggregates");
         }
@@ -9851,10 +9917,45 @@ pub(super) fn op_agg_step(
             AggFunc::Min | AggFunc::Max => {
                 return op_agg_step_min_max(state, data, connection, matches!(agg, AggFunc::Max));
             }
+            AggFunc::Dialect(aggregate) => {
+                return op_agg_step_dialect(state, data, aggregate, connection);
+            }
             _ => {}
         }
     }
     op_agg_step_slow(state, data, connection)
+}
+
+/// AggStep for a dialect aggregate. The aggregate creates the group's state at the first row and
+/// adds each row to it.
+#[inline(never)]
+fn op_agg_step_dialect(
+    state: &mut ProgramState,
+    data: &AggStepData,
+    aggregate: &crate::dialect::DialectAggregate,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    let context = crate::dialect::CallContext {
+        site: &aggregate.site,
+        connection,
+    };
+    // Take the state out of its register while the function reads the arguments.
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(data.acc_reg),
+        Register::Value(Value::Null),
+    );
+    let mut group = match accumulator {
+        Register::Aggregate(AggContext::Dialect(group)) => group,
+        Register::Value(Value::Null) => {
+            crate::dialect::DialectAggregateState(aggregate.func.start(&context)?)
+        }
+        other => unreachable!("{other:?} is not a dialect aggregate's state"),
+    };
+    let args = &state.registers[data.col..data.col + aggregate.site.arguments.len()];
+    group.0.step(&context, args)?;
+    *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::Dialect(group));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// The fast path of AggStep for MIN (`is_max` false) and MAX (`is_max`
@@ -10105,7 +10206,7 @@ pub(super) fn op_agg_final(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (acc_reg, dest_reg, func, collation) = match insn {
@@ -10128,6 +10229,32 @@ pub(super) fn op_agg_final(
     }
     let func = func.expect_agg();
 
+    if let AggFunc::Dialect(aggregate) = func {
+        crate::turso_assert_eq!(
+            acc_reg,
+            dest_reg,
+            "a dialect aggregate's state gives its value once"
+        );
+        let context = crate::dialect::CallContext {
+            site: &aggregate.site,
+            connection,
+        };
+        let accumulator = std::mem::replace(
+            &mut *state.registers.write(acc_reg),
+            Register::Value(Value::Null),
+        );
+        let value = match accumulator {
+            Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
+            // A group with no rows has the initial state.
+            Register::Value(Value::Null) => aggregate.func.start(&context)?.finish(&context)?,
+            other => unreachable!("{other:?} is not a dialect aggregate's state"),
+        };
+        value.check_length_limit()?;
+        state.registers.set_value(dest_reg, value);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+
     if let AggFunc::External(ext_func) = func {
         let value = return_if_io!(state, {
             let result = ext_func.finalize_aggregate(&mut state.registers.write(acc_reg));
@@ -10143,7 +10270,7 @@ pub(super) fn op_agg_final(
     match &mut *accumulator {
         Register::Aggregate(agg) => {
             let value = match agg {
-                AggContext::External(_) | AggContext::Native(_) => {
+                AggContext::External(_) | AggContext::Native(_) | AggContext::Dialect(_) => {
                     unreachable!("external aggregates are finalized above")
                 }
                 AggContext::Builtin(payload) => match func {
@@ -10483,8 +10610,8 @@ pub(super) fn op_sorter_compare(
         && compare_immutable(
             previous_sorter_values,
             current_sorter_values,
-            &cursor.index_key_info,
-        )
+            cursor.key_info(),
+        )?
         .is_eq();
     if is_equal {
         state.pc += 1;
@@ -11502,25 +11629,31 @@ pub(super) fn op_function(
                                     trigger_tbl_name
                                 };
 
-                                // Rewrite WHEN clause qualified refs
-                                if let Some(ref mut when) = when_clause {
-                                    rewrite_check_expr_table_refs(
-                                        connection.ident_rules(),
-                                        when,
-                                        &rename_from,
-                                        original_rename_to.as_str(),
-                                    );
-                                }
-
-                                // Rewrite table references in trigger body commands
-                                for cmd in &mut commands {
-                                    rewrite_trigger_cmd_table_refs(
-                                        connection.ident_rules(),
-                                        cmd,
-                                        &rename_from,
-                                        original_rename_to.as_str(),
-                                    );
-                                }
+                                // The trigger's SQL names the table by its bare
+                                // name or with a qualifier, not by its stored
+                                // name. A bare name is the table only in a
+                                // trigger of the table's namespace.
+                                let (table_namespace, from) = crate::namespace::demangle_name(
+                                    supports_namespaces,
+                                    &rename_from,
+                                );
+                                let (_, to) = crate::namespace::demangle_name(
+                                    supports_namespaces,
+                                    original_rename_to.as_str(),
+                                );
+                                let qualifiers = connection
+                                    .with_schema(crate::MAIN_DB_ID, |schema| {
+                                        table_qualifiers(schema, table_namespace)
+                                    });
+                                rewrite_trigger_table_refs(
+                                    connection.ident_rules(),
+                                    when_clause.as_deref_mut(),
+                                    &mut commands,
+                                    from,
+                                    to,
+                                    row_namespace == table_namespace,
+                                    qualifiers.as_deref(),
+                                );
 
                                 Some(
                                     ast::Stmt::CreateTrigger {
@@ -13234,7 +13367,7 @@ pub(super) fn op_idx_insert(
                 }
 
                 let conflict =
-                    compare_immutable(existing_key, inserted_key_vals, &index_info.key_info)
+                    compare_immutable(existing_key, inserted_key_vals, &index_info.key_info)?
                         == std::cmp::Ordering::Equal;
                 if conflict {
                     if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
@@ -14698,8 +14831,8 @@ pub(super) fn op_sequence_compute_next(
 
     let seq = connection
         .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
-        .ok_or_else(|| {
-            crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+        .ok_or_else(|| crate::LimboError::UndefinedSequence {
+            name: seq_name.to_string(),
         })?;
 
     let was_empty = state.registers[*was_empty_reg]
@@ -14847,8 +14980,8 @@ pub(super) fn op_sequence_track_allocation(
     if let Some(mv_store) = connection.mv_store_for_db(*db) {
         let seq = connection
             .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
-            .ok_or_else(|| {
-                crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+            .ok_or_else(|| crate::LimboError::UndefinedSequence {
+                name: seq_name.to_string(),
             })?;
         let current_watermark =
             crate::mvcc::database::first_unsafe_sequence_watermark(&seq, value, true);
@@ -14961,6 +15094,11 @@ const SEQ_COMMIT_STATUS_CONFLICT_RETRY: i64 = 1;
 /// Format: 9 bytes — 8-byte little-endian u64 tx_id followed by 1-byte
 /// mode tag (0=Read, 1=Write/exclusive, 2=Concurrent). Empty Blob means
 /// "no prior mv_tx for this db" (must be restored to `None`).
+#[turso_macros::spec(ensures: |out| decode_saved_outer_mv_tx(out)
+    == outer.map(|(tx_id, mode)| (tx_id, match mode {
+        crate::translate::emitter::TransactionMode::None => crate::translate::emitter::TransactionMode::Read,
+        mode => mode,
+    })))]
 fn encode_saved_outer_mv_tx(
     outer: Option<(TxID, crate::translate::emitter::TransactionMode)>,
 ) -> crate::ValueBlob {
@@ -15331,7 +15469,10 @@ pub(super) fn op_close(
         let context = state
             .take_index_method_context(*cursor_id)
             .expect("index-method context checked above");
-        state.closed_index_method_cursors.push((cursor, context));
+        state
+            .index_methods_mut()
+            .closed_cursors
+            .push((cursor, context));
     }
     let cursors = &mut state.cursors;
     cursors
@@ -15715,7 +15856,7 @@ pub(super) fn op_init_cdc_version(
     if state.active_op_state.init_cdc_version().is_none() {
         // "off" — disable CDC (table and version entry are preserved).
         if CaptureDataChangesInfo::parse(cdc_mode, None)?.is_none() {
-            state.pending_cdc_info = Some(None);
+            state.pending_cdc_info = Some(Box::new(None));
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -15730,7 +15871,7 @@ pub(super) fn op_init_cdc_version(
             })
         {
             let opts = CaptureDataChangesInfo::parse(cdc_mode, info.version)?;
-            state.pending_cdc_info = Some(opts);
+            state.pending_cdc_info = Some(Box::new(opts));
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -15863,7 +16004,7 @@ fn drive_init_cdc_version(
                     // Defer enabling CDC until the program completes
                     // successfully (Halt). Ensures rollback leaves the
                     // connection's CDC state unchanged.
-                    state.pending_cdc_info = Some(opts);
+                    state.pending_cdc_info = Some(Box::new(opts));
                     state.active_op_state.clear();
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
@@ -15895,10 +16036,10 @@ pub(super) fn op_populate_materialized_views(
     // population program opens its own cursor.
     loop {
         if state.populate_matviews_state.is_none() {
-            state.populate_matviews_state = Some(crate::vdbe::PopulateMatViewsState {
+            state.populate_matviews_state = Some(Box::new(crate::vdbe::PopulateMatViewsState {
                 view_idx: 0,
                 stmt: None,
-            });
+            }));
         }
         let view_idx = state
             .populate_matviews_state
@@ -17255,21 +17396,30 @@ fn sql_might_reference_identifier(sql: &str, ident: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(ident))
 }
 
+/// Renames the table `normalized_from` to `normalized_to` in a trigger. In a
+/// database with namespaces, `unqualified_names_table` says whether the
+/// trigger is in the table's namespace, and `table_qualifiers` are the names
+/// of that namespace; without namespaces both are ignored.
 fn rewrite_trigger_for_table_rename(
     conn: &Connection,
     trigger: &mut crate::schema::Trigger,
     normalized_from: &str,
     normalized_to: &str,
+    unqualified_names_table: bool,
+    table_qualifiers: Option<&[String]>,
 ) {
     let old_sql = trigger.sql.clone();
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
-    for cmd in &mut trigger.commands {
-        rewrite_trigger_cmd_table_refs(conn.ident_rules(), cmd, normalized_from, normalized_to);
-    }
-    if let Some(ref mut when) = trigger.when_clause {
-        rewrite_check_expr_table_refs(conn.ident_rules(), when, normalized_from, normalized_to);
-    }
+    rewrite_trigger_table_refs(
+        conn.ident_rules(),
+        trigger.when_clause.as_mut(),
+        &mut trigger.commands,
+        normalized_from,
+        normalized_to,
+        unqualified_names_table,
+        table_qualifiers,
+    );
     let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
     if new_sql != old_sql {
         trigger.sql = new_sql;
@@ -17411,11 +17561,19 @@ pub(super) fn op_rename_table(
 
         // Update triggers: move from old table name key to new, and update
         // each trigger's table_name field and body commands.
+        let qualifiers = table_qualifiers(schema, *namespace);
         if let Some(mut triggers) = schema.take_triggers(*namespace, &normalized_from) {
             for trigger_arc in &mut triggers {
                 let trigger = Arc::make_mut(trigger_arc);
                 normalized_to.clone_into(&mut trigger.table_name);
-                rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
+                rewrite_trigger_for_table_rename(
+                    &conn,
+                    trigger,
+                    &normalized_from,
+                    &normalized_to,
+                    true,
+                    qualifiers.as_deref(),
+                );
             }
             schema.insert_triggers(*namespace, normalized_to.to_owned(), triggers);
         }
@@ -17463,16 +17621,26 @@ pub(super) fn op_rename_table(
         }
 
         // Also update triggers on OTHER tables that reference the renamed table
-        // in their body commands (e.g., INSERT INTO old_name in a trigger on another table)
-        for trigger_arc in schema.triggers_mut(*namespace) {
-            if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
-                continue;
+        // in their body commands (e.g., INSERT INTO old_name in a trigger on another table).
+        // A trigger of another namespace names the table with a qualifier.
+        let trigger_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
+        for trigger_namespace in trigger_namespaces {
+            for trigger_arc in schema.triggers_mut(trigger_namespace) {
+                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
+                    continue;
+                }
+                let trigger = Arc::make_mut(trigger_arc);
+                rewrite_trigger_for_table_rename(
+                    &conn,
+                    trigger,
+                    &normalized_from,
+                    &normalized_to,
+                    trigger_namespace == *namespace,
+                    qualifiers.as_deref(),
+                );
             }
-            let trigger = Arc::make_mut(trigger_arc);
-            rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
         }
 
-        let qualifiers = table_qualifiers(schema, *namespace);
         let mut view_rewrites = Vec::new();
         let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
         for view_namespace in view_namespaces {
@@ -17532,6 +17700,8 @@ pub(super) fn op_rename_table(
                             trigger,
                             &normalized_from,
                             &normalized_to,
+                            true,
+                            None,
                         );
                         triggers_to_rename.push_back(trigger_arc);
                     } else {
@@ -17557,7 +17727,14 @@ pub(super) fn op_rename_table(
                     continue;
                 }
                 let trigger = Arc::make_mut(trigger_arc);
-                rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
+                rewrite_trigger_for_table_rename(
+                    &conn,
+                    trigger,
+                    &normalized_from,
+                    &normalized_to,
+                    true,
+                    None,
+                );
             }
             Ok(())
         })??;
@@ -17875,6 +18052,12 @@ pub(super) fn op_alter_column(
     let conn = connection.clone();
 
     let dialect = conn.dialect();
+    // The statement checked the definition with the connection's search path, so use it here too.
+    let search_order: Vec<_> = conn
+        .search_order()
+        .into_iter()
+        .map(|qualifier| qualifier.target)
+        .collect();
     let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
@@ -17886,12 +18069,23 @@ pub(super) fn op_alter_column(
             .clone();
         // RENAME COLUMN keeps the column and changes only its name. Its
         // definition is only the new name, which is not the definition of a
-        // column.
+        // column. A typed dialect refuses a column with no type.
         let new_column = (!*rename).then(|| {
             table
                 .btree()
                 .expect("only btree tables can be altered")
-                .column_for_alter(*column_index, definition, schema, &*dialect)
+                .column_for_alter(
+                    *column_index,
+                    definition,
+                    schema,
+                    &*dialect,
+                    crate::schema::ColumnTyping {
+                        typer: conn.dialect().typer(Some(schema)),
+                        search_order: &search_order,
+                        // The statement already checked USAGE for its role.
+                        usage_role: &crate::UsageRole::none(),
+                    },
+                )
         });
         (old_column_name, table.is_strict(), new_column)
     });
@@ -18353,6 +18547,164 @@ pub(super) fn op_if_neg(
         }
     }
 
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_call(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectCall {
+            call,
+            start_reg,
+            dest,
+        },
+        insn
+    );
+    let args = &state.registers[*start_reg..*start_reg + call.site.arguments.len()];
+    if call.strict
+        && args
+            .iter()
+            .any(|arg| matches!(arg, Register::Value(Value::Null)))
+    {
+        state.registers.set_null(*dest);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    let context = crate::dialect::CallContext {
+        site: &call.site,
+        connection,
+    };
+    let value = call.func.call(&context, args)?;
+    value.check_length_limit()?;
+    state.registers.set_value(*dest, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_open(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayOpen {
+            array,
+            array_reg,
+            loop_reg,
+        },
+        insn
+    );
+    let context = crate::dialect::CallContext {
+        site: &array.site,
+        connection,
+    };
+    let elements = array
+        .ops
+        .elements(&context, state.registers[*array_reg].get_value())?;
+    state.dialect_array_loops.insert(
+        *loop_reg,
+        DialectArrayLoop {
+            elements: elements.into_iter(),
+            kept: Vec::new(),
+        },
+    );
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_next(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayNext {
+            loop_reg,
+            dest,
+            target_pc_when_done,
+        },
+        insn
+    );
+    let array_loop = state
+        .dialect_array_loops
+        .get_mut(loop_reg)
+        .expect("DialectArrayOpen starts the loop");
+    match array_loop.elements.next() {
+        Some(element) => {
+            state.registers.set_value(*dest, element);
+            state.pc += 1;
+        }
+        None => state.pc = target_pc_when_done.as_offset_int(),
+    }
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_push(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayPush {
+            loop_reg,
+            value_reg,
+        },
+        insn
+    );
+    let value = state.registers[*value_reg].get_value().clone();
+    state
+        .dialect_array_loops
+        .get_mut(loop_reg)
+        .expect("DialectArrayOpen starts the loop")
+        .kept
+        .push(value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_dialect_array_close(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        DialectArrayClose {
+            array,
+            loop_reg,
+            source_reg,
+            dest,
+        },
+        insn
+    );
+    let array_loop = state
+        .dialect_array_loops
+        .remove(loop_reg)
+        .expect("DialectArrayOpen starts the loop");
+    let context = crate::dialect::CallContext {
+        site: &array.site,
+        connection,
+    };
+    let value = array.ops.with_elements(
+        &context,
+        state.registers[*source_reg].get_value(),
+        array_loop.kept,
+    )?;
+    value.check_length_limit()?;
+    state.registers.set_value(*dest, value);
+    state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 

@@ -2209,6 +2209,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
     /// Passive auto-checkpoint publish: clock-ordered apply (no RW lock). Caller must have
     /// already acquired the publish drain bit via `try_begin_passive_publish_window`.
+    #[spec(requires: self.mvstore.checkpoint_publish_in_progress.load(Ordering::Acquire))]
     fn apply_passive_publish_window_ordered(&mut self, materialized_at: WalPos) -> Result<()> {
         let mut publish_err = None;
         // SAFETY: `apply_checkpoint_publish_window` mutates only this state machine and the

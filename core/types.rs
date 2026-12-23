@@ -321,6 +321,7 @@ pub(crate) trait Extendable<T> {
 ///
 /// `src` and `dst` must be valid for `len` bytes and must not overlap.
 #[inline(always)]
+#[turso_macros::spec(requires: ranges_are_disjoint(src, dst, len))]
 unsafe fn copy_nonoverlapping_inline(src: *const u8, dst: *mut u8, len: usize) {
     // Record decoding frequently reuses registers for short values. Fixed-size
     // copies compile inline instead of calling the platform memcpy routine.
@@ -354,6 +355,13 @@ unsafe fn copy_nonoverlapping_inline(src: *const u8, dst: *mut u8, len: usize) {
 ///
 /// `src` and `dst` must be valid for `len` bytes and must not overlap.
 #[inline(always)]
+#[turso_macros::spec(
+    requires: ranges_are_disjoint(src, dst, len),
+    ensures: |out| out.to_le_bytes().iter().fold(0, |acc, b| acc | b)
+        == unsafe { std::slice::from_raw_parts(dst.cast_const(), len) }
+            .iter()
+            .fold(0, |acc, b| acc | b),
+)]
 unsafe fn copy_and_fold(src: *const u8, dst: *mut u8, len: usize) -> u64 {
     unsafe {
         if len >= 16 {
@@ -396,6 +404,13 @@ unsafe fn copy_and_fold(src: *const u8, dst: *mut u8, len: usize) -> u64 {
             0
         }
     }
+}
+
+/// Whether the `len` bytes at `src` and the `len` bytes at `dst` do not overlap.
+#[cfg(anodized_panic)]
+fn ranges_are_disjoint(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    let (src, dst) = (src as usize, dst as usize);
+    len == 0 || src.saturating_add(len) <= dst || dst.saturating_add(len) <= src
 }
 
 impl Text {
@@ -1236,6 +1251,8 @@ pub enum AggContext {
     /// would inflate every `Register` in the register file.
     External(Box<ExternalAggState>),
     Native(crate::native_ext::AggregateState),
+    /// A typed dialect's state for one aggregate call.
+    Dialect(crate::dialect::DialectAggregateState),
 }
 
 impl AggContext {
@@ -1262,7 +1279,7 @@ impl AggContext {
     pub(crate) fn payload_mut(&mut self) -> &mut [Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload_mut() called on extension aggregate")
             }
         }
@@ -1273,7 +1290,7 @@ impl AggContext {
     pub(crate) fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload_vec_mut() called on extension aggregate")
             }
         }
@@ -1283,7 +1300,7 @@ impl AggContext {
     pub fn payload(&self) -> &[Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload() called on extension aggregate")
             }
         }
@@ -2879,11 +2896,12 @@ impl IndexInfo {
     }
 }
 
+/// Orders two keys. Fails when a typed dialect's comparison fails.
 pub(crate) fn compare_immutable<V1, V2, E1, E2, I1, I2>(
     l: I1,
     r: I2,
     column_info: &[KeyInfo],
-) -> std::cmp::Ordering
+) -> Result<std::cmp::Ordering>
 where
     V1: AsValueRef,
     V2: AsValueRef,
@@ -2907,12 +2925,17 @@ where
     );
     let (l, r) = (l.take(column_info.len()), r.take(column_info.len()));
     for (i, (l, r)) in l.zip(r).enumerate() {
-        let cmp = cmp_in_column(&l.as_value_ref(), &r.as_value_ref(), &column_info[i]);
+        let (l, r) = (l.as_value_ref(), r.as_value_ref());
+        let key = &column_info[i];
+        let cmp = match &key.collation {
+            CollationSeq::Dialect(_) => try_cmp_in_column(&l, &r, key)?,
+            _ => cmp_in_column(&l, &r, key),
+        };
         if !cmp.is_eq() {
-            return cmp;
+            return Ok(cmp);
         }
     }
-    std::cmp::Ordering::Equal
+    Ok(std::cmp::Ordering::Equal)
 }
 
 pub fn compare_immutable_iter<V, E1, E2>(
@@ -2942,11 +2965,10 @@ where
     Ok(std::cmp::Ordering::Equal)
 }
 
-/// [cmp_in_column] that fails for a stored value its type cannot read.
+/// [cmp_in_column] that fails for a stored value its type cannot read, or when a typed dialect's
+/// comparison fails.
 pub(crate) fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
-    key.collation.check_stored(*a)?;
-    key.collation.check_stored(*b)?;
-    Ok(cmp_in_column(a, b, key))
+    Ok(cmp_with_sort(key.collation.try_compare(*a, *b)?, a, b, key))
 }
 
 pub(crate) fn cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
@@ -3115,6 +3137,10 @@ pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Orderin
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
 #[inline(always)]
+#[turso_macros::spec(
+    captures: right_unpacked.clone() as right_copy,
+    ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
+)]
 fn compare_payload_int<V, I>(
     left_packed: &[u8],
     right_unpacked: I,
@@ -3124,7 +3150,7 @@ fn compare_payload_int<V, I>(
 ) -> Result<std::cmp::Ordering>
 where
     V: AsValueRef,
-    I: ExactSizeIterator<Item = V>,
+    I: ExactSizeIterator<Item = V> + Clone,
 {
     if left_packed.len() < 2 {
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
@@ -3211,6 +3237,10 @@ where
 /// 4. **Length comparison**: If strings are equal, compares lengths
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
+#[turso_macros::spec(
+    captures: right_unpacked.clone() as right_copy,
+    ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
+)]
 fn compare_payload_string<V, I>(
     left_packed: &[u8],
     right_unpacked: I,
@@ -3250,6 +3280,30 @@ where
         }
     }
     compare_payload_string_slow(left_packed, right_unpacked, index_info, tie_breaker)
+}
+
+/// Whether `result` of a fast path of the record comparison is the result
+/// of [compare_payload_generic]. A pair with an error is not compared, since
+/// the two can find a corrupt record in different places.
+#[cfg(anodized_panic)]
+fn matches_generic_comparison<V, I>(
+    result: &Result<std::cmp::Ordering>,
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> bool
+where
+    V: AsValueRef,
+    I: ExactSizeIterator<Item = V>,
+{
+    match (
+        result,
+        compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker),
+    ) {
+        (Ok(fast), Ok(generic)) => *fast == generic,
+        _ => true,
+    }
 }
 
 /// Compares the fields after the first one of `left_packed` and
@@ -3487,9 +3541,7 @@ where
         };
 
         let key_info = &index_info.key_info[field_idx];
-        key_info.collation.check_stored(lhs_value)?;
-        key_info.collation.check_stored(*rhs_value)?;
-        let comparison = key_info.collation.compare(lhs_value, *rhs_value);
+        let comparison = key_info.collation.try_compare(lhs_value, *rhs_value)?;
 
         let final_comparison = cmp_with_sort(comparison, &lhs_value, rhs_value, key_info);
 
@@ -3809,7 +3861,9 @@ pub enum Cursor {
     IndexMethod(Box<dyn IndexMethodCursor>),
     Pseudo(Box<PseudoCursor>),
     Sorter(Box<Sorter>),
-    Virtual(VirtualTableCursor),
+    /// Boxed like the other cursors: a virtual table cursor is 72 bytes, and
+    /// each statement keeps a slot of the size of this enum for each cursor.
+    Virtual(Box<VirtualTableCursor>),
     /// Permanently-null placeholder installed by `NullRow` on a
     /// never-opened cursor slot; all reads yield NULL.
     NullRow,

@@ -70,6 +70,7 @@ fn cast(expr: ast::Expr, name: &str) -> ast::Expr {
     ast::Expr::Cast {
         expr: Box::new(expr),
         type_name: Some(ast::Type {
+            namespace: None,
             name: name.to_string(),
             size: None,
             array_dimensions: 0,

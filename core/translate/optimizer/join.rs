@@ -1529,7 +1529,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
                 constraints,
                 order_target,
                 planning_context.resolver,
-            ),
+            )?,
             _ => false,
         };
 
@@ -1761,7 +1761,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
                                     constraints,
                                     order_target,
                                     planning_context.resolver,
-                                )
+                                )?
                             } else {
                                 false
                             };
@@ -1812,7 +1812,7 @@ pub(super) fn compute_best_join_order_with_context<'a>(
                                 constraints,
                                 order_target,
                                 planning_context.resolver,
-                            )
+                            )?
                         } else {
                             false
                         };
@@ -2072,6 +2072,12 @@ fn table_connections(
 }
 
 /// For each table, the tables that must come before it in any join order.
+#[turso_macros::spec(ensures: |out| match out {
+    // A table that must come after itself or after a later table has no join order.
+    Ok(masks) => masks.len() == joined_tables.len()
+        && masks.iter().enumerate().all(|(j, mask)| mask.iter().all(|i| i < j)),
+    Err(_) => true,
+})]
 fn required_lhs_by_table(joined_tables: &[JoinedTable]) -> Result<Vec<TableMask>> {
     let mut required_lhs_by_table = vec![TableMask::default(); joined_tables.len()];
     for (j, joined_table) in joined_tables.iter().enumerate() {

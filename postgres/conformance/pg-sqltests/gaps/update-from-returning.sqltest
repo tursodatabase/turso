@@ -1,0 +1,148 @@
+# The RETURNING list of UPDATE ... FROM can read the tables of FROM in
+# PostgreSQL. tursopg keeps only the row of the target table for RETURNING,
+# so it refuses such a list with 0A000 (FIXME(pg-update-from-returning)).
+# The expected answers are PostgreSQL 18's.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int, b int);
+    CREATE TABLE u (a int, c int);
+    INSERT INTO t VALUES (1, 0);
+    INSERT INTO u VALUES (1, 10);
+}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-qualified-column-of-from {
+    UPDATE t SET b = u.c FROM u WHERE t.a = u.a RETURNING t.a, u.c;
+}
+expect {
+    1|10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RETURNING a column of a table of FROM in UPDATE is not supported
+}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-column-of-from {
+    UPDATE t SET b = u.c FROM u WHERE t.a = u.a RETURNING c;
+}
+expect {
+    10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+test update-from-returning-a-missing-column-of-from-errors {
+    UPDATE t SET b = u.c FROM u WHERE t.a = u.a RETURNING u.zz;
+}
+@sqlstate 42703
+expect error {
+    column u.zz does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: u.zz
+}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-star-of-from {
+    UPDATE t SET b = 2 FROM u WHERE t.a = u.a RETURNING u.*;
+}
+expect {
+    1|10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-star-of-an-aliased-from-table {
+    UPDATE t SET b = 2 FROM u AS v WHERE t.a = v.a RETURNING v.*;
+}
+expect {
+    1|10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-star-of-a-missing-table-errors {
+    UPDATE t SET b = 2 FROM u WHERE t.a = u.a RETURNING zz.*;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "zz"
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+test update-from-returning-a-star-of-the-target {
+    UPDATE t SET b = 2 FROM u WHERE t.a = u.a RETURNING t.*;
+}
+expect {
+    1|2
+}
+
+@setup rows
+test update-returning-a-star-of-the-target {
+    UPDATE t SET b = 3 RETURNING t.*;
+}
+expect {
+    1|3
+}
+
+@setup rows
+test update-from-returning-a-column-of-both-tables-errors {
+    UPDATE t SET b = 1 FROM u WHERE t.a = u.a RETURNING a;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+@sqlstate 42702
+expect @tursopg error {
+    ambiguous column name: a
+}
+
+@setup rows
+test update-from-returning-a-subquery-with-a-column-of-both-tables-errors {
+    UPDATE t SET b = 1 FROM u WHERE t.a = u.a RETURNING (SELECT a);
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+@sqlstate 42702
+expect @tursopg error {
+    ambiguous column name: a
+}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-schema-qualified-star-of-from {
+    UPDATE t SET b = 2 FROM u WHERE t.a = u.a RETURNING public.u.*;
+}
+expect {
+    1|10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:update-from"
+test update-from-returning-a-star-of-an-unaliased-function {
+    UPDATE t SET b = 2 FROM generate_series(1, 1) WHERE t.a = generate_series RETURNING generate_series.*;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}

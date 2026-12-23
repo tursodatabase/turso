@@ -1013,6 +1013,7 @@ impl WalCoordination for InProcessWalCoordination {
         result
     }
 
+    #[turso_macros::spec(ensures: |out| latest_frames_valid(out, min_frame, max_frame))]
     fn iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Vec<(u64, u64)> {
         let shared = self.shared.read();
         let frame_cache = shared.runtime.frame_cache.lock();
@@ -1209,6 +1210,7 @@ impl WalCoordination for InProcessWalCoordination {
         }
     }
 
+    #[turso_macros::spec(ensures: |out| *out <= max_frame)]
     fn determine_max_safe_checkpoint_frame(&self, max_frame: u64) -> u64 {
         turso_assert!(
             max_frame <= u32::MAX as u64,
@@ -1462,6 +1464,16 @@ impl WalCoordination for InProcessWalCoordination {
     fn shared_wal_state(&self) -> Arc<RwLock<WalFileShared>> {
         self.shared.clone()
     }
+}
+
+/// Returns true if `frames` has at most one entry per page, sorted by page id,
+/// and each frame is in `min_frame..=max_frame`.
+#[cfg(anodized_panic)]
+pub(super) fn latest_frames_valid(frames: &[(u64, u64)], min_frame: u64, max_frame: u64) -> bool {
+    frames.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && frames
+            .iter()
+            .all(|&(_, frame)| (min_frame..=max_frame).contains(&frame))
 }
 
 /// Per-connection WAL coordination that delegates to the mmap'd tshm authority.
@@ -2333,6 +2345,7 @@ impl WalCoordination for ShmWalCoordination {
         id = "checkpoint_safe_frame_below_every_reader",
         parent = "wal_protocol_correctness"
     )]
+    #[turso_macros::spec(ensures: |out| *out <= max_frame)]
     fn determine_max_safe_checkpoint_frame(&self, max_frame: u64) -> u64 {
         turso_assert!(
             max_frame <= u32::MAX as u64,
@@ -3920,7 +3933,9 @@ impl Wal for WalFile {
     #[spec(
         ensures: [
             |out| !matches!(out, Ok(Some(frame)) if *frame < self.min_frame.load(Ordering::Acquire)
-                || *frame > frame_watermark.unwrap_or_else(|| self.max_frame.load(Ordering::Acquire)))
+                || *frame > frame_watermark.unwrap_or_else(|| self.max_frame.load(Ordering::Acquire))),
+            |out| out.is_err()
+                || frame_watermark.is_none_or(|w| w <= self.max_frame.load(Ordering::Acquire)),
         ],
     )]
     fn find_frame(&self, page_id: u64, frame_watermark: Option<u64>) -> Result<Option<u64>> {
@@ -5500,6 +5515,16 @@ impl WalFile {
     /// [Wal::rewrite_stale_checksums]: at most one batch from `batch_first`
     /// on, not past `last`. The checksum chain of the batch starts at `seed`.
     /// Reads into `buf` if it has the size of the batch.
+    #[turso_macros::spec(
+        requires: batch_first <= last,
+        ensures: |out| match out {
+            Ok(ChecksumRewrite::ReadingFrames { batch_first: first, batch_last, last: end, .. }) => {
+                *first == batch_first && *end == last && first <= batch_last && batch_last <= end
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        },
+    )]
     fn begin_read_rewrite_batch(
         &self,
         seed: (u32, u32),
@@ -8977,11 +9002,13 @@ pub mod test {
         coordination_a.end_read_tx(read_guard);
         assert_eq!(authority_b.min_active_reader_frame(), None);
 
+        assert!(coordination_b.try_begin_write_tx());
         coordination_b.publish_commit(WalCommitState {
             max_frame: 21,
             last_checksum: (55, 89),
             transaction_count: 10,
         });
+        coordination_b.end_write_tx();
         assert_eq!(
             coordination_a.load_snapshot(),
             WalSnapshot {
@@ -9215,11 +9242,13 @@ pub mod test {
             checkpoint_seq: 5,
             transaction_count: 10,
         };
+        assert!(reader_a1.try_begin_write_tx());
         reader_a1.publish_commit(WalCommitState {
             max_frame: snapshot_b.max_frame,
             last_checksum: snapshot_b.last_checksum,
             transaction_count: snapshot_b.transaction_count,
         });
+        reader_a1.end_write_tx();
 
         let reader_b1 = ShmWalCoordination::new(shared.clone(), authority.clone());
         let guard_b1 = reader_b1.try_begin_read_tx(snapshot_b).unwrap();
@@ -9613,6 +9642,7 @@ pub mod test {
         let shared = WalFileShared::new_shared(file).unwrap();
         let (authority, coordination) = make_test_shm_coordination(&shared, &shm_path);
 
+        assert!(coordination.try_begin_write_tx());
         coordination.cache_frame(7, 1);
         coordination.publish_commit(WalCommitState {
             max_frame: 1,
@@ -9628,6 +9658,7 @@ pub mod test {
             last_checksum: (41, 43),
             transaction_count: 2,
         });
+        coordination.end_write_tx();
 
         let snapshot = coordination.load_snapshot();
         coordination

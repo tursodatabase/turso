@@ -401,6 +401,25 @@ expect error {permission denied for table pg_cast}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_cast"}
 
+test pg-transform-columns-have-postgres-types {
+    SELECT a.attname, a.attnotnull FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'pg_transform' AND a.attnum > 0 ORDER BY a.attnum;
+    SELECT a.attname, a.atttypid::regtype FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'pg_transform' AND a.attnum BETWEEN 1 AND 3 ORDER BY a.attnum;
+}
+expect {
+    oid|t
+    trftype|t
+    trflang|t
+    trffromsql|t
+    trftosql|t
+    oid|oid
+    trftype|oid
+    trflang|oid
+}
+
 test pg-transform-is-read-only {
     CREATE ROLE reader_of_transform_is_read_only_role;
     SET ROLE reader_of_transform_is_read_only_role;
@@ -1487,9 +1506,6 @@ expect error {
     function pg_get_indexdef\(regclass, integer, integer\) does not exist
 }
 
-# tursopg does not know the type of a scalar subquery when it chooses the
-# function.
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef-of-a-scalar-subquery {
     CREATE TABLE t (a int);
     CREATE INDEX t_idx ON t (a);
@@ -1497,10 +1513,6 @@ test pg-get-indexdef-of-a-scalar-subquery {
 }
 expect {
     CREATE INDEX t_idx ON public.t USING btree (a)
-}
-@sqlstate 42P18
-expect @tursopg error {
-    could not determine data type of argument 1 of pg_get_indexdef\(\)
 }
 
 test pg-get-indexdef-of-a-null-argument-is-null {
@@ -1777,6 +1789,26 @@ test pg-statistic-ext-dump-discovery-is-empty {
 }
 expect {}
 
+test pg-statistic-ext-has-the-columns-of-postgres {
+    SELECT a.attname, t.typname, a.attnotnull FROM pg_attribute a
+    JOIN pg_type t ON a.atttypid = t.oid
+    WHERE a.attrelid = 'pg_catalog.pg_statistic_ext'::regclass
+      AND a.attnum > 0 AND a.attname <> 'stxexprs'
+    ORDER BY a.attnum;
+    SELECT stxkeys, stxkind, stxexprs FROM pg_catalog.pg_statistic_ext;
+    SELECT stxname FROM pg_statistic_ext;
+}
+expect {
+    oid|oid|t
+    stxrelid|oid|t
+    stxname|name|t
+    stxnamespace|oid|t
+    stxowner|oid|t
+    stxkeys|int2vector|t
+    stxstattarget|int2|f
+    stxkind|_char|t
+}
+
 test pg-trigger-parent-discovery-is-empty {
     SET search_path TO '';
     SELECT t.tgrelid, t.tgname, t.tgenabled, t.oid,
@@ -1826,6 +1858,39 @@ test pg-trigger-dump-discovery-is-empty {
 }
 expect {}
 
+# pg_trigger has the columns of PostgreSQL, with their types and in their
+# order. The test leaves out tgqual, whose type pg_node_tree tursopg does not
+# have.
+test pg-trigger-has-the-columns-of-postgresql {
+    SELECT attname, atttypid::regtype, attnotnull
+    FROM pg_attribute
+    WHERE attrelid = 'pg_trigger'::regclass AND attnum > 0 AND attname <> 'tgqual'
+    ORDER BY attnum;
+    SELECT relname, relkind FROM pg_class WHERE oid = 'pg_trigger'::regclass;
+    SELECT tgtype, tgnargs, tgargs, tgqual, tgoldtable, tgnewtable FROM pg_trigger;
+}
+expect {
+    oid|oid|t
+    tgrelid|oid|t
+    tgparentid|oid|t
+    tgname|name|t
+    tgfoid|oid|t
+    tgtype|smallint|t
+    tgenabled|"char"|t
+    tgisinternal|boolean|t
+    tgconstrrelid|oid|t
+    tgconstrindid|oid|t
+    tgconstraint|oid|t
+    tgdeferrable|boolean|t
+    tginitdeferred|boolean|t
+    tgnargs|smallint|t
+    tgattr|int2vector|t
+    tgargs|bytea|t
+    tgoldtable|name|f
+    tgnewtable|name|f
+    pg_trigger|r
+}
+
 test pg-rewrite-dump-discovery-is-empty {
     SET search_path TO '';
     SELECT tableoid, oid, rulename, ev_class AS ruletable, ev_type, is_instead, ev_enabled
@@ -1861,6 +1926,43 @@ test pg-publication-dump-discovery-is-empty {
 }
 expect {}
 
+# pg_dump 18 sends these queries to a server of version 18.
+test pg-publication-and-pg-subscription-have-the-columns-of-postgresql-18 {
+    SELECT p.tableoid, p.oid, p.pubname, p.pubowner, p.puballtables,
+           p.pubinsert, p.pubupdate, p.pubdelete, p.pubtruncate, p.pubviaroot,
+           p.pubgencols
+    FROM pg_publication p;
+    SELECT s.subname, s.subrunasowner, s.subfailover, s.suborigin FROM pg_subscription s;
+}
+expect {}
+
+# psql 18 reads this column for `\dO` from a server of version 17 or later.
+test pg-collation-has-the-locale-column-of-postgresql-18 {
+    SELECT collname, colllocale FROM pg_collation WHERE collname = 'no_such_collation';
+}
+expect {}
+
+test pg-publication-has-the-columns-of-postgresql {
+    SET search_path TO '';
+    SELECT oid, pubname, pubgencols, tableoid FROM pg_catalog.pg_publication;
+    SELECT attname, atttypid::pg_catalog.regtype, attnotnull
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = 'pg_catalog.pg_publication'::pg_catalog.regclass AND attnum > 0
+    ORDER BY attnum;
+}
+expect {
+    oid|oid|t
+    pubname|name|t
+    pubowner|oid|t
+    puballtables|boolean|t
+    pubinsert|boolean|t
+    pubupdate|boolean|t
+    pubdelete|boolean|t
+    pubtruncate|boolean|t
+    pubviaroot|boolean|t
+    pubgencols|"char"|t
+}
+
 test pg-publication-rel-tableoid-is-selectable {
     SET search_path TO '';
     SELECT tableoid, oid, prpubid, prrelid,
@@ -1883,12 +1985,42 @@ test pg-publication-rel-dump-discovery-is-empty {
 }
 expect {}
 
+# pg_publication_rel has a stored table, so these columns have the types of
+# PostgreSQL.
+test pg-publication-rel-columns-have-postgres-types {
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_publication_rel'::regclass
+      AND a.attname IN ('oid', 'prpubid', 'prrelid', 'prattrs')
+    ORDER BY a.attnum;
+}
+expect {
+    oid|oid|t
+    prpubid|oid|t
+    prrelid|oid|t
+    prattrs|int2vector|f
+}
+
 test pg-publication-namespace-pgdump-discovery-is-empty {
     SET search_path TO '';
     SELECT tableoid, oid, pnpubid, pnnspid
     FROM pg_catalog.pg_publication_namespace;
 }
 expect {}
+
+# pg_publication_namespace has a stored table, so pg_class and pg_attribute
+# list it with the column types of PostgreSQL.
+test pg-publication-namespace-has-the-columns-of-postgres {
+    SELECT c.oid, c.relkind, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE c.relname = 'pg_publication_namespace' AND a.attnum > 0
+    ORDER BY a.attnum;
+}
+expect {
+    6237|r|oid|oid|t
+    6237|r|pnpubid|oid|t
+    6237|r|pnnspid|oid|t
+}
 
 test pg-seclabels-pgdump-discovery-is-empty {
     SET search_path TO '';
@@ -1928,6 +2060,21 @@ expect {
     catalog_serial_id_seq|S|public|3|0|p|n|1259|0
 }
 
+# PostgreSQL gives the replica identity 'd' to a table, and 'n' to each
+# relation of another kind.
+@setup catalog_sequences
+test pg-class-only-a-table-has-a-default-replica-identity {
+    SELECT c.relname, c.relkind, c.relreplident
+    FROM pg_catalog.pg_class c
+    WHERE c.relname LIKE 'catalog_serial%'
+    ORDER BY c.relname;
+}
+expect {
+    catalog_serial|r|d
+    catalog_serial_id_seq|S|n
+    catalog_serial_value_idx|i|n
+}
+
 @setup catalog_sequences
 test pg-class-sequence-oids-do-not-collide {
     SELECT COUNT(*), COUNT(DISTINCT c.oid)
@@ -1956,6 +2103,97 @@ test pg-sequence-empty-pgdump-query {
     FROM pg_catalog.pg_sequence ORDER BY seqrelid;
 }
 expect {}
+
+test pg-get-sequence-data-gives-the-state-of-each-sequence {
+    CREATE SEQUENCE fresh_seq START 5;
+    CREATE SEQUENCE called_seq;
+    CREATE SEQUENCE set_seq;
+    SELECT nextval('called_seq'), nextval('called_seq'), setval('set_seq', 40, false);
+    SELECT c.relname, last_value, is_called
+    FROM pg_catalog.pg_sequence, pg_get_sequence_data(seqrelid), pg_class AS c
+    WHERE c.oid = seqrelid ORDER BY c.relname;
+    SELECT * FROM pg_get_sequence_data('called_seq');
+}
+expect {
+    1|2|40
+    called_seq|2|t
+    fresh_seq|5|f
+    set_seq|40|f
+    2|t
+}
+
+test pg-get-sequence-data-is-null-for-a-relation-that-is-not-a-sequence {
+    CREATE TABLE not_a_sequence (a int);
+    SELECT last_value IS NULL, is_called IS NULL
+    FROM pg_get_sequence_data('not_a_sequence'::regclass);
+    SELECT last_value IS NULL, is_called IS NULL FROM pg_get_sequence_data(99999);
+    SELECT last_value IS NULL, is_called IS NULL FROM pg_get_sequence_data(NULL);
+}
+expect {
+    t|t
+    t|t
+    t|t
+}
+
+test a-user-table-can-have-the-name-pg-get-sequence-data {
+    CREATE SEQUENCE beside_the_table;
+    CREATE TABLE pg_get_sequence_data (a int);
+    INSERT INTO pg_get_sequence_data VALUES (42);
+    SELECT a FROM pg_get_sequence_data;
+    SELECT last_value, is_called FROM pg_get_sequence_data('beside_the_table');
+}
+expect {
+    42
+    1|f
+}
+
+test pg-get-sequence-data-refuses-an-argument-that-is-not-an-oid {
+    SELECT * FROM pg_get_sequence_data(4294967296);
+}
+@sqlstate 22003
+expect error {OID out of range}
+
+test pg-get-sequence-data-is-not-a-relation {
+    CREATE SEQUENCE not_read_as_a_relation;
+    SELECT * FROM pg_get_sequence_data;
+}
+@sqlstate 42P01
+expect error {relation "pg_get_sequence_data" does not exist}
+@sqlstate 42P01
+expect @tursopg error {no such table: pg_get_sequence_data}
+
+test pg-get-sequence-data-is-not-a-relation-with-a-filter-on-its-argument {
+    CREATE SEQUENCE not_read_by_a_filter START 5;
+    SELECT * FROM pg_get_sequence_data WHERE sequence_oid = 'not_read_by_a_filter'::regclass;
+}
+@sqlstate 42P01
+expect error {relation "pg_get_sequence_data" does not exist}
+@sqlstate 42P01
+expect @tursopg error {no such table: pg_get_sequence_data}
+
+test pg-get-sequence-data-takes-a-column-alias-list {
+    CREATE SEQUENCE aliased_seq START 9;
+    SELECT f.a, f.b FROM pg_get_sequence_data('aliased_seq') AS f(a, b);
+}
+expect {
+    9|f
+}
+
+test pg-get-sequence-data-is-null-without-select-on-the-sequence {
+    CREATE SEQUENCE guarded_seq;
+    CREATE ROLE sequence_data_usage_role;
+    CREATE ROLE sequence_data_select_role;
+    GRANT USAGE ON SEQUENCE guarded_seq TO sequence_data_usage_role;
+    GRANT SELECT ON SEQUENCE guarded_seq TO sequence_data_select_role;
+    SET ROLE sequence_data_usage_role;
+    SELECT last_value IS NULL, is_called IS NULL FROM pg_get_sequence_data('guarded_seq');
+    SET ROLE sequence_data_select_role;
+    SELECT last_value, is_called FROM pg_get_sequence_data('guarded_seq');
+}
+expect {
+    t|t
+    1|f
+}
 
 test pg-sequence-metadata-matches-pg-class {
     CREATE TABLE seq_items (id bigint PRIMARY KEY, label text);
@@ -3165,6 +3403,22 @@ expect error {
     permission denied: "pg_description" is a system catalog
 }
 
+test pg-statistic-ext-rejects-drop {
+    DROP TABLE pg_catalog.pg_statistic_ext;
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_statistic_ext" is a system catalog
+}
+
+test pg-statistic-ext-rejects-rename {
+    ALTER TABLE pg_catalog.pg_statistic_ext RENAME TO renamed_statistic_ext;
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_statistic_ext" is a system catalog
+}
+
 test system-catalog-rejects-policies {
     CREATE POLICY p ON pg_description USING (true);
 }
@@ -3316,9 +3570,8 @@ expect {
     pg_tables|0|-1
 }
 
-# PostgreSQL indexes its physical catalogs. These catalog indexes are not
-# implemented by tursopg's virtual catalogs and must not be advertised.
-@compat-gap "syntax:catalog"
+# The built-in rows of pg_class have the values of PostgreSQL, which indexes
+# its catalogs.
 test pg-class-builtin-catalog-index-presence {
     SELECT relname, CASE WHEN relhasindex THEN 1 ELSE 0 END FROM pg_class
         WHERE relnamespace = 11 AND relname IN ('pg_class', 'pg_type') ORDER BY relname;
@@ -3326,10 +3579,6 @@ test pg-class-builtin-catalog-index-presence {
 expect {
     pg_class|1
     pg_type|1
-}
-expect @tursopg {
-    pg_class|0
-    pg_type|0
 }
 
 # Constraint indexes have SQL names even when their engine storage is a rowid
@@ -3424,6 +3673,95 @@ expect {
     pg_init_privs|objsubid|integer
     pg_init_privs|privtype|"char"
     pg_namespace|nspname|name
+}
+
+# pg_foreign_server has a stored table, so its columns have the types of
+# PostgreSQL. The test leaves out srvacl, because tursopg
+# has no aclitem type and gives the column the type text.
+test pg-foreign-server-has-the-columns-of-postgresql {
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'pg_catalog' AND c.relname = 'pg_foreign_server'
+      AND a.attnum > 0 AND a.attname <> 'srvacl'
+    ORDER BY a.attnum;
+    SELECT c.oid, s.srvacl, s.srvoptions
+    FROM pg_class c LEFT JOIN pg_foreign_server s ON s.srvname = c.relname
+    WHERE c.relname = 'pg_foreign_server';
+}
+expect {
+    oid|oid
+    srvname|name
+    srvowner|oid
+    srvfdw|oid
+    srvtype|text
+    srvversion|text
+    srvoptions|text[]
+    1417||
+}
+
+# pg_subscription has a stored table, so it has the columns of PostgreSQL
+# and a row in pg_class. No statement writes it, so it has no rows. The
+# test leaves out subskiplsn, which is pg_lsn in PostgreSQL and text in the
+# stored table.
+# pg_dump compares attacl of each column with its row in pg_init_privs:
+# each column but subconninfo has the privilege that initdb gives PUBLIC.
+test pg-subscription-has-the-columns-of-postgres {
+    SELECT oid, subname, subfailover FROM pg_subscription;
+    SELECT count(*) FROM pg_catalog.pg_subscription WHERE subfailover;
+    SELECT a.attnum, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_subscription'::regclass AND a.attnum > 0
+      AND a.attname <> 'subskiplsn'
+    ORDER BY a.attnum;
+    SELECT oid, relkind, relisshared FROM pg_class WHERE relname = 'pg_subscription';
+    SELECT count(a.attacl), count(*) FROM pg_attribute a
+    LEFT JOIN pg_init_privs p ON p.objoid = a.attrelid
+      AND p.classoid = 'pg_class'::regclass AND p.objsubid = a.attnum
+    WHERE a.attrelid = 'pg_catalog.pg_subscription'::regclass AND a.attnum > 0
+      AND a.attacl::text IS NOT DISTINCT FROM p.initprivs::text;
+    SELECT attacl FROM pg_attribute
+    WHERE attrelid = 'pg_catalog.pg_subscription'::regclass AND attname = 'subname';
+}
+expect {
+    0
+    1|oid|oid|t
+    2|subdbid|oid|t
+    4|subname|name|t
+    5|subowner|oid|t
+    6|subenabled|boolean|t
+    7|subbinary|boolean|t
+    8|substream|"char"|t
+    9|subtwophasestate|"char"|t
+    10|subdisableonerr|boolean|t
+    11|subpasswordrequired|boolean|t
+    12|subrunasowner|boolean|t
+    13|subfailover|boolean|t
+    14|subconninfo|text|t
+    15|subslotname|name|f
+    16|subsynccommit|text|t
+    17|subpublications|text[]|t
+    18|suborigin|text|f
+    6100|r|t
+    17|18
+    {=r/postgres}
+}
+
+# pg_default_acl has a stored table, so its columns have the types of
+# PostgreSQL and are NOT NULL.
+test pg-default-acl-has-the-column-types-of-postgresql {
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_default_acl'::regclass
+      AND a.attname IN ('oid', 'defaclrole', 'defaclnamespace', 'defaclobjtype')
+    ORDER BY a.attnum;
+    SELECT oid, defaclrole, defaclnamespace, defaclobjtype, defaclacl FROM pg_default_acl;
+}
+expect {
+    oid|oid|t
+    defaclrole|oid|t
+    defaclnamespace|oid|t
+    defaclobjtype|"char"|t
 }
 
 # A "char" column of a catalog that has a stored table compares with a
@@ -3605,4 +3943,76 @@ expect {
     __colour|t|f
     __colour_1|f|t
     _colour|f|f
+}
+
+# These three catalogs are virtual tables of tursopg. Their columns are the
+# columns of PostgreSQL 18, in its order.
+test pg-attribute-pg-database-and-pg-proc-have-the-columns-of-postgresql {
+    SELECT c.relname, string_agg(a.attname::text, ',' ORDER BY a.attnum)
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+        WHERE c.relnamespace = 11 AND a.attnum > 0
+            AND c.relname IN ('pg_attribute', 'pg_database', 'pg_proc')
+        GROUP BY c.relname ORDER BY c.relname;
+}
+expect {
+    pg_attribute|attrelid,attname,atttypid,attlen,attnum,atttypmod,attndims,attbyval,attalign,attstorage,attcompression,attnotnull,atthasdef,atthasmissing,attidentity,attgenerated,attisdropped,attislocal,attinhcount,attcollation,attstattarget,attacl,attoptions,attfdwoptions,attmissingval
+    pg_database|oid,datname,datdba,encoding,datlocprovider,datistemplate,datallowconn,dathasloginevt,datconnlimit,datfrozenxid,datminmxid,dattablespace,datcollate,datctype,datlocale,daticurules,datcollversion,datacl
+    pg_proc|oid,proname,pronamespace,proowner,prolang,procost,prorows,provariadic,prosupport,prokind,prosecdef,proleakproof,proisstrict,proretset,provolatile,proparallel,pronargs,pronargdefaults,prorettype,proargtypes,proallargtypes,proargmodes,proargnames,proargdefaults,protrftypes,prosrc,probin,prosqlbody,proconfig,proacl
+}
+
+test pg-attribute-attstattarget-is-null-and-builtin-prosupport-is-a-name {
+    CREATE TABLE t (a int);
+    SELECT attstattarget IS NULL FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'a';
+    SELECT prosupport FROM pg_proc WHERE oid = 2005;
+    SELECT dathasloginevt, datcollversion IS NULL OR datcollversion <> '' FROM pg_database
+        WHERE datname = current_database();
+}
+expect {
+    t
+    textlike_support
+    f|t
+}
+
+# pg_event_trigger has a stored table, so pg_class and pg_attribute list it
+# with the oid and the column types of PostgreSQL.
+test pg-event-trigger-is-a-stored-catalog {
+    SELECT 'pg_event_trigger'::regclass::oid;
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_event_trigger'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+    SELECT count(*) FROM pg_event_trigger WHERE evtowner = 10 AND evtenabled = 'O';
+}
+expect {
+    3466
+    oid|oid|t
+    evtname|name|t
+    evtevent|name|t
+    evtowner|oid|t
+    evtfoid|oid|t
+    evtenabled|"char"|t
+    evttags|text[]|f
+    0
+}
+
+# pg_largeobject_metadata is a stored table with the columns of PostgreSQL.
+# The test does not read the type of lomacl: a stored catalog has text for an
+# aclitem[] column.
+test pg-largeobject-metadata-has-the-columns-of-postgres {
+    SELECT a.attname, a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_largeobject_metadata'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_largeobject_metadata'::regclass
+      AND a.attname IN ('oid', 'lomowner')
+    ORDER BY a.attnum;
+}
+expect {
+    oid|t
+    lomowner|t
+    lomacl|f
+    oid|oid
+    lomowner|oid
 }

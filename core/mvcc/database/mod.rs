@@ -222,8 +222,25 @@ impl SortableIndexKey {
             )?),
             metadata,
         };
+        key.reject_fallible_comparator()?;
         key.check_stored()?;
         Ok(key)
+    }
+
+    fn reject_fallible_comparator(&self) -> Result<()> {
+        for info in self.metadata.key_info.iter() {
+            match &info.collation {
+                CollationSeq::Text(_) | CollationSeq::Type(_) => {}
+                // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
+                // fail. So it takes only typed keys with a total comparison. Other keys need a
+                // list whose comparison can fail.
+                CollationSeq::Dialect(ordering) if ordering.is_infallible() => {}
+                CollationSeq::Dialect(_) => {
+                    return Err(crate::translate::collate::no_native_comparison_error());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_stored(&self) -> Result<()> {
@@ -414,7 +431,7 @@ impl SortableIndexKey {
                 std::iter::once(&lhs_value),
                 std::iter::once(&rhs_value),
                 &self.metadata.key_info[i..i + 1],
-            );
+            )?;
 
             if cmp != std::cmp::Ordering::Equal {
                 return Ok(false);
@@ -447,6 +464,7 @@ impl PartialOrd for SortableIndexKey {
 
 impl Ord for SortableIndexKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // [Self::new_from_payload_in] takes only keys whose comparison cannot fail.
         self.compare(other).expect("Failed to compare IndexKeys")
     }
 }
@@ -1461,6 +1479,11 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Release a named savepoint. If this savepoint starts a transaction, returns
     /// [SavepointResult::Commit] to indicate the transaction should be committed.
+    #[spec(
+        captures: self.savepoint_stack.read().len() as old_len,
+        ensures: |out| matches!(out, SavepointResult::Release)
+            || self.savepoint_stack.read().len() == old_len,
+    )]
     fn release_named_savepoint(&self, name: &str) -> SavepointResult {
         let mut savepoints = self.savepoint_stack.write();
         let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
@@ -5191,6 +5214,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
     /// recovery's `table_id = -root_page` assignment can never collide with an existing id.
+    #[spec(ensures: {
+        let next = self.next_table_id.load(Ordering::SeqCst);
+        next < i64::from(table_id) && root_page.is_none_or(|root_page| next < -(root_page as i64))
+    })]
     fn bump_next_table_id_below(&self, table_id: MVTableId, root_page: Option<u64>) {
         let minimum: i64 = if let Some(root_page) = root_page {
             let root_page_as_table_id = MVTableId::from(-(root_page as i64));
@@ -5515,7 +5542,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                          WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
                     )) {
                         Ok(stmt) => stmt,
-                        Err(LimboError::ParseError(msg)) if msg.contains("no such table") => {
+                        Err(LimboError::UndefinedTable(_)) => {
                             return Ok(IOResult::Done(None));
                         }
                         Err(err) => {
@@ -5830,6 +5857,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// MVCC table ids are always negative. Their corresponding rootpage entry in sqlite_schema
     /// is the same negative value if the table has not been checkpointed yet. Otherwise, the root page
     /// will be positive and corresponds to the actual physical page.
+    #[spec(ensures: |out| *out < -1)]
     pub fn get_next_table_id(&self) -> i64 {
         self.next_table_id.fetch_sub(1, Ordering::SeqCst)
     }
@@ -7269,6 +7297,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Use this anywhere the commit state machine would otherwise call
     /// `remove_tx` directly. Other call sites that don't have a connection
     /// context (e.g. tests poking internal state) keep using `remove_tx`.
+    #[spec(requires: self.txs.get(&tx_id).is_none_or(|entry| {
+        let tx = entry.value();
+        matches!(tx.state.load(), TransactionState::Committed(_))
+            && tx.commit_dep_counter.load(Ordering::Acquire) == 0
+    }))]
     fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
         conn.set_mv_tx_for_db(db_id, None);
         self.remove_tx(tx_id);
@@ -11132,6 +11165,13 @@ impl RowidAllocator {
     /// Lock-free rowid allocation via atomic CAS.
     /// Returns None only when at i64::MAX (triggers random fallback).
     /// Returns Some((new_rowid, prev_rowid)) where prev_rowid is None if table was empty.
+    #[spec(
+        captures: self.max_rowid.load(Ordering::SeqCst) as old_max,
+        ensures: |out| self.max_rowid.load(Ordering::SeqCst) >= old_max
+            && out.is_none_or(|(next, prev)| {
+                self.has_rowid.load(Ordering::SeqCst) && prev.is_none_or(|prev| next > prev)
+            }),
+    )]
     pub(super) fn get_next_rowid(&self) -> Option<(i64, Option<i64>)> {
         loop {
             let cur = self.max_rowid.load(Ordering::SeqCst);
@@ -11156,6 +11196,8 @@ impl RowidAllocator {
 
     /// Bump the counter to at least `rowid`. Used for user-specified rowids
     /// (e.g. INSERT INTO t(rowid,...) VALUES(1000,...)).
+    #[spec(ensures: self.has_rowid.load(Ordering::SeqCst)
+        && self.max_rowid.load(Ordering::SeqCst) >= rowid)]
     fn insert_row_id_maybe_update(&self, rowid: i64) {
         self.has_rowid.store(true, Ordering::SeqCst);
         loop {
@@ -11178,6 +11220,15 @@ impl RowidAllocator {
     }
 
     /// Initialize from btree max. Called once per table, under lock.
+    #[spec(
+        captures: self.max_rowid.load(Ordering::SeqCst) as old_max,
+        ensures: self.initialized.load(Ordering::SeqCst)
+            && self.max_rowid.load(Ordering::SeqCst) >= old_max
+            && rowid.is_none_or(|rowid| {
+                self.has_rowid.load(Ordering::SeqCst)
+                    && self.max_rowid.load(Ordering::SeqCst) >= rowid
+            }),
+    )]
     pub(super) fn initialize(&self, rowid: Option<i64>) {
         tracing::trace!("initialize({rowid:?})");
         if rowid.is_some() {
@@ -11362,6 +11413,8 @@ impl RowVersion {
     /// the dirty set, so a reset stamp is never set again and GC never drops
     /// the version.
     #[inline]
+    #[spec(ensures: ![self.begin(), self.end()]
+        .contains(&Some(TxTimestampOrID::TxID(tx_id))))]
     fn rewrite_txid_to_timestamp(&mut self, tx_id: TxID, end_ts: u64) {
         if let Some(TxTimestampOrID::TxID(rv_id)) = self.begin() {
             if rv_id == tx_id {

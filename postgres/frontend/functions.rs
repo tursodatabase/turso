@@ -1039,10 +1039,12 @@ fn exec_pg_is_visible(_oid: i64) -> Boolean {
     Boolean(true)
 }
 
-/// PostgreSQL version advertised by version(). The major version matches the
-/// server_version startup parameter pgwire's DefaultServerParameterProvider
-/// sends, so the two claims agree.
-const SERVER_VERSION: &str = "16.6";
+/// The PostgreSQL version that version() and the `server_version` startup
+/// parameter of the server give. It is the version in `postgres/version`,
+/// which the catalogs of `turso_pg_catalog` come from. A client such as
+/// psql chooses the catalog columns that it reads by this version, so it
+/// must be the version of the catalogs.
+pub const SERVER_VERSION: &str = "18.7";
 
 /// Clients sometimes gate connection setup on this string: knex and TypeORM regex
 /// parse it as `^PostgreSQL ([\d.]+)`, so it must lead with a numeric version.
@@ -3177,22 +3179,24 @@ fn validate_json_braces(s: &str) -> bool {
 
 mod call;
 mod datum;
-mod error;
+pub(crate) mod error;
 mod numutils;
-mod session;
+pub(crate) use numutils::pg_strtoint64;
+pub(crate) mod session;
 
 // src/backend/utils/adt, src/backend/access/nbtree/nbtcompare.c,
 // src/backend/access/hash/hashfunc.c and src/common/hashfn.c.
 mod acl;
 mod array_userfuncs;
 mod arrayfuncs;
-mod arrayutils;
+pub(crate) mod arrayutils;
 mod ascii;
 mod bool;
 mod cash;
 mod char;
 mod cryptohashfuncs;
 mod date;
+pub(crate) use date::anytime_typmod_check;
 mod datetime;
 mod dbsize;
 mod domains;
@@ -3212,7 +3216,7 @@ mod jsonb;
 mod jsonb_op;
 mod jsonfuncs;
 mod like;
-mod lsyscache;
+pub(crate) mod lsyscache;
 mod mac;
 mod mac8;
 mod mbutils;
@@ -3222,28 +3226,29 @@ mod name;
 mod namespace;
 mod nbtcompare;
 mod network;
-mod numeric;
+pub(crate) mod numeric;
 mod oid;
 mod oracle_compat;
 mod orderedsetaggs;
 mod partitionfuncs;
 mod pg_crc;
-mod pg_locale;
+pub(crate) mod pg_locale;
 mod pg_lsn;
 mod pg_publication;
 mod pg_strong_random;
 mod pqformat;
 mod pseudorandomfuncs;
 mod pseudotypes;
-mod quote;
+pub(crate) mod quote;
 mod rangetypes;
 mod regex;
 mod regexp;
-mod regproc;
+pub(crate) mod regproc;
 mod rowtypes;
-mod ruleutils;
+pub(crate) mod ruleutils;
 mod tid;
 mod timestamp;
+pub(crate) use timestamp::anytimestamp_typmod_check;
 mod uuid;
 mod varbit;
 mod varchar;

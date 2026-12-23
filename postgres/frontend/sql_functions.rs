@@ -539,6 +539,7 @@ pub(crate) fn create_statement(
         or_replace: stmt.or_replace,
         name: qualified_name(&schema_name, &stmt.name),
         argument_count,
+        types: None,
         body,
         sql: stmt.sql.clone(),
     })

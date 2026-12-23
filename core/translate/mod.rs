@@ -50,6 +50,7 @@ mod subquery;
 mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
+pub(crate) mod typing;
 mod update;
 mod upsert;
 mod user_function;
@@ -169,6 +170,9 @@ pub fn translate(
         }
         stmt => translate_statement(stmt, &mut resolver, &mut program, &connection, input)?,
     }
+
+    // Everything is typed now, so each parameter has the type of its first use.
+    resolver.typing.finish_statement(&mut program.parameters)?;
 
     let required_permissions = resolver.required_permissions.take();
     if !matches!(query_mode, QueryMode::Normal) {
@@ -460,9 +464,7 @@ fn new_resolver<'a>(
             .dialect
             .role_is_superuser(schema, connection.current_role())
     {
-        resolver
-            .catalog
-            .limit_to_usable_namespaces(connection.current_role());
+        resolver.require_usage_for(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
@@ -485,13 +487,18 @@ fn check_privileges(
 }
 
 /// Records in `resolver` whether the current role is not a superuser, which
-/// its privilege checks read. Returns that value.
+/// its privilege checks read. Returns that value. Only a role that is not a
+/// superuser needs privileges, so only then does the resolver start to record
+/// the privileges that the statement needs.
 fn set_role_is_not_superuser(resolver: &mut Resolver, connection: &Arc<Connection>) -> bool {
     let is_superuser = resolver
         .catalog
         .dialect
         .role_is_superuser(resolver.schema(), connection.current_role());
     resolver.role_is_not_superuser = !is_superuser;
+    if !is_superuser {
+        resolver.required_permissions.start_recording();
+    }
     !is_superuser
 }
 
@@ -557,8 +564,7 @@ fn translate_inner(
     // statement that fires it. So the same number can name a subquery of
     // each, and the statement's row-value and IN subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
-    // resolver of each other statement is new and has nothing to set aside,
-    // and a set-aside for it allocates an empty layer for each prepare.
+    // resolver of each other statement is new and has nothing to set aside.
     let callers_subqueries = program
         .flags
         .is_subprogram()
@@ -728,31 +734,46 @@ fn translate_statement(
         }
     }
 
-    if !program.flags.reads_stored_values() {
-        // Only a compound SELECT has branches. The result columns of any other
-        // statement are its only branch, which needs no list.
-        program.result_array_decode = if program.result_column_branches.is_empty() {
-            result_row::array_decode_for_results(
-                &[program.result_columns.as_slice()],
-                &program.table_references,
-                resolver,
-            )
-        } else {
-            let branches: Vec<&[plan::ResultSetColumn]> = program
-                .result_column_branches
-                .iter()
-                .map(Vec::as_slice)
-                .collect();
-            result_row::array_decode_for_results(&branches, &program.table_references, resolver)
-        };
-    }
-
-    if connection.experimental_custom_types_enabled() {
-        program.result_column_types = result_column_types::result_column_types(
-            &program.result_columns,
-            &program.table_references,
-            resolver,
-        );
+    match plan::result_value_types(&program.result_columns) {
+        // Typed result columns leave in their type's stored form, and the frontend converts them
+        // for the client. Core does not decode their arrays.
+        Some(types) => {
+            program.result_column_types =
+                Some(result_column_types::typed_result_column_types(&types));
+        }
+        None => {
+            resolver
+                .typing
+                .assert_no_untyped_result_columns(&program.result_columns);
+            if !program.flags.reads_stored_values() {
+                // Only a compound SELECT has branches.
+                program.result_array_decode = if program.result_column_branches.is_empty() {
+                    result_row::array_decode_for_results(
+                        &[program.result_columns.as_slice()],
+                        &program.table_references,
+                        resolver,
+                    )
+                } else {
+                    let branches: Vec<&[plan::ResultSetColumn]> = program
+                        .result_column_branches
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect();
+                    result_row::array_decode_for_results(
+                        &branches,
+                        &program.table_references,
+                        resolver,
+                    )
+                };
+            }
+            if connection.experimental_custom_types_enabled() {
+                program.result_column_types = Some(result_column_types::result_column_types(
+                    &program.result_columns,
+                    &program.table_references,
+                    resolver,
+                ));
+            }
+        }
     }
 
     // After translation so that name resolution errors come first, as in
@@ -1048,12 +1069,14 @@ fn translate_other_statement(
             name,
             argument_count,
             body,
+            types,
             sql,
         } => user_function::translate_create_function(
             or_replace,
             &name,
             argument_count,
             &body,
+            types.as_ref(),
             &sql,
             resolver,
             program,

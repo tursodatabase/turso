@@ -162,7 +162,7 @@ fn current_pos_is_only_row_of_seek_key(
                     target_values.iter(),
                     current_values.iter(),
                     &index_info.key_info[..target.column_count()],
-                )
+                )?
                 .is_eq()
             }
         }
@@ -1100,6 +1100,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Call it only when the seek key matches at most one row: the B-tree then has no other
     /// visible match, so the seek does not read the B-tree. A later step positions the B-tree
     /// past the row.
+    #[spec(requires: self.eq_bound.as_ref().is_some_and(|bound| bound.one_row))]
     fn land_on_visible_mvcc_head(&mut self, dir: IterationDirection) -> Result<bool> {
         let Some(key) = self.walkable_key(&self.dual_peek.mvcc_peek).cloned() else {
             return Ok(false);
@@ -1286,6 +1287,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     ///
     /// Returns the copy of the row when the entry where it stops is visible and comes
     /// first. The walk then lands on the MvStore head.
+    #[spec(ensures: |out| !matches!(out, Ok(Some(_)))
+        || matches!(self.dual_peek.mvcc_peek, CursorPeek::Raw { .. }))]
     fn skip_hidden_mvcc_entries(&mut self, dir: IterationDirection) -> Result<Option<Option<Row>>> {
         let take_payload = self.take_eq_payload();
         let Self {

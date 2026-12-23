@@ -1,13 +1,14 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
-//! relation catalog of [`crate::classes`] with the policies of
-//! [`crate::policies`] and the owners of the sequences of
-//! [`crate::depends`], the column defaults of [`crate::attrdefs`], the
+//! relation catalog of [`crate::classes`] with the tables of the indexes
+//! of [`crate::indexes`], the policies of [`crate::policies`] and the
+//! owners of the sequences of [`crate::depends`], the column defaults of [`crate::attrdefs`], the
 //! constraints of [`crate::constraints`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
 //! [`crate::namespace::acl`], each loaded from its own table.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use turso_core::schema::Schema;
@@ -22,7 +23,7 @@ use crate::classes::{self, ClassCatalog};
 use crate::constraints::{self, ConstraintCatalog};
 use crate::depends;
 use crate::function_catalog::{self, FunctionCatalog};
-use crate::indexes;
+use crate::indexes::{self, IndexKey};
 use crate::namespace::{self, acl::NamespaceAcls};
 use crate::policies;
 use crate::roles::{self, RoleCatalog};
@@ -59,11 +60,14 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 /// When a table ends, its rows go into `classes`, `defaults`, `roles`,
 /// `functions` or `namespace_acls`. The step stores the result only after the last table,
 /// because a statement must never see classes without their roles. The
-/// schemas come after the roles, which their privileges name.
+/// classes and the schemas come after the roles, which their privileges
+/// name.
 #[derive(Default)]
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
+    /// The key of each index, by oid, from `pg_index`.
+    index_keys: HashMap<i64, IndexKey>,
     defaults: ColumnDefaults,
     constraints: ConstraintCatalog,
     roles: RoleCatalog,
@@ -81,8 +85,13 @@ struct TableRows {
 /// load.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Table {
+    Roles,
+    Memberships,
+    /// `pg_class`, for the relations.
     Classes,
-    /// `pg_index`, for the table of each index.
+    /// The private table of the privileges on columns.
+    ColumnAcls,
+    /// `pg_index`, for the table and the key of each index.
     Indexes,
     /// `pg_policy`, for the policies of each table.
     Policies,
@@ -92,23 +101,22 @@ enum Table {
     Defaults,
     /// `pg_constraint`, for the constraints of each table.
     Constraints,
-    Roles,
-    Memberships,
     Types,
     Functions,
     Namespaces,
 }
 
 impl Table {
-    const ALL: [Table; 11] = [
+    const ALL: [Table; 12] = [
+        Table::Roles,
+        Table::Memberships,
         Table::Classes,
+        Table::ColumnAcls,
         Table::Indexes,
         Table::Policies,
         Table::Depends,
         Table::Defaults,
         Table::Constraints,
-        Table::Roles,
-        Table::Memberships,
         Table::Types,
         Table::Functions,
         Table::Namespaces,
@@ -116,9 +124,10 @@ impl Table {
 
     /// The query that reads the table, None when the database does not
     /// have it.
-    fn query(self, schema: &Schema) -> turso_core::Result<Option<String>> {
-        Ok(match self {
-            Table::Classes => classes::schema_state_query(schema)?,
+    fn query(self, schema: &Schema) -> Option<String> {
+        match self {
+            Table::Classes => classes::schema_state_query(schema),
+            Table::ColumnAcls => classes::column_acls_query(schema),
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
             Table::Depends => depends::schema_state_query(schema),
@@ -129,7 +138,7 @@ impl Table {
             Table::Types => type_catalog::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
             Table::Namespaces => namespace::acl::schema_state_query(schema),
-        })
+        }
     }
 }
 
@@ -137,14 +146,14 @@ impl LoadStep for SchemaStateRows {
     fn next_query(&mut self, load: &mut SchemaLoad) -> turso_core::Result<Option<LoadQuery>> {
         let schema = load.schema();
         let read = self.reading.as_ref().map(|reading| reading.table);
-        // No classes table: this database has no schema state at all.
-        if read.is_none() && Table::Classes.query(schema)?.is_none() {
+        // No stored table of pg_class: this database has no schema state at all.
+        if read.is_none() && Table::Classes.query(schema).is_none() {
             return Ok(None);
         }
         // A table that is missing has no rows. A database that the frontend
         // never opened writable has no stored catalog tables.
         for table in Table::ALL.into_iter().filter(|table| Some(*table) > read) {
-            if let Some(sql) = table.query(schema)? {
+            if let Some(sql) = table.query(schema) {
                 self.reading = Some(TableRows {
                     table,
                     rows: Vec::new(),
@@ -165,8 +174,9 @@ impl LoadStep for SchemaStateRows {
     fn end_of_rows(&mut self, _load: &mut SchemaLoad) -> turso_core::Result<()> {
         let TableRows { table, rows } = self.reading.as_ref().expect("rows belong to a statement");
         match table {
-            Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
-            Table::Indexes => self.classes.set_index_tables(rows)?,
+            Table::Classes => self.classes = ClassCatalog::from_rows(rows, &self.roles)?,
+            Table::ColumnAcls => self.classes.set_column_acls(rows)?,
+            Table::Indexes => self.index_keys = self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
             Table::Depends => self.classes.set_sequence_owners(rows)?,
             Table::Defaults => self.defaults = ColumnDefaults::from_rows(rows)?,
@@ -185,7 +195,8 @@ impl LoadStep for SchemaStateRows {
 
 impl SchemaStateRows {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
-        let classes = std::mem::take(&mut self.classes).complete(load.schema())?;
+        let classes =
+            std::mem::take(&mut self.classes).complete(load.schema(), &self.index_keys)?;
         let defaults = std::mem::take(&mut self.defaults);
         defaults.check(load.schema(), &classes)?;
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {

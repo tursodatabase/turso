@@ -129,7 +129,7 @@ impl EmitOrderBy {
                     ));
                 }
                 let collation = ExprContext::new(Some(referenced_tables), &t_ctx.resolver)
-                    .expr_collation(column)?;
+                    .sort_key_collation(column)?;
                 let pos_in_table = index_columns.len();
                 // Have enough space pre-allocatoed to push without realloc
                 index_columns.push(IndexColumn {
@@ -616,7 +616,7 @@ pub(super) fn sorter_open_data<'a>(
         order_collations_nulls: Vec::try_with_capacity_ext(capacity)?,
     };
     for (expr, direction, nulls) in terms {
-        let collation = ExprContext::new(Some(tables), resolver).expr_collation(expr)?;
+        let collation = ExprContext::new(Some(tables), resolver).sort_key_collation(expr)?;
         data.order_collations_nulls
             .try_push((direction, collation, nulls))?;
     }

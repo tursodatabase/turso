@@ -4208,17 +4208,12 @@ expect {
     r5|3802
 }
 
-@compat-gap "syntax:catalog"
 test pg-proc-prosupport-of-a-sql-function {
     CREATE FUNCTION label(id int, name text) RETURNS text LANGUAGE sql AS 'SELECT name';
     SELECT prosupport FROM pg_proc WHERE proname = 'label';
 }
 expect {
     -
-}
-@sqlstate 42703
-expect @tursopg error {
-    no such column: prosupport
 }
 
 @compat-gap "type:regproc"
