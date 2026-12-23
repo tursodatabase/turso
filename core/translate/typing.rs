@@ -1,7 +1,7 @@
 //! Core's calls into the dialect's typer ([crate::dialect::StatementTyper]) for one statement.
 //! For SQLite there is no typer, and each call does nothing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap as HashMap;
@@ -122,6 +122,14 @@ impl TyperHandle {
             Some(typing) => typing.assign_to_column(expr, column, kind, tables),
             None => Ok(()),
         }
+    }
+
+    /// The number of calls of a volatile function, such as `nextval`, that the statement bound so
+    /// far. 0 without a typer.
+    pub(super) fn volatile_calls(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |typing| typing.volatile_calls.get())
     }
 
     /// Calls [StatementTypingState::assign_insert_value].
@@ -474,6 +482,8 @@ pub(crate) struct StatementTypingState {
     /// count. None unless the statement stores its expression text
     /// ([crate::translate::stored_names::statement_with_call_schemas]).
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
+    /// See [TyperHandle::volatile_calls].
+    volatile_calls: Cell<usize>,
     /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
     clock: StatementClock,
 }
@@ -492,6 +502,7 @@ impl StatementTypingState {
             subquery_columns: RefCell::default(),
             aggregates: RefCell::default(),
             written_calls: RefCell::default(),
+            volatile_calls: Cell::default(),
             clock,
         }
     }
@@ -518,6 +529,11 @@ impl StatementTypingState {
     /// The recorded calls, or none when the statement does not record them.
     fn written_calls(&self) -> Vec<WrittenCall> {
         self.written_calls.borrow().clone().unwrap_or_default()
+    }
+
+    /// Records that the statement calls a volatile function.
+    pub(super) fn count_volatile_call(&self) {
+        self.volatile_calls.set(self.volatile_calls.get() + 1);
     }
 
     /// Keeps the call site and function of the aggregate call `call`, for the planner.

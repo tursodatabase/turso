@@ -102,10 +102,11 @@ INDEX` for the index of a `PRIMARY KEY` or `UNIQUE` constraint, such as
 `t_pkey`. A call of `obj_description`, `col_description` or `shobj_description`
 fails with SQLSTATE 0A000 in a column `DEFAULT`, in a `CHECK` constraint, in an
 index, in the row of `INSERT ... VALUES`, and with an argument that has an
-aggregate function, a subquery or a volatile function, such as
+aggregate function of the query, or a volatile function, also in a subquery. Examples:
 `obj_description(max(oid), 'pg_class')` and
-`obj_description((SELECT oid FROM pg_class WHERE relname = 't'), 'pg_class')`.
-An argument such as `'t'::regclass` or a column works. Only the owner of a relation or a function, or a superuser, comments on it,
+`obj_description((SELECT nextval('s')::oid), 'pg_class')`.
+An argument such as `'t'::regclass`, a column or
+`(SELECT oid FROM pg_class WHERE relname = 't')` works. Only the owner of a relation or a function, or a superuser, comments on it,
 and only a superuser comments on a schema. A new database has the built-in
 `standard public schema` comment of `public`, so `pg_dump` does not emit an
 empty `COMMENT ON SCHEMA` statement for it. Every role reads `pg_description`,

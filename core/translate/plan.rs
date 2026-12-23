@@ -5111,6 +5111,9 @@ pub struct NonFromClauseSubquery {
     /// that aggregate. A subquery that reads an aggregate of its own query
     /// (depth 0) runs after the aggregate is computed.
     pub(super) reads_aggregate: Option<(usize, String)>,
+    /// The subquery calls a volatile function, such as `nextval`, at any depth. Always false in
+    /// SQLite mode, where nothing reads it.
+    pub(super) calls_volatile: bool,
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub(super) preferred_eval_after_table: Option<TableInternalId>,
