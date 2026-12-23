@@ -626,3 +626,202 @@ expect {
     10
     20
 }
+
+# A trigger can read a column that takes the new name through a view or a
+# subquery. The rename changes these references too, as it changes them in
+# a view. SQLite refuses these renames.
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a view"
+test rename-column-changes-trigger-that-reads-the-column-through-a-view-or-subquery {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vv AS SELECT a, b FROM t;
+    CREATE TABLE log(x, y);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT a, b FROM vv WHERE a > 1;
+        INSERT INTO log SELECT x.a, x.b FROM vv AS x ORDER BY x.a;
+        INSERT INTO log SELECT a, b FROM (SELECT a, b FROM t) ORDER BY a;
+        INSERT INTO log SELECT s.a, s.b FROM (SELECT * FROM vv) AS s WHERE s.a = 1;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    2|10
+    1|20
+    2|10
+    1|20
+    2|10
+    1|20
+}
+
+# The names of an ON term resolve with the FROM items from before the
+# rename, as the result columns do. So `k.a` takes the new name with the
+# column of the subquery k, also when k is the first FROM item, in a group in
+# parentheses, or in the FROM clause of an UPDATE. SQLite refuses these
+# renames.
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a subquery"
+test rename-column-changes-on-terms-of-a-trigger-that-read-the-column-through-a-subquery {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON u BEGIN
+        INSERT INTO log SELECT k.a FROM (SELECT a FROM t) AS k JOIN u ON k.a < u.c;
+        INSERT INTO log SELECT k.a + 10 FROM ((SELECT a FROM t) AS k JOIN u ON k.a < u.c);
+        INSERT INTO log SELECT k.a + 20 FROM (SELECT a FROM t) AS k JOIN u ON k.a < u.c JOIN u AS v ON k.a < v.c;
+        UPDATE log SET x = x + 100 FROM (SELECT a FROM t) AS k JOIN u ON k.a < u.c WHERE x = k.a;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO u VALUES (5);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    101
+    11
+    21
+}
+
+# A column of a view that an alias names keeps its name, so the trigger
+# keeps its reference, as in SQLite.
+test rename-column-keeps-trigger-reference-to-a-view-column-that-an-alias-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vva AS SELECT a AS a, b FROM t;
+    CREATE TABLE log(x, y);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT a, b FROM vva WHERE a > 1;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    2|10
+}
+
+# A TEMP trigger finds a table without a qualifier in temp before main, and
+# a view of main reads the table of main. The rename of a column of the TEMP
+# table keeps the references to the column of main.
+test rename-column-of-a-temp-table-keeps-trigger-references-to-the-table-of-main {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vv AS SELECT a, b FROM t;
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE go(g);
+    CREATE TEMP TABLE log(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT a FROM vv;
+        INSERT INTO log SELECT a FROM main.t;
+        INSERT INTO log SELECT main.t.a FROM main.t;
+    END;
+    ALTER TABLE temp.t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1
+    2
+    1
+    2
+    1
+    2
+}
+
+# The name of a FROM item hides the same name of an outer SELECT, as in
+# SQLite. So the inner x.a names a column of u and keeps its name, and only
+# a reference to the outer x takes the new name.
+test rename-column-keeps-trigger-reference-that-an-inner-from-item-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 20), (2, 10);
+    CREATE VIEW vv AS SELECT a, b FROM t;
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 6);
+    CREATE TABLE go(g);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT (SELECT x.a FROM u AS x) FROM vv AS x;
+        INSERT INTO log SELECT (SELECT x.a FROM u AS x) FROM t AS x;
+        INSERT INTO log SELECT (SELECT t.a FROM u AS t) FROM t;
+        INSERT INTO log SELECT (SELECT x.a FROM u) FROM t AS x;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    5
+    5
+    5
+    5
+    5
+    5
+    1
+    2
+}
+
+# A FROM item hides the same name of an outer SELECT only for the columns
+# that it has, as SQLite's lookupName finds a name. With `w AS x`, where w has
+# no column a, `x.a` names the column of the outer `t AS x`, and takes the new
+# name.
+test rename-column-renames-trigger-reference-through-an-inner-from-item-without-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(z);
+    CREATE TABLE log(v);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT (SELECT x.a FROM w AS x) FROM t AS x;
+    END;
+    INSERT INTO t VALUES (5, 0);
+    INSERT INTO w VALUES (9);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+# An alias hides the name of the table in a trigger too, as in SQLite: with
+# `t AS k`, `t.a` names the column of the other FROM item `u AS t`.
+test rename-column-keeps-trigger-reference-to-the-from-item-that-an-alias-names {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (7, 8);
+    CREATE TABLE go(g);
+    CREATE TABLE log(x, y);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT k.a, t.a FROM t AS k, u AS t;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1|7
+}
+
+# A TEMP view hides a view of main with the same name, as a TEMP table
+# hides a table of main. So a TEMP trigger reads the TEMP view, and the
+# rename of the column of main keeps its reference, as in SQLite.
+test rename-column-keeps-temp-trigger-reference-to-a-temp-view-that-hides-a-view-of-main {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    INSERT INTO u VALUES (6);
+    CREATE TABLE lg(x);
+    CREATE TABLE go(g);
+    CREATE VIEW vv AS SELECT a FROM t;
+    CREATE TEMP VIEW vv AS SELECT c AS a FROM u;
+    CREATE TEMP TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO lg SELECT a FROM vv;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT x FROM lg;
+}
+expect {
+    6
+}
