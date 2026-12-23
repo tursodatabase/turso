@@ -1440,6 +1440,13 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
     ))
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+    // The schema has the table, so a connection that loads an extension does not create it again.
+    let other = conn
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    other.reparse_schema_after_extension_load().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     schema
         .handle_schema_row(
