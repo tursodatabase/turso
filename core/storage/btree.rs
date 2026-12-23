@@ -2806,8 +2806,8 @@ impl BTreeCursor {
         }
     }
 
-    /// Does an insert in one step if it needs no I/O and no balance: it overwrites a payload of the
-    /// same size, or it puts a new cell into a leaf page that has room for it. A cell with overflow
+    /// Does an insert in one step if it needs no I/O and no balance: it overwrites the cell with the
+    /// same rowid, or it puts a new cell into a leaf page that has room for it. A cell with overflow
     /// pages is not possible. If one step is not sufficient, it returns false, and the B-tree has
     /// no changes.
     #[spec(
@@ -2821,7 +2821,7 @@ impl BTreeCursor {
         }
         let page = self.stack.top_ref();
         let contents = page.get_contents();
-        let header = contents.btree_free_space_fields();
+        let mut header = contents.btree_free_space_fields();
         // The cursor of an empty table can be before the first cell.
         let cell_idx = self.stack.current_cell_index().max(0) as usize;
         let is_last = cell_idx >= header.cell_count;
@@ -2843,22 +2843,24 @@ impl BTreeCursor {
             return Ok(false);
         }
         let mut cell_size = varint_len(payload.len() as u64) + payload.len();
+        self.pager.add_dirty(page)?;
         if let Some(rowid) = rowid {
+            cell_size += varint_len(rowid as u64);
             if !is_last {
                 let old_cell = contents.cell_table_leaf_read_header(cell_idx)?;
                 if old_cell.rowid == rowid {
-                    if old_cell.payload_size != payload.len() as u64 {
+                    if old_cell.payload_size == payload.len() as u64 {
+                        Self::overwrite_content(page, old_cell.payload_start, payload)?;
+                        return Ok(true);
+                    }
+                    if !self.drop_cell_to_replace(contents, cell_idx, cell_size)? {
                         return Ok(false);
                     }
-                    self.pager.add_dirty(page)?;
-                    Self::overwrite_content(page, old_cell.payload_start, payload)?;
-                    return Ok(true);
+                    header = contents.btree_free_space_fields();
                 }
             }
-            cell_size += varint_len(rowid as u64);
         }
 
-        self.pager.add_dirty(page)?;
         let usable_space = self.usable_space();
         let Some(cell) = add_cell(contents, header, cell_idx, cell_size, usable_space)? else {
             return Ok(false);
@@ -2870,6 +2872,31 @@ impl BTreeCursor {
         cell[payload_start..].copy_from_slice(payload);
         debug_validate_cells!(contents, usable_space);
         self.stack.set_cell_index(cell_idx as i32);
+        Ok(true)
+    }
+
+    /// Drops the cell at `cell_idx`, which a cell of `new_size` bytes replaces, if the page needs
+    /// no balance with the new cell and the old cell has no overflow pages. Otherwise, it changes
+    /// nothing and returns false.
+    fn drop_cell_to_replace(
+        &self,
+        contents: &mut PageContent,
+        cell_idx: usize,
+        new_size: usize,
+    ) -> Result<bool> {
+        let usable_space = self.usable_space();
+        let (cell_start, cell_len, first_overflow_page) =
+            contents.cell_get_raw_region_and_overflow(cell_idx, usable_space)?;
+        let free_space = compute_free_space(contents, usable_space)? + cell_len;
+        let new_size = new_size.max(MINIMUM_CELL_SIZE);
+        if first_overflow_page.is_some() || new_size > free_space {
+            return Ok(false);
+        }
+        // A leaf that is the root has no siblings, so it can be almost empty.
+        if is_too_empty(free_space - new_size, usable_space) && self.stack.has_parent() {
+            return Ok(false);
+        }
+        drop_cell_in_region(contents, cell_idx, (cell_start, cell_len), usable_space)?;
         Ok(true)
     }
 

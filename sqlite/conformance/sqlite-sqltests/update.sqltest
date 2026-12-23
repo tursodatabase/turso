@@ -1677,3 +1677,27 @@ expect {
     5859|row40
     40|1448
 }
+
+# An UPDATE can make each row larger or smaller. The new row gets free space of the same page,
+# needs overflow pages, or makes the B-tree move rows to other pages.
+@cross-check-integrity
+test update-changes-the-size-of-each-row {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+    INSERT INTO t SELECT i, substr('0123456789', 1, i % 11) FROM n;
+    UPDATE t SET a = a || printf('%.*c', id % 40, 'x');
+    SELECT sum(a = substr('0123456789', 1, id % 11) || printf('%.*c', id % 40, 'x')) FROM t;
+    UPDATE t SET a = substr(a, 1, id % 7);
+    SELECT sum(length(a)), sum(id * length(a)) FROM t;
+    UPDATE t SET a = printf('%.*c', 5000, 'y') WHERE id % 100 = 0;
+    UPDATE t SET a = a || 'z';
+    SELECT sum(length(a)), sum(id * length(a)), sum(a LIKE '%z') FROM t;
+    UPDATE t SET a = CASE id % 3 WHEN 0 THEN NULL WHEN 1 THEN a || a ELSE '' END;
+    SELECT count(*), count(a), sum(length(a)), sum(id * length(a)) FROM t;
+}
+expect {
+    600
+    1780|535044
+    32360|11207844|600
+    600|400|21584|5475368
+}
