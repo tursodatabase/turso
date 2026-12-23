@@ -1880,7 +1880,7 @@ pub(super) fn emit_cdc_autocommit_commit(
     Ok(())
 }
 
-/// Emit the CDC COMMIT record for an explicit `COMMIT` statement, gated on the transaction
+/// Emit the CDC COMMIT record (v2 only) for an explicit `COMMIT` statement, gated on the transaction
 /// having actually captured a change.
 ///
 /// Data-modifying statements always establish a write transaction before reaching their CDC
@@ -1901,6 +1901,11 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     schema: &Schema,
     resolver: &Resolver,
 ) -> Result<()> {
+    let cdc_info = program.capture_data_changes_info().as_ref();
+    if !cdc_info.is_some_and(|info| info.cdc_version().has_commit_record()) {
+        return Ok(());
+    }
+
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
     let txn_id_reg = program.alloc_register();
