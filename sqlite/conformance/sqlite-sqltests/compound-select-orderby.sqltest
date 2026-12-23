@@ -1423,3 +1423,19 @@ test compound-order-by-hexadecimal-integer-beyond-i32-does-not-match {
 expect error {
     1st ORDER BY term does not match any column in the result set
 }
+
+# As SQLite's resolveOutOfRangeError, the error names the number of the
+# term, and not the position that it gives.
+test compound-order-by-out-of-range-names-the-term {
+    SELECT 1, 9 UNION ALL SELECT 2, 3 ORDER BY 1, -(2);
+}
+expect error {
+    2nd ORDER BY term out of range - should be between 1 and 2
+}
+
+test compound-order-by-out-of-range-position-names-the-first-term {
+    SELECT 1, 9 UNION ALL SELECT 2, 3 ORDER BY 5;
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 2
+}
