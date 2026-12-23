@@ -125,3 +125,23 @@ expect {
     0
     0
 }
+
+# The grammar of SQLite refuses a reserved word and a number with a digit
+# separator as the value of a pragma.
+test pragma-flag-refuses-a-reserved-word {
+    PRAGMA query_only = select;
+}
+expect error {
+}
+
+test pragma-flag-refuses-a-reserved-word-for-each-flag {
+    PRAGMA foreign_keys = table;
+}
+expect error {
+}
+
+test pragma-flag-refuses-a-digit-separator {
+    PRAGMA foreign_keys = 1_0;
+}
+expect error {
+}
