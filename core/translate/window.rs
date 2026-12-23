@@ -2483,17 +2483,7 @@ fn emit_window_full_scan(
     let scan_peer =
         (compare_peers && order_by_len > 0).then(|| program.alloc_registers(order_by_len));
     if let Some(current_peer) = current_peer {
-        for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-            let Expr::Column { column, .. } = expr else {
-                unreachable!("window ORDER BY expressions are buffer columns after rewrite");
-            };
-            program.emit_insn(Insn::Column {
-                cursor_id: cursors.csr_current,
-                column: *column,
-                dest: current_peer + i,
-                default: None,
-            });
-        }
+        emit_order_by_keys(program, window, cursors.csr_current, current_peer);
     }
 
     program.emit_insn(Insn::Null {
@@ -2555,19 +2545,7 @@ fn emit_window_full_scan(
             } else {
                 let current_peer = current_peer.expect("allocated above");
                 let scan_peer = scan_peer.expect("allocated above");
-                for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-                    let Expr::Column { column, .. } = expr else {
-                        unreachable!(
-                            "window ORDER BY expressions are buffer columns after rewrite"
-                        );
-                    };
-                    program.emit_insn(Insn::Column {
-                        cursor_id: scan_cursor,
-                        column: *column,
-                        dest: scan_peer + i,
-                        default: None,
-                    });
-                }
+                emit_order_by_keys(program, window, scan_cursor, scan_peer);
                 let (reg_a, reg_b) = (current_peer.min(scan_peer), current_peer.max(scan_peer));
                 program.emit_insn(Insn::Compare {
                     start_reg_a: reg_a,
@@ -3112,18 +3090,7 @@ fn emit_window_op(
         // whole partition is one group, so this just loops to EOF.
         let temp_start = (order_by_len > 0).then(|| {
             let temp_start = program.alloc_registers(order_by_len);
-            for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
-                if let Expr::Column { column, .. } = expr {
-                    program.emit_insn(Insn::Column {
-                        cursor_id: cursor_for_op,
-                        column: *column,
-                        dest: temp_start + i,
-                        default: None,
-                    });
-                } else {
-                    unreachable!("expected Column in window.order_by, got {:?}", expr);
-                }
-            }
+            emit_order_by_keys(program, window, cursor_for_op, temp_start);
             temp_start
         });
         emit_if_new_peer(
@@ -3294,23 +3261,7 @@ fn emit_function_step(
             continue;
         }
         let acc_reg = acc_start + i;
-        let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar {
-                name: _name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => vec![],
-            _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
-        };
+        let args = window_call_arguments(func.current_expr());
 
         // Load each argument from the frame cursor into a fresh register.
         // Most arguments are one buffered column; JSON subtype-producing
@@ -3431,6 +3382,49 @@ fn emit_function_step(
     Ok(())
 }
 
+/// Loads the ORDER BY keys of the row at `cursor` into registers, from `dest` on.
+fn emit_order_by_keys(
+    program: &mut ProgramBuilder,
+    window: &crate::translate::plan::Window,
+    cursor: CursorID,
+    dest: usize,
+) {
+    for (i, (key, _, _)) in window.order_by.iter().enumerate() {
+        let Expr::Column { column, .. } = key else {
+            unreachable!(
+                "window ORDER BY expressions are buffer columns after rewrite, got {key:?}"
+            );
+        };
+        program.emit_insn(Insn::Column {
+            cursor_id: cursor,
+            column: *column,
+            dest: dest + i,
+            default: None,
+        });
+    }
+}
+
+/// The arguments of the call. They already read from the inner query.
+fn window_call_arguments(call: &Expr) -> Vec<Expr> {
+    match call {
+        Expr::FunctionCall {
+            args,
+            name: _name,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => args.iter().map(|a| (**a).clone()).collect(),
+        Expr::FunctionCallStar {
+            name: _name,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => vec![],
+        _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
+    }
+}
+
 /// Emit the code that takes one row back out of each function's running
 /// total (an AGGINVERSE step), for the row leaving the frame at its start.
 /// This is the mirror image of `emit_function_step`, which adds a row at
@@ -3460,23 +3454,7 @@ fn emit_function_inverse(
 
     for (i, func) in window.functions.iter().enumerate() {
         let acc_reg = acc_start + i;
-        let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall {
-                args,
-                name: _name,
-                distinctness: _distinctness,
-                order_by: _order_by,
-                within_group: _within_group,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar {
-                name: _name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => vec![],
-            _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
-        };
+        let args = window_call_arguments(func.current_expr());
 
         let arg_load_start = (!args.is_empty()).then(|| program.alloc_registers(args.len()));
         if let Some(base) = arg_load_start {
