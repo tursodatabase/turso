@@ -4231,7 +4231,9 @@ impl PostgreSQLTranslator {
                 .map(|window| self.translate_window_def(window).map(Box::new))
                 .transpose()?,
         };
-        if func_call.agg_star {
+        // With WITHIN GROUP, `f(*)` is `f()`: `mode(*) WITHIN GROUP (ORDER BY x)` runs, and
+        // `count(*) WITHIN GROUP (ORDER BY x)` fails with 42809.
+        if func_call.agg_star && !func_call.agg_within_group {
             return Ok(ast::Expr::FunctionCallStar {
                 name,
                 filter_over,
