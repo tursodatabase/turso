@@ -264,26 +264,51 @@ impl Registers {
         }
     }
 
+    /// Copies the `count` registers that start at `src` into the registers that
+    /// start at `dst`, one after the other. See [Registers::copy].
+    #[inline(never)]
+    pub(super) fn copy_range(
+        &mut self,
+        src: usize,
+        dst: usize,
+        count: usize,
+    ) -> Result<(), TryReserveError> {
+        for i in 0..count {
+            self.copy(src + i, dst + i)?;
+        }
+        Ok(())
+    }
+
     /// Copies register `src` into register `dst`. The value of `src` follows
     /// the NaN rule of this register file, and so does a copy of it, so this
     /// write needs no guard.
-    #[inline]
+    #[inline(always)]
     pub(super) fn copy(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
-        if src == dst {
-            return Ok(());
-        }
         // A number or NULL holds no heap memory, so the copy writes it over a
-        // number or NULL in place, without a call to try_clone_from.
-        let heapless = match &self.values[src] {
-            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
-            Register::Value(Value::Null) => Some(Value::Null),
-            _ => None,
-        };
-        if let Some(value) = heapless {
-            match &mut self.values[dst] {
-                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
-                dst => *dst = Register::Value(value),
+        // number or NULL in place, without a function call.
+        if let Ok(
+            [Register::Value(src), Register::Value(dst @ (Value::Null | Value::Numeric(_)))],
+        ) = self.values.get_disjoint_mut([src, dst])
+        {
+            match src {
+                Value::Numeric(n) => {
+                    *dst = Value::Numeric(*n);
+                    return Ok(());
+                }
+                Value::Null => {
+                    *dst = Value::Null;
+                    return Ok(());
+                }
+                _ => {}
             }
+        }
+        self.clone_register(src, dst)
+    }
+
+    /// The part of [Registers::copy] for a register that holds heap memory.
+    #[inline(never)]
+    fn clone_register(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
+        if src == dst {
             return Ok(());
         }
         let [src, dst] = self

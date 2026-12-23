@@ -13247,9 +13247,9 @@ pub(super) fn op_copy(
     if *extra_amount == 0 {
         state.registers.copy(*src_reg, *dst_reg)?;
     } else {
-        for i in 0..=*extra_amount {
-            state.registers.copy(*src_reg + i, *dst_reg + i)?;
-        }
+        state
+            .registers
+            .copy_range(*src_reg, *dst_reg, *extra_amount + 1)?;
     }
 
     state.pc += 1;
