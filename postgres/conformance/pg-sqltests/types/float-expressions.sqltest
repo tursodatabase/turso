@@ -50,7 +50,6 @@ expect {
     0.3|0.1|0.2|0.15000000223517418|0.30000000000000004|0.1|0.2|0.15000000000000002
 }
 
-@compat-gap "syntax:window-function"
 test window-aggregates-of-a-float4-keep-the-type {
     CREATE TABLE m (r float4);
     INSERT INTO m VALUES (0.1), (0.2);
@@ -59,10 +58,6 @@ test window-aggregates-of-a-float4-keep-the-type {
 expect {
     0.1|0.2
     0.3|0.2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 test a-float-is-written-with-its-output-in-text-functions {

@@ -571,10 +571,7 @@ test policy-with-unknown-function-is-rejected {
 @sqlstate 42883
 expect error {}
 
-# The typer refuses row_number, which has no code in the engine, before
-# the binder checks the place of the call. PostgreSQL finds the function in
-# pg_proc first and then refuses the place (transformWindowFuncCall).
-@compat-gap "syntax:window-function"
+# PostgreSQL looks up the function first, and only then says that it is not allowed here.
 test policy-with-window-function-is-rejected {
     CREATE TABLE rp_docs_44 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_44 USING (row_number() OVER () > 0);
@@ -582,10 +579,6 @@ test policy-with-window-function-is-rejected {
 @sqlstate 42P20
 expect error {
     window functions are not allowed in policy expressions
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 # An aggregate with OVER is a window call, and the typer has code for sum.

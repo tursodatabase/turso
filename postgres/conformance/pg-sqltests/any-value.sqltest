@@ -57,7 +57,6 @@ expect {
 }
 
 @setup rows
-@compat-gap "syntax:window-function"
 test any-value-with-over {
     SELECT id, any_value(a) OVER (ORDER BY id), any_value(t) OVER (PARTITION BY g ORDER BY id DESC) FROM av ORDER BY id;
 }
@@ -67,10 +66,6 @@ expect {
     3|20|c
     4|20|d
     5|20|
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @setup rows
