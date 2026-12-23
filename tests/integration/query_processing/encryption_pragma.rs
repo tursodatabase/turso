@@ -751,3 +751,28 @@ fn incomplete_encryption_setup_refuses_writes_of_engine_statements() {
     }
     assert_reopens_encrypted(&env, CIPHER, KEY);
 }
+
+/// The page layout APIs do the work of `PRAGMA page_size` and of the reserved
+/// bytes without SQL, so they wait for the setup as statements do.
+#[test]
+fn incomplete_encryption_setup_refuses_page_layout_changes() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute(cipher_sql(CIPHER)).unwrap();
+        let error = conn.set_reserved_bytes(0).unwrap_err().to_string();
+        assert!(error.contains("encryption setup is incomplete"), "{error}");
+        let error = conn
+            .reset_page_size(turso_core::MAIN_DB_ID, 8192)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("encryption setup is incomplete"), "{error}");
+
+        conn.execute(key_sql(KEY)).unwrap();
+        fill(&conn);
+        assert_eq!(conn.get_page_size().get(), 4096);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
