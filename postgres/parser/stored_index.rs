@@ -2,6 +2,7 @@
 //! `CREATE INDEX` statement, with core's names of the index and its table, such as
 //! `__turso_ns2200_t`.
 
+use crate::pg_query;
 use pg_query::protobuf::{IndexStmt, RangeVar, ScanToken};
 use pg_query::NodeEnum;
 

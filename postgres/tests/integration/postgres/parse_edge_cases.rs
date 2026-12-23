@@ -115,6 +115,33 @@ fn test_pg_parse_text_with_syntax_error_runs_no_statement(db: TempDatabase) {
     }
 }
 
+#[turso_macros::test]
+fn test_pg_parse_text_with_notify_parameter_runs_no_statement(db: TempDatabase) {
+    // PostgreSQL refuses a parameter as the payload of NOTIFY in its grammar,
+    // so it runs none of the statements of the text.
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a INT)").unwrap();
+
+    let error = conn
+        .execute("INSERT INTO t VALUES (1); NOTIFY ch, $1;")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(r#"syntax error at or near "$1""#),
+        "unexpected error: {error}"
+    );
+
+    let mut rows = conn.query("SELECT a FROM t").unwrap().unwrap();
+    loop {
+        match rows.step().unwrap() {
+            StepResult::Done => break,
+            StepResult::IO => continue,
+            StepResult::Row => panic!("the INSERT before the NOTIFY ran"),
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+}
+
 // -------------------------------------------------------------------------
 // Valid PG SQL that we support must work
 // -------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 //! Reads a type name in text, such as the argument of `regtypein` or `to_regtype`, with
 //! PostgreSQL's grammar.
 
+use crate::pg_query;
 use crate::ParseError;
 use pg_query::protobuf::{a_const, node::Node, Token, TypeName};
 use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_SYNTAX_ERROR};

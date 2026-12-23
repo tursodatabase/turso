@@ -4,6 +4,7 @@
 
 use super::PostgreSQLTranslator;
 use crate::names::extract_key_columns;
+use crate::pg_query;
 use crate::ParseError;
 use turso_ast as ast;
 use turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR;

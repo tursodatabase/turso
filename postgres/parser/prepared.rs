@@ -4,6 +4,7 @@
 //! Clients such as pg_dump send `PREPARE` and `EXECUTE` as statements. The caller decides
 //! the types and converts each `EXECUTE` argument.
 
+use crate::pg_query;
 use pg_query::{NodeEnum, NodeRef};
 use turso_ast as ast;
 
