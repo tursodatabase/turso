@@ -1092,11 +1092,12 @@ pub(super) fn translate_alter_table(
                     .default
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
-                // As PostgreSQL: existing rows get NULL cast to the column's domain, so the
-                // domain constraints run. `ADD COLUMN c d` fails when d is NOT NULL.
+                // As PostgreSQL: existing rows get the domain's DEFAULT, else NULL, cast to the
+                // column's domain, so the domain constraints run. `ADD COLUMN c d` fails when d
+                // is NOT NULL and has no DEFAULT.
                 let domain_without_default = column.default.is_none()
                     && matches!(
-                        resolver.typing.implicit_null_default(&column, resolver)?,
+                        resolver.typing.type_default(&column, resolver)?,
                         Some(ast::Expr::Typed(typed))
                             if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                     );

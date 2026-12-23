@@ -3306,6 +3306,11 @@ mod typing {
         ) -> turso_core::Result<turso_core::dialect::DomainConstraints> {
             unreachable!("the test dialect has no domains")
         }
+
+        fn type_default(&self, _ty: TypeId) -> turso_core::Result<Option<Expr>> {
+            // The types of the test dialect have no DEFAULT.
+            Ok(None)
+        }
     }
 
     struct MockStatement {
@@ -5793,6 +5798,12 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
     );
     check("SELECT a FROM t WHERE c_of(a) = 'three'", &["3"]);
     check("SELECT c_of(a + 2) FROM t WHERE a = 1", &["'three'"]);
+    // The body's subquery has its own copy of the argument's subquery.
+    check("SELECT c_of((SELECT 1))", &["'one'"]);
+    check(
+        "SELECT a, c_of((SELECT t.a)) FROM t",
+        &["1|'one'", "2|NULL", "3|'three'"],
+    );
     // The subquery computes the argument for each row it reads, so an argument that must
     // run only once is refused.
     for (sql, message) in [
@@ -5801,12 +5812,12 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
             "that reads a volatile argument in a subquery of its body",
         ),
         (
-            "SELECT c_of(count(*)) FROM t",
-            "that reads an argument with an aggregate call or a subquery in a subquery of its body",
+            "SELECT c_of((SELECT tick(a))) FROM t",
+            "that reads a volatile argument in a subquery of its body",
         ),
         (
-            "SELECT c_of((SELECT 1))",
-            "that reads an argument with an aggregate call or a subquery in a subquery of its body",
+            "SELECT c_of(count(*)) FROM t",
+            "that reads an argument with an aggregate call in a subquery of its body",
         ),
         (
             "CREATE TABLE d (x INTEGER, y TEXT DEFAULT (c_of(1)))",

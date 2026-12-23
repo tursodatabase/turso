@@ -75,16 +75,22 @@ fn test_pg_create_domain_not_null(db: TempDatabase) {
 fn test_pg_create_domain_default(db: TempDatabase) {
     let conn = db.connect_postgres();
 
-    // Known gap: tursopg cannot give a column its domain's DEFAULT yet, so it refuses DEFAULT
-    // in CREATE DOMAIN. PostgreSQL stores 42 for `VALUES (DEFAULT)`.
-    let err = conn
-        .execute("CREATE DOMAIN d AS integer DEFAULT 42")
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("CREATE DOMAIN with DEFAULT is not supported"),
-        "{err}"
-    );
+    conn.execute("CREATE DOMAIN d AS integer DEFAULT 42")
+        .unwrap();
+    conn.execute("CREATE TABLE t (val d)").unwrap();
+
+    // Insert with explicit column using DEFAULT keyword
+    conn.execute("INSERT INTO t (val) VALUES (DEFAULT)")
+        .unwrap();
+    let mut rows = conn.query("SELECT val FROM t").unwrap().unwrap();
+    let StepResult::Row = rows.step().unwrap() else {
+        panic!("expected row");
+    };
+    let row = rows.row().unwrap();
+    let Value::Numeric(Numeric::Integer(v)) = row.get_value(0) else {
+        panic!("expected integer");
+    };
+    assert_eq!(*v, 42);
 }
 
 #[turso_macros::test(mvcc)]

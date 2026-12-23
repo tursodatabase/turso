@@ -131,7 +131,6 @@ expect {
     t
 }
 
-@compat-gap "syntax:create-domain"
 test isfinite-in-a-domain-default {
     CREATE DOMAIN fin AS boolean DEFAULT isfinite('infinity'::date);
     CREATE TABLE d (id int, b fin);
@@ -147,10 +146,6 @@ expect {
     3|f
     4|f
     |f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
 }
 
 test make-timestamp-values {

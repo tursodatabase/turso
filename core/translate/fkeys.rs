@@ -1927,7 +1927,7 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
 /// CASCADE on delete:  DELETE FROM child WHERE fk_col1 = ?1 AND ...
 /// CASCADE on update:  UPDATE child SET fk_col1 = ?new1, ... WHERE fk_col1 = ?1 AND ...
 /// SET NULL:           UPDATE child SET fk_col1 = NULL, ... WHERE fk_col1 = ?1 AND ...
-/// SET DEFAULT:        UPDATE child SET fk_col1 = default1, ... WHERE fk_col1 = ?1 AND ...
+/// SET DEFAULT:        UPDATE child SET fk_col1 = DEFAULT, ... WHERE fk_col1 = ?1 AND ...
 /// ```
 ///
 /// Parameters `?1..?n` hold the old parent key, and `?n+1..?2n` the new
@@ -2020,12 +2020,7 @@ fn generate_fk_action_stmt(
                         },
                     )
                 }
-                RefAct::SetDefault => fk_ref
-                    .child_table
-                    .get_column(col)
-                    .and_then(|(_, c)| c.default.as_ref())
-                    .map(|d| (**d).clone())
-                    .unwrap_or(Expr::Literal(Literal::Null)),
+                RefAct::SetDefault => Expr::Default,
                 RefAct::SetNull => Expr::Literal(Literal::Null),
                 RefAct::NoAction | RefAct::Restrict => unreachable!("rejected above"),
             };

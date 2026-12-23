@@ -636,7 +636,6 @@ expect @tursopg error {
 }
 
 # E-40: COMMENT ON TABLE + obj_description
-@compat-gap "function:obj_description"
 test comment-on-table-obj-description {
     CREATE TABLE t (id int);
     COMMENT ON TABLE t IS 'hello';
@@ -645,13 +644,8 @@ test comment-on-table-obj-description {
 expect {
     hello
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
-}
 
 # E-41: COMMENT ON COLUMN + col_description
-@compat-gap "function:col_description"
 test comment-on-column-col-description {
     CREATE TABLE t (id int);
     COMMENT ON COLUMN t.id IS 'pk';
@@ -659,10 +653,6 @@ test comment-on-column-col-description {
 }
 expect {
     pk
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a call of the SQL function col_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
 }
 
 # E-42: SHOW search_path
