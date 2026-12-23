@@ -679,6 +679,7 @@ fn finish_array_subquery_plan(
             result: column,
             input_collation: ast::CollationId::NONE,
         },
+        direct_count: 0,
         func: typer.agg_func(crate::dialect::AggregateRequest::ArraySubLink { column })?,
     });
     let result_reg = program.alloc_register();
@@ -2397,6 +2398,7 @@ pub(super) fn emit_non_from_clause_subquery(
                 register: *result_reg,
                 func: AccumulatorFunc::Agg(AggFunc::Dialect(aggregate.clone())),
                 collation: None,
+                direct_args_reg: None,
             }),
             _ => None,
         };

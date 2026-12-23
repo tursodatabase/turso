@@ -755,7 +755,7 @@ impl AggregateState for PgAggregateState {
     }
 
     /// Port of `finalize_aggregate` (nodeAgg.c).
-    fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+    fn finish(&mut self, context: &CallContext<'_>, _direct_args: &[Register]) -> Result<Value> {
         let Some((row, port)) = self.finish else {
             return Ok(std::mem::replace(&mut self.value, Value::Null));
         };
@@ -1044,7 +1044,7 @@ impl AggregateState for ArraySublinkState {
         Ok(())
     }
 
-    fn finish(&mut self, _context: &CallContext<'_>) -> Result<Value> {
+    fn finish(&mut self, _context: &CallContext<'_>, _direct_args: &[Register]) -> Result<Value> {
         make_array_result_any(
             self.state
                 .as_ref()

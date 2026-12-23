@@ -1443,6 +1443,10 @@ pub enum Insn {
         register: usize,
         func: AccumulatorFunc,
         collation: Option<CollationSeq>,
+        /// The first register of the direct arguments of a dialect aggregate with WITHIN GROUP.
+        /// Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+        /// `DialectAggregate::direct_count` is the number of registers. None when it is 0.
+        direct_args_reg: Option<NonZeroUsize>,
     },
 
     /// Similar to AggFinal, but instead of writing the result back into the

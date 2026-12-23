@@ -4736,6 +4736,23 @@ impl Aggregate {
         }
     }
 
+    /// The direct arguments of a typed call with WITHIN GROUP, or None for other calls.
+    /// `args` then holds the sorted arguments.
+    /// Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`, and `args` is `x`.
+    pub(super) fn direct_arguments(&self) -> Option<&[ast::Expr]> {
+        let ast::Expr::Typed(typed) = &self.original_expr else {
+            return None;
+        };
+        match &**typed {
+            ast::Typed::Aggregate {
+                within_group: true,
+                args,
+                ..
+            } => Some(args),
+            _ => None,
+        }
+    }
+
     pub(super) fn distinct_uses_order_key(&self) -> bool {
         self.is_distinct()
             && self.args.len() == 1

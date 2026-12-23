@@ -44,6 +44,8 @@ pub(crate) fn add_aggregate(
         let ast::Typed::Aggregate {
             distinct,
             args,
+            order_by,
+            within_group,
             filter,
             ..
         } = &**typed
@@ -57,7 +59,13 @@ pub(crate) fn add_aggregate(
             aggs.push(Aggregate {
                 order_cursor: None,
                 func: AggFunc::Dialect(resolver.typing.typer().aggregate(expr)),
-                args: args.clone(),
+                // Each row passes the WITHIN GROUP keys. The direct arguments are passed once per
+                // group ([Aggregate::direct_arguments]).
+                args: if *within_group {
+                    order_by.iter().map(|term| (*term.expr).clone()).collect()
+                } else {
+                    args.clone()
+                },
                 original_expr: expr.clone(),
                 distinctness: if *distinct {
                     Distinctness::Distinct {

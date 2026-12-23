@@ -1658,18 +1658,19 @@ fn bind_typed_call(
             *schema_expr = ast::SchemaExprCall(Some(kind));
         }
     }
-    let (star, over, name, arg_count) = match &*expr {
+    let (star, over, within_group, name, arg_count) = match &*expr {
         Expr::FunctionCall {
             name,
             distinctness: _distinctness,
             args,
             order_by: _order_by,
-            within_group: _within_group,
+            within_group,
             filter_over,
             schema_expr: _schema_expr,
         } => (
             false,
             filter_over.over_clause.is_some(),
+            !within_group.is_empty(),
             name.as_str().to_string(),
             args.len(),
         ),
@@ -1680,6 +1681,7 @@ fn bind_typed_call(
         } => (
             true,
             filter_over.over_clause.is_some(),
+            false,
             name.as_str().to_string(),
             0,
         ),
@@ -1691,6 +1693,12 @@ fn bind_typed_call(
         outer_reads: Some(&reads),
         allows_set_returning: false,
         ..*scope
+    };
+    // The direct arguments of a WITHIN GROUP call do not decide which query computes it.
+    let direct_reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+    let arguments_scope = BindScope {
+        outer_reads: Some(if within_group { &direct_reads } else { &reads }),
+        ..parts_scope
     };
     let subqueries_before = scope
         .query
@@ -1704,15 +1712,19 @@ fn bind_typed_call(
         _,
     ) = function_call_parts(expr);
     for argument in arguments {
-        bind_and_type(binding, argument, &parts_scope, resolver, typing)?;
+        bind_and_type(binding, argument, &arguments_scope, resolver, typing)?;
     }
     for term in order_by {
         bind_and_type(binding, term, &parts_scope, resolver, typing)?;
-        typing.finish_expr(
-            term,
-            crate::dialect::ExprClauseKind::SortOrGroup,
-            binding.tables.as_deref(),
-        )?;
+        // A WITHIN GROUP key is a function argument, so the typer picks the function from the key
+        // as written. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
+        if !within_group {
+            typing.finish_expr(
+                term,
+                crate::dialect::ExprClauseKind::SortOrGroup,
+                binding.tables.as_deref(),
+            )?;
+        }
     }
     if let Some(filter) = filter {
         bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
@@ -1787,6 +1799,14 @@ fn bind_typed_call(
                 !over,
                 "the typer gives CallKind::Window for a call with OVER"
             );
+            let owner = reads.column_depth.unwrap_or(0);
+            let direct_depth = direct_reads.into_inner().column_depth;
+            if direct_depth.is_some_and(|depth| depth < owner) {
+                crate::bail_error!(
+                    MisusedAggregate,
+                    "outer-level aggregate cannot contain a lower-level variable in its direct arguments"
+                );
+            }
             bind_typed_aggregate(
                 binding,
                 expr,
@@ -1902,6 +1922,7 @@ fn bind_set_returning_call(
 /// Writes the [ast::Typed::Aggregate] node of an aggregate call and lists it in the query that
 /// computes it: the nearest query whose columns its parts read, or its own query.
 /// Example: `count(t.x)` in `SELECT (SELECT count(t.x)) FROM t` belongs to the outer query.
+/// `reads` does not include the reads of the direct arguments of a WITHIN GROUP call.
 fn bind_typed_aggregate(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -1956,7 +1977,7 @@ fn bind_typed_aggregate(
         walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
             if let Expr::Typed(typed) = node {
                 if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
-                    nested |= *levels_up == owner;
+                    nested |= *levels_up <= owner;
                 }
             }
             Ok(WalkControl::Continue)
@@ -2021,7 +2042,7 @@ fn bind_typed_aggregate(
 }
 
 /// Looks up the dialect aggregate of `call` and stores it for the planner. Fails with 0A000 when
-/// core cannot run the call, as for `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+/// core cannot run the call, as for `string_agg(DISTINCT x, ',')`.
 fn resolve_agg_func(
     binding: &NameBinding<'_, '_, '_>,
     call: &Expr,
@@ -2036,6 +2057,7 @@ fn resolve_agg_func(
         function,
         distinct,
         args,
+        order_by,
         within_group,
         input_collation,
         ..
@@ -2043,15 +2065,13 @@ fn resolve_agg_func(
     else {
         unreachable!("the caller wrote the Aggregate node");
     };
+    // `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` has the arguments `0.5, x`.
+    let sorted_arguments = order_by.iter().filter(|_| *within_group);
     let arguments: Vec<ast::ValueType> = args
         .iter()
+        .chain(sorted_arguments.map(|term| &*term.expr))
         .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
         .collect();
-    if *within_group {
-        return Err(LimboError::NotSupported(
-            "an ordered-set aggregate".to_string(),
-        ));
-    }
     // Core removes duplicates of one argument only, not in `string_agg(DISTINCT x, ',')`.
     if *distinct && arguments.len() != 1 {
         return Err(LimboError::NotSupported(
@@ -2065,6 +2085,7 @@ fn resolve_agg_func(
             result: typed.value_type(typer.boolean_type()),
             input_collation: *input_collation,
         },
+        direct_count: if *within_group { args.len() } else { 0 },
         func: typer.agg_func(crate::dialect::AggregateRequest::Function(*function))?,
     };
     typing.add_aggregate(call, Arc::new(aggregate));

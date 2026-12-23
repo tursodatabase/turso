@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use crate::alloc::TursoVecExt;
 use crate::ast;
 use crate::translate::expr_context::ExprContext;
@@ -486,6 +488,9 @@ pub(super) fn emit_aggregate_step(
     for i in 0..aggregate.args.len() {
         let src_reg = if aggregate.distinct_uses_order_key() {
             start
+        } else if aggregate.direct_arguments().is_some() {
+            // The WITHIN GROUP keys are the sorted arguments, and the row already computed them.
+            start + i
         } else {
             source.translate(program, tables, resolver, i)?
         };
@@ -597,10 +602,24 @@ pub(super) fn emit_aggregate_final(
         }
         _ => None,
     };
+    // PostgreSQL computes the direct arguments once per group, after the last row, also for a
+    // group with no rows. Example: `percentile_cont(1.5) WITHIN GROUP (ORDER BY x)` fails with
+    // 22003 in `SELECT ... FROM t WHERE false` too.
+    let direct_args = aggregate.direct_arguments().unwrap_or_default();
+    let direct_args_reg = if direct_args.is_empty() {
+        None
+    } else {
+        let first = program.alloc_registers(direct_args.len());
+        for (i, arg) in direct_args.iter().enumerate() {
+            translate_expr(program, Some(tables), arg, first + i, resolver)?;
+        }
+        Some(NonZeroUsize::new(first).expect("the first register of a program is 1"))
+    };
     program.emit_insn(Insn::AggFinal {
         register: target_register,
         func: AccumulatorFunc::Agg(aggregate.func.clone()),
         collation,
+        direct_args_reg,
     });
     Ok(())
 }
@@ -697,7 +716,7 @@ pub(super) fn translate_aggregation_step(
         AggFunc::Dialect(aggregate) => {
             crate::turso_assert_eq!(
                 num_args,
-                aggregate.site.arguments.len(),
+                aggregate.row_arguments(),
                 "the call site of an aggregate has the type of each argument"
             );
             let expr_reg = contiguous_arguments(
