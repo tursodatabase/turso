@@ -242,6 +242,9 @@ func (c *tursoDbConnection) ExecContext(ctx context.Context, query string, args 
 		if err != nil {
 			return nil, err
 		}
+		if stmt == nil {
+			break
+		}
 		// Calculate absolute offset advance
 		offset += tail
 

@@ -2,6 +2,7 @@ package turso
 
 import (
 	"context"
+	"database/sql"
 	"sync/atomic"
 	"testing"
 
@@ -20,6 +21,25 @@ func TestPingClosesItsStatement(t *testing.T) {
 	}
 	require.NoError(t, c.Ping(context.Background()))
 	require.Equal(t, int64(1), deinits.Load())
+}
+
+// SQL that contains no statement is valid for Exec and does nothing.
+func TestExecWithoutStatement(t *testing.T) {
+	db := openMemSingleConn(t)
+	for _, query := range []string{"", " ", ";", "-- comment", "/* comment */"} {
+		res, err := db.Exec(query)
+		require.NoError(t, err, query)
+		affected, err := res.RowsAffected()
+		require.NoError(t, err)
+		require.Zero(t, affected)
+	}
+}
+
+func openMemSingleConn(t *testing.T) *sql.DB {
+	t.Helper()
+	db := openMem(t)
+	db.SetMaxOpenConns(1)
+	return db
 }
 
 func openRawConn(t *testing.T) *tursoDbConnection {
