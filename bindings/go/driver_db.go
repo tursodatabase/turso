@@ -224,6 +224,12 @@ func (c *tursoDbConnection) ExecContext(ctx context.Context, query string, args 
 	if err := c.checkOpenLocked(); err != nil {
 		return nil, err
 	}
+	return c.execLocked(ctx, query, args)
+}
+
+// execLocked runs one or more SQL statements on c.
+// Caller must hold c.mu and have checked that c is open.
+func (c *tursoDbConnection) execLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	// Multi-statement support for Exec-family
 	var totalAffected int64
 	offset := 0
@@ -285,6 +291,12 @@ func (c *tursoDbConnection) QueryContext(ctx context.Context, query string, args
 	if err := c.checkOpenLocked(); err != nil {
 		return nil, err
 	}
+	return c.queryLocked(ctx, query, args)
+}
+
+// queryLocked prepares and binds a query statement on c.
+// Caller must hold c.mu and have checked that c is open.
+func (c *tursoDbConnection) queryLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
