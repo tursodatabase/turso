@@ -1056,8 +1056,8 @@ pub enum Insn {
 
     /// P4 is the name of a virtual table in database P1. Call the xDestroy method of that table.
     VDestroy {
-        /// Name of a virtual table being destroyed
-        table_name: String,
+        /// The virtual table being destroyed
+        table: Arc<crate::VirtualTable>,
         ///  The database within which this virtual table needs to be destroyed (P1).
         db: usize,
     },
