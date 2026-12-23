@@ -1326,6 +1326,17 @@ pub(super) fn has_checked_type(table: &Table, column: &ColumnDef) -> bool {
     checked_type(table, column).is_some()
 }
 
+/// Whether `value`, written to `column` of `table`, always passes the type
+/// check of the column (see [`has_checked_type`]). An expression other than a
+/// literal can have any type.
+pub(super) fn passes_type_check(table: &Table, column: &ColumnDef, value: &Expr) -> bool {
+    match (checked_type(table, column), value) {
+        (None, _) => true,
+        (Some(data_type), Expr::Literal(lit)) => accepts(data_type, lit),
+        (Some(_), _) => false,
+    }
+}
+
 /// `lit`, or a key literal in its place when the write keeps checked types
 /// (see [`keeps_checked_types`]) and `column` of `table` has a checked type
 /// (see [`has_checked_type`]) that does not accept `lit`.
