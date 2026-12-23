@@ -12,6 +12,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPreparedStmtCloseWhileRowsOpen(t *testing.T) {
+	t.Run("deferred_close_select_aborts_via_reset_not_finalize", func(t *testing.T) {
+		origReset := c_turso_statement_reset
+		origFinalize := c_turso_statement_finalize
+		t.Cleanup(func() {
+			c_turso_statement_reset = origReset
+			c_turso_statement_finalize = origFinalize
+		})
+
+		ctx := context.Background()
+		c := openRawConn(t)
+		mustExecRaw(t, c, "CREATE TABLE nums (n INTEGER PRIMARY KEY)")
+		mustExecRaw(t, c, "INSERT INTO nums (n) VALUES (1), (2), (3), (4), (5)")
+
+		rawStmt, err := c.PrepareContext(ctx, "SELECT n FROM nums ORDER BY n")
+		require.NoError(t, err)
+		s := rawStmt.(*tursoDbStatement)
+
+		rows, err := s.QueryContext(ctx, nil)
+		require.NoError(t, err)
+		dest := make([]driver.Value, 1)
+		require.NoError(t, rows.Next(dest))
+		require.Equal(t, int64(1), dest[0])
+
+		var resetCalls, finalizeCalls atomic.Int64
+		c_turso_statement_reset = func(self TursoStatement, errorOptOut **byte) turso_status_code_t {
+			resetCalls.Add(1)
+			return origReset(self, errorOptOut)
+		}
+		c_turso_statement_finalize = func(self TursoStatement, errorOptOut **byte) turso_status_code_t {
+			finalizeCalls.Add(1)
+			return origFinalize(self, errorOptOut)
+		}
+
+		require.NoError(t, s.Close())
+		require.Equal(t, int64(0), resetCalls.Load())
+		require.Equal(t, int64(0), finalizeCalls.Load())
+
+		require.NoError(t, rows.Close())
+		require.Equal(t, int64(1), resetCalls.Load(), "deferred close must abort SELECT via reset")
+		require.Equal(t, int64(0), finalizeCalls.Load(), "deferred close must not call finalize")
+	})
+}
+
 func TestPreparedStmtClosedAndDirectDriverEdgeCases(t *testing.T) {
 	ctx := context.Background()
 
@@ -173,6 +217,118 @@ func TestPreparedStmtConcurrent(t *testing.T) {
 		dest := make([]driver.Value, 1)
 		require.NoError(t, verifyRows.Next(dest))
 		require.Equal(t, int64(workers*perWorker), dest[0])
+	})
+}
+
+func TestClosingUnexhaustedAutocommitRowsInsideExplicitTx(t *testing.T) {
+	ctx := context.Background()
+
+	runInsertCase := func(t *testing.T, prepared, callNext bool, beginSQL, endSQL string) {
+		t.Helper()
+		db := openMemSingleConn(t)
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		_, err = conn.ExecContext(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "INSERT INTO t VALUES (1), (2)")
+		require.NoError(t, err)
+
+		var rows *sql.Rows
+		if prepared {
+			stmt, err := conn.PrepareContext(ctx, "SELECT id FROM t ORDER BY id")
+			require.NoError(t, err)
+			defer stmt.Close()
+			rows, err = stmt.QueryContext(ctx)
+			require.NoError(t, err)
+		} else {
+			rows, err = conn.QueryContext(ctx, "SELECT id FROM t ORDER BY id")
+			require.NoError(t, err)
+		}
+
+		// The autocommit SELECT stays open with rows left to read.
+		if callNext {
+			require.True(t, rows.Next())
+			var firstID int
+			require.NoError(t, rows.Scan(&firstID))
+			require.Equal(t, 1, firstID)
+		}
+
+		_, err = conn.ExecContext(ctx, beginSQL)
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "INSERT INTO t VALUES (3)")
+		require.NoError(t, err)
+
+		// Closing the unexhausted SELECT must not roll back the explicit transaction.
+		require.NoError(t, rows.Close())
+
+		_, err = conn.ExecContext(ctx, endSQL)
+		require.NoError(t, err)
+
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&count))
+		require.Equal(t, 3, count)
+	}
+
+	t.Run("prepared_begin_commit", func(t *testing.T) {
+		runInsertCase(t, true, true, "BEGIN", "COMMIT")
+	})
+
+	t.Run("prepared_begin_immediate_commit", func(t *testing.T) {
+		runInsertCase(t, true, true, "BEGIN IMMEDIATE", "COMMIT")
+	})
+
+	t.Run("prepared_savepoint_release", func(t *testing.T) {
+		runInsertCase(t, true, true, "SAVEPOINT sp", "RELEASE sp")
+	})
+
+	t.Run("prepared_begin_create_table_commit", func(t *testing.T) {
+		db := openMemSingleConn(t)
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		_, err = conn.ExecContext(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "INSERT INTO t VALUES (1), (2)")
+		require.NoError(t, err)
+
+		stmt, err := conn.PrepareContext(ctx, "SELECT id FROM t ORDER BY id")
+		require.NoError(t, err)
+		defer stmt.Close()
+
+		rows, err := stmt.QueryContext(ctx)
+		require.NoError(t, err)
+		require.True(t, rows.Next())
+		var firstID int
+		require.NoError(t, rows.Scan(&firstID))
+		require.Equal(t, 1, firstID)
+
+		_, err = conn.ExecContext(ctx, "BEGIN")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "CREATE TABLE created_in_tx (x INTEGER)")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "INSERT INTO created_in_tx VALUES (42)")
+		require.NoError(t, err)
+
+		require.NoError(t, rows.Close())
+
+		_, err = conn.ExecContext(ctx, "COMMIT")
+		require.NoError(t, err)
+
+		var x int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT x FROM created_in_tx").Scan(&x))
+		require.Equal(t, 42, x)
+	})
+
+	// Query already started the SELECT, so rows without a Next call are open too.
+	t.Run("prepared_without_next_begin_commit", func(t *testing.T) {
+		runInsertCase(t, true, false, "BEGIN", "COMMIT")
+	})
+
+	t.Run("unprepared_begin_commit", func(t *testing.T) {
+		runInsertCase(t, false, true, "BEGIN", "COMMIT")
 	})
 }
 

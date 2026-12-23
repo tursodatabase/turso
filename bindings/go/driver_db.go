@@ -521,9 +521,7 @@ func (r *tursoDbRows) Close() error {
 	stmt := r.stmt
 	r.stmt = nil
 	r.closed = true
-	_ = turso_statement_finalize(stmt)
-	turso_statement_deinit(stmt)
-	return nil
+	return resetAndDeinitStmt(stmt, !r.conn.closed)
 }
 
 func (r *tursoDbRows) Next(dest []driver.Value) error {
@@ -772,6 +770,16 @@ func (c *tursoDbConnection) executeFully(ctx context.Context, stmt TursoStatemen
 			return 0, statusToError(status, "")
 		}
 	}
+}
+
+// resetAndDeinitStmt optionally resets stmt before freeing its C handle.
+func resetAndDeinitStmt(stmt TursoStatement, shouldReset bool) error {
+	var resetErr error
+	if shouldReset {
+		resetErr = turso_statement_reset(stmt)
+	}
+	turso_statement_deinit(stmt)
+	return resetErr
 }
 
 // bindArgs binds ordered and named values to a statement.
