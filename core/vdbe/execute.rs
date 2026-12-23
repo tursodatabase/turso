@@ -12546,6 +12546,20 @@ fn new_rowid_inner(
     const MAX_ROWID: i64 = i64::MAX;
     const MAX_ATTEMPTS: u32 = 100;
     let has_mv_store = state.mv_store(connection).is_some();
+    if !has_mv_store && state.active_op_state.is_idle() {
+        let cursor = state.get_cursor(*cursor).as_btree_mut() as &mut dyn Any;
+        let new_rowid = cursor
+            .downcast_mut::<BTreeCursor>()
+            .and_then(BTreeCursor::rowid_after_last_row_of_current_page);
+        if let Some(new_rowid) = new_rowid {
+            if *prev_largest_reg > 0 {
+                state.registers.set_int(*prev_largest_reg, new_rowid - 1);
+            }
+            state.registers.set_int(*rowid_reg, new_rowid);
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
+        }
+    }
     loop {
         match *state.active_op_state.new_rowid() {
             OpNewRowidState::Start => {

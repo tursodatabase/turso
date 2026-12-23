@@ -2148,6 +2148,37 @@ impl BTreeCursor {
         }
     }
 
+    /// The rowid of a new last row, if the cursor still is on the last leaf page of the table, as
+    /// it is after the insert of the last row. The cursor then is after the last row, where the
+    /// new row goes. `None` means that the caller must look for the last row.
+    #[inline]
+    pub(crate) fn rowid_after_last_row_of_current_page(&mut self) -> Option<i64> {
+        let (MoveToRightState::Start, Some(rightmost_page_id)) = self.move_to_right_state else {
+            return None;
+        };
+        let page = self.stack.top_ref();
+        if page.get().id() != rightmost_page_id {
+            return None;
+        }
+        let contents = page.get_contents();
+        let cell_count = contents.cell_count();
+        let new_rowid = match cell_count.checked_sub(1) {
+            Some(last_row) => {
+                let last_rowid = contents.cell_table_leaf_read_rowid(last_row).ok()?;
+                last_rowid.checked_add(1)?
+            }
+            // The table is empty, as the queue of a recursive CTE often is.
+            None if !self.stack.has_parent() => 1,
+            None => return None,
+        };
+        self.clear_saved_seek();
+        self.invalidate_record();
+        self.set_has_record(false);
+        self.read_overflow_state = None;
+        self.stack.set_cell_index(cell_count as i32);
+        Some(new_rowid)
+    }
+
     /// Specialized version of move_to() for table btrees.
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     fn tablebtree_move_to(&mut self, rowid: i64, seek_op: SeekOp) -> IOResultOr<()> {
