@@ -233,6 +233,10 @@ impl Dialect for SqliteDialect {
         Vec::new()
     }
 
+    fn is_catalog_relation(&self, _name: &str) -> bool {
+        false
+    }
+
     fn catalog(&self) -> &dyn Catalog {
         &SqliteCatalog
     }

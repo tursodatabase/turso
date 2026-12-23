@@ -88,6 +88,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     },
     schema: SchemaFacts {
         supports_namespaces: true,
+        catalog_namespace_name: Some("pg_catalog"),
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
         state_tables: RECOVERED_TABLES,
         registers_engine_table_modules: false,

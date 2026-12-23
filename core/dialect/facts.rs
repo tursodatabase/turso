@@ -206,6 +206,13 @@ pub struct SchemaFacts {
     /// stores its schemas this way. In SQLite such a name is an ordinary name.
     pub supports_namespaces: bool,
 
+    /// The name that a search path gives the namespace of the dialect's own catalog, whose
+    /// objects are in the root namespace of the main database. A search path that does not
+    /// name it searches it first. None when the dialect has no such namespace.
+    /// Example: in PostgreSQL, with `SET search_path = s, pg_catalog`, the name `pg_class`
+    /// finds `s.pg_class` before `pg_catalog.pg_class`.
+    pub catalog_namespace_name: Option<&'static str>,
+
     /// The namespaces that a new database has. PostgreSQL has the schema `public`. The catalog
     /// stores no row for them. When DROP SCHEMA drops one, the catalog records that, and gives
     /// its id to [crate::schema::Schema::load_namespace_names] when the schema is loaded.
@@ -279,6 +286,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     },
     schema: SchemaFacts {
         supports_namespaces: false,
+        catalog_namespace_name: None,
         default_namespaces: &[],
         state_tables: &[],
         registers_engine_table_modules: true,
