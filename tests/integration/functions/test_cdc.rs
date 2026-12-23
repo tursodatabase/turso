@@ -2,7 +2,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rusqlite::types::Value;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::types::ImmutableRecord;
+use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{StepResult, CDC_VERSION_CURRENT};
 
 use crate::assertions::{AssertColumn, Cell};
@@ -2113,6 +2116,13 @@ fn test_cdc_commit_refused_by_foreign_key_writes_no_record(db: TempDatabase) {
     assert_only_successful_commit_writes_record(&db, "BEGIN", "COMMIT");
 }
 
+/// A RELEASE of the savepoint that started the transaction commits it, so it
+/// follows the same rule as COMMIT.
+#[turso_macros::test(mvcc)]
+fn test_cdc_release_refused_by_foreign_key_writes_no_record(db: TempDatabase) {
+    assert_only_successful_commit_writes_record(&db, "SAVEPOINT s1", "RELEASE s1");
+}
+
 /// Runs `commit` twice in one transaction. The first one fails, because a
 /// deferred foreign key has no parent row.
 fn assert_only_successful_commit_writes_record(db: &TempDatabase, begin: &str, commit: &str) {
@@ -3437,6 +3447,58 @@ fn test_cdc_order_upsert_do_update_rowid_change_fk_cascade_parent_before_child(d
     );
 }
 
+/// Yields once, at the start of the first `Transaction` instruction.
+#[derive(Debug, Default)]
+struct YieldAtTransaction(AtomicBool);
+
+impl YieldInjector for YieldAtTransaction {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        point == TransactionYieldPoint::BeforeStart.point() && !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// A COMMIT or RELEASE can wait for I/O while it writes its record. No other
+/// write can start then, because it would make the commit fail after the record
+/// is written. When the waiting statement is dropped, the transaction stays
+/// open, and the next one writes the only record.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_that_waits_writes_one_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    for (begin, end) in [("BEGIN", "COMMIT"), ("SAVEPOINT s1", "RELEASE s1")] {
+        for drop_waiting in [false, true] {
+            conn.execute(begin).unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            let mut waiting = conn.prepare(end).unwrap();
+            conn.set_yield_injector(Some(Arc::new(YieldAtTransaction::default())));
+            assert!(matches!(waiting.step().unwrap(), StepResult::Yield));
+            conn.set_yield_injector(None);
+
+            conn.execute("INSERT INTO t VALUES (2)")
+                .expect_err("the commit is still writing its record");
+            if drop_waiting {
+                drop(waiting);
+                conn.execute(end).unwrap();
+            } else {
+                waiting.run_ignore_rows().unwrap();
+            }
+
+            assert!(conn.get_auto_commit());
+            assert_eq!(
+                normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+                vec![v2_row(1, "t", 1, None, None, None), v2_commit()],
+                "{end}, drop_waiting = {drop_waiting}"
+            );
+            conn.execute("DELETE FROM t").unwrap();
+            conn.execute("DELETE FROM turso_cdc").unwrap();
+        }
+    }
+}
+
 /// A COMMIT whose change id conflicts with another connection takes a new change
 /// id, and still writes its record.
 #[test]
@@ -3502,4 +3564,30 @@ fn test_cdc_commit_that_retries_its_change_id_writes_one_record() {
         setup.execute("DELETE FROM turso_cdc").unwrap();
     }
     assert!(retries > 0, "no COMMIT retried its change id");
+}
+
+/// The COMMIT record also reaches a materialized view that reads the CDC table.
+#[turso_macros::test(views)]
+fn test_cdc_commit_record_updates_materialized_view(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    conn.execute(
+        "CREATE MATERIALIZED VIEW commits AS SELECT change_id FROM turso_cdc WHERE change_type = 2",
+    )
+    .unwrap();
+    conn.execute("DELETE FROM turso_cdc").unwrap();
+
+    for (begin, end) in [("BEGIN", "COMMIT"), ("SAVEPOINT s1", "RELEASE s1")] {
+        conn.execute(begin).unwrap();
+        conn.execute("INSERT INTO t VALUES (NULL)").unwrap();
+        conn.execute(end).unwrap();
+    }
+
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT count(*) FROM commits"),
+        vec![vec![Value::Integer(2)]]
+    );
 }

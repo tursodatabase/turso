@@ -4924,12 +4924,22 @@ pub(super) fn op_begin_commit_record(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(BeginCommitRecord { target_pc }, insn);
+    load_insn!(
+        BeginCommitRecord {
+            savepoint,
+            target_pc
+        },
+        insn
+    );
     turso_assert!(
         !state.is_writing(),
         "a statement starts its COMMIT record only once"
     );
-    let commits = !connection.get_auto_commit() && check_can_commit(connection).is_ok();
+    let commits = !connection.get_auto_commit()
+        && savepoint
+            .as_deref()
+            .is_none_or(|name| connection.release_commits_transaction(name))
+        && check_can_commit(connection).is_ok();
     if !commits {
         state.pc = target_pc.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
@@ -4949,6 +4959,7 @@ pub(super) fn op_savepoint(
     pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Savepoint { op, name }, insn);
+    return_if_io!(state, end_commit_record(program, state, connection, pager));
     let conn = connection.clone();
     let mv_store = conn.mv_store();
 

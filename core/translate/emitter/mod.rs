@@ -1882,8 +1882,9 @@ pub(super) fn emit_cdc_autocommit_commit(
     Ok(())
 }
 
-/// Emit the CDC COMMIT record (v2 only) for an explicit `COMMIT` statement, gated on the transaction
-/// having actually captured a change.
+/// Emit the CDC COMMIT record (v2 only) for a statement that ends an explicit transaction:
+/// `COMMIT`, or the `RELEASE` of `released_savepoint`. It is gated on the transaction having
+/// actually captured a change, and on the statement committing the transaction.
 ///
 /// Data-modifying statements always establish a write transaction before reaching their CDC
 /// emission, but an explicit `COMMIT` does not: for an empty or read-only transaction the
@@ -1902,6 +1903,7 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     program: &mut ProgramBuilder,
     schema: &Schema,
     resolver: &Resolver,
+    released_savepoint: Option<&str>,
 ) -> Result<()> {
     let cdc_info = program.capture_data_changes_info().as_ref();
     if !cdc_info.is_some_and(|info| info.cdc_version().has_commit_record()) {
@@ -1931,9 +1933,10 @@ pub(super) fn emit_cdc_explicit_commit_insns(
         collation: CollationSeq::BINARY,
     });
 
-    // A COMMIT that fails can leave the transaction open, and then the record
-    // would stay in it.
+    // A COMMIT or RELEASE that fails can leave the transaction open, and then
+    // the record would stay in it.
     program.emit_insn(Insn::BeginCommitRecord {
+        savepoint: released_savepoint.map(str::to_string),
         target_pc: skip_label,
     });
 
