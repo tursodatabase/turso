@@ -2460,6 +2460,52 @@ fn virtual_table_can_be_renamed_written_and_dropped_on_another_connection() {
     assert_eq!(*events.lock(), vec!["begin", "write", "commit", "destroy"]);
 }
 
+/// A schema reload makes each virtual table from its row in sqlite_schema, not from the table
+/// that this connection created under the same name before.
+#[test]
+fn schema_reload_uses_the_module_of_the_current_virtual_table() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let module = |value| RowsModule {
+        queue: queue.clone(),
+        rows: Arc::new(Mutex::new(vec![(1, value)])),
+        events: Arc::new(Mutex::new(Vec::new())),
+        writable: false,
+    };
+    // Each statement runs on the connection that reloads the schema, or on another one.
+    for statements in [
+        &[
+            (true, "CREATE VIRTUAL TABLE u USING rows_9"),
+            (true, "ALTER TABLE t RENAME TO t2"),
+            (true, "ALTER TABLE u RENAME TO t"),
+        ][..],
+        &[
+            (false, "DROP TABLE t"),
+            (false, "CREATE VIRTUAL TABLE t USING rows_9"),
+        ][..],
+    ] {
+        let conn = connection(
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .native_module("rows_4", VTabKind::VirtualTable, module(4))
+                .native_module("rows_9", VTabKind::VirtualTable, module(9)),
+        );
+        let other = conn
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE VIRTUAL TABLE t USING rows_4").unwrap();
+        for (on_conn, sql) in statements {
+            if *on_conn { &conn } else { &other }.execute(sql).unwrap();
+        }
+        conn.force_reparse_schema().unwrap();
+        let mut select = conn.prepare("SELECT value FROM t").unwrap();
+        assert_eq!(
+            collect(&mut select, &queue),
+            vec![vec![Value::from_i64(9)]],
+            "{statements:?}"
+        );
+    }
+}
+
 /// A connection with the module `rows`, whose tables are writable and record their callbacks
 /// in `events`. VACUUM is enabled.
 fn writable_rows_connection(

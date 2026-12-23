@@ -3531,24 +3531,21 @@ impl Schema {
                     // a virtual table is found in the sqlite_schema, but it's no
                     // longer in the in-memory schema. We need to recreate it if
                     // the module is loaded in the symbol table.
-                    let vtab = if let Some(vtab) = syms.vtabs.get(name) {
-                        vtab.clone()
-                    } else {
-                        // Like SQLite, the module receives the argument text exactly
-                        // as written, the same as when the table was created.
-                        let args = create_vtab
-                            .args
-                            .into_iter()
-                            .map(crate::Value::from_text)
-                            .collect();
-                        crate::VirtualTable::table(
-                            dialect,
-                            Some(name),
-                            create_vtab.module_name.as_str(),
-                            args,
-                            syms,
-                        )?
-                    };
+                    //
+                    // Like SQLite, the module receives the argument text exactly
+                    // as written, the same as when the table was created.
+                    let args = create_vtab
+                        .args
+                        .into_iter()
+                        .map(crate::Value::from_text)
+                        .collect();
+                    let vtab = crate::VirtualTable::table(
+                        dialect,
+                        Some(name),
+                        create_vtab.module_name.as_str(),
+                        args,
+                        syms,
+                    )?;
                     self.add_virtual_table(NamespaceId::ROOT, vtab)?;
                 } else {
                     let table = dialect.parse_table_sql(self, sql, root_page)?;
