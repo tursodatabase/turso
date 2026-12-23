@@ -54,7 +54,6 @@ type tursoDbRows struct {
 	decltypes []string
 
 	closed bool
-	err    error
 }
 
 type tursoDbResult struct {
@@ -525,67 +524,72 @@ func (r *tursoDbRows) Next(dest []driver.Value) error {
 	}
 	// Ensure decltypes are populated
 	_ = r.Columns()
+	hasRow, err := r.conn.step(r.stmt)
+	if err != nil {
+		return err
+	}
+	if !hasRow {
+		return io.EOF
+	}
+	n := int(turso_statement_column_count(r.stmt))
+	if len(dest) != n {
+		return fmt.Errorf("turso: expected %d dests, got %d", n, len(dest))
+	}
+	for i := 0; i < n; i++ {
+		switch turso_statement_row_value_kind(r.stmt, i) {
+		case TURSO_TYPE_NULL:
+			dest[i] = nil
+		case TURSO_TYPE_INTEGER:
+			dest[i] = turso_statement_row_value_int(r.stmt, i)
+		case TURSO_TYPE_REAL:
+			dest[i] = turso_statement_row_value_double(r.stmt, i)
+		case TURSO_TYPE_TEXT:
+			text := turso_statement_row_value_text(r.stmt, i)
+			// Check if column type indicates a time value
+			if i < len(r.decltypes) && isTimeColumn(r.decltypes[i]) {
+				if t, err := parseTimeString(text); err == nil {
+					dest[i] = t
+				} else {
+					dest[i] = text
+				}
+			} else {
+				dest[i] = text
+			}
+		case TURSO_TYPE_BLOB:
+			dest[i] = turso_statement_row_value_bytes(r.stmt, i)
+		default:
+			dest[i] = nil
+		}
+	}
+	return nil
+}
+
+// step steps stmt to its next row and runs the IO that it needs.
+// It returns false when the statement is done.
+func (c *tursoDbConnection) step(stmt TursoStatement) (bool, error) {
 	for {
-		status, err := turso_statement_step(r.stmt)
+		status, err := turso_statement_step(stmt)
 		if err != nil {
-			r.err = err
-			return err
+			return false, err
 		}
 		switch status {
 		case TURSO_ROW:
-			// Fill destination
-			n := int(turso_statement_column_count(r.stmt))
-			if len(dest) != n {
-				return fmt.Errorf("turso: expected %d dests, got %d", n, len(dest))
-			}
-			for i := 0; i < n; i++ {
-				kind := turso_statement_row_value_kind(r.stmt, i)
-				switch kind {
-				case TURSO_TYPE_NULL:
-					dest[i] = nil
-				case TURSO_TYPE_INTEGER:
-					dest[i] = turso_statement_row_value_int(r.stmt, i)
-				case TURSO_TYPE_REAL:
-					dest[i] = turso_statement_row_value_double(r.stmt, i)
-				case TURSO_TYPE_TEXT:
-					text := turso_statement_row_value_text(r.stmt, i)
-					// Check if column type indicates a time value
-					if i < len(r.decltypes) && isTimeColumn(r.decltypes[i]) {
-						if t, err := parseTimeString(text); err == nil {
-							dest[i] = t
-						} else {
-							dest[i] = text
-						}
-					} else {
-						dest[i] = text
-					}
-				case TURSO_TYPE_BLOB:
-					dest[i] = turso_statement_row_value_bytes(r.stmt, i)
-				default:
-					dest[i] = nil
-				}
-			}
-			return nil
+			return true, nil
 		case TURSO_DONE:
-			return io.EOF
+			return false, nil
 		case TURSO_IO:
-			// Run IO iteration
-			if r.conn.extraIo != nil {
-				if err := r.conn.extraIo(); err != nil {
-					r.err = err
-					return err
+			if c.extraIo != nil {
+				if err := c.extraIo(); err != nil {
+					return false, err
 				}
 			}
-			if err := turso_statement_run_io(r.stmt); err != nil {
-				r.err = err
-				return err
+			if err := turso_statement_run_io(stmt); err != nil {
+				return false, err
 			}
-			continue
 		case TURSO_OK:
 			// Continue stepping
-			continue
 		default:
-			return ErrTursoGeneric
+			return false, ErrTursoGeneric
 		}
 	}
 }
