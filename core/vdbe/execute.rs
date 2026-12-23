@@ -3178,7 +3178,6 @@ pub(super) fn op_prev(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
@@ -9291,14 +9290,7 @@ fn step_builtin_agg(
             "AggStep: register {acc_reg} does not hold an aggregate accumulator"
         )));
     };
-    update_agg_payload_with_limit(
-        func,
-        arg,
-        arg2,
-        agg.payload_vec_mut(),
-        collation,
-        limit,
-    )
+    update_agg_payload_with_limit(func, arg, arg2, agg.payload_vec_mut(), collation, limit)
 }
 
 /// Adds `value` to a float total and its error term like [apply_kbn_step], or
