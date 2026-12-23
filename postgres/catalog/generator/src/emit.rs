@@ -18,7 +18,7 @@ pub(crate) const HEADER: &str = "\
 use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Owned, Vector};
 use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, ObjectCatalog, RowObject, RowSink};
 use crate::pinned::PinRule;
-use crate::stored_row::{FromStored, StoredValue};
+use crate::stored_row::{FromStored, StoredRow, StoredValue};
 use crate::Oid;
 ";
 
@@ -35,21 +35,14 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     let table_name = Ident::new(&name.to_uppercase(), Span::call_site());
     let field_names: Vec<Ident> = fields.iter().map(Field::ident).collect();
 
-    // The frontend makes the rows of these catalogs that statements store
-    // from the struct, so the struct owns the texts of such a row. Keep the
-    // built-in rows static so a lookup does not have to copy their text.
-    let stored = matches!(name.as_str(), "pg_type" | "pg_attribute");
-    let generic = stored.then(|| quote! { <S = &'static str> });
-    let text = |field: &Field<'_>| stored && matches!(field.kind, crate::column::ColumnKind::Text);
-    let field_types = fields.iter().map(|field| {
-        if !text(field) {
-            field.rust_type()
-        } else if field.nullable {
-            quote! { Option<S> }
-        } else {
-            quote! { S }
-        }
-    });
+    // A statement stores a row that the frontend makes from the struct, so
+    // the struct of such a row owns its texts. The built-in rows keep static
+    // texts, so that a lookup does not copy them. A catalog without a text
+    // column has one struct for both.
+    let has_text = fields.iter().any(Field::is_text);
+    let generic = has_text.then(|| quote! { <S = &'static str> });
+    let owned = has_text.then(|| quote! { <String> });
+    let field_types = fields.iter().map(|field| field.rust_type());
     let struct_doc = format!(" A row of `{name}`.");
     code.push('\n');
     code.push_str(&formatted(quote! {
@@ -60,67 +53,35 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
         }
     }));
 
-    if stored {
-        let borrowed = fields.iter().zip(&field_names).map(|(field, ident)| {
-            if !text(field) {
-                quote! { self.#ident }
-            } else if field.nullable {
-                quote! { self.#ident.as_deref() }
-            } else {
-                quote! { self.#ident.as_str() }
-            }
-        });
-        // A text of a stored row is owned, so it is written as an owned text.
-        let writes: Vec<TokenStream> = fields
-            .iter()
-            .map(|field| {
-                let ident = field.ident();
-                if !text(field) {
-                    field
-                        .value_expression()
-                        .parse()
-                        .expect("a value expression is Rust")
-                } else if field.nullable {
-                    quote! { put(out, self.#ident.as_deref().map(Owned)) }
-                } else {
-                    quote! { put(out, Owned(self.#ident.as_str())) }
-                }
-            })
-            .collect();
-        code.push_str(&formatted(quote! {
-            impl #struct_name<String> {
-                /// Writes the values of the row in column order, in the form of the
-                /// built-in rows.
-                pub fn write_values(&self, out: &mut dyn RowSink) {
-                    #(#writes;)*
-                }
-            }
-        }));
-        // The frontend keeps the stored rows of `pg_type` and reads them
-        // back. It only writes those of the other catalogs.
-        if name == "pg_type" {
-            code.push_str(&formatted(quote! {
-                impl #struct_name<String> {
-                    /// Borrow the text of a stored catalog row.
-                    pub fn as_ref(&self) -> #struct_name<&str> {
-                        #struct_name { #(#field_names: #borrowed,)* }
-                    }
+    let writes = fields.iter().map(Field::owned_value_expression);
+    let borrowed = fields.iter().map(Field::borrowed);
+    let reference = if has_text {
+        quote! { #struct_name<&'a str> }
+    } else {
+        quote! { #struct_name }
+    };
+    code.push_str(&formatted(quote! {
+        impl StoredRow for #struct_name #owned {
+            type Ref<'a> = #reference;
 
-                    /// The row whose values in column order are `values`, in the form that
-                    /// [`write_values`](Self::write_values) writes. None when a value does
-                    /// not fit its column.
-                    pub fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
-                        let [#(#field_names),*] = values else {
-                            return None;
-                        };
-                        Some(#struct_name {
-                            #(#field_names: FromStored::from_stored(*#field_names)?,)*
-                        })
-                    }
-                }
-            }));
+            fn write_values(&self, out: &mut dyn RowSink) {
+                #(#writes;)*
+            }
+
+            fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+                let [#(#field_names),*] = values else {
+                    return None;
+                };
+                Some(#struct_name {
+                    #(#field_names: FromStored::from_stored(*#field_names)?,)*
+                })
+            }
+
+            fn as_ref(&self) -> Self::Ref<'_> {
+                #struct_name { #(#field_names: #borrowed,)* }
+            }
         }
-    }
+    }));
 
     let mut rows = Vec::with_capacity(table.rows.len());
     for row in &table.rows {
@@ -199,6 +160,7 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     emit_builtin_catalog(
         code,
         table,
+        has_text,
         &struct_name.to_string(),
         &table_name.to_string(),
     )
@@ -206,15 +168,24 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
 
 /// Writes how a row of the catalog writes its values, and the built-in catalog
 /// of the catalog. The values are written on one line, and the version of
-/// the built-in rows in hexadecimal.
+/// the built-in rows in hexadecimal. `has_text` tells whether the struct has
+/// a second form that owns its texts.
 fn emit_builtin_catalog(
     code: &mut String,
     table: &Table,
+    has_text: bool,
     struct_name: &str,
     table_name: &str,
 ) -> Result<(), String> {
     let name = &table.catalog.name;
-    let values: Vec<String> = table.fields.iter().map(Field::value_expression).collect();
+    // A static text is written without a copy. A row without texts is
+    // written in one way only.
+    let values = if has_text {
+        let values: Vec<String> = table.fields.iter().map(Field::value_expression).collect();
+        values.join("; ")
+    } else {
+        "StoredRow::write_values(self, out)".to_string()
+    };
     let version = version(
         &table.sql.create_sql,
         &table.sql.index_sql,
@@ -317,7 +288,6 @@ impl CatalogTable for {struct_name} {{
     const ROWS: &'static dyn BuiltinRows = {table_name}_CATALOG.rows;
 }}
 ",
-        values = values.join("; "),
         key_columns = key_columns.join(", "),
         columns = columns.join(", "),
         create_sql = table.sql.create_sql,
@@ -446,6 +416,46 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
             .unwrap();
         assert!(pg_catalog < pg_toast);
         assert!(code.contains("nspacl: Some(&[\"a=b\", \"c=d\"])"));
+    }
+
+    #[test]
+    fn each_catalog_has_the_code_of_a_stored_row_and_only_texts_make_it_generic() {
+        let catalogs = parse(SMALL).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(code.contains("pub struct PgNamespace<S = &'static str> {"));
+        assert!(code.contains("pub nspname: S,"), "{code}");
+        assert!(
+            code.contains("impl StoredRow for PgNamespace<String> {"),
+            "{code}"
+        );
+        assert!(code.contains("type Ref<'a> = PgNamespace<&'a str>;"));
+        assert!(code.contains("put(out, Owned(self.nspname.as_str()));"));
+        assert!(code.contains("nspname: self.nspname.as_str(),"), "{code}");
+        assert!(code.contains("nspacl: FromStored::from_stored(*nspacl)?,"));
+        // The built-in row writes its static text without a copy.
+        assert!(code.contains("put(out, self.nspname);"), "{code}");
+
+        // A value of a type that the generator does not read is a text.
+        let bki = "create pg_depend 2608\n (\n classid = oid ,\n objid = oid ,\n \
+                   since = bytea\n )\n";
+        let catalogs = parse(bki).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(code.contains("pub since: Option<S>,"), "{code}");
+
+        let bki = "create pg_depend 2608\n (\n classid = oid ,\n objid = oid\n )\n";
+        let catalogs = parse(bki).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(code.contains("pub struct PgDepend {"), "{code}");
+        assert!(code.contains("impl StoredRow for PgDepend {"), "{code}");
+        assert!(code.contains("type Ref<'a> = PgDepend;"), "{code}");
+        // The built-in rows are written by the same code.
+        assert!(
+            code.contains("StoredRow::write_values(self, out);"),
+            "{code}"
+        );
     }
 
     #[test]

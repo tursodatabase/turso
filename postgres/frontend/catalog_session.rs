@@ -280,10 +280,7 @@ impl CatalogLookup for CatalogSession {
                 .find(|&&(oid, _, _, _)| oid == i64::from(relid))
                 .map(|&(_, _, kind, _)| kind),
         };
-        Ok(kind.map(|kind| {
-            let letter = crate::classes::relkind_letter(kind);
-            letter.chars().next().expect("a relkind is one letter")
-        }))
+        Ok(kind.map(crate::classes::relkind_letter))
     }
 
     /// Always false: partitions are refused.

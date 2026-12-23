@@ -102,7 +102,8 @@ A release build takes several times longer than a debug build and doubles the si
   because it is public API, write `#[turso_macros::keep_visibility("reason")]` on it. For a
   field, write `#[keep_visibility("reason")]` on the field and
   `#[derive(turso_macros::KeepVisibility)]` on its struct. `scripts/lint/visibility.sh`
-  checks this rule, and `scripts/lint/visibility.sh --fix` changes the visibilities.
+  checks this rule, and `scripts/lint/visibility.sh --fix` changes the visibilities. It does
+  not check a generated file, which starts with `// @generated`.
 - Before you open a pull request, run `scripts/new-definitions.sh`. For each new
   definition, search for an existing function or type that does the same job, and use it
   instead. Inline a new function that has one caller if its name does not make the

@@ -9,6 +9,9 @@
 //! [`crate::indexes`], and the row-level security policies are in
 //! `pg_policy`, see [`crate::policies`].
 //!
+//! A row is made as a [`PgClass`], the struct of the catalog, so the types
+//! of its fields decide the values that the stored table holds.
+//!
 //! `pg_class` has no column for the name that the engine's schema gives a
 //! relation. That name is `relname`, except for the index of a PRIMARY KEY
 //! or UNIQUE constraint: the schema names it `sqlite_autoindex_<table>_<n>`,
@@ -59,14 +62,15 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_UNDEFINED_TABLE,
 };
-use turso_pg_catalog::{CatalogTable, PgAttribute, PgClass, PgRewrite};
+use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
 
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
 use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef, StoredColumns};
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
+use crate::catalog_columns::PrintedRow;
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, RowRegs};
+use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::depends::{
     self, column_dependencies, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid,
     SequenceOwner, PG_CLASS_OID,
@@ -85,55 +89,26 @@ use crate::schema_init::is_stored_catalog_table;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use turso_core::security::policy::RowPolicy;
 
-/// The columns of `pg_class`, in order.
-const CLASS_COLUMNS: [&str; 34] = [
-    "oid",
-    "relname",
-    "relnamespace",
-    "reltype",
-    "reloftype",
-    "relowner",
-    "relam",
-    "relfilenode",
-    "reltablespace",
-    "relpages",
-    "reltuples",
-    "relallvisible",
-    "relallfrozen",
-    "reltoastrelid",
-    "relhasindex",
-    "relisshared",
-    "relpersistence",
-    "relkind",
-    "relnatts",
-    "relchecks",
-    "relhasrules",
-    "relhastriggers",
-    "relhassubclass",
-    "relrowsecurity",
-    "relforcerowsecurity",
-    "relispopulated",
-    "relreplident",
-    "relispartition",
-    "relrewrite",
-    "relfrozenxid",
-    "relminmxid",
-    "relacl",
-    "reloptions",
-    "relpartbound",
-];
+const COLUMN_OID: usize = column_position(PgClass::COLUMNS, "oid");
+const COLUMN_RELNAME: usize = column_position(PgClass::COLUMNS, "relname");
+const COLUMN_RELNAMESPACE: usize = column_position(PgClass::COLUMNS, "relnamespace");
+const COLUMN_RELTYPE: usize = column_position(PgClass::COLUMNS, "reltype");
+const COLUMN_RELKIND: usize = column_position(PgClass::COLUMNS, "relkind");
+const COLUMN_RELACL: usize = column_position(PgClass::COLUMNS, "relacl");
 
-const COLUMN_OID: usize = column_position("oid");
-const COLUMN_RELNAME: usize = column_position("relname");
-const COLUMN_RELNAMESPACE: usize = column_position("relnamespace");
-const COLUMN_RELTYPE: usize = column_position("reltype");
-const COLUMN_RELOWNER: usize = column_position("relowner");
-const COLUMN_RELHASINDEX: usize = column_position("relhasindex");
-const COLUMN_RELKIND: usize = column_position("relkind");
-const COLUMN_RELNATTS: usize = column_position("relnatts");
-const COLUMN_RELCHECKS: usize = column_position("relchecks");
-const COLUMN_RELROWSECURITY: usize = column_position("relrowsecurity");
-const COLUMN_RELACL: usize = column_position("relacl");
+/// A new value for the column `$field` of a class row, as a
+/// [`ClassChange`]. The type of the field of [`PgClass`] decides the form
+/// of the value in the stored table.
+macro_rules! class_change {
+    ($field:ident: $value:expr) => {{
+        const COLUMN: usize = column_position(PgClass::COLUMNS, stringify!($field));
+        let row = PgClass::<String> {
+            $field: $value,
+            ..UNSET_CLASS
+        };
+        (COLUMN, stored_class_values(&row).swap_remove(COLUMN))
+    }};
+}
 
 /// The columns of `pg_class` that the load of the schema state reads, in
 /// the order of the row that [`class_from_row`] takes.
@@ -146,32 +121,6 @@ const LOADED_COLUMNS: [&str; 7] = [
     "relrowsecurity",
     "relacl",
 ];
-
-const fn column_position(name: &str) -> usize {
-    let mut position = 0;
-    while position < CLASS_COLUMNS.len() {
-        if same_text(CLASS_COLUMNS[position], name) {
-            return position;
-        }
-        position += 1;
-    }
-    panic!("not a column of pg_class");
-}
-
-const fn same_text(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
 
 /// Fails for a database that has relations and no stored table of
 /// `pg_class`, as an earlier version of tursopg made it.
@@ -190,13 +139,13 @@ pub(crate) fn refuse_relations_without_class_table(schema: &Schema) -> turso_cor
 }
 
 /// PostgreSQL's `pg_class.relkind` letter for `kind`.
-pub(crate) fn relkind_letter(kind: RelationKind) -> &'static str {
+pub(crate) fn relkind_letter(kind: RelationKind) -> char {
     match kind {
-        RelationKind::Table => "r",
-        RelationKind::View => "v",
-        RelationKind::MaterializedView => "m",
-        RelationKind::Sequence => "S",
-        RelationKind::Index => "i",
+        RelationKind::Table => 'r',
+        RelationKind::View => 'v',
+        RelationKind::MaterializedView => 'm',
+        RelationKind::Sequence => 'S',
+        RelationKind::Index => 'i',
     }
 }
 
@@ -211,7 +160,7 @@ fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
     ];
     KINDS
         .into_iter()
-        .find(|kind| relkind_letter(*kind) == letter)
+        .find(|kind| letter.chars().eq([relkind_letter(*kind)]))
 }
 
 /// One row of the catalog: the identity and ownership of a relation.
@@ -2471,7 +2420,7 @@ impl<'a> ClassRowWriter<'a> {
                 program,
                 &self.writer,
                 table,
-                vec![(COLUMN_RELHASINDEX, ClassValue::Int(1))],
+                vec![class_change!(relhasindex: true)],
             );
         }
         Ok(oid_reg)
@@ -2595,7 +2544,7 @@ impl<'a> ClassRowWriter<'a> {
                 program,
                 &self.writer,
                 class,
-                vec![(COLUMN_RELNAME, ClassValue::Text(new_name.to_string()))],
+                vec![class_change!(relname: new_name.to_string())],
             );
             ClassRenamed {
                 namespace,
@@ -2718,12 +2667,14 @@ impl<'a> ClassRowWriter<'a> {
         // A dropped column keeps its number, so it counts in relnatts.
         if class.columns.last_number() != columns.last_number() {
             let natts = AttrNumber::stored_or_zero(columns.last_number());
-            changes.push((COLUMN_RELNATTS, ClassValue::Int(natts)));
+            changes.push(class_change!(
+                relnatts: i16::try_from(natts).expect("the number of a column fits an int2")
+            ));
         }
         let old_checks = old_table.check_constraints.len();
         let checks = table.check_constraints.len();
         if old_checks != checks {
-            changes.push((COLUMN_RELCHECKS, ClassValue::Int(checks as i64)));
+            changes.push(class_change!(relchecks: int2_count(checks)));
         }
         if !changes.is_empty() {
             emit_class_row_update(program, &self.writer, class, changes);
@@ -3062,7 +3013,7 @@ fn translate_access_statement(
                 program,
                 &writer,
                 class,
-                vec![(COLUMN_RELROWSECURITY, ClassValue::Int(i64::from(*enabled)))],
+                vec![class_change!(relrowsecurity: *enabled)],
             );
             RowSecuritySet {
                 namespace: *namespace,
@@ -3404,8 +3355,9 @@ fn emit_class_row_insert(
     }
     let row = writer.alloc_row_with_oid(program, ctx)?;
     let oid_reg = row.rowid;
-    for (column, value) in new_class_values(&new, owner).into_iter().enumerate() {
-        emit_class_value(program, value, row.column(column));
+    let values = stored_class_values(&new_class_row(&new, owner));
+    for (column, value) in values.into_iter().enumerate() {
+        emit_stored_value(program, value, row.column(column));
     }
     // As in heap_create_with_catalog, the row type gets its oid after the
     // relation, and reltype names it.
@@ -3469,43 +3421,20 @@ fn emit_class_row_insert(
     Ok(Some(oid_reg))
 }
 
-/// A value written into a column of a class row.
-#[derive(Clone)]
-enum ClassValue {
-    Null,
-    Int(i64),
-    Real(f64),
-    Text(String),
-}
-
-impl ClassValue {
-    /// The value of the type `"char"` with the letter `letter`, as
-    /// PostgreSQL prints it.
-    fn char(letter: u8) -> Self {
-        Self::Text(char::from(letter).to_string())
-    }
-
-    /// The value of `relacl` for the text `acl`, or NULL for no list.
-    fn acl(acl: Option<String>) -> Self {
-        acl.map_or(Self::Null, Self::Text)
-    }
-}
-
-/// The columns of a new class row, in table order. The oid is the rowid, so
-/// the record keeps NULL for it, as SQLite does for an INTEGER PRIMARY KEY
-/// column. No GRANT has touched a new relation, so `relacl` is NULL, and it
-/// has no row-level security and no policies. `reltype` is 0 here, and the
-/// caller writes the oid of the row type.
-fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
+/// The row of `pg_class` of a new relation. No GRANT has touched a new
+/// relation, so `relacl` is NULL, and it has no row-level security and no
+/// policies. `oid` and `reltype` are 0 here: the caller has the oid in a
+/// register, and it writes the oid of the row type.
+fn new_class_row(new: &NewRelation<'_>, owner: RoleId) -> PgClass<String> {
     let kind = new.kind.relation_kind();
     // Views have no storage and use PostgreSQL's unknown row estimate (-1).
     // FIXME(pg-statistics): Stored relations use PostgreSQL's initial estimates.
     // Collected planner statistics should replace the estimates for stored relations.
-    let (access_method, replica_identity, relpages, reltuples) = match kind {
-        RelationKind::Table | RelationKind::MaterializedView => (2, b'd', 0, -1.0),
-        RelationKind::Index => (403, b'n', 1, 0.0),
-        RelationKind::Sequence => (0, b'n', 1, 1.0),
-        RelationKind::View => (0, b'n', 0, -1.0),
+    let (relam, relreplident, relpages, reltuples) = match kind {
+        RelationKind::Table | RelationKind::MaterializedView => (2, 'd', 0, -1.0),
+        RelationKind::Index => (403, 'n', 1, 0.0),
+        RelationKind::Sequence => (0, 'n', 1, 1.0),
+        RelationKind::View => (0, 'n', 0, -1.0),
     };
     let natts = new.kind.natts();
     let (checks, has_index) = match &new.kind {
@@ -3514,55 +3443,91 @@ fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
         } => (*checks, *has_index),
         _ => (0, false),
     };
-    // Every other column of a relation that a statement can create is 0:
-    // it has no tablespace, no TOAST table, no triggers and
-    // no partitions, and it is not shared.
-    let mut values = vec![ClassValue::Int(0); CLASS_COLUMNS.len()];
-    let mut set = |column: &str, value: ClassValue| values[column_position(column)] = value;
-    // The oid is the rowid.
-    set("oid", ClassValue::Null);
-    set("relname", ClassValue::Text(new.name.to_string()));
-    set(
-        "relnamespace",
-        ClassValue::Int(namespace_oid(new.namespace)),
-    );
-    set("relowner", ClassValue::Int(role_oid(owner)));
-    set("relam", ClassValue::Int(access_method));
-    set("relpages", ClassValue::Int(relpages));
-    set("reltuples", ClassValue::Real(reltuples));
-    set("relhasindex", ClassValue::Int(i64::from(has_index)));
-    set("relpersistence", ClassValue::char(b'p'));
-    set(
-        "relkind",
-        ClassValue::Text(relkind_letter(kind).to_string()),
-    );
-    set("relnatts", ClassValue::Int(natts as i64));
-    set("relchecks", ClassValue::Int(checks as i64));
-    // FIXME(pg-rewrite): A view has an INSTEAD SELECT _RETURN rule in
-    // PostgreSQL. A stored rule catalog should supply relhasrules.
-    set(
-        "relhasrules",
-        ClassValue::Int(i64::from(kind == RelationKind::View)),
-    );
-    set("relispopulated", ClassValue::Int(1));
-    set("relreplident", ClassValue::char(replica_identity));
-    set("relacl", ClassValue::Null);
-    set("reloptions", ClassValue::Null);
-    set("relpartbound", ClassValue::Null);
+    PgClass {
+        relname: new.name.to_string(),
+        relnamespace: u32::try_from(namespace_oid(new.namespace))
+            .expect("the oid of a schema fits an oid"),
+        relowner: owner_oid(owner),
+        relam,
+        relpages,
+        reltuples,
+        relhasindex: has_index,
+        relpersistence: 'p',
+        relkind: relkind_letter(kind),
+        relnatts: int2_count(natts),
+        relchecks: int2_count(checks),
+        // FIXME(pg-rewrite): A view has an INSTEAD SELECT _RETURN rule in
+        // PostgreSQL. A stored rule catalog should supply relhasrules.
+        relhasrules: kind == RelationKind::View,
+        relispopulated: true,
+        relreplident,
+        ..UNSET_CLASS
+    }
+}
+
+/// A row of `pg_class` with 0, false and NULL in each column, and no
+/// name. Each column that [`new_class_row`] does not set has the value of
+/// a relation that a statement can create: such a relation has no
+/// tablespace, no TOAST table, no triggers and no partitions, and it is
+/// not shared.
+const UNSET_CLASS: PgClass<String> = PgClass {
+    oid: 0,
+    relname: String::new(),
+    relnamespace: 0,
+    reltype: 0,
+    reloftype: 0,
+    relowner: 0,
+    relam: 0,
+    relfilenode: 0,
+    reltablespace: 0,
+    relpages: 0,
+    reltuples: 0.0,
+    relallvisible: 0,
+    relallfrozen: 0,
+    reltoastrelid: 0,
+    relhasindex: false,
+    relisshared: false,
+    relpersistence: '\0',
+    relkind: '\0',
+    relnatts: 0,
+    relchecks: 0,
+    relhasrules: false,
+    relhastriggers: false,
+    relhassubclass: false,
+    relrowsecurity: false,
+    relforcerowsecurity: false,
+    relispopulated: false,
+    relreplident: '\0',
+    relispartition: false,
+    relrewrite: 0,
+    relfrozenxid: 0,
+    relminmxid: 0,
+    relacl: None,
+    reloptions: None,
+    relpartbound: None,
+};
+
+/// `count`, a number of columns or of constraints of a relation, as the
+/// int2 that `relnatts` and `relchecks` hold.
+fn int2_count(count: usize) -> i16 {
+    i16::try_from(count).expect("the number of columns and of constraints fits an int2")
+}
+
+/// The values of `row` in column order, in the form of the stored table.
+/// The types of the fields of the row decide the form. The oid is the
+/// rowid, so the record keeps NULL for it, as SQLite does for an INTEGER
+/// PRIMARY KEY column.
+fn stored_class_values(row: &PgClass<String>) -> Vec<Value> {
+    let mut values = Vec::new();
+    row.write_values(&mut PrintedRow(&mut values));
+    values[COLUMN_OID] = Value::Null;
     values
 }
 
-fn emit_class_value(program: &mut ProgramBuilder, value: ClassValue, dest: usize) {
-    match value {
-        ClassValue::Null => program.emit_insn(Insn::Null {
-            dest,
-            dest_end: None,
-        }),
-        ClassValue::Int(value) => program.emit_insn(Insn::Integer { value, dest }),
-        ClassValue::Real(value) => program.emit_insn(Insn::Real { value, dest }),
-        ClassValue::Text(value) => program.emit_insn(Insn::String8 { value, dest }),
-    }
-}
+/// A new value for one column of a class row: the position of the column
+/// in `pg_class`, and the value in the form of the stored table.
+/// [`class_change`] makes it from a field of [`PgClass`].
+type ClassChange = (usize, Value);
 
 /// Deletes the class row of `class`. `dropped` says which class the
 /// schema state loses.
@@ -3584,13 +3549,13 @@ fn emit_class_row_update(
     program: &mut ProgramBuilder,
     writer: &CatalogWriter,
     class: &RelationClass,
-    changes: Vec<(usize, ClassValue)>,
+    changes: Vec<ClassChange>,
 ) {
     let row = emit_find_class_row(program, writer, class);
     let changed: Vec<usize> = changes.iter().map(|(column, _)| *column).collect();
     writer.update(program, &row, &changed, |program| {
         for (column, value) in changes {
-            emit_class_value(program, value, row.column(column));
+            emit_stored_value(program, value, row.column(column));
         }
     });
 }
@@ -3637,8 +3602,8 @@ fn emit_class_row_set_owner(
         writer,
         class,
         vec![
-            (COLUMN_RELOWNER, ClassValue::Int(role_oid(owner))),
-            (COLUMN_RELACL, ClassValue::acl(displayed_acl(schema, acl))),
+            class_change!(relowner: owner_oid(owner)),
+            acl_change(displayed_acl(schema, acl)),
         ],
     );
     emit_column_acl_rows(program, schema, class, column_acls)?;
@@ -3665,7 +3630,7 @@ fn emit_class_row_set_acls(
             program,
             writer,
             class,
-            vec![(COLUMN_RELACL, ClassValue::acl(displayed_acl(schema, acl)))],
+            vec![acl_change(displayed_acl(schema, acl))],
         );
     }
     emit_column_acl_rows(program, schema, class, column_acls)?;
@@ -3689,6 +3654,18 @@ fn emit_acls_set(
         name: name.to_string(),
     }
     .emit(program, acl_reg, column_acls_reg);
+}
+
+/// The change that gives `relacl` the text `acl`, or NULL for no list.
+fn acl_change(acl: Option<String>) -> ClassChange {
+    // The struct of the catalog holds only the lists of the built-in rows,
+    // so the text of the list is the value.
+    (COLUMN_RELACL, acl.map_or(Value::Null, Value::build_text))
+}
+
+/// `relowner` of a relation that `owner` owns.
+fn owner_oid(owner: RoleId) -> u32 {
+    u32::try_from(role_oid(owner)).expect("the oid of a role fits an oid")
 }
 
 /// `acl` as `relacl` stores it, which is the text that it shows: the
