@@ -215,7 +215,7 @@ enum DeleteState {
     },
     ClearOverflowPages {
         cell_idx: usize,
-        cell: BTreeCell,
+        first_overflow_page: Option<u32>,
         original_child_pointer: Option<u32>,
         post_balancing_seek_key: Option<CursorContext>,
     },
@@ -7534,15 +7534,18 @@ impl CursorTrait for BTreeCursor {
 
                     self.state = CursorState::Delete(DeleteState::ClearOverflowPages {
                         cell_idx,
-                        cell,
+                        first_overflow_page: cell.first_overflow_page(),
                         original_child_pointer,
                         post_balancing_seek_key: post_balancing_seek_key.take(),
                     });
                 }
 
-                DeleteState::ClearOverflowPages { cell, .. } => {
-                    let cell = cell.clone();
-                    return_if_io!(self.clear_overflow_pages(cell.first_overflow_page()));
+                DeleteState::ClearOverflowPages {
+                    first_overflow_page,
+                    ..
+                } => {
+                    let first_overflow_page = *first_overflow_page;
+                    return_if_io!(self.clear_overflow_pages(first_overflow_page));
 
                     let CursorState::Delete(DeleteState::ClearOverflowPages {
                         cell_idx,
