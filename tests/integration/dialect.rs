@@ -2714,9 +2714,25 @@ mod typing {
         }
 
         fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
+            self.result(context, direct_args, "finish")
+        }
+
+        fn value(&mut self, context: &CallContext<'_>) -> Result<Value> {
+            self.result(context, &[], "value")
+        }
+    }
+
+    impl MockAggregateState {
+        /// The value so far. Also counts that `method` was called.
+        fn result(
+            &self,
+            context: &CallContext<'_>,
+            direct_args: &[Register],
+            method: &str,
+        ) -> Result<Value> {
             let aggregate = &self.aggregate;
             aggregate.check_site(context.site);
-            count_call(&aggregate.calls, &format!("{}.finish", aggregate.name()));
+            count_call(&aggregate.calls, &format!("{}.{method}", aggregate.name()));
             Ok(match (aggregate.function, direct_args) {
                 (COUNT_STAR | COUNT, []) => integer(self.count),
                 (SUM, []) => self.sum.map_or(Value::Null, integer),
@@ -4196,6 +4212,38 @@ mod typing {
                 format: turso_core::ast::CoercionForm::ExplicitCall,
             });
             Ok(chosen(function.id, CallKind::Scalar, function.result))
+        }
+
+        fn window_definition(&self, definition: &WindowDefinition<'_>) -> Result<()> {
+            self.log(format!(
+                "window_definition{}{}",
+                definition
+                    .name
+                    .map_or(String::new(), |(name, _)| format!(" {name}")),
+                definition
+                    .base
+                    .map_or(String::new(), |base| format!(" copies {}", base.name)),
+            ));
+            match definition.base {
+                Some(WindowBase { name, parts: None }) => {
+                    Err(type_error(format!("the test dialect has no window {name}")))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn window_frame(
+            &mut self,
+            frame: &mut turso_core::ast::FrameClause,
+            order_by: &[&Expr],
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            self.log(format!("window_frame {:?} {}", frame.mode, order_by.len()));
+            // An offset with no type, such as `?`, is an integer.
+            for offset in frame.offsets_mut() {
+                self.settle(offset, INT, context);
+            }
+            Ok(())
         }
 
         fn finish_expr(

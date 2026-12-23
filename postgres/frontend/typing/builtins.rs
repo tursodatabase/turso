@@ -122,6 +122,16 @@ impl Catalog for Builtins {
         INDEXES.amprocs.get(&(family, left, right, number)).copied()
     }
 
+    fn amprocs_of_left_type(&self, family: Oid, left: Oid, number: i16) -> Vec<(Oid, Oid)> {
+        PG_AMPROC
+            .iter()
+            .filter(|row| {
+                row.amprocfamily == family && row.amproclefttype == left && row.amprocnum == number
+            })
+            .map(|row| (row.amprocrighttype, row.amproc))
+            .collect()
+    }
+
     fn range_by_type(&self, range: Oid) -> Option<RangeRow> {
         PgRange::by_rngtypid(range).map(range_row)
     }

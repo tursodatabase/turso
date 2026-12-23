@@ -97,6 +97,30 @@ impl TyperHandle {
         }
     }
 
+    /// Calls [StatementTypingState::window_definition]. With no typer, SQLite's own rules do the
+    /// checking.
+    pub(super) fn window_definition(
+        &self,
+        definition: &crate::dialect::WindowDefinition<'_>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.window_definition(definition),
+            None => Ok(()),
+        }
+    }
+
+    /// Calls [StatementTypingState::type_node]. Does nothing without a typer.
+    pub(super) fn type_node(
+        &self,
+        node: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.type_node(node, tables),
+            None => Ok(()),
+        }
+    }
+
     /// Calls [StatementTypingState::finish_expr].
     pub(crate) fn finish(
         &self,
@@ -582,6 +606,27 @@ impl StatementTypingState {
         self.typer
             .borrow_mut()
             .resolve_call(call, &self.bound_names(tables))
+    }
+
+    pub(super) fn window_definition(
+        &self,
+        definition: &crate::dialect::WindowDefinition<'_>,
+    ) -> Result<()> {
+        self.typer.borrow().window_definition(definition)
+    }
+
+    /// Calls [StatementTyper::window_frame] and makes sure that each offset got a type.
+    pub(super) fn window_frame(
+        &self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .window_frame(frame, order_by, &self.bound_names(tables))?;
+        frame.offsets().for_each(assert_typed);
+        Ok(())
     }
 
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.

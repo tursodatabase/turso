@@ -12,8 +12,8 @@ use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::insert::expr_contains_subquery;
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
-    ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
-    ResolvedColumn, SubqueryOrigin,
+    ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NamedWindowDef, NonFromClauseSubquery,
+    OuterQueryReference, ResolvedColumn, SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -85,6 +85,9 @@ pub struct BindScope<'a> {
     /// result columns and ORDER BY of a SELECT, but not the arguments of a
     /// call in them.
     pub(in crate::translate) allows_windows: bool,
+    /// We are inside a window's PARTITION BY, ORDER BY or frame offset. Window calls are not
+    /// allowed here: `WINDOW w AS (ORDER BY count(*) OVER w)`.
+    pub(in crate::translate) in_window_definition: bool,
     /// True when the whole expression can be a set-returning call, as in
     /// `SELECT generate_series(1, 3)`. Only `bind_result_columns` sets it.
     pub(in crate::translate) allows_set_returning: bool,
@@ -316,6 +319,9 @@ impl BindScope<'_> {
 
     /// Returns the clause's SQL name, such as `WHERE` or `GROUP BY`, when the scope knows it.
     fn clause_name(&self) -> Option<&'static str> {
+        if self.lateral {
+            return Some("FROM clause of their own query level");
+        }
         match self.completion {
             FinishMode::Place(
                 crate::dialect::ExprClauseKind::Condition { clause }
@@ -1816,7 +1822,18 @@ fn bind_typed_call(
         }
     }
     if let Some(filter) = filter {
-        bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
+        // No aggregates and no window calls inside FILTER. PostgreSQL rejects `count(*) FILTER
+        // (WHERE sum(a) > 1)` and `count(*) FILTER (WHERE rank() OVER () > 1)`.
+        let filter_scope = BindScope {
+            allows_aggregates: false,
+            allows_windows: false,
+            in_window_definition: false,
+            completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition {
+                clause: "FILTER",
+            }),
+            ..parts_scope
+        };
+        bind_and_type(binding, filter, &filter_scope, resolver, typing)?;
         typing.finish_expr(
             filter,
             crate::dialect::ExprClauseKind::Condition { clause: "FILTER" },
@@ -1906,11 +1923,14 @@ fn bind_typed_call(
                 resolver,
             )
         }
-        // FIXME(pg-typer-hooks): a window call needs a typed node with a bound and typed window,
-        // and windows must take a dialect function. Core links window calls by name.
-        crate::dialect::CallKind::Window { .. } => Err(crate::dialect::typer::typer_gap_error(
-            "a window function call",
-        )),
+        crate::dialect::CallKind::Window { .. } => {
+            // This call can be inside an aggregate call. Then that aggregate also reads
+            // everything that this call reads.
+            if let Some(outer) = scope.outer_reads {
+                outer.borrow_mut().add(reads);
+            }
+            bind_typed_window(binding, expr, &chosen, scope, resolver, typing)
+        }
         crate::dialect::CallKind::SetReturning => {
             bind_set_returning_call(binding, expr, &chosen, scope, subqueries_before, resolver)
         }
@@ -2048,21 +2068,26 @@ fn bind_typed_aggregate(
             } => (name, true, None, vec![], vec![], vec![], filter_over),
             _ => unreachable!("the typer keeps the call node of an aggregate"),
         };
-    if !scope.allows_aggregates {
+    // The aggregate can belong to an outer query, and then the rules of the outer query's clause
+    // count. Example: `count(*) FILTER (WHERE sum(t.a) > 1) OVER ()` is fine in a subquery when t
+    // is a table of the outer query, because the outer query computes the sum.
+    let owner_clause = clause_of_query(scope, owner);
+    if !owner_clause.allows_aggregates {
         return Err(resolver.catalog.dialect.refusal_error(
             crate::dialect::Refusal::AggregateNotAllowed {
                 function: name.as_str(),
-                clause: scope.clause_name(),
+                clause: owner_clause.clause_name(),
             },
         ));
     }
-    let mut nested = false;
-    for part in args
+    let parts: Vec<&Expr> = args
         .iter()
         .map(|arg| &**arg)
         .chain(order_by.iter().chain(&within_group).map(|term| &*term.expr))
         .chain(filter_over.filter_clause.as_deref())
-    {
+        .collect();
+    let mut nested = false;
+    for part in &parts {
         walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
             if let Expr::Typed(typed) = node {
                 if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
@@ -2077,6 +2102,13 @@ fn bind_typed_aggregate(
             MisusedAggregate,
             "aggregate function calls cannot be nested"
         );
+    }
+    if parts.into_iter().any(contains_over_clause) {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::WindowCallNotAllowed {
+                place: crate::dialect::WindowCallPlace::AggregateArgument,
+            },
+        ));
     }
     let is_within_group = !within_group.is_empty();
     let distinct = matches!(distinctness, Some(ast::Distinctness::Distinct));
@@ -2128,6 +2160,463 @@ fn bind_typed_aggregate(
         move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
     }
     Ok(())
+}
+
+/// Turns a call with OVER into an [ast::Typed::WindowFunc] node and puts it in the query's list
+/// of windows. Same job as PostgreSQL's transformWindowFuncCall.
+fn bind_typed_window(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    chosen: &crate::dialect::CallResolution,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    let (star, args, filter_over) = match std::mem::take(expr) {
+        Expr::FunctionCall {
+            name: _name,
+            distinctness,
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => {
+            crate::turso_assert!(
+                distinctness.is_none() && order_by.is_empty() && within_group.is_empty(),
+                "the typer refuses DISTINCT, ORDER BY and WITHIN GROUP in a call with OVER"
+            );
+            (false, args, filter_over)
+        }
+        Expr::FunctionCallStar {
+            name: _name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (true, vec![], filter_over),
+        _ => unreachable!("the typer keeps the call node of a call with an OVER clause"),
+    };
+    let (true, Some(query)) = (scope.allows_windows, scope.query) else {
+        let place = if scope.in_window_definition {
+            crate::dialect::WindowCallPlace::WindowDefinition
+        } else {
+            crate::dialect::WindowCallPlace::Clause(scope.clause_name())
+        };
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::WindowCallNotAllowed { place }));
+    };
+    let args: Vec<Expr> = args.into_iter().map(|arg| *arg).collect();
+    if args.iter().any(contains_over_clause) {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::WindowCallNotAllowed {
+                place: crate::dialect::WindowCallPlace::WindowCallArgument,
+            },
+        ));
+    }
+    let over = filter_over
+        .over_clause
+        .expect("the typer chooses a window call only for a call with an OVER clause");
+    let window = bind_typed_window_of_call(binding, &over, query, scope, resolver, typing)?;
+    let crate::dialect::CallTarget::Function(function) = chosen.target else {
+        unreachable!("the typer resolves a call with an OVER clause to a function");
+    };
+    let crate::dialect::CallKind::Window { aggregate } = chosen.kind else {
+        unreachable!("bind_typed_call binds only a window call here");
+    };
+    if !aggregate {
+        return Err(LimboError::NotSupported(
+            "a window function is not supported".to_string(),
+        ));
+    }
+    check_typed_frame_has_no_offset(&window.frame)?;
+    // The aggregate needs the frame that the user wrote.
+    let window = typed_window_of_aggregate(window);
+    // Calls with the same PARTITION BY, ORDER BY and frame share one window, as in `sum(a) OVER
+    // w, count(*) OVER w`. PostgreSQL does the same.
+    let window = {
+        let mut linked = query.windows.borrow_mut();
+        let windows = &mut linked.0;
+        match windows
+            .iter()
+            .position(|listed| listed.has_same_definition(&window))
+        {
+            Some(index) => index,
+            None => {
+                windows.push(window);
+                windows.len() - 1
+            }
+        }
+    };
+    *expr = Expr::Typed(Box::new(ast::Typed::WindowFunc {
+        function,
+        star,
+        aggregate,
+        args,
+        filter: filter_over.filter_clause.map(|filter| *filter),
+        window,
+        result: chosen.result.ty,
+        collation: chosen.result.collation,
+        input_collation: chosen.input_collation,
+    }));
+    if binding.inlinable_calls > 0 {
+        // We copy this call into the window list below. Inline SQL functions first, so that the
+        // copy has them inlined too.
+        inline_sql_function_bodies(expr)?;
+    }
+    // The copy in the window list needs its collations, so finish the call before we copy it. The
+    // clause finishes it again later. That is fine, the result is the same.
+    typing.finish_expr(
+        expr,
+        crate::dialect::ExprClauseKind::Result,
+        binding.tables.as_deref(),
+    )?;
+    let Expr::Typed(typed) = &*expr else {
+        unreachable!("the typer keeps the WindowFunc node");
+    };
+    let ast::Typed::WindowFunc {
+        args,
+        input_collation,
+        ..
+    } = &**typed
+    else {
+        unreachable!("the typer keeps the WindowFunc node");
+    };
+    let typer = resolver.catalog.typer();
+    // Make this after the call is finished, because max(text) needs to know the collation.
+    let site = crate::dialect::CallSite {
+        function: Some(function),
+        arguments: args
+            .iter()
+            .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
+            .collect(),
+        result: typed.value_type(typer.boolean_type()),
+        input_collation: *input_collation,
+    };
+    let func = crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
+        crate::dialect::DialectAggregate {
+            site,
+            func: typer.agg_func(crate::dialect::AggregateRequest::Function(function))?,
+            // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
+            direct_count: 0,
+        },
+    )));
+    // The same call twice in one window runs only once, as in PostgreSQL. Volatile calls run each
+    // time.
+    let is_listed = !expr_is_volatile(expr, resolver)? && {
+        let linked = query.windows.borrow();
+        linked.0[window]
+            .functions
+            .iter()
+            .any(|listed| exprs_are_equivalent(&listed.original_expr, expr))
+    };
+    if !is_listed {
+        query.windows.borrow_mut().0[window].functions.push(
+            crate::translate::plan::WindowFunction {
+                func,
+                original_expr: expr.clone(),
+                rewritten: None,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// The window for an aggregate. In some frames the first row moves, as in `ROWS 1 PRECEDING`. We
+/// do not take rows out of a sum yet, so there we compute the whole frame again for each row.
+fn typed_window_of_aggregate(
+    window: crate::translate::plan::Window,
+) -> crate::translate::plan::Window {
+    if matches!(window.frame.start, ast::FrameBound::UnboundedPreceding) {
+        return window;
+    }
+    // FIXME(pg-moving-aggregate): PostgreSQL takes a row out of `sum(int4)` with the aggregate's
+    // inverse transition function (aggminvtransfn). We have ports of these functions, but the
+    // window code does not call them yet.
+    let exclude = window.frame.exclude.unwrap_or(ast::FrameExclude::NoOthers);
+    crate::translate::plan::Window {
+        frame: crate::translate::plan::Frame {
+            exclude: Some(exclude),
+            ..window.frame
+        },
+        ..window
+    }
+}
+
+/// Offsets such as `ROWS 1 PRECEDING` do not work yet.
+fn check_typed_frame_has_no_offset(frame: &crate::translate::plan::Frame) -> Result<()> {
+    if [&frame.start, &frame.end]
+        .iter()
+        .any(|bound| bound.offset().is_some())
+    {
+        return Err(LimboError::NotSupported(
+            "a window frame with an offset is not supported".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Works out the window of one call: PARTITION BY, ORDER BY, the frame, and what it takes from a
+/// named window. The typer checks it ([crate::dialect::StatementTyper::window_definition] and
+/// [crate::dialect::StatementTyper::window_frame]).
+fn bind_typed_window_of_call(
+    binding: &mut NameBinding<'_, '_, '_>,
+    over: &ast::Over,
+    query: &QueryBindContext,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<crate::translate::plan::Window> {
+    let scope = &window_definition_scope(scope);
+    let (base_name, own) = match over {
+        ast::Over::Name(name) => (Some(name), None),
+        ast::Over::Window(window) => (window.base.as_ref(), Some(window)),
+    };
+    let base_name =
+        base_name.map(|name| normalize_ident(resolver.schema().ident_rules(), name.as_str()));
+    let base = match &base_name {
+        Some(name) => bind_typed_named_window(binding, name, query, scope, resolver, typing)?,
+        None => None,
+    };
+    let definition = crate::dialect::WindowDefinition {
+        name: None,
+        base: base_name.as_deref().map(|name| crate::dialect::WindowBase {
+            name,
+            parts: base.as_ref().map(NamedWindowDef::base_parts),
+        }),
+        own,
+    };
+    if base_name.is_some() && base.is_none() {
+        typing.window_definition(&definition)?;
+        unreachable!(
+            "StatementTyper::window_definition must refuse a copy of a named window that does not exist"
+        );
+    }
+    let Some(own) = own else {
+        typing.window_definition(&definition)?;
+        let base = base.expect("`OVER name` has a named window");
+        return Ok(crate::translate::plan::Window::from_named_bound(
+            base.name,
+            base.bound.expect(TYPED_WINDOW_KEEPS_KEYS),
+            typed_window_frame(base.user_frame_clause),
+        ));
+    };
+    let mut window = crate::translate::plan::Window::new_unnamed(own, Default::default())?;
+    bind_typed_window_keys(
+        binding,
+        &mut window.partition_by,
+        &mut window.order_by,
+        scope,
+        resolver,
+        typing,
+    )?;
+    typing.window_definition(&definition)?;
+    if let Some(base) = base {
+        let keys = base.bound.expect(TYPED_WINDOW_KEEPS_KEYS);
+        window.partition_by = keys.partition_by;
+        if window.order_by.is_empty() {
+            window.order_by = keys.order_by;
+        }
+    }
+    let mut frame = own.frame_clause.clone();
+    if let Some(frame) = &mut frame {
+        bind_typed_window_frame(binding, frame, &window.order_by, scope, resolver, typing)?;
+    }
+    window.frame = typed_window_frame(frame);
+    Ok(window)
+}
+
+/// The scope for what is inside a window: its keys and its frame offsets.
+fn window_definition_scope<'a>(scope: &BindScope<'a>) -> BindScope<'a> {
+    // Refuse window calls in here before we look up their window. It can be the one we are
+    // working on right now: `WINDOW w AS (ORDER BY count(*) OVER w)`.
+    BindScope {
+        never_evaluated: false,
+        allows_set_returning: false,
+        allows_windows: false,
+        in_window_definition: true,
+        ..*scope
+    }
+}
+
+/// The frame of a window. No frame written means the default frame of the SQL standard. The frame
+/// is already checked ([crate::dialect::StatementTyper::window_frame]).
+fn typed_window_frame(frame: Option<ast::FrameClause>) -> crate::translate::plan::Frame {
+    match frame {
+        Some(frame) => crate::translate::plan::Frame {
+            mode: frame.mode,
+            start: frame.start,
+            end: frame.end.unwrap_or(ast::FrameBound::CurrentRow),
+            exclude: frame.exclude,
+        },
+        None => Default::default(),
+    }
+}
+
+/// Gets a copy of the named window `name`. The first call that uses the window binds it, and
+/// later calls reuse that. None when there is no window with that name.
+fn bind_typed_named_window(
+    binding: &mut NameBinding<'_, '_, '_>,
+    name: &str,
+    query: &QueryBindContext,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<Option<NamedWindowDef>> {
+    let mut windows = query.windows.borrow_mut();
+    let Some(def) = windows.1.iter_mut().rfind(|def| def.name == name) else {
+        return Ok(None);
+    };
+    let keys = def.bound.as_mut().expect(TYPED_WINDOW_KEEPS_KEYS);
+    if !def.names_bound {
+        def.names_bound = true;
+        bind_typed_window_keys(
+            binding,
+            &mut keys.partition_by,
+            &mut keys.order_by,
+            scope,
+            resolver,
+            typing,
+        )?;
+        if let Some(frame) = &mut def.user_frame_clause {
+            bind_typed_window_frame(binding, frame, &keys.order_by, scope, resolver, typing)?;
+        }
+    }
+    Ok(Some(def.clone()))
+}
+
+const TYPED_WINDOW_KEEPS_KEYS: &str =
+    "no window of a dialect that types takes the keys of a named window";
+
+/// Binds the PARTITION BY and ORDER BY keys of a window. Drops repeated keys, as PostgreSQL does.
+/// So `ORDER BY a, a RANGE 1 PRECEDING` has one key, and RANGE with an offset needs exactly one.
+fn bind_typed_window_keys(
+    binding: &mut NameBinding<'_, '_, '_>,
+    partition_by: &mut Vec<Expr>,
+    order_by: &mut Vec<(Expr, ast::SortOrder, Option<ast::NullsOrder>)>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    let keys = partition_by
+        .iter_mut()
+        .chain(order_by.iter_mut().map(|(key, _, _)| key));
+    for key in keys {
+        bind_and_type(binding, key, scope, resolver, typing)?;
+        typing.finish_expr(
+            key,
+            crate::dialect::ExprClauseKind::SortOrGroup,
+            binding.tables.as_deref(),
+        )?;
+        inline_calls_of_window_part(binding, key)?;
+    }
+    // Can we sort by these keys? Check it only here, because a window that nobody uses is never
+    // sorted. Example: `WINDOW w AS (ORDER BY j)` fails for a json column j only when a call uses
+    // w.
+    let ordered = order_by
+        .iter()
+        .map(|(key, _, _)| (key, crate::dialect::KeyRequirement::Order));
+    let grouped = partition_by
+        .iter()
+        .map(|key| (key, crate::dialect::KeyRequirement::Equality));
+    for (key, need) in ordered.chain(grouped) {
+        let ty = typing.value_type(key, binding.tables.as_deref());
+        resolver.catalog.typer().key_order(ty, need)?;
+    }
+    remove_repeated_keys(partition_by, |key| key);
+    remove_repeated_keys(order_by, |(key, _, _)| key);
+    Ok(())
+}
+
+/// Drops repeated keys and keeps the first one. `ORDER BY a, a DESC` sorts by a ascending.
+fn remove_repeated_keys<T>(list: &mut Vec<T>, key: impl Fn(&T) -> &Expr) {
+    let mut kept: Vec<T> = Vec::with_capacity(list.len());
+    for item in list.drain(..) {
+        if !kept.iter().any(|earlier| key(earlier) == key(&item)) {
+            kept.push(item);
+        }
+    }
+    *list = kept;
+}
+
+/// Binds a frame's offsets. Then the typer checks the frame and casts the offsets
+/// ([crate::dialect::StatementTyper::window_frame]).
+fn bind_typed_window_frame(
+    binding: &mut NameBinding<'_, '_, '_>,
+    frame: &mut ast::FrameClause,
+    order_by: &[(Expr, ast::SortOrder, Option<ast::NullsOrder>)],
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    // An offset follows the same rules as LIMIT. Example: `ROWS count(*) PRECEDING` fails with
+    // "aggregate functions are not allowed in window ROWS".
+    let scope = &BindScope {
+        allows_aggregates: false,
+        completion: FinishMode::Place(crate::dialect::ExprClauseKind::LimitOffset {
+            clause: match frame.mode {
+                ast::FrameMode::Rows => "window ROWS",
+                ast::FrameMode::Range => "window RANGE",
+                ast::FrameMode::Groups => "window GROUPS",
+            },
+        }),
+        ..*scope
+    };
+    for offset in frame.offsets_mut() {
+        bind_and_type(binding, offset, scope, resolver, typing)?;
+    }
+    let keys: Vec<&Expr> = order_by.iter().map(|(key, _, _)| key).collect();
+    typing.window_frame(frame, &keys, binding.tables.as_deref())?;
+    let clause = match frame.mode {
+        ast::FrameMode::Rows => "ROWS",
+        ast::FrameMode::Range => "RANGE",
+        ast::FrameMode::Groups => "GROUPS",
+    };
+    for offset in frame.offsets_mut() {
+        // An offset is one value for the whole query, so it cannot come from a column. PostgreSQL
+        // rejects `ROWS a PRECEDING` with 42P10.
+        let mut column = None;
+        walk_expr(offset, &mut |node: &Expr| -> Result<WalkControl> {
+            if matches!(node, Expr::SubqueryResult { .. }) {
+                // FIXME(pg-window): PostgreSQL runs this subquery before the first row (an init
+                // plan). We compute the offset before our subqueries have run, so we cannot
+                // support it yet.
+                return Err(LimboError::NotSupported(
+                    "a subquery in an offset of a window frame is not supported".to_string(),
+                ));
+            }
+            if let Expr::Column { table, .. } | Expr::RowId { table, .. } = node {
+                let of_query = binding.tables.as_deref().is_some_and(|tables| {
+                    tables.find_outer_query_ref_by_internal_id(*table).is_none()
+                });
+                if of_query {
+                    column = Some(crate::dialect::RowCountColumn::OfQuery);
+                }
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        if let Some(column) = column {
+            resolver
+                .catalog
+                .dialect
+                .checks()
+                .check_row_count_column(&[clause], &mut |_| Ok(column))?;
+            // The dialect allowed a column here, but we cannot do it: we compute the offset
+            // before we read any row.
+            return Err(LimboError::NotSupported(
+                "an offset of a window frame that reads a column is not supported".to_string(),
+            ));
+        }
+        inline_calls_of_window_part(binding, offset)?;
+    }
+    Ok(())
+}
+
+/// Inlines SQL functions in a window key or a frame offset ([inline_calls]). These are not part
+/// of any clause, so nobody else does it for them.
+fn inline_calls_of_window_part(binding: &NameBinding<'_, '_, '_>, part: &mut Expr) -> Result<()> {
+    let inlinable_calls = binding.inlinable_calls;
+    inline_calls(part, Analyzed { inlinable_calls })
 }
 
 /// Looks up the dialect aggregate of `call` and stores it for the planner. Fails with 0A000 when
@@ -2778,6 +3267,9 @@ fn bind_id(
     // Like SQLite, this query's own aliases come after its columns, unless
     // the clause names aliases first, and before the enclosing queries.
     if let Some(result_column) = alias {
+        if !scope.allows_windows {
+            check_has_no_window_call(&result_column.expr, scope.clause_name(), resolver)?;
+        }
         // Like SQLite's lookupName. It reports both errors,
         // and the last one wins.
         if !scope.allows_windows && contains_over_clause(&result_column.expr) {
@@ -3921,6 +4413,31 @@ fn bind_subquery(
         calls_volatile: resolver.typing.volatile_calls() > volatile_calls_before,
         preferred_eval_after_table: None,
     });
+    Ok(())
+}
+
+/// Fails when a term of `clause` is a result column that calls a window function. The binder of the
+/// clause does not see the call, because the column is bound. Looks only at typed calls: SQLite has
+/// its own check.
+/// Example: `SELECT rank() OVER () FROM t GROUP BY 1` fails with 42P20 in PostgreSQL.
+pub(in crate::translate) fn check_has_no_window_call(
+    expr: &Expr,
+    clause: Option<&'static str>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let mut calls_window = false;
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        calls_window |=
+            matches!(e, Expr::Typed(typed) if matches!(**typed, ast::Typed::WindowFunc { .. }));
+        Ok(WalkControl::Continue)
+    })?;
+    if calls_window {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::WindowCallNotAllowed {
+                place: crate::dialect::WindowCallPlace::Clause(clause),
+            },
+        ));
+    }
     Ok(())
 }
 

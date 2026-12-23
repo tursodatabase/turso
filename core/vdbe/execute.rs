@@ -9252,39 +9252,49 @@ pub(super) fn op_agg_final(
     let func = func.expect_agg();
 
     if let AggFunc::Dialect(aggregate) = func {
-        crate::turso_assert_eq!(
-            acc_reg,
-            dest_reg,
-            "a dialect aggregate's state gives its value once"
-        );
         let times = state.times_of_statement(connection);
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
             connection,
             times,
         };
-        let accumulator = std::mem::replace(
-            &mut *state.registers.write(acc_reg),
-            Register::Value(Value::Null),
-        );
-        let mut group = match accumulator {
-            Register::Aggregate(AggContext::Dialect(group)) => group.0,
-            // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.func.start(&context)?,
-            other => unreachable!("{other:?} is not a dialect aggregate's state"),
-        };
-        let direct_args = match direct_args_reg {
-            Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
-            None => {
-                crate::turso_assert_eq!(
-                    aggregate.direct_count,
-                    0,
-                    "the direct arguments of an aggregate have registers"
-                );
-                &[]
+        let value = if matches!(insn, Insn::AggValue { .. }) {
+            // Do not take the state out. More rows can come after this value.
+            match &mut *state.registers.write(acc_reg) {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0.value(&context)?,
+                // No rows in the frame, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?.value(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
             }
+        } else {
+            crate::turso_assert_eq!(
+                acc_reg,
+                dest_reg,
+                "a dialect aggregate's state gives its value once"
+            );
+            let accumulator = std::mem::replace(
+                &mut *state.registers.write(acc_reg),
+                Register::Value(Value::Null),
+            );
+            let mut group = match accumulator {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0,
+                // No rows in the group, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
+            };
+            let direct_args = match direct_args_reg {
+                Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
+                None => {
+                    crate::turso_assert_eq!(
+                        aggregate.direct_count,
+                        0,
+                        "the direct arguments of an aggregate have registers"
+                    );
+                    &[]
+                }
+            };
+            group.finish(&context, direct_args)?
         };
-        let value = group.finish(&context, direct_args)?;
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);
         state.pc += 1;

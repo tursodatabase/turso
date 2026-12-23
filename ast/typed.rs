@@ -162,6 +162,37 @@ pub enum SqlValueFunction {
 // The types that core and the dialect's typer pass to each other.
 // The hook traits are in `core/dialect/typer.rs`.
 
+/// One window as the user wrote it, in a WINDOW clause or after OVER.
+/// `StatementTyper::window_definition` checks it. Example: PostgreSQL rejects `WINDOW w2 AS (w1
+/// ORDER BY a)` when w1 already has an ORDER BY.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowDefinition<'a> {
+    /// The name in the WINDOW clause, and true when an earlier window has the same name. None for
+    /// an OVER clause.
+    pub name: Option<(&'a str, bool)>,
+    /// The window it builds on: `w` in `OVER w`, `OVER (w ...)` and `WINDOW v AS (w ...)`.
+    pub base: Option<WindowBase<'a>>,
+    /// What is written inside the parentheses. None for a plain `OVER w`.
+    pub own: Option<&'a crate::Window>,
+}
+
+/// The window that another window builds on.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowBase<'a> {
+    pub name: &'a str,
+    /// None when no earlier window has that name.
+    pub parts: Option<WindowBaseParts>,
+}
+
+/// What the base window already has. You cannot write those parts again.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowBaseParts {
+    /// True when it has an ORDER BY, also one that it got from its own base.
+    pub order_by: bool,
+    /// True when it has a frame.
+    pub frame: bool,
+}
+
 /// The result of `StatementTyper::resolve_call`: the function that a call means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallResolution {

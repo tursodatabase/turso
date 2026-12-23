@@ -123,6 +123,9 @@ pub(crate) const HT_EQUAL_STRATEGY_NUMBER: i16 = 1;
 // The support function numbers of a B-tree and of a hash operator class
 // (`access/nbtree.h`, `access/hash.h`).
 pub(crate) const BTORDER_PROC: i16 = 1;
+/// The number of the B-tree support function `in_range`. It says if a value is inside a RANGE
+/// frame.
+pub(crate) const BTINRANGE_PROC: i16 = 3;
 pub(crate) const HASHSTANDARD_PROC: i16 = 1;
 const HASHEXTENDED_PROC: i16 = 2;
 

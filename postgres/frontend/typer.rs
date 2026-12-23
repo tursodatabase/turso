@@ -12,7 +12,7 @@ use turso_core::dialect::{
     DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc, DialectTableFunc,
     DialectTyper, DomainConstraints, ExprClauseKind, ForeignKeyComparison, FunctionProperties,
     HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily, ResultListUse,
-    ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
+    ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind, WindowDefinition,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -638,6 +638,19 @@ impl StatementTyper for PgStatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution> {
         self.0.resolve_call(call, context)
+    }
+
+    fn window_definition(&self, definition: &WindowDefinition<'_>) -> Result<()> {
+        self.0.window_definition(definition)
+    }
+
+    fn window_frame(
+        &mut self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()> {
+        self.0.window_frame(frame, order_by, context)
     }
 
     fn finish_expr(

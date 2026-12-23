@@ -1153,7 +1153,10 @@ fn reject_aggregates_and_windows_in_recursive_query(
         })
     });
     if has_windows {
-        crate::bail_parse_error!("cannot use window functions in recursive queries");
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::WindowInRecursiveTerm));
     }
     Ok(())
 }

@@ -1011,6 +1011,11 @@ fn bind_select_clauses(
                     &*resolver.catalog.dialect,
                 )?;
                 if is_copy {
+                    crate::translate::expr::check_has_no_window_call(
+                        expr,
+                        Some("GROUP BY"),
+                        resolver,
+                    )?;
                     complete_copy_of_result_column(expr, &plan, resolver)?;
                     crate::translate::expr::check_result_column_reads_no_aggregate(expr, &query)?;
                 } else {
@@ -1693,6 +1698,28 @@ fn bind_window_clause(
                 )
             })
             .collect();
+        // The typer goes first. SQLite's rules below would accept or misread some things that
+        // PostgreSQL rejects, such as `WINDOW w AS (), w AS ()`.
+        let base_name = window_def
+            .window
+            .base
+            .as_ref()
+            .map(|base| normalize_ident(resolver.schema().ident_rules(), base.as_str()));
+        resolver
+            .typing
+            .window_definition(&crate::dialect::WindowDefinition {
+                name: Some((&name, named_windows.iter().any(|def| def.name == name))),
+                base: base_name
+                    .as_deref()
+                    .map(|base_name| crate::dialect::WindowBase {
+                        name: base_name,
+                        parts: named_windows
+                            .iter()
+                            .rfind(|def| def.name == base_name)
+                            .map(NamedWindowDef::base_parts),
+                    }),
+                own: Some(&window_def.window),
+            })?;
         // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
         // (sqlite3WindowChain, window.c:1276). SQLite's grammar
         // only chains within the WINDOW clause, so:

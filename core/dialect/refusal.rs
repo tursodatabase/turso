@@ -26,6 +26,9 @@ pub enum Refusal<'a> {
     /// - `aggregates`: it has an aggregate. PostgreSQL refuses only that, and Turso refuses
     ///   both.
     GroupedRecursiveTerm { aggregates: bool },
+    /// The recursive term of a recursive CTE calls a window function or an aggregate with OVER.
+    /// SQLite never allows it. PostgreSQL runs it.
+    WindowInRecursiveTerm,
     /// An ORDER BY or GROUP BY position is out of range.
     /// - `compound`: the ORDER BY of a set operation.
     PositionNotInSelectList {
@@ -45,6 +48,11 @@ pub enum Refusal<'a> {
         window: bool,
         kind: super::SelfReference,
     },
+    /// A call with OVER in a place where it is not allowed, such as `WHERE rank() OVER () = 1`.
+    WindowCallNotAllowed { place: WindowCallPlace },
+    /// A query with a window call has a subquery that reads an aggregate of the query. Example:
+    /// `SELECT (SELECT max(t.a)), rank() OVER () FROM t`. PostgreSQL can do it, Turso cannot.
+    OuterAggregateInWindowQuery { function: &'a str },
     /// No table in scope has `column`. `table` is the written qualifier, if any.
     MissingColumn {
         table: Option<&'a str>,
@@ -78,6 +86,19 @@ pub enum Refusal<'a> {
     ReservedObjectName { name: &'a str },
 }
 
+/// The place where a call with OVER is not allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCallPlace {
+    /// A clause such as `WHERE`. None when we do not know its name.
+    Clause(Option<&'static str>),
+    /// Inside another window, as in `OVER (ORDER BY rank() OVER ())`.
+    WindowDefinition,
+    /// Inside another call with OVER, as in `sum(rank() OVER ()) OVER ()`.
+    WindowCallArgument,
+    /// Inside an aggregate, as in `sum(rank() OVER ())`.
+    AggregateArgument,
+}
+
 impl Refusal<'_> {
     /// SQLite's error for the refusal.
     pub fn sqlite_error(&self) -> LimboError {
@@ -92,6 +113,7 @@ impl Refusal<'_> {
                 LimboError::AmbiguousColumn
             }
             Self::AggregateNotAllowed { .. }
+            | Self::OuterAggregateInWindowQuery { .. }
             | Self::AggregateOrWindowInSchemaExpr { window: false, .. } => {
                 LimboError::MisusedAggregate
             }
@@ -101,9 +123,11 @@ impl Refusal<'_> {
             Self::PositionNotInSelectList { .. } => LimboError::InvalidColumnReference,
             Self::CompoundColumnCount { .. }
             | Self::GroupedRecursiveTerm { .. }
+            | Self::WindowInRecursiveTerm
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
-            | Self::ReservedObjectName { .. } => LimboError::ParseError,
+            | Self::ReservedObjectName { .. }
+            | Self::WindowCallNotAllowed { .. } => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -120,6 +144,9 @@ impl Refusal<'_> {
             ),
             Self::GroupedRecursiveTerm { .. } => {
                 "recursive aggregate queries not supported".to_string()
+            }
+            Self::WindowInRecursiveTerm => {
+                "cannot use window functions in recursive queries".to_string()
             }
             Self::PositionNotInSelectList {
                 clause,
@@ -146,6 +173,10 @@ impl Refusal<'_> {
                 "misuse of {} function",
                 if *window { "window" } else { "aggregate" }
             ),
+            Self::OuterAggregateInWindowQuery { function } => {
+                format!("misuse of aggregate: {function}()")
+            }
+            Self::WindowCallNotAllowed { .. } => "misuse of a window function".to_string(),
             Self::MissingColumn {
                 table: Some(table),
                 column,

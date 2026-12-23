@@ -18,7 +18,8 @@ use crate::{ast, Result};
 pub use ast::typed::{
     AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
     FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
-    ResultListUse, SequenceFunction, Strategy, UnifyKind,
+    ResultListUse, SequenceFunction, Strategy, UnifyKind, WindowBase, WindowBaseParts,
+    WindowDefinition,
 };
 
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
@@ -240,6 +241,19 @@ pub trait StatementTyper {
         call: &mut ast::Expr,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
+
+    /// Checks a window that builds on another window. Example: PostgreSQL rejects `WINDOW w AS
+    /// (ORDER BY a), v AS (w ORDER BY b)` with 42P20, and `OVER (nosuch)` with 42704.
+    fn window_definition(&self, definition: &WindowDefinition<'_>) -> Result<()>;
+
+    /// Checks a frame and casts its offsets to the right type. `order_by` has no repeated keys.
+    /// Example: `RANGE 1 PRECEDING` is an error without exactly one ORDER BY key.
+    fn window_frame(
+        &mut self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&ast::Expr],
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<()>;
 
     /// Applies the rule of the clause that the expression is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`

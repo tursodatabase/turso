@@ -76,6 +76,10 @@ pub(crate) trait Catalog: Send + Sync {
     /// (pg_amproc.amproc by AMPROCNUM).
     fn amproc(&self, family: Oid, left: Oid, right: Oid, number: i16) -> Option<Oid>;
 
+    /// All support functions with number `number` in `family` whose left type is `left`, as
+    /// (right type, function). Example: the in_range functions of int4.
+    fn amprocs_of_left_type(&self, family: Oid, left: Oid, number: i16) -> Vec<(Oid, Oid)>;
+
     /// The pg_range row of the range type `range` (RANGETYPE).
     fn range_by_type(&self, range: Oid) -> Option<RangeRow>;
 

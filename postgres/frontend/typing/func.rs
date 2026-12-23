@@ -1039,7 +1039,11 @@ impl ParseState<'_> {
             CallKind::Window { aggregate: winagg }
         };
 
-        self.require_implementation(detail.funcid)?;
+        // Do not complain about missing code for a window function yet. First the user must hear
+        // that `WHERE lag(x) OVER () = 1` is not allowed (42P20).
+        if kind != (CallKind::Window { aggregate: false }) {
+            self.require_implementation(detail.funcid)?;
+        }
         Ok(ResolvedCall::Function {
             funcid: detail.funcid,
             kind,

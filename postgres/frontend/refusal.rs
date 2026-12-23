@@ -1,7 +1,7 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
-use turso_core::dialect::{Refusal, SelfReference};
+use turso_core::dialect::{Refusal, SelfReference, WindowCallPlace};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
     ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -46,6 +46,12 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "GROUP BY in the recursive term of a recursive query is not supported",
             None,
         ),
+        // FIXME(pg-recursive-union): the window would see one row, for the same reason.
+        Refusal::WindowInRecursiveTerm => sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a window function in the recursive term of a recursive query is not supported",
+            None,
+        ),
         Refusal::PositionNotInSelectList {
             clause, position, ..
         } => sqlstate_error(
@@ -88,6 +94,42 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 )
             }
         }
+        Refusal::WindowCallNotAllowed { place } => {
+            let message = match place {
+                WindowCallPlace::Clause(Some("JOIN/ON" | "JOIN/USING")) => {
+                    "window functions are not allowed in JOIN conditions".to_string()
+                }
+                WindowCallPlace::Clause(Some(clause)) => {
+                    format!("window functions are not allowed in {clause}")
+                }
+                // FIXME(pg-typer-hooks): core does not always tell us which clause this is. See
+                // the aggregate error above.
+                WindowCallPlace::Clause(None) => {
+                    "window functions are not allowed here".to_string()
+                }
+                WindowCallPlace::WindowDefinition => {
+                    "window functions are not allowed in window definitions".to_string()
+                }
+                WindowCallPlace::WindowCallArgument => {
+                    "window function calls cannot be nested".to_string()
+                }
+                WindowCallPlace::AggregateArgument => {
+                    return sqlstate_error(
+                        ERRCODE_GROUPING_ERROR,
+                        "aggregate function calls cannot contain window function calls",
+                        None,
+                    )
+                }
+            };
+            sqlstate_error(ERRCODE_WINDOWING_ERROR, message, None)
+        }
+        // FIXME(pg-window): the aggregate and the window run in different queries, and the subquery
+        // needs a value from both. A subquery that can run after the window would replace this.
+        Refusal::OuterAggregateInWindowQuery { .. } => LimboError::NotSupported(
+            "a subquery that reads an aggregate of the query around it is not supported in a \
+             query with window functions"
+                .to_string(),
+        ),
         // PostgreSQL quotes only an unqualified name.
         Refusal::MissingColumn {
             table: Some(table),

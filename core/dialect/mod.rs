@@ -52,12 +52,13 @@ pub use funcs::{
     DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
     TableFuncRows,
 };
-pub use refusal::Refusal;
+pub use refusal::{Refusal, WindowCallPlace};
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
     DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
     FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
     ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
+    WindowBase, WindowBaseParts, WindowDefinition,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};

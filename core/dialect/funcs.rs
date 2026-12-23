@@ -85,6 +85,10 @@ pub trait AggregateState: Debug + Send + Sync {
     /// `direct_args` are the direct arguments of a call with WITHIN GROUP, and empty for other
     /// calls. Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
     fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value>;
+
+    /// The aggregate's value so far. More rows can come after this, so do not throw away the
+    /// state. `sum(x) OVER (ORDER BY y)` needs this to give a running total.
+    fn value(&mut self, context: &CallContext<'_>) -> Result<Value>;
 }
 
 /// The rows of one call of a function in FROM.

@@ -39,6 +39,8 @@ const SUBQUERY_NAMESPACE: NamespaceRef = NamespaceRef::root_of(SUBQUERY_DATABASE
 
 struct WindowSubqueryContext<'a> {
     resolver: &'a Resolver<'a>,
+    /// The query's tables before the rewrite. The typer looks up column types here.
+    tables: &'a TableReferences,
     subquery_order_by: &'a mut Vec<(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     subquery_result_columns: &'a mut Vec<ResultSetColumn>,
     subquery_id: &'a TableInternalId,
@@ -213,6 +215,7 @@ fn split_window_layer(
 
     let mut ctx = WindowSubqueryContext {
         resolver,
+        tables: &outer_plan.table_references,
         subquery_order_by: &mut subquery_order_by,
         subquery_result_columns: &mut subquery_result_columns,
         subquery_id: &subquery_id,
@@ -265,13 +268,16 @@ fn split_window_layer(
     // and no other columns are selected (e.g., "SELECT count() OVER () FROM products"),
     // `subquery_result_columns` may be empty. Add a constant expression to keep the query valid.
     if subquery_result_columns.is_empty() {
+        let mut expr = Expr::Literal(Literal::Numeric("0".to_string()));
+        // We just made this expression, so it has no type yet.
+        resolver.typing.type_node(&mut expr, None)?;
         subquery_result_columns.push(ResultSetColumn {
-            expr: Expr::Literal(Literal::Numeric("0".to_string())),
+            value_type: resolver.typing.value_type(&expr, None),
+            expr,
             alias: None,
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -309,7 +315,7 @@ fn split_window_layer(
         codegen_error: None,
         bound_clauses: None,
     });
-    move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
+    move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan, windows)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
 }
 
@@ -317,9 +323,12 @@ fn split_window_layer(
 /// `outer_plan` to `inner_plan`, which evaluates them. This is like SQLite's
 /// window.c sqlite3WindowRewrite, which moves the expressions with their
 /// subqueries into the new inner SELECT.
+/// `later_windows` are the windows that the layers below compute. The inner plan must also have the
+/// subqueries in their keys: `rank() OVER (ORDER BY a), rank() OVER (ORDER BY (SELECT -t.a))`.
 fn move_subqueries_read_by_inner_plan(
     outer_plan: &mut SelectPlan,
     inner_plan: &mut SelectPlan,
+    later_windows: &[Window],
 ) -> crate::Result<()> {
     let mut read_ids = Vec::new();
     let group_by_exprs = inner_plan.group_by.iter().flat_map(|group_by| {
@@ -328,13 +337,18 @@ fn move_subqueries_read_by_inner_plan(
             .iter()
             .chain(group_by.having.iter().flatten())
     });
+    let window_keys = later_windows.iter().flat_map(|window| {
+        let order_by = window.order_by.iter().map(|(expr, _, _)| expr);
+        window.partition_by.iter().chain(order_by)
+    });
     let exprs = inner_plan
         .where_clause
         .iter()
         .map(|term| &term.expr)
         .chain(group_by_exprs)
         .chain(inner_plan.result_columns.iter().map(|column| &column.expr))
-        .chain(inner_plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()));
+        .chain(inner_plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+        .chain(window_keys);
     for expr in exprs {
         walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
             if let Expr::SubqueryResult { subquery_id, .. } = e {
@@ -419,9 +433,15 @@ fn rewrite_terminal_expr(
         top_level_expr,
         &mut |expr: &mut Expr| -> crate::Result<WalkControl> {
             match expr {
-                Expr::FunctionCall { filter_over, .. }
-                | Expr::FunctionCallStar { filter_over, .. } => {
-                    if filter_over.over_clause.is_none() {
+                _ if is_value_of_table(expr) => {
+                    rewrite_expr_as_subquery_column(expr, ctx, false);
+                    return Ok(WalkControl::SkipChildren);
+                }
+                Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } | Expr::Typed(_) => {
+                    let Some(has_over_clause) = call_has_over_clause(expr) else {
+                        return Ok(WalkControl::Continue);
+                    };
+                    if !has_over_clause {
                         // If the expression is a standard aggregate (non-window), push it down
                         // to the subquery.
                         if aggregates
@@ -459,9 +479,6 @@ fn rewrite_terminal_expr(
                         rewrite_expr_as_subquery_column(expr, ctx, false);
                     }
                 }
-                Expr::RowId { .. } | Expr::Column { .. } => {
-                    rewrite_expr_as_subquery_column(expr, ctx, false);
-                }
                 Expr::SubqueryResult { .. }
                 | Expr::Exists(..)
                 | Expr::InSelect { .. }
@@ -481,7 +498,11 @@ fn rewrite_terminal_expr(
                     {
                         let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
                         if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {
-                            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name);
+                            return Err(ctx.resolver.catalog.dialect.refusal_error(
+                                crate::dialect::Refusal::OuterAggregateInWindowQuery {
+                                    function: name,
+                                },
+                            ));
                         }
                     }
                     if let Expr::SubqueryResult {
@@ -608,6 +629,22 @@ fn rewrite_expr_referencing_current_window(
     expr: &mut Expr,
     func: &AccumulatorFunc,
 ) -> crate::Result<RewrittenWindowCall> {
+    if let Expr::Typed(typed) = expr {
+        // A typed call has no OVER clause to rewrite. It has the index of its window instead.
+        let crate::ast::Typed::WindowFunc { args, filter, .. } = &mut **typed else {
+            unreachable!("only a call with an OVER clause can reference a window");
+        };
+        for part in args.iter_mut().chain(filter.as_mut()) {
+            // PostgreSQL computes these only for a row that the function reads. So `sum(1 / a)
+            // FILTER (WHERE a <> 0) OVER ()` never divides by zero.
+            rewrite_late_window_arg(part, aggregates, ctx)?;
+        }
+        let filter_expr = filter.clone();
+        return Ok(RewrittenWindowCall {
+            expr: expr.clone(),
+            filter_expr,
+        });
+    }
     let filter_over = match expr {
         Expr::FunctionCall {
             args,
@@ -683,18 +720,19 @@ fn rewrite_late_window_arg(
     ctx: &mut WindowSubqueryContext,
 ) -> Result<()> {
     walk_expr_mut(arg, &mut |node| {
-        if matches!(
-            node,
-            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
-        ) && aggregates
-            .iter()
-            .any(|aggregate| exprs_are_equivalent(&aggregate.original_expr, node))
-        {
-            rewrite_expr_as_subquery_column(node, ctx, true);
-            return Ok(WalkControl::SkipChildren);
+        if call_has_over_clause(node) == Some(false) {
+            let of_this_query = aggregates
+                .iter()
+                .any(|aggregate| exprs_are_equivalent(&aggregate.original_expr, node));
+            // A typed aggregate that is not in the list belongs to a query around this one. Its
+            // value is ready before this query runs, so it moves as a whole too.
+            if of_this_query || matches!(node, Expr::Typed(_)) {
+                rewrite_expr_as_subquery_column(node, ctx, of_this_query);
+                return Ok(WalkControl::SkipChildren);
+            }
         }
         match node {
-            Expr::RowId { .. } | Expr::Column { .. } => {
+            _ if is_value_of_table(node) => {
                 rewrite_expr_as_subquery_column(node, ctx, false);
                 return Ok(WalkControl::SkipChildren);
             }
@@ -710,6 +748,16 @@ fn rewrite_late_window_arg(
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// Is this a column, a row id, or a whole row, as `t` in `count(t) OVER ()`? We move a whole row as
+/// one value. It also reads the row id, which has no PostgreSQL type, so it cannot move alone.
+fn is_value_of_table(expr: &Expr) -> bool {
+    match expr {
+        Expr::RowId { .. } | Expr::Column { .. } => true,
+        Expr::Typed(typed) => matches!(**typed, crate::ast::Typed::WholeRow { .. }),
+        _ => false,
+    }
 }
 
 /// Rewrites an expression into a reference to a subquery column. If an
@@ -758,12 +806,16 @@ fn push_new_subquery_column(
         // layer of the rewrite replaces it with a column of its own subquery.
         // NameSource::Expression would name it after that column.
         name_source: NameSource::of(&subquery_expr, None),
+        // Only the typer knows the type of this column.
+        value_type: ctx
+            .resolver
+            .typing
+            .value_type(&subquery_expr, Some(ctx.tables)),
         expr: subquery_expr,
         alias: None,
         implicit_column_name: None,
         written_name: None,
         contains_aggregates,
-        value_type: None,
     });
 }
 
@@ -2136,9 +2188,8 @@ fn collect_expressions_referencing_subquery<'a>(
             root_expr,
             &mut |expr: &Expr| -> crate::Result<WalkControl> {
                 match expr {
-                    Expr::FunctionCall { filter_over, .. }
-                    | Expr::FunctionCallStar { filter_over, .. } => {
-                        if filter_over.over_clause.is_some() {
+                    Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } | Expr::Typed(_) => {
+                        if call_has_over_clause(expr) == Some(true) {
                             return Ok(WalkControl::SkipChildren);
                         }
                     }
@@ -3171,8 +3222,8 @@ fn emit_window_op(
 /// skip past.
 fn emit_filter_skip(
     program: &mut ProgramBuilder,
-    table_references: &TableReferences,
-    resolver: &Resolver,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
     cursor: CursorID,
     filter_expr: &Expr,
 ) -> Result<BranchOffset> {
@@ -3186,13 +3237,7 @@ fn emit_filter_skip(
             default: None,
         });
     } else {
-        translate_expr(
-            program,
-            Some(table_references),
-            filter_expr,
-            filter_reg,
-            resolver,
-        )?;
+        emit_window_arg_from_cursor(program, t_ctx, plan, cursor, filter_expr, filter_reg)?;
     }
     program.emit_insn(Insn::IfNot {
         reg: filter_reg,
@@ -3312,6 +3357,14 @@ fn emit_function_step(
         }
         let acc_reg = acc_start + i;
         let args = window_call_arguments(func.current_expr());
+        let filter = func.rewritten.as_ref().and_then(|r| r.filter_expr.as_ref());
+        // A typed aggregate tests its FILTER first, because the arguments of a dropped row can
+        // fail. SQLite reads the arguments first.
+        let tests_filter_first = matches!(&func.func, AccumulatorFunc::Agg(AggFunc::Dialect(_)));
+        let mut filter_skip_label = None;
+        if let (true, Some(filter)) = (tests_filter_first, filter) {
+            filter_skip_label = Some(emit_filter_skip(program, t_ctx, plan, read_csr, filter)?);
+        }
 
         // Load each argument from the frame cursor into a fresh register.
         // Most arguments are one buffered column; JSON subtype-producing
@@ -3339,20 +3392,10 @@ fn emit_function_step(
 
         match &func.func {
             AccumulatorFunc::Agg(agg_func) => {
-                let filter_skip_label = func
-                    .rewritten
-                    .as_ref()
-                    .and_then(|r| r.filter_expr.as_ref())
-                    .map(|f| {
-                        emit_filter_skip(
-                            program,
-                            &plan.table_references,
-                            &t_ctx.resolver,
-                            read_csr,
-                            f,
-                        )
-                    })
-                    .transpose()?;
+                if let (false, Some(filter)) = (tests_filter_first, filter) {
+                    filter_skip_label =
+                        Some(emit_filter_skip(program, t_ctx, plan, read_csr, filter)?);
+                }
 
                 if let Some(state) = minmax[i] {
                     let label_skip = filter_skip_label.unwrap_or_else(|| program.allocate_label());
@@ -3471,7 +3514,11 @@ fn window_call_arguments(call: &Expr) -> Vec<Expr> {
             filter_over: _filter_over,
             schema_expr: _schema_expr,
         } => vec![],
-        _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
+        Expr::Typed(typed) => match &**typed {
+            crate::ast::Typed::WindowFunc { args, .. } => args.clone(),
+            other => unreachable!("{other:?} is no call with an OVER clause"),
+        },
+        _ => unreachable!("a window call is a FunctionCall, FunctionCallStar or WindowFunc node"),
     }
 }
 
@@ -3521,15 +3568,7 @@ fn emit_function_inverse(
             .rewritten
             .as_ref()
             .and_then(|r| r.filter_expr.as_ref())
-            .map(|f| {
-                emit_filter_skip(
-                    program,
-                    &plan.table_references,
-                    &t_ctx.resolver,
-                    csr_start,
-                    f,
-                )
-            })
+            .map(|f| emit_filter_skip(program, t_ctx, plan, csr_start, f))
             .transpose()?;
 
         if let Some(state) = minmax[i] {
