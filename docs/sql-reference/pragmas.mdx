@@ -361,7 +361,7 @@ PRAGMA cache_size = -2000;         -- negative: kilobytes of memory
 ### cache_spill
 
 Enables or disables cache spilling (writing dirty pages to the WAL before the cache is full).
-As in SQLite, a value that is not a number and not a boolean word, such as `-5`, enables it.
+As in SQLite, a value that is not a boolean word and does not start with a digit, such as `-5` or `maybe`, also enables it. `-0` is the exception: it disables it.
 
 ```sql
 PRAGMA cache_spill;
@@ -424,8 +424,9 @@ PRAGMA query_only = 0;    -- disable read-only mode
 Legacy SQLite naming pragmas, kept for compatibility. Each is a per-connection boolean.
 As in SQLite, `full_column_names` is off by default and `short_column_names` is on by
 default. The read form returns `0` or `1`. A write enables the flag for `ON`, `TRUE`,
-`YES` (case-insensitively) or a number whose integer part fits in 32 bits and is not a
-multiple of 256, and disables it for anything else. The other flag pragmas read their value in the same way.
+`YES` (case-insensitively) or a number without a minus sign whose integer part fits in
+32 bits and is not a multiple of 256. It disables it for anything else, also for a
+negative number. The other flag pragmas read their value in the same way.
 
 ```sql
 PRAGMA full_column_names;      -- 0

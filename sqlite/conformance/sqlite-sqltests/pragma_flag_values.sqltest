@@ -2,7 +2,8 @@
 
 # SQLite reads the value of a flag pragma with sqlite3GetBoolean(). The words
 # on, yes and true are true, and each other word is false. A number is true
-# when its integer part fits in 32 bits and its low 8 bits are not zero.
+# when its integer part fits in 32 bits and its low 8 bits are not zero. A
+# number with a minus sign is false.
 
 test pragma-flag-reads-a-plus-sign {
     PRAGMA foreign_keys = 0;
@@ -146,8 +147,8 @@ test pragma-flag-refuses-a-digit-separator {
 expect error {
 }
 
-# cache_spill also takes a size. So a value that is not a number and not a
-# boolean word turns it on, except a negative zero.
+# cache_spill also takes a size. So a value that is not a boolean word and
+# does not start with a digit turns it on, except a negative zero.
 test pragma-cache-spill-reads-other-values-as-on {
     PRAGMA cache_spill = off;
     PRAGMA cache_spill = .5;
