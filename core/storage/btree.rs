@@ -7334,7 +7334,7 @@ impl CursorTrait for BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     /// Delete state machine flow:
     /// 1. Start -> check if the rowid to be delete is present in the page or not. If not we early return
-    /// 2. DeterminePostBalancingSeekKey -> determine the key to seek to after balancing.
+    /// 2. DeterminePostBalancingSeekKey -> if the page needs no balancing and the cell has no overflow pages, drop the cell and finish. Otherwise, determine the key to seek to after balancing.
     /// 3. FindCell -> find the cell to be deleted in the page.
     /// 4. ClearOverflowPages -> Clear the overflow pages if there are any before dropping the cell, then if we are in a leaf page we just drop the cell in place.
     /// if we are in interior page, we need to rotate keys in order to replace current cell (InteriorNodeReplacement).
@@ -7387,13 +7387,19 @@ impl CursorTrait for BTreeCursor {
                 DeleteState::DeterminePostBalancingSeekKey => {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
-                    let may_need_balancing = delete_may_need_balancing(
-                        page.get_contents(),
-                        cell_idx,
-                        usable_space,
-                        !self.stack.has_parent(),
-                    )?;
-                    if !may_need_balancing {
+                    let contents = page.get_contents();
+                    let (cell_start, cell_len, first_overflow_page) =
+                        contents.cell_get_raw_region_and_overflow(cell_idx, usable_space)?;
+                    let is_root = !self.stack.has_parent();
+                    if !delete_may_need_balancing(contents, cell_len, usable_space, is_root)? {
+                        // The usual delete needs no I/O and no balance, so it ends here.
+                        if first_overflow_page.is_none() {
+                            let cell_region = (cell_start, cell_len);
+                            drop_cell_in_region(contents, cell_idx, cell_region, usable_space)?;
+                            self.set_position_after_delete();
+                            self.state = CursorState::None;
+                            return Ok(IOResult::Done(()));
+                        }
                         self.state = CursorState::Delete(DeleteState::FindCell {
                             post_balancing_seek_key: None,
                         });
@@ -11355,7 +11361,7 @@ pub(super) fn payload_overflow_threshold_min(_page_type: PageType, usable_space:
 /// A leaf that is the root has no siblings, so it can become empty.
 fn delete_may_need_balancing(
     page: &PageContent,
-    cell_idx: usize,
+    cell_len: usize,
     usable_space: usize,
     is_root: bool,
 ) -> Result<bool> {
@@ -11365,7 +11371,6 @@ fn delete_may_need_balancing(
     if page.cell_count() == 1 {
         return Ok(!is_root);
     }
-    let (_, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
     // A root page also needs this calculation, because it finds a corrupt list of free blocks
     // before the delete changes the page.
     let free_space_after_delete = compute_free_space(page, usable_space)? + cell_len + 2;
@@ -11375,10 +11380,17 @@ fn delete_may_need_balancing(
 /// Drop a cell from a page.
 /// This is done by freeing the range of bytes that the cell occupies.
 #[inline]
+fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
+    let cell_region = page.cell_get_raw_region(cell_idx, usable_space)?;
+    drop_cell_in_region(page, cell_idx, cell_region, usable_space)
+}
+
+/// [drop_cell] for a caller that has the region of the cell already.
+#[inline]
 #[spec(
+    requires: page.cell_get_raw_region(cell_idx, usable_space).ok() == Some(cell_region),
     captures: [
         compute_free_space(page, usable_space).ok() as free0,
-        page.cell_get_raw_region(cell_idx, usable_space).ok() as region0,
         page.cell_count() as count0,
         page_layout_consistent(page, usable_space, None) as ok0,
     ],
@@ -11386,11 +11398,16 @@ fn delete_may_need_balancing(
         |out| !ok0 || out.is_err() || page_layout_consistent(page, usable_space, None),
         |out| !ok0 || out.is_err() || page.cell_count() + 1 == count0,
         |out| !ok0 || out.is_err() || compute_free_space(page, usable_space).ok()
-            == free0.zip(region0).map(|(f, (_, len))| f + len + CELL_PTR_SIZE_BYTES),
+            == free0.map(|free| free + cell_region.1 + CELL_PTR_SIZE_BYTES),
     ],
 )]
-fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
-    let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
+fn drop_cell_in_region(
+    page: &mut PageContent,
+    cell_idx: usize,
+    cell_region: (usize, usize),
+    usable_space: usize,
+) -> Result<()> {
+    let (cell_start, cell_len) = cell_region;
     free_cell_range(page, cell_start, cell_len, usable_space)?;
     if page.cell_count() > 1 {
         shift_pointers_left(page, cell_idx);
@@ -13138,8 +13155,11 @@ mod tests {
 
             while page_contents.cell_count() > 1 {
                 let cell_idx = rng.random_range(0..page_contents.cell_count());
+                let (_, cell_len) = page_contents
+                    .cell_get_raw_region(cell_idx, usable_space)
+                    .unwrap();
                 let predicted =
-                    delete_may_need_balancing(page_contents, cell_idx, usable_space, false)
+                    delete_may_need_balancing(page_contents, cell_len, usable_space, false)
                         .unwrap();
                 drop_cell(page_contents, cell_idx, usable_space).unwrap();
                 let free_space = compute_free_space(page_contents, usable_space).unwrap();
