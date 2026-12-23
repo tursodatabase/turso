@@ -295,7 +295,7 @@ fn emit_unmatched_right_rows(
     right_join: &RightJoinMetadata,
     mode: &OperationMode,
 ) -> Result<()> {
-    set_left_sources_to_null(program, tables, table_index, mode)?;
+    emit_null_rows(program, &tables.joined_tables()[..table_index], mode)?;
 
     let main_table = &tables.joined_tables()[table_index];
     let (table_cursor_id, main_index_cursor_id) =
@@ -743,24 +743,24 @@ fn emit_table_read_advance(
     }
 }
 
-/// Set every source left of a RIGHT or FULL JOIN to its NULL-row state.
+/// Set each of `tables` to its NULL-row state, so that a read of a column gives NULL.
 ///
 /// The unmatched-right-row subroutine reuses the normal result body. These NULL
-/// states make that body produce the same row shape as SQLite.
-fn set_left_sources_to_null(
+/// states make that body produce the same row shape as SQLite. An aggregate over
+/// no rows reads its other columns from the same state.
+pub(in crate::translate) fn emit_null_rows(
     program: &mut ProgramBuilder,
-    tables: &TableReferences,
-    right_table_index: usize,
+    tables: &[JoinedTable],
     mode: &OperationMode,
 ) -> Result<()> {
-    for table in tables.joined_tables().iter().take(right_table_index) {
+    for table in tables {
         let (table_cursor_id, index_cursor_id) = table.resolve_cursors(program, mode.clone())?;
         emit_null_row_for_source(program, table, table_cursor_id, index_cursor_id);
     }
     Ok(())
 }
 
-/// Emit SQLite's null-row steps for one outer-join source.
+/// Emit SQLite's null-row steps for one table of the query.
 ///
 /// A subquery can read cached result registers, so SQLite clears those too.
 /// `NullRow` leaves a recursive pseudo-row unchanged in both engines.
