@@ -1360,7 +1360,7 @@ impl DegreeConstants {
 /// call this function where the reference server fuses, so that they give
 /// its results on every platform. A rule that says which behavior Turso
 /// wants would replace this choice.
-fn fused_multiply_add(a: f64, b: f64, c: f64) -> f64 {
+pub(super) fn fused_multiply_add(a: f64, b: f64, c: f64) -> f64 {
     a.mul_add(b, c)
 }
 
