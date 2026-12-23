@@ -261,8 +261,10 @@ mod tests {
         let catalog = PgCatalog::default();
         // count(*) runs int8inc from the initial value 0. Both have ports.
         assert!(has_implementation(&catalog, 2803));
-        // percentile_disc is an ordered-set aggregate.
-        assert!(!has_implementation(&catalog, 3972));
+        // The ordered-set aggregate percentile_disc(float8) has ports.
+        assert!(has_implementation(&catalog, 3972));
+        // The hypothetical-set aggregate rank("any").
+        assert!(!has_implementation(&catalog, 3986));
     }
 
     #[test]
