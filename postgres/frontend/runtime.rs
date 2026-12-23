@@ -15,8 +15,9 @@ use crate::functions::arrayfuncs::{
 use crate::functions::arrayutils::MAXDIM;
 use crate::functions::error::{
     ereport, Report, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_DATATYPE_MISMATCH,
-    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
-    ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+    ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::lsyscache::{
     format_type_be, get_type_input_info, get_type_io_param, lookup_rowtype_tupdesc, TypeLookup,
@@ -32,8 +33,8 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp, TableFuncRows,
-    WindowAnswer, WindowRows, WindowRowsRead, WindowState,
+    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, FrameBoundPosition, IoCoercion, NodeOp,
+    TableFuncRows, WindowAnswer, WindowRows, WindowRowsRead, WindowState,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -1002,6 +1003,30 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
             ),
         })),
         NodeOp::LimitOffsetCheck { clause } => unreachable!("{clause} has no count of rows"),
+        NodeOp::FrameOffset { mode, bound } => Ok(Arc::new(FrameOffset { mode, bound })),
+        NodeOp::RangeBound {
+            bound,
+            preceding,
+            order,
+            nulls,
+            key,
+            offset,
+        } => {
+            let descending = order == ast::SortOrder::Desc;
+            let function = typer.typer().in_range_function(key.0, offset.0)?;
+            Ok(Arc::new(RangeBound {
+                bound,
+                // The two flags that in_range takes. PRECEDING means subtract the offset. The
+                // start wants rows that are not smaller, and the end wants rows that are not
+                // larger. DESC turns both around. From update_frameheadpos and
+                // update_frametailpos.
+                sub: preceding != descending,
+                less: (bound == FrameBoundPosition::End) != descending,
+                // The default is NULLS LAST for ASC and NULLS FIRST for DESC.
+                nulls_first: nulls.map_or(descending, |nulls| nulls == ast::NullsOrder::First),
+                in_range: scalar_code(typer, ast::FunctionId(function))?,
+            }))
+        }
         NodeOp::Relabel { ty } => Ok(Arc::new(Int32Relabel(ty.0))),
         NodeOp::DomainNotNull { domain } => Ok(Arc::new(DomainTest {
             typer: typer.clone(),
@@ -1249,6 +1274,78 @@ impl DialectScalarFunc for RowCount {
             return Err(self.negative.clone());
         }
         Ok(count.clone())
+    }
+}
+
+/// Checks a frame offset, as `calculate_frame_offsets` does (nodeWindowAgg.c). Example: `ROWS
+/// NULL PRECEDING` fails with 22004.
+#[derive(Debug)]
+struct FrameOffset {
+    mode: ast::FrameMode,
+    bound: FrameBoundPosition,
+}
+
+impl DialectScalarFunc for FrameOffset {
+    fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let offset = args[0].get_value();
+        let bound = match self.bound {
+            FrameBoundPosition::Start => "starting",
+            FrameBoundPosition::End => "ending",
+        };
+        if matches!(offset, Value::Null) {
+            return Err(ereport(
+                ERRCODE_NULL_VALUE_NOT_ALLOWED,
+                format!("frame {bound} offset must not be null"),
+            ));
+        }
+        // in_range checks RANGE offsets, so check only ROWS and GROUPS here.
+        if self.mode != ast::FrameMode::Range && datum::get_int64(offset) < 0 {
+            return Err(ereport(
+                ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+                format!("frame {bound} offset must not be negative"),
+            ));
+        }
+        Ok(offset.clone())
+    }
+}
+
+/// Is a row inside a RANGE bound? This is what `update_frameheadpos` and `update_frametailpos` do
+/// for each row (nodeWindowAgg.c).
+#[derive(Debug)]
+struct RangeBound {
+    bound: FrameBoundPosition,
+    sub: bool,
+    less: bool,
+    nulls_first: bool,
+    /// The in_range function for these two types.
+    in_range: Arc<dyn DialectScalarFunc>,
+}
+
+impl DialectScalarFunc for RangeBound {
+    fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let [row, current, offset] = args else {
+            unreachable!("the engine gives the row, the current row and the offset");
+        };
+        let row_is_null = matches!(row.get_value(), Value::Null);
+        let current_is_null = matches!(current.get_value(), Value::Null);
+        if row_is_null || current_is_null {
+            // One of the values is NULL. NULLS FIRST or NULLS LAST decides which comes first.
+            return Ok(datum::bool(match (self.bound, self.nulls_first) {
+                (FrameBoundPosition::Start, true) => !row_is_null || current_is_null,
+                (FrameBoundPosition::Start, false) => row_is_null || !current_is_null,
+                (FrameBoundPosition::End, true) => row_is_null,
+                (FrameBoundPosition::End, false) => current_is_null,
+            }));
+        }
+        let arguments = [
+            row.get_value().clone(),
+            current.get_value().clone(),
+            offset.get_value().clone(),
+            datum::bool(self.sub),
+            datum::bool(self.less),
+        ]
+        .map(Register::Value);
+        self.in_range.call(context, &arguments)
     }
 }
 

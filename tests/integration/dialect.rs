@@ -2590,6 +2590,45 @@ mod typing {
                     }
                     Ok(values[0].clone())
                 }
+                NodeOp::FrameOffset { .. } => {
+                    count_call(&self.calls, "frame_offset");
+                    if matches!(values[0], Value::Null) || int(values[0]) < 0 {
+                        return Err(dialect_error("22013", "wrong frame offset".to_string()));
+                    }
+                    Ok(values[0].clone())
+                }
+                NodeOp::RangeBound {
+                    bound,
+                    preceding,
+                    order,
+                    nulls,
+                    ..
+                } => {
+                    count_call(&self.calls, "range_bound");
+                    let descending = order == turso_core::ast::SortOrder::Desc;
+                    let is_end = bound == turso_core::dialect::FrameBoundPosition::End;
+                    let row_is_null = matches!(values[0], Value::Null);
+                    if row_is_null || matches!(values[1], Value::Null) {
+                        // By default, core puts NULL first for ASC and last for DESC.
+                        let nulls_first = nulls.map_or(!descending, |nulls| {
+                            nulls == turso_core::ast::NullsOrder::First
+                        });
+                        let both = matches!((values[0], values[1]), (Value::Null, Value::Null));
+                        return Ok(boolean(both || (row_is_null == nulls_first) == is_end));
+                    }
+                    let (row, current) = (int(values[0]), int(values[1]));
+                    let offset = int(values[2]);
+                    let edge = if preceding != descending {
+                        current - offset
+                    } else {
+                        current + offset
+                    };
+                    Ok(boolean(if is_end != descending {
+                        row <= edge
+                    } else {
+                        row >= edge
+                    }))
+                }
                 NodeOp::Relabel { .. } => {
                     unreachable!("the test dialect converts no relabeled value")
                 }
@@ -2979,6 +3018,8 @@ mod typing {
                     compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
                     // The typer's function checks each count (NodeOp::LimitOffsetCheck).
                     limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+                    // The test typer checks the offsets (NodeOp::FrameOffset).
+                    frame_offset_evaluation: FrameOffsetEvaluation::ByDialect,
                     ..SQLITE_FACTS.queries
                 },
                 values: ValueFacts {
@@ -3342,7 +3383,10 @@ mod typing {
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
                         NodeOp::Row { ty } => ty == RECORD,
-                        NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
+                        NodeOp::RowNullTest { .. }
+                        | NodeOp::LimitOffsetCheck { .. }
+                        | NodeOp::FrameOffset { .. }
+                        | NodeOp::RangeBound { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
                         }

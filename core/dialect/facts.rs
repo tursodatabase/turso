@@ -1,8 +1,8 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
 use super::{
-    CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, LimitOffsetEvaluation,
-    UnchangedChildKeyCheck, UpdateClause,
+    CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, FrameOffsetEvaluation,
+    LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
 };
 use crate::namespace::NamespaceId;
 use crate::translate::planner::ROWID_STRS;
@@ -83,6 +83,10 @@ pub struct QueryFacts {
     /// How the values of LIMIT and OFFSET are computed and checked.
     /// Example: `SELECT a FROM t LIMIT -1` returns all rows in SQLite. PostgreSQL fails.
     pub limit_offset_evaluation: LimitOffsetEvaluation,
+
+    /// How to compute a frame offset, such as the 2 in `ROWS 2 PRECEDING`. PostgreSQL allows
+    /// `RANGE '1 day' PRECEDING` on a date. SQLite allows only numbers.
+    pub frame_offset_evaluation: FrameOffsetEvaluation,
 
     /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
     /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
@@ -249,6 +253,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
+        frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
         rejects_scalar_subquery_with_several_rows: false,
     },
     values: ValueFacts {

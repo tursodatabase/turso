@@ -2240,9 +2240,7 @@ fn bind_typed_window(
         Some(WindowRowsRead::Partition {
             needs_valid_frame_offsets,
         }) => {
-            if needs_valid_frame_offsets {
-                check_typed_frame_has_no_offset(&window.frame)?;
-            }
+            let unused = unused_frame(&window.frame, needs_valid_frame_offsets, resolver);
             // The function ignores the frame, so we can pick one. Pick the whole partition: then
             // core adds all rows before it asks for the first value. ntile(2) needs that, because
             // it must know how many rows there are.
@@ -2252,20 +2250,15 @@ fn bind_typed_window(
                     start: ast::FrameBound::UnboundedPreceding,
                     end: ast::FrameBound::UnboundedFollowing,
                     exclude: None,
+                    unused,
                 },
                 ..window
             }
         }
         // An aggregate, or a function that reads the frame. Both need the frame that the user
         // wrote.
-        None => {
-            check_typed_frame_has_no_offset(&window.frame)?;
-            typed_window_of_aggregate(window)
-        }
-        Some(WindowRowsRead::Frame) => {
-            check_typed_frame_has_no_offset(&window.frame)?;
-            window
-        }
+        None => typed_window_of_aggregate(window),
+        Some(WindowRowsRead::Frame) => window,
     };
     // Calls with the same PARTITION BY, ORDER BY and frame share one window, as in `sum(a) OVER
     // w, count(*) OVER w`. PostgreSQL does the same.
@@ -2387,17 +2380,32 @@ fn typed_window_of_aggregate(
     }
 }
 
-/// Offsets such as `ROWS 1 PRECEDING` do not work yet.
-fn check_typed_frame_has_no_offset(frame: &crate::translate::plan::Frame) -> Result<()> {
-    if [&frame.start, &frame.end]
-        .iter()
-        .any(|bound| bound.offset().is_some())
-    {
-        return Err(LimboError::NotSupported(
-            "a window frame with an offset is not supported".to_string(),
-        ));
+/// The function ignores its frame, but a bad offset can still be an error. Returns what we must
+/// compute to find that error. With `needs_valid`, as for `lag(a)`, that is every offset. Without
+/// it, as for `rank()`, that is only the constant ones.
+fn unused_frame(
+    frame: &crate::translate::plan::Frame,
+    needs_valid: bool,
+    resolver: &Resolver<'_>,
+) -> Option<Box<crate::translate::plan::UnusedFrame>> {
+    use crate::translate::plan::UnusedFrame;
+    let mut offsets = [&frame.start, &frame.end]
+        .into_iter()
+        .filter_map(|bound| bound.offset())
+        .peekable();
+    offsets.peek()?;
+    if needs_valid {
+        return Some(Box::new(UnusedFrame::Checked(frame.clone())));
     }
-    Ok(())
+    let constants: Vec<Expr> = offsets
+        .filter(|offset| {
+            let is_value =
+                matches!(offset, Expr::Typed(typed) if matches!(**typed, ast::Typed::Const { .. }));
+            !is_value && offset.is_constant(resolver)
+        })
+        .cloned()
+        .collect();
+    (!constants.is_empty()).then(|| Box::new(UnusedFrame::Constants(constants)))
 }
 
 /// Works out the window of one call: PARTITION BY, ORDER BY, the frame, and what it takes from a
@@ -2492,6 +2500,7 @@ fn typed_window_frame(frame: Option<ast::FrameClause>) -> crate::translate::plan
             start: frame.start,
             end: frame.end.unwrap_or(ast::FrameBound::CurrentRow),
             exclude: frame.exclude,
+            unused: None,
         },
         None => Default::default(),
     }
@@ -2621,13 +2630,10 @@ fn bind_typed_window_frame(
         // rejects `ROWS a PRECEDING` with 42P10.
         let mut column = None;
         walk_expr(offset, &mut |node: &Expr| -> Result<WalkControl> {
-            if matches!(node, Expr::SubqueryResult { .. }) {
-                // FIXME(pg-window): PostgreSQL runs this subquery before the first row (an init
-                // plan). We compute the offset before our subqueries have run, so we cannot
-                // support it yet.
-                return Err(LimboError::NotSupported(
-                    "a subquery in an offset of a window frame is not supported".to_string(),
-                ));
+            if let Expr::SubqueryResult { subquery_id, .. } = node {
+                if subquery_reads_own_query(*subquery_id, scope)? {
+                    column = Some(crate::dialect::RowCountColumn::OfQuery);
+                }
             }
             if let Expr::Column { table, .. } | Expr::RowId { table, .. } = node {
                 let of_query = binding.tables.as_deref().is_some_and(|tables| {
@@ -2654,6 +2660,27 @@ fn bind_typed_window_frame(
         inline_calls_of_window_part(binding, offset)?;
     }
     Ok(())
+}
+
+/// Does this subquery of the query of `scope` read a column of that query? Example: `(SELECT t.a)`
+/// in a query on t.
+fn subquery_reads_own_query(id: TableInternalId, scope: &BindScope<'_>) -> Result<bool> {
+    let query = scope.query.expect("a window belongs to a query");
+    let subqueries = query.subqueries.borrow();
+    let subquery = subqueries
+        .iter()
+        .find(|subquery| subquery.internal_id == id)
+        .expect("a bound subquery is listed in its query");
+    let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state
+    else {
+        unreachable!("a subquery is planned only after its query is bound");
+    };
+    let mut reads = false;
+    for_each_outer_read(plan, &mut |read| {
+        reads |= read.scope_depth == 0;
+        Ok(())
+    })?;
+    Ok(reads)
 }
 
 /// Inlines SQL functions in a window key or a frame offset ([inline_calls]). These are not part

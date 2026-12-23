@@ -31,7 +31,7 @@ use crate::{
             emit_non_from_clause_subqueries_for_phase,
         },
         values::emit_values,
-        window::{emit_window_flush, EmitWindow},
+        window::{emit_computed_frame_offsets, emit_window_flush, EmitWindow},
         ProgramBuilder, Resolver,
     },
     vdbe::{insn::Insn, BranchOffset},
@@ -302,6 +302,7 @@ fn emit_query_loops<'a>(
         &plan.query_destination,
         end_label,
     )?;
+    emit_computed_frame_offsets(program, t_ctx, plan)?;
 
     for aggregate in &mut plan.aggregates {
         if aggregate.order_by().is_empty() {

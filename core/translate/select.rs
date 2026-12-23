@@ -1427,12 +1427,7 @@ pub(super) fn plan_bound_select(
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
                 .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
-                .chain(windows.iter().flat_map(|window| {
-                    window
-                        .partition_by
-                        .iter()
-                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-                })),
+                .chain(windows.iter().flat_map(Window::exprs)),
         )?;
         plan.non_from_clause_subqueries.retain(|subquery| {
             subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
@@ -1520,12 +1515,7 @@ pub(super) fn plan_bound_select(
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
                 .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
-                .chain(windows.iter().flat_map(|window| {
-                    window
-                        .partition_by
-                        .iter()
-                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-                })),
+                .chain(windows.iter().flat_map(Window::exprs)),
         )?;
         plan.non_from_clause_subqueries.retain(|subquery| {
             read.get(subquery.internal_id)

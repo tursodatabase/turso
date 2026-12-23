@@ -112,7 +112,8 @@ pub enum WindowRowsRead {
     /// The whole partition. `lag(x)` looks at the row before, and does not care about the frame.
     Partition {
         /// Is a bad frame offset an error, even though the function ignores the frame? In
-        /// PostgreSQL, `ROWS -1 PRECEDING` is an error for `lag(x)` but fine for `rank()`.
+        /// PostgreSQL, `ROWS -1 PRECEDING` is an error for `lag(x)` but fine for `rank()`. `ROWS
+        /// 1/0 PRECEDING` is an error for both.
         needs_valid_frame_offsets: bool,
     },
     /// The rows in the frame, as for `first_value(x)`. The function does not know how many rows
@@ -219,6 +220,25 @@ pub enum NodeOp {
     },
     /// Checks a LIMIT or OFFSET value. Returns a non-negative count, or NULL for no limit.
     LimitOffsetCheck { clause: &'static str },
+    /// Checks a frame offset. Runs once per query. Gives back the offset to use: a row count for
+    /// ROWS, a group count for GROUPS, and a value for [NodeOp::RangeBound] for RANGE. Example:
+    /// `ROWS -1 PRECEDING` fails with 22013 in PostgreSQL. Same job as PostgreSQL's
+    /// calculate_frame_offsets.
+    FrameOffset {
+        mode: ast::FrameMode,
+        bound: FrameBoundPosition,
+    },
+    /// Is this row inside the RANGE bound? Takes three arguments: the row's ORDER BY value, the
+    /// current row's ORDER BY value, and the offset. Example: with `RANGE 2 PRECEDING` and
+    /// current value 10, a row with 8 is inside and a row with 7 is not.
+    RangeBound {
+        bound: FrameBoundPosition,
+        preceding: bool,
+        order: ast::SortOrder,
+        nulls: Option<ast::NullsOrder>,
+        key: ast::TypeId,
+        offset: ast::TypeId,
+    },
     /// [ast::Typed::Relabel] to `ty`. See [super::DialectTyper::relabel_changes_stored_form].
     Relabel { ty: ast::TypeId },
     /// Fails when the value of an [ast::Typed::CoerceToDomain] is NULL.
@@ -372,6 +392,13 @@ impl PartialEq for DialectAggregateState {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.as_ref(), other.0.as_ref())
     }
+}
+
+/// The start or the end of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBoundPosition {
+    Start,
+    End,
 }
 
 /// One call of a dialect window function, such as `rank() OVER w`.

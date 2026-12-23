@@ -4,8 +4,8 @@ use crate::namespace::PUBLIC_NAMESPACE;
 use crate::schema_state::RECOVERED_TABLES;
 use turso_core::dialect::{
     CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
-    ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
-    UnchangedChildKeyCheck, UpdateClause, ValueFacts, WriteFacts,
+    ForeignKeyOrder, FrameOffsetEvaluation, LimitOffsetEvaluation, NameFacts, QueryFacts,
+    SchemaFacts, UnchangedChildKeyCheck, UpdateClause, ValueFacts, WriteFacts,
 };
 
 pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
@@ -24,6 +24,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
         having_or_sort_aggregate_makes_query_grouped: true,
         limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+        frame_offset_evaluation: FrameOffsetEvaluation::ByDialect,
         rejects_scalar_subquery_with_several_rows: true,
     },
     values: ValueFacts {

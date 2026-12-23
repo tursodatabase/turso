@@ -4845,6 +4845,23 @@ pub struct Window {
 impl Window {
     const DEFAULT_SORT_ORDER: SortOrder = SortOrder::Asc;
 
+    /// The expressions of the window definition: its keys and its frame offsets. The arguments of
+    /// its functions are not here.
+    pub(super) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let Window {
+            partition_by,
+            order_by,
+            frame,
+            name: _,
+            deduplicated_partition_by_len: _,
+            functions: _,
+        } = self;
+        partition_by
+            .iter()
+            .chain(order_by.iter().map(|(expr, _, _)| expr))
+            .chain(frame.offsets())
+    }
+
     /// Build a `Window` from an inline `OVER (...)` AST node
     pub(super) fn new_unnamed(ast: &ast::Window, frame: Frame) -> Result<Self> {
         Ok(Window {
@@ -5004,6 +5021,7 @@ pub(super) fn validate_frame_clause(
         start: start_bound,
         end: end_bound,
         exclude: exclude.clone(),
+        unused: None,
     }))
 }
 
@@ -5073,6 +5091,68 @@ pub struct Frame {
     /// function over the whole frame per output row. Only `None` gets the
     /// fast streaming path.
     pub(crate) exclude: Option<ast::FrameExclude>,
+    /// The frame that the user wrote, when the function ignores it. We keep only what can still
+    /// fail. The bounds above are then the ones we picked ourselves.
+    pub(crate) unused: Option<Box<UnusedFrame>>,
+}
+
+/// An ignored frame. We compute its offsets only to see if they fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnusedFrame {
+    /// Compute each offset and check it: `lag(a) OVER (ORDER BY a ROWS -1 PRECEDING)` fails.
+    Checked(Frame),
+    /// Compute these offsets, but any value is fine. `rank() OVER (ORDER BY a ROWS 1/0
+    /// PRECEDING)` fails with a division by zero, and `ROWS -1 PRECEDING` works.
+    Constants(Vec<Expr>),
+}
+
+impl Frame {
+    /// The frame whose offsets we must compute and check.
+    pub(super) fn with_checked_offsets(&self) -> &Frame {
+        match self.unused.as_deref() {
+            Some(UnusedFrame::Checked(frame)) => frame,
+            Some(UnusedFrame::Constants(_)) | None => self,
+        }
+    }
+
+    /// Every offset that we compute, also when the function ignores the frame.
+    pub(super) fn offsets(&self) -> impl Iterator<Item = &ast::Expr> {
+        let (frame, constants) = match self.unused.as_deref() {
+            Some(UnusedFrame::Checked(frame)) => (frame, &[][..]),
+            Some(UnusedFrame::Constants(constants)) => (self, &constants[..]),
+            None => (self, &[][..]),
+        };
+        [&frame.start, &frame.end]
+            .into_iter()
+            .filter_map(FrameBound::offset)
+            .chain(constants)
+    }
+
+    /// Same as [Self::offsets], but you can change them.
+    pub(super) fn offsets_mut(&mut self) -> impl Iterator<Item = &mut ast::Expr> {
+        let Frame {
+            start, end, unused, ..
+        } = self;
+        let (checked, constants) = match unused.as_deref_mut() {
+            Some(UnusedFrame::Checked(frame)) => {
+                (Some([&mut frame.start, &mut frame.end]), &mut [][..])
+            }
+            Some(UnusedFrame::Constants(constants)) => (None, &mut constants[..]),
+            None => (None, &mut [][..]),
+        };
+        [start, end]
+            .into_iter()
+            .chain(checked.into_iter().flatten())
+            .filter_map(FrameBound::offset_mut)
+            .chain(constants)
+    }
+
+    pub(crate) fn bound(&self, position: crate::dialect::FrameBoundPosition) -> &FrameBound {
+        match position {
+            crate::dialect::FrameBoundPosition::Start => &self.start,
+            crate::dialect::FrameBoundPosition::End => &self.end,
+        }
+    }
 }
 
 impl Default for Frame {
@@ -5082,6 +5162,7 @@ impl Default for Frame {
             start: FrameBound::UnboundedPreceding,
             end: FrameBound::CurrentRow,
             exclude: None,
+            unused: None,
         }
     }
 }

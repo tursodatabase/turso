@@ -338,7 +338,7 @@ fn resolve_effective_frame(
     func: &AccumulatorFunc,
     user_frame: Option<crate::translate::plan::Frame>,
 ) -> Result<crate::translate::plan::Frame> {
-    use crate::ast::{FrameBound, FrameMode};
+    use crate::ast::FrameBound;
     use crate::translate::plan::Frame;
 
     // Built-ins with a coerced frame ignore the user clause entirely
@@ -350,12 +350,7 @@ fn resolve_effective_frame(
     }
 
     let Some(frame) = user_frame else {
-        return Ok(Frame {
-            mode: FrameMode::Range,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: None,
-        });
+        return Ok(Frame::default());
     };
     // min/max use SQLite's per-function sorted-index strategy.
     // group_concat and json_group_* maintain removable-prefix state in

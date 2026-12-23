@@ -126,6 +126,22 @@ impl StatementTyperState {
 }
 
 impl TyperState {
+    /// Finds the in_range function for an ORDER BY key and an offset of these types. Example:
+    /// `in_range(date, date, interval, bool, bool)` for a date key. It must exist, because the
+    /// cast of the offset already picked it. PostgreSQL keeps it in
+    /// WindowClause.startInRangeFunc.
+    pub(crate) fn in_range_function(&self, key: Oid, offset: Oid) -> Result<Oid> {
+        let (rangeopfamily, rangeopcintype) = self.ordering_family_of_type(key)?;
+        self.catalog
+            .amproc(rangeopfamily, rangeopcintype, offset, BTINRANGE_PROC)
+            .ok_or_else(|| {
+                Report::internal(format!(
+                    "no in_range function of family {rangeopfamily} for types {rangeopcintype} and {offset}"
+                ))
+                .into()
+            })
+    }
+
     /// Which operator family sorts this type, and with which input type
     /// (`get_ordering_op_properties`). Same answer for ASC and DESC, because `<` and `>` are in
     /// one family.

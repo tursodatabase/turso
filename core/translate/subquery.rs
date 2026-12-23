@@ -263,6 +263,7 @@ pub(super) fn plan_select_arm(
         non_from_clause_subqueries,
         aggregates,
         values,
+        window,
         ..
     } = plan;
     let exprs = where_clause
@@ -278,6 +279,7 @@ pub(super) fn plan_select_arm(
         .chain(limit.iter_mut().map(|e| &mut **e))
         .chain(offset.iter_mut().map(|e| &mut **e))
         .chain(values.iter_mut().flatten().map(|e| &mut **e))
+        .chain(window.iter_mut().flat_map(|w| w.frame.offsets_mut()))
         // The aggregates of enclosing queries are not in this query's
         // expressions, and the copies in the list must get the same
         // registers as the expressions they were copied from.
@@ -295,6 +297,7 @@ pub(super) fn plan_select_arm(
         table_references,
         resolver,
     )?;
+    share_offset_subqueries_with_inner_windows(plan)?;
 
     assign_select_subquery_eval_phases(plan)?;
     save_group_values_of_direct_arguments(plan)?;
@@ -307,6 +310,43 @@ pub(super) fn plan_select_arm(
         &mut plan.table_references,
         &mut plan.non_from_clause_subqueries,
     )?;
+    Ok(())
+}
+
+/// A query with several windows has one plan for each window, one inside the other. When two
+/// windows read the same subquery in a frame offset, the outer plan computes it. Tells the inner
+/// plans where the result is. Example: `lag(a) OVER w, sum(a) OVER w` with
+/// `w AS (ORDER BY a ROWS (SELECT 1) PRECEDING)`.
+fn share_offset_subqueries_with_inner_windows(plan: &mut SelectPlan) -> Result<()> {
+    let planned = &plan.non_from_clause_subqueries;
+    if plan.window.is_none() || planned.is_empty() {
+        return Ok(());
+    }
+    let mut tables = &mut plan.table_references;
+    while let Some(Table::FromClauseSubquery(inner)) =
+        tables.joined_tables_mut().first_mut().map(|t| &mut t.table)
+    {
+        let Plan::Select(inner) = Arc::make_mut(inner).plan.as_mut() else {
+            break;
+        };
+        let Some(window) = &mut inner.window else {
+            break;
+        };
+        for offset in window.frame.offsets_mut() {
+            walk_expr_mut(offset, &mut |e: &mut ast::Expr| {
+                if let ast::Expr::SubqueryResult {
+                    subquery_id,
+                    query_type,
+                    ..
+                } = e
+                {
+                    read_planned_subquery(*subquery_id, query_type, planned);
+                }
+                Ok(WalkControl::Continue)
+            })?;
+        }
+        tables = &mut inner.table_references;
+    }
     Ok(())
 }
 
@@ -398,7 +438,18 @@ fn plan_subquery_result(
         )?;
         planned.push(subquery);
     }
-    if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
+    read_planned_subquery(*subquery_id, query_type, planned);
+    Ok(WalkControl::SkipChildren)
+}
+
+/// Gives `query_type` the registers or the cursor of the subquery `subquery_id`, if it is in
+/// `planned`.
+fn read_planned_subquery(
+    subquery_id: TableInternalId,
+    query_type: &mut SubqueryType,
+    planned: &[NonFromClauseSubquery],
+) {
+    if let Some(subquery) = planned.iter().find(|s| s.internal_id == subquery_id) {
         // Binding splits SET (a, b) = (SELECT ...) into two references to
         // one result. Each keeps its column offset and width.
         if let (
@@ -420,7 +471,6 @@ fn plan_subquery_result(
             *query_type = subquery.query_type.clone();
         }
     }
-    Ok(WalkControl::SkipChildren)
 }
 
 /// Plans a bound subquery and gives it the registers or the cursor of its
