@@ -61,10 +61,7 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorKey, CursorType, DmlColumnContext, ProgramBuilder, ProgramBuilderOpts},
-        insn::{
-            to_u32, ConstraintInfo, FkCounterKind, IdxInsertFlags, InsertFlags, Insn,
-            RegisterOrLiteral,
-        },
+        insn::{to_u32, ConstraintInfo, FkCounterKind, IdxInsertFlags, InsertFlags, Insn},
         BranchOffset,
     },
     Connection, LimboError, Result, VirtualTable,
@@ -793,7 +790,7 @@ pub(super) fn compile_insert(
     let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
     // NEW is the row itself (see emit_row_for_before_triggers), so a BEFORE trigger that
     // assigns to NEW writes the registers of these columns.
-    translate_rows_and_open_tables(
+    translate_rows(
         program,
         resolver,
         &insertion,
@@ -1679,7 +1676,7 @@ fn emit_commit_phase(
 
 /// `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
 #[turso_macros::trace_stack]
-fn translate_rows_and_open_tables(
+fn translate_rows(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     insertion: &Insertion,
@@ -1702,22 +1699,7 @@ fn translate_rows_and_open_tables(
         )?;
     } else {
         // Single row - populate registers directly
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: ctx.cursor_id,
-            root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-            db: ctx.namespace.database_id,
-        });
-
         translate_rows_single(program, values, insertion, resolver, assigned_columns)?;
-    }
-
-    // Open all the index btrees for writing
-    for (index, cursor_id) in ctx.idx_cursors.iter() {
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: *cursor_id,
-            root_page: index.root_page.into(),
-            db: ctx.namespace.database_id,
-        });
     }
     Ok(())
 }
@@ -2661,11 +2643,14 @@ fn init_source_emission<'a>(
         connection,
     );
 
-    let cursor_id = match source {
-        InsertSource::SingleRow => program.alloc_cursor_id_keyed(
-            CursorKey::table(table_references.joined_tables()[0].internal_id),
-            CursorType::BTreeTable(ctx.table.clone()),
-        ),
+    match source {
+        InsertSource::SingleRow => {
+            ctx.cursor_id = program.alloc_cursor_id_keyed(
+                CursorKey::table(table_references.joined_tables()[0].internal_id),
+                CursorType::BTreeTable(ctx.table.clone()),
+            );
+            emit_open_table_and_indexes(program, ctx);
+        }
         InsertSource::Query(select) => {
             // Multiple rows - use coroutine for value population
             let (yield_reg, num_result_cols) = emit_insert_select_coroutine(
@@ -2675,7 +2660,7 @@ fn init_source_emission<'a>(
                 resolver,
                 connection,
             )?;
-            let cursor_id = program.alloc_cursor_id_keyed(
+            ctx.cursor_id = program.alloc_cursor_id_keyed(
                 CursorKey::table(table_references.joined_tables()[0].internal_id),
                 CursorType::BTreeTable(ctx.table.clone()),
             );
@@ -2699,17 +2684,9 @@ fn init_source_emission<'a>(
                     num_result_cols,
                 ));
 
-                program.emit_insn(Insn::OpenWrite {
-                    cursor_id,
-                    root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-                    db: ctx.namespace.database_id,
-                });
+                emit_open_table_and_indexes(program, ctx);
             } else {
-                program.emit_insn(Insn::OpenWrite {
-                    cursor_id,
-                    root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-                    db: ctx.namespace.database_id,
-                });
+                emit_open_table_and_indexes(program, ctx);
 
                 program.preassign_label_to_next_insn(ctx.loop_labels.loop_start);
 
@@ -2725,11 +2702,24 @@ fn init_source_emission<'a>(
             }
 
             ctx.yield_reg_opt = Some(yield_reg);
-            cursor_id
         }
-    };
-    ctx.cursor_id = cursor_id;
+    }
     Ok(())
+}
+
+fn emit_open_table_and_indexes(program: &mut ProgramBuilder, ctx: &InsertEmitCtx) {
+    let table = (ctx.cursor_id, ctx.table.root_page);
+    let indexes = ctx
+        .idx_cursors
+        .iter()
+        .map(|(index, cursor_id)| (*cursor_id, index.root_page));
+    for (cursor_id, root_page) in std::iter::once(table).chain(indexes) {
+        program.emit_insn(Insn::OpenWrite {
+            cursor_id,
+            root_page: root_page.into(),
+            db: ctx.namespace.database_id,
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
