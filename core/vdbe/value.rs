@@ -4,7 +4,7 @@ use crate::{
     numeric::{format_float, format_float_for_quote, IntegerText, NullableInteger, Numeric},
     translate::collate::CollationSeq,
     turso_assert,
-    types::{validate_utf8, AsValueRef, SeekOp, Text},
+    types::{AsValueRef, SeekOp, Text},
     vdbe::affinity::{real_to_i64, Affinity},
     LimboError, Result, Value,
 };
@@ -1803,25 +1803,19 @@ fn hex_upper(bytes: &[u8]) -> String {
 
 /// Appends the upper-case hex digits of `bytes` to `out`.
 pub fn push_hex_upper(out: &mut String, bytes: &[u8]) {
-    const HEX_PAIRS: [[u8; 2]; 256] = {
-        const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-        let mut pairs = [[0; 2]; 256];
-        let mut byte = 0;
-        while byte < pairs.len() {
-            pairs[byte] = [HEX_DIGITS[byte >> 4], HEX_DIGITS[byte & 0x0F]];
-            byte += 1;
-        }
-        pairs
-    };
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     out.reserve(bytes.len() * 2);
-    let mut pairs = [[0u8; 2]; 64];
-    for bytes in bytes.chunks(pairs.len()) {
-        let pairs = &mut pairs[..bytes.len()];
-        for (pair, &byte) in pairs.iter_mut().zip(bytes) {
-            *pair = HEX_PAIRS[usize::from(byte)];
-        }
-        out.push_str(validate_utf8(pairs.as_flattened()).expect("hex digits are ASCII"));
+    let start = out.len();
+    // SAFETY: only ASCII hex digits are written, so `out` stays valid UTF-8.
+    let out_bytes = unsafe { out.as_mut_vec() };
+    // The reserve above fits two digits per byte in the spare capacity.
+    let spare = &mut out_bytes.spare_capacity_mut()[..bytes.len() * 2];
+    for (pair, &byte) in spare.chunks_exact_mut(2).zip(bytes.iter()) {
+        pair[0].write(HEX_DIGITS[usize::from(byte >> 4)]);
+        pair[1].write(HEX_DIGITS[usize::from(byte & 0x0F)]);
     }
+    // SAFETY: every byte of the spare capacity above was written.
+    unsafe { out_bytes.set_len(start + bytes.len() * 2) };
 }
 
 /// `text` without the spaces at its start when `left` is true and at its end
