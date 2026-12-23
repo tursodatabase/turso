@@ -208,6 +208,54 @@ expect @tursopg error {
     a call of the SQL function obj_description whose body has a subquery, in an expression that cannot have a subquery, is not supported
 }
 
+# A user's SQL function gives its own arguments to obj_description.
+test function-that-gives-its-argument-to-obj-description {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    COMMENT ON COLUMN dsc_t.name IS 'the name';
+    CREATE FUNCTION dsc_note(n int, x oid) RETURNS text LANGUAGE sql STABLE AS $$ SELECT n || ' ' || obj_description(x, 'pg_class') || ' ' || col_description(x, n) $$;
+    SELECT dsc_note(2, 'dsc_t'::regclass);
+    SELECT relname, dsc_note(2, oid) FROM pg_class WHERE relname LIKE 'dsc_%' ORDER BY 1;
+    SELECT dsc_note(2, (SELECT oid FROM pg_class WHERE relname = 'dsc_t'));
+}
+expect {
+    2 the table the name
+    dsc_t|2 the table the name
+    dsc_u|
+    2 the table the name
+}
+
+test function-that-gives-its-argument-to-obj-description-through-another-function {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON COLUMN dsc_t.name IS 'the name';
+    CREATE FUNCTION dsc_inner(n int, x oid) RETURNS text LANGUAGE sql STABLE AS $$ SELECT col_description(x, n + 1) $$;
+    CREATE FUNCTION dsc_outer(x oid, n int) RETURNS text LANGUAGE sql STABLE AS $$ SELECT upper(dsc_inner(n - 1, x)) $$;
+    SELECT dsc_outer('dsc_t'::regclass, 2);
+    PREPARE dsc_p(int, regclass) AS SELECT dsc_outer($2, $1);
+    EXECUTE dsc_p(2, 'dsc_t');
+}
+expect {
+    THE NAME
+    THE NAME
+}
+
+@compat-gap "function:obj_description"
+test function-that-gives-a-volatile-argument-to-obj-description {
+    CREATE SEQUENCE dsc_s;
+    CREATE FUNCTION dsc_note(x oid) RETURNS text LANGUAGE sql STABLE AS $$ SELECT obj_description(x, 'pg_class') $$;
+    SELECT dsc_note(nextval('dsc_s')::oid) IS NULL;
+    SELECT currval('dsc_s');
+}
+expect {
+    t
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
+}
+
 # tursopg reads an argument in the test for NULL and in the body, so it
 # refuses an argument that can give another value each time.
 @compat-gap "function:col_description"

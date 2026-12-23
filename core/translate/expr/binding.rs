@@ -9,6 +9,7 @@ use crate::translate::bind::BindContext;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
+use crate::translate::insert::expr_contains_subquery;
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
     ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
@@ -822,6 +823,7 @@ pub(crate) fn check_typed_sql_function_body(
         error: None,
         inlinable_calls: 0,
         inlined_functions: Vec::new(),
+        inlined_arguments: Vec::new(),
         inlined_depth: 0,
         inlined_expressions: 0,
         checks_function_body: true,
@@ -1078,6 +1080,8 @@ fn analyze_names(
         error: None,
         inlinable_calls: 0,
         inlined_functions: scope.inlined_functions.to_vec(),
+        // A subquery of a body has the arguments in it already.
+        inlined_arguments: Vec::new(),
         inlined_depth: 0,
         inlined_expressions: 0,
         checks_function_body: false,
@@ -1320,7 +1324,19 @@ fn wrap_as_inlinable_call(
     // Core plans a subquery when it binds it, so the arguments must be in the body's subqueries
     // before the bind.
     let mut subquery_reads = vec![0usize; args.len()];
-    let has_subquery = substitute_params_in_subqueries(&mut body, args, &mut subquery_reads)?;
+    let mut subquery_args = args.clone();
+    if expr_contains_subquery(&body) {
+        for arg in &mut subquery_args {
+            put_arguments_of_callers(
+                arg,
+                &binding.inlined_arguments,
+                &mut binding.inlined_expressions,
+                &sql.name,
+            )?;
+        }
+    }
+    let has_subquery =
+        substitute_params_in_subqueries(&mut body, &subquery_args, &mut subquery_reads)?;
     if has_subquery
         && (binding.subquery_context.is_none()
             || scope.query.is_none()
@@ -1334,7 +1350,7 @@ fn wrap_as_inlinable_call(
             "whose body has a subquery, in an expression that cannot have a subquery,",
         ));
     }
-    for (arg, reads) in args.iter().zip(&subquery_reads) {
+    for (arg, reads) in subquery_args.iter().zip(&subquery_reads) {
         if *reads > 0 {
             check_argument_of_subquery(arg, &sql.name, scope, resolver)?;
         }
@@ -1358,6 +1374,7 @@ fn wrap_as_inlinable_call(
         body_depth += 1;
     }
     binding.inlined_functions.push(function);
+    binding.inlined_arguments.push(args.clone());
     binding.inlined_depth += body_depth;
     let calls_before = binding.inlinable_calls;
     let inlined_functions = binding.inlined_functions.clone();
@@ -1370,6 +1387,7 @@ fn wrap_as_inlinable_call(
     });
     binding.inlined_depth = depth;
     binding.inlined_functions.pop();
+    binding.inlined_arguments.pop();
     bound?;
     if binding.inlinable_calls > calls_before {
         // Inline the body's own calls, so that the checks below see what core computes.
@@ -1419,8 +1437,8 @@ fn wrap_as_inlinable_call(
     // the arguments in the body's subqueries.
     let argument_sizes = args.iter().map(inlined_size).collect::<Result<Vec<_>>>()?;
     let mut nodes = inlined_body_size(&body, &argument_sizes)?;
-    for (size, reads) in argument_sizes.iter().zip(&subquery_reads) {
-        nodes = nodes.saturating_add(size.saturating_mul(*reads));
+    for (arg, reads) in subquery_args.iter().zip(&subquery_reads) {
+        nodes = nodes.saturating_add(inlined_size(arg)?.saturating_mul(*reads));
     }
     crate::translate::catalog::count_added_expressions(
         &mut binding.inlined_expressions,
@@ -1483,6 +1501,31 @@ fn parameter_position(node: &Expr) -> Option<usize> {
         },
         _ => None,
     }
+}
+
+/// Puts the arguments of the SQL function calls around `arg` in place of each `$n` in it. Example:
+/// for `f(7)` with the body `SELECT g($1)`, the argument `$1` of `g` becomes 7. Stage 2 does this
+/// too, but does not walk a subquery plan. `callers` holds the arguments of each call around `arg`,
+/// the outermost call first. A `$n` that is left is a parameter of the statement. The function adds
+/// the number of expressions that it makes to `added`.
+fn put_arguments_of_callers(
+    arg: &mut Expr,
+    callers: &[Vec<Expr>],
+    added: &mut usize,
+    name: &str,
+) -> Result<()> {
+    for caller in callers.iter().rev() {
+        // The calls in `arg` have a body with a `$n` of their own until they are inlined.
+        inline_sql_function_bodies(arg)?;
+        let sizes = caller
+            .iter()
+            .map(inlined_size)
+            .collect::<Result<Vec<_>>>()?;
+        let size = inlined_body_size(arg, &sizes)?;
+        crate::translate::catalog::count_added_expressions(added, size, name)?;
+        put_arguments_in_body(arg, caller.clone())?;
+    }
+    Ok(())
 }
 
 /// Replaces each `$n` in a SQL function body with a typed Param of type `parameters[n - 1]`.
@@ -2124,6 +2167,9 @@ struct NameBinding<'t, 'p, 'b> {
     inlinable_calls: usize,
     /// In a typed dialect, the SQL functions whose bodies are being bound, innermost last.
     inlined_functions: Vec<ast::FunctionId>,
+    /// The arguments of the calls whose bodies are bound now, the outermost call first. Empty in a
+    /// subquery of a body.
+    inlined_arguments: Vec<Vec<Expr>>,
     /// The sum of the depths of the bodies in [Self::inlined_functions].
     inlined_depth: usize,
     /// The number of nodes that the inlined bodies added to the expression, which has a limit.
