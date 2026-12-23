@@ -3600,12 +3600,7 @@ fn add_aggregate_of_query<'s>(
     owner: usize,
     resolver: &Resolver<'_>,
 ) -> Result<&'s BindScope<'s>> {
-    let mut owner_clause = scope;
-    for _ in 0..owner {
-        owner_clause = owner_clause
-            .parent
-            .expect("the query that computes an aggregate encloses the clause");
-    }
+    let owner_clause = clause_of_query(scope, owner);
     // Like SQLite's sqlite3Select, a query computes only the aggregates of its
     // result columns, ORDER BY and HAVING (sqlite3ExprAnalyzeAggList). The
     // code that reads another one reports the misuse.
@@ -3670,6 +3665,19 @@ fn add_aggregate_of_query<'s>(
         clause = current.parent;
     }
     Ok(owner_clause)
+}
+
+/// Goes `owner` queries up from `scope` and returns the clause we end up in. 0 is the query we
+/// are in, 1 is the query around it. Example: from inside the subquery of `SELECT (SELECT
+/// sum(t.a)) FROM t`, 1 gives the select list of the outer query.
+fn clause_of_query<'s>(scope: &'s BindScope<'s>, owner: usize) -> &'s BindScope<'s> {
+    let mut owner_clause = scope;
+    for _ in 0..owner {
+        owner_clause = owner_clause
+            .parent
+            .expect("the query that computes an aggregate encloses the clause");
+    }
+    owner_clause
 }
 
 /// Holds the error for the aggregate call `name` that no query computes, in
