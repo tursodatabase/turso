@@ -41,15 +41,20 @@ type tursoDbConnection struct {
 }
 
 type tursoDbStatement struct {
-	conn      *tursoDbConnection
-	sql       string
-	numInputs int
-	closed    bool
+	conn       *tursoDbConnection
+	stmt       TursoStatement
+	sql        string
+	numInputs  int
+	nameMap    map[string]int
+	activeRows *tursoDbRows
+	needsReset bool
+	closed     bool
 }
 
 type tursoDbRows struct {
 	conn      *tursoDbConnection
 	stmt      TursoStatement
+	owner     *tursoDbStatement
 	columns   []string
 	decltypes []string
 	// hasRow is true while the statement is on a row that Next has not returned.
@@ -153,23 +158,39 @@ func (c *tursoDbConnection) PrepareContext(ctx context.Context, query string) (d
 	if err := c.checkOpenLocked(); err != nil {
 		return nil, err
 	}
-	// PREPARE in Prepare - do not delay that
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	stmt, err := turso_connection_prepare_single(c.conn, query)
+	stmt, tail, err := turso_connection_prepare_first(c.conn, query)
 	if err != nil {
 		return nil, err
 	}
-	// determine number of inputs and then finalize immediately to avoid keeping state
+	if stmt == nil {
+		return nil, statusToError(TURSO_ERROR, "The supplied SQL string contains no statements")
+	}
 	num := int(turso_statement_parameters_count(stmt))
-	_ = turso_statement_finalize(stmt)
-	turso_statement_deinit(stmt)
+	cLen := len(query)
+	if nul := strings.IndexByte(query, 0); nul >= 0 {
+		cLen = nul
+	}
+	if tail < cLen {
+		// Multi-statement SQL cannot reuse a single compiled handle;
+		// keep stmt nil so executions run through execLocked/queryLocked.
+		turso_statement_deinit(stmt)
+		return &tursoDbStatement{
+			conn:      c,
+			sql:       query,
+			numInputs: num,
+		}, nil
+	}
+	nameMap := buildParamNameMap(stmt, num)
 
 	return &tursoDbStatement{
 		conn:      c,
+		stmt:      stmt,
 		sql:       query,
 		numInputs: num,
+		nameMap:   nameMap,
 	}, nil
 }
 
@@ -380,7 +401,21 @@ var (
 )
 
 func (s *tursoDbStatement) Close() error {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	s.closed = true
+	// Defer reset/deinit to rows.Close if rows are still open on this statement.
+	if s.activeRows != nil {
+		return nil
+	}
+	if s.stmt != nil {
+		stmt := s.stmt
+		s.stmt = nil
+		return resetAndDeinitStmt(stmt, s.needsReset && !s.conn.closed)
+	}
 	return nil
 }
 
@@ -397,10 +432,40 @@ func (s *tursoDbStatement) Exec(args []driver.Value) (driver.Result, error) {
 }
 
 func (s *tursoDbStatement) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.conn.checkOpenLocked(); err != nil {
+		return nil, err
+	}
 	if s.closed {
 		return nil, ErrTursoStmtClosed
 	}
-	return s.conn.ExecContext(ctx, s.sql, args)
+	if s.stmt == nil {
+		return s.conn.execLocked(ctx, s.sql, args)
+	}
+	stmt, standalone, err := s.prepareExecLocked(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	affected, err := s.conn.executeFully(ctx, stmt)
+	var res tursoDbResult
+	if err == nil {
+		// Record result before resetting the statement.
+		res.recordStatement(s.conn.conn, affected)
+	}
+	var resetErr error
+	if standalone {
+		resetErr = resetAndDeinitStmt(stmt, !s.conn.closed)
+	} else if !s.conn.closed {
+		resetErr = s.resetStmtLocked()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if resetErr != nil {
+		return nil, resetErr
+	}
+	return &res, nil
 }
 
 func (s *tursoDbStatement) Query(args []driver.Value) (driver.Rows, error) {
@@ -412,10 +477,89 @@ func (s *tursoDbStatement) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s *tursoDbStatement) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.conn.checkOpenLocked(); err != nil {
+		return nil, err
+	}
 	if s.closed {
 		return nil, ErrTursoStmtClosed
 	}
-	return s.conn.QueryContext(ctx, s.sql, args)
+	if s.stmt == nil {
+		return s.conn.queryLocked(ctx, s.sql, args)
+	}
+	stmt, standalone, err := s.prepareExecLocked(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.conn.startRowsLocked(stmt)
+	if err != nil {
+		if standalone {
+			_ = resetAndDeinitStmt(stmt, true)
+		} else {
+			_ = s.resetStmtLocked()
+		}
+		return nil, err
+	}
+	if !standalone {
+		rows.owner = s
+		s.activeRows = rows
+	}
+	return rows, nil
+}
+
+// prepareExecLocked validates state and arguments, then resets/binds s.stmt or
+// compiles a standalone fallback statement when activeRows is open.
+// Caller must hold s.conn.mu.
+func (s *tursoDbStatement) prepareExecLocked(ctx context.Context, args []driver.NamedValue) (TursoStatement, bool, error) {
+	if err := s.conn.checkOpenLocked(); err != nil {
+		return nil, false, err
+	}
+	if s.closed || s.stmt == nil {
+		return nil, false, ErrTursoStmtClosed
+	}
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	var posBuf [16]int
+	positions, err := resolveArgPositions(posBuf[:0], args, s.numInputs, s.nameMap)
+	if err != nil {
+		return nil, false, err
+	}
+	if s.activeRows != nil {
+		// Another Rows iterator is still using s.stmt; compile an independent
+		// handle so the open iterator is not truncated or disturbed.
+		stmt, err := turso_connection_prepare_single(s.conn.conn, s.sql)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := bindResolvedArgs(stmt, positions, args); err != nil {
+			_ = resetAndDeinitStmt(stmt, true)
+			return nil, false, err
+		}
+		return stmt, true, nil
+	}
+	if s.needsReset {
+		if err := s.resetStmtLocked(); err != nil {
+			return nil, false, err
+		}
+	}
+	s.needsReset = true
+	if err := bindResolvedArgs(s.stmt, positions, args); err != nil {
+		_ = s.resetStmtLocked()
+		return nil, false, err
+	}
+	return s.stmt, false, nil
+}
+
+// resetStmtLocked resets s.stmt and clears needsReset on success.
+// Caller must hold s.conn.mu.
+func (s *tursoDbStatement) resetStmtLocked() error {
+	if err := turso_statement_reset(s.stmt); err != nil {
+		return err
+	}
+	s.needsReset = false
+	return nil
 }
 
 // execLocked runs one or more SQL statements on c.
@@ -544,6 +688,19 @@ func (r *tursoDbRows) Close() error {
 	stmt := r.stmt
 	r.stmt = nil
 	r.closed = true
+	if r.owner != nil {
+		if r.owner.activeRows == r {
+			r.owner.activeRows = nil
+		}
+		if r.owner.closed {
+			r.owner.stmt = nil
+			return resetAndDeinitStmt(stmt, !r.conn.closed)
+		}
+		if !r.conn.closed {
+			return r.owner.resetStmtLocked()
+		}
+		return nil
+	}
 	return resetAndDeinitStmt(stmt, !r.conn.closed)
 }
 
