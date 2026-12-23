@@ -370,9 +370,23 @@ fn translate_subquery_result_expr(
         }
         SubqueryType::In {
             cursor_id,
+            tests,
+            scan: true,
+            affinity_str: _,
+        } => typed::emit_in_subquery_scan(
+            program,
+            referenced_tables,
+            resolver,
+            lhs.as_deref().expect("an IN subquery has a left side"),
+            *not_in,
+            (*cursor_id, tests),
+            target_register,
+        ),
+        SubqueryType::In {
+            cursor_id,
             affinity_str,
             tests,
-            scan,
+            scan: false,
         } => {
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
@@ -386,10 +400,23 @@ fn translate_subquery_result_expr(
                 value: 0,
                 dest: target_register,
             });
-            let lhs_columns = match unwrap_parens(lhs.as_ref().unwrap())? {
-                ast::Expr::Parenthesized(exprs) => exprs.iter().map(|e| e.as_ref()).collect(),
-                expr => vec![expr],
+            // For NOT IN: empty ephemeral or no all-NULL row means TRUE (include)
+            // For IN: empty ephemeral or no all-NULL row means FALSE (skip)
+            let label_on_no_null = if *not_in {
+                label_include_row
+            } else {
+                label_skip_row
             };
+
+            if !tests.is_empty() {
+                // A typed dialect does not compute the left side when the subquery has no row.
+                // Example: `1 / a IN (SELECT 1 WHERE false)` is false when `a` is 0.
+                program.emit_insn(Insn::Rewind {
+                    cursor_id: *cursor_id,
+                    pc_if_empty: label_on_no_null,
+                });
+            }
+            let lhs_columns = in_operand_columns(lhs.as_ref().unwrap())?;
             let lhs_column_count = lhs_columns.len();
             let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
@@ -434,35 +461,7 @@ fn translate_subquery_result_expr(
                 }
             }
 
-            // For NOT IN: empty ephemeral or no all-NULL row means TRUE (include)
-            // For IN: empty ephemeral or no all-NULL row means FALSE (skip)
-            let label_on_no_null = if *not_in {
-                label_include_row
-            } else {
-                label_skip_row
-            };
-
-            if *scan {
-                let [test] = tests.as_slice() else {
-                    unreachable!("the typer refuses a row on the left side of IN (subquery)");
-                };
-                typed::emit_in_subquery_scan(
-                    program,
-                    referenced_tables,
-                    resolver,
-                    (lhs_columns[0], lhs_column_regs_start),
-                    (*cursor_id, test),
-                    typed::InScanTargets {
-                        found: if *not_in {
-                            label_skip_row
-                        } else {
-                            label_include_row
-                        },
-                        null: label_null_result,
-                        not_found: label_on_no_null,
-                    },
-                )?;
-            } else if *not_in {
+            if *not_in {
                 // NOT IN: skip row if value is found
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
@@ -528,13 +527,25 @@ fn translate_subquery_result_expr(
                     });
                     // Ne with NULL operand does NOT jump (comparison is NULL/unknown).
                     // Like SQLite, this compares with the collation of the left side alone.
+                    // A typed IN compares with the collation of the ephemeral index column. The
+                    // probe uses the same collation, so both find the same values equal.
+                    let collation = if tests.is_empty() {
+                        ExprContext::new(referenced_tables, resolver)
+                            .expr_collation(lhs_columns[i])?
+                    } else {
+                        let Some(crate::CursorType::BTreeIndex(index)) =
+                            program.get_cursor_type(*cursor_id)
+                        else {
+                            unreachable!("an IN subquery reads an ephemeral index");
+                        };
+                        index.columns[i].collation.clone()
+                    };
                     program.emit_insn(Insn::Ne {
                         lhs: lhs_column_regs_start + i,
                         rhs: column_check_reg,
                         target_pc: label_null_checks_next,
                         flags: CmpInsFlags::default().with_affinity(affinity),
-                        collation: ExprContext::new(referenced_tables, resolver)
-                            .expr_collation(lhs_columns[i])?,
+                        collation,
                     });
                 }
                 // All Ne comparisons fell through -> this row has all NULLs -> result is NULL

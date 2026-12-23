@@ -124,6 +124,7 @@ pub use utils::{
 };
 pub(crate) use utils::{
     as_typed_any_of_list, as_typed_operator, column_reference_name, in_list_operands,
+    in_operand_columns,
 };
 pub use vectors::expr_vector_size;
 pub use walk::{

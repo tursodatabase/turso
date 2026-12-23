@@ -1146,18 +1146,15 @@ pub(crate) fn with_case_test<T>(
     result
 }
 
-/// Labels where the probe of [emit_in_subquery_scan] jumps.
-pub(super) struct InScanTargets {
-    pub(super) found: BranchOffset,
-    pub(super) null: BranchOffset,
-    pub(super) not_found: BranchOffset,
-}
-
-/// Emits the probe of a typed `lhs IN (subquery)` that calls the function of `test` on the
-/// value in `lhs_reg` and each value in the ephemeral index `cursor_id`. It jumps to `found` at
-/// the first true result, else to `null` after a NULL result, else to `not_found`. Example:
-/// `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
-// FIXME(pg-opfamily): SLOW. This reads the values of the subquery again for each left value, so
+/// Emits a typed `lhs IN (subquery)`, or NOT IN, that calls the function of each test on the left
+/// side and each row in the ephemeral index `cursor_id`. A row with all tests true decides the
+/// result. Without such a row, a row with a NULL test and no false test makes the result NULL.
+/// Example: `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
+///
+/// As in PostgreSQL's hashed subplan, the left side is computed once, before the first test, and
+/// not at all when the subquery has no row. Example: `nextval('s') IN (SELECT float4_col ..)`
+/// takes one value from the sequence.
+// FIXME(pg-opfamily): SLOW. This reads the rows of the subquery again for each left value, so
 // 3000 rows against 3000 values is up to 9 million calls. Search the temporary index with
 // PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`.
 // See https://github.com/tursodatabase/turso/issues/14119
@@ -1165,67 +1162,83 @@ pub(super) fn emit_in_subquery_scan(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
-    (lhs, lhs_reg): (&ast::Expr, usize),
-    (cursor_id, test): (CursorID, &ast::InSubqueryColumnTest),
-    targets: InScanTargets,
-) -> Result<()> {
-    let call = function_call(
-        test.function,
-        argument_types([lhs, &test.value].into_iter(), referenced_tables, resolver)?,
-        result_of(test.function, resolver),
-        test.input_collation,
-        resolver,
-    )?;
-    let args = program.alloc_registers(2);
-    program.emit_insn(Insn::Copy {
-        src_reg: lhs_reg,
-        dst_reg: args,
-        extra_amount: 0,
-    });
-    let [saw_null, result] = [program.alloc_register(), program.alloc_register()];
-    program.emit_int(0, saw_null);
-    let [next_value, done] = std::array::from_fn(|_| program.allocate_label());
+    lhs: &ast::Expr,
+    not_in: bool,
+    (cursor_id, tests): (CursorID, &[ast::InSubqueryColumnTest]),
+    target_register: usize,
+) -> Result<usize> {
+    let [row_result, test_result] = [program.alloc_register(), program.alloc_register()];
+    let [next_row, found, done] = std::array::from_fn(|_| program.allocate_label());
+    program.emit_int(i64::from(not_in), target_register);
     program.emit_insn(Insn::Rewind {
         cursor_id,
         pc_if_empty: done,
     });
+    let lhs_columns = in_operand_columns(lhs)?;
+    // Each test has two argument registers: the left value and the stored value.
+    let args_start = program.alloc_registers(2 * lhs_columns.len());
+    for (column, lhs) in lhs_columns.iter().enumerate() {
+        translate_expr(
+            program,
+            referenced_tables,
+            lhs,
+            args_start + 2 * column,
+            resolver,
+        )?;
+    }
+    // A label stands after the instruction before it. A constant left side moves to the code that
+    // runs once before the first row, and would take the start of the loop with it.
+    program.emit_insn(Insn::Noop);
     let loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(loop_start);
-    program.emit_insn(Insn::Column {
-        cursor_id,
-        column: 0,
-        dest: args + 1,
-        default: None,
-    });
-    emit_call(program, call, args, result);
+    for (column, (lhs, test)) in lhs_columns.into_iter().zip(tests).enumerate() {
+        let args = args_start + 2 * column;
+        program.emit_insn(Insn::Column {
+            cursor_id,
+            column,
+            dest: args + 1,
+            default: None,
+        });
+        let call = function_call(
+            test.function,
+            argument_types([lhs, &test.value].into_iter(), referenced_tables, resolver)?,
+            result_of(test.function, resolver),
+            test.input_collation,
+            resolver,
+        )?;
+        let result = if column == 0 { row_result } else { test_result };
+        emit_call(program, call, args, result);
+        program.emit_insn(Insn::IfNot {
+            reg: result,
+            target_pc: next_row,
+            jump_if_null: false,
+        });
+        if column > 0 {
+            program.emit_insn(Insn::And {
+                lhs: row_result,
+                rhs: test_result,
+                dest: row_result,
+            });
+        }
+    }
     program.emit_insn(Insn::If {
-        reg: result,
-        target_pc: targets.found,
+        reg: row_result,
+        target_pc: found,
         jump_if_null: false,
     });
-    program.emit_insn(Insn::IfNot {
-        reg: result,
-        target_pc: next_value,
-        jump_if_null: false,
-    });
-    program.emit_int(1, saw_null);
-    program.preassign_label_to_next_insn(next_value);
+    program.emit_null(target_register, None);
+    program.preassign_label_to_next_insn(next_row);
     program.emit_insn(Insn::Next {
         cursor_id,
         pc_if_next: loop_start,
         fullscan: false,
         is_index: false,
     });
+    program.emit_insn(Insn::Goto { target_pc: done });
+    program.preassign_label_to_next_insn(found);
+    program.emit_int(i64::from(!not_in), target_register);
     program.preassign_label_to_next_insn(done);
-    program.emit_insn(Insn::If {
-        reg: saw_null,
-        target_pc: targets.null,
-        jump_if_null: false,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: targets.not_found,
-    });
-    Ok(())
+    Ok(target_register)
 }
 
 /// Converts the values that a constraint error reports to text with each column's output
