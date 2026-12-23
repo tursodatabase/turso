@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::funcs::{
     AggregateRequest, DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc,
-    DialectTableFunc, IoCoercion, ScalarRequest,
+    DialectTableFunc, DialectWindowFunc, IoCoercion, ScalarRequest,
 };
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
@@ -135,6 +135,10 @@ pub trait DialectTyper {
     /// Returns an aggregate function.
     /// Example: `sum(price)`, or `ARRAY(SELECT x FROM t)`.
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>>;
+
+    /// The code of a window function, such as `rank()`. Fails with 0A000 when the dialect does
+    /// not have it.
+    fn window_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectWindowFunc>>;
 
     /// Returns a function that returns rows.
     /// Example: `SELECT * FROM generate_series(1, 3)`.

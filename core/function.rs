@@ -813,6 +813,9 @@ impl std::fmt::Display for WindowFunc {
 pub enum AccumulatorFunc {
     Agg(AggFunc),
     Window(WindowFunc),
+    /// A dialect's own window function, such as PostgreSQL's rank(). AggStep adds a row. AggValue
+    /// gives the current row's value.
+    DialectWindow(Arc<crate::dialect::DialectWindowCall>),
 }
 
 impl AccumulatorFunc {
@@ -842,6 +845,11 @@ impl AccumulatorFunc {
             Self::Window(f) => {
                 unreachable!("window function {f} reached an aggregate-only dispatch path")
             }
+            Self::DialectWindow(_) => {
+                unreachable!(
+                    "a window function of the dialect reached an aggregate-only dispatch path"
+                )
+            }
         }
     }
 
@@ -849,6 +857,7 @@ impl AccumulatorFunc {
         match self {
             Self::Agg(f) => f.as_str(),
             Self::Window(f) => f.as_str(),
+            Self::DialectWindow(_) => "window function of the dialect",
         }
     }
 }

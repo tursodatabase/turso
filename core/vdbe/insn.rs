@@ -491,6 +491,35 @@ pub struct IvmSumFinalizeData {
     pub(crate) dest_reg: usize,
 }
 
+/// Data for the `WindowValue` instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct WindowValueData {
+    pub(crate) call: Arc<crate::dialect::DialectWindowCall>,
+    /// The state of the window function.
+    pub(crate) acc_reg: usize,
+    /// Where the value goes.
+    pub(crate) dest_reg: usize,
+    /// The buffer rowid of the current row. Rowids start at 1 in each partition.
+    pub(crate) rowid_reg: usize,
+    /// The frame. None when the function ignores it.
+    pub(crate) frame: Option<WindowValueFrame>,
+    /// Three registers for the argument that the function asks for: which argument, the rowid of
+    /// its row, and its value. This instruction writes the first two. The code after it computes
+    /// the value and runs this instruction again.
+    pub(crate) argument_reg: usize,
+    /// Where to go when the value is ready.
+    pub(crate) target_pc: BranchOffset,
+}
+
+/// The frame of a `WindowValue` instruction.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowValueFrame {
+    /// Two registers: how many rows of the partition come before the frame, and the rowid of the
+    /// last row of the frame.
+    pub(crate) bounds_reg: usize,
+    pub(crate) exclude: crate::ast::FrameExclude,
+}
+
 /// Data for HashDistinct instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct HashDistinctData {
@@ -1467,6 +1496,13 @@ pub enum Insn {
         dest_reg: usize,
         func: AccumulatorFunc,
         collation: Option<CollationSeq>,
+    },
+
+    /// Ask a window function of the dialect for the value of the current row. When it has the
+    /// value, store it and jump. When it needs an argument first, say which one and go to the
+    /// next instruction. See [WindowValueData].
+    WindowValue {
+        data: Box<WindowValueData>,
     },
 
     /// Add `arg_reg`'s row, `weight_reg` times, to a materialized view's
@@ -2603,6 +2639,7 @@ impl InsnVariants {
             InsnVariants::AggFinal | InsnVariants::AggValue => execute::op_agg_final,
             InsnVariants::IvmSumStep => execute::op_ivm_sum_step,
             InsnVariants::IvmSumFinalize => execute::op_ivm_sum_finalize,
+            InsnVariants::WindowValue => execute::op_window_value_dialect,
             InsnVariants::SorterOpen => execute::op_sorter_open,
             InsnVariants::SorterInsert => execute::op_sorter_insert,
             InsnVariants::SorterSort => execute::op_sorter_sort,

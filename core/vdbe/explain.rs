@@ -1334,6 +1334,15 @@ fn insn_to_row(
                 0,
                 format!("accum=r[{}] dest=r[{}]", *acc_reg, *dest_reg),
             ),
+            Insn::WindowValue { data } => (
+                "WindowValue",
+                data.acc_reg as i64,
+                data.target_pc.as_debug_int() as i64,
+                data.argument_reg as i64,
+                Value::build_text("window function of the dialect"),
+                0,
+                format!("accum=r[{}] dest=r[{}]", data.acc_reg, data.dest_reg),
+            ),
             Insn::IvmSumStep { data } => (
                 "IvmSumStep",
                 data.arg_reg as i64,

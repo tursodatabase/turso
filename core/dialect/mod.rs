@@ -46,11 +46,13 @@ pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
     SQLITE_FACTS,
 };
+pub(crate) use funcs::WindowFrame;
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
-    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
-    TableFuncRows,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, DialectWindowCall, DialectWindowFunc,
+    DialectWindowState, IoCoercion, NodeOp, ScalarRequest, TableFuncRows, WindowAnswer,
+    WindowArgument, WindowRows, WindowRowsRead, WindowState,
 };
 pub use refusal::{Refusal, WindowCallPlace};
 pub use typer::{

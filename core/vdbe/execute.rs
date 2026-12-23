@@ -8963,6 +8963,9 @@ pub(super) fn op_agg_step(
             _ => {}
         }
     }
+    if let AccumulatorFunc::DialectWindow(call) = &data.func {
+        return op_window_step_dialect(state, data, call, connection);
+    }
     op_agg_step_slow(state, data)
 }
 
@@ -8998,6 +9001,112 @@ fn op_agg_step_dialect(
     *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::Dialect(group));
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// AggStep for a dialect window function: adds one row.
+#[inline(never)]
+fn op_window_step_dialect(
+    state: &mut ProgramState,
+    data: &AggStepData,
+    call: &crate::dialect::DialectWindowCall,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    let mut window = take_dialect_window_state(state, data.acc_reg, call, connection)?;
+    window.add_row(
+        &state.registers[data.col..data.col + call.peer_keys.len()],
+        &call.peer_keys,
+    )?;
+    *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::DialectWindow(window));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// WindowValue: the value for the current row, or the argument that the function needs first.
+pub(super) fn op_window_value_dialect(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(WindowValue { data }, insn);
+    // The first row of a partition has no state yet, so this can make one.
+    let mut window = take_dialect_window_state(state, data.acc_reg, &data.call, connection)?;
+    let int = |reg: usize| {
+        state.registers[reg]
+            .get_value()
+            .as_int()
+            .expect("a row position is an integer")
+    };
+    let position = int(data.rowid_reg) - 1;
+    let frame = data
+        .frame
+        .as_ref()
+        .map(|frame| crate::dialect::WindowFrame {
+            rows: int(frame.bounds_reg)..int(frame.bounds_reg + 1),
+            exclude: frame.exclude.clone(),
+        });
+    let times = state.times_of_statement(connection);
+    let context = crate::dialect::CallContext {
+        site: &data.call.site,
+        connection,
+        times,
+    };
+    let answer = window.next_answer(
+        &context,
+        position,
+        frame,
+        &state.registers[data.argument_reg + 2],
+    )?;
+    *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::DialectWindow(window));
+    match answer {
+        crate::dialect::WindowAnswer::Value(value) => {
+            value.check_length_limit()?;
+            state.registers.set_value(data.dest_reg, value);
+            state.pc = data.target_pc.as_offset_int();
+        }
+        crate::dialect::WindowAnswer::NeedsArgument(wanted) => {
+            state
+                .registers
+                .set_int(data.argument_reg, wanted.index as i64);
+            state
+                .registers
+                .set_int(data.argument_reg + 1, wanted.row + 1);
+            state.pc += 1;
+        }
+    }
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Takes the state out of its register, so that we can read other registers while we change it.
+/// The caller puts it back. Makes a new state when the register is NULL, at the start of a
+/// partition.
+fn take_dialect_window_state(
+    state: &mut ProgramState,
+    acc_reg: usize,
+    call: &crate::dialect::DialectWindowCall,
+    connection: &Arc<Connection>,
+) -> Result<Box<crate::dialect::DialectWindowState>> {
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(acc_reg),
+        Register::Value(Value::Null),
+    );
+    match accumulator {
+        Register::Aggregate(AggContext::DialectWindow(window)) => Ok(window),
+        Register::Value(Value::Null) => {
+            let times = state.times_of_statement(connection);
+            let context = crate::dialect::CallContext {
+                site: &call.site,
+                connection,
+                times,
+            };
+            Ok(Box::new(crate::dialect::DialectWindowState::start(
+                call.func.as_ref(),
+                &context,
+            )?))
+        }
+        other => unreachable!("{other:?} is not the state of a dialect window function"),
+    }
 }
 
 /// The fast path of AggStep for MIN (`is_max` false) and MAX (`is_max`
@@ -9316,7 +9425,10 @@ pub(super) fn op_agg_final(
     match &mut *accumulator {
         Register::Aggregate(agg) => {
             let value = match agg {
-                AggContext::External(_) | AggContext::Native(_) | AggContext::Dialect(_) => {
+                AggContext::External(_)
+                | AggContext::Native(_)
+                | AggContext::Dialect(_)
+                | AggContext::DialectWindow(_) => {
                     unreachable!("external aggregates are finalized above")
                 }
                 AggContext::Builtin(payload) => match func {

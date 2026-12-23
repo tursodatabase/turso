@@ -1,5 +1,6 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
+use crate::dialect::WindowRowsRead;
 use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
@@ -2224,14 +2225,48 @@ fn bind_typed_window(
     let crate::dialect::CallKind::Window { aggregate } = chosen.kind else {
         unreachable!("bind_typed_call binds only a window call here");
     };
-    if !aggregate {
-        return Err(LimboError::NotSupported(
-            "a window function is not supported".to_string(),
-        ));
-    }
-    check_typed_frame_has_no_offset(&window.frame)?;
-    // The aggregate needs the frame that the user wrote.
-    let window = typed_window_of_aggregate(window);
+    // A window function's code tells us which rows it reads, so get it now. An aggregate gets its
+    // code further down, when the call is finished.
+    let window_func = if aggregate {
+        None
+    } else {
+        crate::turso_assert!(
+            filter_over.filter_clause.is_none(),
+            "the typer refuses a FILTER of a window function"
+        );
+        Some(resolver.catalog.typer().window_func(function)?)
+    };
+    let window = match window_func.as_ref().map(|func| func.rows_read()) {
+        Some(WindowRowsRead::Partition {
+            needs_valid_frame_offsets,
+        }) => {
+            if needs_valid_frame_offsets {
+                check_typed_frame_has_no_offset(&window.frame)?;
+            }
+            // The function ignores the frame, so we can pick one. Pick the whole partition: then
+            // core adds all rows before it asks for the first value. ntile(2) needs that, because
+            // it must know how many rows there are.
+            crate::translate::plan::Window {
+                frame: crate::translate::plan::Frame {
+                    mode: ast::FrameMode::Rows,
+                    start: ast::FrameBound::UnboundedPreceding,
+                    end: ast::FrameBound::UnboundedFollowing,
+                    exclude: None,
+                },
+                ..window
+            }
+        }
+        // An aggregate, or a function that reads the frame. Both need the frame that the user
+        // wrote.
+        None => {
+            check_typed_frame_has_no_offset(&window.frame)?;
+            typed_window_of_aggregate(window)
+        }
+        Some(WindowRowsRead::Frame) => {
+            check_typed_frame_has_no_offset(&window.frame)?;
+            window
+        }
+    };
     // Calls with the same PARTITION BY, ORDER BY and frame share one window, as in `sum(a) OVER
     // w, count(*) OVER w`. PostgreSQL does the same.
     let window = {
@@ -2293,14 +2328,23 @@ fn bind_typed_window(
         result: typed.value_type(typer.boolean_type()),
         input_collation: *input_collation,
     };
-    let func = crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
-        crate::dialect::DialectAggregate {
-            site,
-            func: typer.agg_func(crate::dialect::AggregateRequest::Function(function))?,
-            // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
-            direct_count: 0,
-        },
-    )));
+    let func = match window_func {
+        None => crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
+            crate::dialect::DialectAggregate {
+                site,
+                func: typer.agg_func(crate::dialect::AggregateRequest::Function(function))?,
+                // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
+                direct_count: 0,
+            },
+        ))),
+        Some(func) => crate::function::AccumulatorFunc::DialectWindow(Arc::new(
+            crate::dialect::DialectWindowCall {
+                site,
+                func,
+                peer_keys: Vec::new(),
+            },
+        )),
+    };
     // The same call twice in one window runs only once, as in PostgreSQL. Volatile calls run each
     // time.
     let is_listed = !expr_is_volatile(expr, resolver)? && {

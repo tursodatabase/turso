@@ -1,9 +1,10 @@
 //! One call of a port: PostgreSQL's `FunctionCallInfo`.
 
 use std::any::Any;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 
-use turso_core::{Register, Result, Value};
+use turso_core::dialect::{WindowArgument, WindowRows};
+use turso_core::{LimboError, Register, Result, Value};
 use turso_pg_catalog::{Oid, PgProc};
 
 use crate::functions::datum;
@@ -67,6 +68,127 @@ pub(crate) struct ResultColumn {
 /// transition function has made it.
 pub(crate) type Internal = Option<Box<dyn Any + Send>>;
 
+/// What a window function can see. PostgreSQL calls this the `WindowObject`, and the methods here
+/// have the names of its `WinGet` functions.
+///
+/// There is no `WinSetMarkPosition`. PostgreSQL uses it to free old rows, and we keep all rows.
+///
+/// In PostgreSQL a function sees both the partition and the frame. Here it sees only one of them
+/// ([crate::functions::window_function_reads_frame]). Asking for the other one panics.
+///
+/// In C, `WinGetFuncArg..` computes the argument. Here core must do it. So when we do not have the
+/// argument yet, we write it in `wanted` and return an error. The function stops there, core
+/// computes the argument, and the function runs again from its start.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowObject<'a> {
+    rows: &'a WindowRows<'a>,
+    local_memory: &'a RefCell<Internal>,
+    wanted: &'a Cell<Option<WindowArgument>>,
+}
+
+/// Where to count from: the current row, the first row or the last row. In C:
+/// `WINDOW_SEEK_CURRENT`, `WINDOW_SEEK_HEAD` and `WINDOW_SEEK_TAIL`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowSeek {
+    Current,
+    Head,
+    Tail,
+}
+
+impl<'a> WindowObject<'a> {
+    /// `local_memory` is None until the function has run once in this partition.
+    pub(crate) fn new(
+        rows: &'a WindowRows<'a>,
+        local_memory: &'a RefCell<Internal>,
+        wanted: &'a Cell<Option<WindowArgument>>,
+    ) -> Self {
+        Self {
+            rows,
+            local_memory,
+            wanted,
+        }
+    }
+
+    /// `WinGetPartitionLocalMemory`: what the function remembers from row to row. Starts as
+    /// `T::default()`, as C starts with zeroed memory.
+    pub(super) fn partition_local_memory<T: Any + Send + Default>(&self) -> RefMut<'a, T> {
+        RefMut::map(self.local_memory.borrow_mut(), |memory| {
+            memory
+                .get_or_insert_with(|| Box::new(T::default()))
+                .downcast_mut::<T>()
+                .expect("the memory has the type of its window function")
+        })
+    }
+
+    /// `WinGetCurrentPosition`: where the current row is in its partition, from 0.
+    pub(super) fn current_position(&self) -> i64 {
+        self.rows.current_position()
+    }
+
+    /// `WinGetPartitionRowCount`: how many rows the partition has.
+    pub(super) fn partition_row_count(&self) -> i64 {
+        self.rows.row_count()
+    }
+
+    /// `WinRowsArePeers`: do these two rows tie in ORDER BY?
+    pub(super) fn rows_are_peers(&self, pos1: i64, pos2: i64) -> bool {
+        self.rows.rows_are_peers(pos1, pos2)
+    }
+
+    /// `WinGetFuncArgCurrent`: argument `argno` of the current row.
+    pub(super) fn func_arg_current(&self, argno: usize) -> Result<&'a Value> {
+        self.func_arg(argno, self.current_position())
+    }
+
+    /// `WinGetFuncArgInPartition`: argument `argno` of the row that is `relpos` rows after
+    /// `seektype`. None when there is no such row, as for `lag(x)` on the first row.
+    pub(super) fn func_arg_in_partition(
+        &self,
+        argno: usize,
+        relpos: i32,
+        seektype: WindowSeek,
+    ) -> Result<Option<&'a Value>> {
+        let relpos = i64::from(relpos);
+        let row_count = self.partition_row_count();
+        let abs_pos = match seektype {
+            WindowSeek::Current => self.current_position() + relpos,
+            WindowSeek::Head => relpos,
+            WindowSeek::Tail => row_count - 1 + relpos,
+        };
+        (0..row_count)
+            .contains(&abs_pos)
+            .then(|| self.func_arg(argno, abs_pos))
+            .transpose()
+    }
+
+    /// `WinGetFuncArgInFrame`: argument `argno` of the frame row that is `relpos` rows after
+    /// `seektype`. None when there is no such row. Core skips the rows that EXCLUDE drops.
+    pub(super) fn func_arg_in_frame(
+        &self,
+        argno: usize,
+        relpos: i32,
+        seektype: WindowSeek,
+    ) -> Result<Option<&'a Value>> {
+        let relpos = i64::from(relpos);
+        let row = match seektype {
+            WindowSeek::Current => {
+                panic!("WINDOW_SEEK_CURRENT is not supported for WinGetFuncArgInFrame")
+            }
+            WindowSeek::Head => self.rows.frame_row(relpos),
+            WindowSeek::Tail => self.rows.frame_row_from_end(-relpos),
+        };
+        row.map(|row| self.func_arg(argno, row)).transpose()
+    }
+
+    fn func_arg(&self, index: usize, row: i64) -> Result<&'a Value> {
+        let argument = WindowArgument { index, row };
+        self.rows.argument(argument).ok_or_else(|| {
+            self.wanted.set(Some(argument));
+            LimboError::InternalError("a window function waits for its argument".to_string())
+        })
+    }
+}
+
 /// The arguments of one call and what the call can see around it.
 ///
 /// The accessors have the names of PostgreSQL's `PG_GETARG_` macros, and the
@@ -86,6 +208,7 @@ pub(crate) struct Call<'a> {
     args: Args<'a>,
     internal: Option<&'a RefCell<Internal>>,
     expected_desc: Option<&'a [ResultColumn]>,
+    window: Option<WindowObject<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +226,7 @@ impl<'a> Call<'a> {
             args: Args::Values(args),
             internal: None,
             expected_desc: None,
+            window: None,
         }
     }
 
@@ -118,6 +242,7 @@ impl<'a> Call<'a> {
             args: Args::Registers(args),
             internal: None,
             expected_desc: None,
+            window: None,
         }
     }
 
@@ -128,6 +253,18 @@ impl<'a> Call<'a> {
     pub(crate) fn in_aggregate(mut self, state: &'a RefCell<Internal>) -> Self {
         self.internal = Some(state);
         self
+    }
+
+    /// Makes this a window function call. The function gets its arguments from `window`, so the
+    /// call itself has none.
+    pub(crate) fn in_window(mut self, window: WindowObject<'a>) -> Self {
+        self.window = Some(window);
+        self
+    }
+
+    /// `PG_WINDOW_OBJECT`. Panics when this is not a window function call.
+    pub(super) fn window_object(&self) -> WindowObject<'a> {
+        self.window.expect("a window calls a window function")
     }
 
     /// Makes the call a call in FROM that expects rows with the columns

@@ -4,7 +4,7 @@
 //! Each function runs the port of the C function that its pg_proc row names. Example: `lower(x)`
 //! runs the port of `lower`. One executor runs every aggregate, as nodeAgg.c does.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 
 use crate::functions::arrayfuncs::{
@@ -26,12 +26,14 @@ use crate::functions::rowtypes::{heap_form_tuple, HeapTupleHeader};
 use crate::functions::session::{Attribute, CatalogLookup, Session, SessionState};
 use crate::functions::{
     datum, Call, Internal, PgFunction, PgRowFunction, PgSetFunction, PortFn, ResultColumn, Site,
+    WindowObject, INVALID_OID,
 };
 use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, TableFuncRows,
+    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, IoCoercion, NodeOp, TableFuncRows,
+    WindowAnswer, WindowRows, WindowRowsRead, WindowState,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -199,9 +201,11 @@ pub(crate) fn code_of(catalog: &PgCatalog, function: Oid) -> Result<Code> {
     };
     match row.prokind {
         'a' => aggregate_code_of(row),
-        // FIXME(pg-window): a window function needs the executor's window object. Core has
-        // none for dialect functions.
-        'w' => Err(not_supported_function(row)),
+        // A window function gets its rows from core. See [window_func].
+        'w' => match crate::functions::port(function) {
+            Some(port @ PortFn::Scalar(_)) => Ok(Code::Port(row, port)),
+            _ => Err(not_supported_function(row)),
+        },
         _ => {
             let returns_record = row.prorettype == crate::functions::lsyscache::RECORDOID;
             // Core runs a set-returning function in FROM, and name binding refuses it elsewhere.
@@ -637,6 +641,94 @@ pub(crate) fn aggregate_code(
                 "a typed node names the aggregate {}, which is not one",
                 function.0
             )
+        }
+    }
+}
+
+/// Finds the code of a window function. Core asks for it through
+/// [turso_core::dialect::DialectTyper::window_func].
+pub(crate) fn window_func(
+    typer: &PgTyper,
+    function: ast::FunctionId,
+) -> Result<Arc<dyn DialectWindowFunc>> {
+    typer.typer().require_implementation(function.0)?;
+    let row = PgProc::by_oid(function.0)
+        .expect("a window function that has an implementation has a pg_proc row");
+    let port = crate::functions::implementation(function.0)
+        .expect("a window function that has an implementation has a port");
+    Ok(Arc::new(PgWindowCode { row, port }))
+}
+
+/// The code of a window function, such as `rank()`.
+struct PgWindowCode {
+    row: &'static PgProc,
+    port: PgFunction,
+}
+
+impl std::fmt::Debug for PgWindowCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWindowCode")
+            .field("function", &self.row.proname)
+            .finish()
+    }
+}
+
+impl DialectWindowFunc for PgWindowCode {
+    fn rows_read(&self) -> WindowRowsRead {
+        if crate::functions::window_function_reads_frame(self.row.prosrc) {
+            return WindowRowsRead::Frame;
+        }
+        WindowRowsRead::Partition {
+            // Some functions have a support function in pg_proc (`prosupport`), such as rank().
+            // For window functions it tells the planner that they ignore the frame, so PostgreSQL
+            // throws the frame away and never checks its offset (`optimize_window_clauses`).
+            // lag() has none, so there a bad offset is an error.
+            needs_valid_frame_offsets: self.row.prosupport == INVALID_OID,
+        }
+    }
+
+    fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>> {
+        Ok(Box::new(PgWindowState {
+            row: self.row,
+            port: self.port,
+            site: site_of(context.site),
+            local_memory: Mutex::new(None),
+        }))
+    }
+}
+
+/// What a window function remembers in one partition. PostgreSQL calls this
+/// WindowObjectData.
+struct PgWindowState {
+    row: &'static PgProc,
+    port: PgFunction,
+    site: Site,
+    /// What the function remembers from row to row (WinGetPartitionLocalMemory). Only one thread
+    /// uses it. The Mutex is here because core wants `Sync`.
+    local_memory: Mutex<Internal>,
+}
+
+impl std::fmt::Debug for PgWindowState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWindowState")
+            .field("function", &self.row.proname)
+            .finish()
+    }
+}
+
+impl WindowState for PgWindowState {
+    /// Port of `eval_windowfunction` (nodeWindowAgg.c). Runs the function for NULL arguments too,
+    /// even a strict one: ntile(NULL) must see its NULL.
+    fn value(&mut self, context: &CallContext<'_>, rows: &WindowRows<'_>) -> Result<WindowAnswer> {
+        let session = ConnectionSession::of_call(context)?;
+        let local_memory = RefCell::new(self.local_memory.get_mut().unwrap().take());
+        let wanted = Cell::new(None);
+        let window = WindowObject::new(rows, &local_memory, &wanted);
+        let result = (self.port)(&Call::new(&self.site, &session, &[]).in_window(window));
+        *self.local_memory.get_mut().unwrap() = local_memory.into_inner();
+        match wanted.get() {
+            Some(argument) => Ok(WindowAnswer::NeedsArgument(argument)),
+            None => result.map(WindowAnswer::Value),
         }
     }
 }

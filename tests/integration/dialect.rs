@@ -1845,6 +1845,15 @@ mod typing {
     const RANK: FunctionId = FunctionId(3101);
     /// `series(n)` returns the rows 1 to n in one int column.
     const SERIES: FunctionId = FunctionId(9140);
+    /// A window function: its argument plus the number of rows in the partition.
+    const ADD_ROW_COUNT: FunctionId = FunctionId(9132);
+    /// A window function with no code.
+    const NOCODE_WINDOW: FunctionId = FunctionId(9133);
+    /// A window function: its argument from the row before.
+    const PREVIOUS: FunctionId = FunctionId(9134);
+    /// A window function that reads its frame: argument 1 from the row that argument 2 says. If
+    /// there is no such row, minus the number of rows in the frame.
+    const FRAME_VALUE: FunctionId = FunctionId(9135);
     const INT_FAMILY: OperatorFamily = OperatorFamily(1976);
     const TEXT_LT: (OperatorId, FunctionId) = (OperatorId(664), FunctionId(740));
     const TEXT_CMP: FunctionId = FunctionId(360);
@@ -2778,6 +2787,132 @@ mod typing {
         }
     }
 
+    #[derive(Debug)]
+    struct MockWindow {
+        function: FunctionId,
+        calls: Calls,
+    }
+
+    impl MockWindow {
+        fn name(&self) -> &'static str {
+            match self.function {
+                RANK => "rank",
+                ADD_ROW_COUNT => "add_row_count",
+                PREVIOUS => "previous",
+                FRAME_VALUE => "frame_value",
+                other => unreachable!("{other:?} is not an implemented window function"),
+            }
+        }
+
+        fn check_site(&self, site: &CallSite) {
+            assert_eq!(site.function, Some(self.function));
+            let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
+            let args: &[TypeId] = match self.function {
+                RANK => &[],
+                ADD_ROW_COUNT | PREVIOUS => &[INT],
+                FRAME_VALUE => &[INT, INT],
+                other => unreachable!("{other:?} is not an implemented window function"),
+            };
+            assert_eq!(site_types, args, "{}", self.name());
+            assert_eq!(site.result.ty.id, INT, "{}", self.name());
+        }
+    }
+
+    impl DialectWindowFunc for MockWindow {
+        fn rows_read(&self) -> WindowRowsRead {
+            match self.function {
+                FRAME_VALUE => WindowRowsRead::Frame,
+                _ => WindowRowsRead::Partition {
+                    needs_valid_frame_offsets: true,
+                },
+            }
+        }
+
+        fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>> {
+            self.check_site(context.site);
+            count_call(&self.calls, &format!("{}.start", self.name()));
+            Ok(Box::new(MockWindowState {
+                window: MockWindow {
+                    function: self.function,
+                    calls: self.calls.clone(),
+                },
+                values: 0,
+                rank: 0,
+            }))
+        }
+    }
+
+    /// How many rows the frame has.
+    fn frame_size(rows: &WindowRows<'_>) -> i64 {
+        (0..).find(|n| rows.frame_row(*n).is_none()).unwrap()
+    }
+
+    /// What a window function remembers: how many values it gave, and the last rank.
+    #[derive(Debug)]
+    struct MockWindowState {
+        window: MockWindow,
+        values: i64,
+        rank: i64,
+    }
+
+    impl WindowState for MockWindowState {
+        fn value(
+            &mut self,
+            context: &CallContext<'_>,
+            rows: &WindowRows<'_>,
+        ) -> Result<WindowAnswer> {
+            let window = &self.window;
+            window.check_site(context.site);
+            let position = rows.current_position();
+            // Asks core for an argument when it is not here yet.
+            macro_rules! argument {
+                ($index:expr, $row:expr) => {{
+                    let wanted = WindowArgument {
+                        index: $index,
+                        row: $row,
+                    };
+                    match rows.argument(wanted) {
+                        Some(value) => value,
+                        None => return Ok(WindowAnswer::NeedsArgument(wanted)),
+                    }
+                }};
+            }
+            let value = match window.function {
+                FRAME_VALUE => match argument!(1, position) {
+                    Value::Null => Value::Null,
+                    n => match rows.frame_row(int(n)) {
+                        Some(row) => argument!(0, row).clone(),
+                        None => integer(-frame_size(rows)),
+                    },
+                },
+                RANK => {
+                    if position == 0 || !rows.rows_are_peers(position - 1, position) {
+                        self.rank = position + 1;
+                    }
+                    integer(self.rank)
+                }
+                ADD_ROW_COUNT => match argument!(0, position) {
+                    Value::Null => Value::Null,
+                    argument => {
+                        assert_stored(argument, INT);
+                        integer(int(argument) + rows.row_count())
+                    }
+                },
+                PREVIOUS if position == 0 => Value::Null,
+                PREVIOUS => argument!(0, position - 1).clone(),
+                other => unreachable!("{other:?}"),
+            };
+            count_call(&window.calls, &format!("{}.value", window.name()));
+            if window.function != FRAME_VALUE {
+                // Core must ask for each row once, in order.
+                assert_eq!(position, self.values);
+                assert!(position < rows.row_count());
+            }
+            self.values += 1;
+            Ok(WindowAnswer::Value(value))
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct TypingDialect {
         typer: MockTyper,
@@ -3264,6 +3399,19 @@ mod typing {
                         type_name(column.ty.id)
                     )))
                 }
+            }
+        }
+
+        fn window_func(&self, function: FunctionId) -> Result<Arc<dyn DialectWindowFunc>> {
+            match function {
+                RANK | ADD_ROW_COUNT | PREVIOUS | FRAME_VALUE => Ok(Arc::new(MockWindow {
+                    function,
+                    calls: self.calls.clone(),
+                })),
+                other => Err(LimboError::NotSupported(format!(
+                    "the test dialect has no implementation for window function {}",
+                    other.0
+                ))),
             }
         }
 
@@ -4161,6 +4309,31 @@ mod typing {
                 ("series", [INT | UNKNOWN]) => {
                     settle_argument(self, call, INT);
                     return Ok(chosen(SERIES, CallKind::SetReturning, INT));
+                }
+                ("add_row_count", [INT | UNKNOWN]) => {
+                    settle_argument(self, call, INT);
+                    return Ok(chosen(
+                        ADD_ROW_COUNT,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ));
+                }
+                ("nocode_window", []) => {
+                    return Ok(chosen(
+                        NOCODE_WINDOW,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ))
+                }
+                ("previous", [INT]) => {
+                    return Ok(chosen(PREVIOUS, CallKind::Window { aggregate: false }, INT))
+                }
+                ("frame_value", [INT, INT]) => {
+                    return Ok(chosen(
+                        FRAME_VALUE,
+                        CallKind::Window { aggregate: false },
+                        INT,
+                    ))
                 }
                 _ => {}
             }

@@ -1,6 +1,7 @@
 use crate::alloc::TursoSliceExt;
 use crate::ast::Name;
 use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
+use crate::dialect::{DialectWindowCall, WindowRowsRead};
 use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::Ident;
@@ -26,7 +27,7 @@ use crate::types::KeyInfo;
 use crate::util::exprs_are_equivalent;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
-    to_u32, AggStepData, {IdxInsertFlags, InsertFlags, Insn},
+    to_u32, AggStepData, WindowValueData, WindowValueFrame, {IdxInsertFlags, InsertFlags, Insn},
 };
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::{turso_assert, turso_assert_eq};
@@ -1419,7 +1420,7 @@ impl EmitWindow {
                             | WindowFunc::Lag
                             | WindowFunc::Lead
                     ),
-                )
+                ) || dialect_window_reads_arguments(f)
             });
         let cursor_csr_app = if needs_csr_app {
             Some(program.alloc_cursor_id(CursorType::BTreeTable(buffer_table.clone())))
@@ -1436,7 +1437,7 @@ impl EmitWindow {
                 matches!(
                     &f.func,
                     AccumulatorFunc::Window(WindowFunc::FirstValue | WindowFunc::NthValue),
-                )
+                ) || dialect_window_reads_frame(f)
             }))
         .then(|| program.alloc_registers(2));
         let (frame_start_rowid, frame_end_rowid) = if window.frame.exclude.is_some() {
@@ -1774,6 +1775,7 @@ impl EmitWindow {
             &src_column_count,
             &buffer_table_name,
         );
+        emit_dialect_window_peers(program, t_ctx, plan)?;
         // Empty-frame check (window.c:2950-2961): for non-RANGE
         // frames bounded on both sides by the same kind — `N PRECEDING
         // AND M PRECEDING` or `N FOLLOWING AND M FOLLOWING` — the frame
@@ -1901,6 +1903,7 @@ impl EmitWindow {
             &src_column_count,
             &buffer_table_name,
         );
+        emit_dialect_window_peers(program, t_ctx, plan)?;
 
         // Under RANGE / GROUPS, a row with the same ORDER BY values as the
         // previous one (its peer) is only buffered for now: adding rows to
@@ -2356,6 +2359,52 @@ fn emit_insert_row_into_buffer(
     });
 }
 
+/// Tells the dialect window functions about the row that we just saved, so that they know which
+/// rows tie in ORDER BY.
+fn emit_dialect_window_peers(
+    program: &mut ProgramBuilder,
+    t_ctx: &TranslateCtx,
+    plan: &SelectPlan,
+) -> Result<()> {
+    let registers = t_ctx
+        .meta_window
+        .as_ref()
+        .expect("missing window metadata")
+        .registers;
+    let window = plan.window.as_ref().expect("missing window");
+    // A function that reads its frame needs the ties only to drop them from the frame.
+    let excludes_ties = matches!(
+        window.frame.exclude,
+        Some(crate::ast::FrameExclude::Group | crate::ast::FrameExclude::Ties)
+    );
+    for (i, func) in window.functions.iter().enumerate() {
+        let AccumulatorFunc::DialectWindow(call) = &func.func else {
+            continue;
+        };
+        if call.func.rows_read() == WindowRowsRead::Frame && !excludes_ties {
+            continue;
+        }
+        program.emit_insn(Insn::AggStep {
+            data: Box::new(AggStepData {
+                acc_reg: registers.acc_start + i,
+                col: registers.new_order_by_columns_start.unwrap_or(0),
+                delimiter: 0,
+                func: AccumulatorFunc::DialectWindow(Arc::new(DialectWindowCall {
+                    peer_keys: build_order_by_key_info(
+                        window,
+                        &plan.table_references,
+                        &t_ctx.resolver,
+                    )?,
+                    ..(**call).clone()
+                })),
+                collation: CollationSeq::BINARY,
+                minmax_keeps_best_reg: None,
+            }),
+        });
+    }
+    Ok(())
+}
+
 /// The three operations that move the frame forward, one step at a time.
 /// Each reads the row a cursor points at, updates every window function
 /// with it, then moves that cursor on. Mirror SQLite's `WINDOW_AGGSTEP`,
@@ -2432,8 +2481,20 @@ fn window_cache_frame(window: &Window) -> bool {
                         | WindowFunc::Lag
                         | WindowFunc::Lead
                 ),
-            )
+            ) || dialect_window_reads_arguments(f)
         })
+}
+
+/// Does this dialect window function have arguments? It can ask for one of any row it sees.
+fn dialect_window_reads_arguments(func: &WindowFunction) -> bool {
+    matches!(&func.func, AccumulatorFunc::DialectWindow(call) if !call.site.arguments.is_empty())
+}
+
+fn dialect_window_reads_frame(func: &WindowFunction) -> bool {
+    matches!(
+        &func.func,
+        AccumulatorFunc::DialectWindow(call) if call.func.rows_read() == WindowRowsRead::Frame
+    )
 }
 
 /// Whether a frame offset is a literal provably greater than zero. Used
@@ -2482,7 +2543,10 @@ fn emit_window_agg_final(
             &func.func,
             AccumulatorFunc::Window(WindowFunc::Lag | WindowFunc::Lead)
         );
-        if always_lookup || (positional && !finalize) {
+        if always_lookup
+            || (positional && !finalize)
+            || matches!(func.func, AccumulatorFunc::DialectWindow(_))
+        {
             continue;
         }
         let acc_reg = registers.acc_start + i;
@@ -2549,6 +2613,14 @@ fn emit_window_full_scan(
 ) -> Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let window = plan.window.as_ref().expect("missing window");
+    if window
+        .functions
+        .iter()
+        .all(|func| matches!(func.func, AccumulatorFunc::DialectWindow(_)))
+    {
+        // These find their rows by position.
+        return Ok(());
+    }
     let registers = meta.registers;
     let cursors = meta.cursors;
     let minmax = meta.minmax.clone();
@@ -2587,10 +2659,14 @@ fn emit_window_full_scan(
         emit_order_by_keys(program, window, cursors.csr_current, current_peer);
     }
 
-    program.emit_insn(Insn::Null {
-        dest: registers.acc_start,
-        dest_end: Some(registers.acc_start + window.functions.len() - 1),
-    });
+    for (i, func) in window.functions.iter().enumerate() {
+        if !matches!(func.func, AccumulatorFunc::DialectWindow(_)) {
+            program.emit_insn(Insn::Null {
+                dest: registers.acc_start + i,
+                dest_end: None,
+            });
+        }
+    }
 
     let label_break = program.allocate_label();
     let label_loop = program.allocate_label();
@@ -3352,7 +3428,10 @@ fn emit_function_step(
             &func.func,
             AccumulatorFunc::Window(WindowFunc::Lag | WindowFunc::Lead)
         );
-        if always_lookup || (positional && window.frame.exclude.is_none()) {
+        if always_lookup
+            || (positional && window.frame.exclude.is_none())
+            || matches!(func.func, AccumulatorFunc::DialectWindow(_))
+        {
             continue;
         }
         let acc_reg = acc_start + i;
@@ -3463,13 +3542,18 @@ fn emit_function_step(
                     }),
                 });
             }
+            AccumulatorFunc::DialectWindow(_) => {
+                unreachable!("a window function of the dialect finds its rows by position")
+            }
         }
-    }
 
-    // Restore expr-cache state so the per-function arg overrides don't
-    // leak into later emit calls (e.g. emit_return_one_row's outer-query
-    // result emission, which expects its own result_columns_start mapping).
-    t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
+        // Restore expr-cache state so the per-function arg overrides don't
+        // leak into later emit calls (e.g. emit_return_one_row's outer-query
+        // result emission, which expects its own result_columns_start mapping).
+        // Also not into the next function: this function's FILTER can skip the
+        // code that fills these registers.
+        t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
+    }
     t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
 
     Ok(())
@@ -3550,6 +3634,10 @@ fn emit_function_inverse(
     let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
 
     for (i, func) in window.functions.iter().enumerate() {
+        if matches!(func.func, AccumulatorFunc::DialectWindow(_)) {
+            // It finds its rows by position, so it has nothing to subtract.
+            continue;
+        }
         let acc_reg = acc_start + i;
         let args = window_call_arguments(func.current_expr());
 
@@ -3992,6 +4080,7 @@ fn emit_return_one_row(
         emit_first_value_nth_value_lookup(program, t_ctx, plan)?;
         emit_lag_lead_lookup(program, t_ctx, plan)?;
     }
+    emit_dialect_window_values(program, t_ctx, plan)?;
 
     // The select-result / sorter-insert code is a shared subroutine —
     // RETURN_ROW is emitted at several sites (streaming step + flush
@@ -4005,6 +4094,152 @@ fn emit_return_one_row(
     });
 
     Ok(())
+}
+
+/// Computes each dialect window function for the current row. The function tells which argument of
+/// which row it needs, we compute that one, and ask the function again:
+///
+/// ```text
+///   ask: WindowValue             -- has the value: goto done
+///        SeekRowid csr_app       -- the row that the function wants
+///        if it wants argument 0: compute it, goto ask
+///        if it wants argument 1: compute it, goto ask
+///   done:
+/// ```
+fn emit_dialect_window_values(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
+) -> Result<()> {
+    let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
+    let (registers, cursors) = (meta.registers, meta.cursors);
+    let window = plan.window.as_ref().expect("missing window");
+    let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
+    let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
+    for (i, func) in window.functions.iter().enumerate() {
+        let AccumulatorFunc::DialectWindow(call) = &func.func else {
+            continue;
+        };
+        let rowid_reg = program.alloc_register();
+        program.emit_insn(Insn::RowId {
+            cursor_id: cursors.csr_current,
+            dest: rowid_reg,
+        });
+        let frame = dialect_window_reads_frame(func)
+            .then(|| emit_dialect_window_frame(program, window, &registers));
+        // Which argument, the rowid of its row, and its value.
+        let argument_reg = program.alloc_registers(3);
+        let label_ask = program.allocate_label();
+        let label_done = program.allocate_label();
+        program.preassign_label_to_next_insn(label_ask);
+        program.emit_insn(Insn::WindowValue {
+            data: Box::new(WindowValueData {
+                call: call.clone(),
+                acc_reg: registers.acc_start + i,
+                dest_reg: registers.acc_result_start + i,
+                rowid_reg,
+                frame,
+                argument_reg,
+                target_pc: label_done,
+            }),
+        });
+        let args = window_call_arguments(func.current_expr());
+        if !args.is_empty() {
+            let csr_app = cursors
+                .csr_app
+                .expect("csr_app must exist when a dialect window function has arguments");
+            let label_missing_row = program.allocate_label();
+            program.emit_insn(Insn::SeekRowid {
+                cursor_id: csr_app,
+                src_reg: argument_reg + 1,
+                target_pc: label_missing_row,
+            });
+            for (index, arg) in args.iter().enumerate() {
+                let label_next = program.allocate_label();
+                let index_reg = program.alloc_register();
+                program.emit_insn(Insn::Integer {
+                    value: index as i64,
+                    dest: index_reg,
+                });
+                program.emit_insn(Insn::Ne {
+                    lhs: argument_reg,
+                    rhs: index_reg,
+                    target_pc: label_next,
+                    flags: crate::vdbe::insn::CmpInsFlags::default(),
+                    collation: CollationSeq::for_internal_values(),
+                });
+                // A constant is computed once, before the first row. So it needs a register that
+                // no other argument writes to.
+                let value_reg = program.alloc_register();
+                emit_window_arg_from_cursor(program, t_ctx, plan, csr_app, arg, value_reg)?;
+                // The next argument must not use registers that are filled only on this path.
+                t_ctx.resolver.expr_to_reg_cache.truncate(cache_len);
+                program.emit_insn(Insn::Copy {
+                    src_reg: value_reg,
+                    dst_reg: argument_reg + 2,
+                    extra_amount: 0,
+                });
+                program.emit_insn(Insn::Goto {
+                    target_pc: label_ask,
+                });
+                program.preassign_label_to_next_insn(label_next);
+            }
+            program.preassign_label_to_next_insn(label_missing_row);
+            program.emit_insn(Insn::Halt {
+                constraint_info: None,
+                err_code: crate::error::SQLITE_ERROR,
+                description: CompactString::const_new(
+                    "a window function asked for a row that does not exist",
+                ),
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
+                description_reg: None,
+            });
+        }
+        program.preassign_label_to_next_insn(label_done);
+    }
+    t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
+    Ok(())
+}
+
+/// Gives the frame of the current row as positions.
+fn emit_dialect_window_frame(
+    program: &mut ProgramBuilder,
+    window: &crate::translate::plan::Window,
+    registers: &WindowRegisters,
+) -> WindowValueFrame {
+    let exclude = window
+        .frame
+        .exclude
+        .clone()
+        .unwrap_or(crate::ast::FrameExclude::NoOthers);
+    if let Some(frame_counters) = registers.frame_counters {
+        return WindowValueFrame {
+            bounds_reg: frame_counters,
+            exclude,
+        };
+    }
+    let (Some(start), Some(end)) = (registers.frame_start_rowid, registers.frame_end_rowid) else {
+        unreachable!("a frame without counters has an EXCLUDE clause");
+    };
+    let bounds_reg = program.alloc_registers(2);
+    program.emit_insn(Insn::Copy {
+        src_reg: start,
+        dst_reg: bounds_reg,
+        extra_amount: 0,
+    });
+    program.emit_insn(Insn::AddImm {
+        register: bounds_reg,
+        value: -1,
+    });
+    program.emit_insn(Insn::Copy {
+        src_reg: end,
+        dst_reg: bounds_reg + 1,
+        extra_amount: 0,
+    });
+    WindowValueFrame {
+        bounds_reg,
+        exclude,
+    }
 }
 
 /// Emit the single row-output subroutine that every RETURN_ROW site calls:

@@ -10,9 +10,9 @@ use turso_core::ast;
 use turso_core::dialect::{
     AggregateRequest, AssignTarget, BinaryExprSide, CallResolution, CallTarget, DeclaredType,
     DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc, DialectTableFunc,
-    DialectTyper, DomainConstraints, ExprClauseKind, ForeignKeyComparison, FunctionProperties,
-    HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily, ResultListUse,
-    ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind, WindowDefinition,
+    DialectTyper, DialectWindowFunc, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
+    FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
+    ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind, WindowDefinition,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -362,6 +362,10 @@ impl DialectTyper for PgTyper {
             AggregateRequest::Function(function) => crate::runtime::aggregate_code(self, function),
             AggregateRequest::ArraySubLink { column } => crate::runtime::array_sublink_code(column),
         }
+    }
+
+    fn window_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectWindowFunc>> {
+        crate::runtime::window_func(self, function)
     }
 
     fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>> {

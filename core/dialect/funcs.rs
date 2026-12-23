@@ -6,9 +6,10 @@
 
 use std::cmp::Ordering;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::sync::Arc;
 
-use crate::types::ValueRef;
+use crate::types::{KeyInfo, ValueRef};
 use crate::vdbe::Register;
 use crate::{ast, Connection, IOResult, Result, Value};
 
@@ -95,6 +96,58 @@ pub trait AggregateState: Debug + Send + Sync {
 /// An item can be IO to wait for. The engine passes it to the caller and asks for the
 /// next item when the statement resumes. A reset or drop during a wait drops the iterator.
 pub type TableFuncRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
+
+/// A window function that the dialect brings, such as PostgreSQL's `rank()`. Core collects and
+/// sorts the rows. The dialect computes the value.
+pub trait DialectWindowFunc: Debug + Send + Sync {
+    fn rows_read(&self) -> WindowRowsRead;
+
+    /// Makes an empty state. Core calls this once per partition.
+    fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn WindowState>>;
+}
+
+/// Which rows a window function looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRowsRead {
+    /// The whole partition. `lag(x)` looks at the row before, and does not care about the frame.
+    Partition {
+        /// Is a bad frame offset an error, even though the function ignores the frame? In
+        /// PostgreSQL, `ROWS -1 PRECEDING` is an error for `lag(x)` but fine for `rank()`.
+        needs_valid_frame_offsets: bool,
+    },
+    /// The rows in the frame, as for `first_value(x)`. The function does not know how many rows
+    /// the partition has.
+    Frame,
+}
+
+/// What a window function remembers between rows.
+pub trait WindowState: Debug + Send + Sync {
+    /// The value for the current row, or the argument that the function must see first. Core
+    /// goes through the rows in ORDER BY order.
+    ///
+    /// After [WindowAnswer::NeedsArgument], core computes the argument and calls this again for
+    /// the same row. So ask for all arguments before you change `self`.
+    fn value(&mut self, context: &CallContext<'_>, rows: &WindowRows<'_>) -> Result<WindowAnswer>;
+}
+
+/// What a window function says when core asks for a value.
+#[derive(Debug)]
+pub enum WindowAnswer {
+    Value(Value),
+    /// The function cannot go on without this argument. Example: `lag(x)` asks for `x` of the row
+    /// before. Core computes only the arguments that a function asks for, so
+    /// `lag(1 / x)` does not fail for a row that nobody reads.
+    NeedsArgument(WindowArgument),
+}
+
+/// One argument of one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowArgument {
+    /// Which argument, from 0.
+    pub index: usize,
+    /// Where the row is in its partition, from 0.
+    pub row: i64,
+}
 
 /// A function that returns rows, such as `generate_series(1, 3)`.
 pub trait DialectTableFunc: Debug + Send + Sync {
@@ -319,6 +372,227 @@ impl PartialEq for DialectAggregateState {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.as_ref(), other.0.as_ref())
     }
+}
+
+/// One call of a dialect window function, such as `rank() OVER w`.
+#[derive(Debug, Clone)]
+pub struct DialectWindowCall {
+    pub site: CallSite,
+    pub func: Arc<dyn DialectWindowFunc>,
+    /// How to compare the ORDER BY keys, to see which rows tie. Set only for AggStep.
+    pub(crate) peer_keys: Vec<KeyInfo>,
+}
+
+/// What one window call remembers in a partition. Lives in the call's accumulator register. The
+/// rows themselves are in the buffer table of the window.
+///
+/// FIXME(pg-window-spill): `peer_groups` has a number for each row and stays in memory. See
+/// https://github.com/tursodatabase/turso/issues/14187
+#[derive(Debug)]
+pub struct DialectWindowState {
+    state: Box<dyn WindowState>,
+    /// One number per row. Rows that tie in ORDER BY have the same number. Empty for a function
+    /// that does not care about ties.
+    peer_groups: Vec<i64>,
+    /// The ORDER BY values of the last row, to see if the next row ties with it.
+    last_keys: Vec<Value>,
+    /// The argument that the function waits for.
+    wanted: Option<WindowArgument>,
+    /// The arguments that the function asked for, for the current row.
+    arguments: Vec<(WindowArgument, Value)>,
+}
+
+impl DialectWindowState {
+    pub(crate) fn start(func: &dyn DialectWindowFunc, context: &CallContext<'_>) -> Result<Self> {
+        Ok(Self {
+            state: func.start(context)?,
+            peer_groups: Vec::new(),
+            last_keys: Vec::new(),
+            wanted: None,
+            arguments: Vec::new(),
+        })
+    }
+
+    /// Adds one row. `keys` has its ORDER BY values.
+    pub(crate) fn add_row(&mut self, keys: &[Register], peer_keys: &[KeyInfo]) -> Result<()> {
+        let keys = keys.iter().map(Register::get_value);
+        let group = match self.peer_groups.last() {
+            None => 0,
+            Some(last) => {
+                let order = crate::types::compare_immutable(
+                    self.last_keys.iter(),
+                    keys.clone(),
+                    peer_keys,
+                )?;
+                last + i64::from(order != Ordering::Equal)
+            }
+        };
+        self.peer_groups.push(group);
+        self.last_keys.clear();
+        self.last_keys.extend(keys.cloned());
+        Ok(())
+    }
+
+    /// Asks the function for the value of the row at `position`. `frame` is None for a function
+    /// that ignores its frame. `argument` has the argument that the last answer asked for.
+    pub(crate) fn next_answer(
+        &mut self,
+        context: &CallContext<'_>,
+        position: i64,
+        frame: Option<WindowFrame>,
+        argument: &Register,
+    ) -> Result<WindowAnswer> {
+        if let Some(wanted) = self.wanted.take() {
+            self.arguments.push((wanted, argument.get_value().clone()));
+        }
+        let rows = match &frame {
+            Some(frame) => frame.rows.clone(),
+            None => 0..self.peer_groups.len() as i64,
+        };
+        let answer = self.state.value(
+            context,
+            &WindowRows {
+                peer_groups: &self.peer_groups,
+                arguments: &self.arguments,
+                position,
+                frame,
+            },
+        )?;
+        match &answer {
+            WindowAnswer::Value(_) => self.arguments.clear(),
+            WindowAnswer::NeedsArgument(wanted) => {
+                assert!(
+                    wanted.index < context.site.arguments.len(),
+                    "a window function asks only for the arguments of its call"
+                );
+                assert!(
+                    wanted.row == position || rows.contains(&wanted.row),
+                    "a window function asks only for the current row and rows that it can see"
+                );
+                assert!(
+                    self.arguments.iter().all(|(known, _)| known != wanted),
+                    "a window function asks for an argument once per row"
+                );
+                self.wanted = Some(*wanted);
+            }
+        }
+        Ok(answer)
+    }
+}
+
+impl PartialEq for DialectWindowState {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// The frame of the current row: `rows` without the rows that EXCLUDE drops.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowFrame {
+    pub(crate) rows: Range<i64>,
+    pub(crate) exclude: ast::FrameExclude,
+}
+
+/// What a window function can see: a partition in ORDER BY order, and where the current row and
+/// its frame are. PostgreSQL calls this the WindowObject.
+#[derive(Debug)]
+pub struct WindowRows<'a> {
+    peer_groups: &'a [i64],
+    arguments: &'a [(WindowArgument, Value)],
+    position: i64,
+    frame: Option<WindowFrame>,
+}
+
+impl WindowRows<'_> {
+    /// Where the current row is in the partition, from 0.
+    pub fn current_position(&self) -> i64 {
+        self.position
+    }
+
+    /// How many rows the partition has. Panics for a function that reads its frame, because core
+    /// can ask it for a value before it has seen all rows.
+    pub fn row_count(&self) -> i64 {
+        assert!(self.frame.is_none(), "the window function reads its frame");
+        self.peer_groups.len() as i64
+    }
+
+    /// Do these two rows tie in ORDER BY? With no ORDER BY, all rows tie. Panics for a function
+    /// that reads its frame.
+    pub fn rows_are_peers(&self, first: i64, second: i64) -> bool {
+        assert!(self.frame.is_none(), "the window function reads its frame");
+        self.peer_groups[first as usize] == self.peer_groups[second as usize]
+    }
+
+    /// The position of frame row `n`, from 0. None when the frame has no such row. Panics for a
+    /// function that ignores its frame.
+    pub fn frame_row(&self, n: i64) -> Option<i64> {
+        nth_row(self.frame_parts().into_iter(), n, |part, n| part.start + n)
+    }
+
+    /// Like [Self::frame_row], but counts back from the last row of the frame.
+    pub fn frame_row_from_end(&self, n: i64) -> Option<i64> {
+        nth_row(self.frame_parts().into_iter().rev(), n, |part, n| {
+            part.end - 1 - n
+        })
+    }
+
+    /// An argument that the function asked for. None when core has not computed it yet. Then
+    /// return [WindowAnswer::NeedsArgument].
+    pub fn argument(&self, wanted: WindowArgument) -> Option<&Value> {
+        self.arguments
+            .iter()
+            .find(|(known, _)| *known == wanted)
+            .map(|(_, value)| value)
+    }
+
+    /// The rows of the frame in order. EXCLUDE makes a hole, and EXCLUDE TIES keeps the current
+    /// row in the middle of the hole, so there are at most three parts. A part can be empty.
+    fn frame_parts(&self) -> [Range<i64>; 3] {
+        let WindowFrame { rows, exclude } = self
+            .frame
+            .as_ref()
+            .expect("the window function ignores its frame");
+        let current = self.position..self.position + 1;
+        let (hole, kept) = match exclude {
+            ast::FrameExclude::NoOthers => (rows.end..rows.end, 0..0),
+            ast::FrameExclude::CurrentRow => (current, 0..0),
+            ast::FrameExclude::Group => (self.current_peers(), 0..0),
+            ast::FrameExclude::Ties => (self.current_peers(), current),
+        };
+        [
+            rows.start..rows.end.min(hole.start),
+            rows.start.max(kept.start)..rows.end.min(kept.end),
+            rows.start.max(hole.end)..rows.end,
+        ]
+    }
+
+    /// The rows that tie with the current row, and the current row itself. Later rows can miss
+    /// here. That is fine, because then the frame does not have them either.
+    fn current_peers(&self) -> Range<i64> {
+        let group = self.peer_groups[self.position as usize];
+        let start = self.peer_groups.partition_point(|other| *other < group);
+        let end = self.peer_groups.partition_point(|other| *other <= group);
+        start as i64..end as i64
+    }
+}
+
+/// Finds row `n` of `parts`, as if they were one list. `row_of_part` finds it in one part.
+fn nth_row(
+    parts: impl Iterator<Item = Range<i64>>,
+    mut n: i64,
+    row_of_part: impl Fn(&Range<i64>, i64) -> i64,
+) -> Option<i64> {
+    if n < 0 {
+        return None;
+    }
+    for part in parts {
+        let len = (part.end - part.start).max(0);
+        if n < len {
+            return Some(row_of_part(&part, n));
+        }
+        n -= len;
+    }
+    None
 }
 
 /// The array operations of one node, as its instructions store them.
