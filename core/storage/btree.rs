@@ -209,9 +209,6 @@ struct DestroyInfo {
 enum DeleteState {
     Start,
     DeterminePostBalancingSeekKey,
-    LoadPage {
-        post_balancing_seek_key: Option<CursorContext>,
-    },
     FindCell {
         post_balancing_seek_key: Option<CursorContext>,
     },
@@ -7338,15 +7335,14 @@ impl CursorTrait for BTreeCursor {
     /// Delete state machine flow:
     /// 1. Start -> check if the rowid to be delete is present in the page or not. If not we early return
     /// 2. DeterminePostBalancingSeekKey -> determine the key to seek to after balancing.
-    /// 3. LoadPage -> load the page.
-    /// 4. FindCell -> find the cell to be deleted in the page.
-    /// 5. ClearOverflowPages -> Clear the overflow pages if there are any before dropping the cell, then if we are in a leaf page we just drop the cell in place.
+    /// 3. FindCell -> find the cell to be deleted in the page.
+    /// 4. ClearOverflowPages -> Clear the overflow pages if there are any before dropping the cell, then if we are in a leaf page we just drop the cell in place.
     /// if we are in interior page, we need to rotate keys in order to replace current cell (InteriorNodeReplacement).
-    /// 6. InteriorNodeReplacement -> we copy the left subtree leaf node into the deleted interior node's place.
-    /// 7. Balancing -> perform balancing
-    /// 8. PostInteriorNodeReplacement -> if an interior node was replaced, we need to advance the cursor once.
-    /// 9. SeekAfterBalancing -> adjust the cursor to a node that is closer to the deleted value. go to Finish
-    /// 10. Finish -> Delete operation is done. Return CursorResult(Ok())
+    /// 5. InteriorNodeReplacement -> we copy the left subtree leaf node into the deleted interior node's place.
+    /// 6. Balancing -> perform balancing
+    /// 7. PostInteriorNodeReplacement -> if an interior node was replaced, we need to advance the cursor once.
+    /// 8. SeekAfterBalancing -> adjust the cursor to a node that is closer to the deleted value. go to Finish
+    /// 9. Finish -> Delete operation is done. Return CursorResult(Ok())
     fn delete(&mut self) -> IOResultOr<()> {
         self.noted_payload = NotedPayload::NONE;
         self.reset_blob_cache();
@@ -7392,7 +7388,7 @@ impl CursorTrait for BTreeCursor {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
                     if !delete_may_need_balancing(page.get_contents(), cell_idx, usable_space)? {
-                        self.state = CursorState::Delete(DeleteState::LoadPage {
+                        self.state = CursorState::Delete(DeleteState::FindCell {
                             post_balancing_seek_key: None,
                         });
                         continue;
@@ -7418,16 +7414,8 @@ impl CursorTrait for BTreeCursor {
                         }
                     };
 
-                    self.state = CursorState::Delete(DeleteState::LoadPage {
-                        post_balancing_seek_key: Some(target_key),
-                    });
-                }
-
-                DeleteState::LoadPage {
-                    post_balancing_seek_key,
-                } => {
                     self.state = CursorState::Delete(DeleteState::FindCell {
-                        post_balancing_seek_key: post_balancing_seek_key.take(),
+                        post_balancing_seek_key: Some(target_key),
                     });
                 }
 
@@ -7494,6 +7482,15 @@ impl CursorTrait for BTreeCursor {
                         });
                     } else {
                         drop_cell(contents, cell_idx, usable_space)?;
+
+                        // Without a key, delete_may_need_balancing found that the page needs no
+                        // balancing: it computes the exact free space of a leaf after the
+                        // delete. So the delete is done.
+                        if post_balancing_seek_key.is_none() {
+                            self.set_position_after_delete();
+                            self.state = CursorState::None;
+                            return Ok(IOResult::Done(()));
+                        }
 
                         self.state = CursorState::Delete(DeleteState::CheckNeedsBalancing {
                             btree_depth: self.stack.current(),
@@ -10906,7 +10903,6 @@ fn insert_into_cell(
 ///      are not in use due to e.g. deletions)
 /// Free blocks can be zero, meaning the "real free space" that can be used to allocate is expected
 /// to be between first cell byte and end of cell pointer area.
-#[allow(unused_assignments)]
 #[inline(always)]
 fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> {
     // TODO(pere): maybe free space is not calculated correctly with offset
@@ -10932,47 +10928,15 @@ fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> 
     let mut free_space_bytes = cell_content_area_start + header.num_frag_free_bytes as usize;
 
     // #3 is computed by iterating over the freeblocks linked list
-    let mut cur_freeblock_ptr = header.first_freeblock as usize;
-    if cur_freeblock_ptr > 0 {
-        if unlikely(cur_freeblock_ptr < cell_content_area_start) {
+    let first_freeblock = header.first_freeblock as usize;
+    if first_freeblock > 0 {
+        if unlikely(first_freeblock < cell_content_area_start) {
             return_corrupt!(
-                "compute_free_space: first freeblock before content area: first_freeblock={cur_freeblock_ptr} cell_content_area_start={cell_content_area_start}"
+                "compute_free_space: first freeblock before content area: first_freeblock={first_freeblock} cell_content_area_start={cell_content_area_start}"
             );
         }
 
-        let mut next = 0usize;
-        let mut size = 0usize;
-        loop {
-            if unlikely(cur_freeblock_ptr + 4 > usable_space) {
-                return_corrupt!(
-                    "compute_free_space: freeblock header out of bounds: cur_freeblock_ptr={cur_freeblock_ptr} usable_space={usable_space}"
-                );
-            }
-            next = page.read_u16_no_offset(cur_freeblock_ptr) as usize; // first 2 bytes in freeblock = next freeblock pointer
-            size = page.read_u16_no_offset(cur_freeblock_ptr + 2) as usize; // next 2 bytes in freeblock = size of current freeblock
-            if unlikely(size < 4) {
-                return_corrupt!(
-                    "compute_free_space: freeblock too small: cur_freeblock_ptr={cur_freeblock_ptr} size={size}"
-                );
-            }
-            if unlikely(cur_freeblock_ptr + size > usable_space) {
-                return_corrupt!(
-                    "compute_free_space: freeblock extends beyond page: cur_freeblock_ptr={cur_freeblock_ptr} size={size} usable_space={usable_space}"
-                );
-            }
-            free_space_bytes += size;
-
-            if next == 0 {
-                break;
-            }
-            // Freeblocks are in order from left to right on the page.
-            if unlikely(next <= cur_freeblock_ptr + size + 3) {
-                return_corrupt!(
-                    "compute_free_space: freeblocks list not in ascending order: cur_freeblock_ptr={cur_freeblock_ptr} size={size} next={next}"
-                );
-            }
-            cur_freeblock_ptr = next;
-        }
+        free_space_bytes += freeblocks_size(page, first_freeblock, usable_space)?;
     }
 
     if unlikely(free_space_bytes > usable_space) {
@@ -10987,6 +10951,53 @@ fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> 
     }
 
     Ok(free_space_bytes - first_cell)
+}
+
+/// The sum of the sizes of the freeblocks in the list that starts at `cur_freeblock_ptr`.
+///
+/// A page can have many freeblocks. This function is not inlined, because the compiler keeps the
+/// values of the loop on the stack when it inlines the loop into a large function.
+#[inline(never)]
+fn freeblocks_size(
+    page: &PageContent,
+    mut cur_freeblock_ptr: usize,
+    usable_space: usize,
+) -> Result<usize> {
+    let mut total_size = 0;
+    loop {
+        if unlikely(cur_freeblock_ptr + 4 > usable_space) {
+            return_corrupt!(
+                "compute_free_space: freeblock header out of bounds: cur_freeblock_ptr={cur_freeblock_ptr} usable_space={usable_space}"
+            );
+        }
+        // The first 2 bytes are the next freeblock pointer, and the next 2 bytes are the size of
+        // the current freeblock.
+        let freeblock_header = page.read_u32_no_offset(cur_freeblock_ptr);
+        let next = (freeblock_header >> 16) as usize;
+        let size = (freeblock_header & 0xffff) as usize;
+        if unlikely(size < 4) {
+            return_corrupt!(
+                "compute_free_space: freeblock too small: cur_freeblock_ptr={cur_freeblock_ptr} size={size}"
+            );
+        }
+        if unlikely(cur_freeblock_ptr + size > usable_space) {
+            return_corrupt!(
+                "compute_free_space: freeblock extends beyond page: cur_freeblock_ptr={cur_freeblock_ptr} size={size} usable_space={usable_space}"
+            );
+        }
+        total_size += size;
+
+        if next == 0 {
+            return Ok(total_size);
+        }
+        // Freeblocks are in order from left to right on the page.
+        if unlikely(next <= cur_freeblock_ptr + size + 3) {
+            return_corrupt!(
+                "compute_free_space: freeblocks list not in ascending order: cur_freeblock_ptr={cur_freeblock_ptr} size={size} next={next}"
+            );
+        }
+        cur_freeblock_ptr = next;
+    }
 }
 
 /// Allocate space for a cell on a page.
