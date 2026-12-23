@@ -338,6 +338,15 @@ impl ParseState<'_> {
                         self.assign_expr_collations(filter)?;
                     }
                 }
+                Typed::WindowFunc { args, filter, .. } => {
+                    // FILTER has its own collation, as for a normal aggregate.
+                    for arg in args {
+                        self.assign_collations_walker(arg, &mut loccontext)?;
+                    }
+                    if let Some(filter) = filter {
+                        self.assign_expr_collations(filter)?;
+                    }
+                }
                 Typed::SubscriptingRef {
                     container,
                     upper,
@@ -549,6 +558,11 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
             ..
         }
         | Typed::Aggregate {
+            collation,
+            input_collation,
+            ..
+        }
+        | Typed::WindowFunc {
             collation,
             input_collation,
             ..
