@@ -1793,6 +1793,10 @@ pub(super) fn op_vdestroy(
             .into());
         };
         vtab.destroy()?;
+        // Like SQLite, the end of the transaction does not call a destroyed table.
+        conn.vtab_txn_states
+            .write()
+            .retain(|other| other.id() != vtab.id());
     }
 
     state.pc += 1;
@@ -1800,27 +1804,19 @@ pub(super) fn op_vdestroy(
 }
 
 pub(super) fn op_vbegin(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(VBegin { cursor_id }, insn);
-    let cursor = state.get_cursor(*cursor_id);
-    let cursor = cursor.as_virtual_mut();
-    let vtab_id = cursor
-        .vtab_id()
-        .expect("VBegin on non ext-virtual table cursor");
+    let virtual_table = virtual_table_of_cursor(program, *cursor_id);
     let mut states = connection.vtab_txn_states.write();
-    if states.get_or_insert_with(Box::default).insert(vtab_id) {
-        // Only begin a new transaction if one is not already active for this virtual table module
-        let vtabs = &connection.syms.read().vtabs;
-        let vtab = vtabs
-            .iter()
-            .find(|p| p.1.id().eq(&vtab_id))
-            .expect("Could not find virtual table for VBegin");
-        vtab.1.begin()?;
+    // Only begin a new transaction if one is not already active for this virtual table
+    if !states.iter().any(|vtab| vtab.id() == virtual_table.id()) {
+        virtual_table.begin()?;
+        states.push(virtual_table.clone());
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -3368,17 +3364,8 @@ fn build_constraint_violation_error(
 
 /// Call xCommit on all virtual tables that participated in the current transaction.
 pub(super) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
-    let mut set = conn.vtab_txn_states.write();
-    let Some(set) = set.as_deref_mut().filter(|set| !set.is_empty()) else {
-        return Ok(());
-    };
-    let reg = &conn.syms.read().vtabs;
-    for id in set.drain() {
-        let vtab = reg
-            .iter()
-            .find(|(_, vtab)| vtab.id() == id)
-            .expect("vtab must exist");
-        vtab.1.commit()?;
+    for vtab in conn.vtab_txn_states.write().drain(..) {
+        vtab.commit()?;
     }
     Ok(())
 }
@@ -3645,17 +3632,8 @@ fn has_index_method_work(state: &ProgramState) -> bool {
 
 /// Rollback all virtual tables that are part of the current transaction.
 pub(super) fn vtab_rollback_all(conn: &Connection) -> crate::Result<()> {
-    let mut set = conn.vtab_txn_states.write();
-    let Some(set) = set.as_deref_mut().filter(|set| !set.is_empty()) else {
-        return Ok(());
-    };
-    let reg = &conn.syms.read().vtabs;
-    for id in set.drain() {
-        let vtab = reg
-            .iter()
-            .find(|(_, vtab)| vtab.id() == id)
-            .expect("vtab must exist");
-        vtab.1.rollback()?;
+    for vtab in conn.vtab_txn_states.write().drain(..) {
+        vtab.rollback()?;
     }
     Ok(())
 }
