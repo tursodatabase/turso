@@ -4698,16 +4698,18 @@ fn op_transaction_inner(
                     && is_main_db
                     && auto_commit
                     && state.auto_txn_cleanup == TxnCleanup::None
+                    && !connection.schema_reparse_in_progress()
                 {
-                    let active_root_statements =
-                        connection.n_active_root_statements.load(Ordering::SeqCst);
-                    if active_root_statements > 1 {
-                        // A sibling statement opened the implicit transaction
-                        // before this statement joined it. Mark this statement
-                        // so the last remaining sibling can close the
-                        // transaction.
-                        state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
-                    }
+                    // A sibling statement opened the implicit transaction
+                    // before this statement joined it. Mark this statement so
+                    // the last remaining sibling can close the transaction.
+                    // The sibling can have ended already, while this
+                    // instruction waited for I/O.
+                    //
+                    // A SELECT of a schema reload does not end a transaction
+                    // that it joined: the next SELECT of the reload must read
+                    // the same version of the database.
+                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 }
                 state.pc += 1;
                 state.active_op_state.clear();

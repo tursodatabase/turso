@@ -1975,14 +1975,19 @@ impl ProgramState {
                 && !attached_txn_open();
         }
         // This is the last active statement: finish its own transaction, or
-        // an attached transaction a deferring sibling left behind — SQLite's
+        // a transaction a deferring sibling left behind — SQLite's
         // vdbeCommit visits every database on halt, so leftovers are closed
-        // even by a statement that never started a transaction itself.
+        // even by a statement that never started a transaction itself. While
+        // the schema is reloaded, an open main transaction is not a leftover:
+        // the reload keeps it open for its next statement.
         if active_writers != 0 {
             return false;
         }
         self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-            || (connection.get_auto_commit() && attached_txn_open())
+            || (connection.get_auto_commit()
+                && ((!connection.get_tx_state().no_btree_tx_open()
+                    && !connection.schema_reparse_in_progress())
+                    || attached_txn_open()))
     }
 
     /// The MvStore this statement runs against: the same answer as
