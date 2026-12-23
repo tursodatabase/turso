@@ -6726,8 +6726,21 @@ impl Pager {
         wal.set_io_context(self.io_ctx.read().clone())
     }
 
-    pub(crate) fn set_reserved_space_bytes(&self, value: u8) {
-        self.set_reserved_space(value);
+    /// Sets the reserved space of a plaintext database. An encrypted database
+    /// keeps the space of its cipher, so for it this only checks `value`.
+    pub(crate) fn set_reserved_space_bytes(&self, value: u8) -> Result<()> {
+        // Under the lock, because PRAGMA cipher and PRAGMA hexkey can make a
+        // new database encrypted between the check and the set.
+        let _lock = self.shared.init_lock.lock();
+        let cipher = self.encryption_cipher();
+        if cipher == CipherMode::None {
+            self.set_reserved_space(value);
+        } else if value as usize != cipher.metadata_size() {
+            return Err(LimboError::InvalidArgument(
+                "encrypted database reserved bytes are fixed when opening the database".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Encryption is an opt-in feature. If the flag is passed, then enable the encryption on

@@ -5017,14 +5017,6 @@ impl Connection {
 
     pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
         let pager = self.pager.load();
-        if pager.encryption_cipher() != CipherMode::None {
-            if reserved_bytes as usize == pager.encryption_cipher().metadata_size() {
-                return Ok(());
-            }
-            return Err(LimboError::InvalidArgument(
-                "encrypted database reserved bytes are fixed when opening the database".into(),
-            ));
-        }
         if let Some(codec) = pager.page_codec_external() {
             let required_reserved_bytes = codec.required_reserved_bytes();
             if reserved_bytes != required_reserved_bytes {
@@ -5033,7 +5025,7 @@ impl Connection {
                 )));
             }
         }
-        pager.set_reserved_space_bytes(reserved_bytes);
+        pager.set_reserved_space_bytes(reserved_bytes)?;
         if reserved_bytes != CHECKSUM_REQUIRED_RESERVED_BYTES {
             pager.reset_checksum_context();
         }
