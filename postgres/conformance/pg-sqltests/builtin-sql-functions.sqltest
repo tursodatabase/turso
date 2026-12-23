@@ -1,0 +1,183 @@
+# Built-in functions of pg_catalog that are written in SQL (pg_proc.prolang
+# `sql`). Their body comes from system_functions.sql, and tursopg puts it in
+# place of each call, as PostgreSQL's inline_function does. The expected rows
+# are PostgreSQL 18's, with the session time zone at UTC.
+
+@database :memory:
+
+test substring-with-a-similar-pattern-and-an-escape {
+    SELECT substring('Thomas', '%#"o_a#"_', '#');
+}
+expect {
+    oma
+}
+
+test bit-length-of-a-bit-string {
+    SELECT bit_length(B'10101');
+}
+expect {
+    5
+}
+
+test bit-length-of-a-bytea {
+    SELECT bit_length('\x0102'::bytea);
+}
+expect {
+    16
+}
+
+test bit-length-of-a-text {
+    SELECT bit_length('abc'::text);
+}
+expect {
+    24
+}
+
+test log-of-a-numeric-is-the-base-10-logarithm {
+    SELECT log(100::numeric);
+}
+expect {
+    2.0000000000000000
+}
+
+test log10-of-a-numeric {
+    SELECT log10(1000::numeric);
+}
+expect {
+    3.0000000000000000
+}
+
+test numeric-plus-pg-lsn {
+    SELECT 16::numeric + '0/10'::pg_lsn;
+}
+expect {
+    0/20
+}
+
+test path-contains-point {
+    SELECT path '[(0,0),(2,0)]' @> point '(1,0)';
+}
+expect {
+    t
+}
+
+test polygon-of-a-circle-has-12-points {
+    SELECT npoints(polygon(circle '((0,0),1)'));
+}
+expect {
+    12
+}
+
+test timestamptz-of-a-date-and-a-time {
+    SELECT timestamptz(date '2020-02-03', time '04:05') = (timestamp '2020-02-03 04:05')::timestamptz;
+}
+expect {
+    t
+}
+
+test timetz-plus-date {
+    SELECT timetz '04:05+02' + date '2020-02-03' = timestamptz '2020-02-03 04:05+02';
+}
+expect {
+    t
+}
+
+test interval-plus-timetz {
+    SELECT interval '1 hour' + timetz '04:05+02';
+}
+expect {
+    05:05:00+02
+}
+
+test overlaps-of-timestamptz-and-an-interval {
+    SELECT (timestamptz '2020-01-01', timestamptz '2020-01-05') overlaps (timestamptz '2020-01-03', interval '1 day');
+}
+expect {
+    t
+}
+
+test overlaps-of-timestamptz-and-intervals {
+    SELECT (timestamptz '2020-01-01', interval '4 days') overlaps (timestamptz '2020-01-03', interval '1 day');
+}
+expect {
+    t
+}
+
+test overlaps-of-timestamptz-with-an-interval-first {
+    SELECT (timestamptz '2020-01-01', interval '4 days') overlaps (timestamptz '2020-01-03', timestamptz '2020-01-04');
+}
+expect {
+    t
+}
+
+test overlaps-of-timestamps-and-an-interval {
+    SELECT (timestamp '2020-01-01', timestamp '2020-01-05') overlaps (timestamp '2020-01-03', interval '1 day');
+}
+expect {
+    t
+}
+
+test overlaps-of-timestamps-with-an-interval-first {
+    SELECT (timestamp '2020-01-01', interval '4 days') overlaps (timestamp '2020-01-03', timestamp '2020-01-04');
+}
+expect {
+    t
+}
+
+test overlaps-of-timestamps-and-intervals {
+    SELECT (timestamp '2020-01-01', interval '4 days') overlaps (timestamp '2020-01-06', interval '1 day');
+}
+expect {
+    f
+}
+
+test overlaps-of-times-and-intervals {
+    SELECT (time '01:00', interval '4 hours') overlaps (time '03:00', interval '1 hour');
+}
+expect {
+    t
+}
+
+test overlaps-of-times-and-an-interval {
+    SELECT (time '01:00', time '05:00') overlaps (time '03:00', interval '1 hour');
+}
+expect {
+    t
+}
+
+test overlaps-of-times-with-an-interval-first {
+    SELECT (time '01:00', interval '4 hours') overlaps (time '03:00', time '04:00');
+}
+expect {
+    t
+}
+
+test a-strict-sql-function-of-null-is-null {
+    SELECT bit_length(NULL::text) IS NULL, log10(NULL::numeric) IS NULL;
+}
+expect {
+    t|t
+}
+
+# overlaps(timestamp, timestamp, timestamp, interval) is not strict: a NULL
+# end can still give a result.
+test an-overlaps-that-is-not-strict-reads-a-null {
+    SELECT ((timestamp '2020-01-01', NULL::timestamp) overlaps (timestamp '2020-01-01', interval '1 day')) IS NULL,
+      (timestamp '2020-01-01', NULL::timestamp) overlaps (timestamp '2019-12-31', interval '2 days');
+}
+expect {
+    t|t
+}
+
+# PostgreSQL binds the names in a built-in body when initdb creates the
+# function, so a function of a user with the name of a function that the body
+# calls does not change the result.
+test a-function-of-a-user-does-not-change-a-built-in-body {
+    CREATE FUNCTION public.date_part(text, timestamp) RETURNS double precision
+      LANGUAGE sql AS 'SELECT 42::float8';
+    SET search_path = public, pg_catalog;
+    SELECT date_part('year', date '2020-02-03');
+}
+expect {
+    2020
+}

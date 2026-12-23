@@ -1,0 +1,1004 @@
+	version			18.7 (Debian 18.7-1.pgdg13+5)
+	columns			i2 21 -1 0,i4 23 -1 0,i8 20 -1 0,n 1700 -1 0,n2 1700 655366 0,f4 700 -1 0,f8 701 -1 0,t 25 -1 100,vc 1043 9 100,bc 1042 9 100,b 16 -1 0,d 1082 -1 0,ts 1114 -1 0,tz 1184 -1 0,iv 1186 -1 0,ia 1007 -1 0,ta 1009 -1 100,tc 25 -1 950,tp 25 -1 951,nm 19 -1 950,o 26 -1 0,j 3802 -1 0,by 17 -1 0,tm 1083 -1 0,u 2950 -1 0,vcu 1043 -1 100
+arithmetic_operators	expr	i4 + 1		(op 551 177 23 0 0 (var 2) (const 23 -1 0 "1")) :: 23 -1 0
+arithmetic_operators	expr	i4 + i8		(op 692 1278 20 0 0 (var 2) (var 3)) :: 20 -1 0
+arithmetic_operators	expr	i2 + i4		(op 552 178 23 0 0 (var 1) (var 2)) :: 23 -1 0
+arithmetic_operators	expr	i2 + i2		(op 550 176 21 0 0 (var 1) (var 1)) :: 21 -1 0
+arithmetic_operators	expr	i2 + 1		(op 552 178 23 0 0 (var 1) (const 23 -1 0 "1")) :: 23 -1 0
+arithmetic_operators	expr	i8 + 1		(op 688 1274 20 0 0 (var 3) (const 23 -1 0 "1")) :: 20 -1 0
+arithmetic_operators	expr	i4 + 3000000000		(op 692 1278 20 0 0 (var 2) (const 20 -1 0 "3000000000")) :: 20 -1 0
+arithmetic_operators	expr	i4 + 1.5		(op 1758 1724 1700 0 0 (func 1740 1700 0 0 2 (var 2)) (const 1700 -1 0 "1.5")) :: 1700 -1 0
+arithmetic_operators	expr	i4 + 99999999999999999999		(op 1758 1724 1700 0 0 (func 1740 1700 0 0 2 (var 2)) (const 1700 -1 0 "99999999999999999999")) :: 1700 -1 0
+arithmetic_operators	expr	n + f8		(op 591 218 701 0 0 (func 1746 701 0 0 2 (var 4)) (var 7)) :: 701 -1 0
+arithmetic_operators	expr	n + f4		(op 1126 285 701 0 0 (func 1746 701 0 0 2 (var 4)) (var 6)) :: 701 -1 0
+arithmetic_operators	expr	f4 + f8		(op 1116 281 701 0 0 (var 6) (var 7)) :: 701 -1 0
+arithmetic_operators	expr	f4 + 1		(op 1116 281 701 0 0 (var 6) (func 316 701 0 0 2 (const 23 -1 0 "1"))) :: 701 -1 0
+arithmetic_operators	expr	f4 + 1.5		(op 1116 281 701 0 0 (var 6) (func 1746 701 0 0 2 (const 1700 -1 0 "1.5"))) :: 701 -1 0
+arithmetic_operators	expr	n2 * 2		(op 1760 1726 1700 0 0 (var 5) (func 1740 1700 0 0 2 (const 23 -1 0 "2"))) :: 1700 -1 0
+arithmetic_operators	expr	i4 / 2		(op 528 154 23 0 0 (var 2) (const 23 -1 0 "2")) :: 23 -1 0
+arithmetic_operators	expr	i4 % i2		(op 530 156 23 0 0 (var 2) (func 313 23 0 0 2 (var 1))) :: 23 -1 0
+arithmetic_operators	expr	i4 + '1'		(op 551 177 23 0 0 (var 2) (const 23 -1 0 "1")) :: 23 -1 0
+arithmetic_operators	expr	'1' + i4		(op 551 177 23 0 0 (const 23 -1 0 "1") (var 2)) :: 23 -1 0
+arithmetic_operators	expr	i8 + '1'		(op 684 463 20 0 0 (var 3) (const 20 -1 0 "1")) :: 20 -1 0
+arithmetic_operators	expr	n + '1'		(op 1758 1724 1700 0 0 (var 4) (const 1700 -1 0 "1")) :: 1700 -1 0
+arithmetic_operators	expr	'1' + '2'		ERROR 42725: operator is not unique: unknown + unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+arithmetic_operators	expr	i4 + 'x'		ERROR 22P02: invalid input syntax for type integer: "x"
+arithmetic_operators	expr	i4 + NULL		(op 551 177 23 0 0 (var 2) (const 23 -1 0 null)) :: 23 -1 0
+arithmetic_operators	expr	NULL + NULL		ERROR 42725: operator is not unique: unknown + unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+arithmetic_operators	expr	i4 + t		ERROR 42883: operator does not exist: integer + text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+arithmetic_operators	expr	i4 + b		ERROR 42883: operator does not exist: integer + boolean | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+arithmetic_operators	expr	i4 ^ 2		(op 965 232 701 0 0 (func 316 701 0 0 2 (var 2)) (func 316 701 0 0 2 (const 23 -1 0 "2"))) :: 701 -1 0
+arithmetic_operators	expr	i4 & 3		(op 1880 1898 23 0 0 (var 2) (const 23 -1 0 "3")) :: 23 -1 0
+arithmetic_operators	expr	i4 << 2		(op 1884 1902 23 0 0 (var 2) (const 23 -1 0 "2")) :: 23 -1 0
+arithmetic_operators	expr	- i4		(op 558 212 23 0 0 (var 2)) :: 23 -1 0
+arithmetic_operators	expr	- n		(op 1751 1771 1700 0 0 (var 4)) :: 1700 -1 0
+arithmetic_operators	expr	- t		ERROR 42883: operator does not exist: - text | HINT: No operator matches the given name and argument type. You might need to add an explicit type cast.
+arithmetic_operators	expr	- '1'		ERROR 42725: operator is not unique: - unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+arithmetic_operators	expr	@ i4		(op 773 1251 23 0 0 (var 2)) :: 23 -1 0
+arithmetic_operators	expr	~ i4		(op 1883 1901 23 0 0 (var 2)) :: 23 -1 0
+arithmetic_operators	expr	i4 +* 1		ERROR 42883: operator does not exist: integer +* integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+comparison_operators	expr	i4 = i8		(op 15 852 16 0 0 (var 2) (var 3)) :: 16 -1 0
+comparison_operators	expr	i2 = i8		(op 1862 1850 16 0 0 (var 1) (var 3)) :: 16 -1 0
+comparison_operators	expr	i4 = 5		(op 96 65 16 0 0 (var 2) (const 23 -1 0 "5")) :: 16 -1 0
+comparison_operators	expr	i4 = '5'		(op 96 65 16 0 0 (var 2) (const 23 -1 0 "5")) :: 16 -1 0
+comparison_operators	expr	i2 = 5		(op 532 158 16 0 0 (var 1) (const 23 -1 0 "5")) :: 16 -1 0
+comparison_operators	expr	i4 = 1.5		(op 1752 1718 16 0 0 (func 1740 1700 0 0 2 (var 2)) (const 1700 -1 0 "1.5")) :: 16 -1 0
+comparison_operators	expr	n = i4		(op 1752 1718 16 0 0 (var 4) (func 1740 1700 0 0 2 (var 2))) :: 16 -1 0
+comparison_operators	expr	n = f8		(op 670 293 16 0 0 (func 1746 701 0 0 2 (var 4)) (var 7)) :: 16 -1 0
+comparison_operators	expr	f4 = f8		(op 1120 299 16 0 0 (var 6) (var 7)) :: 16 -1 0
+comparison_operators	expr	i4 < f4		(op 1132 307 16 0 0 (func 316 701 0 0 2 (var 2)) (var 6)) :: 16 -1 0
+comparison_operators	expr	t = 'x'		(op 98 67 16 0 100 (var 8) (const 25 -1 100 "x")) :: 16 -1 0
+comparison_operators	expr	vc = 'x'		(op 98 67 16 0 100 (relabel 25 -1 100 2 (var 9)) (const 25 -1 100 "x")) :: 16 -1 0
+comparison_operators	expr	bc = 'x'		(op 1054 1048 16 0 100 (var 10) (const 1042 -1 100 "x")) :: 16 -1 0
+comparison_operators	expr	vc = t		(op 98 67 16 0 100 (relabel 25 -1 100 2 (var 9)) (var 8)) :: 16 -1 0
+comparison_operators	expr	bc = t		(op 98 67 16 0 100 (func 401 25 100 100 2 (var 10)) (var 8)) :: 16 -1 0
+comparison_operators	expr	bc = vc		(op 1054 1048 16 0 100 (var 10) (relabel 1042 -1 100 2 (var 9))) :: 16 -1 0
+comparison_operators	expr	bc = bc		(op 1054 1048 16 0 100 (var 10) (var 10)) :: 16 -1 0
+comparison_operators	expr	nm = t		(op 254 240 16 0 950 (var 20) (var 8)) :: 16 -1 0
+comparison_operators	expr	nm = 'x'		(op 93 62 16 0 950 (var 20) (const 19 -1 950 "x")) :: 16 -1 0
+comparison_operators	expr	nm = vc		(op 254 240 16 0 950 (var 20) (relabel 25 -1 100 2 (var 9))) :: 16 -1 0
+comparison_operators	expr	t = i4		ERROR 42883: operator does not exist: text = integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+comparison_operators	expr	b = 't'		(op 91 60 16 0 0 (var 11) (const 16 -1 0 "t")) :: 16 -1 0
+comparison_operators	expr	b = 1		ERROR 42883: operator does not exist: boolean = integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+comparison_operators	expr	'a' = 'b'		(op 98 67 16 0 100 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 16 -1 0
+comparison_operators	expr	NULL = NULL		(op 98 67 16 0 100 (const 25 -1 100 null) (const 25 -1 100 null)) :: 16 -1 0
+comparison_operators	expr	t <> 'x'		(op 531 157 16 0 100 (var 8) (const 25 -1 100 "x")) :: 16 -1 0
+comparison_operators	expr	o = 1		(op 607 184 16 0 0 (var 21) (relabel 26 -1 0 2 (const 23 -1 0 "1"))) :: 16 -1 0
+comparison_operators	expr	o = i8		(op 607 184 16 0 0 (var 21) (func 1287 26 0 0 2 (var 3))) :: 16 -1 0
+comparison_operators	expr	u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'		(op 2972 2956 16 0 0 (var 25) (const 2950 -1 0 "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")) :: 16 -1 0
+comparison_operators	expr	by = 'x'		(op 1955 1948 16 0 0 (var 23) (const 17 -1 0 "\\x78")) :: 16 -1 0
+comparison_operators	expr	j = '{}'		(op 3240 4043 16 0 0 (var 22) (const 3802 -1 0 "{}")) :: 16 -1 0
+comparison_operators	expr	j -> 'a'		(op 3211 3478 3802 0 100 (var 22) (const 25 -1 100 "a")) :: 3802 -1 0
+comparison_operators	expr	j -> 1		(op 3212 3215 3802 0 0 (var 22) (const 23 -1 0 "1")) :: 3802 -1 0
+comparison_operators	expr	j ->> 'a'		(op 3477 3214 25 100 100 (var 22) (const 25 -1 100 "a")) :: 25 -1 100
+comparison_operators	expr	j @> '{}'		(op 3246 4046 16 0 0 (var 22) (const 3802 -1 0 "{}")) :: 16 -1 0
+comparison_operators	expr	j ? 'a'		(op 3247 4047 16 0 100 (var 22) (const 25 -1 100 "a")) :: 16 -1 0
+string_operators	expr	t || 'a'		(op 654 1258 25 100 100 (var 8) (const 25 -1 100 "a")) :: 25 -1 100
+string_operators	expr	'a' || t		(op 654 1258 25 100 100 (const 25 -1 100 "a") (var 8)) :: 25 -1 100
+string_operators	expr	'a' || 'b'		(op 654 1258 25 100 100 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 25 -1 100
+string_operators	expr	t || i4		(op 2779 2003 25 100 100 (var 8) (var 2)) :: 25 -1 100
+string_operators	expr	i4 || t		(op 2780 2004 25 100 100 (var 2) (var 8)) :: 25 -1 100
+string_operators	expr	i4 || 'a'		(op 2780 2004 25 100 100 (var 2) (const 25 -1 100 "a")) :: 25 -1 100
+string_operators	expr	i4 || i4		ERROR 42883: operator does not exist: integer || integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+string_operators	expr	vc || bc		(op 654 1258 25 100 100 (relabel 25 -1 100 2 (var 9)) (func 401 25 100 100 2 (var 10))) :: 25 -1 100
+string_operators	expr	vc || 'a'		(op 654 1258 25 100 100 (relabel 25 -1 100 2 (var 9)) (const 25 -1 100 "a")) :: 25 -1 100
+string_operators	expr	bc || 'a'		(op 654 1258 25 100 100 (func 401 25 100 100 2 (var 10)) (const 25 -1 100 "a")) :: 25 -1 100
+string_operators	expr	t || d		(op 2779 2003 25 100 100 (var 8) (var 12)) :: 25 -1 100
+string_operators	expr	t || NULL		(op 654 1258 25 100 100 (var 8) (const 25 -1 100 null)) :: 25 -1 100
+string_operators	expr	nm || t		(op 654 1258 25 950 950 (func 406 25 950 950 2 (var 20)) (var 8)) :: 25 -1 950
+string_operators	expr	by || by		(op 2018 2011 17 0 0 (var 23) (var 23)) :: 17 -1 0
+string_operators	expr	t ~~ 'a%'		(op 1209 850 16 0 100 (var 8) (const 25 -1 100 "a%")) :: 16 -1 0
+string_operators	expr	vc ~~ 'a%'		(op 1209 850 16 0 100 (relabel 25 -1 100 2 (var 9)) (const 25 -1 100 "a%")) :: 16 -1 0
+string_operators	expr	bc ~~ 'a%'		(op 1211 1631 16 0 100 (var 10) (const 25 -1 100 "a%")) :: 16 -1 0
+string_operators	expr	nm ~~ 'a%'		(op 1207 858 16 0 950 (var 20) (const 25 -1 100 "a%")) :: 16 -1 0
+string_operators	expr	t ~~* 'a%'		(op 1627 1633 16 0 100 (var 8) (const 25 -1 100 "a%")) :: 16 -1 0
+string_operators	expr	t !~~ 'a%'		(op 1210 851 16 0 100 (var 8) (const 25 -1 100 "a%")) :: 16 -1 0
+string_operators	expr	t ~ 'x'		(op 641 1254 16 0 100 (var 8) (const 25 -1 100 "x")) :: 16 -1 0
+string_operators	expr	i4 ~~ 'a%'		ERROR 42883: operator does not exist: integer ~~ unknown | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+array_operators	expr	ia || 1		(op 349 378 1007 0 0 (var 16) (const 23 -1 0 "1")) :: 1007 -1 0
+array_operators	expr	1 || ia		(op 374 379 1007 0 0 (const 23 -1 0 "1") (var 16)) :: 1007 -1 0
+array_operators	expr	ia || ia		(op 375 383 1007 0 0 (var 16) (var 16)) :: 1007 -1 0
+array_operators	expr	ia || i8		(op 349 378 1016 0 0 (arraycoerce 1016 -1 0 2 (var 16) (func 481 20 0 0 2 (casetest 23 -1 0))) (var 3)) :: 1016 -1 0
+array_operators	expr	ta || '{x}'		(op 375 383 1009 100 100 (var 17) (const 1009 -1 100 "{x}")) :: 1009 -1 100
+array_operators	expr	ta || t		(op 349 378 1009 100 100 (var 17) (var 8)) :: 1009 -1 100
+array_operators	expr	ia || '{1}'		(op 375 383 1007 0 0 (var 16) (const 1007 -1 0 "{1}")) :: 1007 -1 0
+array_operators	expr	ia = ia		(op 1070 744 16 0 0 (var 16) (var 16)) :: 16 -1 0
+array_operators	expr	ia = '{1,2}'		(op 1070 744 16 0 0 (var 16) (const 1007 -1 0 "{1,2}")) :: 16 -1 0
+array_operators	expr	ia @> ia		(op 2751 2748 16 0 0 (var 16) (var 16)) :: 16 -1 0
+array_operators	expr	ia && ARRAY[1]		(op 2750 2747 16 0 0 (var 16) (array 1007 23 false 0 (const 23 -1 0 "1"))) :: 16 -1 0
+array_operators	expr	ia = ta		ERROR 42883: operator does not exist: integer[] = text[] | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+array_operators	expr	i4 = ANY (ia)		(saop 96 65 any 0 (var 2) (var 16)) :: 16 -1 0
+array_operators	expr	i8 = ANY (ia)		(saop 416 474 any 0 (var 3) (var 16)) :: 16 -1 0
+array_operators	expr	i4 = ANY ('{1,2}')		(saop 96 65 any 0 (var 2) (const 1007 -1 0 "{1,2}")) :: 16 -1 0
+array_operators	expr	t = ANY (ta)		(saop 98 67 any 100 (var 8) (var 17)) :: 16 -1 0
+array_operators	expr	vc = ANY (ta)		(saop 98 67 any 100 (relabel 25 -1 100 2 (var 9)) (var 17)) :: 16 -1 0
+array_operators	expr	'a' = ANY (ta)		(saop 98 67 any 100 (const 25 -1 100 "a") (var 17)) :: 16 -1 0
+array_operators	expr	i4 < ALL (ia)		(saop 97 66 all 0 (var 2) (var 16)) :: 16 -1 0
+array_operators	expr	i4 = ANY (ARRAY[1, 2])		(saop 96 65 any 0 (var 2) (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))) :: 16 -1 0
+array_operators	expr	i4 = ANY (i4)		ERROR 42809: op ANY/ALL (array) requires array on right side
+array_operators	expr	i4 = ANY (ta)		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+array_operators	expr	i4 + ANY (ia)		ERROR 42809: op ANY/ALL (array) requires operator to yield boolean
+array_operators	expr	i4 = ANY (NULL)		(saop 96 65 any 0 (var 2) (const 1007 -1 0 null)) :: 16 -1 0
+date_and_time_operators	expr	d + 1		(op 1100 1141 1082 0 0 (var 12) (const 23 -1 0 "1")) :: 1082 -1 0
+date_and_time_operators	expr	d - d		(op 1099 1140 23 0 0 (var 12) (var 12)) :: 23 -1 0
+date_and_time_operators	expr	d + iv		(op 1076 2071 1114 0 0 (var 12) (var 15)) :: 1114 -1 0
+date_and_time_operators	expr	d - 1		(op 1101 1142 1082 0 0 (var 12) (const 23 -1 0 "1")) :: 1082 -1 0
+date_and_time_operators	expr	d + '1 day'		ERROR 42725: operator is not unique: date + unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+date_and_time_operators	expr	d + '1'		ERROR 42725: operator is not unique: date + unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+date_and_time_operators	expr	ts - ts		(op 2067 2031 1186 0 0 (var 13) (var 13)) :: 1186 -1 0
+date_and_time_operators	expr	ts + iv		(op 2066 2032 1114 0 0 (var 13) (var 15)) :: 1114 -1 0
+date_and_time_operators	expr	ts + '1 day'		(op 2066 2032 1114 0 0 (var 13) (const 1186 -1 0 "1 day")) :: 1114 -1 0
+date_and_time_operators	expr	ts - '2020-01-01'		(op 2067 2031 1186 0 0 (var 13) (const 1114 -1 0 "2020-01-01 00:00:00")) :: 1186 -1 0
+date_and_time_operators	expr	tz - iv		(op 1329 1190 1184 0 0 (var 14) (var 15)) :: 1184 -1 0
+date_and_time_operators	expr	tz - ts		(op 1328 1188 1186 0 0 (var 14) (func 2028 1184 0 0 2 (var 13))) :: 1186 -1 0
+date_and_time_operators	expr	d - ts		(op 2067 2031 1186 0 0 (func 2024 1114 0 0 2 (var 12)) (var 13)) :: 1186 -1 0
+date_and_time_operators	expr	d = ts		(op 2347 2340 16 0 0 (var 12) (var 13)) :: 16 -1 0
+date_and_time_operators	expr	d < tz		(op 2358 2351 16 0 0 (var 12) (var 14)) :: 16 -1 0
+date_and_time_operators	expr	ts = tz		(op 2536 2522 16 0 0 (var 13) (var 14)) :: 16 -1 0
+date_and_time_operators	expr	d = '2020-01-01'		(op 1093 1086 16 0 0 (var 12) (const 1082 -1 0 "2020-01-01")) :: 16 -1 0
+date_and_time_operators	expr	ts > '2020-01-01'		(op 2064 2057 16 0 0 (var 13) (const 1114 -1 0 "2020-01-01 00:00:00")) :: 16 -1 0
+date_and_time_operators	expr	iv * 2		(op 1583 1618 1186 0 0 (var 15) (func 316 701 0 0 2 (const 23 -1 0 "2"))) :: 1186 -1 0
+date_and_time_operators	expr	2 * iv		(op 1584 1624 1186 0 0 (func 316 701 0 0 2 (const 23 -1 0 "2")) (var 15)) :: 1186 -1 0
+date_and_time_operators	expr	iv + iv		(op 1337 1169 1186 0 0 (var 15) (var 15)) :: 1186 -1 0
+date_and_time_operators	expr	iv / 2		(op 1585 1326 1186 0 0 (var 15) (func 316 701 0 0 2 (const 23 -1 0 "2"))) :: 1186 -1 0
+date_and_time_operators	expr	iv = '1 day'		(op 1330 1162 16 0 0 (var 15) (const 1186 -1 0 "1 day")) :: 16 -1 0
+date_and_time_operators	expr	d + tm		(op 1360 1272 1114 0 0 (var 12) (var 24)) :: 1114 -1 0
+date_and_time_operators	expr	tm + iv		(op 1800 1747 1083 0 0 (var 24) (var 15)) :: 1083 -1 0
+date_and_time_operators	expr	ts + 1		ERROR 42883: operator does not exist: timestamp without time zone + integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+date_and_time_operators	expr	d + d		ERROR 42883: operator does not exist: date + date | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+distinct_and_nullif	expr	i4 IS DISTINCT FROM i8		(distinct 15 852 0 (var 2) (var 3)) :: 16 -1 0
+distinct_and_nullif	expr	t IS NOT DISTINCT FROM 'x'		(not (distinct 98 67 100 (var 8) (const 25 -1 100 "x"))) :: 16 -1 0
+distinct_and_nullif	expr	i4 IS DISTINCT FROM NULL		(notnull (var 2)) :: 16 -1 0
+distinct_and_nullif	expr	NULL IS NOT DISTINCT FROM t		(isnull (var 8)) :: 16 -1 0
+distinct_and_nullif	expr	i4 IS DISTINCT FROM t		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+distinct_and_nullif	expr	tc IS DISTINCT FROM 'x'		(distinct 98 67 950 (var 18) (const 25 -1 100 "x")) :: 16 -1 0
+distinct_and_nullif	expr	nullif(i4, 0)		(nullif 96 65 23 0 0 (var 2) (const 23 -1 0 "0")) :: 23 -1 0
+distinct_and_nullif	expr	nullif(t, 'x')		(nullif 98 67 25 100 100 (var 8) (const 25 -1 100 "x")) :: 25 -1 100
+distinct_and_nullif	expr	nullif(n2, 1)		(nullif 1752 1718 1700 0 0 (var 5) (func 1740 1700 0 0 2 (const 23 -1 0 "1"))) :: 1700 655366 0
+distinct_and_nullif	expr	nullif(i4, i8)		(nullif 15 852 23 0 0 (var 2) (var 3)) :: 23 -1 0
+distinct_and_nullif	expr	nullif(vc, 'x')		(nullif 98 67 25 100 100 (relabel 25 -1 100 2 (var 9)) (const 25 -1 100 "x")) :: 25 -1 100
+distinct_and_nullif	expr	nullif('a', 'b')		(nullif 98 67 25 100 100 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 25 -1 100
+distinct_and_nullif	expr	nullif(i4, t)		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+boolean_expressions	expr	b AND i4 > 0		(and (var 11) (op 521 147 16 0 0 (var 2) (const 23 -1 0 "0"))) :: 16 -1 0
+boolean_expressions	expr	b OR b OR b		(or (var 11) (var 11) (var 11)) :: 16 -1 0
+boolean_expressions	expr	NOT b		(not (var 11)) :: 16 -1 0
+boolean_expressions	expr	NOT i4		ERROR 42804: argument of NOT must be type boolean, not type integer
+boolean_expressions	expr	i4 AND b		ERROR 42804: argument of AND must be type boolean, not type integer
+boolean_expressions	expr	b OR t		ERROR 42804: argument of OR must be type boolean, not type text
+boolean_expressions	expr	b AND 't'		(and (var 11) (const 16 -1 0 "t")) :: 16 -1 0
+boolean_expressions	expr	b AND NULL		(and (var 11) (const 16 -1 0 null)) :: 16 -1 0
+boolean_expressions	expr	true OR b		(or (const 16 -1 0 "t") (var 11)) :: 16 -1 0
+boolean_expressions	expr	false AND b		(and (const 16 -1 0 "f") (var 11)) :: 16 -1 0
+boolean_expressions	expr	b OR true		(or (var 11) (const 16 -1 0 "t")) :: 16 -1 0
+boolean_expressions	expr	b AND 'x'		ERROR 22P02: invalid input syntax for type boolean: "x"
+boolean_expressions	expr	b IS TRUE		(booltest IsTrue (var 11)) :: 16 -1 0
+boolean_expressions	expr	b IS NOT UNKNOWN		(booltest IsNotUnknown (var 11)) :: 16 -1 0
+boolean_expressions	expr	't' IS TRUE		(booltest IsTrue (const 16 -1 0 "t")) :: 16 -1 0
+boolean_expressions	expr	i4 IS TRUE		ERROR 42804: argument of IS TRUE must be type boolean, not type integer
+boolean_expressions	expr	i4 IS NOT FALSE		ERROR 42804: argument of IS NOT FALSE must be type boolean, not type integer
+boolean_expressions	expr	i4 IS NULL		(isnull (var 2)) :: 16 -1 0
+boolean_expressions	expr	t IS NOT NULL		(notnull (var 8)) :: 16 -1 0
+boolean_expressions	expr	NULL IS NULL		(isnull (const 705 -1 0 null)) :: 16 -1 0
+boolean_expressions	expr	ROW(i4, t) IS NULL		(isnull row (row 2249 2 (var 2) (var 8))) :: 16 -1 0
+boolean_expressions	expr	ROW(i4, t) IS NOT NULL		(notnull row (row 2249 2 (var 2) (var 8))) :: 16 -1 0
+boolean_expressions	cond	b		(var 11)
+boolean_expressions	cond	i4		ERROR 42804: argument of WHERE must be type boolean, not type integer
+boolean_expressions	cond	t		ERROR 42804: argument of WHERE must be type boolean, not type text
+boolean_expressions	cond	't'		(const 16 -1 0 "t")
+boolean_expressions	cond	'x'		ERROR 22P02: invalid input syntax for type boolean: "x"
+boolean_expressions	cond	NULL		(const 16 -1 0 null)
+boolean_expressions	cond	t = 'x' AND i4 > 5		(and (op 98 67 16 0 100 (var 8) (const 25 -1 100 "x")) (op 521 147 16 0 0 (var 2) (const 23 -1 0 "5")))
+boolean_expressions	cond	i4 + 1		ERROR 42804: argument of WHERE must be type boolean, not type integer
+in_lists	expr	i4 IN (1, 2, 3)		(saop 96 65 any 0 (var 2) (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2") (const 23 -1 0 "3"))) :: 16 -1 0
+in_lists	expr	i4 IN (1)		(op 96 65 16 0 0 (var 2) (const 23 -1 0 "1")) :: 16 -1 0
+in_lists	expr	i4 IN (1, 2.5)		(saop 1752 1718 any 0 (func 1740 1700 0 0 2 (var 2)) (array 1231 1700 false 0 (func 1740 1700 0 0 2 (const 23 -1 0 "1")) (const 1700 -1 0 "2.5"))) :: 16 -1 0
+in_lists	expr	i4 IN (1, i8)		(or (op 96 65 16 0 0 (var 2) (const 23 -1 0 "1")) (op 15 852 16 0 0 (var 2) (var 3))) :: 16 -1 0
+in_lists	expr	i4 IN (1, 2, i8)		(or (saop 96 65 any 0 (var 2) (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))) (op 15 852 16 0 0 (var 2) (var 3))) :: 16 -1 0
+in_lists	expr	i4 IN (i8)		(op 15 852 16 0 0 (var 2) (var 3)) :: 16 -1 0
+in_lists	expr	i4 IN (i2, i8)		(or (op 533 159 16 0 0 (var 2) (var 1)) (op 15 852 16 0 0 (var 2) (var 3))) :: 16 -1 0
+in_lists	expr	t IN ('a', 'b')		(saop 98 67 any 100 (var 8) (array 1009 25 false 100 (const 25 -1 100 "a") (const 25 -1 100 "b"))) :: 16 -1 0
+in_lists	expr	vc IN ('a', 'b')		(saop 98 67 any 100 (relabel 25 -1 100 2 (var 9)) (arraycoerce 1009 -1 100 2 (array 1015 1043 false 100 (const 1043 -1 100 "a") (const 1043 -1 100 "b")) (relabel 25 -1 100 2 (casetest 1043 -1 0)))) :: 16 -1 0
+in_lists	expr	bc IN ('a', 'b')		(saop 1054 1048 any 100 (var 10) (array 1014 1042 false 100 (const 1042 -1 100 "a") (const 1042 -1 100 "b"))) :: 16 -1 0
+in_lists	expr	i4 NOT IN (1, 2)		(saop 518 144 all 0 (var 2) (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))) :: 16 -1 0
+in_lists	expr	i4 IN ('1', '2')		(saop 96 65 any 0 (var 2) (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))) :: 16 -1 0
+in_lists	expr	i4 IN (1, '2')		(saop 96 65 any 0 (var 2) (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))) :: 16 -1 0
+in_lists	expr	i4 IN (1, 'x')		ERROR 22P02: invalid input syntax for type integer: "x"
+in_lists	expr	t IN (1, 2)		ERROR 42883: operator does not exist: text = integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+in_lists	expr	t IN (1)		ERROR 42883: operator does not exist: text = integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+in_lists	expr	i8 IN (1, 2)		(saop 410 467 any 0 (var 3) (array 1016 20 false 0 (func 481 20 0 0 2 (const 23 -1 0 "1")) (func 481 20 0 0 2 (const 23 -1 0 "2")))) :: 16 -1 0
+in_lists	expr	n IN (1, 2.5)		(saop 1752 1718 any 0 (var 4) (array 1231 1700 false 0 (func 1740 1700 0 0 2 (const 23 -1 0 "1")) (const 1700 -1 0 "2.5"))) :: 16 -1 0
+in_lists	expr	d IN ('2020-01-01', '2020-01-02')		(saop 1093 1086 any 0 (var 12) (array 1182 1082 false 0 (const 1082 -1 0 "2020-01-01") (const 1082 -1 0 "2020-01-02"))) :: 16 -1 0
+in_lists	expr	'a' IN ('a', 'b')		(saop 98 67 any 100 (const 25 -1 100 "a") (array 1009 25 false 100 (const 25 -1 100 "a") (const 25 -1 100 "b"))) :: 16 -1 0
+in_lists	expr	1 IN (1, 2)		(saop 96 65 any 0 (const 23 -1 0 "1") (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))) :: 16 -1 0
+in_lists	expr	NULL IN (1, 2)		(saop 96 65 any 0 (const 23 -1 0 null) (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))) :: 16 -1 0
+in_lists	expr	i4 IN (NULL, 1)		(saop 96 65 any 0 (var 2) (array 1007 23 false 0 (const 23 -1 0 null) (const 23 -1 0 "1"))) :: 16 -1 0
+in_lists	expr	tc IN ('a', 'b')		(saop 98 67 any 950 (var 18) (array 1009 25 false 100 (const 25 -1 100 "a") (const 25 -1 100 "b"))) :: 16 -1 0
+in_lists	expr	(i4, t) IN ((1, 'a'), (2, 'b'))		(or (and (op 96 65 16 0 0 (var 2) (const 23 -1 0 "1")) (op 98 67 16 0 100 (var 8) (const 25 -1 100 "a"))) (and (op 96 65 16 0 0 (var 2) (const 23 -1 0 "2")) (op 98 67 16 0 100 (var 8) (const 25 -1 100 "b")))) :: 16 -1 0
+between_comparisons	expr	i4 BETWEEN 1 AND 10		(and (op 525 150 16 0 0 (var 2) (const 23 -1 0 "1")) (op 523 149 16 0 0 (var 2) (const 23 -1 0 "10"))) :: 16 -1 0
+between_comparisons	expr	i4 NOT BETWEEN 1 AND i8		(or (op 97 66 16 0 0 (var 2) (const 23 -1 0 "1")) (op 76 855 16 0 0 (var 2) (var 3))) :: 16 -1 0
+between_comparisons	expr	i4 BETWEEN SYMMETRIC 1 AND 10		(or (and (op 525 150 16 0 0 (var 2) (const 23 -1 0 "1")) (op 523 149 16 0 0 (var 2) (const 23 -1 0 "10"))) (and (op 525 150 16 0 0 (var 2) (const 23 -1 0 "10")) (op 523 149 16 0 0 (var 2) (const 23 -1 0 "1")))) :: 16 -1 0
+between_comparisons	expr	t BETWEEN 'a' AND 'z'		(and (op 667 743 16 0 100 (var 8) (const 25 -1 100 "a")) (op 665 741 16 0 100 (var 8) (const 25 -1 100 "z"))) :: 16 -1 0
+between_comparisons	expr	d BETWEEN '2020-01-01' AND ts		(and (op 1098 1090 16 0 0 (var 12) (const 1082 -1 0 "2020-01-01")) (op 2346 2339 16 0 0 (var 12) (var 13))) :: 16 -1 0
+between_comparisons	expr	i4 BETWEEN 1.5 AND 10		(and (op 1757 1721 16 0 0 (func 1740 1700 0 0 2 (var 2)) (const 1700 -1 0 "1.5")) (op 523 149 16 0 0 (var 2) (const 23 -1 0 "10"))) :: 16 -1 0
+between_comparisons	expr	i4 BETWEEN 't' AND 10		ERROR 22P02: invalid input syntax for type integer: "t"
+between_comparisons	expr	i4 BETWEEN t AND 10		ERROR 42883: operator does not exist: integer >= text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+case_expressions	expr	CASE WHEN b THEN 1 ELSE 2.5 END		(case 1700 0 - (when (var 11) (func 1740 1700 0 0 2 (const 23 -1 0 "1"))) (const 1700 -1 0 "2.5")) :: 1700 -1 0
+case_expressions	expr	CASE WHEN b THEN 'a' END		(case 25 100 - (when (var 11) (const 25 -1 100 "a")) (const 25 -1 100 null)) :: 25 -1 100
+case_expressions	expr	CASE WHEN b THEN 'a' ELSE 'b' END		(case 25 100 - (when (var 11) (const 25 -1 100 "a")) (const 25 -1 100 "b")) :: 25 -1 100
+case_expressions	expr	CASE WHEN b THEN NULL END		(case 25 100 - (when (var 11) (const 25 -1 100 null)) (const 25 -1 100 null)) :: 25 -1 100
+case_expressions	expr	CASE i4 WHEN 1 THEN 'one' WHEN 2 THEN 'two' END		(case 25 100 (var 2) (when (op 96 65 16 0 0 (casetest 23 -1 0) (const 23 -1 0 "1")) (const 25 -1 100 "one")) (when (op 96 65 16 0 0 (casetest 23 -1 0) (const 23 -1 0 "2")) (const 25 -1 100 "two")) (const 25 -1 100 null)) :: 25 -1 100
+case_expressions	expr	CASE t WHEN 'a' THEN 1 ELSE i8 END		(case 20 0 (var 8) (when (op 98 67 16 0 100 (casetest 25 -1 100) (const 25 -1 100 "a")) (func 481 20 0 0 2 (const 23 -1 0 "1"))) (var 3)) :: 20 -1 0
+case_expressions	expr	CASE i4 WHEN i8 THEN 1 END		(case 23 0 (var 2) (when (op 15 852 16 0 0 (casetest 23 -1 0) (var 3)) (const 23 -1 0 "1")) (const 23 -1 0 null)) :: 23 -1 0
+case_expressions	expr	CASE 'x' WHEN t THEN 1 END		(case 23 0 (const 25 -1 100 "x") (when (op 98 67 16 0 100 (casetest 25 -1 100) (var 8)) (const 23 -1 0 "1")) (const 23 -1 0 null)) :: 23 -1 0
+case_expressions	expr	CASE 'x' WHEN 'y' THEN 1 END		(case 23 0 (const 25 -1 100 "x") (when (op 98 67 16 0 100 (casetest 25 -1 100) (const 25 -1 100 "y")) (const 23 -1 0 "1")) (const 23 -1 0 null)) :: 23 -1 0
+case_expressions	expr	CASE tc WHEN 'a' THEN 1 END		(case 23 0 (var 18) (when (op 98 67 16 0 950 (casetest 25 -1 950) (const 25 -1 100 "a")) (const 23 -1 0 "1")) (const 23 -1 0 null)) :: 23 -1 0
+case_expressions	expr	CASE WHEN b THEN i4 ELSE t END		ERROR 42804: CASE types text and integer cannot be matched
+case_expressions	expr	CASE WHEN i4 THEN 1 END		ERROR 42804: argument of CASE/WHEN must be type boolean, not type integer
+case_expressions	expr	CASE i4 WHEN t THEN 1 END		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+case_expressions	expr	CASE WHEN b THEN n2 ELSE n2 END		(case 1700 0 - (when (var 11) (var 5)) (var 5)) :: 1700 655366 0
+case_expressions	expr	CASE WHEN b THEN n2 ELSE n END		(case 1700 0 - (when (var 11) (var 5)) (var 4)) :: 1700 -1 0
+case_expressions	expr	CASE WHEN b THEN vc ELSE bc END		(case 1042 100 - (when (var 11) (relabel 1042 -1 100 2 (var 9))) (var 10)) :: 1042 -1 100
+case_expressions	expr	CASE WHEN b THEN vc ELSE 'x' END		(case 1043 100 - (when (var 11) (var 9)) (const 1043 -1 100 "x")) :: 1043 -1 100
+case_expressions	expr	CASE WHEN b THEN i2 WHEN b THEN i4 ELSE i8 END		(case 20 0 - (when (var 11) (func 754 20 0 0 2 (var 1))) (when (var 11) (func 481 20 0 0 2 (var 2))) (var 3)) :: 20 -1 0
+case_expressions	expr	CASE WHEN b THEN 1 ELSE f4 END		(case 700 0 - (when (var 11) (func 318 700 0 0 2 (const 23 -1 0 "1"))) (var 6)) :: 700 -1 0
+case_expressions	expr	CASE WHEN b THEN d ELSE ts END		(case 1114 0 - (when (var 11) (func 2024 1114 0 0 2 (var 12))) (var 13)) :: 1114 -1 0
+case_expressions	expr	CASE WHEN b THEN d ELSE '2020-01-01' END		(case 1082 0 - (when (var 11) (var 12)) (const 1082 -1 0 "2020-01-01")) :: 1082 -1 0
+case_expressions	expr	CASE WHEN b THEN tc ELSE t END		(case 25 950 - (when (var 11) (var 18)) (var 8)) :: 25 -1 950
+case_expressions	expr	(CASE WHEN b THEN tc ELSE tp END) IS NULL		(isnull (case 25 0 - (when (var 11) (var 18)) (var 19))) :: 16 -1 0
+coalesce_and_min_max	expr	coalesce(i4, 0)		(coalesce 23 0 (var 2) (const 23 -1 0 "0")) :: 23 -1 0
+coalesce_and_min_max	expr	coalesce(i4, 1.5)		(coalesce 1700 0 (func 1740 1700 0 0 2 (var 2)) (const 1700 -1 0 "1.5")) :: 1700 -1 0
+coalesce_and_min_max	expr	coalesce(i4, i8, i2)		(coalesce 20 0 (func 481 20 0 0 2 (var 2)) (var 3) (func 754 20 0 0 2 (var 1))) :: 20 -1 0
+coalesce_and_min_max	expr	coalesce(t, 'x')		(coalesce 25 100 (var 8) (const 25 -1 100 "x")) :: 25 -1 100
+coalesce_and_min_max	expr	coalesce(NULL, NULL)		(coalesce 25 100 (const 25 -1 100 null) (const 25 -1 100 null)) :: 25 -1 100
+coalesce_and_min_max	expr	coalesce('a', 'b')		(coalesce 25 100 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 25 -1 100
+coalesce_and_min_max	expr	coalesce(NULL, i4)		(coalesce 23 0 (const 23 -1 0 null) (var 2)) :: 23 -1 0
+coalesce_and_min_max	expr	coalesce(i4, t)		ERROR 42804: COALESCE types integer and text cannot be matched
+coalesce_and_min_max	expr	coalesce(i4, 'x')		ERROR 22P02: invalid input syntax for type integer: "x"
+coalesce_and_min_max	expr	coalesce(n2, n2)		(coalesce 1700 0 (var 5) (var 5)) :: 1700 655366 0
+coalesce_and_min_max	expr	coalesce(n2, 1)		(coalesce 1700 0 (var 5) (func 1740 1700 0 0 2 (const 23 -1 0 "1"))) :: 1700 -1 0
+coalesce_and_min_max	expr	coalesce(vc, 'x')		(coalesce 1043 100 (var 9) (const 1043 -1 100 "x")) :: 1043 -1 100
+coalesce_and_min_max	expr	coalesce(vc, t)		(coalesce 1043 100 (var 9) (relabel 1043 -1 100 2 (var 8))) :: 1043 -1 100
+coalesce_and_min_max	expr	coalesce(vc, vc)		(coalesce 1043 100 (var 9) (var 9)) :: 1043 9 100
+coalesce_and_min_max	expr	coalesce(bc, vc)		(coalesce 1042 100 (var 10) (relabel 1042 -1 100 2 (var 9))) :: 1042 -1 100
+coalesce_and_min_max	expr	coalesce(f4, i4)		(coalesce 700 0 (var 6) (func 318 700 0 0 2 (var 2))) :: 700 -1 0
+coalesce_and_min_max	expr	coalesce(d, tz)		(coalesce 1184 0 (func 1174 1184 0 0 2 (var 12)) (var 14)) :: 1184 -1 0
+coalesce_and_min_max	expr	coalesce(tc, t)		(coalesce 25 950 (var 18) (var 8)) :: 25 -1 950
+coalesce_and_min_max	expr	coalesce(tc, tp) IS NULL		(isnull (coalesce 25 0 (var 18) (var 19))) :: 16 -1 0
+coalesce_and_min_max	expr	greatest(i4, i8, 1)		(greatest 20 0 0 842 (func 481 20 0 0 2 (var 2)) (var 3) (func 481 20 0 0 2 (const 23 -1 0 "1"))) :: 20 -1 0
+coalesce_and_min_max	expr	least(t, 'a')		(least 25 100 100 360 (var 8) (const 25 -1 100 "a")) :: 25 -1 100
+coalesce_and_min_max	expr	greatest(d, ts)		(greatest 1114 0 0 2045 (func 2024 1114 0 0 2 (var 12)) (var 13)) :: 1114 -1 0
+coalesce_and_min_max	expr	greatest(i4, t)		ERROR 42804: GREATEST types integer and text cannot be matched
+coalesce_and_min_max	expr	greatest('a', 'b')		(greatest 25 100 100 360 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 25 -1 100
+coalesce_and_min_max	expr	least(n2, n2)		(least 1700 0 0 1769 (var 5) (var 5)) :: 1700 655366 0
+coalesce_and_min_max	expr	greatest(tc, t)		(greatest 25 950 950 360 (var 18) (var 8)) :: 25 -1 950
+arrays_and_rows	expr	ARRAY[1, 2]		(array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2")) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY[1, 2.5]		(array 1231 1700 false 0 (func 1740 1700 0 0 2 (const 23 -1 0 "1")) (const 1700 -1 0 "2.5")) :: 1231 -1 0
+arrays_and_rows	expr	ARRAY[i4, i8]		(array 1016 20 false 0 (func 481 20 0 0 2 (var 2)) (var 3)) :: 1016 -1 0
+arrays_and_rows	expr	ARRAY['a', 'b']		(array 1009 25 false 100 (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 1009 -1 100
+arrays_and_rows	expr	ARRAY[t, 'b']		(array 1009 25 false 100 (var 8) (const 25 -1 100 "b")) :: 1009 -1 100
+arrays_and_rows	expr	ARRAY[NULL]		(array 1009 25 false 100 (const 25 -1 100 null)) :: 1009 -1 100
+arrays_and_rows	expr	ARRAY[1, NULL]		(array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 null)) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY[]		ERROR 42P18: cannot determine type of empty array | HINT: Explicitly cast to the desired type, for example ARRAY[]::integer[].
+arrays_and_rows	expr	ARRAY[1, 'x']		ERROR 22P02: invalid input syntax for type integer: "x"
+arrays_and_rows	expr	ARRAY[i4, t]		ERROR 42804: ARRAY types integer and text cannot be matched
+arrays_and_rows	expr	ARRAY[[1, 2], [3, 4]]		(array 1007 23 true 0 (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2")) (array 1007 23 false 0 (const 23 -1 0 "3") (const 23 -1 0 "4"))) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY[ia, ia]		(array 1007 23 true 0 (var 16) (var 16)) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY[vc, vc]		(array 1015 1043 false 100 (var 9) (var 9)) :: 1015 9 100
+arrays_and_rows	expr	ARRAY[n2, n2]		(array 1231 1700 false 0 (var 5) (var 5)) :: 1231 655366 0
+arrays_and_rows	expr	ARRAY[tc, t]		(array 1009 25 false 950 (var 18) (var 8)) :: 1009 -1 950
+arrays_and_rows	expr	ARRAY[]::int4[]		(array 1007 23 false 0) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY['1', '2']::int4[]		(array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2")) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY[1, 2]::text[]		(array 1009 25 false 100 (viaio 25 100 1 (const 23 -1 0 "1")) (viaio 25 100 1 (const 23 -1 0 "2"))) :: 1009 -1 100
+arrays_and_rows	expr	ARRAY[1, 2]::numeric(10,2)[]		(array 1231 1700 false 0 (func 1703 1700 0 0 1 (func 1740 1700 0 0 2 (const 23 -1 0 "1")) (const 23 -1 0 "655366")) (func 1703 1700 0 0 1 (func 1740 1700 0 0 2 (const 23 -1 0 "2")) (const 23 -1 0 "655366"))) :: 1231 655366 0
+arrays_and_rows	expr	ARRAY[ARRAY['1'], ARRAY['2']]::int4[]		(array 1007 23 true 0 (array 1007 23 false 0 (const 23 -1 0 "1")) (array 1007 23 false 0 (const 23 -1 0 "2"))) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY[i4, i8]::int4[]		(array 1007 23 false 0 (var 2) (func 480 23 0 0 1 (var 3))) :: 1007 -1 0
+arrays_and_rows	expr	ARRAY['a']::varchar(5)[]		(array 1015 1043 false 100 (func 669 1043 100 100 1 (const 1043 -1 100 "a") (const 23 -1 0 "9") (const 16 -1 0 "t"))) :: 1015 9 100
+arrays_and_rows	expr	ARRAY[1, 2]::int4		ERROR 42846: cannot cast type integer[] to integer
+arrays_and_rows	expr	ARRAY[d]::int4[]		ERROR 42846: cannot cast type date to integer
+arrays_and_rows	expr	ROW(1, 'a') = ROW(i4, t)		(and (op 96 65 16 0 0 (const 23 -1 0 "1") (var 2)) (op 98 67 16 0 100 (const 25 -1 100 "a") (var 8))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, t) <> ROW(1, 'x')		(or (op 518 144 16 0 0 (var 2) (const 23 -1 0 "1")) (op 531 157 16 0 100 (var 8) (const 25 -1 100 "x"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4) = ROW(i8)		(op 15 852 16 0 0 (var 2) (var 3)) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4) < ROW(i8)		(op 37 854 16 0 0 (var 2) (var 3)) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, t) = ROW(1)		ERROR 42601: unequal number of entries in row expressions
+arrays_and_rows	expr	ROW(i4, t) = ROW(t, i4)		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+arrays_and_rows	expr	ROW(i4, t) < ROW(1, 'x')		(rowcompare Less (ops 97 664) (colls 0 100) (left (var 2) (var 8)) (right (const 23 -1 0 "1") (const 25 -1 100 "x"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, i8) >= ROW(i8, 2)		(rowcompare GreaterEqual (ops 82 430) (colls 0 0) (left (var 2) (var 3)) (right (var 3) (const 23 -1 0 "2"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, tc) <= ROW(1, t)		(rowcompare LessEqual (ops 523 665) (colls 0 950) (left (var 2) (var 18)) (right (const 23 -1 0 "1") (var 8))) :: 16 -1 0
+arrays_and_rows	expr	ROW(t, tc) > ROW(tc, tp)		(rowcompare Greater (ops 666 666) (colls 950 0) (left (var 8) (var 18)) (right (var 18) (var 19))) :: 16 -1 0
+arrays_and_rows	expr	ROW(ia, i4) < ROW(ia, 1)		(rowcompare Less (ops 1072 97) (colls 0 0) (left (var 16) (var 2)) (right (var 16) (const 23 -1 0 "1"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, t) < ROW(1, 2)		ERROR 42883: operator does not exist: text < integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+arrays_and_rows	expr	ROW(ia, ia) @> ROW(ia, ia)		ERROR 0A000: could not determine interpretation of row comparison operator @> | HINT: Row comparison operators must be associated with btree operator families.
+arrays_and_rows	cond	ROW(i4, t) BETWEEN ROW(1, 'a') AND ROW(2, 'b')		(and (rowcompare GreaterEqual (ops 525 667) (colls 0 100) (left (var 2) (var 8)) (right (const 23 -1 0 "1") (const 25 -1 100 "a"))) (rowcompare LessEqual (ops 523 665) (colls 0 100) (left (var 2) (var 8)) (right (const 23 -1 0 "2") (const 25 -1 100 "b"))))
+arrays_and_rows	expr	ROW(i4, t) IS DISTINCT FROM ROW(1, 'a')		(or (distinct 96 65 0 (var 2) (const 23 -1 0 "1")) (distinct 98 67 100 (var 8) (const 25 -1 100 "a"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, t) IS NOT DISTINCT FROM ROW(i8, 'a')		(not (or (distinct 15 852 0 (var 2) (var 3)) (distinct 98 67 100 (var 8) (const 25 -1 100 "a")))) :: 16 -1 0
+type_casts	expr	i4::int8		(func 481 20 0 0 1 (var 2)) :: 20 -1 0
+type_casts	expr	i4::int4		(var 2) :: 23 -1 0
+type_casts	expr	i8::int2		(func 714 21 0 0 1 (var 3)) :: 21 -1 0
+type_casts	expr	i4::text		(viaio 25 100 1 (var 2)) :: 25 -1 100
+type_casts	expr	t::int4		(viaio 23 0 1 (var 8)) :: 23 -1 0
+type_casts	expr	'5'::int4		(const 23 -1 0 "5") :: 23 -1 0
+type_casts	expr	'abc'::int4		ERROR 22P02: invalid input syntax for type integer: "abc"
+type_casts	expr	'abc'::text		(const 25 -1 100 "abc") :: 25 -1 100
+type_casts	expr	NULL::int4		(const 23 -1 0 null) :: 23 -1 0
+type_casts	expr	NULL::text		(const 25 -1 100 null) :: 25 -1 100
+type_casts	expr	1::int4		(const 23 -1 0 "1") :: 23 -1 0
+type_casts	expr	1::int8		(func 481 20 0 0 1 (const 23 -1 0 "1")) :: 20 -1 0
+type_casts	expr	1.5::int4		(func 1744 23 0 0 1 (const 1700 -1 0 "1.5")) :: 23 -1 0
+type_casts	expr	1::text		(viaio 25 100 1 (const 23 -1 0 "1")) :: 25 -1 100
+type_casts	expr	1::bool		(func 2557 16 0 0 1 (const 23 -1 0 "1")) :: 16 -1 0
+type_casts	expr	i4::numeric(10,2)		(func 1703 1700 0 0 1 (func 1740 1700 0 0 2 (var 2)) (const 23 -1 0 "655366")) :: 1700 655366 0
+type_casts	expr	n::numeric(10,2)		(func 1703 1700 0 0 1 (var 4) (const 23 -1 0 "655366")) :: 1700 655366 0
+type_casts	expr	n2::numeric(10,2)		(var 5) :: 1700 655366 0
+type_casts	expr	n2::numeric(12,3)		(func 1703 1700 0 0 1 (var 5) (const 23 -1 0 "786439")) :: 1700 786439 0
+type_casts	expr	n2::numeric		(relabel 1700 -1 0 1 (var 5)) :: 1700 -1 0
+type_casts	expr	n2::numeric(10)		(func 1703 1700 0 0 1 (var 5) (const 23 -1 0 "655364")) :: 1700 655364 0
+type_casts	expr	'1.5'::numeric(10,2)		(func 1703 1700 0 0 1 (const 1700 -1 0 "1.5") (const 23 -1 0 "655366")) :: 1700 655366 0
+type_casts	expr	1.5::numeric(10,2)		(func 1703 1700 0 0 1 (const 1700 -1 0 "1.5") (const 23 -1 0 "655366")) :: 1700 655366 0
+type_casts	expr	f8::numeric(10,2)		(func 1703 1700 0 0 1 (func 1743 1700 0 0 2 (var 7)) (const 23 -1 0 "655366")) :: 1700 655366 0
+type_casts	expr	t::varchar(5)		(func 669 1043 100 100 1 (relabel 1043 -1 100 2 (var 8)) (const 23 -1 0 "9") (const 16 -1 0 "t")) :: 1043 9 100
+type_casts	expr	t::varchar		(relabel 1043 -1 100 1 (var 8)) :: 1043 -1 100
+type_casts	expr	vc::varchar(10)		(func 669 1043 100 100 1 (var 9) (const 23 -1 0 "14") (const 16 -1 0 "t")) :: 1043 14 100
+type_casts	expr	vc::varchar(5)		(var 9) :: 1043 9 100
+type_casts	expr	vc::varchar		(relabel 1043 -1 100 1 (var 9)) :: 1043 -1 100
+type_casts	expr	vc::text		(relabel 25 -1 100 1 (var 9)) :: 25 -1 100
+type_casts	expr	vcu::varchar(5)		(func 669 1043 100 100 1 (var 26) (const 23 -1 0 "9") (const 16 -1 0 "t")) :: 1043 9 100
+type_casts	expr	t::bpchar(5)		(func 668 1042 100 100 1 (relabel 1042 -1 100 2 (var 8)) (const 23 -1 0 "9") (const 16 -1 0 "t")) :: 1042 9 100
+type_casts	expr	bc::text		(func 401 25 100 100 1 (var 10)) :: 25 -1 100
+type_casts	expr	bc::varchar		(func 401 1043 100 100 1 (var 10)) :: 1043 -1 100
+type_casts	expr	bc::bpchar(10)		(func 668 1042 100 100 1 (var 10) (const 23 -1 0 "14") (const 16 -1 0 "t")) :: 1042 14 100
+type_casts	expr	vc::bpchar(5)		(func 668 1042 100 100 1 (relabel 1042 -1 100 2 (var 9)) (const 23 -1 0 "9") (const 16 -1 0 "t")) :: 1042 9 100
+type_casts	expr	i4::varchar(5)		(func 669 1043 100 100 1 (viaio 1043 100 2 (var 2)) (const 23 -1 0 "9") (const 16 -1 0 "t")) :: 1043 9 100
+type_casts	expr	i4::bpchar(5)		(func 668 1042 100 100 1 (viaio 1042 100 2 (var 2)) (const 23 -1 0 "9") (const 16 -1 0 "t")) :: 1042 9 100
+type_casts	expr	'abc'::varchar(2)		(func 669 1043 100 100 1 (const 1043 -1 100 "abc") (const 23 -1 0 "6") (const 16 -1 0 "t")) :: 1043 6 100
+type_casts	expr	'abc'::bpchar(5)		(func 668 1042 100 100 1 (const 1042 -1 100 "abc") (const 23 -1 0 "9") (const 16 -1 0 "t")) :: 1042 9 100
+type_casts	expr	ts::timestamp(3)		(func 1961 1114 0 0 1 (var 13) (const 23 -1 0 "3")) :: 1114 3 0
+type_casts	expr	'2020-01-01'::timestamp(3)		(func 1961 1114 0 0 1 (const 1114 -1 0 "2020-01-01 00:00:00") (const 23 -1 0 "3")) :: 1114 3 0
+type_casts	expr	tz::timestamp		(func 2027 1114 0 0 1 (var 14)) :: 1114 -1 0
+type_casts	expr	tz::timestamptz(3)		(func 1967 1184 0 0 1 (var 14) (const 23 -1 0 "3")) :: 1184 3 0
+type_casts	expr	d::timestamp		(func 2024 1114 0 0 1 (var 12)) :: 1114 -1 0
+type_casts	expr	d::timestamp(3)		(func 1961 1114 0 0 1 (func 2024 1114 0 0 2 (var 12)) (const 23 -1 0 "3")) :: 1114 3 0
+type_casts	expr	ts::date		(func 2029 1082 0 0 1 (var 13)) :: 1082 -1 0
+type_casts	expr	tm::time(2)		(func 1968 1083 0 0 1 (var 24) (const 23 -1 0 "2")) :: 1083 2 0
+type_casts	expr	i4::bool		(func 2557 16 0 0 1 (var 2)) :: 16 -1 0
+type_casts	expr	b::int4		(func 2558 23 0 0 1 (var 11)) :: 23 -1 0
+type_casts	expr	b::text		(func 2971 25 100 0 1 (var 11)) :: 25 -1 100
+type_casts	expr	i4::float8		(func 316 701 0 0 1 (var 2)) :: 701 -1 0
+type_casts	expr	f8::int4		(func 317 23 0 0 1 (var 7)) :: 23 -1 0
+type_casts	expr	t::date		(viaio 1082 0 1 (var 8)) :: 1082 -1 0
+type_casts	expr	d::text		(viaio 25 100 1 (var 12)) :: 25 -1 100
+type_casts	expr	t::name		(func 407 19 100 100 1 (var 8)) :: 19 -1 100
+type_casts	expr	nm::text		(func 406 25 950 950 1 (var 20)) :: 25 -1 950
+type_casts	expr	t::jsonb		(viaio 3802 0 1 (var 8)) :: 3802 -1 0
+type_casts	expr	j::text		(viaio 25 100 1 (var 22)) :: 25 -1 100
+type_casts	expr	i4::oid		(relabel 26 -1 0 1 (var 2)) :: 26 -1 0
+type_casts	expr	i8::oid		(func 1287 26 0 0 1 (var 3)) :: 26 -1 0
+type_casts	expr	t::bytea		(viaio 17 0 1 (var 8)) :: 17 -1 0
+type_casts	expr	t::uuid		(viaio 2950 0 1 (var 8)) :: 2950 -1 0
+type_casts	expr	ia::int8[]		(arraycoerce 1016 -1 0 1 (var 16) (func 481 20 0 0 1 (casetest 23 -1 0))) :: 1016 -1 0
+type_casts	expr	ia::text[]		(arraycoerce 1009 -1 100 1 (var 16) (viaio 25 100 1 (casetest 23 -1 0))) :: 1009 -1 100
+type_casts	expr	ta::int4[]		(arraycoerce 1007 -1 0 1 (var 17) (viaio 23 0 1 (casetest 25 -1 0))) :: 1007 -1 0
+type_casts	expr	ta::varchar(5)[]		(arraycoerce 1015 9 100 1 (var 17) (func 669 1043 100 100 1 (relabel 1043 -1 100 2 (casetest 25 -1 0)) (const 23 -1 0 "9") (const 16 -1 0 "t"))) :: 1015 9 100
+type_casts	expr	ia::numeric(10,2)[]		(arraycoerce 1231 655366 0 1 (var 16) (func 1703 1700 0 0 1 (func 1740 1700 0 0 2 (casetest 23 -1 0)) (const 23 -1 0 "655366"))) :: 1231 655366 0
+type_casts	expr	ia::int4[]		(var 16) :: 1007 -1 0
+type_casts	expr	'{1,2}'::int4[]		(const 1007 -1 0 "{1,2}") :: 1007 -1 0
+type_casts	expr	ia::text		(viaio 25 100 1 (var 16)) :: 25 -1 100
+type_casts	expr	t::int4[]		(viaio 1007 0 1 (var 8)) :: 1007 -1 0
+type_casts	expr	i4::date		ERROR 42846: cannot cast type integer to date
+type_casts	expr	i4::int4[]		ERROR 42846: cannot cast type integer to integer[]
+type_casts	expr	ia::int4		ERROR 42846: cannot cast type integer[] to integer
+type_casts	expr	b::numeric		ERROR 42846: cannot cast type boolean to numeric
+type_casts	expr	i4::jsonb		ERROR 42846: cannot cast type integer to jsonb
+type_casts	expr	ts::int4		ERROR 42846: cannot cast type timestamp without time zone to integer
+type_casts	expr	t::nonexistent		ERROR 42704: type "nonexistent" does not exist
+type_casts	expr	i4::numeric(0)		ERROR 22023: NUMERIC precision 0 must be between 1 and 1000
+type_casts	expr	i4::int4(3)		ERROR 42601: type modifier is not allowed for type "int4"
+type_casts	expr	i4::text::int8		(viaio 20 0 1 (viaio 25 100 1 (var 2))) :: 20 -1 0
+type_casts	expr	'5'::text::int4		(viaio 23 0 1 (const 25 -1 100 "5")) :: 23 -1 0
+function_calls	expr	abs(i4)		(func 1397 23 0 0 0 (var 2)) :: 23 -1 0
+function_calls	expr	abs(i2)		(func 1398 21 0 0 0 (var 1)) :: 21 -1 0
+function_calls	expr	abs(n)		(func 1705 1700 0 0 0 (var 4)) :: 1700 -1 0
+function_calls	expr	abs(1.5)		(func 1705 1700 0 0 0 (const 1700 -1 0 "1.5")) :: 1700 -1 0
+function_calls	expr	abs('1')		(func 1395 701 0 0 0 (const 701 -1 0 "1")) :: 701 -1 0
+function_calls	expr	abs(t)		ERROR 42883: function abs(text) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	length(t)		(func 1317 23 0 100 0 (var 8)) :: 23 -1 0
+function_calls	expr	length(vc)		(func 1317 23 0 100 0 (relabel 25 -1 100 2 (var 9))) :: 23 -1 0
+function_calls	expr	length(bc)		(func 1318 23 0 100 0 (var 10)) :: 23 -1 0
+function_calls	expr	length('abc')		(func 1317 23 0 100 0 (const 25 -1 100 "abc")) :: 23 -1 0
+function_calls	expr	length(nm)		(func 1317 23 0 950 0 (func 406 25 950 950 2 (var 20))) :: 23 -1 0
+function_calls	expr	length(i4)		ERROR 42883: function length(integer) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	length(NULL)		(func 1317 23 0 100 0 (const 25 -1 100 null)) :: 23 -1 0
+function_calls	expr	upper(t)		(func 871 25 100 100 0 (var 8)) :: 25 -1 100
+function_calls	expr	upper('a')		(func 871 25 100 100 0 (const 25 -1 100 "a")) :: 25 -1 100
+function_calls	expr	upper(vc)		(func 871 25 100 100 0 (relabel 25 -1 100 2 (var 9))) :: 25 -1 100
+function_calls	expr	upper(tc)		(func 871 25 950 950 0 (var 18)) :: 25 -1 950
+function_calls	expr	lower(nm)		(func 870 25 950 950 0 (func 406 25 950 950 2 (var 20))) :: 25 -1 950
+function_calls	expr	substr(t, 1, 2)		(func 877 25 100 100 0 (var 8) (const 23 -1 0 "1") (const 23 -1 0 "2")) :: 25 -1 100
+function_calls	expr	substr(t, i8)		ERROR 42883: function substr(text, bigint) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	substr(t, '1')		(func 883 25 100 100 0 (var 8) (const 23 -1 0 "1")) :: 25 -1 100
+function_calls	expr	round(n, 2)		(func 1707 1700 0 0 0 (var 4) (const 23 -1 0 "2")) :: 1700 -1 0
+function_calls	expr	round(f8)		(func 1342 701 0 0 0 (var 7)) :: 701 -1 0
+function_calls	expr	round(i4)		(func 1342 701 0 0 0 (func 316 701 0 0 2 (var 2))) :: 701 -1 0
+function_calls	expr	round(f8, 2)		ERROR 42883: function round(double precision, integer) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	round(i4, 2)		(func 1707 1700 0 0 0 (func 1740 1700 0 0 2 (var 2)) (const 23 -1 0 "2")) :: 1700 -1 0
+function_calls	expr	power(i4, 2)		(func 1368 701 0 0 0 (func 316 701 0 0 2 (var 2)) (func 316 701 0 0 2 (const 23 -1 0 "2"))) :: 701 -1 0
+function_calls	expr	power(n, 2)		(func 2169 1700 0 0 0 (var 4) (func 1740 1700 0 0 2 (const 23 -1 0 "2"))) :: 1700 -1 0
+function_calls	expr	sqrt(i4)		(func 1344 701 0 0 0 (func 316 701 0 0 2 (var 2))) :: 701 -1 0
+function_calls	expr	sqrt(n)		(func 1730 1700 0 0 0 (var 4)) :: 1700 -1 0
+function_calls	expr	mod(i4, i8)		(func 947 20 0 0 0 (func 481 20 0 0 2 (var 2)) (var 3)) :: 20 -1 0
+function_calls	expr	mod(i4, 2)		(func 941 23 0 0 0 (var 2) (const 23 -1 0 "2")) :: 23 -1 0
+function_calls	expr	mod(i2, i4)		(func 941 23 0 0 0 (func 313 23 0 0 2 (var 1)) (var 2)) :: 23 -1 0
+function_calls	expr	div(n, 2)		(func 1973 1700 0 0 0 (var 4) (func 1740 1700 0 0 2 (const 23 -1 0 "2"))) :: 1700 -1 0
+function_calls	expr	trunc(f4)		(func 1343 701 0 0 0 (func 311 701 0 0 2 (var 6))) :: 701 -1 0
+function_calls	expr	ceil(i4)		(func 2308 701 0 0 0 (func 316 701 0 0 2 (var 2))) :: 701 -1 0
+function_calls	expr	lpad(t, 5)		(func 879 25 100 100 0 (var 8) (const 23 -1 0 "5")) :: 25 -1 100
+function_calls	expr	lpad(t, 5, 'x')		(func 873 25 100 100 0 (var 8) (const 23 -1 0 "5") (const 25 -1 100 "x")) :: 25 -1 100
+function_calls	expr	repeat('a', 3)		(func 1622 25 100 100 0 (const 25 -1 100 "a") (const 23 -1 0 "3")) :: 25 -1 100
+function_calls	expr	to_char(ts, 'YYYY')		(func 2049 25 100 100 0 (var 13) (const 25 -1 100 "YYYY")) :: 25 -1 100
+function_calls	expr	to_char(i4, '999')		(func 1773 25 100 100 0 (var 2) (const 25 -1 100 "999")) :: 25 -1 100
+function_calls	expr	to_char(d, 'YYYY')		(func 1770 25 100 100 0 (func 1174 1184 0 0 2 (var 12)) (const 25 -1 100 "YYYY")) :: 25 -1 100
+function_calls	expr	date_trunc('day', ts)		(func 2020 1114 0 100 0 (const 25 -1 100 "day") (var 13)) :: 1114 -1 0
+function_calls	expr	date_trunc('day', d)		(func 1217 1184 0 100 0 (const 25 -1 100 "day") (func 1174 1184 0 0 2 (var 12))) :: 1184 -1 0
+function_calls	expr	date_part('year', d)		(func 1384 701 0 100 0 (const 25 -1 100 "year") (var 12)) :: 701 -1 0
+function_calls	expr	now()		(func 1299 1184 0 0 0) :: 1184 -1 0
+function_calls	expr	pg_catalog.upper(t)		(func 871 25 100 100 0 (var 8)) :: 25 -1 100
+function_calls	expr	nosuch.upper(t)		ERROR 3F000: schema "nosuch" does not exist
+function_calls	expr	nosuchfn(1)		ERROR 42883: function nosuchfn(integer) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	nosuchfn()		ERROR 42883: function nosuchfn() does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	upper(t, t)		ERROR 42883: function upper(text, text) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	int4('7')		(const 23 -1 0 "7") :: 23 -1 0
+function_calls	expr	text(i4)		(viaio 25 100 0 (var 2)) :: 25 -1 100
+function_calls	expr	int8(i4)		(func 481 20 0 0 0 (var 2)) :: 20 -1 0
+function_calls	expr	int4(t)		(viaio 23 0 0 (var 8)) :: 23 -1 0
+function_calls	expr	float8('1.5')		(const 701 -1 0 "1.5") :: 701 -1 0
+function_calls	expr	date(ts)		(func 2029 1082 0 0 0 (var 13)) :: 1082 -1 0
+function_calls	expr	text(nm)		(func 406 25 950 950 0 (var 20)) :: 25 -1 950
+function_calls	expr	int4(d)		ERROR 42883: function int4(date) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	pg_catalog.int4(t)		(viaio 23 0 0 (var 8)) :: 23 -1 0
+function_calls	funcdefaults	make_interval(int4,int4,int4,int4,int4,int4,float8)	0	(const 23 -1 0 "0") (const 23 -1 0 "0") (const 23 -1 0 "0") (const 23 -1 0 "0") (const 23 -1 0 "0") (const 23 -1 0 "0") (func 1746 701 0 0 2 (const 1700 -1 0 "0.0"))
+function_calls	funcdefaults	make_interval(int4,int4,int4,int4,int4,int4,float8)	2	(const 23 -1 0 "0") (const 23 -1 0 "0") (const 23 -1 0 "0") (const 23 -1 0 "0") (func 1746 701 0 0 2 (const 1700 -1 0 "0.0"))
+function_calls	expr	row_number()		ERROR 42809: window function row_number requires an OVER clause
+function_calls	expr	abs(*)		ERROR 42883: function abs() does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+function_calls	expr	abs(DISTINCT i4)		ERROR 42809: DISTINCT specified, but abs is not an aggregate function
+function_calls	expr	upper(t ORDER BY t)		ERROR 42809: ORDER BY specified, but upper is not an aggregate function
+function_calls	expr	upper(t) FILTER (WHERE b)		ERROR 42809: FILTER specified, but upper is not an aggregate function
+variadic_and_polymorphic_calls	expr	concat(t, i4, d)		(func 3058 25 100 100 0 (var 8) (var 2) (var 12)) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	concat('a', 'b')		(func 3058 25 100 0 0 (const 705 -1 0 "a") (const 705 -1 0 "b")) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	concat(i4)		(func 3058 25 100 0 0 (var 2)) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	concat()		ERROR 42883: function concat() does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+variadic_and_polymorphic_calls	expr	concat_ws(',', t, i4)		(func 3059 25 100 100 0 (const 25 -1 100 ",") (var 8) (var 2)) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	format('%s %s', t, i4)		(func 3539 25 100 100 0 (const 25 -1 100 "%s %s") (var 8) (var 2)) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	format('x')		(func 3540 25 100 100 0 (const 25 -1 100 "x")) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	format(t)		(func 3540 25 100 100 0 (var 8)) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	num_nulls(i4, t)		(func 438 23 0 100 0 (var 2) (var 8)) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	jsonb_build_object('a', i4)		(func 3273 3802 0 0 0 (const 705 -1 0 "a") (var 2)) :: 3802 -1 0
+variadic_and_polymorphic_calls	expr	jsonb_build_array(1, t)		(func 3271 3802 0 100 0 (const 23 -1 0 "1") (var 8)) :: 3802 -1 0
+variadic_and_polymorphic_calls	expr	array_length(ia, 1)		(func 2176 23 0 0 0 (var 16) (const 23 -1 0 "1")) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	array_length(ta, 1)		(func 2176 23 0 100 0 (var 17) (const 23 -1 0 "1")) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	array_length(i4, 1)		ERROR 42883: function array_length(integer, integer) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+variadic_and_polymorphic_calls	expr	array_length('{1}', 1)		ERROR 42804: could not determine polymorphic type because input has type unknown
+variadic_and_polymorphic_calls	expr	array_append(ia, 1)		(func 378 1007 0 0 0 (var 16) (const 23 -1 0 "1")) :: 1007 -1 0
+variadic_and_polymorphic_calls	expr	array_append(ia, i8)		(func 378 1016 0 0 0 (arraycoerce 1016 -1 0 2 (var 16) (func 481 20 0 0 2 (casetest 23 -1 0))) (var 3)) :: 1016 -1 0
+variadic_and_polymorphic_calls	expr	array_append(ia, '1')		(func 378 1007 0 0 0 (var 16) (const 23 -1 0 "1")) :: 1007 -1 0
+variadic_and_polymorphic_calls	expr	array_append(ta, 'x')		(func 378 1009 100 100 0 (var 17) (const 25 -1 100 "x")) :: 1009 -1 100
+variadic_and_polymorphic_calls	expr	array_append(ia, t)		ERROR 42883: function array_append(integer[], text) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+variadic_and_polymorphic_calls	expr	array_append(NULL, 1)		(func 378 1007 0 0 0 (const 1007 -1 0 null) (const 23 -1 0 "1")) :: 1007 -1 0
+variadic_and_polymorphic_calls	expr	array_cat(ia, ia)		(func 383 1007 0 0 0 (var 16) (var 16)) :: 1007 -1 0
+variadic_and_polymorphic_calls	expr	array_cat(ia, ta)		ERROR 42883: function array_cat(integer[], text[]) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+variadic_and_polymorphic_calls	expr	array_position(ta, 'x')		(func 3277 23 0 100 0 (var 17) (const 25 -1 100 "x")) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	array_position(ia, 1)		(func 3277 23 0 0 0 (var 16) (const 23 -1 0 "1")) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	array_remove(ia, 1)		(func 3167 1007 0 0 0 (var 16) (const 23 -1 0 "1")) :: 1007 -1 0
+variadic_and_polymorphic_calls	expr	array_to_string(ia, ',')		(func 395 25 100 100 0 (var 16) (const 25 -1 100 ",")) :: 25 -1 100
+variadic_and_polymorphic_calls	expr	cardinality(ia)		(func 3179 23 0 0 0 (var 16)) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	array_ndims('x')		ERROR 42804: could not determine polymorphic type because input has type unknown
+variadic_and_polymorphic_calls	expr	coalesce(array_length(ia, 1), 0)		(coalesce 23 0 (func 2176 23 0 0 0 (var 16) (const 23 -1 0 "1")) (const 23 -1 0 "0")) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	nullif(length(t), 0)		(nullif 96 65 23 0 0 (func 1317 23 0 100 0 (var 8)) (const 23 -1 0 "0")) :: 23 -1 0
+variadic_and_polymorphic_calls	expr	lower(upper(t) || 'x')		(func 870 25 100 100 0 (op 654 1258 25 100 100 (func 871 25 100 100 0 (var 8)) (const 25 -1 100 "x"))) :: 25 -1 100
+aggregate_calls	expr	sum(i4)		(agg 2108 20 0 0 (direct) (args (var 2)) (order) -) :: 20 -1 0
+aggregate_calls	expr	sum(i2)		(agg 2109 20 0 0 (direct) (args (var 1)) (order) -) :: 20 -1 0
+aggregate_calls	expr	sum(i8)		(agg 2107 1700 0 0 (direct) (args (var 3)) (order) -) :: 1700 -1 0
+aggregate_calls	expr	sum(n2)		(agg 2114 1700 0 0 (direct) (args (var 5)) (order) -) :: 1700 -1 0
+aggregate_calls	expr	sum(f4)		(agg 2110 700 0 0 (direct) (args (var 6)) (order) -) :: 700 -1 0
+aggregate_calls	expr	sum(iv)		(agg 2113 1186 0 0 (direct) (args (var 15)) (order) -) :: 1186 -1 0
+aggregate_calls	expr	sum('1')		ERROR 42725: function sum(unknown) is not unique | HINT: Could not choose a best candidate function. You might need to add explicit type casts.
+aggregate_calls	expr	avg(i4)		(agg 2101 1700 0 0 (direct) (args (var 2)) (order) -) :: 1700 -1 0
+aggregate_calls	expr	avg(f8)		(agg 2105 701 0 0 (direct) (args (var 7)) (order) -) :: 701 -1 0
+aggregate_calls	expr	count(*)		(agg 2803 20 0 0 (direct) (args) (order) -) :: 20 -1 0
+aggregate_calls	expr	count(t)		(agg 2147 20 0 100 (direct) (args (var 8)) (order) -) :: 20 -1 0
+aggregate_calls	expr	count(1)		(agg 2147 20 0 0 (direct) (args (const 23 -1 0 "1")) (order) -) :: 20 -1 0
+aggregate_calls	expr	count('x')		(agg 2147 20 0 0 (direct) (args (const 705 -1 0 "x")) (order) -) :: 20 -1 0
+aggregate_calls	expr	count(DISTINCT 'x')		(agg 2147 20 0 100 (direct) (args (const 25 -1 100 "x")) (order) -) :: 20 -1 0
+aggregate_calls	expr	max(t)		(agg 2129 25 100 100 (direct) (args (var 8)) (order) -) :: 25 -1 100
+aggregate_calls	expr	max(vc)		(agg 2129 25 100 100 (direct) (args (relabel 25 -1 100 2 (var 9))) (order) -) :: 25 -1 100
+aggregate_calls	expr	max(bc)		(agg 2244 1042 100 100 (direct) (args (var 10)) (order) -) :: 1042 -1 100
+aggregate_calls	expr	max(tc)		(agg 2129 25 950 950 (direct) (args (var 18)) (order) -) :: 25 -1 950
+aggregate_calls	expr	max('a')		(agg 2129 25 100 100 (direct) (args (const 25 -1 100 "a")) (order) -) :: 25 -1 100
+aggregate_calls	expr	min(d)		(agg 2138 1082 0 0 (direct) (args (var 12)) (order) -) :: 1082 -1 0
+aggregate_calls	expr	min(ia)		(agg 2051 1007 0 0 (direct) (args (var 16)) (order) -) :: 1007 -1 0
+aggregate_calls	expr	max(b)		ERROR 42883: function max(boolean) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	max(j)		ERROR 42883: function max(jsonb) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	bool_and(b)		(agg 2517 16 0 0 (direct) (args (var 11)) (order) -) :: 16 -1 0
+aggregate_calls	expr	bool_or(i4)		ERROR 42883: function bool_or(integer) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	array_agg(i4)		(agg 2335 1007 0 0 (direct) (args (var 2)) (order) -) :: 1007 -1 0
+aggregate_calls	expr	array_agg(ia)		(agg 4053 1007 0 0 (direct) (args (var 16)) (order) -) :: 1007 -1 0
+aggregate_calls	expr	array_agg(t)		(agg 2335 1009 100 100 (direct) (args (var 8)) (order) -) :: 1009 -1 100
+aggregate_calls	expr	array_agg(t ORDER BY i4)		(agg 2335 1009 100 100 (direct) (args (var 8)) (order (var 2)) -) :: 1009 -1 100
+aggregate_calls	expr	array_agg(i4 ORDER BY 'x')		(agg 2335 1007 0 0 (direct) (args (var 2)) (order (const 25 -1 100 "x")) -) :: 1007 -1 0
+aggregate_calls	expr	string_agg(t, ',')		(agg 3538 25 100 100 (direct) (args (var 8) (const 25 -1 100 ",")) (order) -) :: 25 -1 100
+aggregate_calls	expr	string_agg(vc, ',')		(agg 3538 25 100 100 (direct) (args (relabel 25 -1 100 2 (var 9)) (const 25 -1 100 ",")) (order) -) :: 25 -1 100
+aggregate_calls	expr	string_agg(i4, ',')		ERROR 42883: function string_agg(integer, unknown) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	string_agg(t, ',' ORDER BY t)		(agg 3538 25 100 100 (direct) (args (var 8) (const 25 -1 100 ",")) (order (var 8)) -) :: 25 -1 100
+aggregate_calls	expr	string_agg(tc, tp) IS NULL		(isnull (agg 3538 25 0 0 (direct) (args (var 18) (var 19)) (order) -)) :: 16 -1 0
+aggregate_calls	expr	sum(i4) FILTER (WHERE b)		(agg 2108 20 0 0 (direct) (args (var 2)) (order) (var 11)) :: 20 -1 0
+aggregate_calls	expr	sum(i4) FILTER (WHERE i4)		ERROR 42804: argument of FILTER must be type boolean, not type integer
+aggregate_calls	expr	count(*) FILTER (WHERE i4 > 0)		(agg 2803 20 0 0 (direct) (args) (order) (op 521 147 16 0 0 (var 2) (const 23 -1 0 "0"))) :: 20 -1 0
+aggregate_calls	expr	sum(i4) + 1		(op 688 1274 20 0 0 (agg 2108 20 0 0 (direct) (args (var 2)) (order) -) (const 23 -1 0 "1")) :: 20 -1 0
+aggregate_calls	expr	sum(i4) / count(*)		(op 687 466 20 0 0 (agg 2108 20 0 0 (direct) (args (var 2)) (order) -) (agg 2803 20 0 0 (direct) (args) (order) -)) :: 20 -1 0
+aggregate_calls	expr	coalesce(sum(i4), 0)		(coalesce 20 0 (agg 2108 20 0 0 (direct) (args (var 2)) (order) -) (func 481 20 0 0 2 (const 23 -1 0 "0"))) :: 20 -1 0
+aggregate_calls	expr	sum(t)		ERROR 42883: function sum(text) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	sum(*)		ERROR 42883: function sum() does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	count()		ERROR 42809: count(*) must be used to call a parameterless aggregate function
+aggregate_calls	expr	sum(i4, i4)		ERROR 42883: function sum(integer, integer) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	percentile_cont(0.5) WITHIN GROUP (ORDER BY f8)		(agg 3974 701 0 0 (direct (func 1746 701 0 0 2 (const 1700 -1 0 "0.5"))) (args (var 7)) (order (var 7)) -) :: 701 -1 0
+aggregate_calls	expr	percentile_cont(0.5) WITHIN GROUP (ORDER BY i4)		(agg 3974 701 0 0 (direct (func 1746 701 0 0 2 (const 1700 -1 0 "0.5"))) (args (func 316 701 0 0 2 (var 2))) (order (func 316 701 0 0 2 (var 2))) -) :: 701 -1 0
+aggregate_calls	expr	percentile_disc(0.5) WITHIN GROUP (ORDER BY t)		(agg 3972 25 100 100 (direct (func 1746 701 0 0 2 (const 1700 -1 0 "0.5"))) (args (var 8)) (order (var 8)) -) :: 25 -1 100
+aggregate_calls	expr	percentile_disc(0.5) WITHIN GROUP (ORDER BY 'x')		ERROR 42804: could not determine polymorphic type because input has type unknown
+aggregate_calls	expr	mode() WITHIN GROUP (ORDER BY i4)		(agg 3984 23 0 0 (direct) (args (var 2)) (order (var 2)) -) :: 23 -1 0
+aggregate_calls	expr	mode() WITHIN GROUP (ORDER BY tc)		(agg 3984 25 950 950 (direct) (args (var 18)) (order (var 18)) -) :: 25 -1 950
+aggregate_calls	expr	rank(1) WITHIN GROUP (ORDER BY i4)		(agg 3986 20 0 0 (direct (const 23 -1 0 "1")) (args (var 2)) (order (var 2)) -) :: 20 -1 0
+aggregate_calls	expr	rank(1) WITHIN GROUP (ORDER BY i8)		(agg 3986 20 0 0 (direct (func 481 20 0 0 2 (const 23 -1 0 "1"))) (args (var 3)) (order (var 3)) -) :: 20 -1 0
+aggregate_calls	expr	rank('a') WITHIN GROUP (ORDER BY t)		(agg 3986 20 0 0 (direct (const 25 -1 100 "a")) (args (var 8)) (order (var 8)) -) :: 20 -1 0
+aggregate_calls	expr	rank('a') WITHIN GROUP (ORDER BY tc)		(agg 3986 20 0 0 (direct (const 25 -1 100 "a")) (args (var 18)) (order (var 18)) -) :: 20 -1 0
+aggregate_calls	expr	rank(1, 2) WITHIN GROUP (ORDER BY i4)		ERROR 42883: function rank(integer, integer, integer) does not exist | HINT: To use the hypothetical-set aggregate rank, the number of hypothetical direct arguments (here 2) must match the number of ordering columns (here 1).
+aggregate_calls	expr	sum(i4) WITHIN GROUP (ORDER BY i4)		ERROR 42883: function sum(integer, integer) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	mode()		ERROR 42883: function mode() does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	percentile_cont(0.5)		ERROR 42883: function percentile_cont(numeric) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+aggregate_calls	expr	percentile_cont(0.5, 1) WITHIN GROUP (ORDER BY f8)		ERROR 42883: function percentile_cont(numeric, integer, double precision) does not exist | HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+collation_assignment	expr	t COLLATE "C"		(collate 950 (var 8)) :: 25 -1 950
+collation_assignment	expr	'a' COLLATE "C"		(collate 950 (const 25 -1 100 "a")) :: 25 -1 950
+collation_assignment	expr	t COLLATE "C" = 'a'		(op 98 67 16 0 950 (collate 950 (var 8)) (const 25 -1 100 "a")) :: 16 -1 0
+collation_assignment	expr	t = 'a' COLLATE "C"		(op 98 67 16 0 950 (var 8) (collate 950 (const 25 -1 100 "a"))) :: 16 -1 0
+collation_assignment	expr	tc = tp		(op 98 67 16 0 0 (var 18) (var 19)) :: 16 -1 0
+collation_assignment	expr	tc = t		(op 98 67 16 0 950 (var 18) (var 8)) :: 16 -1 0
+collation_assignment	expr	t = tc		(op 98 67 16 0 950 (var 8) (var 18)) :: 16 -1 0
+collation_assignment	expr	tc = 'x'		(op 98 67 16 0 950 (var 18) (const 25 -1 100 "x")) :: 16 -1 0
+collation_assignment	expr	(tc || tp) IS NULL		(isnull (op 654 1258 25 0 0 (var 18) (var 19))) :: 16 -1 0
+collation_assignment	expr	tc || t		(op 654 1258 25 950 950 (var 18) (var 8)) :: 25 -1 950
+collation_assignment	expr	(tc || tp) = t		(op 98 67 16 0 0 (op 654 1258 25 0 0 (var 18) (var 19)) (var 8)) :: 16 -1 0
+collation_assignment	expr	t COLLATE "C" = t COLLATE "POSIX"		ERROR 42P21: collation mismatch between explicit collations "C" and "POSIX"
+collation_assignment	expr	t COLLATE "C" = t COLLATE "C"		(op 98 67 16 0 950 (collate 950 (var 8)) (collate 950 (var 8))) :: 16 -1 0
+collation_assignment	expr	tc = tp COLLATE "C"		(op 98 67 16 0 950 (var 18) (collate 950 (var 19))) :: 16 -1 0
+collation_assignment	expr	upper(tc)		(func 871 25 950 950 0 (var 18)) :: 25 -1 950
+collation_assignment	expr	upper(t COLLATE "C")		(func 871 25 950 950 0 (collate 950 (var 8))) :: 25 -1 950
+collation_assignment	expr	lower(t COLLATE "C") = tp		(op 98 67 16 0 950 (func 870 25 950 950 0 (collate 950 (var 8))) (var 19)) :: 16 -1 0
+collation_assignment	expr	i4 COLLATE "C"		ERROR 42804: collations are not supported by type integer
+collation_assignment	expr	t COLLATE "nope"		ERROR 42704: collation "nope" for encoding "UTF8" does not exist
+collation_assignment	expr	t COLLATE "default"		(collate 100 (var 8)) :: 25 -1 100
+collation_assignment	expr	length(tc)		(func 1317 23 0 950 0 (var 18)) :: 23 -1 0
+collation_assignment	expr	length(tc || tp)		(func 1317 23 0 0 0 (op 654 1258 25 0 0 (var 18) (var 19))) :: 23 -1 0
+collation_assignment	expr	nm = tp		(op 254 240 16 0 0 (var 20) (var 19)) :: 16 -1 0
+collation_assignment	expr	t::varchar(5) COLLATE "C"		(collate 950 (func 669 1043 100 100 1 (relabel 1043 -1 100 2 (var 8)) (const 23 -1 0 "9") (const 16 -1 0 "t"))) :: 1043 9 950
+collation_assignment	expr	(t COLLATE "C")::varchar(5)		(collate 950 (func 669 1043 100 100 1 (relabel 1043 -1 100 2 (var 8)) (const 23 -1 0 "9") (const 16 -1 0 "t"))) :: 1043 9 950
+collation_assignment	expr	tc::varchar		(relabel 1043 -1 950 1 (var 18)) :: 1043 -1 950
+collation_assignment	expr	tc::int4		(viaio 23 0 1 (var 18)) :: 23 -1 0
+collation_assignment	expr	i4::text || tc		(op 654 1258 25 950 950 (viaio 25 100 1 (var 2)) (var 18)) :: 25 -1 950
+collation_assignment	expr	ARRAY[tc, tp] IS NULL		(isnull (array 1009 25 false 0 (var 18) (var 19))) :: 16 -1 0
+collation_assignment	expr	ARRAY[t COLLATE "C"]		(array 1009 25 false 950 (collate 950 (var 8))) :: 1009 -1 950
+collation_assignment	expr	tc IN (tp, 'x')		(or (op 98 67 16 0 0 (var 18) (var 19)) (op 98 67 16 0 950 (var 18) (const 25 -1 100 "x"))) :: 16 -1 0
+collation_assignment	expr	tc BETWEEN t AND tp		(and (op 667 743 16 0 950 (var 18) (var 8)) (op 665 741 16 0 0 (var 18) (var 19))) :: 16 -1 0
+collation_assignment	expr	ROW(tc, i4) = ROW(tp, 1)		(and (op 98 67 16 0 0 (var 18) (var 19)) (op 96 65 16 0 0 (var 2) (const 23 -1 0 "1"))) :: 16 -1 0
+collation_assignment	expr	nullif(tc, t)		(nullif 98 67 25 950 950 (var 18) (var 8)) :: 25 -1 950
+collation_assignment	expr	t = ANY (ARRAY[tc])		(saop 98 67 any 950 (var 8) (array 1009 25 false 950 (var 18))) :: 16 -1 0
+collation_assignment	expr	ta || tc		(op 349 378 1009 950 950 (var 17) (var 18)) :: 1009 -1 950
+collation_assignment	expr	max(t COLLATE "C")		(agg 2129 25 950 950 (direct) (args (collate 950 (var 8))) (order) -) :: 25 -1 950
+collation_assignment	expr	string_agg(t, ',' ORDER BY tc)		(agg 3538 25 100 100 (direct) (args (var 8) (const 25 -1 100 ",")) (order (var 18)) -) :: 25 -1 100
+collation_assignment	expr	count(DISTINCT tc || tp)		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+collation_assignment	expr	array_agg(i4 ORDER BY tc || tp)		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+sql_value_functions	expr	current_date		(sqlvalue CurrentDate 1082 -1) :: 1082 -1 0
+sql_value_functions	expr	current_time		(sqlvalue CurrentTime 1266 -1) :: 1266 -1 0
+sql_value_functions	expr	current_time(2)		(sqlvalue CurrentTime 1266 2) :: 1266 2 0
+sql_value_functions	expr	current_timestamp		(sqlvalue CurrentTimestamp 1184 -1) :: 1184 -1 0
+sql_value_functions	expr	current_timestamp(3)		(sqlvalue CurrentTimestamp 1184 3) :: 1184 3 0
+sql_value_functions	expr	localtime		(sqlvalue LocalTime 1083 -1) :: 1083 -1 0
+sql_value_functions	expr	localtimestamp(2)		(sqlvalue LocalTimestamp 1114 2) :: 1114 2 0
+sql_value_functions	expr	current_user		(sqlvalue CurrentUser 19 -1) :: 19 -1 950
+sql_value_functions	expr	session_user		(sqlvalue SessionUser 19 -1) :: 19 -1 950
+sql_value_functions	expr	current_catalog		(sqlvalue CurrentCatalog 19 -1) :: 19 -1 950
+sql_value_functions	expr	current_schema		(sqlvalue CurrentSchema 19 -1) :: 19 -1 950
+sql_value_functions	expr	current_user = t		(op 254 240 16 0 950 (sqlvalue CurrentUser 19 -1) (var 8)) :: 16 -1 0
+sql_value_functions	expr	current_date + 1		(op 1100 1141 1082 0 0 (sqlvalue CurrentDate 1082 -1) (const 23 -1 0 "1")) :: 1082 -1 0
+row_counts	limit	1		(func 481 20 0 0 2 (const 23 -1 0 "1"))
+row_counts	limit	'5'		(const 20 -1 0 "5")
+row_counts	limit	1.5		(func 1779 20 0 0 2 (const 1700 -1 0 "1.5"))
+row_counts	limit	3000000000		(const 20 -1 0 "3000000000")
+row_counts	limit	'a'		ERROR 22P02: invalid input syntax for type bigint: "a"
+row_counts	limit	true		ERROR 42804: argument of LIMIT must be type bigint, not type boolean
+row_counts	limit	NULL		(const 20 -1 0 null)
+row_counts	limit	1 + 1		(func 481 20 0 0 2 (op 551 177 23 0 0 (const 23 -1 0 "1") (const 23 -1 0 "1")))
+row_counts	limit	'x' || 'y'		ERROR 42804: argument of LIMIT must be type bigint, not type text
+parameter_types	prepare	$1 + 1		params={23} result=23 -1 0
+parameter_types	prepare	i4 + $1		params={23} result=23 -1 0
+parameter_types	prepare	i8 + $1		params={20} result=20 -1 0
+parameter_types	prepare	$1 = t		params={25} result=16 -1 0
+parameter_types	prepare	$1 = vc		params={25} result=16 -1 0
+parameter_types	prepare	$1 = bc		params={1042} result=16 -1 0
+parameter_types	prepare	$1 = d		params={1082} result=16 -1 0
+parameter_types	prepare	$1		params={25} result=25 -1 100
+parameter_types	prepare	$1 || 'x'		params={25} result=25 -1 100
+parameter_types	prepare	$1 || t		params={25} result=25 -1 100
+parameter_types	prepare	$1 || ia		params={1007} result=1007 -1 0
+parameter_types	prepare	$1 + $2		ERROR 42725: operator is not unique: unknown + unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+parameter_types	prepare	$1 = $2		params={25,25} result=16 -1 0
+parameter_types	prepare	$1 + $1		ERROR 42725: operator is not unique: unknown + unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+parameter_types	prepare	$1::int4		params={23} result=23 -1 0
+parameter_types	prepare	$1::numeric(10,2)		params={1700} result=1700 655366 0
+parameter_types	prepare	$1::int4 + $1		params={23} result=23 -1 0
+parameter_types	prepare	$1::int4 = $1::text		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+parameter_types	prepare	$1 + i4 = $1 || t		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+parameter_types	prepare	coalesce($1, i8)		params={20} result=20 -1 0
+parameter_types	prepare	coalesce($1, $2)		params={25,25} result=25 -1 100
+parameter_types	prepare	coalesce($1, 'x')		params={25} result=25 -1 100
+parameter_types	prepare	$1 IN (1, 2)		params={23} result=16 -1 0
+parameter_types	prepare	$1 IN (i8, 2)		ERROR 42P08: inconsistent types deduced for parameter $1 | DETAIL: bigint versus integer
+parameter_types	prepare	i4 IN ($1, $2)		params={23,23} result=16 -1 0
+parameter_types	prepare	i4 IN ($1, i8)		params={23} result=16 -1 0
+parameter_types	prepare	$1 BETWEEN i4 AND i8		params={23} result=16 -1 0
+parameter_types	prepare	$1 BETWEEN 1 AND 2		params={23} result=16 -1 0
+parameter_types	prepare	i4 BETWEEN $1 AND $2		params={23,23} result=16 -1 0
+parameter_types	prepare	$1 BETWEEN SYMMETRIC i8 AND i4		params={20} result=16 -1 0
+parameter_types	prepare	$1 IS NULL		ERROR 42P18: could not determine data type of parameter $1
+parameter_types	prepare	$2 = i4		ERROR 42P18: could not determine data type of parameter $1
+parameter_types	prepare	CASE WHEN $1 THEN $2 ELSE i4 END		params={16,23} result=23 -1 0
+parameter_types	prepare	CASE $1 WHEN i8 THEN 1 END		ERROR 42883: operator does not exist: text = bigint | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+parameter_types	prepare	CASE WHEN b THEN $1 END		params={25} result=25 -1 100
+parameter_types	prepare	upper($1)		params={25} result=25 -1 100
+parameter_types	prepare	abs($1)		params={701} result=701 -1 0
+parameter_types	prepare	length($1)		params={25} result=23 -1 0
+parameter_types	prepare	substr($1, $2)		params={25,23} result=25 -1 100
+parameter_types	prepare	length($1) + $2		params={25,23} result=23 -1 0
+parameter_types	prepare	concat($1, $2)		ERROR 42P18: could not determine data type of parameter $1
+parameter_types	prepare	$1 ~~ 'a'		params={25} result=16 -1 0
+parameter_types	prepare	t ~~ $1		params={25} result=16 -1 0
+parameter_types	prepare	ARRAY[$1, 1]		params={23} result=1007 -1 0
+parameter_types	prepare	ARRAY[$1]		params={25} result=1009 -1 100
+parameter_types	prepare	ARRAY[$1]::int8[]		params={20} result=1016 -1 0
+parameter_types	prepare	$1 = ANY (ia)		params={23} result=16 -1 0
+parameter_types	prepare	i4 = ANY ($1)		params={1007} result=16 -1 0
+parameter_types	prepare	t = ANY ($1)		params={1009} result=16 -1 0
+parameter_types	prepare	nullif($1, i8)		params={20} result=20 -1 0
+parameter_types	prepare	greatest($1, n)		params={1700} result=1700 -1 0
+parameter_types	prepare	$1 IS DISTINCT FROM i2		params={21} result=16 -1 0
+parameter_types	prepare	NOT $1		params={16} result=16 -1 0
+parameter_types	prepare	$1 AND b		params={16} result=16 -1 0
+parameter_types	prepare	$1 IS TRUE		params={16} result=16 -1 0
+parameter_types	prepare	$1 COLLATE "C"		params={25} result=25 -1 950
+parameter_types	prepare	sum($1)		ERROR 42725: function sum(unknown) is not unique | HINT: Could not choose a best candidate function. You might need to add explicit type casts.
+parameter_types	prepare	max($1)		params={25} result=25 -1 100
+parameter_types	prepare	count($1)		ERROR 42P18: could not determine data type of parameter $1
+parameter_types	prepare	- $1		ERROR 42725: operator is not unique: - unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+parameter_types	prepare	d + $1		ERROR 42725: operator is not unique: date + unknown | HINT: Could not choose a best candidate operator. You might need to add explicit type casts.
+parameter_types	prepare	ts + $1		params={1186} result=1114 -1 0
+parameter_types	prepared	int8	$1 + i4	params={20} result=20 -1 0
+parameter_types	prepared	int8	$1 || t	params={20} result=25 -1 100
+parameter_types	prepared	text	$1 + i4	ERROR 42883: operator does not exist: text + integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+parameter_types	prepared	int4, text	$1 = $2	ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+parameter_types	prepared	numeric(10,2)	$1	params={1700} result=1700 -1 0
+parameter_types	prepared	unknown	($1 + 1) + $1	params={23} result=23 -1 0
+parameter_types	prepared	unknown	$1	params={25} result=25 -1 100
+parameter_types	prepared	unknown	$1 + i4	params={23} result=23 -1 0
+parameter_types	prepared	nosuchtype	$1	ERROR 42704: type "nosuchtype" does not exist
+set_operations_and_values	query	SELECT 1 UNION SELECT 2.5		1700 -1 0
+set_operations_and_values	query	SELECT 1 UNION SELECT NULL		23 -1 0
+set_operations_and_values	query	SELECT NULL UNION SELECT NULL		25 -1 100
+set_operations_and_values	query	SELECT NULL UNION SELECT 1		23 -1 0
+set_operations_and_values	query	SELECT 'a' UNION SELECT 'b'		25 -1 100
+set_operations_and_values	query	SELECT 'a' UNION SELECT 1		ERROR 22P02: invalid input syntax for type integer: "a"
+set_operations_and_values	query	SELECT '1' UNION SELECT 1		23 -1 0
+set_operations_and_values	query	SELECT i4 FROM t UNION SELECT t FROM t		ERROR 42804: UNION types integer and text cannot be matched
+set_operations_and_values	query	SELECT n2 FROM t UNION SELECT n2 FROM t		1700 655366 0
+set_operations_and_values	query	SELECT n2 FROM t UNION SELECT n FROM t		1700 -1 0
+set_operations_and_values	query	SELECT vc FROM t UNION SELECT bc FROM t		1043 -1 100
+set_operations_and_values	query	SELECT vc FROM t UNION SELECT vc FROM t		1043 9 100
+set_operations_and_values	query	SELECT vc FROM t UNION SELECT 'x'		1043 -1 100
+set_operations_and_values	query	SELECT 1 UNION SELECT 2 UNION SELECT 3.5		1700 -1 0
+set_operations_and_values	query	SELECT i2 FROM t UNION SELECT i4 FROM t UNION SELECT i8 FROM t		20 -1 0
+set_operations_and_values	query	SELECT i4 FROM t INTERSECT SELECT i8 FROM t		20 -1 0
+set_operations_and_values	query	SELECT i4 FROM t INTERSECT SELECT b FROM t		ERROR 42804: INTERSECT types integer and boolean cannot be matched
+set_operations_and_values	query	SELECT tc FROM t EXCEPT SELECT tp FROM t		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+set_operations_and_values	query	SELECT tc FROM t UNION SELECT tp FROM t		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+set_operations_and_values	query	SELECT tc FROM t UNION SELECT tp FROM t UNION SELECT t FROM t		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+set_operations_and_values	query	SELECT tc FROM t UNION ALL SELECT tp FROM t UNION SELECT t FROM t		25 -1 100
+set_operations_and_values	query	SELECT tc FROM t UNION ALL SELECT tp FROM t UNION ALL SELECT tc FROM t		25 -1 950
+set_operations_and_values	query	SELECT d FROM t EXCEPT SELECT ts FROM t		1114 -1 0
+set_operations_and_values	query	SELECT t FROM t UNION SELECT tc FROM t		25 -1 950
+set_operations_and_values	query	SELECT tc FROM t UNION SELECT t COLLATE "POSIX" FROM t		25 -1 951
+set_operations_and_values	query	SELECT f4 FROM t UNION SELECT n FROM t		700 -1 0
+set_operations_and_values	query	VALUES (1), (2.5)		(values (func 1740 1700 0 0 2 (const 23 -1 0 "1")) (const 1700 -1 0 "2.5")) :: 1700 -1 0
+set_operations_and_values	query	VALUES ('a'), ('b')		(values (const 25 -1 100 "a") (const 25 -1 100 "b")) :: 25 -1 100
+set_operations_and_values	query	VALUES (1), ('2')		(values (const 23 -1 0 "1") (const 23 -1 0 "2")) :: 23 -1 0
+set_operations_and_values	query	VALUES (NULL), (NULL)		(values (const 25 -1 100 null) (const 25 -1 100 null)) :: 25 -1 100
+set_operations_and_values	query	VALUES (1), ('x')		ERROR 22P02: invalid input syntax for type integer: "x"
+set_operations_and_values	query	VALUES (1), (true)		ERROR 42804: VALUES types integer and boolean cannot be matched
+set_operations_and_values	query	VALUES (1::int8), (2), (NULL)		(values (func 481 20 0 0 1 (const 23 -1 0 "1")) (func 481 20 0 0 2 (const 23 -1 0 "2")) (const 20 -1 0 null)) :: 20 -1 0
+set_operations_and_values	query	VALUES ('a'::varchar(5)), ('b'::varchar(5))		(values (func 669 1043 100 100 1 (const 1043 -1 100 "a") (const 23 -1 0 "9") (const 16 -1 0 "t")) (func 669 1043 100 100 1 (const 1043 -1 100 "b") (const 23 -1 0 "9") (const 16 -1 0 "t"))) :: 1043 9 100
+set_operations_and_values	query	VALUES ('a'::varchar(5)), ('b'::varchar(6))		(values (func 669 1043 100 100 1 (const 1043 -1 100 "a") (const 23 -1 0 "9") (const 16 -1 0 "t")) (func 669 1043 100 100 1 (const 1043 -1 100 "b") (const 23 -1 0 "10") (const 16 -1 0 "t"))) :: 1043 -1 100
+set_operations_and_values	query	VALUES ('a' COLLATE "C"), ('b' COLLATE "POSIX")		ERROR 42P21: collation mismatch between explicit collations "C" and "POSIX"
+set_operations_and_values	query	VALUES (1)		(values (const 23 -1 0 "1")) :: 23 -1 0
+set_operations_and_values	query	VALUES ('a')		(values (const 25 -1 100 "a")) :: 25 -1 100
+join_using_columns	query	SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i8 AS x FROM t) b USING (x)		20 -1 0
+join_using_columns	query	SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i4 AS x FROM t) b USING (x)		23 -1 0
+join_using_columns	query	SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)		1043 -1 100
+join_using_columns	query	SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vcu AS x FROM t) b USING (x)		1043 -1 100
+join_using_columns	query	SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vc AS x FROM t) b USING (x)		1043 9 100
+join_using_columns	query	SELECT x FROM (SELECT n2 AS x FROM t) a JOIN (SELECT n AS x FROM t) b USING (x)		1700 -1 0
+join_using_columns	query	SELECT x FROM (SELECT d AS x FROM t) a JOIN (SELECT tz AS x FROM t) b USING (x)		1184 -1 0
+join_using_columns	query	SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+join_using_columns	query	SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT b AS x FROM t) b USING (x)		ERROR 42883: operator does not exist: integer = boolean | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+recursive_queries	recursive	1	x + 1	23 -1 0
+recursive_queries	recursive	1	x + 1.5	ERROR 42804: recursive query "r" column 1 has type integer in non-recursive term but type numeric overall | HINT: Cast the output of the non-recursive term to the correct type.
+recursive_queries	recursive	'a'	x || 'b'	25 -1 100
+recursive_queries	recursive	NULL	x || 'b'	25 -1 100
+recursive_queries	recursive	NULL	x	25 -1 100
+recursive_queries	recursive	'a'	x || 'b' COLLATE "C"	ERROR 42P21: recursive query "r" column 1 has collation "default" in non-recursive term but collation "C" overall | HINT: Use the COLLATE clause to set the collation of the non-recursive term.
+recursive_queries	recursive	'a' COLLATE "C"	x || 'b'	25 -1 950
+recursive_queries	recursive	1::numeric(10, 2)	x + 1	ERROR 42804: recursive query "r" column 1 has type numeric(10,2) in non-recursive term but type numeric overall | HINT: Cast the output of the non-recursive term to the correct type.
+recursive_queries	recursive	1::numeric(10, 2)	x	1700 655366 0
+recursive_queries	recursive	'a'::varchar(5)	x || 'b'	ERROR 42804: recursive query "r" column 1 has type character varying(5) in non-recursive term but type character varying overall | HINT: Cast the output of the non-recursive term to the correct type.
+recursive_queries	recursive	'a'::varchar(5)	x	1043 9 100
+recursive_queries	recursive	true	x + 1	ERROR 42883: operator does not exist: boolean + integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+bit_string_constants	expr	B'101'		(const 1560 -1 0 "101") :: 1560 -1 0
+bit_string_constants	expr	X'1F'		(const 1560 -1 0 "00011111") :: 1560 -1 0
+bit_string_constants	expr	B'101' || B'11'		(op 1797 1679 1562 0 0 (relabel 1562 -1 0 2 (const 1560 -1 0 "101")) (relabel 1562 -1 0 2 (const 1560 -1 0 "11"))) :: 1562 -1 0
+bit_string_constants	expr	B'101' = B'101'		(op 1784 1581 16 0 0 (const 1560 -1 0 "101") (const 1560 -1 0 "101")) :: 16 -1 0
+bit_string_constants	expr	B'101' & B'110'		(op 1791 1673 1560 0 0 (const 1560 -1 0 "101") (const 1560 -1 0 "110")) :: 1560 -1 0
+bit_string_constants	expr	B'101' = '101'		(op 1784 1581 16 0 0 (const 1560 -1 0 "101") (const 1560 -1 0 "101")) :: 16 -1 0
+bit_string_constants	expr	B'101'::int4		(func 1684 23 0 0 1 (const 1560 -1 0 "101")) :: 23 -1 0
+bit_string_constants	expr	B'101'::text		(viaio 25 100 1 (const 1560 -1 0 "101")) :: 25 -1 100
+bit_string_constants	expr	B'101' || 'x'		(op 1797 1679 1562 0 0 (relabel 1562 -1 0 2 (const 1560 -1 0 "101")) (const 1562 -1 0 "")) :: 1562 -1 0
+assignment_conversions	default	varchar(5)	'abc'	(func 669 1043 100 100 2 (const 1043 -1 100 "abc") (const 23 -1 0 "9") (const 16 -1 0 "f"))
+assignment_conversions	default	varchar(5)	1	(func 669 1043 100 100 2 (viaio 1043 100 2 (const 23 -1 0 "1")) (const 23 -1 0 "9") (const 16 -1 0 "f"))
+assignment_conversions	default	bpchar(5)	'ab'	(func 668 1042 100 100 2 (const 1042 -1 100 "ab") (const 23 -1 0 "9") (const 16 -1 0 "f"))
+assignment_conversions	default	int4	'5'	(const 23 -1 0 "5")
+assignment_conversions	default	int4	1.5	(func 1744 23 0 0 2 (const 1700 -1 0 "1.5"))
+assignment_conversions	default	int4	'x'	ERROR 22P02: invalid input syntax for type integer: "x"
+assignment_conversions	default	int8	1	(func 481 20 0 0 2 (const 23 -1 0 "1"))
+assignment_conversions	default	int2	1	(func 314 21 0 0 2 (const 23 -1 0 "1"))
+assignment_conversions	default	float8	1	(func 316 701 0 0 2 (const 23 -1 0 "1"))
+assignment_conversions	default	numeric(10,2)	1	(func 1703 1700 0 0 2 (func 1740 1700 0 0 2 (const 23 -1 0 "1")) (const 23 -1 0 "655366"))
+assignment_conversions	default	numeric(10,2)	1.5	(func 1703 1700 0 0 2 (const 1700 -1 0 "1.5") (const 23 -1 0 "655366"))
+assignment_conversions	default	text	1	(viaio 25 100 2 (const 23 -1 0 "1"))
+assignment_conversions	default	text	'a' || 'b'	(op 654 1258 25 100 100 (const 25 -1 100 "a") (const 25 -1 100 "b"))
+assignment_conversions	default	bool	1	ERROR 42804: column "c" is of type boolean but default expression is of type integer | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	default	bool	't'	(const 16 -1 0 "t")
+assignment_conversions	default	date	now()	(func 1178 1082 0 0 2 (func 1299 1184 0 0 0))
+assignment_conversions	default	timestamp(3)	now()	(func 1961 1114 0 0 2 (func 2027 1114 0 0 2 (func 1299 1184 0 0 0)) (const 23 -1 0 "3"))
+assignment_conversions	default	int4	now()	ERROR 42804: column "c" is of type integer but default expression is of type timestamp with time zone | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	default	int4[]	'{1}'	(const 1007 -1 0 "{1}")
+assignment_conversions	default	int4[]	ARRAY[1, 2]	(array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2"))
+assignment_conversions	default	int8[]	ARRAY[1, 2]	(arraycoerce 1016 -1 0 2 (array 1007 23 false 0 (const 23 -1 0 "1") (const 23 -1 0 "2")) (func 481 20 0 0 2 (casetest 23 -1 0)))
+assignment_conversions	insert	vc	'abcdefgh'	(func 669 1043 100 100 2 (const 1043 -1 100 "abcdefgh") (const 23 -1 0 "9") (const 16 -1 0 "f"))
+assignment_conversions	insert	vc	1	(func 669 1043 100 100 2 (viaio 1043 100 2 (const 23 -1 0 "1")) (const 23 -1 0 "9") (const 16 -1 0 "f"))
+assignment_conversions	insert	i4	'1'	(const 23 -1 0 "1")
+assignment_conversions	insert	i4	1.5	(func 1744 23 0 0 2 (const 1700 -1 0 "1.5"))
+assignment_conversions	insert	i4	true	ERROR 42804: column "i4" is of type integer but expression is of type boolean | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	insert	b	1	ERROR 42804: column "b" is of type boolean but expression is of type integer | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	insert	d	'2020-01-01'	(const 1082 -1 0 "2020-01-01")
+assignment_conversions	insert	d	1	ERROR 42804: column "d" is of type date but expression is of type integer | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	insert	ia	ARRAY['1']	ERROR 42804: column "ia" is of type integer[] but expression is of type text[] | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	insert	ia	'{1}'	(const 1007 -1 0 "{1}")
+assignment_conversions	insertparam	i4	$1	params={23}
+assignment_conversions	insert	n2	1::int8	(func 1703 1700 0 0 2 (func 1781 1700 0 0 2 (func 481 20 0 0 1 (const 23 -1 0 "1"))) (const 23 -1 0 "655366"))
+assignment_conversions	insert	i2	1::int8	(func 714 21 0 0 2 (func 481 20 0 0 1 (const 23 -1 0 "1")))
+assignment_conversions	insert	t	1::int4	(viaio 25 100 2 (const 23 -1 0 "1"))
+assignment_conversions	insert	i4	'x'::text	ERROR 42804: column "i4" is of type integer but expression is of type text | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	insert	j	'x'::text	ERROR 42804: column "j" is of type jsonb but expression is of type text | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	insert	i4	now()	ERROR 42804: column "i4" is of type integer but expression is of type timestamp with time zone | HINT: You will need to rewrite or cast the expression.
+assignment_conversions	insert	ts	now()	(func 2027 1114 0 0 2 (func 1299 1184 0 0 0))
+assignment_conversions	insert	o	1::int8	(func 1287 26 0 0 2 (func 481 20 0 0 1 (const 23 -1 0 "1")))
+assignment_conversions	insert	f4	1.5	(func 1745 700 0 0 2 (const 1700 -1 0 "1.5"))
+assignment_conversions	insert	i8	1.5::float8	(func 483 20 0 0 2 (func 1746 701 0 0 1 (const 1700 -1 0 "1.5")))
+assignment_conversions	insert	j	'{}'	(const 3802 -1 0 "{}")
+subquery_comparisons	sublink	i4 IN (SELECT i4 FROM t)		(in_sublink 96 0 (var 2) (casetest 23 -1 0))
+subquery_comparisons	sublink	(i4, t) IN (SELECT i8, vc FROM t)		(in_sublink_row (15 0 (var 2) (casetest 20 -1 0)) (98 100 (var 8) (relabel 25 -1 100 2 (casetest 1043 9 100))))
+subquery_comparisons	sublink	(i2, tc) IN (SELECT n, t FROM t)		(in_sublink_row (1752 0 (func 1782 1700 0 0 2 (var 1)) (casetest 1700 -1 0)) (98 950 (var 18) (casetest 25 -1 100)))
+subquery_comparisons	sublink	(i4, t) IN (SELECT i4, i4 FROM t)		ERROR 42883: operator does not exist: text = integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+subquery_comparisons	sublink	i4 IN (SELECT i8 FROM t)		(in_sublink 15 0 (var 2) (casetest 20 -1 0))
+subquery_comparisons	sublink	i4 IN (SELECT n FROM t)		(in_sublink 1752 0 (func 1740 1700 0 0 2 (var 2)) (casetest 1700 -1 0))
+subquery_comparisons	sublink	'1' IN (SELECT i4 FROM t)		(in_sublink 96 0 (const 23 -1 0 "1") (casetest 23 -1 0))
+subquery_comparisons	sublink	t IN (SELECT vc FROM t)		(in_sublink 98 100 (var 8) (relabel 25 -1 100 2 (casetest 1043 9 100)))
+subquery_comparisons	sublink	bc IN (SELECT t FROM t)		(in_sublink 98 100 (func 401 25 100 100 2 (var 10)) (casetest 25 -1 100))
+subquery_comparisons	sublink	tc IN (SELECT tp FROM t)		(in_sublink 98 0 (var 18) (casetest 25 -1 951))
+subquery_comparisons	sublink	t IN (SELECT tc FROM t)		(in_sublink 98 950 (var 8) (casetest 25 -1 950))
+subquery_comparisons	sublink	i4 IN (SELECT t FROM t)		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+subquery_comparisons	sublink	(i4, t) IN (SELECT i8 FROM t)		ERROR 42601: subquery has too few columns
+subquery_comparisons	sublink	i4 IN (SELECT i8, t FROM t)		ERROR 42601: subquery has too many columns
+sort_and_group_keys	orderby	i2		(var 1) :: 94 95 true
+sort_and_group_keys	orderby	i4		(var 2) :: 96 97 true
+sort_and_group_keys	orderby	i8		(var 3) :: 410 412 true
+sort_and_group_keys	orderby	n2		(var 5) :: 1752 1754 true
+sort_and_group_keys	orderby	f4		(var 6) :: 620 622 true
+sort_and_group_keys	orderby	f8		(var 7) :: 670 672 true
+sort_and_group_keys	orderby	t		(var 8) :: 98 664 true
+sort_and_group_keys	orderby	vc		(var 9) :: 98 664 true
+sort_and_group_keys	orderby	bc		(var 10) :: 1054 1058 true
+sort_and_group_keys	orderby	b		(var 11) :: 91 58 true
+sort_and_group_keys	orderby	d		(var 12) :: 1093 1095 true
+sort_and_group_keys	orderby	ts		(var 13) :: 2060 2062 true
+sort_and_group_keys	orderby	tz		(var 14) :: 1320 1322 true
+sort_and_group_keys	orderby	iv		(var 15) :: 1330 1332 true
+sort_and_group_keys	orderby	ia		(var 16) :: 1070 1072 true
+sort_and_group_keys	orderby	ta		(var 17) :: 1070 1072 true
+sort_and_group_keys	orderby	tc		(var 18) :: 98 664 true
+sort_and_group_keys	orderby	nm		(var 20) :: 93 660 true
+sort_and_group_keys	orderby	o		(var 21) :: 607 609 true
+sort_and_group_keys	orderby	j		(var 22) :: 3240 3242 true
+sort_and_group_keys	orderby	by		(var 23) :: 1955 1957 true
+sort_and_group_keys	orderby	tm		(var 24) :: 1108 1110 true
+sort_and_group_keys	orderby	u		(var 25) :: 2972 2974 true
+sort_and_group_keys	orderby	'x'::unknown		(const 25 -1 100 "x") :: 98 664 true
+sort_and_group_keys	orderby	NULL::unknown		(const 25 -1 100 null) :: 98 664 true
+sort_and_group_keys	orderby	i4 + 1		(op 551 177 23 0 0 (var 2) (const 23 -1 0 "1")) :: 96 97 true
+sort_and_group_keys	orderby	tc || tp		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+sort_and_group_keys	orderby	t COLLATE "C"		(collate 950 (var 8)) :: 98 664 true
+sort_and_group_keys	orderby	t::json		ERROR 42883: could not identify an ordering operator for type json | HINT: Use an explicit ordering operator or modify the query.
+sort_and_group_keys	orderby	t::xid		ERROR 42883: could not identify an ordering operator for type xid | HINT: Use an explicit ordering operator or modify the query.
+sort_and_group_keys	orderby	t::point		ERROR 42883: could not identify an ordering operator for type point | HINT: Use an explicit ordering operator or modify the query.
+sort_and_group_keys	orderby	ARRAY[t::json]		ERROR 42883: could not identify an ordering operator for type json[] | HINT: Use an explicit ordering operator or modify the query.
+sort_and_group_keys	orderby	ARRAY[t::xid]		ERROR 42883: could not identify an ordering operator for type xid[] | HINT: Use an explicit ordering operator or modify the query.
+sort_and_group_keys	orderby	t::int4range		(viaio 3904 0 1 (var 8)) :: 3882 3884 true
+sort_and_group_keys	groupby	i4		(var 2) :: 96 97 true
+sort_and_group_keys	groupby	t		(var 8) :: 98 664 true
+sort_and_group_keys	groupby	n2		(var 5) :: 1752 1754 true
+sort_and_group_keys	groupby	ia		(var 16) :: 1070 1072 true
+sort_and_group_keys	groupby	j		(var 22) :: 3240 3242 true
+sort_and_group_keys	groupby	iv		(var 15) :: 1330 1332 true
+sort_and_group_keys	groupby	'x'::unknown		(const 25 -1 100 "x") :: 98 664 true
+sort_and_group_keys	groupby	tc || tp		ERROR 42P21: collation mismatch between implicit collations "C" and "POSIX" | HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+sort_and_group_keys	groupby	t::json		ERROR 42883: could not identify an equality operator for type json
+sort_and_group_keys	groupby	t::xid		(viaio 28 0 1 (var 8)) :: 352 0 true
+sort_and_group_keys	groupby	t::point		ERROR 42883: could not identify an equality operator for type point
+sort_and_group_keys	groupby	ARRAY[t::xid]		(array 1011 28 false 0 (viaio 28 0 1 (var 8))) :: 1070 0 true
+sort_and_group_keys	groupby	t::int4range		(viaio 3904 0 1 (var 8)) :: 3882 3884 true
+sort_and_group_keys	groupby	t::money		(viaio 790 0 1 (var 8)) :: 900 902 false
+column_types	coltype	int4		23 -1 0
+column_types	coltype	numeric(10,2)		1700 655366 0
+column_types	coltype	numeric(10)		1700 655364 0
+column_types	coltype	numeric		1700 -1 0
+column_types	coltype	varchar(5)		1043 9 100
+column_types	coltype	varchar		1043 -1 100
+column_types	coltype	bpchar(5)		1042 9 100
+column_types	coltype	bpchar		1042 -1 100
+column_types	coltype	timestamp(3)		1114 3 0
+column_types	coltype	timestamptz(3)		1184 3 0
+column_types	coltype	time(2)		1083 2 0
+column_types	coltype	text		25 -1 100
+column_types	coltype	text COLLATE "C"		25 -1 950
+column_types	coltype	varchar(5) COLLATE "POSIX"		1043 9 951
+column_types	coltype	int4 COLLATE "C"		ERROR 42804: collations are not supported by type integer
+column_types	coltype	text COLLATE "nope"		ERROR 42704: collation "nope" for encoding "UTF8" does not exist
+column_types	coltype	text[]		1009 -1 100
+column_types	coltype	text[] COLLATE "C"		1009 -1 950
+column_types	coltype	numeric(10,2)[]		1231 655366 0
+column_types	coltype	name		19 -1 950
+column_types	coltype	nosuch		ERROR 42704: type "nosuch" does not exist
+column_types	coltype	int4(5)		ERROR 42601: type modifier is not allowed for type "int4"
+column_types	coltype	numeric(0)		ERROR 22023: NUMERIC precision 0 must be between 1 and 1000
+column_types	coltype	jsonb		3802 -1 0
+column_types	coltype	uuid[]		2951 -1 0
+catalog_hooks	catalog	select 'bool'::regtype::oid		16
+catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 177		t|i|f
+catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 1299		t|s|f
+catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 1598		t|v|f
+catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 3058		f|s|f
+catalog_hooks	catalog	select proisstrict, provolatile, proleakproof from pg_proc where oid = 65		t|i|t
+catalog_hooks	keymember	37 23 left		1 23 20
+catalog_hooks	keymember	37 20 right		5 20 23
+catalog_hooks	keymember	37 23 right		5 20 23
+catalog_hooks	keymember	96 23 right		3 23 23
+catalog_hooks	keymember	96 25 left		
+catalog_hooks	keymember	666 25 right		1 25 25
+catalog_hooks	keymember	551 23 right		
+catalog_hooks	keymember	555 23 right		
+catalog_hooks	keymember	352 28 left		
+catalog_hooks	hashfuncs	96		450 450
+catalog_hooks	hashfuncs	15		450 949
+catalog_hooks	hashfuncs	98		400 400
+catalog_hooks	hashfuncs	1752		432 432
+catalog_hooks	hashfuncs	1054		1080 1080
+catalog_hooks	hashfuncs	670		452 452
+catalog_hooks	hashfuncs	1784		
+catalog_hooks	hashfuncs	37		
+catalog_hooks	hashfuncs	2347		
+functions_in_from	fromfunc	generate_series(1, 3)		generate_series: generate_series 23 -1 0
+functions_in_from	fromfunc	generate_series(1, 3) AS g		g: g 23 -1 0
+functions_in_from	fromfunc	generate_series(1, 3) AS g(x)		g: x 23 -1 0
+functions_in_from	fromfunc	generate_series(1, 3) WITH ORDINALITY AS g(x, n)		g: x 23 -1 0,n 20 -1 0
+functions_in_from	fromfunc	generate_series(1, 3) AS g(x, y)		ERROR 42P10: table "g" has 1 columns available but 2 columns specified
+functions_in_from	fromfunc	abs(1)		abs: abs 23 -1 0
+functions_in_from	fromfunc	pg_get_keywords()		pg_get_keywords: word 25 -1 100,catcode 18 -1 0,barelabel 16 -1 0,catdesc 25 -1 100,baredesc 25 -1 100
+functions_in_from	fromfunc	pg_get_keywords() AS k(a, b)		k: a 25 -1 100,b 18 -1 0,barelabel 16 -1 0,catdesc 25 -1 100,baredesc 25 -1 100
+functions_in_from	fromfunc	json_to_record('{}') AS r(a int4, b text COLLATE "C")		r: a 23 -1 0,b 25 -1 950
+functions_in_from	fromfunc	json_to_record('{}')		ERROR 42601: a column definition list is required for functions returning "record"
+functions_in_from	fromfunc	generate_series(1, 3) AS g(x int4)		ERROR 42601: a column definition list is only allowed for functions returning "record"
+functions_in_from	fromfunc	pg_get_keywords() AS k(a int4)		ERROR 42601: a column definition list is redundant for a function with OUT parameters
+functions_in_from	fromfunc	json_to_record('{}') AS r(a int4, a text)		ERROR 42701: column name "a" specified more than once
+functions_in_from	fromfunc	json_to_record('{}') AS r(a cstring)		ERROR 42P16: column "a" has pseudo-type cstring
+create_table_as	ctas	i4		23 -1 0
+create_table_as	ctas	n2		1700 655366 0
+create_table_as	ctas	vc		1043 9 100
+create_table_as	ctas	bc		1042 9 100
+create_table_as	ctas	tc		25 -1 950
+create_table_as	ctas	nm		19 -1 950
+create_table_as	ctas	ia		1007 -1 0
+create_table_as	ctas	ta		1009 -1 100
+create_table_as	ctas	'a'		25 -1 100
+create_table_as	ctas	1.5::numeric(5,2)		1700 327686 0
+create_table_as	ctas	t COLLATE "POSIX"		25 -1 951
+create_table_as	ctas	'a'::cstring		ERROR 42P16: column "c" has pseudo-type cstring
+create_table_as	ctas	tc || tp		ERROR 42P22: no collation was derived for column "c" with collatable type text | HINT: Use the COLLATE clause to set the collation explicitly.
+create_table_as	ctas	ARRAY[tc, tp]		ERROR 42P22: no collation was derived for column "c" with collatable type text[] | HINT: Use the COLLATE clause to set the collation explicitly.
+sql_functions	funcsig	int4	int4	ok
+sql_functions	funcsig		anyelement	ERROR 42P13: cannot determine result data type | DETAIL: A result of type anyelement requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.
+sql_functions	funcsig	anyelement	anyelement	ok
+sql_functions	funcsig	int4	anyrange	ERROR 42P13: cannot determine result data type | DETAIL: A result of type anyrange requires at least one input of type anyrange or anymultirange.
+sql_functions	funcsig	int4	anycompatible	ERROR 42P13: cannot determine result data type | DETAIL: A result of type anycompatible requires at least one input of type anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange.
+sql_functions	funcsig	int4	internal	ERROR 42P13: unsafe use of pseudo-type "internal" | DETAIL: A result of type internal requires at least one input of type internal.
+sql_functions	funcsig	int4	cstring	ERROR 42P13: SQL functions cannot return type cstring
+sql_functions	funcsig	cstring	int4	ERROR 42P13: SQL functions cannot have arguments of type cstring
+sql_functions	funcsig	int4	void	ok
+sql_functions	funcparam	int4		23
+sql_functions	funcparam	int4[]		1007
+sql_functions	funcparam	varchar(5)		1043
+sql_functions	funcparam	pg_catalog.text		25
+sql_functions	funcparam	nosuch		ERROR 42704: type nosuch does not exist
+sql_functions	funcparam	nosuch.int4		ERROR 3F000: schema "nosuch" does not exist
+sql_functions	sqlbody	int4	1	ok
+sql_functions	sqlbody	numeric	1	ok
+sql_functions	sqlbody	int4	1.5	ok
+sql_functions	sqlbody	text	'a'	ok
+sql_functions	sqlbody	int4	'a'	ERROR 42P13: return type mismatch in function declared to return integer | DETAIL: Actual return type is text.
+sql_functions	sqlbody	int4	current_date	ERROR 42P13: return type mismatch in function declared to return integer | DETAIL: Actual return type is date.
+sql_functions	atomic	int4	$1 + 1	(op 551 177 23 0 0 (param 1 23 -1 0) (const 23 -1 0 "1"))
+sql_functions	atomic	text	$1 || t	(op 654 1258 25 100 100 (param 1 25 -1 100) (var 8))
+type_names	regtype	int4	soft	23 -1
+type_names	regtype	int4	hard	23 -1
+type_names	regtype	numeric(10,2)	hard	1700 655366
+type_names	regtype	int4[]	soft	1007 -1
+type_names	regtype	pg_catalog.int4	hard	23 -1
+type_names	regtype	nosuch	soft	
+type_names	regtype	nosuch	hard	ERROR 42704: type "nosuch" does not exist
+type_names	regtype	nosuch.int4	soft	
+type_names	regtype	nosuch.int4	hard	ERROR 3F000: schema "nosuch" does not exist
+type_names	regtype	numeric(0)	soft	ERROR 22023: NUMERIC precision 0 must be between 1 and 1000
+type_names	catalog	select coalesce((select typnamespace::regnamespace::text from pg_type where oid = to_regtype('int4')), '') || '|' || coalesce((select typnamespace::regnamespace::text from pg_type where oid = to_regtype('nosuch')), '')		pg_catalog|
+catalog_lookups	catalog	select string_agg(typcollation::text, ' ' order by oid) from pg_type where oid in (19, 23, 25)		950 0 100
+catalog_lookups	catalog	select string_agg((case when typsubscript = 'array_subscript_handler'::regproc then typelem else 0 end)::text, ' ' order by oid) from pg_type where oid in (19, 22, 23, 1007)		0 21 0 23
+catalog_lookups	catalog	select coalesce((select amproc::oid::text from pg_amproc where amprocfamily = 1976 and amproclefttype = 23 and amprocrighttype = 20 and amprocnum = 1), '') || '|' || coalesce((select amproc::oid::text from pg_amproc where amprocfamily = 1976 and amproclefttype = 23 and amprocrighttype = 25 and amprocnum = 1), '')		2188|
+catalog_lookups	eqop	int4 int4		96
+catalog_lookups	eqop	int4 int8		15
+catalog_lookups	eqop	date timestamp		2347
+catalog_lookups	eqop	varchar text		98
+catalog_lookups	eqop	bpchar text		98
+catalog_lookups	eqop	int4 text		
+catalog_lookups	eqop	point point		
+catalog_lookups	opclass	int4		1978
+catalog_lookups	opclass	varchar		3126
+catalog_lookups	opclass	_int4		10000
+catalog_lookups	opclass	point		ERROR 42704: data type point has no default operator class for access method "btree" | HINT: You must specify an operator class for the index or define a default operator class for the data type.
+catalog_lookups	catalog	select string_agg(nspname || '.' || typname, ' ' order by pg_type.oid) from pg_type join pg_namespace on pg_namespace.oid = typnamespace where pg_type.oid in (23, 1043)		pg_catalog.int4 pg_catalog.varchar
+catalog_lookups	catalog	select string_agg(n::regnamespace::oid::text, ' ' order by i) from unnest(current_schemas(true)) with ordinality as s(n, i)		11 2200
+catalog_lookups	catalog	select string_agg(proargtypes::text || ' false', ';' order by proargtypes::text collate "C") from pg_proc where proname = 'abs' and pronamespace = 11		1700 false;20 false;21 false;23 false;700 false;701 false
+catalog_lookups	catalog	select string_agg(oid || ' ' || proargtypes::text, ';' order by oid) from pg_proc where proname = 'abs' and pronamespace = 11 and pronargs = 1		1394 700;1395 701;1396 20;1397 23;1398 21;1705 1700
+catalog_lookups	catalog	select to_regprocedure('nosuch.abs(int4)') is null		t
+foreign_key_operators	fkey	int4	int4	96 96 96 1976 23
+foreign_key_operators	fkey	int4	int8	416 410 96 1976 20
+foreign_key_operators	fkey	date	timestamp	2373 2060 1093 434 1114
+foreign_key_operators	fkey	varchar	text	98 98 98 1994 25
+foreign_key_operators	fkey	int8[]	int4[]	ERROR 42804: foreign key constraint "c_x_fkey" cannot be implemented | DETAIL: Key columns "x" of the referencing table and "a" of the referenced table are of incompatible types: bigint[] and integer[].
+foreign_key_operators	fkey	color	color	3516 3516 3516 3522 3500
+foreign_key_operators	fkey	color_d	color	ERROR 42804: foreign key constraint "c_x_fkey" cannot be implemented | DETAIL: Key columns "x" of the referencing table and "a" of the referenced table are of incompatible types: color_d and color.
+foreign_key_operators	fkey	int4_d	int8	416 410 96 1976 20
+recursive_union_hashing	recunion	int4_d		ok
+recursive_union_hashing	recunion	int4range		ok
+recursive_union_hashing	recunion	int4range_d		ERROR 0A000: could not implement recursive UNION | DETAIL: All column datatypes must be hashable.
+recursive_union_hashing	recunion	int4multirange		ok
+recursive_union_hashing	recunion	int4multirange_d		ERROR 0A000: could not implement recursive UNION | DETAIL: All column datatypes must be hashable.

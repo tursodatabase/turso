@@ -134,7 +134,6 @@ expect error {
 }
 
 @setup people
-@compat-gap "syntax:prepare"
 test prepare-with-a-parameter-that-is-not-an-oid {
     PREPARE q(int) AS SELECT name FROM people WHERE id = $1;
     EXECUTE q(1);
@@ -142,8 +141,6 @@ test prepare-with-a-parameter-that-is-not-an-oid {
 expect {
     ada
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test a-parameter-is-compared-as-an-oid {
     PREPARE z(oid) AS SELECT $1 < '9';
@@ -162,7 +159,6 @@ expect error {
     operator does not exist
 }
 
-@compat-gap "syntax:prepare"
 test prepare-with-a-parameter-whose-type-is-not-written {
     PREPARE q AS SELECT $1::int + 1;
     EXECUTE q(1);
@@ -170,5 +166,230 @@ test prepare-with-a-parameter-whose-type-is-not-written {
 expect {
     2
 }
+
+# PostgreSQL treats a parameter declared as unknown as undeclared: its first use types it.
+@compat-gap "syntax:catalog"
+test prepare-with-a-parameter-declared-unknown {
+    PREPARE p_unk(unknown) AS SELECT $1 + 1, $1;
+    SELECT parameter_types, result_types FROM pg_prepared_statements WHERE name = 'p_unk';
+}
+expect {
+    {integer}|{integer,integer}
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "pg_prepared_statements" does not exist
+}
+
+# UPDATE binds WHERE, then RETURNING, then SET (transformUpdateStmt), so
+# WHERE gives a parameter that SET also reads its type.
+test update-where-types-a-parameter-before-set {
+    CREATE TABLE ut (a int4, b text);
+    PREPARE p AS UPDATE ut SET a = $1 WHERE b = $1;
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+test update-set-converts-a-parameter-that-where-typed {
+    CREATE TABLE ut (a int4, b text);
+    INSERT INTO ut VALUES (1, 'x');
+    PREPARE p AS UPDATE ut SET b = $1 WHERE a = $1;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test update-returning-reads-a-parameter-that-where-typed {
+    CREATE TABLE ut (a int4, b text);
+    PREPARE p AS UPDATE ut SET b = 'y' WHERE a = $1 RETURNING $1 || 'x';
+    SELECT 1;
+}
+expect {
+    1
+}
+
+# EvaluateParams (prepare.c) checks the number of arguments, types each
+# argument as an expression, converts it to the type of its parameter as an
+# assignment does, and computes it once.
+
+test execute-with-more-arguments-than-parameters-fails {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q(1, 2);
+}
+@sqlstate 42601
+expect error {
+    wrong number of parameters for prepared statement "q"
+}
+
+test execute-with-a-null-argument {
+    PREPARE q(int) AS SELECT $1 IS NULL;
+    EXECUTE q(NULL);
+}
+expect {
+    t
+}
+
+test execute-with-an-expression-argument {
+    PREPARE q(int) AS SELECT $1 * 10;
+    EXECUTE q(1 + 1);
+}
+expect {
+    20
+}
+
+test execute-computes-a-volatile-argument-once {
+    CREATE SEQUENCE s;
+    PREPARE v(bigint) AS SELECT $1 = $1, $1;
+    EXECUTE v(nextval('s'));
+    EXECUTE v(nextval('s'));
+}
+expect {
+    t|1
+    t|2
+}
+
+test execute-with-a-stable-argument {
+    PREPARE n(timestamptz) AS SELECT $1 <= now();
+    EXECUTE n(now());
+}
+expect {
+    t
+}
+
+test execute-converts-an-argument-as-an-assignment {
+    PREPARE a(int) AS SELECT $1;
+    EXECUTE a(2.6);
+}
+expect {
+    3
+}
+
+test execute-converts-a-number-to-text-as-an-assignment {
+    PREPARE t(text) AS SELECT $1 || 'x';
+    EXECUTE t(12);
+}
+expect {
+    12x
+}
+
+test execute-reads-a-string-argument-with-the-type-of-its-parameter {
+    PREPARE b(bool) AS SELECT $1;
+    EXECUTE b('yes');
+}
+expect {
+    t
+}
+
+test execute-with-an-argument-of-the-wrong-type-fails {
+    PREPARE b(int) AS SELECT $1;
+    EXECUTE b(true);
+}
+@sqlstate 42804
+expect error {
+    parameter \$1 of type boolean cannot be coerced to the expected type integer
+}
+
+test execute-with-a-text-argument-for-an-integer-parameter-fails {
+    PREPARE b(int) AS SELECT $1;
+    EXECUTE b('a'::text);
+}
+@sqlstate 42804
+expect error {
+    parameter \$1 of type text cannot be coerced to the expected type integer
+}
+
+test execute-with-an-enum-parameter {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    PREPARE m(mood) AS SELECT $1 > 'sad';
+    EXECUTE m('ok');
+}
+expect {
+    t
+}
+
+test execute-with-a-domain-parameter {
+    CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+    PREPARE d(pos) AS SELECT $1;
+    EXECUTE d(2);
+}
+expect {
+    2
+}
+
+test execute-checks-the-domain-of-its-parameter {
+    CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+    PREPARE d(pos) AS SELECT $1;
+    EXECUTE d(-1);
+}
+@sqlstate 23514
+expect error {
+    value for domain pos violates check constraint "pos_check"
+}
+
+test execute-in-a-transaction {
+    BEGIN;
+    PREPARE q(int) AS SELECT $1 + 1;
+    EXECUTE q(2);
+    COMMIT;
+}
+expect {
+    3
+}
+
+test a-prepared-statement-is-kept-after-a-rollback {
+    BEGIN;
+    PREPARE q(int) AS SELECT $1;
+    ROLLBACK;
+    EXECUTE q(3);
+}
+expect {
+    3
+}
+
+test execute-with-a-subquery-argument-fails {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q((SELECT 1));
+}
 @sqlstate 0A000
-expect @tursopg error {}
+expect error {
+    cannot use subquery in EXECUTE parameter
+}
+
+test execute-with-an-aggregate-argument-fails {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q(count(*));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in EXECUTE parameters
+}
+
+test execute-with-a-set-returning-argument-fails {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q(generate_series(1, 2));
+}
+@sqlstate 0A000
+expect error {
+    set-returning functions are not allowed in EXECUTE parameters
+}
+
+test execute-with-a-window-function-argument-fails {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q(row_number() OVER ());
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in EXECUTE parameters
+}
+
+test execute-with-a-parameter-in-an-argument-fails {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q($1);
+}
+@sqlstate 42P02
+expect error {
+    there is no parameter \$1
+}

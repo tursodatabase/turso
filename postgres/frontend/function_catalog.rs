@@ -23,30 +23,38 @@ use turso_core::{
     CatalogApply, CmdContext, CreateFunction, DropFunction, Insn, LimboError, Numeric,
     ProgramBuilder, Value,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_READ_ONLY_SQL_TRANSACTION, SQLSTATE_UNDEFINED_FUNCTION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DUPLICATE_FUNCTION, ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_FUNCTION,
 };
+use turso_pg_catalog::{CatalogTable as _, PgProc};
 
-use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
+use crate::catalog_writer::{CatalogWriter, RowRegs};
+use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::sqlstate_error;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
+use crate::roles::stored_role_id;
 use crate::schema_init::TableInit;
-use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+use crate::schema_state::{
+    change_schema_state, emit_catalog_apply, emit_function_catalog_apply, schema_state,
+};
 use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
 
-pub(crate) const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
+const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
 
 /// `sql` is the text of the CREATE FUNCTION statement. `pronargs` is the
 /// number of parameters: a schema has one function of a name for each
-/// number of parameters, which [`FunctionCatalog`] checks.
+/// number of parameters.
+/// `proargtypes` (space-separated oids) and `prorettype` are as pg_proc keeps them.
 const CREATE_FUNCTIONS_TABLE_SQL: &str = "CREATE TABLE __turso_internal_functions (\
     oid INTEGER PRIMARY KEY, \
     proname TEXT NOT NULL, \
     pronamespace INTEGER NOT NULL, \
     pronargs INTEGER NOT NULL, \
     proowner INTEGER NOT NULL, \
-    sql TEXT NOT NULL)";
+    sql TEXT NOT NULL, \
+    proargtypes TEXT NOT NULL, \
+    prorettype INTEGER NOT NULL)";
 
 /// The positions of the columns of the functions table. `oid` is at 0.
 const PRONAME_COLUMN: usize = 1;
@@ -54,6 +62,8 @@ const PRONAMESPACE_COLUMN: usize = 2;
 const PRONARGS_COLUMN: usize = 3;
 const PROOWNER_COLUMN: usize = 4;
 const SQL_COLUMN: usize = 5;
+const PROARGTYPES_COLUMN: usize = 6;
+const PRORETTYPE_COLUMN: usize = 7;
 
 pub(crate) const TABLE_INIT: TableInit = TableInit {
     table: FUNCTIONS_TABLE_NAME,
@@ -69,8 +79,8 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .is_some()
         .then(|| {
             format!(
-                "SELECT oid, proname, pronamespace, pronargs, proowner, sql \
-                 FROM {FUNCTIONS_TABLE_NAME}"
+                "SELECT oid, proname, pronamespace, pronargs, proowner, sql, proargtypes, \
+                 prorettype FROM {FUNCTIONS_TABLE_NAME}"
             )
         })
 }
@@ -103,6 +113,10 @@ impl FunctionCatalog {
         self.oids_by_name
             .get(&(namespace, name.to_string(), argument_count))
             .and_then(|oid| self.by_oid.get(oid))
+    }
+
+    pub(crate) fn by_oid(&self, oid: crate::typing::Oid) -> Option<&Arc<SqlFunction>> {
+        self.by_oid.get(&i64::from(oid))
     }
 
     /// The functions in the order of their oids.
@@ -153,22 +167,29 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<SqlFunction> {
             "{FUNCTIONS_TABLE_NAME} has an invalid row: {row:?}"
         ))
     };
-    let [Value::Numeric(Numeric::Integer(oid)), Value::Text(name), Value::Numeric(Numeric::Integer(namespace)), Value::Numeric(Numeric::Integer(argument_count)), Value::Numeric(Numeric::Integer(owner)), Value::Text(sql)] =
+    let [Value::Numeric(Numeric::Integer(oid)), Value::Text(name), Value::Numeric(Numeric::Integer(namespace)), Value::Numeric(Numeric::Integer(argument_count)), Value::Numeric(Numeric::Integer(owner)), Value::Text(sql), Value::Text(argument_types), Value::Numeric(Numeric::Integer(return_type))] =
         row
     else {
         return Err(corrupt());
     };
-    if *oid < FIRST_NORMAL_OBJECT_ID || *owner < 0 {
+    let argument_types = argument_types
+        .as_str()
+        .split_whitespace()
+        .map(|oid| oid.parse::<crate::typing::Oid>().map_err(|_| corrupt()))
+        .collect::<turso_core::Result<Vec<_>>>()?;
+    if *oid < FIRST_NORMAL_OBJECT_ID {
         return Err(corrupt());
     }
-    Ok(SqlFunction::from_stored(
+    SqlFunction::from_stored(
         *oid,
         name.as_str().to_string(),
         NamespaceId::new(u32::try_from(*namespace).map_err(|_| corrupt())?),
-        RoleId::from_stored(*owner),
+        stored_role_id(*owner).ok_or_else(corrupt)?,
         usize::try_from(*argument_count).map_err(|_| corrupt())?,
+        argument_types,
+        crate::typing::Oid::try_from(*return_type).map_err(|_| corrupt())?,
         sql.as_str(),
-    ))
+    )
 }
 
 /// Emits the bytecode that stores the function of `CREATE [OR REPLACE]
@@ -195,7 +216,7 @@ pub(crate) fn emit_create_function(
     );
     match existing {
         Some(_) if !create.or_replace => Err(sqlstate_error(
-            SQLSTATE_DUPLICATE_FUNCTION,
+            ERRCODE_DUPLICATE_FUNCTION,
             format!("function \"{name}\" already exists with same argument types"),
             None,
         )),
@@ -205,16 +226,22 @@ pub(crate) fn emit_create_function(
             writer.update(
                 program,
                 &row,
-                &[SQL_COLUMN],
-                Duplicates::Refuse,
-                |program| {
-                    program.emit_insn(Insn::String8 {
-                        value: create.sql.to_string(),
-                        dest: row.column(SQL_COLUMN),
-                    });
-                },
+                &[SQL_COLUMN, PROARGTYPES_COLUMN, PRORETTYPE_COLUMN],
+                |program| emit_definition_columns(program, &row, create.sql, &definition),
             );
-            emit_catalog_apply(
+            // As ProcedureCreate does, the new definition replaces the dependencies.
+            emit_delete_function_dependencies(program, ctx.schema, &[function.oid])?;
+            emit_function_dependencies(
+                program,
+                ctx.schema,
+                DependOid::Value(function.oid),
+                namespace,
+                &definition,
+            )?;
+            // FIXME(pg-search-path): a stored DEFAULT or CHECK that calls this function
+            // fails with 0A000 if the body has an unqualified call. PostgreSQL uses the
+            // session's search_path.
+            emit_function_catalog_apply(
                 program,
                 FunctionReplaced {
                     oid: function.oid,
@@ -240,12 +267,18 @@ pub(crate) fn emit_create_function(
                 row.column(PRONARGS_COLUMN),
             );
             program.emit_int(owner.get(), row.column(PROOWNER_COLUMN));
-            program.emit_insn(Insn::String8 {
-                value: create.sql.to_string(),
-                dest: row.column(SQL_COLUMN),
-            });
+            emit_definition_columns(program, &row, create.sql, &definition);
             writer.insert(program, &row);
-            emit_catalog_apply(
+            emit_function_dependencies(
+                program,
+                ctx.schema,
+                DependOid::Register(row.rowid),
+                namespace,
+                &definition,
+            )?;
+            // FIXME(pg-catalog): stored table text names a function, not its oid, so a new
+            // function can change which one a stored call finds. PostgreSQL stores the oid.
+            emit_function_catalog_apply(
                 program,
                 FunctionCreated {
                     name: name.to_string(),
@@ -258,6 +291,79 @@ pub(crate) fn emit_create_function(
             Ok(())
         }
     }
+}
+
+/// Emits the rows of pg_depend of the function `oid` of schema `namespace`,
+/// as ProcedureCreate records them: the function depends on its schema and
+/// on the types of its parameters and of its result.
+fn emit_function_dependencies(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid: DependOid,
+    namespace: NamespaceId,
+    definition: &Definition,
+) -> turso_core::Result<()> {
+    let address = ObjectAddress::function(oid);
+    let of_namespace = Dependency {
+        dependent: address,
+        referenced: ObjectAddress::namespace(crate::namespace::namespace_oid(namespace)),
+        kind: DependencyKind::Normal,
+    };
+    let mut types: Vec<i64> = Vec::new();
+    for ty in definition
+        .argument_types
+        .iter()
+        .chain([&definition.return_type])
+    {
+        if !types.contains(&i64::from(*ty)) {
+            types.push(i64::from(*ty));
+        }
+    }
+    let of_types = types.into_iter().map(|ty| Dependency {
+        dependent: address,
+        referenced: ObjectAddress::of_type(DependOid::Value(ty)),
+        kind: DependencyKind::Normal,
+    });
+    depends::emit_dependencies(
+        program,
+        schema,
+        std::iter::once(of_namespace).chain(of_types),
+    )
+}
+
+/// Emits the deletion of the rows of pg_depend of the functions `oids`.
+fn emit_delete_function_dependencies(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oids: &[i64],
+) -> turso_core::Result<()> {
+    depends::emit_delete_dependencies_of(program, schema, i64::from(PgProc::OID), oids)
+}
+
+/// Emits the statement text and the type oids of `definition`.
+fn emit_definition_columns(
+    program: &mut ProgramBuilder,
+    row: &RowRegs,
+    sql: &str,
+    definition: &Definition,
+) {
+    program.emit_insn(Insn::String8 {
+        value: sql.to_string(),
+        dest: row.column(SQL_COLUMN),
+    });
+    let argument_types: Vec<String> = definition
+        .argument_types
+        .iter()
+        .map(|oid| oid.to_string())
+        .collect();
+    program.emit_insn(Insn::String8 {
+        value: argument_types.join(" "),
+        dest: row.column(PROARGTYPES_COLUMN),
+    });
+    program.emit_int(
+        i64::from(definition.return_type),
+        row.column(PRORETTYPE_COLUMN),
+    );
 }
 
 /// Emits the bytecode that deletes the functions of `DROP FUNCTION`. Fails
@@ -288,7 +394,7 @@ pub(crate) fn emit_drop_function(
             None if drop.if_exists => {}
             None => {
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_FUNCTION,
+                    ERRCODE_UNDEFINED_FUNCTION,
                     format!("function {name} does not exist"),
                     None,
                 ))
@@ -327,11 +433,20 @@ fn emit_delete_functions(
         return Ok(());
     }
     let writer = open_functions_writer(program, schema)?;
-    for &oid in oids {
+    emit_delete_function_dependencies(program, schema, oids)?;
+    for (position, &oid) in oids.iter().enumerate() {
         emit_delete_comments(program, schema, oid, Dropped::Function)?;
         let row = emit_seek_function(program, &writer, oid);
         writer.delete(program, &row);
-        emit_catalog_apply(program, FunctionDropped { oid }, vec![]);
+        if position + 1 < oids.len() {
+            emit_catalog_apply(program, FunctionDropped { oid }, vec![]);
+            continue;
+        }
+        // The last change binds the stored expressions again, without the dropped function.
+        // FIXME(pg-depend): a DEFAULT or CHECK that calls a function whose body calls the
+        // dropped one fails with 0A000. PostgreSQL drops it, and the DEFAULT later fails
+        // with 42883.
+        emit_function_catalog_apply(program, FunctionDropped { oid }, vec![]);
     }
     Ok(())
 }
@@ -344,7 +459,7 @@ fn open_functions_writer(
 ) -> turso_core::Result<CatalogWriter> {
     CatalogWriter::open_table(program, schema, FUNCTIONS_TABLE_NAME, 0)?.ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
             "the database has no functions table",
             None,
         )

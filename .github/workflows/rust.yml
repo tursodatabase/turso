@@ -66,22 +66,63 @@ jobs:
             exit 1
           fi
 
+  # Builds the dependencies of all jobs that restore the "dev" cache entry and
+  # saves the entry. The builds run only when Cargo.lock, the toolchain or
+  # the script changed; at other times the entry exists and the job ends after
+  # the lookup.
+  dev-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: "./.github/shared/shared-rust-cache"
+        id: cache
+        with:
+          name: dev
+          save: true
+      - name: Build the dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: .github/shared/shared-rust-cache/build-dev.sh
+
   build-native:
     timeout-minutes: 60
     strategy:
       matrix:
-        os:
-          [
-            blacksmith-4vcpu-ubuntu-2404,
-            blacksmith-6vcpu-macos-latest,
-            blacksmith-8vcpu-windows-2025,
-          ]
-        # The main nextest run and the smaller suites (sync-dir, leak check,
-        # doctests) run on separate machines at the same time instead of one
-        # after another. On pull requests the nextest run is also split in two
-        # with nextest's --partition (every test runs in exactly one part); on
-        # main it stays one job so coverage covers the whole suite.
-        suite: ${{ github.event_name == 'pull_request' && fromJSON('["nextest 1/2", "nextest 2/2", "extra"]') || fromJSON('["nextest", "extra"]') }}
+        # The suites run on separate machines at the same time:
+        # - "core" is the nextest run of turso_core and core_tester. They have
+        #   the slowest tests, and a job that builds only them builds much less
+        #   than one that builds the workspace.
+        # - "rest" is the nextest run of all other packages.
+        # - "nextest" is both in one job. Main uses it so that coverage and the
+        #   flaky test report have the full run.
+        # - "sync" and "doctests" are the smaller suites.
+        # A nextest suite is not split into halves, because each half would
+        # compile all of the suite.
+        include: >-
+          ${{ github.event_name == 'pull_request' && fromJSON('[
+            {"os": "blacksmith-16vcpu-ubuntu-2404", "suite": "core"},
+            {"os": "blacksmith-16vcpu-ubuntu-2404", "suite": "rest"},
+            {"os": "blacksmith-8vcpu-ubuntu-2404", "suite": "sync"},
+            {"os": "blacksmith-8vcpu-ubuntu-2404", "suite": "doctests"},
+            {"os": "blacksmith-6vcpu-macos-latest", "suite": "core"},
+            {"os": "blacksmith-6vcpu-macos-latest", "suite": "rest"},
+            {"os": "blacksmith-6vcpu-macos-latest", "suite": "doctests"},
+            {"os": "blacksmith-16vcpu-windows-2025", "suite": "core"},
+            {"os": "blacksmith-16vcpu-windows-2025", "suite": "rest"},
+            {"os": "blacksmith-8vcpu-windows-2025", "suite": "doctests"}
+          ]') || fromJSON('[
+            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "nextest"},
+            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "sync"},
+            {"os": "blacksmith-4vcpu-ubuntu-2404", "suite": "doctests"},
+            {"os": "blacksmith-6vcpu-macos-latest", "suite": "nextest"},
+            {"os": "blacksmith-6vcpu-macos-latest", "suite": "doctests"},
+            {"os": "blacksmith-8vcpu-windows-2025", "suite": "nextest"},
+            {"os": "blacksmith-8vcpu-windows-2025", "suite": "doctests"}
+          ]') }}
 
     runs-on: ${{ matrix.os }}
 
@@ -96,9 +137,17 @@ jobs:
       - name: Setup mold linker
         if: runner.os == 'Linux'
         uses: "./.github/shared/setup-mold"
-      # Both suites get the same cache key. The nextest suite builds a superset
-      # of what the extra suite needs, so only it saves.
+      - name: Restore the shared Rust cache
+        if: runner.os == 'Linux' && matrix.suite != 'nextest'
+        uses: "./.github/shared/shared-rust-cache"
+        with:
+          name: dev
+      # On Linux, the coverage run builds in its own target directory, with
+      # other flags, so it has its own entry. On macOS and Windows, all suites
+      # use one entry. The nextest suite builds all that the others need, so
+      # only it saves.
       - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Linux' || matrix.suite == 'nextest'
         with:
           prefix-key: "v1-rust"
           cache-on-failure: true
@@ -113,8 +162,9 @@ jobs:
       # Unpack just those from the LLVM installer instead of running it: the
       # installer writes ~3 GB and took ~42 s. libclang finds the headers in
       # ../lib/clang next to itself, so the layout is kept.
+      # The packages of the core suite do not need it.
       - name: Install LLVM (libclang for bindgen)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suite != 'core'
         run: |
           $version = "22.1.8"
           $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/LLVM-$version-win64.exe"
@@ -132,17 +182,24 @@ jobs:
           }
           echo "LIBCLANG_PATH=$dest\bin" >> $env:GITHUB_ENV
       - name: Set up Python 3.10
+        if: matrix.suite != 'core'
         uses: useblacksmith/setup-python@v6
         with:
           python-version: "3.10"
       - name: Install SQLite (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suite != 'core'
         shell: pwsh
         run: |
           echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:x64-windows-static-md
+      # Tests of the packages in these suites run tursodb or link the
+      # turso_sqlite3 library.
       - name: Build
-        run: cargo build --verbose --locked --all-features
+        if: matrix.suite == 'rest' || matrix.suite == 'nextest'
+        run: cargo build --locked --all-features
+      - name: Build the sync server
+        if: matrix.suite == 'sync'
+        run: cargo build --locked --all-features -p turso_cli
       - name: Test (nextest with coverage)
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && matrix.suite == 'nextest'
         env:
@@ -156,9 +213,11 @@ jobs:
           echo "::group::Coverage Summary"
           cargo llvm-cov report | tee coverage/summary.txt
           echo "::endgroup::"
-        timeout-minutes: 20
+        # The step takes 15 to 20 minutes, and longer when the Rust cache
+        # is missing, because it then builds all crates again.
+        timeout-minutes: 30
       - name: Test (nextest)
-        if: (runner.os != 'Linux' || github.event_name == 'pull_request') && startsWith(matrix.suite, 'nextest')
+        if: (runner.os != 'Linux' && matrix.suite == 'nextest') || matrix.suite == 'core' || matrix.suite == 'rest'
         shell: bash
         env:
           RUST_LOG: ${{ runner.debug && 'turso_core::storage=trace' || '' }}
@@ -166,14 +225,20 @@ jobs:
           NEXTEST_PROFILE: ci
           SUITE: ${{ matrix.suite }}
         run: |
-          # "nextest 1/2" runs part 1 of 2; plain "nextest" runs everything.
-          part="${SUITE#nextest}"
-          part="${part# }"
-          partition=()
-          if [ -n "$part" ]; then
-            partition=(--partition "slice:$part")
+          case "$SUITE" in
+            core) packages=(-p turso_core -p core_tester) ;;
+            rest) packages=(--workspace --exclude memory-benchmark --exclude turso_core --exclude core_tester) ;;
+            nextest) packages=(--workspace --exclude memory-benchmark) ;;
+            *) echo "unknown suite: $SUITE" >&2; exit 1 ;;
+          esac
+          args=()
+          # core_tester has the binaries fuzz_tests and pending_byte_tests. The
+          # fuzz workflow runs them. nextest refuses a filter that names a
+          # binary which the selected packages do not have.
+          if [[ "$SUITE" != rest ]]; then
+            args+=(-E 'not binary(fuzz_tests) and not binary(pending_byte_tests)')
           fi
-          cargo nextest run --workspace --all-features --locked --no-fail-fast --exclude memory-benchmark -E 'not binary(fuzz_tests) and not binary(pending_byte_tests)' "${partition[@]}" --failure-output=final
+          cargo nextest run "${packages[@]}" --all-features --locked --no-fail-fast "${args[@]}" --failure-output=final
         timeout-minutes: 30
       # On main, report-flaky-tests reads these reports. cargo llvm-cov builds
       # in its own target directory, hence the glob. job-name.txt lets the
@@ -195,22 +260,20 @@ jobs:
       # Same suite against a --sync-dir server, so directory mode's per-database
       # routing gets the coverage the single-database run above provides.
       - name: Test sync suite against --sync-dir
-        if: runner.os == 'Linux' && matrix.suite == 'extra'
+        if: matrix.suite == 'sync'
         env:
           LOCAL_SYNC_SERVER: "../../target/debug/tursodb"
           LOCAL_SYNC_SERVER_DIR: "1"
         run: cargo nextest run -p turso --all-features --locked --no-fail-fast -E 'test(/^sync::/)' --no-tests=fail --failure-output=final
         timeout-minutes: 20
       - name: Test encrypted sync through Rust SDK
-        if: runner.os == 'Linux' && matrix.suite == 'extra'
+        if: matrix.suite == 'sync'
         run: |
           cargo build --locked -p turso --example sync_encryption_e2e --all-features
           python3 testing/cli_tests/sync_encryption.py
         timeout-minutes: 10
       - name: Test doctests
-        if: matrix.suite == 'extra'
-        env:
-          LOCAL_SYNC_SERVER: "../../target/debug/tursodb"
+        if: matrix.suite == 'doctests'
         run: cargo test --workspace --all-features --doc --locked --exclude memory-benchmark
       - name: Upload coverage report
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && matrix.suite == 'nextest'
@@ -256,11 +319,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Test integrity_check corruption and short reads (no checksum feature because it interferes with the test)
@@ -270,8 +331,14 @@ jobs:
   # Runs the core unit and integration tests with the specs on, so a test
   # that breaks a spec fails.
   spec-tests:
+    name: spec-tests (${{ matrix.part }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # nextest runs each test in exactly one part.
+        part: [1/2, 2/2]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -281,7 +348,7 @@ jobs:
         with:
           prefix-key: "v1-rust-specs"
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == '1/2' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Test turso_core and core_tester with specs
@@ -292,7 +359,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ env.SPEC_RUSTFLAGS }}
           NEXTEST_PROFILE: ci
-        run: cargo nextest run -p turso_core -p core_tester --locked --no-fail-fast -E 'not binary(fuzz_tests) and not binary(pending_byte_tests) and not test(/_cost_scaling/)' --failure-output=final
+        run: cargo nextest run -p turso_core -p core_tester --locked --no-fail-fast -E 'not binary(fuzz_tests) and not binary(pending_byte_tests) and not test(/_cost_scaling/)' --partition slice:${{ matrix.part }} --failure-output=final
         timeout-minutes: 35
 
   build-windows-arm64-cli:
@@ -379,41 +446,47 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust-conn-raw-api"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Run conn_raw_api-gated core tests
         run: cargo nextest run -p turso_core --features conn_raw_api --locked --no-fail-fast --failure-output=final
 
   synctest:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    name: synctest (${{ matrix.driver }})
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
+    # Each driver runs the same scenarios. The drivers do not need each other.
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [rust, js, go]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust-synctest"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: dev
       - uses: useblacksmith/setup-node@v5
+        if: matrix.driver == 'js'
         with:
           node-version: 24
       - uses: actions/setup-go@v5
+        if: matrix.driver == 'go'
         with:
           go-version: "1.24"
           cache-dependency-path: testing/synctest/drivers/go/go.sum
       - name: Build tursodb and synctest
         run: cargo build --locked --bin tursodb --bin synctest
       - name: Run sync scenarios (rust)
+        if: matrix.driver == 'rust'
         run: target/debug/synctest run testing/synctest/tests
       - name: Build the JavaScript driver
+        if: matrix.driver == 'js'
         working-directory: bindings/javascript
         run: |
           node .yarn/releases/yarn-4.9.2.cjs install
@@ -423,12 +496,15 @@ jobs:
           npx napi build --platform --esm --manifest-path ../../Cargo.toml --output-dir .
           npm exec tsc
       - name: Run sync scenarios (js)
+        if: matrix.driver == 'js'
         run: target/debug/synctest run --runner js testing/synctest/tests
       - name: Build the Go driver
+        if: matrix.driver == 'go'
         run: |
           cargo build --locked -p turso_sync_sdk_kit
           go -C testing/synctest/drivers/go build -o ../../../../target/synctest-go-driver .
       - name: Run sync scenarios (go)
+        if: matrix.driver == 'go'
         run: target/debug/synctest run --runner go testing/synctest/tests
 
   # stress-nondeterminism-check:
@@ -450,10 +526,20 @@ jobs:
   #         cargo run -p turso_stress -- --check-uncontrolled-nondeterminism
 
   clippy:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    name: clippy (${{ matrix.suite }})
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
+    # Clippy of the workspace is the slowest check, so it has its own job.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [workspace, other checks]
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The visibility step compares the pull request with its base, the
+          # first parent of the merge commit.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -461,11 +547,13 @@ jobs:
         with:
           prefix-key: "v1-rust"
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'workspace' }}
       - name: Clippy
+        if: matrix.suite == 'workspace'
         run: |
           cargo clippy --workspace --all-features --all-targets --locked --exclude memory-benchmark -- --deny=warnings
       - name: Clippy with specs
+        if: matrix.suite == 'other checks'
         # A normal build does not compile the `turso_macros::spec` specs.
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ env.SPEC_RUSTFLAGS }}
@@ -473,10 +561,44 @@ jobs:
         run: |
           cargo clippy -p turso_core --all-targets --locked -- --deny=warnings
       - name: ast-grep rules
+        if: matrix.suite == 'other checks'
         run: |
           npm install --global @ast-grep/cli@0.51.3
           scripts/lint/gen-funnel-rules.sh --check
           scripts/lint/run.sh
+      # A build of the visibility tool needs the rustc-dev component, a
+      # download of 115 MB that uses 561 MB of disk. Thus the cache keeps the
+      # built tool. The key changes when the tool or the toolchain changes. A
+      # pull request can read the caches of main, but not the caches of other
+      # pull requests. Thus a push to main also builds the tool when the cache
+      # does not have it.
+      - name: Restore the visibility tool
+        if: matrix.suite == 'other checks'
+        id: visibility-tool
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/turso-visibility
+          key: visibility-tool-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'tools/visibility/**') }}
+      - name: Build and check the visibility tool
+        # tools/visibility is not in the workspace, so the steps above do not
+        # check it. The cache keeps the tool only when the job succeeds, so a
+        # tool from the cache passed these checks.
+        if: matrix.suite == 'other checks' && steps.visibility-tool.outputs.cache-hit != 'true'
+        run: |
+          rustup component add rustc-dev
+          target_dir="$(scripts/cargo-target-dir)"
+          manifest=tools/visibility/Cargo.toml
+          cargo fmt --check --manifest-path "$manifest"
+          RUSTC_BOOTSTRAP=1 cargo clippy --locked --manifest-path "$manifest" --target-dir "$target_dir" --all-targets -- --deny=warnings
+          RUSTC_BOOTSTRAP=1 cargo test --locked --manifest-path "$manifest" --target-dir "$target_dir"
+          RUSTC_BOOTSTRAP=1 cargo build --locked --manifest-path "$manifest" --target-dir "$target_dir"
+          mkdir -p ~/.cache/turso-visibility
+          cp "$target_dir/debug/turso-visibility" ~/.cache/turso-visibility/
+      - name: Visibility of changed items
+        # Only a pull request has a base to compare with.
+        if: matrix.suite == 'other checks' && github.event_name == 'pull_request'
+        run: |
+          TURSO_VISIBILITY_BIN="$HOME/.cache/turso-visibility/turso-visibility" scripts/lint/visibility.sh --base HEAD^1
 
   simulator:
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -643,8 +765,22 @@ jobs:
   # investigate and does not block an unrelated pull request. A failure on main
   # is filed as an issue.
   differential-fuzzer:
+    # An entry without flags keeps the job name that it had before the
+    # foreign key entries, such as `differential-fuzzer (balanced)`.
+    name: differential-fuzzer (${{ matrix.profile }}${{ matrix.flags != '' && format(', {0}', matrix.flags) || '' }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
+    # Pull requests block on every entry: their fixed seeds pass, and the
+    # foreign-keys profile also requires every foreign key shape
+    # (--require-fk-shapes), so a generator change that stops covering one
+    # fails too. On pushes to main and manual runs, random seeds often reach
+    # open bugs, so no entry blocks. An entry without foreign key mode files
+    # an issue for a failure on main. A foreign key mode entry files none,
+    # because random seeds can still reach open foreign key bugs. The
+    # generator avoids known engine gaps (sql_gen KnownGap). The
+    # differential-fuzzer-known-gaps job reports which of them still
+    # reproduce.
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
     permissions:
       contents: read
       issues: write
@@ -656,25 +792,44 @@ jobs:
         # Each profile focuses a different workload so CI covers more than the
         # default statement distribution.
         profile: [balanced, ddl, triggers, writes, correlated-subqueries, joins, ordered-aggregates]
+        flags: [""]
+        foreign_key_mode: [false]
+        include:
+          # Foreign key mode (PRAGMA foreign_keys=ON, generated foreign keys
+          # and upserts, foreign key checks after every statement). The
+          # foreign-keys profile turns it on by itself.
+          - profile: foreign-keys
+            flags: --require-fk-shapes
+            foreign_key_mode: true
+          - profile: writes
+            flags: --foreign-keys
+            foreign_key_mode: true
+          - profile: ddl
+            flags: --foreign-keys
+            foreign_key_mode: true
+          # Foreign key mode with Turso in MVCC mode. MVCC chooses other
+          # rowids than SQLite (#9029, #7474), so these runs avoid the gap
+          # KnownGap::MvccAssignsOtherRowids in sql_gen/src/known_gap.rs.
+          - profile: foreign-keys
+            flags: --mvcc --require-fk-shapes
+            foreign_key_mode: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: differential-fuzzer
       - name: Build differential_fuzzer
-        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
       - name: Run differential_fuzzer on ${{ github.event_name == 'pull_request' && 'fixed' || 'random' }} seeds
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Reproduce a failure locally with:
           #   cargo run -p differential-fuzzer --bin differential_fuzzer -- \
-          #     --seed <seed> --profile ${{ matrix.profile }} -n 1000
+          #     --seed <seed> --profile ${{ matrix.profile }} ${{ matrix.flags }} -n 1000
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             seeds=(1 2 3 4 5 6)
           else
@@ -687,19 +842,23 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/fuzzer-output.log"
           for seed in "${seeds[@]}"; do
-            echo "Starting fuzzer run. Seed: $seed. Profile: ${{ matrix.profile }}."
+            # A run that is killed writes no test.sql, so the upload step
+            # after a failure must not find the files of an earlier seed.
+            rm -rf simulator-output
+            echo "Starting fuzzer run. Seed: $seed. Profile: ${{ matrix.profile }} ${{ matrix.flags }}."
             exit_code=0
             # One slow statement must not consume the complete CI job.
             timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
-              target/debug/differential_fuzzer \
-                --seed "$seed" --profile ${{ matrix.profile }} -n 1000 2>&1 \
+              target/simulator/differential_fuzzer \
+                --seed "$seed" --profile ${{ matrix.profile }} ${{ matrix.flags }} -n 1000 2>&1 \
               | tee "$log" \
               || exit_code=$?
             if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
-              echo "::error::Differential fuzzer timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: ${{ matrix.profile }}."
+              echo "::error::Differential fuzzer timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: ${{ matrix.profile }} ${{ matrix.flags }}."
             fi
             if [ "$exit_code" -ne 0 ]; then
-              if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+              if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] \
+                && [ "${{ matrix.foreign_key_mode }}" = false ]; then
                 # GitHub rejects issue bodies over 65536 characters.
                 tail -n 100 "$log" | tail -c 60000 > "$log.tail"
                 gh issue create --label fuzzing \
@@ -710,6 +869,14 @@ jobs:
               exit "$exit_code"
             fi
           done
+      - name: Upload the statement history of a failed foreign key run
+        if: failure() && matrix.foreign_key_mode
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-fuzzer-${{ matrix.profile }}-${{ strategy.job-index }}
+          path: simulator-output/
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Same fixed-seed idea as differential-fuzzer above, but with materialized
   # views turned on (--ivm): the fuzzer creates views over the generated
@@ -736,13 +903,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: differential-fuzzer
       - name: Build differential_fuzzer
-        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
       - name: Run differential_fuzzer in IVM mode on a fixed set of seeds
         run: |
           # Reproduce a failure locally with:
@@ -752,7 +917,7 @@ jobs:
             exit_code=0
             # One slow statement must not consume the complete CI job.
             timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
-              target/debug/differential_fuzzer \
+              target/simulator/differential_fuzzer \
                 --seed "$seed" --profile ${{ matrix.profile }} -n 1000 --ivm \
               || exit_code=$?
             if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
@@ -763,19 +928,234 @@ jobs:
             fi
           done
 
-  test-limbo:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+  # This job runs the differential fuzzer in PostgreSQL mode (--dialect
+  # postgres). It compares Turso's PostgreSQL frontend with a PostgreSQL
+  # server that with-postgres.sh starts in Docker. Pull requests run fixed
+  # seeds, other runs random ones. The generator writes type-correct
+  # PostgreSQL (the sql_gen type_correct tests below check this), so a
+  # failure is usually a difference between tursopg and PostgreSQL. It can
+  # also be a bug in the generator or the oracle. Only the foreign-keys
+  # profile runs. Its fixed seeds pass, because the generator avoids the
+  # known tursopg foreign key gaps (sql_gen KnownGap). The profile also
+  # requires every foreign key shape (--require-fk-shapes). The job blocks
+  # pull requests; random seeds on other runs do not block, as in the
+  # SQLite foreign key entries. The other profiles (balanced, ddl, writes)
+  # stop within a few dozen statements on other tursopg differences (for
+  # example integer overflow that does not fail, and aggregates that
+  # tursopg refuses), so they would only add a failed check to every pull
+  # request. Add each one when its fixed seeds pass.
+  differential-fuzzer-postgres:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
+    env:
+      # A foreign-keys seed runs a PostgreSQL round trip and the foreign key
+      # checks after every statement. Seed 2 takes about 70 seconds on a
+      # fast laptop, and a CI runner is slower, so this job allows 300
+      # seconds per seed, not the 180 seconds of the other fuzzer jobs.
+      DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: foreign-keys
+            flags: --require-fk-shapes
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup mold linker
         uses: "./.github/shared/setup-mold"
-      - uses: Swatinem/rust-cache@v2
+      - uses: "./.github/shared/shared-rust-cache"
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: differential-fuzzer
+          save: ${{ github.ref == 'refs/heads/main' }}
+      # Every cargo command of this job selects both packages. The packages turn
+      # on different features of turso_core, so a command that selects only one
+      # of them compiles turso_core again.
+      - name: Build differential_fuzzer
+        run: cargo build -p differential-fuzzer -p sql_gen --bin differential_fuzzer --profile simulator
+      # The sql_gen tests check that the generator writes type-correct
+      # PostgreSQL; they skip without a server (PG_DSN), as in the workspace
+      # test jobs.
+      - name: Check the PostgreSQL mode comparison logic, smoke test and generator
+        run: |
+          postgres/conformance/with-postgres.sh bash -c '
+            cargo test --profile simulator -p differential-fuzzer -p sql_gen pg &&
+              cargo test --profile simulator -p differential-fuzzer -p sql_gen --test postgres_dialect type_correct
+          '
+      - name: Run differential_fuzzer in PostgreSQL mode on ${{ github.event_name == 'pull_request' && 'fixed' || 'random' }} seeds
+        run: |
+          # Reproduce a failure locally with:
+          #   postgres/conformance/with-postgres.sh cargo run -p differential-fuzzer \
+          #     --bin differential_fuzzer -- --dialect postgres --seed <seed> \
+          #     --profile ${{ matrix.profile }} -n 1000 ${{ matrix.flags }}
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            seeds="1 2 3"
+          else
+            seeds=""
+            for _ in 1 2 3; do
+              seeds="$seeds $(od -An -N8 -tu8 /dev/urandom | tr -d ' ')"
+            done
+          fi
+          # The seeds run at the same time on one PostgreSQL server. Each run
+          # uses its own database and its own directory for the output files.
+          postgres/conformance/with-postgres.sh bash -c '
+            fuzzer="$PWD/target/simulator/differential_fuzzer"
+            run_seed() {
+              exit_code=0
+              mkdir -p "fuzzer-output/$1"
+              cd "fuzzer-output/$1"
+              # One slow statement must not consume the complete CI job.
+              # $3 is unquoted so that it splits into flags, or none.
+              timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
+                "$fuzzer" --dialect postgres --seed "$1" --profile "$2" -n 1000 $3 \
+                > run.log 2>&1 || exit_code=$?
+              return "$exit_code"
+            }
+            declare -A pids
+            for seed in $0; do
+              run_seed "$seed" "$1" "$2" &
+              pids[$seed]=$!
+            done
+            failed=0
+            for seed in $0; do
+              exit_code=0
+              wait "${pids[$seed]}" || exit_code=$?
+              echo "Fuzzer run. Seed: $seed. Profile: $1. Flags: $2. Exit code: $exit_code."
+              cat "fuzzer-output/$seed/run.log"
+              if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
+                echo "::error::Differential fuzzer (PostgreSQL) timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: $1."
+              fi
+              if [ "$exit_code" -ne 0 ]; then failed="$exit_code"; fi
+            done
+            exit "$failed"
+          ' "$seeds" ${{ matrix.profile }} "${{ matrix.flags }}"
+      - name: Upload the statement history of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-fuzzer-postgres-${{ matrix.profile }}
+          path: fuzzer-output/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Check of the known gaps (sql_gen/src/known_gap.rs) that the foreign key
+  # profiles avoid. For each gap of the dialect, seeds 1 to 4 (-n 800) run
+  # with only that gap not avoided, until one fails. A seed that fails there
+  # but passes with every gap avoided suggests that the gap still
+  # reproduces. The failure can also be another bug, because the generator
+  # then writes other SQL, so the job prints the failure to check. A gap
+  # that does not reproduce is fixed, or the seeds do not reach it. Gaps
+  # that need MVCC run in a second pass with --mvcc. The job only reports;
+  # it never fails. A PostgreSQL run takes about a minute, so a gap that
+  # does not reproduce costs several minutes. The whole PostgreSQL check
+  # takes about 60 to 90 minutes, so it runs only outside pull requests.
+  # A job that reaches its timeout is cancelled, and continue-on-error does
+  # not stop a cancelled job from cancelling the workflow run, so the
+  # timeout is well above the slowest run.
+  differential-fuzzer-known-gaps:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 120
+    continue-on-error: true
+    env:
+      DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        dialect: ${{ github.event_name == 'pull_request' && fromJSON('["sqlite"]') || fromJSON('["sqlite", "postgres"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: "./.github/shared/shared-rust-cache"
+        with:
+          name: differential-fuzzer
+      - name: Build differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer --profile simulator
+      - name: Report which known gaps reproduce
+        run: |
+          # Reproduce one gap locally with:
+          #   [postgres/conformance/with-postgres.sh] cargo run -p differential-fuzzer \
+          #     --bin differential_fuzzer -- --dialect <dialect> --profile foreign-keys \
+          #     --seed <seed> -n 800 [--mvcc] --no-avoid-known-gap <gap>
+          # Only the PostgreSQL dialect needs a server.
+          wrapper=()
+          if [ "${{ matrix.dialect }}" = postgres ]; then
+            wrapper=(postgres/conformance/with-postgres.sh)
+          fi
+          "${wrapper[@]}" bash -c '
+            dialect=$0
+            seeds="1 2 3 4"
+            log="$RUNNER_TEMP/known-gap-run.log"
+            run() {
+              timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
+                target/simulator/differential_fuzzer --dialect "$dialect" \
+                  --profile foreign-keys -n 800 "$@" >"$log" 2>&1
+            }
+            # tursopg always uses MVCC and refuses --mvcc.
+            modes=("")
+            if [ "$dialect" = sqlite ]; then modes+=("--mvcc"); fi
+            checked=" "
+            for mode in "${modes[@]}"; do
+              # $mode is unquoted so that an empty mode adds no argument.
+              passing=""
+              for seed in $seeds; do
+                if run $mode --seed "$seed"; then passing="$passing $seed"; fi
+              done
+              echo "Seeds that pass with every gap avoided${mode:+ ($mode)}:$passing"
+              for gap in $(target/simulator/differential_fuzzer --dialect "$dialect" $mode --list-known-gaps); do
+                # The --mvcc pass lists every gap; check only the new ones.
+                case "$checked" in *" $gap "*) continue ;; esac
+                checked="$checked$gap "
+                if [ -z "$passing" ]; then
+                  echo "::warning::Known gap $gap was not checked: no seed passes with every gap avoided${mode:+ ($mode)}."
+                  continue
+                fi
+                reproduced=""
+                timed_out=""
+                for seed in $passing; do
+                  status=0
+                  run $mode --seed "$seed" --no-avoid-known-gap "$gap" || status=$?
+                  # A timeout (124, or 137 after --kill-after) says nothing about the gap.
+                  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                    timed_out="$timed_out $seed"
+                  elif [ "$status" -ne 0 ]; then
+                    reproduced=" $seed"
+                    break
+                  fi
+                done
+                if [ -n "$reproduced" ]; then
+                  # Not avoiding a gap changes the random stream, so the
+                  # failure can be another bug: print it to check.
+                  echo "REPRODUCED $gap (seed$reproduced${mode:+ $mode}):"
+                  grep -m 3 -E "Oracle failure|differs after statement|Panic" "$log" || tail -n 5 "$log"
+                elif [ -n "$timed_out" ]; then
+                  echo "::warning::Known gap $gap did not reproduce; seeds$timed_out timed out."
+                else
+                  echo "::warning::Known gap $gap did not reproduce on seeds$passing${mode:+ ($mode)}; it is fixed, or the seeds do not reach it."
+                fi
+              done
+            done
+          ' ${{ matrix.dialect }}
+
+  test-limbo:
+    name: test-limbo (${{ matrix.suite }})
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    # Together the suites are `make test-without-sqltest`.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tcl, python]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: "./.github/shared/shared-rust-cache"
+        with:
+          name: dev
 
       - name: Install uv
         uses: useblacksmith/setup-uv@v4
@@ -787,13 +1167,18 @@ jobs:
 
       - uses: "./.github/shared/install_sqlite"
       - name: Test
-        run: make test-without-sqltest
+        run: make test-cli-${{ matrix.suite }}
 
   # Builds turso_whopper once per toolchain. The concurrent-simulator jobs
   # below download the binary instead of each compiling it again.
   concurrent-simulator-build:
     name: "Concurrent simulator build (${{ matrix.toolchain.label }})"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    env:
+      # The simulator is a test tool. A build without LTO is optimized enough
+      # and takes less time.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1008,21 +1393,35 @@ jobs:
           ' _
 
   concurrent-simulator-windows:
-    runs-on: blacksmith-4vcpu-windows-2025
+    name: concurrent-simulator-windows (${{ matrix.suite }})
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 30
+    # The suites build different packages and do not need each other.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [simulator, cli, core]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Setup MSVC
         uses: "./.github/shared/setup-msvc"
-      - uses: Swatinem/rust-cache@v2
+      # The suites restore the same entry. Only one of them saves it, and that
+      # one builds the dependencies of all suites first.
+      - uses: "./.github/shared/shared-rust-cache"
+        id: cache
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: windows-simulator
+          save: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'core' }}
+      - name: Build the dependencies of all suites
+        if: github.ref == 'refs/heads/main' && matrix.suite == 'core' && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: .github/shared/shared-rust-cache/build-windows-simulator.sh
       - name: Run Windows concurrent simulator multiprocess regressions
+        if: matrix.suite == 'simulator'
         run: cargo test -q -p turso_whopper --test regression_tests
       - name: Reclaim Windows runner disk space
+        if: matrix.suite == 'simulator'
         shell: pwsh
         run: |
           Get-PSDrive -PSProvider FileSystem
@@ -1033,16 +1432,20 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-PSDrive -PSProvider FileSystem
       - name: Run Windows concurrent simulator cross-platform regression
+        if: matrix.suite == 'simulator'
         # Each test preallocates 8 GiB backing files. Run serially to stay below
         # the Windows runner's per-job allocation limit.
         run: cargo test -q -p turso_whopper --test regression_tests_cross_platform -- --test-threads=1
       - name: Run Windows CLI multiprocess VFS regression
+        if: matrix.suite == 'cli'
         run: cargo test -q -p turso_cli input::tests::experimental_win_iocp_backend_is_available_for_path_databases -- --exact
       - name: Run Windows core multiprocess regressions
+        if: matrix.suite == 'core'
         run: |
           cargo test -q -p turso_core --features "fs experimental_win_iocp" multiprocess_tests:: -- --nocapture
           cargo test -q -p core_tester --test integration_tests --features win_iocp multiprocess:: -- --nocapture
       - name: Run Windows multiprocess startup smoke
+        if: matrix.suite == 'simulator'
         run: cargo run -q -p turso_whopper -- --mode fast --multiprocess --connections-per-process 4 --processes 4 --kill-probability 0.01 --max-steps 10000
 
   test-sqlite:

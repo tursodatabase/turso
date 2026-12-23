@@ -41,18 +41,18 @@ impl JsonTraversalMode {
     }
 }
 
-pub struct JsonVirtualTable {
+pub(crate) struct JsonVirtualTable {
     traversal_mode: JsonTraversalMode,
 }
 
 impl JsonVirtualTable {
-    pub fn json_each() -> Self {
+    pub(crate) fn json_each() -> Self {
         Self {
             traversal_mode: JsonTraversalMode::Each,
         }
     }
 
-    pub fn json_tree() -> Self {
+    pub(crate) fn json_tree() -> Self {
         Self {
             traversal_mode: JsonTraversalMode::Tree,
         }
@@ -205,7 +205,7 @@ impl std::fmt::Debug for JsonVirtualTable {
     }
 }
 
-pub struct JsonEachCursor {
+struct JsonEachCursor {
     rowid: i64,
     id: i64,
     root_offset: i64,
@@ -937,7 +937,7 @@ impl InPlaceJsonPath {
         let inner = key_text
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .ok_or_else(|| crate::LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(crate::LimboError::MalformedJson)?;
         if key.element_type()? != jsonb::ElementType::TEXT5 {
             self.last_name = jsonb::unescape_string(inner);
             self.last_element = LastElement::Name;

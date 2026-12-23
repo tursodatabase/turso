@@ -25,6 +25,8 @@ path = "lib.rs"
 turso_sqlite = { workspace = true }
 turso_core = { workspace = true, features = ["simulator", "test_helper"] }
 turso_parser = { workspace = true }
+turso_pg = { workspace = true }
+turso_pg_client = { workspace = true }
 sql_gen_prop = { path = "../sql_gen_prop" }
 sql_gen = { path = "../sql_gen", features = ["serde"] }
 query-result-oracle = { path = "../../query-result-oracle" }

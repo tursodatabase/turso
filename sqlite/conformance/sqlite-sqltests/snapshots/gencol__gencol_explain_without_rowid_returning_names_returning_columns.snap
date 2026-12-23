@@ -21,13 +21,13 @@ addr  opcode           p1  p2  p3  p4   p5  comment
    4  Integer           2   5   0        0  r[5]=2
    5  Integer           3   3   0        0  r[3]=3
    6  Affinity          3   3   0        0  r[3..6] = D, D, D
-   7  HaltIfNull     1299   0   3  w.z   0
+   7  HaltIfNull     1299   0   3  w.z   0  ABORT
    8  Copy              4   8   0        0  r[8]=r[4]
    9  Add               8   9   6        0  r[6]=r[8]+r[9]
   10  Copy              3  10   0        0  r[10]=r[3]
   11  Affinity         10   1   0        0  r[10..11] = D
   12  NoConflict        1  14  10  1     0  key=r[10..10]
-  13  Halt           1555   0   0  w.z   0
+  13  Halt           1555   0   0  w.z   0  ABORT
   14  MakeRecord        3   3   7        0  r[7]=mkrec(r[3..5])
   15  Insert            1   7   2  w     8  intkey=r[2] data=r[7]
   16  Copy              3  11   0        0  r[11]=r[3]

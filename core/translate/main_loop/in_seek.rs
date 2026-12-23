@@ -1,5 +1,6 @@
 use super::*;
 use crate::schema::ident::Ident;
+use compact_str::CompactString;
 
 /// Emit the start of the two-level loop for an `IN` search.
 ///
@@ -19,7 +20,7 @@ pub(super) fn emit_in_seek_start(
     loop_end: BranchOffset,
 ) -> Result<InSeekMetadata> {
     let source_cursor_id =
-        open_in_seek_source_cursor(program, table_references, resolver, index, source)?;
+        open_in_seek_source_cursor(program, table_references, resolver, index, source, 0)?;
     program.emit_insn(Insn::NullRow {
         cursor_id: source_cursor_id,
     });
@@ -31,15 +32,8 @@ pub(super) fn emit_in_seek_start(
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value = program.allocate_label();
-    let seek_reg = emit_in_seek_key(
-        program,
-        table_references,
-        resolver,
-        index,
-        source,
-        source_cursor_id,
-        next_value,
-    )?;
+    let seek_reg = program.alloc_register();
+    emit_in_seek_key(program, source_cursor_id, next_value, seek_reg);
     if index.is_none() {
         program.emit_insn(Insn::SeekRowid {
             cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),
@@ -77,21 +71,41 @@ pub(super) fn emit_in_seek_start(
     })
 }
 
-/// Read the current `IN` value into a new register and return it as a seek
-/// key. A NULL value matches nothing, so it jumps to `next_value`. An index
-/// holds encoded values, so the key is encoded as for any other index seek.
-/// Values of a literal list are encoded when they are inserted into the
-/// ephemeral index, so they are not encoded again here.
-pub(super) fn emit_in_seek_key(
+/// Emit the start of the loop over the IN values of a seek key whose IN column
+/// is at `key_pos`. The loop ends at `loop_end` when there are no more values.
+/// The seek that follows reads the current value from the returned cursor.
+pub(super) fn emit_in_values_loop_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
+    key_pos: usize,
+    loop_end: BranchOffset,
+) -> Result<InSeekMetadata> {
+    let source_cursor_id =
+        open_in_seek_source_cursor(program, table_references, resolver, index, source, key_pos)?;
+    program.emit_insn(Insn::Rewind {
+        cursor_id: source_cursor_id,
+        pc_if_empty: loop_end,
+    });
+    let outer_loop_start = program.allocate_label();
+    program.preassign_label_to_next_insn(outer_loop_start);
+    Ok(InSeekMetadata {
+        ephemeral_cursor_id: source_cursor_id,
+        outer_loop_start,
+        next_val_label: program.allocate_label(),
+    })
+}
+
+/// Read the current `IN` value into `seek_reg` as a seek key column. A NULL
+/// value matches nothing, so it jumps to `next_value`.
+pub(super) fn emit_in_seek_key(
+    program: &mut ProgramBuilder,
     source_cursor_id: CursorID,
     next_value: BranchOffset,
-) -> Result<usize> {
-    let seek_reg = program.alloc_register();
+    seek_reg: usize,
+) {
     program.emit_insn(Insn::Column {
         cursor_id: source_cursor_id,
         column: 0,
@@ -102,19 +116,6 @@ pub(super) fn emit_in_seek_key(
         reg: seek_reg,
         target_pc: next_value,
     });
-    if let (Some(index), InSeekSource::Subquery { .. }) = (index, source) {
-        encode_seek_keys_for_custom_types(
-            program,
-            table_references,
-            index,
-            seek_reg,
-            [None],
-            0,
-            None,
-            resolver,
-        )?;
-    }
-    Ok(seek_reg)
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.
@@ -126,13 +127,15 @@ pub(super) fn emit_in_seek_key(
 /// before it is inserted, so two spellings of one value (`'12:00'` and
 /// `'12:00:00'` for a time) become one entry and the matching rows are read
 /// once. IN-subqueries already have an ephemeral cursor from subquery
-/// translation, so they are reused directly.
+/// translation, so they are reused directly. `key_pos` is the position of the
+/// IN column in the index key.
 pub(super) fn open_in_seek_source_cursor(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
+    key_pos: usize,
 ) -> Result<CursorID> {
     match source {
         InSeekSource::LiteralList { values, affinity } => {
@@ -147,7 +150,7 @@ pub(super) fn open_in_seek_source_cursor(
             };
             let collation = index
                 .as_ref()
-                .and_then(|idx| idx.columns.first())
+                .and_then(|idx| idx.columns.get(key_pos))
                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
                 name: Ident::internal(String::new()),
@@ -180,7 +183,7 @@ pub(super) fn open_in_seek_source_cursor(
             });
             let val_reg = program.alloc_register();
             let record_reg = program.alloc_register();
-            let affinity_str = affinity.aff_mask().to_string();
+            let affinity_str: CompactString = std::iter::once(affinity.aff_mask()).collect();
             // Each value takes at least three instructions: the value, MakeRecord
             // and IdxInsert.
             program.reserve_insns(values.len() * 3);
@@ -193,17 +196,12 @@ pub(super) fn open_in_seek_source_cursor(
                     resolver,
                     NoConstantOptReason::InListEphemeral,
                 )?;
-                if let Some(index) = index {
-                    encode_seek_keys_for_custom_types(
-                        program,
-                        table_references,
-                        index,
-                        val_reg,
-                        [Some(value)],
-                        0,
-                        Some(&affinity_str),
-                        resolver,
-                    )?;
+                if index.is_some_and(|index| key_pos < index.columns.len()) {
+                    program.emit_insn(Insn::Affinity {
+                        start_reg: val_reg,
+                        count: std::num::NonZeroUsize::MIN,
+                        affinities: affinity_str.clone(),
+                    });
                 }
                 program.emit_insn(Insn::MakeRecord {
                     start_reg: to_u32(val_reg),

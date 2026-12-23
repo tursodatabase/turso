@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn run(config: &Config) -> Run {
+pub(crate) fn run(config: &Config) -> Run {
     setup(config);
 
     let ready = Arc::new(Barrier::new(config.connections + 1));

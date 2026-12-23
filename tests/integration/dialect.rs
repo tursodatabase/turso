@@ -15,12 +15,7 @@ use turso_core::security::roles::SessionRole;
 use turso_core::storage::database::DatabaseFile;
 use turso_core::sync::atomic::AtomicUsize;
 use turso_core::sync::atomic::Ordering;
-use turso_core::type_ordering::{EnumRanks, RankSource, TypeOrdering};
-use turso_core::types::Conversion;
-use turso_core::types::EnumValue;
 use turso_core::types::IOResultOr;
-use turso_core::types::Order;
-use turso_core::types::Type;
 use turso_core::vdbe::Register;
 use turso_core::ConnectOpts;
 use turso_core::Connection;
@@ -36,6 +31,7 @@ use turso_core::OpenOptions;
 use turso_core::Result;
 use turso_core::StatementStatusCounter;
 use turso_core::Value;
+use turso_core::ValueRef;
 use turso_core::IO;
 use turso_ext::ConstraintInfo;
 use turso_ext::ConstraintUsage;
@@ -44,9 +40,6 @@ use turso_ext::OrderByInfo;
 use turso_ext::ResultCode;
 use turso_ext::VTabKind;
 use turso_sqlite::SqliteDialect;
-
-/// The keyword of [TestDialect] that stands for a value.
-const TEST_KEYWORD: &str = "TEST_ANSWER";
 
 /// A dialect that counts schema-row parses and strips a `/* test */ `
 /// marker before delegating to SQLite parsing, mirroring how a frontend
@@ -58,96 +51,10 @@ struct TestDialect {
     statement_parse_calls: AtomicUsize,
 }
 
-impl TestDialect {
-    /// The type of a column declared INT.
-    const TYPED: turso_core::ast::DialectType = turso_core::ast::DialectType {
-        id: turso_core::ast::TypeId(1),
-        modifier: turso_core::ast::TypeMod::NONE,
-    };
-    /// The id of extension function test_max.
-    const MAX: turso_core::ast::FunctionId = turso_core::ast::FunctionId(7);
-    /// An id that no function is registered under.
-    const UNREGISTERED: turso_core::ast::FunctionId = turso_core::ast::FunctionId(8);
-}
-
-/// test_max(a, b): the larger of two integers.
-#[derive(Debug)]
-struct TestMax;
-
-impl turso_core::native_ext::ScalarFunction for TestMax {
-    type Call = TestMax;
-
-    fn create_call(&self) -> Result<Self::Call> {
-        Ok(TestMax)
-    }
-}
-
-impl turso_core::native_ext::ScalarCall for TestMax {
-    type Output = Value;
-
-    fn step(
-        &mut self,
-        _context: &turso_core::dialect::ScalarFuncContext<'_>,
-        args: &[Register],
-    ) -> IOResultOr<Value> {
-        // test_max is strict, as TestDialect::is_strict says.
-        if args
-            .iter()
-            .any(|arg| matches!(arg.get_value(), Value::Null))
-        {
-            return Ok(IOResult::Done(Value::Null));
-        }
-        let integer = |register: &Register| match register.get_value() {
-            Value::Numeric(Numeric::Integer(value)) => *value,
-            value => panic!("test_max reads integers, not {value:?}"),
-        };
-        Ok(IOResult::Done(Value::from_i64(
-            integer(&args[0]).max(integer(&args[1])),
-        )))
-    }
-}
-
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for TestDialect {
-    fn is_value_keyword(&self, word: &str) -> bool {
-        word == TEST_KEYWORD
-    }
-
-    /// A cast of a number to INTEGER.
-    fn is_constant_that_cannot_fail(&self, expr: &turso_core::ast::Expr) -> bool {
-        use turso_core::ast::Literal;
-        let Expr::Cast {
-            expr,
-            type_name: Some(type_name),
-        } = expr
-        else {
-            return false;
-        };
-        type_name.name.eq_ignore_ascii_case("INTEGER")
-            && matches!(&**expr, Expr::Literal(Literal::Numeric(_)))
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        use turso_core::ast::Expr;
-        match expr {
-            // This dialect's typed nodes are all integers.
-            Expr::TypedConst { .. } | Expr::TypedCall { .. } => {
-                turso_core::dialect::ExprType::Builtin(turso_core::dialect::BuiltinType::Integer)
-            }
-            _ => turso_sqlite::sqlite_type_of(expr, typer),
-        }
-    }
-
     fn name(&self) -> &'static str {
         "test"
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        self
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -156,29 +63,16 @@ impl Dialect for TestDialect {
             let (cmd, offset) = SqliteDialect.parse_internal(sql)?;
             Ok((cmd, "test: ".len() + offset))
         } else {
-            let (mut cmd, offset) = SqliteDialect.parse_internal(sql)?;
-            // TEST_ANSWER is a keyword of this dialect. In a SELECT, the
-            // unquoted word becomes a keyword literal.
-            if let Some(Cmd::Stmt(Stmt::Select(select))) = &mut cmd {
-                turso_core::rewrite_select_expressions(select, &mut |expr| {
-                    turso_core::walk_expr_mut(expr, &mut |node| {
-                        if matches!(node, turso_core::ast::Expr::Id(name)
-                            if !name.quoted() && name.as_str().eq_ignore_ascii_case(TEST_KEYWORD))
-                        {
-                            *node = turso_core::ast::Expr::Literal(
-                                turso_core::ast::Literal::Keyword(TEST_KEYWORD.to_string()),
-                            );
-                        }
-                        Ok(turso_core::WalkControl::Continue)
-                    })?;
-                    Ok(())
-                })?;
-            }
-            Ok((cmd, offset))
+            SqliteDialect.parse_internal(sql)
         }
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable> {
         self.parse_calls.fetch_add(1, Ordering::SeqCst);
         let sql = sql.strip_prefix("/* test */ ").unwrap_or(sql);
         turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
@@ -214,230 +108,15 @@ impl Dialect for TestDialect {
         if name.eq_ignore_ascii_case("nvl") {
             return turso_core::dialect::resolve_builtin_function("coalesce", arg_count);
         }
-        if name.eq_ignore_ascii_case("test_add_one") && arg_count == 1 {
-            return Ok(Some(Func::Dialect("test_add_one".to_string())));
-        }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
 
-    fn resolve_sql_function(
-        &self,
-        _scope: &FunctionScope<'_>,
-        name: &str,
-        argument_count: usize,
-    ) -> Result<Option<SqlFunction>> {
-        use turso_core::ast::{Literal, Name, Operator, Parameter};
-
-        if argument_count != 1 {
-            return Ok(None);
-        }
-        let parameter = || {
-            Box::new(Expr::Parameter(Parameter::indexed(
-                std::num::NonZeroU32::new(1).unwrap(),
-            )))
-        };
-        let two = || Box::new(Expr::Literal(Literal::Numeric("2".to_string())));
-        let call_again = |name: &str| Expr::FunctionCall {
-            name: Name::exact(name.to_string()),
-            distinctness: None,
-            args: vec![parameter()],
-            order_by: Vec::new(),
-            within_group: Vec::new(),
-            filter_over: turso_core::ast::FunctionTail {
-                filter_clause: None,
-                over_clause: None,
-            },
-            schema_expr: Default::default(),
-        };
-        let body = match name.to_ascii_lowercase().as_str() {
-            // Reads its parameter once.
-            "test_twice" => Expr::Binary(parameter(), Operator::Multiply, two()),
-            // Reads its parameter twice.
-            "test_square" => Expr::Binary(parameter(), Operator::Multiply, parameter()),
-            // Does not read its parameter.
-            "test_two" => *two(),
-            // Calls a function that returns another value each time.
-            "test_dice" => Expr::Binary(
-                parameter(),
-                Operator::Multiply,
-                Box::new(Expr::FunctionCall {
-                    name: Name::exact("random".to_string()),
-                    distinctness: None,
-                    args: Vec::new(),
-                    order_by: Vec::new(),
-                    within_group: Vec::new(),
-                    filter_over: turso_core::ast::FunctionTail {
-                        filter_clause: None,
-                        over_clause: None,
-                    },
-                    schema_expr: Default::default(),
-                }),
-            ),
-            "test_forever" => call_again("test_forever"),
-            // Calls an aggregate.
-            "test_sum" => Expr::FunctionCall {
-                name: Name::exact("sum".to_string()),
-                distinctness: None,
-                args: vec![parameter()],
-                order_by: Vec::new(),
-                within_group: Vec::new(),
-                filter_over: turso_core::ast::FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            },
-            // 40 calls of abs, each one the argument of the one before it.
-            "test_deep" => (0..40).fold(*parameter(), |inner, _| Expr::FunctionCall {
-                name: Name::exact("abs".to_string()),
-                distinctness: None,
-                args: vec![Box::new(inner)],
-                order_by: Vec::new(),
-                within_group: Vec::new(),
-                filter_over: turso_core::ast::FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            }),
-            // Calls itself twice, so each level doubles the calls.
-            "test_fork" => Expr::Binary(
-                Box::new(call_again("test_fork")),
-                Operator::Add,
-                Box::new(call_again("test_fork")),
-            ),
-            _ => return Ok(None),
-        };
-        Ok(Some(SqlFunction {
-            qualified_name: name.to_string(),
-            return_type: turso_core::ast::Type {
-                name: "INTEGER".to_string(),
-                size: None,
-                array_dimensions: 0,
-            },
-            body,
-        }))
-    }
-
-    fn exec_scalar_function(
-        &self,
-        _conn: &Connection,
-        name: &str,
-        args: &[Value],
-    ) -> Result<Value> {
-        if name == TEST_KEYWORD {
-            assert!(args.is_empty());
-            return Ok(Value::Numeric(Numeric::Integer(42)));
-        }
-        assert_eq!(name, "test_add_one");
-        let Value::Numeric(Numeric::Integer(v)) = args[0] else {
-            return Err(LimboError::InvalidArgument(
-                "test_add_one expects an integer".to_string(),
-            ));
-        };
-        Ok(Value::Numeric(Numeric::Integer(v + 1)))
-    }
-
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
-        let test_max = turso_core::function::ExternalFunc::new_native_scalar(
-            "test_max".to_string(),
-            turso_core::native_ext::FunctionArity::Exact(2),
-            true,
-            TestMax,
+        options.native_module(
+            "test_catalog",
+            VTabKind::TableValuedFunction,
+            TestCatalogTable,
         )
-        .unwrap();
-        options
-            .native_module(
-                "test_catalog",
-                VTabKind::TableValuedFunction,
-                TestCatalogTable,
-            )
-            .extension_function_by_id(TestDialect::MAX, test_max)
-    }
-}
-
-impl DialectTyping for TestDialect {
-    /// Types each `column + literal` on an INT column, in any part of `expr`,
-    /// as a call of [TestDialect::MAX], and each `column - literal` as a call
-    /// of [TestDialect::UNREGISTERED]. Leaves everything else to SQLite.
-    fn type_expr(
-        &self,
-        expr: &mut turso_core::ast::Expr,
-        context: &dyn turso_core::ast::TypingContext,
-    ) -> turso_core::Result<()> {
-        use turso_core::ast::{Expr, Operator};
-        turso_core::walk_expr_mut(expr, &mut |expr| {
-            let Expr::Binary(left, op, right) = expr else {
-                return Ok(turso_core::WalkControl::Continue);
-            };
-            let function = match op {
-                Operator::Add => TestDialect::MAX,
-                Operator::Subtract => TestDialect::UNREGISTERED,
-                _ => return Ok(turso_core::WalkControl::Continue),
-            };
-            let (Expr::Column { table, column, .. }, Expr::Literal(value)) = (&**left, &**right)
-            else {
-                return Ok(turso_core::WalkControl::Continue);
-            };
-            let ty = TestDialect::TYPED;
-            if context.column_type(*table, *column) != Some(ty)
-                || !context.has_function(function, 2)
-            {
-                return Ok(turso_core::WalkControl::Continue);
-            }
-            let constant = Expr::TypedConst {
-                value: value.clone(),
-                ty,
-            };
-            *expr = Expr::TypedCall {
-                function,
-                args: vec![left.clone(), Box::new(constant)],
-                result: ty.id,
-                comparison: None,
-            };
-            Ok(turso_core::WalkControl::SkipChildren)
-        })?;
-        Ok(())
-    }
-
-    fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
-        assert_eq!(function, TestDialect::MAX);
-        FunctionInfo {
-            strict: true,
-            volatility: Volatility::Immutable,
-            leakproof: false,
-        }
-    }
-
-    fn untyped(&self, _part: Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
-        name.eq_ignore_ascii_case("INT")
-            .then_some(TestDialect::TYPED)
-    }
-
-    /// The dialect has one type, so it is the common type of any inputs.
-    fn common_type(
-        &self,
-        inputs: &[turso_core::ast::DialectType],
-    ) -> Option<turso_core::ast::DialectType> {
-        assert!(inputs.iter().all(|ty| *ty == TestDialect::TYPED));
-        Some(TestDialect::TYPED)
-    }
-
-    /// The dialect has one type, so a conversion changes nothing.
-    fn coerce(
-        &self,
-        expr: &turso_core::ast::Expr,
-        from: turso_core::ast::DialectType,
-        to: turso_core::ast::DialectType,
-        _context: turso_core::dialect::CastContext,
-        _engine: &dyn turso_core::ast::TypingContext,
-    ) -> Option<turso_core::ast::Expr> {
-        assert!(from == TestDialect::TYPED && to == TestDialect::TYPED);
-        Some(expr.clone())
     }
 }
 
@@ -459,7 +138,12 @@ impl Dialect for StrictTestDialect {
         SqliteDialect.parse_internal(sql)
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable> {
         let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
         turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
     }
@@ -832,7 +516,12 @@ impl Dialect for NoFunctionsDialect {
         SqliteDialect.parse_internal(sql)
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable> {
         turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
     }
 
@@ -884,7 +573,12 @@ impl Dialect for ShoutingUpperDialect {
         SqliteDialect.parse_internal(sql)
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable> {
         turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
     }
 
@@ -956,389 +650,15 @@ fn dialect_owns_builtin_scalar_function_behavior() {
     conn.close().unwrap();
 }
 
-/// A dialect that is SQLite's but has no `-` and no `<` for a text operand,
-/// and reads a string literal next to an integer as an integer.
-struct NoMinusForTextDialect;
-
-#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
-impl Dialect for NoMinusForTextDialect {
-    fn name(&self) -> &'static str {
-        "no-minus-for-text"
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
-    }
-
-    fn schema_builder(
-        &self,
-        enable_custom_types: bool,
-    ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?
-            .builtin_type(&Loud)
-    }
-
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
-    }
-
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
-        turso_core::dialect::parse_table_sql_ast(self, sql)
-    }
-
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        turso_core::dialect::table_sql_for_replay(self, sql)
-    }
-
-    fn format_table_sql(
-        &self,
-        _input: &str,
-        tbl_name: &QualifiedName,
-        body: &CreateTableBody,
-    ) -> Result<String> {
-        turso_core::dialect::format_table_sql(tbl_name, body)
-    }
-
-    fn format_rewritten_table_sql(
-        &self,
-        stmt: &turso_core::ast::Stmt,
-    ) -> turso_core::Result<String> {
-        turso_core::dialect::format_rewritten_table_sql(self, stmt)
-    }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
-    }
-
-    fn choose_list_operator(
-        &self,
-        _op: &str,
-        operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>> {
-        let values = operands().len() - 1;
-        if values > 1 {
-            return Err(LimboError::ParseError(format!(
-                "no IN list of {values} values"
-            )));
-        }
-        Ok(None)
-    }
-
-    fn choose_common_type(
-        &self,
-        _construct: &str,
-        inputs: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<turso_core::ast::Type>> {
-        let has_integer = inputs().iter().any(|result| {
-            matches!(
-                result,
-                OperandType::Engine {
-                    ty: EngineType::Integer,
-                    ..
-                }
-            )
-        });
-        Ok(has_integer.then(|| turso_core::ast::Type {
-            name: "REAL".to_string(),
-            size: None,
-            array_dimensions: 0,
-        }))
-    }
-
-    fn choose_function(
-        &self,
-        name: &str,
-        _windowed: bool,
-        args: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<FunctionChoice> {
-        let args = args();
-        let is_integer = |arg: &OperandType| {
-            matches!(
-                arg,
-                OperandType::Engine {
-                    ty: EngineType::Integer,
-                    ..
-                }
-            )
-        };
-        let is_text = |arg: &OperandType| {
-            matches!(
-                arg,
-                OperandType::Engine {
-                    ty: EngineType::Text,
-                    ..
-                }
-            )
-        };
-        match name.to_ascii_lowercase().as_str() {
-            "lower" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
-                function: None,
-                cast_args: vec![Some(turso_core::ast::Type {
-                    name: "REAL".to_string(),
-                    size: None,
-                    array_dimensions: 0,
-                })],
-                cast_result: None,
-            })),
-            "upper" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
-                function: Some("typeof".to_string()),
-                cast_args: vec![],
-                cast_result: Some(turso_core::ast::Type {
-                    name: "BLOB".to_string(),
-                    size: None,
-                    array_dimensions: 0,
-                }),
-            })),
-            "abs" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
-                function: None,
-                cast_args: vec![],
-                cast_result: Some(turso_core::ast::Type {
-                    name: "REAL".to_string(),
-                    size: None,
-                    array_dimensions: 0,
-                }),
-            })),
-            "trim" if args.iter().any(is_text) => Err(LimboError::ParseError(
-                "no function trim for text".to_string(),
-            )),
-            _ => Ok(FunctionChoice::LeftToTheEngine),
-        }
-    }
-
-    fn choose_operator(
-        &self,
-        op: &str,
-        operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice> {
-        let operands = operands();
-        let type_names: Vec<String> = operands
-            .iter()
-            .map(|operand| match operand {
-                OperandType::Registered(ty) => ty.name.to_ascii_lowercase(),
-                OperandType::Enum(ty) => format!("enum {}", ty.name.to_ascii_lowercase()),
-                OperandType::Engine { ty, .. } => ty.sql_name().to_ascii_lowercase(),
-                OperandType::StringLiteral(_) => "literal".to_string(),
-                OperandType::Untyped => "untyped".to_string(),
-                OperandType::Record => "record".to_string(),
-                OperandType::Unnamed => "unnamed".to_string(),
-            })
-            .collect();
-        if op == "=" && type_names.iter().any(|name| name.starts_with("enum ")) {
-            return Err(LimboError::ParseError(format!(
-                "no operator = for {}",
-                type_names.join(" and ")
-            )));
-        }
-        if matches!(op, "-" | "<") && type_names.iter().any(|name| name == "text") {
-            return Err(LimboError::ParseError(format!(
-                "no operator {op} for {}",
-                type_names.join(" and ")
-            )));
-        }
-        let has_integer = operands.iter().any(|operand| {
-            matches!(
-                operand,
-                OperandType::Engine {
-                    ty: EngineType::Integer,
-                    ..
-                }
-            )
-        });
-        let integer = turso_core::ast::Type {
-            name: "INTEGER".to_string(),
-            size: None,
-            array_dimensions: 0,
-        };
-        Ok(if has_integer {
-            OperatorChoice::Chosen(ChosenOperator {
-                id: 0,
-                operands: vec![integer; operands.len()],
-                cast_operands: vec![],
-                function: None,
-            })
-        } else {
-            OperatorChoice::LeftToTheEngine
-        })
-    }
-}
-
 #[test]
-fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
-    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES ('5', 7)").unwrap();
-
-    let error = |sql: &str| conn.prepare(sql).err().map(|error| error.to_string());
-    for sql in [
-        "SELECT i IN (1, 2) FROM t",
-        "SELECT i IN (s, 1, 2) FROM t",
-        "SELECT i NOT IN (1, 2, 3) FROM t",
-    ] {
-        let error = error(sql).unwrap_or_else(|| panic!("{sql} did not fail"));
-        assert!(error.contains("no IN list of"), "{sql}: {error}");
-    }
-    for sql in ["SELECT i IN (1) FROM t", "SELECT i IN (s, 7) FROM t"] {
-        assert!(error(sql).is_none(), "{sql}");
-    }
-    conn.close().unwrap();
-}
-
-#[test]
-fn dialect_is_told_that_an_operand_is_an_enum() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
-    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
-        .unwrap();
-    conn.execute("CREATE TABLE t (m mood, n INTEGER) STRICT")
-        .unwrap();
-
-    let error = conn.prepare("SELECT m FROM t WHERE m = 'sad'").err();
-    assert!(
-        error.as_ref().is_some_and(|error| error
-            .to_string()
-            .contains("no operator = for enum mood and literal")),
-        "{error:?}"
-    );
-    conn.prepare("SELECT n FROM t WHERE n = 1").unwrap();
-}
-
-#[test]
-fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
-    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES ('5', 7)").unwrap();
-
-    let error = |sql: &str| conn.prepare(sql).err().map(|error| error.to_string());
-    for (sql, message) in [
-        ("SELECT s - 1 FROM t", "no operator - for text and integer"),
-        ("SELECT 1 - s FROM t", "no operator - for integer and text"),
-        ("SELECT -s FROM t", "no operator - for text"),
-        (
-            "SELECT s - 'a' FROM t",
-            "no operator - for text and literal",
-        ),
-        ("SELECT s < 1 FROM t", "no operator < for text and integer"),
-        (
-            "SELECT (i, s) < (1, 1) FROM t",
-            "no operator < for text and integer",
-        ),
-        (
-            "SELECT 1 FROM t WHERE 0 AND i < s",
-            "no operator < for integer and text",
-        ),
-    ] {
-        let error = error(sql).unwrap_or_else(|| panic!("{sql} did not fail"));
-        assert!(error.contains(message), "{sql}: {error}");
-    }
-
-    let rows = conn
-        .prepare("SELECT i - 1, -i, i < 1, s + 1, s > 1, 7 = '7', i IN ('7') FROM t")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![vec![
-            Value::from_i64(6),
-            Value::from_i64(-7),
-            Value::from_i64(0),
-            Value::from_i64(6),
-            Value::from_i64(1),
-            Value::from_i64(1),
-            Value::from_i64(1),
-        ]]
-    );
-    conn.close().unwrap();
-}
-
-#[test]
-fn dialect_chooses_a_function_by_the_types_of_its_arguments() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
-    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES ('Ab', 7)").unwrap();
-
-    let error = conn
-        .prepare("SELECT trim(s) FROM t")
-        .err()
-        .map(|error| error.to_string())
-        .expect("the dialect refuses trim of a text");
-    assert!(error.contains("no function trim for text"), "{error}");
-
-    // The dialect casts a CASE whose results have an integer to a REAL.
-    let rows = conn
-        .prepare("SELECT CASE WHEN i > 0 THEN i ELSE 0 END, CASE WHEN i > 0 THEN s END FROM t")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![vec![Value::from_f64(7.0), Value::build_text("Ab")]]
-    );
-
-    // The dialect casts the argument of lower, replaces upper by typeof and
-    // casts its result to a BLOB, and casts the result of abs, which keeps
-    // its name. It leaves the calls whose arguments it does not choose on.
-    let rows = conn
-        .prepare("SELECT lower(i), upper(i), lower(s), upper(s), trim(i), abs(i) FROM t")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![vec![
-            Value::build_text("7.0"),
-            turso_core::types::value_blob_from_slice(b"integer")
-                .map(Value::from_blob)
-                .expect(turso_core::alloc::ALLOC_ERR_MSG),
-            Value::build_text("ab"),
-            Value::build_text("AB"),
-            Value::build_text("7"),
-            Value::from_f64(7.0),
-        ]]
-    );
-    conn.close().unwrap();
-}
-
-#[test]
-fn dialect_scalar_function_resolves_and_executes() {
+fn dialect_resolves_builtin_functions() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = open_db(&io, "dialect-funcs.db", Arc::new(TestDialect::default())).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    // Dialect-provided scalar executes through exec_scalar_function.
-    let rows = conn
-        .prepare("SELECT test_add_one(41)")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(rows, vec![vec![Value::Numeric(Numeric::Integer(42))]]);
-
-    // Built-ins still resolve because the dialect composes with the
+    // Built-ins resolve because the dialect composes with the
     // shared table.
     let rows = conn
         .prepare("SELECT abs(-7)")
@@ -1351,421 +671,6 @@ fn dialect_scalar_function_resolves_and_executes() {
     let err = conn.prepare("SELECT no_such_function(1)").unwrap_err();
     assert!(err.to_string().contains("no such function"));
     conn.close().unwrap();
-}
-
-#[test]
-fn dialect_gives_the_value_of_its_keyword() {
-    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-    let db = open_db(&io, "dialect-keyword.db", Arc::new(TestDialect::default())).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TABLE t(a)").unwrap();
-    conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
-
-    let rows = conn
-        .prepare("SELECT a + test_answer FROM t WHERE test_answer = 42 ORDER BY a")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![
-            vec![Value::Numeric(Numeric::Integer(43))],
-            vec![Value::Numeric(Numeric::Integer(44))]
-        ]
-    );
-
-    // The keyword is not a function of the dialect.
-    let err = conn.prepare("SELECT test_answer()").unwrap_err();
-    assert!(err.to_string().contains("no such function"));
-    conn.close().unwrap();
-}
-
-#[test]
-fn dialect_types_a_bound_expression_and_its_typed_call_runs() {
-    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-    let db = open_db(&io, "dialect-typing.db", Arc::new(TestDialect::default())).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TABLE t (typed INT, plain INTEGER) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES (7, 7)").unwrap();
-
-    // `typed + 1` becomes a call of test_max. `plain` has no dialect type, so
-    // `plain + 1` uses SQLite's +. No function is registered under the id for
-    // `-`, so `typed - 1` stays untyped and uses SQLite's -.
-    let rows = conn
-        .prepare("SELECT typed + 1, typed + 100, plain + 1, typed - 1 FROM t")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![vec![
-            Value::from_i64(7),
-            Value::from_i64(100),
-            Value::from_i64(8),
-            Value::from_i64(6),
-        ]]
-    );
-    // test_max is registered only by id, so a call by name does not find it.
-    assert!(conn.prepare("SELECT test_max(1, 2)").is_err());
-    conn.close().unwrap();
-}
-
-/// The query lists an aggregate, and a window its window function, with a
-/// copy of the call. The dialect types the call before the copy is taken, so
-/// translation finds the call.
-#[test]
-fn typed_argument_of_an_aggregate_or_window_function_call_runs() {
-    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-    let db = open_db(
-        &io,
-        "dialect-typed-aggregate.db",
-        Arc::new(TestDialect::default()),
-    )
-    .unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TABLE t (typed INT) STRICT").unwrap();
-    conn.execute("INSERT INTO t VALUES (7), (200)").unwrap();
-    // test_max(typed, 100) is 100 and 200.
-    for (sql, expected) in [
-        ("SELECT sum(typed + 100) FROM t", vec![vec![300]]),
-        (
-            "SELECT sum(typed + 100) FILTER (WHERE typed + 100 > 100) FROM t",
-            vec![vec![200]],
-        ),
-        (
-            "SELECT sum(typed + 100) OVER () FROM t",
-            vec![vec![300], vec![300]],
-        ),
-    ] {
-        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
-        let expected: Vec<Vec<Value>> = expected
-            .into_iter()
-            .map(|row| row.into_iter().map(Value::from_i64).collect())
-            .collect();
-        assert_eq!(rows, expected, "{sql}");
-    }
-    conn.close().unwrap();
-}
-
-/// A typed call of a strict function is NULL for the NULL row of an outer
-/// join, so a WHERE term on it makes the join an inner join.
-#[test]
-fn typed_call_of_a_strict_function_rejects_the_null_row_of_an_outer_join() {
-    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-    let db = open_db(
-        &io,
-        "dialect-strict-typed-call.db",
-        Arc::new(TestDialect::default()),
-    )
-    .unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.execute("CREATE TABLE lhs (id INT) STRICT").unwrap();
-    conn.execute("CREATE TABLE rhs (id INT, typed INT) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO lhs VALUES (1), (2)").unwrap();
-    conn.execute("INSERT INTO rhs VALUES (1, 5)").unwrap();
-    // The join emits NullRow only for the NULL row of an outer join.
-    let has_null_row = |sql: &str| {
-        conn.prepare(sql)
-            .unwrap()
-            .get_program()
-            .insns
-            .iter()
-            .any(|insn| format!("{insn:?}").starts_with("NullRow"))
-    };
-    let join = "SELECT lhs.id FROM lhs LEFT JOIN rhs ON rhs.id = lhs.id";
-    assert!(has_null_row(&format!("{join} WHERE lhs.id > 0")));
-    let typed = format!("{join} WHERE rhs.typed + 1");
-    assert!(!has_null_row(&typed));
-    let rows = conn.prepare(&typed).unwrap().run_collect_rows().unwrap();
-    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
-    conn.close().unwrap();
-}
-
-#[test]
-fn call_of_an_sql_function_is_inlined() {
-    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-    let db = open_db(&io, "sql-function.db", Arc::new(TestDialect::default())).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    let query = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
-
-    conn.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER DEFAULT (test_twice(4)))")
-        .unwrap();
-    conn.execute("INSERT INTO t (a) VALUES (1), (2), (3)")
-        .unwrap();
-
-    assert_eq!(
-        query("SELECT test_twice(a), b FROM t WHERE a = test_twice(1)"),
-        vec![vec![Value::from_i64(4), Value::from_i64(8)]]
-    );
-    // The inlined expression is compiled like any other, so its arguments
-    // can be aggregates, subqueries and other inlined calls.
-    assert_eq!(
-        query("SELECT test_twice(count(*)), test_twice((SELECT max(a) FROM t)) FROM t"),
-        vec![vec![Value::from_i64(6), Value::from_i64(6)]]
-    );
-    assert_eq!(
-        query("SELECT test_twice(test_twice(a)) FROM t ORDER BY test_twice(a) DESC LIMIT 1"),
-        vec![vec![Value::from_i64(12)]]
-    );
-    conn.execute("CREATE VIEW v AS SELECT test_twice(a) AS doubled FROM t")
-        .unwrap();
-    assert_eq!(
-        query("SELECT doubled FROM v WHERE doubled > 2 ORDER BY doubled"),
-        vec![vec![Value::from_i64(4)], vec![Value::from_i64(6)]]
-    );
-
-    // A CHECK constraint can call the function too.
-    conn.execute("CREATE TABLE c (a INTEGER CHECK (a = test_twice(2)))")
-        .unwrap();
-    conn.execute("INSERT INTO c VALUES (4)").unwrap();
-    let err = conn.execute("INSERT INTO c VALUES (5)").unwrap_err();
-    assert!(err.to_string().contains("CHECK constraint failed"), "{err}");
-
-    // The body of test_square reads its parameter twice, so the argument is
-    // computed twice. That is refused for an argument that can give a
-    // different value each time.
-    assert_eq!(
-        query("SELECT test_square(a), test_square(abs(-3)), test_square(test_twice(1)) FROM t WHERE a = 3"),
-        vec![vec![
-            Value::from_i64(9),
-            Value::from_i64(9),
-            Value::from_i64(4)
-        ]]
-    );
-    // An aggregate gives one value for a group, and a date and time function
-    // one value for a statement.
-    assert_eq!(
-        query(
-            "SELECT test_square(sum(a)), test_square(count(*)), \
-             test_square(unixepoch()) = unixepoch() * unixepoch() FROM t"
-        ),
-        vec![vec![
-            Value::from_i64(36),
-            Value::from_i64(9),
-            Value::from_i64(1)
-        ]]
-    );
-    for sql in [
-        "SELECT test_square(random())",
-        "SELECT test_square(sum(random())) FROM t",
-        "SELECT test_square((SELECT 1))",
-        "SELECT test_square(test_dice(1))",
-    ] {
-        let err = conn.prepare(sql).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("function test_square reads parameter 1 more than once"),
-            "{sql}: {err}"
-        );
-    }
-    // The calls of SQL functions in the argument are inlined first, so what
-    // they compute decides.
-    assert_eq!(
-        query("SELECT test_square(test_square(2))"),
-        vec![vec![Value::from_i64(16)]]
-    );
-    // The limits on inlining also end the look at an argument whose
-    // functions call each other. Each level of test_fork doubles the calls.
-    let err = conn
-        .prepare("SELECT test_square(test_fork(1))")
-        .unwrap_err();
-    assert!(err.to_string().contains("nested more than"), "{err}");
-    // Each test_square has two copies of its argument. Fourteen of them,
-    // one in the other, make more expressions than a call may add to its
-    // statement, and the call is refused before the copies are made.
-    let squares = |levels: usize| {
-        format!(
-            "SELECT {}1{}",
-            "test_square(".repeat(levels),
-            ")".repeat(levels)
-        )
-    };
-    assert_eq!(query(&squares(8)), vec![vec![Value::from_i64(1)]]);
-    let err = conn.prepare(squares(14)).unwrap_err();
-    assert!(
-        err.to_string().contains("more than 10000 expressions"),
-        "{err}"
-    );
-
-    // The body of test_two does not read its parameter, so the argument is
-    // never compiled. Only a literal is accepted for it, or what the
-    // dialect says is a constant that cannot fail.
-    assert_eq!(
-        query(
-            "SELECT test_two(5), test_two(-5), test_two(+5), test_two(NULL), \
-             test_two(CAST(5 AS INTEGER))"
-        ),
-        vec![vec![Value::from_i64(2); 5]]
-    );
-    let err = conn
-        .prepare("SELECT test_two(CAST('x' AS INTEGER))")
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("for parameter 1, which its body does not read"),
-        "{err}"
-    );
-    let err = conn.prepare("SELECT test_two(a) FROM t").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("for parameter 1, which its body does not read"),
-        "{err}"
-    );
-
-    // The optimizer sees the expression: the comparison with the primary
-    // key is a seek, not a scan.
-    let plan = query("EXPLAIN QUERY PLAN SELECT b FROM t WHERE a = test_twice(1)");
-    let detail = plan[0].last().unwrap().to_string();
-    assert!(detail.contains("SEARCH"), "{detail}");
-
-    // The dialect has the function only with one argument.
-    let err = conn.prepare("SELECT test_twice(1, 2)").unwrap_err();
-    assert!(err.to_string().contains("no such function"), "{err}");
-
-    // The function is a scalar function, so the clauses of an aggregate or
-    // a window function are errors.
-    for (sql, message) in [
-        (
-            "SELECT test_twice(a) OVER () FROM t",
-            "test_twice() may not be used as a window function",
-        ),
-        (
-            "SELECT test_twice(DISTINCT a) FROM t",
-            "DISTINCT may not be used with non-aggregate test_twice()",
-        ),
-        (
-            "SELECT test_twice(a ORDER BY a) FROM t",
-            "ORDER BY may not be used with non-aggregate test_twice()",
-        ),
-        (
-            "SELECT test_twice(a) FILTER (WHERE a > 1) FROM t",
-            "FILTER may not be used with non-aggregate test_twice()",
-        ),
-    ] {
-        let err = conn.prepare(sql).unwrap_err();
-        assert!(err.to_string().contains(message), "{sql}: {err}");
-    }
-
-    // An index and a generated column keep values that the function
-    // computed, which would not match a later definition of it.
-    for (sql, message) in [
-        (
-            "CREATE INDEX t_twice ON t (test_twice(a))",
-            "function test_twice is not supported in an index",
-        ),
-        (
-            "CREATE INDEX t_partial ON t (a) WHERE test_twice(a) > 2",
-            "function test_twice is not supported in an index",
-        ),
-        (
-            "CREATE TABLE g (a INTEGER, b INTEGER AS (test_twice(a)))",
-            "function test_twice is not supported in a generated column",
-        ),
-        (
-            "ALTER TABLE t ADD COLUMN g INTEGER AS (test_twice(a))",
-            "function test_twice is not supported in a generated column",
-        ),
-        (
-            "ALTER TABLE t ALTER COLUMN b TO b INTEGER AS (test_twice(a))",
-            "function test_twice is not supported in a generated column",
-        ),
-    ] {
-        let err = conn
-            .prepare(sql)
-            .and_then(|mut stmt| stmt.run_ignore_rows())
-            .unwrap_err();
-        assert!(err.to_string().contains(message), "{sql}: {err}");
-    }
-
-    // A statement can have any number of calls; only what one call stands
-    // for is limited.
-    conn.execute("CREATE TABLE many (a INTEGER)").unwrap();
-    let values = vec!["(test_twice(1))"; 1500].join(", ");
-    conn.execute(format!("INSERT INTO many VALUES {values}"))
-        .unwrap();
-    assert_eq!(
-        query("SELECT count(*), sum(a) FROM many"),
-        vec![vec![Value::from_i64(1500), Value::from_i64(3000)]]
-    );
-
-    // The body takes the place of a call of a scalar function. With an
-    // aggregate in it, the query would give one row for the rows of `many`.
-    let err = conn.prepare("SELECT a, test_sum(a) FROM many").unwrap_err();
-    assert!(err.to_string().contains("aggregate"), "{err}");
-
-    // An expression that calls the function again is an error instead of
-    // a statement that never finishes compiling.
-    let err = conn.prepare("SELECT test_forever(1)").unwrap_err();
-    assert!(err.to_string().contains("nested more than"), "{err}");
-    let err = conn
-        .prepare("CREATE TABLE u (a INTEGER DEFAULT (test_forever(1)))")
-        .and_then(|mut stmt| stmt.run_ignore_rows())
-        .and_then(|()| conn.execute("INSERT INTO u DEFAULT VALUES"))
-        .unwrap_err();
-    assert!(err.to_string().contains("nested more than"), "{err}");
-    conn.close().unwrap();
-}
-
-/// A level of an expression that is a function call takes the most stack to
-/// compile. The body of test_deep has 40 such levels. A call of it 40 such
-/// levels below the top of an expression makes 80 levels, which do not fit
-/// in a stack of 2 MiB, so the call is refused and not compiled.
-#[test]
-fn deep_call_of_a_deep_sql_function_is_refused() {
-    let run = || {
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let db = open_db(
-            &io,
-            "deep-sql-function.db",
-            Arc::new(TestDialect::default()),
-        )
-        .unwrap();
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        let nested = |levels: usize, inner: &str| {
-            format!("{}{inner}{}", "abs(".repeat(levels), ")".repeat(levels))
-        };
-
-        // The whole expression is within the limit.
-        let rows = conn
-            .prepare(format!("SELECT {}", nested(4, "test_deep(-1)")))
-            .unwrap()
-            .run_collect_rows()
-            .unwrap();
-        assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
-
-        let deep = nested(40, "test_deep(-1)");
-        let err = conn.prepare(format!("SELECT {deep}")).unwrap_err();
-        assert!(err.to_string().contains("nested more than"), "{err}");
-        // A column default is compiled without binding, so the call is
-        // inlined 40 levels deep in the compilation of the default.
-        let err = conn
-            .prepare(format!("CREATE TABLE u (a INTEGER DEFAULT ({deep}))"))
-            .and_then(|mut stmt| stmt.run_ignore_rows())
-            .and_then(|()| conn.execute("INSERT INTO u DEFAULT VALUES"))
-            .unwrap_err();
-        assert!(err.to_string().contains("nested more than"), "{err}");
-        conn.close().unwrap();
-    };
-    std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(run)
-        .unwrap()
-        .join()
-        .unwrap();
 }
 
 #[test]
@@ -1918,6 +823,234 @@ fn alter_table_rename_column_decodes_dialect_formatted_sql() {
         vec![vec![Value::from_i64(1)]]
     );
     conn.close().unwrap();
+}
+
+/// ALTER TABLE lets the dialect edit its own stored text, keeps the result in the
+/// schema, and a reopen reads it.
+#[test]
+fn alter_table_changes_stored_text_that_the_dialect_wrote_through_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let open = || {
+        open_db(&io, "dialect-own-text.db", Arc::new(OwnTextDialect))
+            .unwrap()
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap()
+    };
+    let stored_sql = |conn: &Arc<Connection>, table: &str| {
+        let rows = conn
+            .prepare(format!(
+                "SELECT sql FROM sqlite_schema WHERE name = '{table}'"
+            ))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{table}");
+        rows[0][0].to_string().trim_matches('\'').to_string()
+    };
+    {
+        let conn = open();
+        conn.execute("CREATE TABLE t (  a  INTEGER,  b  TEXT )")
+            .unwrap();
+        conn.execute("CREATE TABLE other (  b  TEXT )").unwrap();
+        for (alter, table, sql) in [
+            (
+                "ALTER TABLE t RENAME COLUMN b TO c",
+                "t",
+                "own text: CREATE TABLE t (  a  INTEGER,  c  TEXT )",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN d INTEGER",
+                "t",
+                "own text: CREATE TABLE t (  a  INTEGER,  c  TEXT, d INTEGER )",
+            ),
+            (
+                "ALTER TABLE t RENAME TO u",
+                "u",
+                "own text: CREATE TABLE u (  a  INTEGER,  c  TEXT, d INTEGER )",
+            ),
+            (
+                "ALTER TABLE u ADD COLUMN e TEXT",
+                "u",
+                "own text: CREATE TABLE u (  a  INTEGER,  c  TEXT, d INTEGER, e TEXT )",
+            ),
+        ] {
+            conn.execute(alter)
+                .unwrap_or_else(|error| panic!("{alter}: {error}"));
+            assert_eq!(stored_sql(&conn, table), sql, "{alter}");
+        }
+        assert_eq!(
+            stored_sql(&conn, "other"),
+            "own text: CREATE TABLE other (  b  TEXT )"
+        );
+        let error = conn
+            .execute("ALTER TABLE u ALTER COLUMN e TO e INTEGER")
+            .unwrap_err();
+        assert!(matches!(error, LimboError::NotSupported(_)), "{error}");
+        conn.execute("INSERT INTO u VALUES (1, 'x', 2, 'y')")
+            .unwrap();
+        conn.close().unwrap();
+    }
+    let conn = open();
+    assert_eq!(
+        conn.prepare("SELECT a, c, d, e FROM u")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![
+            Value::from_i64(1),
+            Value::build_text("x"),
+            Value::from_i64(2),
+            Value::build_text("y")
+        ]]
+    );
+    conn.close().unwrap();
+}
+
+/// Stores a table as its CREATE text after a prefix. Edits that text for ALTER TABLE,
+/// and refuses the engine's printer.
+struct OwnTextDialect;
+
+impl OwnTextDialect {
+    const PREFIX: &'static str = "own text: ";
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for OwnTextDialect {
+    fn name(&self) -> &'static str {
+        "own-text-test"
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable> {
+        let own = sql.strip_prefix(Self::PREFIX);
+        let mut table = BTreeTable::from_stored_sql(self, own.unwrap_or(sql), root_page, false)?;
+        if own.is_some() {
+            table.dialect_sql = Some(sql.into());
+        }
+        Ok(table)
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
+        let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
+        turso_core::dialect::parse_table_sql_ast(self, sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
+        turso_core::dialect::table_sql_for_replay(self, sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        input: &str,
+        _tbl_name: &QualifiedName,
+        _body: &CreateTableBody,
+    ) -> Result<String> {
+        Ok(format!("{}{input}", Self::PREFIX))
+    }
+
+    fn format_rewritten_table_sql(&self, _stmt: &Stmt) -> Result<String> {
+        Err(LimboError::InternalError(
+            "the engine printed a table that the dialect stores in its own syntax".to_string(),
+        ))
+    }
+
+    fn rewrite_stored_table_sql(
+        &self,
+        sql: &str,
+        change: &TableChange<'_>,
+    ) -> Result<StoredRewrite> {
+        let Some(own) = sql.strip_prefix(Self::PREFIX) else {
+            return Ok(StoredRewrite::ByEngine);
+        };
+        let is_table = |table: &str| own.starts_with(&format!("CREATE TABLE {table} "));
+        let rewritten = match *change {
+            TableChange::RenameTable { from, to } if is_table(from) => own.replacen(from, to, 1),
+            TableChange::RenameColumn { table, from, to } if is_table(table) => {
+                own.replacen(&format!(" {from} "), &format!(" {to} "), 1)
+            }
+            TableChange::RenameTable { .. } | TableChange::RenameColumn { .. } => {
+                return Ok(StoredRewrite::Unchanged)
+            }
+            TableChange::Alter { statement, .. } => {
+                let (_, column) = statement
+                    .split_once("ADD COLUMN ")
+                    .expect("the test adds columns only");
+                format!("{}, {column} )", own.strip_suffix(" )").unwrap())
+            }
+        };
+        Ok(StoredRewrite::Text(format!("{}{rewritten}", Self::PREFIX)))
+    }
+
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+}
+
+/// An ALTER TABLE fails when the dialect's new text does not parse, and the old text stays.
+#[test]
+fn alter_table_does_not_store_text_that_the_dialect_cannot_read() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let open = || {
+        open_db(
+            &io,
+            "dialect-unreadable-rewrite.db",
+            Arc::new(UnreadableRewriteDialect),
+        )
+        .unwrap()
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+    };
+    let stored_sql = "SELECT sql FROM sqlite_schema WHERE name = 't'";
+    let text = Value::build_text("own text: CREATE TABLE t (  a  INTEGER,  b  TEXT )");
+    {
+        let conn = open();
+        conn.execute("CREATE TABLE t (  a  INTEGER,  b  TEXT )")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+        for alter in [
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE t RENAME COLUMN b TO c",
+            "ALTER TABLE t ADD COLUMN d TEXT",
+            "ALTER TABLE t DROP COLUMN b",
+        ] {
+            assert!(conn.execute(alter).is_err(), "{alter}");
+            assert_eq!(first_column(&conn, stored_sql), [text.clone()], "{alter}");
+        }
+        conn.close().unwrap();
+    }
+    let conn = open();
+    assert_eq!(first_column(&conn, stored_sql), [text]);
+    assert_eq!(
+        first_column(&conn, "SELECT b FROM t"),
+        [Value::build_text("x")]
+    );
+    conn.close().unwrap();
+}
+
+/// [OwnTextDialect], but each edit gives text that does not parse.
+struct UnreadableRewriteDialect;
+
+#[turso_macros::delegate(to = OwnTextDialect)]
+impl Dialect for UnreadableRewriteDialect {
+    fn rewrite_stored_table_sql(
+        &self,
+        sql: &str,
+        _change: &TableChange<'_>,
+    ) -> Result<StoredRewrite> {
+        Ok(match sql.strip_prefix(OwnTextDialect::PREFIX) {
+            Some(_) => StoredRewrite::Text(format!("{}CREATE TABLE", OwnTextDialect::PREFIX)),
+            None => StoredRewrite::ByEngine,
+        })
+    }
 }
 
 #[test]
@@ -2159,167 +1292,6 @@ fn test_sql_is_create_virtual_table() {
     assert!(!sql_is_create_virtual_table(&SqliteDialect, ""));
 }
 
-#[test]
-fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
-    let schema = <dyn Dialect>::new_schema(&NamespacesAndOwnBuilderDialect, false).unwrap();
-    assert!(schema.supports_namespaces());
-}
-
-/// A dialect with namespaces that overrides `schema_builder`.
-struct NamespacesAndOwnBuilderDialect;
-
-#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
-impl Dialect for NamespacesAndOwnBuilderDialect {
-    fn name(&self) -> &'static str {
-        "namespaces-and-own-builder"
-    }
-
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        true
-    }
-
-    fn schema_builder(
-        &self,
-        enable_custom_types: bool,
-    ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
-    }
-}
-
-#[test]
-fn schema_has_at_most_one_type_of_conditions() {
-    let builder = || {
-        turso_core::schema::builtin::schema_builder(
-            turso_core::schema::ident::SqliteIdentRules::get(),
-            true,
-        )
-        .unwrap()
-        .builtin_type(&Truth)
-    };
-    assert!(builder().unwrap().builtin_type(&Truth).is_ok());
-    let Err(error) = builder().unwrap().builtin_type(&Verdict) else {
-        panic!("a second type of conditions was accepted");
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("truth and verdict are both the type of conditions"),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_type_with_an_encode_cannot_be_a_rowid_alias() {
-    let Err(error) = turso_core::schema::builtin::schema_builder(
-        turso_core::schema::ident::SqliteIdentRules::get(),
-        true,
-    )
-    .unwrap()
-    .builtin_type(&EncodedRowid) else {
-        panic!("a rowid alias type with an ENCODE was accepted");
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("must have BASE integer and no ENCODE"),
-        "{error}"
-    );
-}
-
-/// The type of conditions: it stores the integers 1 and 0 as they are.
-#[derive(Debug)]
-struct Truth;
-
-impl Type for Truth {
-    fn name(&self) -> &str {
-        "truth"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("integer")]
-    }
-
-    fn base(&self) -> &str {
-        "integer"
-    }
-
-    fn is_type_of_conditions(&self) -> bool {
-        true
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
-    }
-}
-
-/// A second type of conditions, which a schema refuses.
-#[derive(Debug)]
-struct Verdict;
-
-impl Type for Verdict {
-    fn name(&self) -> &str {
-        "verdict"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("integer")]
-    }
-
-    fn base(&self) -> &str {
-        "integer"
-    }
-
-    fn is_type_of_conditions(&self) -> bool {
-        true
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
-    }
-}
-
-/// A type that says its primary key is the rowid although it has an ENCODE,
-/// which a schema refuses.
-#[derive(Debug)]
-struct EncodedRowid;
-
-impl Type for EncodedRowid {
-    fn name(&self) -> &str {
-        "encoded_rowid"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("integer")]
-    }
-
-    fn base(&self) -> &str {
-        "integer"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-
-    fn can_be_rowid_alias(&self) -> bool {
-        true
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
-    }
-}
-
-fn value_param(ty: &str) -> turso_core::ast::TypeParam {
-    turso_core::ast::TypeParam {
-        name: "value".to_string(),
-        ty: Some(ty.to_string()),
-    }
-}
-
 /// A dialect that is SQLite's with catalog `C`, and with namespaces when
 /// `namespaces` is set.
 struct DialectWithCatalog<C> {
@@ -2333,16 +1305,23 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         "catalog-test"
     }
 
-    fn requires_custom_types(&self) -> bool {
-        true
+    fn facts(&self) -> &DialectFacts {
+        const WITH_NAMESPACES: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                supports_namespaces: true,
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        if self.namespaces {
+            &WITH_NAMESPACES
+        } else {
+            &SQLITE_FACTS
+        }
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
         &self.catalog
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        self.namespaces
     }
 }
 
@@ -2452,22 +1431,6 @@ impl turso_core::Catalog for NotesCommands {
                     .unwrap()
                     .push(format!("create virtual table {}", table.name));
             }
-            turso_core::CatalogCmd::CreateType(ty) => {
-                let sql = match ty.sql {
-                    turso_core::TypeText::Literal(sql) => sql.to_string(),
-                    turso_core::TypeText::Register(reg) => format!("built in r[{reg}]"),
-                };
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push(format!("create type {}: {sql}", ty.name));
-            }
-            turso_core::CatalogCmd::DropType(ty) => {
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push(format!("drop type {}", ty.name));
-            }
             // The catalog of SQLite stores no namespaces, so this catalog
             // gives the namespace its id and stores nothing.
             turso_core::CatalogCmd::CreateSchema(schema) => {
@@ -2552,6 +1515,7 @@ fn function_statements() -> [turso_core::ast::Stmt; 2] {
             body: Box::new(turso_core::ast::Expr::Literal(
                 turso_core::ast::Literal::Numeric("42".to_string()),
             )),
+            types: None,
             sql: "CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'".to_string(),
         },
         Stmt::DropFunction {
@@ -2609,6 +1573,7 @@ fn a_printed_create_function_has_the_parameters_and_the_body() {
         name: QualifiedName::single(Name::exact("plus".to_string())),
         argument_count: 2,
         body: Box::new(Expr::Binary(parameter(1), Operator::Add, parameter(2))),
+        types: None,
         sql: "CREATE OR REPLACE FUNCTION plus(a int, b int) RETURNS int AS 'SELECT a + b'"
             .to_string(),
     };
@@ -2618,53 +1583,6 @@ fn a_printed_create_function_has_the_parameters_and_the_body() {
         plus.to_string(),
         "CREATE OR REPLACE FUNCTION plus (?1, ?2) RETURN ?1 + ?2"
     );
-}
-
-/// The engine compiles the body of a function in place of a call, so it
-/// refuses a CREATE FUNCTION whose body it cannot compile that way. The
-/// catalog does not get the function.
-#[test]
-fn create_function_with_a_body_that_calls_an_aggregate_is_refused() {
-    use turso_core::ast::{Expr, FunctionTail, Literal, Name, QualifiedName, Stmt};
-    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let dialect = Arc::new(DialectWithCatalog {
-        catalog: NotesCommands {
-            commands: commands.clone(),
-        },
-        namespaces: false,
-    });
-    let db = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", dialect).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-
-    let err = conn
-        .prepare_ast_stmt(Stmt::CreateFunction {
-            or_replace: false,
-            name: QualifiedName::single(Name::exact("total".to_string())),
-            argument_count: 0,
-            body: Box::new(Expr::FunctionCall {
-                name: Name::exact("sum".to_string()),
-                distinctness: None,
-                args: vec![Box::new(Expr::Literal(Literal::Numeric("1".to_string())))],
-                order_by: Vec::new(),
-                within_group: Vec::new(),
-                filter_over: FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            }),
-            sql: "CREATE FUNCTION total() RETURNS int AS 'SELECT sum(1)'".to_string(),
-        })
-        .unwrap_err();
-
-    assert!(
-        err.to_string()
-            .contains("an aggregate or window function in the body of function total"),
-        "{err}"
-    );
-    assert!(commands.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2715,50 +1633,6 @@ fn the_catalog_gets_a_new_virtual_table() {
 }
 
 #[test]
-fn the_catalog_gets_new_and_dropped_types_and_domains() {
-    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let dialect = Arc::new(DialectWithCatalog {
-        catalog: NotesCommands {
-            commands: commands.clone(),
-        },
-        namespaces: false,
-    });
-    let options = OpenOptions::new(dialect);
-    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-
-    conn.execute("CREATE TYPE cents AS ENUM ('a', 'b')")
-        .unwrap();
-    conn.execute("CREATE DOMAIN positive AS integer CHECK (value > 0)")
-        .unwrap();
-    conn.execute("DROP TYPE cents").unwrap();
-    conn.execute("DROP DOMAIN positive").unwrap();
-
-    let commands = commands.lock().unwrap();
-    let names: Vec<&str> = commands
-        .iter()
-        .map(|command| command.split(':').next().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "create type cents",
-            "create type positive",
-            "drop type cents",
-            "drop type positive"
-        ]
-    );
-    assert!(commands[0].contains("CREATE TYPE cents"), "{}", commands[0]);
-    assert!(
-        commands[1].contains("CREATE DOMAIN positive"),
-        "{}",
-        commands[1]
-    );
-}
-
-#[test]
 fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
     let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let dialect = Arc::new(DialectWithCatalog {
@@ -2789,8 +1663,15 @@ impl Dialect for DialectThatKeepsNan {
         "nan-test"
     }
 
-    fn nan_is_a_value(&self) -> bool {
-        true
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            values: ValueFacts {
+                nan_is_a_value: true,
+                ..SQLITE_FACTS.values
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 }
 
@@ -2801,23 +1682,6 @@ fn first_column(conn: &Arc<Connection>, sql: &str) -> Vec<Value> {
         .unwrap()
         .into_iter()
         .map(|mut row| row.remove(0))
-        .collect()
-}
-
-fn integers(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<i64>> {
-    conn.prepare(sql)
-        .unwrap()
-        .run_collect_rows()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|value| match value {
-                    Value::Blob(bytes) => i64::from_be_bytes(bytes.as_slice().try_into().unwrap()),
-                    other => other.as_int().unwrap(),
-                })
-                .collect()
-        })
         .collect()
 }
 
@@ -2907,218 +1771,7989 @@ fn a_dialect_that_keeps_nan_sorts_and_groups_all_nans_alike() {
     }
 }
 
-const LABEL_IDS: [(&str, i64); 3] = [("a", 30), ("b", 10), ("c", 20)];
+/// A typed test dialect whose rules differ from SQLite's, so a test sees when the engine
+/// falls back to a SQLite rule. Each code fails the test when it gets a value that is not
+/// in its type's stored form.
+mod typing {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use turso_core::ast::{
+        self, CollationId, ColumnTypes, Datum, DialectType, FunctionId, Literal, Operator,
+        OperatorId, TypeId, Typed, ValueType,
+    };
+    use turso_core::DialectError;
 
-/// A type that stores the id of a label and sorts by the order of a
-/// definition that lists some of the labels `a`, `b` and `c`.
-#[derive(Debug)]
-struct Labelled(TypeOrdering);
+    const UNKNOWN: TypeId = TypeId(705);
+    /// Stored as an integer in the range of 4 bytes.
+    pub(super) const INT: TypeId = TypeId(23);
+    /// Stored as text.
+    pub(super) const TEXT: TypeId = TypeId(25);
+    /// Stored as the integer 0 or 1.
+    pub(super) const BOOL: TypeId = TypeId(16);
+    /// Stored as text. A cast between it and text keeps the stored value.
+    const VARCHAR: TypeId = TypeId(1043);
+    /// Two integers, stored as a blob of 8 bytes.
+    const PAIR: TypeId = TypeId(600);
+    /// An array of integers, stored as a blob (see [encode_array]).
+    const INT_ARRAY: TypeId = TypeId(1007);
+    /// An array of texts, stored as a blob.
+    const TEXT_ARRAY: TypeId = TypeId(1009);
+    /// A row, stored as a blob: the array of the texts of its fields.
+    const RECORD: TypeId = TypeId(2249);
+    /// The text that an output function writes and an input function reads.
+    const CSTRING: TypeId = TypeId(2275);
+    /// Stored as a float, which can be NaN.
+    const FLOAT: TypeId = TypeId(701);
+    /// Stored as an integer. Values compare by absolute value, which no SQLite order does.
+    const ABS: TypeId = TypeId(9200);
 
-impl Type for Labelled {
-    fn name(&self) -> &str {
-        "labelled"
+    /// The collation with which `text = text` compares every byte.
+    const EXACT: CollationId = CollationId(950);
+
+    const INT_ADD: (OperatorId, FunctionId) = (OperatorId(551), FunctionId(177));
+    const INT_GLUE: (OperatorId, FunctionId) = (OperatorId(9101), FunctionId(9101));
+    const INT_EQ: (OperatorId, FunctionId) = (OperatorId(96), FunctionId(65));
+    const INT_LT: (OperatorId, FunctionId) = (OperatorId(97), FunctionId(66));
+    const INT_SAME: (OperatorId, FunctionId) = (OperatorId(9102), FunctionId(9102));
+    const TEXT_EQ: (OperatorId, FunctionId) = (OperatorId(98), FunctionId(67));
+    const TEXT_CONCAT: (OperatorId, FunctionId) = (OperatorId(654), FunctionId(1258));
+    const INT_CMP: FunctionId = FunctionId(351);
+    const INT_TO_TEXT: FunctionId = FunctionId(9001);
+    const LENGTH: FunctionId = FunctionId(1317);
+    const NOCODE: FunctionId = FunctionId(9108);
+    const INT_OUT: FunctionId = FunctionId(43);
+    const INT_IN: FunctionId = FunctionId(42);
+    const TEXT_OUT: FunctionId = FunctionId(47);
+    const TEXT_IN: FunctionId = FunctionId(46);
+    const BOOL_OUT: FunctionId = FunctionId(1243);
+    const PAIR_OUT: FunctionId = FunctionId(9120);
+    const INT_ARRAY_OUT: FunctionId = FunctionId(9121);
+    const TEXT_ARRAY_OUT: FunctionId = FunctionId(9122);
+    const RECORD_OUT: FunctionId = FunctionId(9123);
+    /// The dialect has no function for these two.
+    const PAIR_IN: FunctionId = FunctionId(9124);
+    const VARCHAR_OUT: FunctionId = FunctionId(9125);
+    const COUNT: FunctionId = FunctionId(2147);
+    const COUNT_STAR: FunctionId = FunctionId(2803);
+    const SUM: FunctionId = FunctionId(2108);
+    const LIST: FunctionId = FunctionId(9130);
+    const NOCODE_AGG: FunctionId = FunctionId(9131);
+    /// An ordered-set aggregate. `joined('-') WITHIN GROUP (ORDER BY t)` returns `-:` and then
+    /// the values of `t` in key order, joined by `-`.
+    const JOINED: FunctionId = FunctionId(9150);
+    const RANK: FunctionId = FunctionId(3101);
+    /// `series(n)` returns the rows 1 to n in one int column.
+    const SERIES: FunctionId = FunctionId(9140);
+    const INT_FAMILY: OperatorFamily = OperatorFamily(1976);
+    const TEXT_LT: (OperatorId, FunctionId) = (OperatorId(664), FunctionId(740));
+    const TEXT_CMP: FunctionId = FunctionId(360);
+    const TEXT_FAMILY: OperatorFamily = OperatorFamily(1994);
+    const ABS_EQ: (OperatorId, FunctionId) = (OperatorId(9201), FunctionId(9201));
+    const ABS_LT: (OperatorId, FunctionId) = (OperatorId(9202), FunctionId(9202));
+    const ABS_CMP: FunctionId = FunctionId(9203);
+    const ABS_OUT: FunctionId = FunctionId(9204);
+    const ABS_FAMILY: OperatorFamily = OperatorFamily(9200);
+    /// A second integer type, in one operator family with INT.
+    const BIG: TypeId = TypeId(20);
+    const BIG_EQ: (OperatorId, FunctionId) = (OperatorId(410), FunctionId(467));
+    const BIG_LT: (OperatorId, FunctionId) = (OperatorId(412), FunctionId(469));
+    const BIG_INT_EQ: (OperatorId, FunctionId) = (OperatorId(416), FunctionId(474));
+    const BIG_INT_LT: (OperatorId, FunctionId) = (OperatorId(418), FunctionId(476));
+    const INT_BIG_EQ: (OperatorId, FunctionId) = (OperatorId(15), FunctionId(852));
+    const INT_BIG_LT: (OperatorId, FunctionId) = (OperatorId(37), FunctionId(854));
+    const BIG_CMP: FunctionId = FunctionId(842);
+    const BIG_OUT: FunctionId = FunctionId(461);
+
+    fn plain(id: TypeId) -> ValueType {
+        ValueType {
+            ty: DialectType::plain(id),
+            collation: CollationId::NONE,
+        }
     }
 
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("text")]
+    fn type_name(id: TypeId) -> &'static str {
+        match id {
+            UNKNOWN => "unknown",
+            INT => "integer",
+            TEXT => "text",
+            BOOL => "boolean",
+            VARCHAR => "varchar",
+            PAIR => "pair",
+            INT_ARRAY => "integer[]",
+            TEXT_ARRAY => "text[]",
+            RECORD => "record",
+            CSTRING => "cstring",
+            FLOAT => "float",
+            ABS => "absint",
+            BIG => "bigint",
+            other => unreachable!("the test dialect has no type {other:?}"),
+        }
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    /// The type for a type name. For the last four names, SQLite's affinity would change the
+    /// stored value.
+    fn named_type(name: &str) -> Option<TypeId> {
+        match name.to_ascii_uppercase().as_str() {
+            "INTEGER" | "INT" => Some(INT),
+            "TEXT" => Some(TEXT),
+            "BOOLEAN" => Some(BOOL),
+            "VARCHAR" => Some(VARCHAR),
+            "LABEL" | "INTLABEL" => Some(TEXT),
+            "CHARFLAG" => Some(BOOL),
+            "FLOATY" => Some(INT),
+            "PAIR" => Some(PAIR),
+            "ABSINT" => Some(ABS),
+            "BIGINT" => Some(BIG),
+            "INTARRAY" => Some(INT_ARRAY),
+            "TEXTARRAY" => Some(TEXT_ARRAY),
+            _ => None,
+        }
     }
 
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            let id = LABEL_IDS
-                .iter()
-                .find(|(label, _)| value.to_string() == *label)
-                .map(|(_, id)| *id);
-            id.map(Value::from_i64)
-                .ok_or_else(|| LimboError::Constraint(format!("{value} is not a label")))
+    fn element_type(array: TypeId) -> Option<TypeId> {
+        match array {
+            INT_ARRAY => Some(INT),
+            TEXT_ARRAY => Some(TEXT),
+            _ => None,
+        }
+    }
+
+    fn type_error(message: String) -> LimboError {
+        LimboError::ParseError(message)
+    }
+
+    fn dialect_error(code: &'static str, message: String) -> LimboError {
+        LimboError::Dialect(Box::new(DialectError {
+            code,
+            message,
+            detail: None,
+            hint: None,
         }))
     }
 
-    fn order(&self) -> Order {
-        Order::Own(self.0.clone())
-    }
-}
-
-/// A dialect with the type `labelled`, whose order is that of `ordering`.
-struct LabelledDialect(TypeOrdering);
-
-#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
-impl Dialect for LabelledDialect {
-    fn name(&self) -> &'static str {
-        "labelled"
+    fn integer(value: i64) -> Value {
+        Value::Numeric(Numeric::Integer(value))
     }
 
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
+    fn boolean(value: bool) -> Value {
+        integer(i64::from(value))
     }
 
-    fn requires_custom_types(&self) -> bool {
-        true
+    fn text_value(value: impl Into<String>) -> Value {
+        Value::build_text(value.into())
     }
 
-    fn schema_builder(
-        &self,
-        enable_custom_types: bool,
-    ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?
-            .builtin_type(&Labelled(self.0.clone()))
+    /// Fails the test when a non-NULL value is not in the stored form of `ty`.
+    #[track_caller]
+    fn assert_stored(value: &Value, ty: TypeId) {
+        let stored = match (value, ty) {
+            (Value::Null, _) => true,
+            (Value::Numeric(Numeric::Integer(value)), INT | ABS) => i32::try_from(*value).is_ok(),
+            (Value::Numeric(Numeric::Integer(_)), BIG) => true,
+            (Value::Numeric(Numeric::Integer(value)), BOOL) => matches!(value, 0 | 1),
+            (Value::Text(_), TEXT | VARCHAR | CSTRING) => true,
+            (Value::Blob(bytes), PAIR) => bytes.len() == 8,
+            (Value::Blob(_), INT_ARRAY | TEXT_ARRAY | RECORD) => true,
+            _ => false,
+        };
+        assert!(
+            stored,
+            "{value:?} is not the stored form of type {}",
+            type_name(ty)
+        );
     }
-}
 
-fn labelled_order(ranks: &turso_core::type_ordering::EnumRanks, labels: &[&str]) -> TypeOrdering {
-    let values: Vec<EnumValue> = LABEL_IDS
-        .iter()
-        .filter(|(label, _)| labels.contains(label))
-        .map(|(label, id)| EnumValue {
-            id: *id,
-            label: label.to_string(),
-        })
-        .collect();
-    ranks.order(1, &values, RankSource::Added).unwrap()
-}
+    fn int(value: &Value) -> i64 {
+        match value {
+            Value::Numeric(Numeric::Integer(value)) => *value,
+            other => panic!("{other:?} is not a stored integer"),
+        }
+    }
 
-fn labels(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
-    first_column(conn, sql)
-        .iter()
-        .map(|value| match value {
-            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
+    fn text(value: &Value) -> &str {
+        match value {
+            Value::Text(text) => text.as_str(),
+            other => panic!("{other:?} is not a stored text"),
+        }
+    }
+
+    fn blob(value: &Value) -> &[u8] {
+        match value {
+            Value::Blob(bytes) => bytes,
+            other => panic!("{other:?} is not a stored blob"),
+        }
+    }
+
+    fn pair(value: &Value) -> (i32, i32) {
+        let bytes = blob(value);
+        (
+            i32::from_be_bytes(bytes[..4].try_into().unwrap()),
+            i32::from_be_bytes(bytes[4..].try_into().unwrap()),
+        )
+    }
+
+    /// For each element: a byte that is 0 for NULL and 1 for a value, then 4 bytes for an
+    /// integer, or a 4-byte length and the bytes for a text.
+    fn encode_array(element: TypeId, values: &[Value]) -> Value {
+        let mut bytes = Vec::new();
+        for value in values {
+            assert_stored(value, element);
+            match value {
+                Value::Null => bytes.push(0),
+                value if element == INT => {
+                    bytes.push(1);
+                    bytes.extend((int(value) as i32).to_be_bytes());
+                }
+                value => {
+                    bytes.push(1);
+                    bytes.extend((text(value).len() as u32).to_be_bytes());
+                    bytes.extend(text(value).as_bytes());
+                }
+            }
+        }
+        Value::Blob(bytes)
+    }
+
+    fn decode_array(element: TypeId, array: &Value) -> Vec<Value> {
+        let mut bytes = blob(array);
+        let mut values = Vec::new();
+        while let Some((flag, rest)) = bytes.split_first() {
+            bytes = rest;
+            if *flag == 0 {
+                values.push(Value::Null);
+                continue;
+            }
+            let (head, rest) = bytes.split_at(4);
+            let head = u32::from_be_bytes(head.try_into().unwrap());
+            if element == INT {
+                values.push(integer((head as i32).into()));
+                bytes = rest;
+            } else {
+                let (value, rest) = rest.split_at(head as usize);
+                values.push(text_value(std::str::from_utf8(value).unwrap()));
+                bytes = rest;
+            }
+        }
+        values
+    }
+
+    /// The text that the output function of `ty` writes for `value`.
+    fn render(ty: TypeId, value: &Value) -> String {
+        let list = |element, value: &Value, null: &str| {
+            decode_array(element, value)
                 .iter()
-                .find(|(_, label_id)| label_id == id)
-                .map(|(label, _)| label.to_string())
-                .unwrap(),
-            other => other.to_string(),
+                .map(|value| match value {
+                    Value::Null => null.to_string(),
+                    value => render(element, value),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match ty {
+            INT | ABS | BIG => int(value).to_string(),
+            TEXT | VARCHAR | CSTRING => text(value).to_string(),
+            BOOL => if int(value) == 1 { "t" } else { "f" }.to_string(),
+            PAIR => format!("({},{})", pair(value).0, pair(value).1),
+            INT_ARRAY => format!("{{{}}}", list(INT, value, "NULL")),
+            TEXT_ARRAY => format!("{{{}}}", list(TEXT, value, "NULL")),
+            RECORD => format!("({})", list(TEXT, value, "")),
+            other => unreachable!("the test dialect writes no {other:?}"),
+        }
+    }
+
+    /// Reversed order that ignores ASCII case, except with the collation `exact`.
+    /// SQLite has no such order.
+    fn text_order(collation: CollationId, left: &str, right: &str) -> std::cmp::Ordering {
+        if collation == EXACT {
+            right.cmp(left)
+        } else {
+            right.to_ascii_lowercase().cmp(&left.to_ascii_lowercase())
+        }
+    }
+
+    /// Compares two keys with `function`. Fails for the text `'!'`, which has no order.
+    fn compare_keys(
+        function: FunctionId,
+        collation: CollationId,
+        left: &Value,
+        right: &Value,
+    ) -> Result<std::cmp::Ordering> {
+        match function {
+            INT_CMP => Ok(int(left).cmp(&int(right))),
+            ABS_CMP => Ok(int(left).abs().cmp(&int(right).abs())),
+            TEXT_CMP if [left, right].iter().any(|value| text(value) == "!") => Err(dialect_error(
+                "22000",
+                "the text \"!\" has no order".to_string(),
+            )),
+            TEXT_CMP => Ok(text_order(collation, text(left), text(right))),
+            other => unreachable!("{other:?} is no comparison function"),
+        }
+    }
+
+    /// The count of calls of each code, by the name of the code.
+    type Calls = Arc<Mutex<HashMap<String, usize>>>;
+
+    /// Counts one call of `name`, and returns the count.
+    fn count_call(calls: &Calls, name: &str) -> usize {
+        let mut calls = calls.lock().unwrap();
+        let count = calls.entry(name.to_string()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// A function's code. The last argument is the call count, this call included.
+    type Run = fn(&CallContext<'_>, &[&Value], usize) -> Result<Value>;
+
+    /// A function of the test dialect that gives one value for each call.
+    struct MockFunction {
+        id: FunctionId,
+        /// The name in the count of calls, and in SQL when `callable`.
+        name: &'static str,
+        args: &'static [TypeId],
+        result: TypeId,
+        strict: bool,
+        volatility: FunctionVolatility,
+        /// A statement can call the function by its name.
+        callable: bool,
+        run: Run,
+    }
+
+    /// A strict, immutable function that SQL cannot call by name.
+    const fn function(
+        id: FunctionId,
+        name: &'static str,
+        args: &'static [TypeId],
+        result: TypeId,
+        run: Run,
+    ) -> MockFunction {
+        MockFunction {
+            id,
+            name,
+            args,
+            result,
+            strict: true,
+            volatility: FunctionVolatility::Immutable,
+            callable: false,
+            run,
+        }
+    }
+
+    /// As [function], for a function that a statement calls by its name.
+    const fn callable(
+        id: u32,
+        name: &'static str,
+        args: &'static [TypeId],
+        result: TypeId,
+        run: Run,
+    ) -> MockFunction {
+        MockFunction {
+            callable: true,
+            ..function(FunctionId(id), name, args, result, run)
+        }
+    }
+
+    const fn output(id: FunctionId, name: &'static str, ty: &'static [TypeId; 1]) -> MockFunction {
+        function(id, name, ty, CSTRING, |context, args, _| {
+            Ok(text_value(render(context.site.arguments[0].ty.id, args[0])))
+        })
+    }
+
+    static FUNCTIONS: &[MockFunction] = &[
+        function(INT_ADD.1, "int_add", &[INT, INT], INT, |_, args, _| {
+            i32::try_from(int(args[0]) + int(args[1]))
+                .map(|sum| integer(sum.into()))
+                .map_err(|_| dialect_error("22003", "integer out of range".to_string()))
+        }),
+        function(INT_GLUE.1, "int_glue", &[INT, INT], INT, |_, args, _| {
+            Ok(integer(int(args[0]) * 10 + int(args[1])))
+        }),
+        function(INT_EQ.1, "int_eq", &[INT, INT], BOOL, |_, args, _| {
+            Ok(boolean(int(args[0]) == int(args[1])))
+        }),
+        function(INT_LT.1, "int_lt", &[INT, INT], BOOL, |_, args, _| {
+            Ok(boolean(int(args[0]) < int(args[1])))
+        }),
+        // Not strict: NULL is the same as NULL, and as no other value.
+        MockFunction {
+            strict: false,
+            ..function(INT_SAME.1, "int_same", &[INT, INT], BOOL, |_, args, _| {
+                Ok(boolean(args[0] == args[1]))
+            })
+        },
+        // Returns -1, 0 or 1.
+        function(INT_CMP, "int_cmp", &[INT, INT], INT, |_, args, _| {
+            Ok(integer(int(args[0]).cmp(&int(args[1])) as i64))
+        }),
+        function(ABS_EQ.1, "abs_eq", &[ABS, ABS], BOOL, |_, args, _| {
+            Ok(boolean(int(args[0]).abs() == int(args[1]).abs()))
+        }),
+        function(ABS_LT.1, "abs_lt", &[ABS, ABS], BOOL, |_, args, _| {
+            Ok(boolean(int(args[0]).abs() < int(args[1]).abs()))
+        }),
+        function(ABS_CMP, "abs_cmp", &[ABS, ABS], INT, |_, args, _| {
+            Ok(integer(int(args[0]).abs().cmp(&int(args[1]).abs()) as i64))
+        }),
+        output(ABS_OUT, "abs_out", &[ABS]),
+        function(BIG_EQ.1, "big_eq", &[BIG, BIG], BOOL, |_, args, _| {
+            Ok(boolean(int(args[0]) == int(args[1])))
+        }),
+        function(BIG_LT.1, "big_lt", &[BIG, BIG], BOOL, |_, args, _| {
+            Ok(boolean(int(args[0]) < int(args[1])))
+        }),
+        function(
+            BIG_INT_EQ.1,
+            "big_int_eq",
+            &[BIG, INT],
+            BOOL,
+            |_, args, _| Ok(boolean(int(args[0]) == int(args[1]))),
+        ),
+        function(
+            BIG_INT_LT.1,
+            "big_int_lt",
+            &[BIG, INT],
+            BOOL,
+            |_, args, _| Ok(boolean(int(args[0]) < int(args[1]))),
+        ),
+        function(
+            INT_BIG_EQ.1,
+            "int_big_eq",
+            &[INT, BIG],
+            BOOL,
+            |_, args, _| Ok(boolean(int(args[0]) == int(args[1]))),
+        ),
+        function(
+            INT_BIG_LT.1,
+            "int_big_lt",
+            &[INT, BIG],
+            BOOL,
+            |_, args, _| Ok(boolean(int(args[0]) < int(args[1]))),
+        ),
+        function(BIG_CMP, "big_cmp", &[BIG, BIG], INT, |_, args, _| {
+            Ok(integer(int(args[0]).cmp(&int(args[1])) as i64))
+        }),
+        output(BIG_OUT, "big_out", &[BIG]),
+        function(
+            TEXT_EQ.1,
+            "text_eq",
+            &[TEXT, TEXT],
+            BOOL,
+            |context, args, _| {
+                Ok(boolean(if context.site.input_collation == EXACT {
+                    text(args[0]) == text(args[1])
+                } else {
+                    text(args[0]).eq_ignore_ascii_case(text(args[1]))
+                }))
+            },
+        ),
+        function(
+            TEXT_LT.1,
+            "text_lt",
+            &[TEXT, TEXT],
+            BOOL,
+            |context, args, _| {
+                Ok(boolean(
+                    text_order(context.site.input_collation, text(args[0]), text(args[1])).is_lt(),
+                ))
+            },
+        ),
+        function(
+            TEXT_CMP,
+            "text_cmp",
+            &[TEXT, TEXT],
+            INT,
+            |context, args, _| {
+                Ok(integer(
+                    text_order(context.site.input_collation, text(args[0]), text(args[1])) as i64,
+                ))
+            },
+        ),
+        function(
+            TEXT_CONCAT.1,
+            "text_concat",
+            &[TEXT, TEXT],
+            TEXT,
+            |_, args, _| Ok(text_value(format!("{}{}", text(args[0]), text(args[1])))),
+        ),
+        function(INT_TO_TEXT, "int_to_text", &[INT], TEXT, |_, args, _| {
+            Ok(text_value(format!("#{}", int(args[0]))))
+        }),
+        callable(LENGTH.0, "length", &[TEXT], INT, |_, args, _| {
+            Ok(integer(text(args[0]).len() as i64))
+        }),
+        // Not strict: 0 for NULL.
+        MockFunction {
+            strict: false,
+            ..callable(9103, "nz", &[INT], INT, |_, args, _| {
+                Ok(match args[0] {
+                    Value::Null => integer(0),
+                    value => value.clone(),
+                })
+            })
+        },
+        // Its argument, from a function that is volatile.
+        MockFunction {
+            volatility: FunctionVolatility::Volatile,
+            ..callable(9104, "tick", &[INT], INT, |_, args, _| Ok(args[0].clone()))
+        },
+        // Its argument, from a function that is immutable.
+        callable(9105, "counted", &[INT], INT, |_, args, _| {
+            Ok(args[0].clone())
+        }),
+        // The count of its calls, from a function that is stable.
+        MockFunction {
+            volatility: FunctionVolatility::Stable,
+            ..callable(9106, "stamp", &[], INT, |_, _, count| {
+                Ok(integer(count as i64))
+            })
+        },
+        // The count of its calls, from a function that is volatile.
+        MockFunction {
+            volatility: FunctionVolatility::Volatile,
+            ..callable(9107, "next", &[], INT, |_, _, count| {
+                Ok(integer(count as i64))
+            })
+        },
+        // The typer chooses the function, and the dialect has no implementation for it.
+        callable(NOCODE.0, "nocode", &[INT], INT, |_, _, _| {
+            unreachable!("the function has no implementation")
+        }),
+        callable(9109, "fail", &[INT], INT, |_, args, _| {
+            Err(dialect_error("P0001", format!("fail({})", int(args[0]))))
+        }),
+        callable(9110, "pair", &[INT, INT], PAIR, |_, args, _| {
+            let mut bytes = (int(args[0]) as i32).to_be_bytes().to_vec();
+            bytes.extend((int(args[1]) as i32).to_be_bytes());
+            Ok(Value::Blob(bytes))
+        }),
+        callable(9111, "pair_first", &[PAIR], INT, |_, args, _| {
+            Ok(integer(pair(args[0]).0.into()))
+        }),
+        // The name of the collation of the call site.
+        callable(9112, "collation_of", &[TEXT], TEXT, |context, _, _| {
+            Ok(text_value(if context.site.input_collation == EXACT {
+                "exact"
+            } else {
+                "none"
+            }))
+        }),
+        // Written in SQL ([sql_function_body]). The binder inlines each call, so none runs.
+        callable(9301, "add_one", &[INT], INT, run_sql_function),
+        callable(9302, "add_self", &[INT], INT, run_sql_function),
+        callable(9303, "forever", &[INT], INT, run_sql_function),
+        callable(9304, "deep", &[INT], INT, run_sql_function),
+        callable(9305, "plus_stamp", &[INT], INT, run_sql_function),
+        callable(9306, "strict_nz", &[INT], INT, run_sql_function),
+        callable(9307, "c_of", &[INT], TEXT, run_sql_function),
+        output(INT_OUT, "int_out", &[INT]),
+        output(TEXT_OUT, "text_out", &[TEXT]),
+        output(BOOL_OUT, "bool_out", &[BOOL]),
+        output(PAIR_OUT, "pair_out", &[PAIR]),
+        output(INT_ARRAY_OUT, "int_array_out", &[INT_ARRAY]),
+        output(TEXT_ARRAY_OUT, "text_array_out", &[TEXT_ARRAY]),
+        MockFunction {
+            volatility: FunctionVolatility::Volatile,
+            ..output(RECORD_OUT, "record_out", &[RECORD])
+        },
+        function(INT_IN, "int_in", &[CSTRING, INT, INT], INT, |_, args, _| {
+            // The arguments after the text are the type and its modifier.
+            assert_eq!((int(args[1]), int(args[2])), (i64::from(INT.0), -1));
+            text(args[0])
+                .parse::<i32>()
+                .map(|value| integer(value.into()))
+                .map_err(|_| {
+                    dialect_error(
+                        "22P02",
+                        format!(
+                            "invalid input syntax for type integer: \"{}\"",
+                            text(args[0])
+                        ),
+                    )
+                })
+        }),
+        // Not strict, as the input function of a domain: it runs for NULL.
+        MockFunction {
+            strict: false,
+            ..function(
+                TEXT_IN,
+                "text_in",
+                &[CSTRING, INT, INT],
+                TEXT,
+                |_, args, _| {
+                    assert_eq!((int(args[1]), int(args[2])), (i64::from(TEXT.0), -1));
+                    Ok(args[0].clone())
+                },
+            )
+        },
+    ];
+
+    fn find_function(id: FunctionId) -> Option<&'static MockFunction> {
+        FUNCTIONS.iter().find(|function| function.id == id)
+    }
+
+    fn run_sql_function(_: &CallContext<'_>, _: &[&Value], _: usize) -> Result<Value> {
+        unreachable!("a call of a function written in SQL is inlined")
+    }
+
+    fn sql_function_body(id: FunctionId) -> Option<Expr> {
+        let parameter = || {
+            Box::new(Expr::Parameter(ast::Parameter::indexed(
+                std::num::NonZeroU32::new(1).unwrap(),
+            )))
+        };
+        let call = |name: &str, args: Vec<Box<Expr>>| Expr::FunctionCall {
+            name: ast::Name::exact(name.to_string()),
+            distinctness: None,
+            args,
+            order_by: Vec::new(),
+            within_group: Vec::new(),
+            filter_over: ast::FunctionTail {
+                filter_clause: None,
+                over_clause: None,
+            },
+            schema_expr: Default::default(),
+        };
+        let one = || Box::new(Expr::Literal(Literal::Numeric("1".to_string())));
+        Some(match id.0 {
+            // $1 + 1
+            9301 => Expr::Binary(parameter(), Operator::Add, one()),
+            // $1 + $1: reads its parameter twice.
+            9302 => Expr::Binary(parameter(), Operator::Add, parameter()),
+            // forever($1): calls itself.
+            9303 => call("forever", vec![parameter()]),
+            // counted(counted(... $1 ...)), 40 calls deep.
+            9304 => (0..40).fold(*parameter(), |inner, _| {
+                call("counted", vec![Box::new(inner)])
+            }),
+            // $1 + stamp(): stable, in an immutable function.
+            9305 => Expr::Binary(
+                parameter(),
+                Operator::Add,
+                Box::new(call("stamp", Vec::new())),
+            ),
+            // nz($1): not strict, in a strict function.
+            9306 => call("nz", vec![parameter()]),
+            // (SELECT c FROM u WHERE u.a = $1): reads a table.
+            9307 => {
+                let mut parser =
+                    turso_parser::parser::Parser::new(b"SELECT (SELECT c FROM u WHERE u.a = ?1)");
+                let Some(ast::Cmd::Stmt(ast::Stmt::Select(select))) = parser.next_cmd().unwrap()
+                else {
+                    panic!("a SELECT parses to a SELECT");
+                };
+                let turso_core::ast::OneSelect::Select { mut columns, .. } = select.body.select
+                else {
+                    panic!("a plain SELECT");
+                };
+                let ast::ResultColumn::Expr(body, _) = columns.remove(0) else {
+                    panic!("an expression column");
+                };
+                *body
+            }
+            _ => return None,
+        })
+    }
+
+    struct MockCode {
+        function: &'static MockFunction,
+        calls: Calls,
+    }
+
+    impl std::fmt::Debug for MockCode {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.function.name)
+        }
+    }
+
+    impl DialectScalarFunc for MockCode {
+        fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+            let function = self.function;
+            let site = context.site;
+            assert_eq!(site.function, Some(function.id), "{}", function.name);
+            let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
+            assert_eq!(site_types, function.args, "{}", function.name);
+            assert_eq!(site.result.ty.id, function.result, "{}", function.name);
+            let values: Vec<&Value> = args.iter().map(Register::get_value).collect();
+            assert_eq!(values.len(), function.args.len(), "{}", function.name);
+            for (value, ty) in values.iter().zip(function.args) {
+                assert!(
+                    !(function.strict && matches!(value, Value::Null)),
+                    "the strict function {} ran on NULL",
+                    function.name
+                );
+                assert_stored(value, *ty);
+            }
+            let count = count_call(&self.calls, function.name);
+            let result = (function.run)(context, &values, count)?;
+            assert_stored(&result, function.result);
+            Ok(result)
+        }
+    }
+
+    /// A key comparison function. It counts its calls as `<function>.keys`.
+    #[derive(Debug)]
+    struct MockComparison {
+        function: FunctionId,
+        calls: Calls,
+    }
+
+    impl DialectCompareFunc for MockComparison {
+        fn compare(
+            &self,
+            site: &CallSite,
+            lhs: ValueRef<'_>,
+            rhs: ValueRef<'_>,
+        ) -> Result<std::cmp::Ordering> {
+            let function = find_function(self.function).expect("the function has code");
+            assert_eq!(site.function, Some(function.id));
+            let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
+            assert_eq!(site_types, function.args, "{}", function.name);
+            let (lhs, rhs) = (lhs.to_owned()?, rhs.to_owned()?);
+            for (value, ty) in [&lhs, &rhs].into_iter().zip(function.args) {
+                assert!(!matches!(value, Value::Null), "a NULL key is compared");
+                assert_stored(value, *ty);
+            }
+            count_call(&self.calls, &format!("{}.keys", function.name));
+            compare_keys(function.id, site.input_collation, &lhs, &rhs)
+        }
+
+        fn infallible(&self, site: &CallSite) -> bool {
+            // The comparison of two texts fails for the text `!`.
+            site.function != Some(TEXT_CMP)
+        }
+    }
+
+    /// The code of a typed node that names no function.
+    #[derive(Debug)]
+    struct MockNode {
+        node: NodeOp,
+        calls: Calls,
+    }
+
+    impl DialectScalarFunc for MockNode {
+        fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+            let site = context.site;
+            assert_eq!(site.function, None);
+            assert_eq!(site.arguments.len(), args.len());
+            let values: Vec<&Value> = args.iter().map(Register::get_value).collect();
+            for (value, ty) in values.iter().zip(&site.arguments) {
+                assert_stored(value, ty.ty.id);
+            }
+            match self.node {
+                NodeOp::Array { ty, element, .. } => {
+                    count_call(&self.calls, "array");
+                    assert_eq!(site.result.ty.id, ty);
+                    let values: Vec<Value> = values.into_iter().cloned().collect();
+                    Ok(encode_array(element, &values))
+                }
+                NodeOp::Row { ty } => {
+                    count_call(&self.calls, "row");
+                    assert_eq!(site.result.ty.id, ty);
+                    let fields: Vec<Value> = values
+                        .iter()
+                        .zip(&site.arguments)
+                        .map(|(value, ty)| match value {
+                            Value::Null => Value::Null,
+                            value => text_value(render(ty.ty.id, value)),
+                        })
+                        .collect();
+                    Ok(encode_array(TEXT, &fields))
+                }
+                NodeOp::RowNullTest { is_null } => {
+                    count_call(&self.calls, "row_null_test");
+                    // A NULL row is NULL. A row that is not NULL is NULL when
+                    // every field is NULL, and is not NULL when no field is.
+                    Ok(boolean(match values[0] {
+                        Value::Null => is_null,
+                        row => decode_array(TEXT, row)
+                            .iter()
+                            .all(|field| matches!(field, Value::Null) == is_null),
+                    }))
+                }
+                NodeOp::SqlValue { .. } => {
+                    count_call(&self.calls, "sql_value");
+                    Ok(text_value("today"))
+                }
+                NodeOp::LimitOffsetCheck { clause } => {
+                    count_call(&self.calls, clause);
+                    if !matches!(values[0], Value::Null) && int(values[0]) < 0 {
+                        return Err(dialect_error("2201W", format!("negative {clause}")));
+                    }
+                    Ok(values[0].clone())
+                }
+                NodeOp::Relabel { .. } => {
+                    unreachable!("the test dialect converts no relabeled value")
+                }
+                NodeOp::DomainNotNull { .. } | NodeOp::DomainCheck { .. } => {
+                    unreachable!("the test dialect has no domains")
+                }
+                NodeOp::Subscript { .. } => {
+                    unreachable!("the test dialect gives no implementation for a subscript")
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockArray {
+        element: TypeId,
+        calls: Calls,
+    }
+
+    impl DialectArrayOps for MockArray {
+        fn element(&self) -> ValueType {
+            plain(self.element)
+        }
+
+        fn elements(&self, context: &CallContext<'_>, array: &Value) -> Result<Vec<Value>> {
+            count_call(&self.calls, "array_elements");
+            assert_eq!(
+                element_type(context.site.arguments[0].ty.id),
+                Some(self.element)
+            );
+            Ok(decode_array(self.element, array))
+        }
+
+        fn with_elements(
+            &self,
+            context: &CallContext<'_>,
+            source: &Value,
+            elements: Vec<Value>,
+        ) -> Result<Value> {
+            count_call(&self.calls, "array_with_elements");
+            assert_eq!(decode_array(self.element, source).len(), elements.len());
+            let element = element_type(context.site.result.ty.id).expect("the result is an array");
+            Ok(encode_array(element, &elements))
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockAggregate {
+        function: FunctionId,
+        calls: Calls,
+    }
+
+    impl MockAggregate {
+        fn name(&self) -> &'static str {
+            match self.function {
+                COUNT_STAR => "count_star",
+                COUNT => "count",
+                SUM => "sum",
+                LIST => "list",
+                JOINED => "joined",
+                other => unreachable!("{other:?} is no aggregate with code"),
+            }
+        }
+
+        fn check_site(&self, site: &CallSite) {
+            assert_eq!(site.function, Some(self.function));
+            let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
+            let (args, result): (&[TypeId], TypeId) = match self.function {
+                COUNT_STAR => (&[], INT),
+                // count takes a value of each type.
+                COUNT => (&site_types, INT),
+                SUM => (&[INT], INT),
+                LIST => (&[TEXT], TEXT),
+                // The direct argument, and then the sorted argument.
+                JOINED => (&[TEXT, TEXT], TEXT),
+                other => unreachable!("{other:?} is no aggregate with code"),
+            };
+            assert_eq!(site_types, args, "{}", self.name());
+            assert_eq!(site.result.ty.id, result, "{}", self.name());
+        }
+    }
+
+    impl DialectAggFunc for MockAggregate {
+        fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>> {
+            self.check_site(context.site);
+            count_call(&self.calls, &format!("{}.start", self.name()));
+            Ok(Box::new(MockAggregateState {
+                aggregate: MockAggregate {
+                    function: self.function,
+                    calls: self.calls.clone(),
+                },
+                count: 0,
+                sum: None,
+                texts: Vec::new(),
+            }))
+        }
+    }
+
+    /// The state of one group. Each aggregate uses only its part.
+    #[derive(Debug)]
+    struct MockAggregateState {
+        aggregate: MockAggregate,
+        count: i64,
+        sum: Option<i64>,
+        texts: Vec<String>,
+    }
+
+    impl AggregateState for MockAggregateState {
+        fn step(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<()> {
+            let aggregate = &self.aggregate;
+            aggregate.check_site(context.site);
+            count_call(&aggregate.calls, &format!("{}.step", aggregate.name()));
+            let values: Vec<&Value> = args.iter().map(Register::get_value).collect();
+            // `joined` gets its direct argument in `finish`.
+            let direct = usize::from(aggregate.function == JOINED);
+            let types = &context.site.arguments[direct..];
+            assert_eq!(values.len(), types.len());
+            for (value, ty) in values.iter().zip(types) {
+                assert_stored(value, ty.ty.id);
+            }
+            match (aggregate.function, values.as_slice()) {
+                (COUNT_STAR, []) => self.count += 1,
+                // Skip a NULL argument, like a strict transition function in PostgreSQL.
+                (_, [Value::Null]) => {}
+                (COUNT, [_]) => self.count += 1,
+                (SUM, [value]) => self.sum = Some(self.sum.unwrap_or(0) + int(value)),
+                (LIST | JOINED, [value]) => self.texts.push(text(value).to_string()),
+                other => unreachable!("{other:?}"),
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
+            let aggregate = &self.aggregate;
+            aggregate.check_site(context.site);
+            count_call(&aggregate.calls, &format!("{}.finish", aggregate.name()));
+            Ok(match (aggregate.function, direct_args) {
+                (COUNT_STAR | COUNT, []) => integer(self.count),
+                (SUM, []) => self.sum.map_or(Value::Null, integer),
+                (LIST, []) if self.texts.is_empty() => Value::Null,
+                (LIST, []) => text_value(self.texts.join(",")),
+                (JOINED, [separator]) => {
+                    let separator = text(separator.get_value());
+                    text_value(format!("{separator}:{}", self.texts.join(separator)))
+                }
+                other => unreachable!("{other:?}"),
+            })
+        }
+    }
+
+    /// The rows of `series(n)`. It counts its calls as `series`.
+    #[derive(Debug)]
+    struct MockSeries {
+        calls: Calls,
+    }
+
+    impl DialectTableFunc for MockSeries {
+        fn rows(
+            &self,
+            context: &CallContext<'_>,
+            columns: &[ValueType],
+            definitions: Option<&[String]>,
+            args: &[Value],
+        ) -> Result<TableFuncRows> {
+            let site = context.site;
+            assert_eq!(site.function, Some(SERIES));
+            let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
+            assert_eq!(site_types, [INT]);
+            assert_eq!(columns, [plain(INT)]);
+            assert_eq!(definitions, None);
+            let [count] = args else {
+                unreachable!("series has one argument");
+            };
+            assert_stored(count, INT);
+            count_call(&self.calls, "series");
+            Ok(Box::new(
+                (1..=int(count)).map(|n| Ok(IOResult::Done(vec![integer(n)]))),
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct TypingDialect {
+        typer: MockTyper,
+        /// INSERT generates no key.
+        generates_no_keys: bool,
+    }
+
+    impl TypingDialect {
+        /// PostgreSQL's PRIMARY KEY rule: a missing key gets its DEFAULT.
+        pub(super) fn with_keys_that_are_not_generated() -> Self {
+            Self {
+                generates_no_keys: true,
+                ..Self::default()
+            }
+        }
+
+        /// Takes the log of typer hooks called since the last call.
+        pub(super) fn take_log(&self) -> Vec<String> {
+            std::mem::take(&mut self.typer.log.lock().unwrap())
+        }
+
+        /// Makes the typer keep each literal as parsed, which a real typer must not do.
+        pub(super) fn keep_literals(&self) {
+            self.typer
+                .keeps_literals
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// How many times the code `name` ran since [Self::reset_calls].
+        pub(super) fn calls(&self, name: &str) -> usize {
+            self.typer
+                .calls
+                .lock()
+                .unwrap()
+                .get(name)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        pub(super) fn reset_calls(&self) {
+            self.typer.calls.lock().unwrap().clear();
+        }
+
+        /// The search order that the last statement or column type got.
+        pub(super) fn search_order(&self) -> Vec<turso_core::NamespaceRef> {
+            self.typer.search_order.lock().unwrap().clone()
+        }
+    }
+
+    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+    impl Dialect for TypingDialect {
+        fn name(&self) -> &'static str {
+            "typing-test"
+        }
+
+        fn facts(&self) -> &DialectFacts {
+            const FACTS: DialectFacts = DialectFacts {
+                names: NameFacts {
+                    plain_with_query_sees_itself_and_later_queries: false,
+                    binding_stops_at_first_error: true,
+                    ..SQLITE_FACTS.names
+                },
+                queries: QueryFacts {
+                    compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
+                    // The typer's function checks each count (NodeOp::LimitOffsetCheck).
+                    limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+                    ..SQLITE_FACTS.queries
+                },
+                values: ValueFacts {
+                    // The dialect's float type has NaN.
+                    nan_is_a_value: true,
+                    ..SQLITE_FACTS.values
+                },
+                schema: SchemaFacts {
+                    // The typer converts a DEFAULT to the type of its column.
+                    binds_names_at_create: true,
+                    ..SQLITE_FACTS.schema
+                },
+                ..SQLITE_FACTS
+            };
+            const WITHOUT_GENERATED_KEYS: DialectFacts = DialectFacts {
+                writes: WriteFacts {
+                    generates_integer_primary_keys: false,
+                    ..FACTS.writes
+                },
+                ..FACTS
+            };
+            if self.generates_no_keys {
+                &WITHOUT_GENERATED_KEYS
+            } else {
+                &FACTS
+            }
+        }
+
+        fn typer<'a>(
+            &'a self,
+            _schema: Option<&'a turso_core::schema::Schema>,
+        ) -> Option<&'a dyn DialectTyper> {
+            Some(&self.typer)
+        }
+
+        // The test typer gives no call a schema.
+        fn qualify_calls_in_ddl(
+            &self,
+            statement: &str,
+            _calls: &[WrittenCall],
+            _typer: &dyn DialectTyper,
+        ) -> Result<String> {
+            Ok(statement.to_string())
+        }
+
+        // Stored tables get their column types from this dialect, not the forwarded one.
+        // SQLite tables keep engine types, because untyped engine statements read them.
+        fn parse_table_sql(
+            &self,
+            schema: &turso_core::schema::Schema,
+            sql: &str,
+            root_page: i64,
+        ) -> Result<BTreeTable> {
+            let Stmt::CreateTable { tbl_name, .. } = SqliteDialect.parse_table_sql_ast(sql)? else {
+                unreachable!("parse_table_sql_ast gives only CREATE TABLE");
+            };
+            if turso_core::schema::is_system_table(tbl_name.name.as_str()) {
+                return SqliteDialect.parse_table_sql(schema, sql, root_page);
+            }
+            BTreeTable::from_stored_sql(self, sql, root_page, false)
+        }
+
+        fn checks(&self) -> &dyn DialectChecks {
+            self
+        }
+    }
+
+    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+    impl DialectChecks for TypingDialect {
+        // As in PostgreSQL: a generated column or an index can call only immutable functions.
+        fn check_schema_expression_is_immutable(
+            &self,
+            kind: SelfReference,
+            calls_not_immutable: &dyn Fn() -> Result<bool>,
+        ) -> Result<()> {
+            let checked = matches!(
+                kind,
+                SelfReference::GeneratedColumn
+                    | SelfReference::IndexExpression
+                    | SelfReference::PartialIndexWhere
+            );
+            if checked && calls_not_immutable()? {
+                return Err(LimboError::ParseError(format!("{kind:?} is not immutable")));
+            }
+            Ok(())
+        }
+
+        // The typer checks column types.
+        fn check_column_type(
+            &self,
+            _column: &ast::ColumnDefinition,
+            _table_name: &str,
+            _is_strict: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        // The typer has no types for a sequence's state.
+        fn check_reads_sequence_as_relation(&self) -> Result<()> {
+            Err(LimboError::NotSupported(
+                "reading a sequence as a relation is not supported".to_string(),
+            ))
+        }
+
+        // As in PostgreSQL: the name of a table is the row of the table.
+        fn check_whole_row_reference(&self, _missing_column: Refusal<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockTyper {
+        log: Arc<Mutex<Vec<String>>>,
+        keeps_literals: std::sync::atomic::AtomicBool,
+        calls: Calls,
+        search_order: Mutex<Vec<turso_core::NamespaceRef>>,
+    }
+
+    impl DialectTyper for MockTyper {
+        // The mock reads no role and no clock: it types no `s.f()` and no `'now'::date`.
+        fn statement_typer(
+            &self,
+            search_order: &[turso_core::NamespaceRef],
+            _usage_role: &turso_core::UsageRole,
+            _clock: &turso_core::dialect::StatementClock,
+        ) -> Box<dyn StatementTyper> {
+            *self.search_order.lock().unwrap() = search_order.to_vec();
+            Box::new(MockStatement {
+                log: self.log.clone(),
+                keeps_literals: self
+                    .keeps_literals
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                parameters: Vec::new(),
+            })
+        }
+
+        fn type_of_declaration(
+            &self,
+            ty: &ast::Type,
+            _collation: Option<&ast::Name>,
+            search_order: &[turso_core::NamespaceRef],
+            _usage_role: &turso_core::UsageRole,
+        ) -> Result<ValueType> {
+            *self.search_order.lock().unwrap() = search_order.to_vec();
+            named_type(&ty.name)
+                .map(plain)
+                .ok_or_else(|| type_error(format!("type \"{}\" does not exist", ty.name)))
+        }
+
+        fn declaration_of_type(
+            &self,
+            column: &str,
+            ty: ValueType,
+        ) -> Result<turso_core::dialect::DeclaredType> {
+            let name = match ty.ty.id {
+                INT => "integer",
+                TEXT => "text",
+                BOOL => "boolean",
+                VARCHAR => "varchar",
+                PAIR => "pair",
+                ABS => "absint",
+                INT_ARRAY => "intarray",
+                TEXT_ARRAY => "textarray",
+                other => {
+                    return Err(dialect_error(
+                        "42P16",
+                        format!("column \"{column}\" has the type {} of no column", other.0),
+                    ))
+                }
+            };
+            Ok(turso_core::dialect::DeclaredType {
+                ty: ast::Type {
+                    namespace: None,
+                    name: name.to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                },
+                collation: None,
+            })
+        }
+
+        fn boolean_type(&self) -> TypeId {
+            BOOL
+        }
+
+        fn function_info(&self, function: FunctionId) -> FunctionProperties {
+            let function = find_function(function);
+            FunctionProperties {
+                strict: function.is_none_or(|function| function.strict),
+                volatility: function.map_or(FunctionVolatility::Immutable, |function| {
+                    function.volatility
+                }),
+                leakproof: false,
+                result: DialectType::plain(function.map_or(TypeId(0), |function| function.result)),
+                // The test dialect has no function of a sequence.
+                sequence: None,
+            }
+        }
+
+        // The mock has no collations, as in type_of_declaration.
+        fn type_with_collation(&self, ty: ValueType, _collation: &ast::Name) -> Result<ValueType> {
+            Ok(ty)
+        }
+
+        fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
+            let (family, equal, less, compare) = match ty.ty.id {
+                INT => (INT_FAMILY, INT_EQ.0, INT_LT.0, INT_CMP),
+                TEXT => (TEXT_FAMILY, TEXT_EQ.0, TEXT_LT.0, TEXT_CMP),
+                ABS => (ABS_FAMILY, ABS_EQ.0, ABS_LT.0, ABS_CMP),
+                BIG => (INT_FAMILY, BIG_EQ.0, BIG_LT.0, BIG_CMP),
+                other => {
+                    return Err(type_error(format!(
+                        "could not identify an {} operator for type {}",
+                        match need {
+                            KeyRequirement::Order => "ordering",
+                            KeyRequirement::Equality | KeyRequirement::RecursiveUnion => "equality",
+                        },
+                        type_name(other)
+                    )))
+                }
+            };
+            // ABSINT has no hash function.
+            if need == KeyRequirement::RecursiveUnion && ty.ty.id == ABS {
+                return Err(type_error(
+                    "could not implement recursive UNION".to_string(),
+                ));
+            }
+            Ok(KeyOrder {
+                family: Some(family),
+                equal,
+                less: Some(less),
+                compare: Some(compare),
+                hash: None,
+                collation: ty.collation,
+                // SQLite orders integers as int_cmp does, but not as abs_cmp or text_cmp do.
+                native_order: matches!(ty.ty.id, INT | BIG),
+            })
+        }
+
+        fn key_search(
+            &self,
+            operator: OperatorId,
+            input_collation: CollationId,
+            key: ValueType,
+            key_side: BinaryExprSide,
+        ) -> Result<Option<KeySearch>> {
+            // Each operator of a family: its operand types and what it tests.
+            let members = [
+                (INT_EQ.0, INT, INT, Strategy::Equal),
+                (INT_LT.0, INT, INT, Strategy::Less),
+                (BIG_EQ.0, BIG, BIG, Strategy::Equal),
+                (BIG_LT.0, BIG, BIG, Strategy::Less),
+                (BIG_INT_EQ.0, BIG, INT, Strategy::Equal),
+                (BIG_INT_LT.0, BIG, INT, Strategy::Less),
+                (INT_BIG_EQ.0, INT, BIG, Strategy::Equal),
+                (INT_BIG_LT.0, INT, BIG, Strategy::Less),
+                (TEXT_EQ.0, TEXT, TEXT, Strategy::Equal),
+                (TEXT_LT.0, TEXT, TEXT, Strategy::Less),
+                (ABS_EQ.0, ABS, ABS, Strategy::Equal),
+                (ABS_LT.0, ABS, ABS, Strategy::Less),
+            ];
+            let Some((_, left, right, strategy)) =
+                members.into_iter().find(|member| member.0 == operator)
+            else {
+                return Ok(None);
+            };
+            // `5 < key` tests `key > 5`.
+            let (key_type, probe_type, strategy) = match key_side {
+                BinaryExprSide::Lhs => (left, right, strategy),
+                BinaryExprSide::Rhs => (
+                    right,
+                    left,
+                    match strategy {
+                        Strategy::Equal => Strategy::Equal,
+                        Strategy::Less => Strategy::Greater,
+                        other => unreachable!("the test dialect has no operator for {other:?}"),
+                    },
+                ),
+            };
+            // An operator is in the key's family only when it takes the key's type.
+            if key.ty.id != key_type {
+                return Ok(None);
+            }
+            let order = self.key_order(key, KeyRequirement::Order)?;
+            if order.collation != input_collation {
+                return Ok(None);
+            }
+            // Cross-type search works only for a BIGINT key and an INTEGER value, so a test sees
+            // which answer the planner reads.
+            if key_type != probe_type && (key_type, probe_type) != (BIG, INT) {
+                return Ok(None);
+            }
+            Ok(Some(KeySearch { strategy, order }))
+        }
+
+        // The test dialect has no hash functions.
+        fn hash_keys(
+            &self,
+            _operator: OperatorId,
+            _input_collation: CollationId,
+            _lhs: (&Expr, ValueType),
+            _rhs: (&Expr, ValueType),
+        ) -> Result<Option<HashKeys>> {
+            Ok(None)
+        }
+
+        fn call_schema_qualifier(&self, _target: CallTarget) -> Option<String> {
+            None
+        }
+
+        fn primary_key_is_row_id(&self, ty: ValueType) -> Result<bool> {
+            // ABSINT stores an integer too, but its order is not the row id order.
+            Ok(matches!(ty.ty.id, INT | BIG))
+        }
+
+        fn sql_function_body(
+            &self,
+            function: FunctionId,
+        ) -> Result<Option<turso_core::dialect::SqlFunctionBody>> {
+            Ok(
+                sql_function_body(function).map(|body| turso_core::dialect::SqlFunctionBody {
+                    name: find_function(function)
+                        .expect("a function written in SQL is in FUNCTIONS")
+                        .name
+                        .to_string(),
+                    body,
+                }),
+            )
+        }
+
+        // Compares stored values of two columns of the same type, and refuses two types.
+        fn foreign_key_comparison(
+            &self,
+            _fk: &turso_core::schema::ForeignKey,
+            _child_table: &str,
+            child_column: &str,
+            child: ValueType,
+            parent_column: &str,
+            parent: ValueType,
+        ) -> Result<turso_core::dialect::ForeignKeyComparison> {
+            if child.ty.id == parent.ty.id {
+                return Ok(turso_core::dialect::ForeignKeyComparison::StoredValues);
+            }
+            Err(type_error(format!(
+                "foreign key columns {child_column} and {parent_column} have other types"
+            )))
+        }
+
+        fn scalar_func(&self, request: ScalarRequest) -> Result<Arc<dyn DialectScalarFunc>> {
+            match request {
+                ScalarRequest::Function(function) => match find_function(function) {
+                    Some(function) if function.id != NOCODE => Ok(Arc::new(MockCode {
+                        function,
+                        calls: self.calls.clone(),
+                    })),
+                    _ => Err(LimboError::NotSupported(format!(
+                        "the test dialect has no implementation for function {}",
+                        function.0
+                    ))),
+                },
+                ScalarRequest::Node(node) => {
+                    let has_code = match node {
+                        NodeOp::Array {
+                            ty,
+                            element,
+                            multidims,
+                        } => element_type(ty) == Some(element) && !multidims,
+                        NodeOp::Row { ty } => ty == RECORD,
+                        NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
+                        NodeOp::SqlValue { function, .. } => {
+                            function == ast::SqlValueFunction::CurrentDate
+                        }
+                        NodeOp::Relabel { .. } => {
+                            unreachable!("the test dialect converts no relabeled value")
+                        }
+                        NodeOp::Subscript { .. } => false,
+                        NodeOp::DomainNotNull { .. } | NodeOp::DomainCheck { .. } => {
+                            unreachable!("the test dialect has no domains")
+                        }
+                    };
+                    if !has_code {
+                        return Err(LimboError::NotSupported(format!(
+                            "the test dialect has no implementation for {node:?}"
+                        )));
+                    }
+                    Ok(Arc::new(MockNode {
+                        node,
+                        calls: self.calls.clone(),
+                    }))
+                }
+            }
+        }
+
+        fn sequence_of(&self, _value: &ast::Datum) -> Result<(turso_core::NamespaceRef, String)> {
+            unreachable!("the test dialect has no function of a sequence")
+        }
+
+        fn compare_func(&self, function: FunctionId) -> Result<Arc<dyn DialectCompareFunc>> {
+            match function {
+                INT_CMP | TEXT_CMP | ABS_CMP | BIG_CMP => Ok(Arc::new(MockComparison {
+                    function,
+                    calls: self.calls.clone(),
+                })),
+                other => unreachable!("{other:?} is no comparison function"),
+            }
+        }
+
+        fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
+            match request {
+                AggregateRequest::Function(
+                    function @ (COUNT_STAR | COUNT | SUM | LIST | JOINED),
+                ) => Ok(Arc::new(MockAggregate {
+                    function,
+                    calls: self.calls.clone(),
+                })),
+                AggregateRequest::Function(other) => Err(LimboError::NotSupported(format!(
+                    "the test dialect has no implementation for aggregate {}",
+                    other.0
+                ))),
+                AggregateRequest::ArraySubLink { column } => {
+                    Err(LimboError::NotSupported(format!(
+                        "the test dialect has no ARRAY subquery of type {}",
+                        type_name(column.ty.id)
+                    )))
+                }
+            }
+        }
+
+        fn table_func(&self, function: FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
+            match function {
+                SERIES => Ok(Arc::new(MockSeries {
+                    calls: self.calls.clone(),
+                })),
+                other => Err(LimboError::NotSupported(format!(
+                    "the test dialect has no implementation for function {} in FROM",
+                    other.0
+                ))),
+            }
+        }
+
+        fn array_ops(&self, array: ValueType) -> Result<Arc<dyn DialectArrayOps>> {
+            match element_type(array.ty.id) {
+                Some(element) => Ok(Arc::new(MockArray {
+                    element,
+                    calls: self.calls.clone(),
+                })),
+                None => Err(LimboError::NotSupported(format!(
+                    "the test dialect has no array code for type {}",
+                    type_name(array.ty.id)
+                ))),
+            }
+        }
+
+        fn io_coercion(&self, source: TypeId, target: TypeId) -> IoCoercion {
+            let output = match source {
+                INT => INT_OUT,
+                TEXT => TEXT_OUT,
+                BOOL => BOOL_OUT,
+                PAIR => PAIR_OUT,
+                INT_ARRAY => INT_ARRAY_OUT,
+                TEXT_ARRAY => TEXT_ARRAY_OUT,
+                RECORD => RECORD_OUT,
+                VARCHAR => VARCHAR_OUT,
+                other => unreachable!("no cast reads type {}", type_name(other)),
+            };
+            let input = match target {
+                INT => INT_IN,
+                TEXT => TEXT_IN,
+                PAIR => PAIR_IN,
+                other => unreachable!("no cast gives type {}", type_name(other)),
+            };
+            IoCoercion {
+                output,
+                text: plain(CSTRING),
+                input,
+                input_arguments: vec![
+                    (Datum::Integer(target.0.into()), plain(INT)),
+                    (Datum::Integer(-1), plain(INT)),
+                ],
+            }
+        }
+
+        fn output_function(&self, ty: TypeId) -> (FunctionId, ValueType) {
+            unreachable!(
+                "the test dialect shows no values of a failed constraint, so it asks for no \
+                 output function of type {}",
+                type_name(ty)
+            )
+        }
+
+        fn relabel_changes_stored_form(&self, _ty: TypeId) -> bool {
+            // The relabeled types of the test dialect are text types with the same stored form.
+            false
+        }
+
+        fn domain_constraints(
+            &self,
+            _domain: TypeId,
+        ) -> turso_core::Result<turso_core::dialect::DomainConstraints> {
+            unreachable!("the test dialect has no domains")
+        }
+
+        fn type_default(&self, _ty: TypeId) -> turso_core::Result<Option<Expr>> {
+            // The types of the test dialect have no DEFAULT.
+            Ok(None)
+        }
+    }
+
+    struct MockStatement {
+        log: Arc<Mutex<Vec<String>>>,
+        keeps_literals: bool,
+        /// The type of each parameter that an expression gave a type.
+        parameters: Vec<Option<TypeId>>,
+    }
+
+    /// The arguments of the call `call`, which the typer replaces.
+    fn take_arguments(call: &mut Expr) -> Vec<Expr> {
+        match std::mem::take(call) {
+            Expr::FunctionCall { args, .. } => args.into_iter().map(|arg| *arg).collect(),
+            other => unreachable!("not a call with arguments: {other}"),
+        }
+    }
+
+    fn typed(node: Typed) -> Expr {
+        Expr::Typed(Box::new(node))
+    }
+
+    impl MockStatement {
+        fn log(&self, entry: String) {
+            self.log.lock().unwrap().push(entry);
+        }
+
+        fn type_of(&self, expr: &Expr, context: &dyn ColumnTypes) -> TypeId {
+            self.value_type(expr, context).ty.id
+        }
+
+        /// Gives `expr` the type `ty`, when it is a constant or a parameter
+        /// with no type yet. Returns the type that `expr` then has.
+        fn settle(&mut self, expr: &mut Expr, ty: TypeId, context: &dyn ColumnTypes) -> TypeId {
+            if let Expr::Typed(typed) = expr {
+                match &mut **typed {
+                    Typed::Const {
+                        value,
+                        ty: const_type,
+                        ..
+                    } if const_type.id == UNKNOWN => {
+                        match (&*value, ty) {
+                            (Datum::Text(text), INT | ABS | BIG) => {
+                                *value = Datum::Integer(text.parse().unwrap_or(0));
+                            }
+                            (Datum::Text(text), BOOL) => {
+                                *value = Datum::Integer(i64::from(text == "t"));
+                            }
+                            _ => {}
+                        }
+                        *const_type = DialectType::plain(ty);
+                    }
+                    Typed::Param {
+                        parameter,
+                        ty: param_type,
+                        ..
+                    } if param_type.id == UNKNOWN => {
+                        *param_type = DialectType::plain(ty);
+                        let index = parameter.index.get() as usize - 1;
+                        if self.parameters.len() <= index {
+                            self.parameters.resize(index + 1, None);
+                        }
+                        self.parameters[index] = Some(ty);
+                    }
+                    _ => {}
+                }
+            }
+            self.type_of(expr, context)
+        }
+
+        /// Gives the common type of `exprs` to each untyped constant among them, and returns it.
+        /// Fails when two of them have different types.
+        fn settle_all(
+            &mut self,
+            exprs: &mut [Expr],
+            what: &str,
+            context: &dyn ColumnTypes,
+        ) -> Result<TypeId> {
+            let mut common = UNKNOWN;
+            for expr in exprs.iter() {
+                let ty = self.type_of(expr, context);
+                if ty == UNKNOWN {
+                    continue;
+                }
+                if common != UNKNOWN && common != ty {
+                    return Err(type_error(format!(
+                        "{what} types {} and {} cannot be matched",
+                        type_name(common),
+                        type_name(ty)
+                    )));
+                }
+                common = ty;
+            }
+            if common == UNKNOWN {
+                common = TEXT;
+            }
+            for expr in exprs.iter_mut() {
+                self.settle(expr, common, context);
+            }
+            Ok(common)
+        }
+
+        /// The operator `name` for `left` and `right`. An untyped constant takes the other's type.
+        fn choose_operator(
+            &mut self,
+            name: &str,
+            left: &mut Expr,
+            right: &mut Expr,
+            context: &dyn ColumnTypes,
+        ) -> Result<((OperatorId, FunctionId), TypeId)> {
+            let (left_type, right_type) =
+                (self.type_of(left, context), self.type_of(right, context));
+            let wanted = match (left_type, right_type) {
+                (UNKNOWN, UNKNOWN) => TEXT,
+                (UNKNOWN, other) | (other, UNKNOWN) => other,
+                (left, _) => left,
+            };
+            let mut left_type = self.settle(left, wanted, context);
+            let mut right_type = self.settle(right, wanted, context);
+            if (left_type, right_type) == (INT, ABS) {
+                self.convert(left, ABS, context);
+                left_type = ABS;
+            } else if (left_type, right_type) == (ABS, INT) {
+                self.convert(right, ABS, context);
+                right_type = ABS;
+            }
+            match (name, left_type, right_type) {
+                ("=", ABS, ABS) => Ok((ABS_EQ, BOOL)),
+                ("<", ABS, ABS) => Ok((ABS_LT, BOOL)),
+                ("=", BIG, BIG) => Ok((BIG_EQ, BOOL)),
+                ("<", BIG, BIG) => Ok((BIG_LT, BOOL)),
+                ("=", BIG, INT) => Ok((BIG_INT_EQ, BOOL)),
+                ("<", BIG, INT) => Ok((BIG_INT_LT, BOOL)),
+                ("=", INT, BIG) => Ok((INT_BIG_EQ, BOOL)),
+                ("<", INT, BIG) => Ok((INT_BIG_LT, BOOL)),
+                ("+", INT, INT) => Ok((INT_ADD, INT)),
+                ("%", INT, INT) => Ok((INT_GLUE, INT)),
+                ("=", INT, INT) => Ok((INT_EQ, BOOL)),
+                ("<", INT, INT) => Ok((INT_LT, BOOL)),
+                ("=", TEXT, TEXT) => Ok((TEXT_EQ, BOOL)),
+                ("<", TEXT, TEXT) => Ok((TEXT_LT, BOOL)),
+                ("||", TEXT, TEXT) => Ok((TEXT_CONCAT, TEXT)),
+                _ => Err(type_error(format!(
+                    "operator does not exist: {} {name} {}",
+                    type_name(left_type),
+                    type_name(right_type)
+                ))),
+            }
+        }
+
+        /// The collation a function uses: the one collation that an argument has.
+        fn input_collation(&self, args: &[&Expr], context: &dyn ColumnTypes) -> CollationId {
+            args.iter()
+                .map(|arg| self.value_type(arg, context).collation)
+                .find(|collation| *collation != CollationId::NONE)
+                .unwrap_or(CollationId::NONE)
+        }
+
+        fn operator(
+            &mut self,
+            name: &str,
+            left: Expr,
+            right: Expr,
+            context: &dyn ColumnTypes,
+        ) -> Result<Expr> {
+            let (mut left, mut right) = (left, right);
+            let (ids, result) = self.choose_operator(name, &mut left, &mut right, context)?;
+            let input_collation = self.input_collation(&[&left, &right], context);
+            Ok(typed(Typed::Op {
+                operator: ids.0,
+                function: ids.1,
+                args: vec![left, right],
+                result,
+                collation: CollationId::NONE,
+                input_collation,
+            }))
+        }
+
+        /// Converts `expr` to `target` as an assignment does. The only cast is integer to text,
+        /// and text and varchar have the same stored form.
+        fn convert(
+            &mut self,
+            expr: &mut Expr,
+            target: TypeId,
+            context: &dyn ColumnTypes,
+        ) -> Option<()> {
+            match self.settle(expr, target, context) {
+                ty if ty == target => Some(()),
+                INT if target == TEXT => {
+                    let arg = std::mem::take(expr);
+                    *expr = typed(Typed::Func {
+                        function: INT_TO_TEXT,
+                        args: vec![arg],
+                        result: DialectType::plain(TEXT),
+                        collation: CollationId::NONE,
+                        input_collation: CollationId::NONE,
+                        format: turso_core::ast::CoercionForm::ExplicitCall,
+                    });
+                    Some(())
+                }
+                INT if matches!(target, ABS | BIG) => {
+                    let arg = std::mem::take(expr);
+                    *expr = typed(Typed::Relabel {
+                        arg,
+                        ty: DialectType::plain(target),
+                        collation: CollationId::NONE,
+                        format: turso_core::ast::CoercionForm::ImplicitCast,
+                    });
+                    Some(())
+                }
+                TEXT | VARCHAR if matches!(target, TEXT | VARCHAR) => {
+                    let arg = std::mem::take(expr);
+                    *expr = typed(Typed::Relabel {
+                        arg,
+                        ty: DialectType::plain(target),
+                        collation: CollationId::NONE,
+                        format: turso_core::ast::CoercionForm::ImplicitCast,
+                    });
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+
+        /// `CAST(expr AS target)`.
+        fn cast(
+            &mut self,
+            mut expr: Expr,
+            target: TypeId,
+            context: &dyn ColumnTypes,
+        ) -> Result<Expr> {
+            let source = self.settle(&mut expr, target, context);
+            Ok(match (source, target) {
+                (source, target) if source == target => expr,
+                (TEXT | VARCHAR, TEXT | VARCHAR) => typed(Typed::Relabel {
+                    arg: expr,
+                    ty: DialectType::plain(target),
+                    collation: CollationId::NONE,
+                    format: turso_core::ast::CoercionForm::ImplicitCast,
+                }),
+                // An array cast converts each element, which the node reads as a CaseTest.
+                (INT_ARRAY, TEXT_ARRAY) => typed(Typed::ArrayCoerce {
+                    arg: expr,
+                    element: typed(Typed::CoerceViaIo {
+                        arg: typed(Typed::CaseTest {
+                            ty: DialectType::plain(INT),
+                            collation: CollationId::NONE,
+                        }),
+                        source: INT,
+                        ty: TEXT,
+                        collation: CollationId::NONE,
+                        format: turso_core::ast::CoercionForm::ImplicitCast,
+                    }),
+                    ty: DialectType::plain(TEXT_ARRAY),
+                    collation: CollationId::NONE,
+                    format: turso_core::ast::CoercionForm::ImplicitCast,
+                }),
+                // The only cast function is the assignment cast, so other casts go through text.
+                (_, INT | TEXT | PAIR) => typed(Typed::CoerceViaIo {
+                    arg: expr,
+                    source,
+                    ty: target,
+                    collation: CollationId::NONE,
+                    format: turso_core::ast::CoercionForm::ImplicitCast,
+                }),
+                _ => {
+                    return Err(type_error(format!(
+                        "cannot cast type {} to {}",
+                        type_name(source),
+                        type_name(target)
+                    )))
+                }
+            })
+        }
+
+        /// The typed node for a call that is not a function call, such as `nan()`.
+        /// None for any other name.
+        fn special_call(
+            &mut self,
+            name: &str,
+            types: &[TypeId],
+            call: &mut Expr,
+            context: &dyn ColumnTypes,
+        ) -> Result<Option<(Typed, TypeId)>> {
+            let node = match (name, types) {
+                ("arr", [_, ..]) => {
+                    let mut elements = take_arguments(call);
+                    let element = self.settle_all(&mut elements, "ARRAY", context)?;
+                    let ty = match element {
+                        INT => INT_ARRAY,
+                        TEXT => TEXT_ARRAY,
+                        other => {
+                            return Err(type_error(format!(
+                                "could not find array type for data type {}",
+                                type_name(other)
+                            )))
+                        }
+                    };
+                    let node = Typed::Array {
+                        ty,
+                        element,
+                        elements,
+                        multidims: false,
+                        collation: CollationId::NONE,
+                    };
+                    (node, ty)
+                }
+                // The float constant NaN.
+                ("nan", []) => {
+                    *call = Expr::default();
+                    let node = Typed::Const {
+                        value: Datum::Float(f64::NAN.to_bits()),
+                        ty: DialectType::plain(FLOAT),
+                        collation: CollationId::NONE,
+                    };
+                    (node, FLOAT)
+                }
+                // An array of integers with no element.
+                ("arr0", []) => {
+                    *call = Expr::default();
+                    let node = Typed::Array {
+                        ty: INT_ARRAY,
+                        element: INT,
+                        elements: vec![],
+                        multidims: false,
+                        collation: CollationId::NONE,
+                    };
+                    (node, INT_ARRAY)
+                }
+                // An array of arrays, for which the dialect has no function.
+                ("arr2", [INT_ARRAY]) => {
+                    let node = Typed::Array {
+                        ty: INT_ARRAY,
+                        element: INT,
+                        elements: take_arguments(call),
+                        multidims: true,
+                        collation: CollationId::NONE,
+                    };
+                    (node, INT_ARRAY)
+                }
+                ("rec", [_, ..]) => {
+                    let mut args = take_arguments(call);
+                    for arg in &mut args {
+                        self.settle(arg, TEXT, context);
+                    }
+                    (
+                        Typed::Row {
+                            args,
+                            ty: RECORD,
+                            format: turso_core::ast::CoercionForm::ImplicitCast,
+                        },
+                        RECORD,
+                    )
+                }
+                ("row_is_null" | "row_is_not_null", [RECORD]) => {
+                    let node = Typed::RowNullTest {
+                        arg: take_arguments(call).remove(0),
+                        is_null: name == "row_is_null",
+                    };
+                    (node, BOOL)
+                }
+                ("nullif", [_, _]) => {
+                    let mut args = take_arguments(call);
+                    let (mut right, mut left) = (args.pop().unwrap(), args.pop().unwrap());
+                    let (ids, _) = self.choose_operator("=", &mut left, &mut right, context)?;
+                    let ty = self.type_of(&left, context);
+                    let input_collation = self.input_collation(&[&left, &right], context);
+                    let node = Typed::NullIf {
+                        operator: ids.0,
+                        function: ids.1,
+                        left,
+                        right,
+                        result: DialectType::plain(ty),
+                        collation: CollationId::NONE,
+                        input_collation,
+                    };
+                    (node, ty)
+                }
+                ("coalesce", [_, ..]) => {
+                    let mut args = take_arguments(call);
+                    let ty = self.settle_all(&mut args, "COALESCE", context)?;
+                    let node = Typed::Coalesce {
+                        ty,
+                        collation: CollationId::NONE,
+                        args,
+                    };
+                    (node, ty)
+                }
+                ("greatest" | "least", [_, ..]) => {
+                    let mut args = take_arguments(call);
+                    let ty = self.settle_all(&mut args, "GREATEST", context)?;
+                    if ty != INT {
+                        return Err(type_error(format!(
+                            "could not identify a comparison function for type {}",
+                            type_name(ty)
+                        )));
+                    }
+                    let node = Typed::MinMax {
+                        greatest: name == "greatest",
+                        ty,
+                        compare: INT_CMP,
+                        args,
+                        collation: CollationId::NONE,
+                        input_collation: CollationId::NONE,
+                    };
+                    (node, ty)
+                }
+                // `row_lt(a, b, c, d)` is `(a, b) < (c, d)`, and so on.
+                ("row_lt" | "row_le" | "row_ge" | "row_gt", [_, _, _, _]) => {
+                    let mut args = take_arguments(call);
+                    for arg in &mut args {
+                        self.settle(arg, INT, context);
+                    }
+                    let right = args.split_off(2);
+                    let strategy = match name {
+                        "row_lt" => Strategy::Less,
+                        "row_le" => Strategy::LessEqual,
+                        "row_ge" => Strategy::GreaterEqual,
+                        _ => Strategy::Greater,
+                    };
+                    let node = Typed::RowCompare {
+                        strategy,
+                        operators: vec![INT_LT.0; 2],
+                        compares: vec![INT_CMP; 2],
+                        input_collations: vec![CollationId::NONE; 2],
+                        left: args,
+                        right,
+                    };
+                    (node, BOOL)
+                }
+                (
+                    "is_true" | "is_not_true" | "is_false" | "is_not_false" | "is_unknown"
+                    | "is_not_unknown",
+                    [BOOL | UNKNOWN],
+                ) => {
+                    let mut arg = take_arguments(call).remove(0);
+                    self.settle(&mut arg, BOOL, context);
+                    let test = match name {
+                        "is_true" => ast::BooleanTest::IsTrue,
+                        "is_not_true" => ast::BooleanTest::IsNotTrue,
+                        "is_false" => ast::BooleanTest::IsFalse,
+                        "is_not_false" => ast::BooleanTest::IsNotFalse,
+                        "is_unknown" => ast::BooleanTest::IsUnknown,
+                        _ => ast::BooleanTest::IsNotUnknown,
+                    };
+                    (Typed::BooleanTest { arg, test }, BOOL)
+                }
+                // `scalar = ANY (array)` and similar. `same` is an equality that is not strict.
+                ("eq_any" | "eq_all" | "same_any" | "same_all", [INT | UNKNOWN, INT_ARRAY]) => {
+                    let mut args = take_arguments(call);
+                    let (array, mut scalar) = (args.pop().unwrap(), args.pop().unwrap());
+                    self.settle(&mut scalar, INT, context);
+                    let ids = if name.starts_with("eq") {
+                        INT_EQ
+                    } else {
+                        INT_SAME
+                    };
+                    let node = Typed::ScalarArrayOp {
+                        operator: ids.0,
+                        function: ids.1,
+                        any: name.ends_with("any"),
+                        scalar,
+                        array,
+                        input_collation: CollationId::NONE,
+                    };
+                    (node, BOOL)
+                }
+                _ => return Ok(None),
+            };
+            Ok(Some(node))
+        }
+    }
+
+    impl StatementTyper for MockStatement {
+        fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
+            let name: &'static str = (&*node).into();
+            self.log(format!("type_node {name}"));
+            if self.keeps_literals && matches!(node, Expr::Literal(_)) {
+                return Ok(());
+            }
+            let constant = |value: Datum, ty: TypeId| {
+                typed(Typed::Const {
+                    value,
+                    ty: DialectType::plain(ty),
+                    collation: CollationId::NONE,
+                })
+            };
+            match std::mem::take(node) {
+                Expr::Literal(Literal::Numeric(number)) => {
+                    *node = constant(Datum::Integer(number.parse().unwrap()), INT);
+                }
+                Expr::Literal(Literal::String(text)) => {
+                    *node = constant(Datum::Text(text.trim_matches('\'').to_string()), UNKNOWN);
+                }
+                Expr::Literal(Literal::Null) => *node = constant(Datum::Null, UNKNOWN),
+                Expr::Literal(Literal::CurrentDate) => {
+                    *node = typed(Typed::SqlValueFunction {
+                        function: ast::SqlValueFunction::CurrentDate,
+                        ty: DialectType::plain(TEXT),
+                    });
+                }
+                // A value function for which the dialect has no function.
+                Expr::Literal(Literal::CurrentTime) => {
+                    *node = typed(Typed::SqlValueFunction {
+                        function: ast::SqlValueFunction::CurrentTime,
+                        ty: DialectType::plain(TEXT),
+                    });
+                }
+                Expr::Parameter(parameter) => {
+                    *node = typed(Typed::Param {
+                        parameter,
+                        ty: DialectType::plain(UNKNOWN),
+                        collation: CollationId::NONE,
+                    });
+                }
+                Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) => {
+                    let (mut left, mut right) = (left, right);
+                    for operand in [&mut left, &mut right] {
+                        let ty = self.settle(operand, BOOL, context);
+                        if ty != BOOL {
+                            return Err(type_error(format!(
+                                "argument of {operator} must be type boolean, not type {}",
+                                type_name(ty)
+                            )));
+                        }
+                    }
+                    *node = Expr::Binary(left, operator, right);
+                }
+                // `left IS NOT right` is `left IS DISTINCT FROM right`.
+                Expr::Binary(left, operator @ (Operator::Is | Operator::IsNot), right) => {
+                    let (mut left, mut right) = (*left, *right);
+                    let (ids, _) = self.choose_operator("=", &mut left, &mut right, context)?;
+                    let input_collation = self.input_collation(&[&left, &right], context);
+                    let distinct = typed(Typed::DistinctFrom {
+                        operator: ids.0,
+                        function: ids.1,
+                        left,
+                        right,
+                        input_collation,
+                    });
+                    *node = if operator == Operator::Is {
+                        Expr::Unary(ast::UnaryOperator::Not, Box::new(distinct))
+                    } else {
+                        distinct
+                    };
+                }
+                Expr::Binary(left, operator, right) => {
+                    let name = operator_name(operator).ok_or_else(|| {
+                        type_error(format!("operator does not exist: {operator}"))
+                    })?;
+                    *node = self.operator(name, *left, *right, context)?;
+                }
+                // The equality of two columns that JOIN USING names.
+                Expr::Unresolved(unresolved) => match *unresolved {
+                    ast::Unresolved::Operator {
+                        name,
+                        left: Some(left),
+                        right,
+                    } => *node = self.operator(&name.name, left, right, context)?,
+                    // The row of each table has the type record.
+                    ast::Unresolved::WholeRow {
+                        table,
+                        stored: _stored,
+                        row_id,
+                        fields,
+                    } => {
+                        *node = typed(Typed::WholeRow {
+                            table,
+                            row_id,
+                            fields,
+                            ty: RECORD,
+                        });
+                    }
+                    other => {
+                        return Err(LimboError::NotSupported(format!(
+                            "the test dialect does not type {other:?}"
+                        )))
+                    }
+                },
+                // The dialect has no `<=`, so `x BETWEEN a AND b` is `NOT x < a AND NOT b < x`.
+                Expr::Between {
+                    lhs,
+                    not,
+                    start,
+                    end,
+                } => {
+                    let negate = |expr| Expr::Unary(ast::UnaryOperator::Not, Box::new(expr));
+                    let low = self.operator("<", (*lhs).clone(), *start, context)?;
+                    let high = self.operator("<", *end, *lhs, context)?;
+                    let between =
+                        Expr::Binary(Box::new(negate(low)), Operator::And, Box::new(negate(high)));
+                    *node = if not { negate(between) } else { between };
+                }
+                // `x IN (a, b)` is `x = a OR x = b`.
+                Expr::InList { lhs, not, rhs } => {
+                    let mut any = None;
+                    for value in rhs {
+                        let equal = self.operator("=", (*lhs).clone(), *value, context)?;
+                        any = Some(match any {
+                            Some(any) => Expr::Binary(Box::new(any), Operator::Or, Box::new(equal)),
+                            None => equal,
+                        });
+                    }
+                    let any = any.expect("the parser refuses an empty list");
+                    *node = if not {
+                        Expr::Unary(ast::UnaryOperator::Not, Box::new(any))
+                    } else {
+                        any
+                    };
+                }
+                Expr::Case {
+                    base,
+                    when_then_pairs,
+                    else_expr,
+                } => {
+                    let mut base = base.map(|base| *base);
+                    let base_type = base.as_mut().map(|base| self.settle(base, TEXT, context));
+                    let mut conditions = Vec::new();
+                    let mut results = Vec::new();
+                    for (when, then) in when_then_pairs {
+                        conditions.push(match base_type {
+                            // Compare the CASE operand, computed once, with the value.
+                            Some(ty) => {
+                                let operand = typed(Typed::CaseTest {
+                                    ty: DialectType::plain(ty),
+                                    collation: CollationId::NONE,
+                                });
+                                self.operator("=", operand, *when, context)?
+                            }
+                            None => {
+                                let mut when = *when;
+                                let ty = self.settle(&mut when, BOOL, context);
+                                if ty != BOOL {
+                                    return Err(type_error(format!(
+                                        "argument of CASE/WHEN must be type boolean, not type {}",
+                                        type_name(ty)
+                                    )));
+                                }
+                                when
+                            }
+                        });
+                        results.push(*then);
+                    }
+                    let has_default = else_expr.is_some();
+                    results.extend(else_expr.map(|default| *default));
+                    let ty = self.settle_all(&mut results, "CASE", context)?;
+                    let default = has_default.then(|| results.pop().unwrap());
+                    *node = typed(Typed::Case {
+                        ty,
+                        collation: CollationId::NONE,
+                        arg: base,
+                        whens: conditions.into_iter().zip(results).collect(),
+                        default,
+                    });
+                }
+                Expr::Cast { expr, type_name } => {
+                    let name = type_name.map(|ty| ty.name).unwrap_or_default();
+                    let target = named_type(&name)
+                        .ok_or_else(|| type_error(format!("type \"{name}\" does not exist")))?;
+                    *node = self.cast(*expr, target, context)?;
+                }
+                Expr::Collate(arg, _name) => {
+                    let mut arg = *arg;
+                    let ty = self.settle(&mut arg, TEXT, context);
+                    if ty != TEXT {
+                        return Err(type_error(format!(
+                            "collations are not supported by type {}",
+                            type_name(ty)
+                        )));
+                    }
+                    *node = typed(Typed::Collate {
+                        arg,
+                        ty: DialectType::plain(TEXT),
+                        collation: EXACT,
+                    });
+                }
+                // Compares the left side of IN with the subquery column, which is a CaseTest node.
+                Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: Some(lhs),
+                    not_in,
+                    query_type:
+                        ast::SubqueryType::In {
+                            cursor_id,
+                            affinity_str,
+                            tests: _tests,
+                            scan,
+                        },
+                } => {
+                    let [column] = context.subquery_columns(subquery_id)[..] else {
+                        return Err(LimboError::NotSupported(
+                            "the test dialect compares one column of a subquery".to_string(),
+                        ));
+                    };
+                    let column = typed(Typed::CaseTest {
+                        ty: column.ty,
+                        collation: column.collation,
+                    });
+                    let Expr::Typed(test) = self.operator("=", *lhs, column, context)? else {
+                        unreachable!("operator makes a typed node");
+                    };
+                    let Typed::Op {
+                        operator,
+                        function,
+                        mut args,
+                        input_collation,
+                        ..
+                    } = *test
+                    else {
+                        unreachable!("operator makes an operator node");
+                    };
+                    let value = args.pop().unwrap();
+                    let left = args.pop().unwrap();
+                    *node = Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: Some(Box::new(left)),
+                        not_in,
+                        query_type: ast::SubqueryType::In {
+                            cursor_id,
+                            affinity_str,
+                            tests: vec![ast::InSubqueryColumnTest {
+                                operator,
+                                function,
+                                input_collation,
+                                value,
+                            }],
+                            scan,
+                        },
+                    };
+                }
+                kept @ (Expr::Column { .. }
+                | Expr::IsNull(_)
+                | Expr::NotNull(_)
+                | Expr::SubqueryResult { .. }
+                | Expr::Unary(ast::UnaryOperator::Not, _)
+                | Expr::Typed(_)) => *node = kept,
+                other => {
+                    return Err(LimboError::NotSupported(format!(
+                        "the test dialect does not type {other}"
+                    )))
+                }
+            }
+            Ok(())
+        }
+
+        fn resolve_call(
+            &mut self,
+            call: &mut Expr,
+            context: &dyn ColumnTypes,
+        ) -> Result<CallResolution> {
+            let (name, star, distinct, ordered, within_group, filter_over) = match &*call {
+                Expr::FunctionCall {
+                    name,
+                    distinctness,
+                    order_by,
+                    within_group,
+                    filter_over,
+                    ..
+                } => (
+                    name,
+                    false,
+                    matches!(distinctness, Some(ast::Distinctness::Distinct)),
+                    !order_by.is_empty(),
+                    !within_group.is_empty(),
+                    filter_over,
+                ),
+                Expr::FunctionCallStar {
+                    name, filter_over, ..
+                } => (name, true, false, false, false, filter_over),
+                other => unreachable!("not a call: {other}"),
+            };
+            let name = name.as_str().to_lowercase();
+            let filter = filter_over.filter_clause.is_some();
+            let over = filter_over.over_clause.is_some();
+            let types: Vec<TypeId> = match &*call {
+                Expr::FunctionCall { args, .. } => {
+                    args.iter().map(|arg| self.type_of(arg, context)).collect()
+                }
+                _ => vec![],
+            };
+            let names: Vec<&str> = types.iter().map(|ty| type_name(*ty)).collect();
+            self.log(format!(
+                "call {name}({}){}{}{}{}{}",
+                if star {
+                    "*".to_string()
+                } else {
+                    names.join(", ")
+                },
+                if distinct { " distinct" } else { "" },
+                if ordered { " ordered" } else { "" },
+                if filter { " filter" } else { "" },
+                if over { " over" } else { "" },
+                if within_group { " within_group" } else { "" },
+            ));
+            // A call with OVER is a window call, even for an aggregate function.
+            let chosen = |function, kind, result| CallResolution {
+                target: CallTarget::Function(function),
+                kind: if over { CallKind::Window } else { kind },
+                result: plain(result),
+                input_collation: CollationId::NONE,
+            };
+            // Gives the call's one argument the type `ty` when it is an untyped constant.
+            let settle_argument = |typer: &mut Self, call: &mut Expr, ty: TypeId| {
+                if let Expr::FunctionCall { args, .. } = call {
+                    typer.settle(&mut args[0], ty, context);
+                }
+            };
+            match (name.as_str(), types.as_slice()) {
+                ("count", []) if star => return Ok(chosen(COUNT_STAR, CallKind::Aggregate, INT)),
+                ("count", [_]) => {
+                    settle_argument(self, call, TEXT);
+                    return Ok(chosen(COUNT, CallKind::Aggregate, INT));
+                }
+                ("sum", [INT | UNKNOWN]) => {
+                    settle_argument(self, call, INT);
+                    return Ok(chosen(SUM, CallKind::Aggregate, INT));
+                }
+                ("list", [TEXT | UNKNOWN]) => {
+                    settle_argument(self, call, TEXT);
+                    return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
+                }
+                ("joined", [TEXT | UNKNOWN]) if within_group => {
+                    settle_argument(self, call, TEXT);
+                    return Ok(chosen(JOINED, CallKind::Aggregate, TEXT));
+                }
+                // An aggregate for which the dialect has no function.
+                ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
+                ("rank", []) => return Ok(chosen(RANK, CallKind::Window, INT)),
+                // Core keeps the call node and builds the scan of the function.
+                ("series", [INT | UNKNOWN]) => {
+                    settle_argument(self, call, INT);
+                    return Ok(chosen(SERIES, CallKind::SetReturning, INT));
+                }
+                _ => {}
+            }
+            if let Some((node, result)) = self.special_call(&name, &types, call, context)? {
+                *call = typed(node);
+                // A cast in call form: the name is the type name. It calls no function.
+                return Ok(CallResolution {
+                    target: CallTarget::Cast(result),
+                    kind: CallKind::Scalar,
+                    result: plain(result),
+                    input_collation: CollationId::NONE,
+                });
+            }
+            // A function matches by name and argument count, and each argument has its type or is
+            // an untyped constant.
+            let function = FUNCTIONS.iter().find(|function| {
+                function.callable
+                    && function.name == name
+                    && function.args.len() == types.len()
+                    && function
+                        .args
+                        .iter()
+                        .zip(&types)
+                        .all(|(wanted, ty)| ty == wanted || *ty == UNKNOWN)
+            });
+            let Some(function) = function else {
+                return Err(type_error(format!(
+                    "function {name}({}) does not exist",
+                    names.join(", ")
+                )));
+            };
+            let mut args = if types.is_empty() {
+                *call = Expr::default();
+                vec![]
+            } else {
+                take_arguments(call)
+            };
+            for (arg, ty) in args.iter_mut().zip(function.args) {
+                self.settle(arg, *ty, context);
+            }
+            let arg_refs: Vec<&Expr> = args.iter().collect();
+            let input_collation = self.input_collation(&arg_refs, context);
+            *call = typed(Typed::Func {
+                function: function.id,
+                args,
+                result: DialectType::plain(function.result),
+                collation: CollationId::NONE,
+                input_collation,
+                format: turso_core::ast::CoercionForm::ExplicitCall,
+            });
+            Ok(chosen(function.id, CallKind::Scalar, function.result))
+        }
+
+        fn finish_expr(
+            &mut self,
+            expr: &mut Expr,
+            place: ExprClauseKind,
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            self.log(format!("finish {place:?}"));
+            let wanted = match place {
+                ExprClauseKind::Condition { clause } => Some((BOOL, clause)),
+                ExprClauseKind::LimitOffset { clause } => Some((INT, clause)),
+                _ => None,
+            };
+            if let Some((wanted, clause)) = wanted {
+                let ty = self.settle(expr, wanted, context);
+                if ty != wanted {
+                    return Err(type_error(format!(
+                        "argument of {clause} must be type {}, not type {}",
+                        type_name(wanted),
+                        type_name(ty)
+                    )));
+                }
+            } else if matches!(place, ExprClauseKind::SortOrGroup) {
+                self.settle(expr, TEXT, context);
+            }
+            Ok(())
+        }
+
+        fn coerce_to_column(
+            &mut self,
+            expr: &mut Expr,
+            target: &AssignTarget<'_>,
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            self.log(format!(
+                "assign {} {} {:?}",
+                target.column,
+                type_name(target.ty.ty.id),
+                target.kind
+            ));
+            let source = self.type_of(expr, context);
+            self.convert(expr, target.ty.ty.id, context).ok_or_else(|| {
+                type_error(format!(
+                    "column \"{}\" is of type {} but expression is of type {}",
+                    target.column,
+                    type_name(target.ty.ty.id),
+                    type_name(source)
+                ))
+            })
+        }
+
+        // The mock looks names up without a search path, so a body looks them up as its caller.
+        fn enter_sql_body(&mut self, _function: FunctionId) {}
+
+        fn leave_sql_body(&mut self) {}
+
+        fn coerce_sql_body_to_result(
+            &mut self,
+            body: &mut Expr,
+            result: ValueType,
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            let source = self.type_of(body, context);
+            self.convert(body, result.ty.id, context).ok_or_else(|| {
+                type_error(format!(
+                    "return type mismatch in function declared to return {}",
+                    type_name(result.ty.id)
+                ))
+            })?;
+            self.log(format!("function result {}", type_name(source)));
+            Ok(())
+        }
+
+        // A strict function gives NULL for any NULL argument, so a body that calls a non-strict
+        // function gives its value only when no parameter is NULL.
+        fn make_sql_body_strict(
+            &mut self,
+            body: &mut Expr,
+            parameters: &[DialectType],
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            let mut strict = true;
+            turso_core::walk_expr(body, &mut |node: &Expr| {
+                if let Expr::Typed(typed) = node {
+                    // `(1, NULL) < (2, 0)` is true, so a row comparison is not strict.
+                    strict &= !matches!(**typed, Typed::RowCompare { .. });
+                    strict &= typed
+                        .functions()
+                        .iter()
+                        .filter_map(|function| find_function(*function))
+                        .all(|function| function.strict);
+                }
+                Ok(turso_core::WalkControl::Continue)
+            })?;
+            if strict {
+                return Ok(());
+            }
+            let [parameter] = parameters else {
+                unreachable!(
+                    "each function of the test dialect that is written in SQL has one parameter"
+                );
+            };
+            let ty = self.type_of(body, context);
+            *body = typed(Typed::Case {
+                ty,
+                collation: CollationId::NONE,
+                arg: None,
+                whens: vec![(
+                    Expr::NotNull(Box::new(typed(Typed::Param {
+                        parameter: ast::Parameter {
+                            index: std::num::NonZeroU32::new(1).unwrap(),
+                            kind: ast::ParameterKind::Numbered,
+                        },
+                        ty: *parameter,
+                        collation: CollationId::NONE,
+                    }))),
+                    std::mem::take(body),
+                )],
+                default: None,
+            });
+            Ok(())
+        }
+
+        fn unify(
+            &mut self,
+            inputs: &mut [&mut Expr],
+            contexts: &[&dyn ColumnTypes],
+            place: UnifyKind,
+        ) -> Result<ValueType> {
+            assert_eq!(inputs.len(), contexts.len());
+            let types: Vec<TypeId> = inputs
+                .iter()
+                .zip(contexts)
+                .map(|(input, context)| self.type_of(input, *context))
+                .collect();
+            self.log(format!(
+                "unify {place:?} {}",
+                types
+                    .iter()
+                    .map(|ty| type_name(*ty))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            let mut common = UNKNOWN;
+            for ty in types.iter().copied().filter(|ty| *ty != UNKNOWN) {
+                // An integer converts to ABSINT, as for an operator.
+                if matches!((common, ty), (INT, ABS) | (ABS, INT)) {
+                    common = ABS;
+                    continue;
+                }
+                if common != UNKNOWN && common != ty {
+                    return Err(type_error(format!(
+                        "{place:?} types {} and {} cannot be matched",
+                        type_name(common),
+                        type_name(ty)
+                    )));
+                }
+                common = ty;
+            }
+            if common == UNKNOWN {
+                common = TEXT;
+            }
+            for (input, context) in inputs.iter_mut().zip(contexts) {
+                self.convert(input, common, *context)
+                    .expect("each input converts to the common type");
+            }
+            Ok(plain(common))
+        }
+
+        fn finish_result_list(
+            &mut self,
+            columns: &mut [&mut Expr],
+            usage: ResultListUse,
+            context: &dyn ColumnTypes,
+        ) -> Result<()> {
+            self.log(format!("finish_result_list {usage:?} {}", columns.len()));
+            if usage == ResultListUse::Query {
+                for column in columns.iter_mut() {
+                    self.settle(column, TEXT, context);
+                }
+            }
+            Ok(())
+        }
+
+        // One column with the call's type. Like PostgreSQL, the alias names the table and the
+        // column: `FROM series(2) AS s`.
+        fn function_columns(
+            &self,
+            call: &Expr,
+            name: &str,
+            alias: Option<&str>,
+            columns: Option<&turso_core::ast::TableCallColumns>,
+            context: &dyn ColumnTypes,
+        ) -> Result<(String, Vec<(String, ValueType)>)> {
+            if columns.is_some() {
+                return Err(LimboError::NotSupported(
+                    "the test dialect has no column list for a function in FROM".to_string(),
+                ));
+            }
+            let name = alias.unwrap_or(name).to_string();
+            Ok((name.clone(), vec![(name, self.value_type(call, context))]))
+        }
+
+        fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> ValueType {
+            match expr {
+                // GREATEST and LEAST have the type of their arguments.
+                Expr::Typed(typed) => match &**typed {
+                    Typed::MinMax { args, .. } => self.value_type(&args[0], context),
+                    _ => typed.value_type(BOOL),
+                },
+                Expr::Column { table, column, .. } => context.column_type(*table, *column),
+                Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: None,
+                    query_type: ast::SubqueryType::RowValue { .. },
+                    ..
+                } => context.subquery_columns(*subquery_id)[0],
+                Expr::Binary(..)
+                | Expr::Unary(..)
+                | Expr::IsNull(_)
+                | Expr::NotNull(_)
+                | Expr::SubqueryResult { .. } => plain(BOOL),
+                other => unreachable!("the expression is not typed: {other}"),
+            }
+        }
+
+        fn recursive_column_type(&self, non_recursive: ValueType) -> ValueType {
+            if non_recursive.ty.id == UNKNOWN {
+                plain(TEXT)
+            } else {
+                non_recursive
+            }
+        }
+
+        fn check_recursive_column(
+            &self,
+            name: &str,
+            index: usize,
+            declared: ValueType,
+            overall: ValueType,
+        ) -> Result<()> {
+            self.log(format!("check_recursive_column {name} {index}"));
+            if declared != overall {
+                return Err(type_error(format!(
+                    "recursive query \"{name}\" column {} has type {} in non-recursive term but type {} overall",
+                    index + 1,
+                    type_name(declared.ty.id),
+                    type_name(overall.ty.id)
+                )));
+            }
+            Ok(())
+        }
+
+        fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
+            self.log("finish_statement".to_string());
+            self.parameters
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| {
+                    ty.map(DialectType::plain).ok_or_else(|| {
+                        type_error(format!(
+                            "could not determine data type of parameter ${}",
+                            index + 1
+                        ))
+                    })
+                })
+                .collect()
+        }
+    }
+
+    /// The name of the typer's operator for a SQLite binary operator, or None when the typer
+    /// has no such operator.
+    pub(super) fn operator_name(operator: Operator) -> Option<&'static str> {
+        match operator {
+            Operator::Add => Some("+"),
+            Operator::Modulus => Some("%"),
+            Operator::Equals => Some("="),
+            Operator::Less => Some("<"),
+            Operator::Concat => Some("||"),
+            _ => None,
+        }
+    }
+}
+
+/// Creates `t(a INTEGER, b TEXT)` with a unique index on `a`, `u(a INTEGER, c TEXT)` and
+/// `d(a INTEGER, b TEXT DEFAULT 8)` with the SQLite dialect. Returns the typed dialect.
+fn typing_schema(io: &Arc<dyn IO>, path: &str) -> Arc<typing::TypingDialect> {
+    let db = open_db(io, path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    conn.execute("CREATE TABLE u (a INTEGER, c TEXT)").unwrap();
+    conn.execute("CREATE TABLE d (a INTEGER, b TEXT DEFAULT 8)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX t_a ON t (a)").unwrap();
+    conn.close().unwrap();
+    Arc::new(typing::TypingDialect::default())
+}
+
+/// The database of [typing_schema], opened with the typed dialect.
+fn typing_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let dialect = typing_schema(&io, path);
+    let db = open_db(&io, path, dialect.clone()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    dialect.take_log();
+    (dialect, db, conn)
+}
+
+/// The error when a key's order is not SQLite's order of its stored values.
+const NO_ENGINE_ORDER: &str = "a key that the engine cannot compare as the dialect does";
+
+/// Prepares `sql`, checks the typer hooks that were called, and checks the error text.
+#[track_caller]
+fn assert_typer_hooks(
+    dialect: &typing::TypingDialect,
+    conn: &Arc<Connection>,
+    sql: &str,
+    hooks: &[&str],
+    error: Option<&str>,
+) {
+    let actual_error = conn.prepare(sql).err().map(|error| error.to_string());
+    assert_eq!(
+        dialect.take_log(),
+        hooks,
+        "{sql}: the error is {actual_error:?}"
+    );
+    match (&actual_error, error) {
+        (None, None) => {}
+        (Some(actual), Some(error)) if actual.contains(error) => {}
+        _ => panic!("{sql}: the error is {actual_error:?}, and the test expects {error:?}"),
+    }
+}
+
+/// The typer converts a DEFAULT to the column's type when the schema loads.
+#[test]
+fn typer_converts_defaults_and_ends_the_statement() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let dialect = typing_schema(&io, "typer-defaults.db");
+    let db = open_db(&io, "typer-defaults.db", dialect.clone()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        dialect.take_log(),
+        [
+            "type_node Literal",
+            "assign b text Default",
+            "finish Stored"
+        ]
+    );
+    let statement = conn.prepare("SELECT a FROM d").unwrap();
+    assert_eq!(dialect.take_log().last().unwrap(), "finish_statement");
+    assert_eq!(statement.parameters().dialect_types(), Some(&[][..]));
+}
+
+/// The result list is completed last, as in PostgreSQL.
+#[test]
+fn typer_types_each_node_after_its_children_and_completes_each_clause() {
+    let (dialect, _db, conn) =
+        typing_db("typer_types_each_node_after_its_children_and_completes_each_clause.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "SELECT a + 1 FROM t WHERE a = 2",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT b, count(*) FROM t WHERE a < 3 GROUP BY b HAVING count(*) = 1 ORDER BY b LIMIT 1 OFFSET 2",
+        &["type_node Column", "call count(*)", "finish Result", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "call count(*)", "finish Result", "type_node Literal", "type_node Binary", "finish Condition { clause: \"HAVING\" }", "type_node Column", "finish SortOrGroup", "type_node Column", "finish SortOrGroup", "type_node Literal", "finish LimitOffset { clause: \"LIMIT\" }", "type_node Literal", "finish LimitOffset { clause: \"OFFSET\" }", "finish Result", "finish Result", "finish_result_list Query 2", "finish_statement"],
+        None,
+    );
+    check(
+        "SELECT a FROM t LIMIT 'x'",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "finish LimitOffset { clause: \"LIMIT\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t WHERE a IN (1, 2)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Literal",
+            "type_node InList",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t WHERE a BETWEEN 1 AND 3",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Between",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT (a) FROM t WHERE (a = 1)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a AS x FROM t ORDER BY x",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish SortOrGroup",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT length(b) FROM t",
+        &[
+            "type_node Column",
+            "call length(text)",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT 'x'",
+        &[
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT DISTINCT a FROM t",
+        &[
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t",
+        &[
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// No hook is called after a typer error.
+#[test]
+fn typer_errors_end_the_statement() {
+    let (dialect, _db, conn) = typing_db("typer_errors_end_the_statement.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "SELECT a FROM t WHERE a",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Condition { clause: \"WHERE\" }",
+        ],
+        Some("argument of WHERE must be type boolean, not type integer"),
+    );
+    check(
+        "SELECT a FROM t WHERE a = b",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Binary",
+        ],
+        Some("operator does not exist: integer = text"),
+    );
+    check(
+        "SELECT a FROM t WHERE a < 1 AND b",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "type_node Column",
+            "type_node Binary",
+        ],
+        Some("argument of AND must be type boolean, not type text"),
+    );
+    check(
+        "DELETE FROM t WHERE b",
+        &["type_node Column", "finish Condition { clause: \"WHERE\" }"],
+        Some("argument of WHERE must be type boolean, not type text"),
+    );
+    check(
+        "SELECT * FROM t JOIN u ON t.a",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "finish Condition { clause: \"JOIN/ON\" }",
+        ],
+        Some("argument of JOIN/ON must be type boolean, not type integer"),
+    );
+    check(
+        "SELECT sum(b) FROM t",
+        &["type_node Column", "call sum(text)"],
+        Some("function sum(text) does not exist"),
+    );
+    check(
+        "SELECT length(a) FROM t",
+        &["type_node Column", "call length(integer)"],
+        Some("function length(integer) does not exist"),
+    );
+    check(
+        "SELECT rowid FROM t",
+        &[],
+        Some("the row id of a table has no type in this dialect"),
+    );
+}
+
+/// A set operation with three arms is two operations, left first, as in PostgreSQL.
+#[test]
+fn typer_unifies_set_operations_and_values() {
+    let (dialect, _db, conn) = typing_db("typer_unifies_set_operations_and_values.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "SELECT a FROM t UNION SELECT 1",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify Union integer, integer",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT 1 UNION SELECT 2 EXCEPT SELECT 3",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify Union integer, integer",
+            "unify Except integer, integer, integer",
+            "finish_statement",
+        ],
+        None,
+    );
+    // The place of each call is the operation of its last input.
+    check(
+        "SELECT 1 UNION ALL SELECT 2 UNION SELECT 3",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll integer, integer",
+            "unify Union integer, integer, integer",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT 1 INTERSECT VALUES (2)",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "unify Values integer",
+            "finish ValuesRow",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify Intersect integer, integer",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t UNION SELECT b FROM t",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify Union integer, text",
+        ],
+        Some("Union types integer and text cannot be matched"),
+    );
+    check(
+        "SELECT 'x' UNION SELECT a FROM t",
+        &[
+            "type_node Literal",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify Union unknown, integer",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "VALUES (1, 'x'), (2, 'y')",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Literal",
+            "unify Values integer, integer",
+            "finish ValuesRow",
+            "finish ValuesRow",
+            "unify Values unknown, unknown",
+            "finish ValuesRow",
+            "finish ValuesRow",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "VALUES (1), ('x'), (NULL)",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Literal",
+            "unify Values integer, unknown, unknown",
+            "finish ValuesRow",
+            "finish ValuesRow",
+            "finish ValuesRow",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "VALUES (1), (length('x') = 1)",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "call length(unknown)",
+            "type_node Literal",
+            "type_node Binary",
+            "unify Values integer, boolean",
+        ],
+        Some("Values types integer and boolean cannot be matched"),
+    );
+}
+
+#[test]
+fn typer_converts_the_values_of_insert() {
+    let (dialect, _db, conn) = typing_db("typer_converts_the_values_of_insert.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "INSERT INTO t VALUES (1, 2)",
+        &[
+            "type_node Literal",
+            "assign a integer Insert",
+            "finish Stored",
+            "type_node Literal",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    // `a` has no DEFAULT. The typer gets the NULL that the column stores, to check it against
+    // the column's type.
+    check(
+        "INSERT INTO t (b) VALUES ('x')",
+        &[
+            "type_node Literal",
+            "assign b text Insert",
+            "finish Stored",
+            "type_node Literal",
+            "assign a integer Default",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "INSERT INTO t VALUES (1, 'x'), (2, 3)",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Literal",
+            "type_node Literal",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "INSERT INTO t SELECT a, c FROM u",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list InsertSource 2",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "INSERT INTO t SELECT a, a FROM u",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list InsertSource 2",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "INSERT INTO t SELECT c, a FROM u",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list InsertSource 2",
+            "assign a integer Insert",
+        ],
+        Some("column \"a\" is of type integer but expression is of type text"),
+    );
+    check(
+        "INSERT INTO t SELECT a, 'k' FROM u",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish Result",
+            "finish_result_list InsertSource 2",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "INSERT INTO d (a) SELECT a FROM u",
+        &[
+            "type_node Column",
+            "finish Result",
+            "finish_result_list InsertSource 1",
+            "assign a integer Insert",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "INSERT INTO t SELECT a, c FROM u UNION SELECT a, c FROM u",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list SetOperationArm 2",
+            "finish Result",
+            "finish Result",
+            "finish_result_list SetOperationArm 2",
+            "unify Union integer, integer",
+            "unify Union text, text",
+        ],
+        Some("does not type an INSERT whose source is a set operation yet"),
+    );
+    check(
+        "INSERT INTO t SELECT DISTINCT a, c FROM u",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list InsertSource 2",
+        ],
+        Some("does not type an INSERT whose source is a SELECT DISTINCT yet"),
+    );
+}
+
+/// Also in ON CONFLICT DO UPDATE, where the conflict target is completed as an index key.
+#[test]
+fn typer_converts_the_values_of_update() {
+    let (dialect, _db, conn) = typing_db("typer_converts_the_values_of_update.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "UPDATE t SET b = a WHERE a = 1",
+        &[
+            "type_node Column",
+            "assign b text Update",
+            "finish Stored",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "UPDATE t SET (a, b) = (1, 'x')",
+        &[
+            "type_node Literal",
+            "type_node Literal",
+            "assign a integer Update",
+            "finish Stored",
+            "assign b text Update",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "UPDATE t SET a = 'x' || b",
+        &[
+            "type_node Literal",
+            "type_node Column",
+            "type_node Binary",
+            "assign a integer Update",
+        ],
+        Some("column \"a\" is of type integer but expression is of type text"),
+    );
+    check(
+        "UPDATE t SET a = 1 FROM u WHERE t.a = u.a",
+        &[
+            "type_node Literal",
+            "assign a integer Update",
+            "finish Stored",
+            "type_node Column",
+            "type_node Column",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "UPDATE t SET (a, b) = (SELECT a, c FROM u)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 2",
+            "type_node SubqueryResult",
+        ],
+        Some("does not type a SET of several columns to one row value yet"),
+    );
+    check(
+        "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.a WHERE t.a < 5",
+        &[
+            "type_node Literal",
+            "assign a integer Insert",
+            "finish Stored",
+            "type_node Literal",
+            "assign b text Insert",
+            "finish Stored",
+            "type_node Column",
+            "finish IndexKey",
+            "type_node Column",
+            "assign b text Update",
+            "finish Stored",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// A RETURNING list is completed like a query's result list.
+#[test]
+fn typer_completes_returning() {
+    let (dialect, _db, conn) = typing_db("typer_completes_returning.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "DELETE FROM t WHERE a = 1 RETURNING a + 1",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "INSERT INTO t SELECT a, c FROM u RETURNING a, 'k'",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 2",
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list InsertSource 2",
+            "assign a integer Insert",
+            "finish Stored",
+            "assign b text Insert",
+            "finish Stored",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "UPDATE t SET a = a RETURNING b",
+        &[
+            "type_node Column",
+            "assign a integer Update",
+            "finish Stored",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// Covers the equality of JOIN USING columns and the JOIN ON condition.
+#[test]
+fn typer_types_join_conditions() {
+    let (dialect, _db, conn) = typing_db("typer_types_join_conditions.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "SELECT * FROM t JOIN u USING (a)",
+        &[
+            "type_node Unresolved",
+            "finish Condition { clause: \"JOIN/USING\" }",
+            "unify JoinUsing integer, integer",
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "finish Condition { clause: \"JOIN/ON\" }",
+            "finish Result",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 3",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT * FROM t JOIN u ON t.a = u.a AND c = b",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Binary",
+            "finish Condition { clause: \"JOIN/ON\" }",
+            "type_node Column",
+            "type_node Column",
+            "type_node Binary",
+            "finish Condition { clause: \"JOIN/ON\" }",
+            "finish Result",
+            "finish Result",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 4",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// The typer checks the type of each column of the first query against the common type.
+#[test]
+fn typer_checks_the_columns_of_a_recursive_cte() {
+    let (dialect, _db, conn) = typing_db("typer_checks_the_columns_of_a_recursive_cte.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r",
+        &["type_node Literal", "finish Result", "finish_result_list SetOperationArm 1", "type_node Column", "type_node Literal", "type_node Binary", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "finish Result", "finish_result_list SetOperationArm 1", "unify UnionAll integer, integer", "check_recursive_column r 0", "type_node Column", "finish Result", "finish_result_list Query 1", "finish_statement"],
+        None,
+    );
+    check(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT b FROM t, r) SELECT n FROM r",
+        &[
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll integer, text",
+        ],
+        Some("UnionAll types integer and text cannot be matched"),
+    );
+    check(
+        "WITH RECURSIVE r(n) AS (SELECT NULL UNION ALL SELECT a FROM t, r) SELECT n FROM r",
+        &["type_node Literal", "finish Result", "finish_result_list SetOperationArm 1", "type_node Column", "finish Result", "finish_result_list SetOperationArm 1", "unify UnionAll unknown, integer", "check_recursive_column r 0"],
+        Some("recursive query \"r\" column 1 has type text in non-recursive term but type integer overall"),
+    );
+    check(
+        "WITH RECURSIVE r(n) AS (SELECT 'x' UNION ALL SELECT n || 'y' FROM r) SELECT n FROM r",
+        &[
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll unknown, text",
+            "check_recursive_column r 0",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM r) SELECT n FROM r",
+        &[
+            "type_node Literal",
+            "unify Values integer",
+            "finish ValuesRow",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Result",
+            "finish_result_list SetOperationArm 1",
+            "unify UnionAll integer, integer",
+            "check_recursive_column r 0",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// A subquery is complete before the typer gets its result.
+#[test]
+fn typer_types_subqueries_in_every_clause() {
+    let (dialect, _db, conn) = typing_db("typer_types_subqueries_in_every_clause.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "WITH c AS (SELECT a AS x FROM t) SELECT x + 1 FROM c",
+        &[
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT x + 1 FROM (SELECT a AS x FROM t) s",
+        &[
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT x || 'k' FROM (SELECT 'q' AS x) s",
+        &[
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "type_node Column",
+            "type_node Column",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT (SELECT c FROM u WHERE u.a = t.a) FROM t",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Column",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t WHERE a IN (SELECT a FROM u)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node Column",
+            "type_node SubqueryResult",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t WHERE a = (SELECT 1)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t ORDER BY (SELECT 1)",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "finish SortOrGroup",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t GROUP BY a HAVING a = (SELECT 1)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "type_node Binary",
+            "finish Condition { clause: \"HAVING\" }",
+            "type_node Column",
+            "finish SortOrGroup",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t LIMIT (SELECT 1)",
+        &[
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "finish LimitOffset { clause: \"LIMIT\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT t.a FROM t JOIN u ON t.a = (SELECT 1)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Literal",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "type_node Binary",
+            "finish Condition { clause: \"JOIN/ON\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// The typer chooses an aggregate after its arguments, ORDER BY and FILTER are complete.
+#[test]
+fn typer_chooses_aggregates() {
+    let (dialect, _db, conn) = typing_db("typer_chooses_aggregates.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "SELECT count(b), sum(a) FROM t",
+        &[
+            "type_node Column",
+            "call count(text)",
+            "finish Result",
+            "type_node Column",
+            "call sum(integer)",
+            "finish Result",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 2",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT sum(a ORDER BY b) FILTER (WHERE a = 1) FROM t",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish SortOrGroup",
+            "type_node Column",
+            "type_node Literal",
+            "type_node Binary",
+            "finish Condition { clause: \"FILTER\" }",
+            "call sum(integer) ordered filter",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT sum(a) FILTER (WHERE a) FROM t",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Condition { clause: \"FILTER\" }",
+        ],
+        Some("argument of FILTER must be type boolean, not type integer"),
+    );
+    check(
+        "SELECT count(DISTINCT b) FROM t",
+        &[
+            "type_node Column",
+            "call count(text) distinct",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT sum(sum(a)) FROM t",
+        &[
+            "type_node Column",
+            "call sum(integer)",
+            "finish Result",
+            "call sum(integer)",
+        ],
+        Some("aggregate function calls cannot be nested"),
+    );
+    check(
+        "SELECT a FROM t WHERE sum(a) = 1",
+        &["type_node Column", "type_node Column", "call sum(integer)"],
+        Some("misuse of aggregate function sum()"),
+    );
+    check(
+        "SELECT (SELECT sum(t.a) FROM u) FROM t",
+        &[
+            "type_node Column",
+            "call sum(integer)",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "type_node SubqueryResult",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// The statement then fails, because the engine has no typed node for a window call yet.
+#[test]
+fn typer_chooses_window_calls() {
+    let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "SELECT rank() OVER (ORDER BY a) FROM t",
+        &["call rank() over"],
+        Some("does not type a window function call yet"),
+    );
+    check(
+        "SELECT sum(a) OVER () FROM t",
+        &["type_node Column", "call sum(integer) over"],
+        Some("does not type a window function call yet"),
+    );
+}
+
+#[test]
+fn typer_types_parameters() {
+    let (dialect, _db, conn) = typing_db("typer_types_parameters.db");
+    let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
+    check(
+        "SELECT ? FROM t",
+        &[
+            "type_node Parameter",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    check(
+        "SELECT a FROM t WHERE b = ?",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "type_node Parameter",
+            "type_node Binary",
+            "finish Condition { clause: \"WHERE\" }",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+}
+
+/// A node that the typer did not replace is a typer bug, so binding panics.
+#[test]
+#[should_panic(expected = "the dialect's typer left the Literal node in a bound expression")]
+fn typer_must_replace_each_node() {
+    let (dialect, _db, conn) = typing_db("typer-invariant.db");
+    dialect.keep_literals();
+    let _ = conn.prepare("SELECT 'x'");
+}
+
+/// A new empty database with the typed dialect.
+fn typed_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let dialect = Arc::new(typing::TypingDialect::default());
+    let db = open_db(&io, path, dialect.clone()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    (dialect, db, conn)
+}
+
+/// A typed database with `t(a INTEGER, b TEXT)` and rows `(1, 'x')`, `(2, 'Y')`, `(3, NULL)`.
+fn typed_table_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
+    let (dialect, db, conn) = typed_db(path);
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'Y'), (3, NULL)")
+        .unwrap();
+    dialect.take_log();
+    dialect.reset_calls();
+    (dialect, db, conn)
+}
+
+/// Each row as text: `|` between columns, `NULL`, texts in quotes, blobs as `x'..'`.
+/// It shows stored values, which is what a typed dialect returns.
+fn rows_as_text(rows: &[Vec<Value>]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|value| match value {
+                    Value::Null => "NULL".to_string(),
+                    Value::Numeric(Numeric::Integer(value)) => value.to_string(),
+                    Value::Numeric(Numeric::Float(value)) => format!("{:?}", f64::from(*value)),
+                    Value::Text(text) => format!("'{}'", text.as_str()),
+                    Value::Blob(bytes) => format!(
+                        "x'{}'",
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
         })
         .collect()
 }
 
+/// Runs `sql` and returns its rows as [rows_as_text] writes them.
+#[track_caller]
+fn typed_rows(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
+    let mut statement = conn
+        .prepare(sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let rows = statement
+        .run_collect_rows()
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    rows_as_text(&rows)
+}
+
+/// The error of `sql`, from its preparation or from its run.
+#[track_caller]
+fn typed_error(conn: &Arc<Connection>, sql: &str) -> LimboError {
+    match conn.prepare(sql) {
+        Err(error) => error,
+        Ok(mut statement) => statement
+            .run_collect_rows()
+            .expect_err(&format!("{sql} must fail")),
+    }
+}
+
+/// Checks that preparing `sql` fails with SQLSTATE 0A000 and a message that has `message`.
+#[track_caller]
+fn assert_not_supported(conn: &Arc<Connection>, sql: &str, message: &str) {
+    match conn.prepare(sql).err() {
+        Some(LimboError::NotSupported(actual)) if actual.contains(message) => {}
+        other => panic!("{sql}: the error is {other:?}, and the test expects {message}"),
+    }
+}
+
+/// SQLite would say `3 % 4` is 3, `'ab' = 'AB'` is false, and 5 in a text column is `'5'`.
 #[test]
-fn a_ranked_order_sorts_and_compares_by_position_and_survives_a_new_label() {
-    let ranks = EnumRanks::default();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ranked.db");
-    let open = |order: TypeOrdering| {
-        crate::common::TempDatabase::builder()
-            .with_db_path(&path)
-            .with_dialect(Arc::new(LabelledDialect(order)))
-            .build()
-    };
-
-    {
-        let db = open(labelled_order(&ranks, &["a", "c"]));
-        let conn = db.connect_limbo();
-        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v labelled) STRICT")
-            .unwrap();
-        conn.execute("CREATE INDEX t_v ON t (v)").unwrap();
-        conn.execute("CREATE TABLE u (v labelled) STRICT").unwrap();
-        conn.execute("CREATE UNIQUE INDEX u_v ON u (v)").unwrap();
-        conn.execute("INSERT INTO t VALUES (1, 'c'), (2, 'a'), (3, 'c'), (4, 'a'), (5, NULL)")
-            .unwrap();
-        conn.execute("INSERT INTO u VALUES ('c'), ('a')").unwrap();
-        assert_eq!(
-            labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v, id"),
-            ["", "a", "a", "c", "c"]
-        );
-        conn.close().unwrap();
+fn typer_runs_the_code_of_the_dialect_and_no_engine_rule() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_the_code_of_the_dialect.db");
+    assert_eq!(
+        typed_rows(&conn, "SELECT 1 + 2, 'x' || 'y', 3 % 4, 'ab' = 'AB', 1 < 0"),
+        ["3|'xy'|34|1|0"]
+    );
+    for name in ["int_add", "text_concat", "int_glue", "text_eq", "int_lt"] {
+        assert_eq!(dialect.calls(name), 1, "{name}");
     }
+    assert_eq!(
+        typed_rows(&conn, "SELECT a % 7, b = 'y', a + a FROM t"),
+        ["17|0|2", "27|1|4", "37|NULL|6"]
+    );
+    // A condition runs the same code.
+    assert_eq!(typed_rows(&conn, "SELECT a FROM t WHERE b = 'X'"), ["1"]);
+    assert_eq!(typed_rows(&conn, "SELECT a FROM t WHERE a % 1 = 21"), ["2"]);
+    // The dialect's assignment cast writes the stored value.
+    conn.execute("INSERT INTO t VALUES (4, 5)").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 4"), ["'#5'"]);
+    assert_eq!(dialect.calls("int_to_text"), 1);
+}
 
-    let db = open(labelled_order(&ranks, &["a", "b", "c"]));
-    let conn = db.connect_limbo();
-    conn.execute("INSERT INTO t VALUES (6, 'b'), (7, 'b')")
+/// The typer reads each column back with the type it was declared with.
+#[test]
+fn typer_declares_the_columns_of_create_table_as() {
+    let (_dialect, _db, conn) = typed_table_db("typer_declares_create_table_as.db");
+    conn.execute("CREATE TABLE u AS SELECT a, b, a < 2 AS c, a + a AS d FROM t")
         .unwrap();
-    conn.execute("INSERT INTO u VALUES ('b')").unwrap();
-    assert!(conn
-        .execute("INSERT INTO u VALUES ('b')")
-        .unwrap_err()
-        .to_string()
-        .contains("UNIQUE"));
+    // `+` takes only integers, `||` only text, and WHERE only a boolean.
+    assert_eq!(
+        typed_rows(&conn, "SELECT a + d, b || 'z' FROM u WHERE c"),
+        ["3|'xz'"]
+    );
+}
 
+/// A collation that SQLite does not have is no error.
+#[test]
+fn typer_reads_the_collation_of_a_column() {
+    let (_dialect, _db, conn) = typed_db("typer_reads_the_collation_of_a_column.db");
+    conn.execute(r#"CREATE TABLE c (v TEXT COLLATE "C")"#)
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES ('x')").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT v || 'y' FROM c"), ["'xy'"]);
+}
+
+/// A call is replaced with the function's body, with the arguments in place of the
+/// parameters. A strict function is not called with a NULL argument.
+#[test]
+fn typer_inlines_a_function_written_in_sql() {
+    let (dialect, _db, conn) = typed_table_db("typer_inlines_a_function_written_in_sql.db");
     assert_eq!(
-        labels(&conn, "SELECT v FROM t ORDER BY v, id"),
-        ["", "a", "a", "b", "b", "c", "c"]
+        typed_rows(&conn, "SELECT add_one(a) FROM t WHERE 2 < add_one(a)"),
+        ["3", "4"]
     );
+    // Three rows for WHERE, and two for the select list.
+    assert_eq!(dialect.calls("int_add"), 5);
+    // The argument can be an aggregate, and a call of another such function.
+    assert_eq!(typed_rows(&conn, "SELECT add_one(count(*)) FROM t"), ["4"]);
     assert_eq!(
-        labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v DESC, id"),
-        ["c", "c", "b", "b", "a", "a", ""]
+        typed_rows(&conn, "SELECT add_self(add_one(a)) FROM t WHERE a = 1"),
+        ["4"]
     );
-    assert_eq!(
-        labels(&conn, "SELECT v FROM u INDEXED BY u_v ORDER BY v"),
-        ["a", "b", "c"]
-    );
-    for (condition, expected) in [
-        ("v = 'b'", vec![6, 7]),
-        ("v < 'b'", vec![2, 4]),
-        ("v >= 'b'", vec![1, 3, 6, 7]),
-        ("v BETWEEN 'a' AND 'b'", vec![2, 4, 6, 7]),
-        ("v IN ('a', 'c')", vec![1, 2, 3, 4]),
-    ] {
-        let expected: Vec<Vec<i64>> = expected.into_iter().map(|id| vec![id]).collect();
-        assert_eq!(
-            integers(
-                &conn,
-                &format!("SELECT id FROM t WHERE {condition} ORDER BY id")
-            ),
-            expected,
-            "{condition}"
-        );
-        assert_eq!(
-            integers(
-                &conn,
-                &format!("SELECT id FROM t INDEXED BY t_v WHERE {condition} ORDER BY id")
-            ),
-            expected,
-            "{condition} through the index"
-        );
-    }
-    assert_eq!(
-        labels(&conn, "SELECT v FROM t GROUP BY v ORDER BY v"),
-        ["", "a", "b", "c"]
-    );
-    assert_eq!(
-        integers(&conn, "SELECT count(*) FROM (SELECT DISTINCT v FROM t)"),
-        vec![vec![4]]
-    );
-    assert_eq!(
-        integers(
-            &conn,
-            "SELECT t.id FROM t JOIN u ON t.v = u.v WHERE u.v = 'b' ORDER BY t.id"
+    // PostgreSQL calls the function instead of inlining it in these cases.
+    for (sql, message) in [
+        (
+            "SELECT add_self(tick(a)) FROM t",
+            "that reads a volatile argument more than once",
         ),
-        vec![vec![6], vec![7]]
-    );
+        ("SELECT forever(1)", "that calls itself"),
+        (
+            "SELECT plus_stamp(1)",
+            "whose body is more volatile than the function",
+        ),
+    ] {
+        let err = conn.prepare(sql).unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
+    // A strict function gives NULL for a NULL argument, even when its body calls a
+    // non-strict function.
+    dialect.reset_calls();
     assert_eq!(
-        first_column(&conn, "PRAGMA integrity_check"),
-        [Value::build_text("ok")]
+        typed_rows(&conn, "SELECT strict_nz(nullif(a, 1)) FROM t"),
+        ["NULL", "2", "3"]
     );
+    assert_eq!(dialect.calls("nz"), 2);
     conn.close().unwrap();
 }
 
-/// Text that is stored in upper case and read with a question mark after it.
+/// The arguments go into the subquery before it is planned, so each call reads its own
+/// row and two calls do not share a result.
+#[test]
+fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
+    let (_dialect, _db, conn) =
+        typed_tables_db("typer_puts_the_arguments_in_a_subquery_of_a_function_body.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, c_of(a) FROM t",
+        &["1|'one'", "2|NULL", "3|'three'"],
+    );
+    check(
+        "SELECT c_of(1), c_of(3), c_of(NULL)",
+        &["'one'|'three'|NULL"],
+    );
+    check("SELECT a FROM t WHERE c_of(a) = 'three'", &["3"]);
+    check("SELECT c_of(a + 2) FROM t WHERE a = 1", &["'three'"]);
+    // The body's subquery has its own copy of the argument's subquery.
+    check("SELECT c_of((SELECT 1))", &["'one'"]);
+    check(
+        "SELECT a, c_of((SELECT t.a)) FROM t",
+        &["1|'one'", "2|NULL", "3|'three'"],
+    );
+    // The subquery computes the argument for each row it reads, so an argument that must
+    // run only once is refused.
+    for (sql, message) in [
+        (
+            "SELECT c_of(tick(a)) FROM t",
+            "that reads a volatile argument in a subquery of its body",
+        ),
+        (
+            "SELECT c_of((SELECT tick(a))) FROM t",
+            "that reads a volatile argument in a subquery of its body",
+        ),
+        (
+            "SELECT c_of(count(*)) FROM t",
+            "that reads an argument with an aggregate call in a subquery of its body",
+        ),
+        (
+            "CREATE TABLE d (x INTEGER, y TEXT DEFAULT (c_of(1)))",
+            "whose body has a subquery, in an expression that cannot have a subquery,",
+        ),
+    ] {
+        let err = conn.prepare(sql).unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
+    conn.close().unwrap();
+}
+
+/// The body of `deep` has 40 call levels. Calling it 40 levels deep makes 80 levels,
+/// which do not fit in a 2 MiB stack, so the call is refused.
+#[test]
+fn typer_refuses_a_deep_inlined_call() {
+    let run = || {
+        let (_dialect, _db, conn) = typed_db("typer_refuses_a_deep_inlined_call.db");
+        let nested = |levels: usize| {
+            format!(
+                "SELECT {}deep(1){}",
+                "counted(".repeat(levels),
+                ")".repeat(levels)
+            )
+        };
+        assert_eq!(typed_rows(&conn, &nested(4)), ["1"]);
+        let err = conn.prepare(nested(40)).unwrap_err();
+        assert!(err.to_string().contains("nested more than"), "{err}");
+        conn.close().unwrap();
+    };
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn typer_runs_a_strict_function_on_no_null() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_a_strict_function_on_no_null.db");
+    assert_eq!(
+        typed_rows(&conn, "SELECT length(b), nz(nullif(a, 1)) FROM t"),
+        ["1|0", "1|2", "NULL|3"]
+    );
+    assert_eq!(dialect.calls("length"), 2);
+    assert_eq!(dialect.calls("nz"), 3);
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(&conn, "SELECT length(NULL), nz(NULL), NULL + 1"),
+        ["NULL|0|NULL"]
+    );
+    assert_eq!(dialect.calls("length"), 0);
+    assert_eq!(dialect.calls("nz"), 1);
+    assert_eq!(dialect.calls("int_add"), 0);
+}
+
+/// Volatile and stable functions run for each row. An immutable function on constants
+/// runs once, as in PostgreSQL.
+#[test]
+fn typer_runs_a_function_as_often_as_its_volatility_says() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_a_function_as_often.db");
+    assert_eq!(typed_rows(&conn, "SELECT next() FROM t"), ["1", "2", "3"]);
+    assert_eq!(dialect.calls("next"), 3);
+    assert_eq!(
+        typed_rows(&conn, "SELECT stamp(), a FROM t"),
+        ["1|1", "2|2", "3|3"]
+    );
+    assert_eq!(typed_rows(&conn, "SELECT stamp() FROM t"), ["4", "5", "6"]);
+    assert_eq!(dialect.calls("stamp"), 6);
+    assert_eq!(
+        typed_rows(&conn, "SELECT counted(7) FROM t"),
+        ["7", "7", "7"]
+    );
+    assert_eq!(dialect.calls("counted"), 1);
+    assert_eq!(typed_rows(&conn, "SELECT tick(7) FROM t"), ["7", "7", "7"]);
+    assert_eq!(dialect.calls("tick"), 3);
+    // A cast through text is as volatile as its two functions.
+    dialect.reset_calls();
+    typed_rows(&conn, "SELECT CAST(7 AS TEXT) FROM t");
+    assert_eq!(dialect.calls("int_out"), 1);
+    typed_rows(&conn, "SELECT CAST(rec(7, NULL) AS TEXT) FROM t");
+    assert_eq!(dialect.calls("record_out"), 3);
+    // A volatile function in a condition runs for each row too.
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a FROM t WHERE next() < 3"),
+        ["1", "2"]
+    );
+    assert_eq!(dialect.calls("next"), 3);
+    // The value function of a keyword is stable, so it runs for each row.
+    assert_eq!(
+        typed_rows(&conn, "SELECT current_date FROM t"),
+        ["'today'", "'today'", "'today'"]
+    );
+    assert_eq!(dialect.calls("sql_value"), 3);
+}
+
+#[test]
+fn typer_passes_the_errors_of_the_code_on() {
+    let (_dialect, _db, conn) = typed_table_db("typer_passes_the_errors_of_the_code_on.db");
+    let check = |sql: &str, code: &str, message: &str| match typed_error(&conn, sql) {
+        LimboError::Dialect(error) => {
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (code, message),
+                "{sql}"
+            );
+        }
+        other => panic!("{sql}: {other:?}"),
+    };
+    check("SELECT fail(a) FROM t", "P0001", "fail(1)");
+    check("SELECT a FROM t WHERE fail(a + 1) = 1", "P0001", "fail(2)");
+    check("SELECT 2147483647 + 1", "22003", "integer out of range");
+    check(
+        "SELECT CAST('1' || 'x' AS INTEGER)",
+        "22P02",
+        "invalid input syntax for type integer: \"1x\"",
+    );
+}
+
+/// The statement fails when it is prepared, with the dialect's error.
+#[test]
+fn typer_refuses_a_statement_whose_code_the_dialect_does_not_have() {
+    let (_dialect, _db, conn) = typed_table_db("typer_refuses_a_statement_with_no_code.db");
+    assert_not_supported(
+        &conn,
+        "SELECT nocode(1)",
+        "no implementation for function 9108",
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT a FROM t WHERE nocode(a) = 1",
+        "no implementation for function",
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT current_time",
+        "no implementation for SqlValue",
+    );
+    assert_not_supported(&conn, "SELECT arr2(arr(1))", "no implementation for Array");
+    assert_not_supported(
+        &conn,
+        "SELECT CAST(a AS PAIR) FROM t",
+        "no implementation for function 9124",
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT CAST(CAST(b AS VARCHAR) AS INTEGER) FROM t",
+        "no implementation for function 9125",
+    );
+}
+
+/// IS DISTINCT FROM and NULLIF call the equality function only on two non-NULL values.
+#[test]
+fn typer_runs_distinct_and_nullif() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_distinct_and_nullif.db");
+    // `x IS NOT y` is `x IS DISTINCT FROM y` in the test dialect.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT 1 IS NOT 2, 1 IS NOT 1, nullif(1, 1) IS NOT 1, 1 IS NOT nullif(1, 1), \
+             nullif(1, 1) IS NOT nullif(2, 2), 'a' IS NOT 'A', 1 IS 1"
+        ),
+        ["1|0|1|1|0|0|1"]
+    );
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT b IS NOT 'X', nullif(a, 2), nullif(b, 'X') FROM t"
+        ),
+        ["0|1|NULL", "1|NULL|'Y'", "1|3|NULL"]
+    );
+    // The third row has a NULL text: no call for it.
+    assert_eq!(dialect.calls("text_eq"), 4);
+    assert_eq!(dialect.calls("int_eq"), 3);
+}
+
+/// `x = ANY (array)` and `x = ALL (array)` stop at the element that decides the result,
+/// and follow PostgreSQL's NULL rules.
+#[test]
+fn typer_runs_scalar_array_operators() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_scalar_array_operators.db");
+    let check = |sql: &str, rows: &[&str], function: &str, calls: usize| {
+        dialect.reset_calls();
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+        assert_eq!(dialect.calls(function), calls, "{sql}");
+    };
+    // ANY is true at the first true element.
+    check("SELECT eq_any(2, arr(1, 2, 3))", &["1"], "int_eq", 2);
+    check("SELECT eq_any(5, arr(1, 2))", &["0"], "int_eq", 2);
+    // A NULL element gives NULL when no element is true. The strict function skips it.
+    check("SELECT eq_any(5, arr(1, NULL, 2))", &["NULL"], "int_eq", 2);
+    check("SELECT eq_any(2, arr(1, NULL, 2))", &["1"], "int_eq", 2);
+    // ALL is false at the first false element.
+    check("SELECT eq_all(1, arr(1, 1))", &["1"], "int_eq", 2);
+    check("SELECT eq_all(1, arr(1, 2, 1))", &["0"], "int_eq", 2);
+    check("SELECT eq_all(1, arr(1, NULL))", &["NULL"], "int_eq", 1);
+    check("SELECT eq_all(1, arr(NULL, 2))", &["0"], "int_eq", 1);
+    // A NULL scalar gives NULL for a strict function, with no call.
+    check("SELECT eq_any(NULL, arr(1, 2))", &["NULL"], "int_eq", 0);
+    // An empty array gives false for ANY and true for ALL, even for a NULL scalar.
+    check(
+        "SELECT eq_any(1, arr0()), eq_all(1, arr0())",
+        &["0|1"],
+        "int_eq",
+        0,
+    );
+    check(
+        "SELECT eq_any(NULL, arr0()), eq_all(NULL, arr0())",
+        &["0|1"],
+        "int_eq",
+        0,
+    );
+    // A NULL array gives NULL.
+    check(
+        "SELECT eq_any(1, CAST(NULL AS INTARRAY))",
+        &["NULL"],
+        "int_eq",
+        0,
+    );
+    // A non-strict function runs on a NULL scalar and on a NULL element.
+    check(
+        "SELECT same_any(NULL, arr(1, NULL, 2))",
+        &["1"],
+        "int_same",
+        2,
+    );
+    check(
+        "SELECT same_all(NULL, arr(nullif(1, 1), NULL))",
+        &["1"],
+        "int_same",
+        2,
+    );
+    check(
+        "SELECT a, eq_any(a, arr(3, 1)) FROM t",
+        &["1|1", "2|0", "3|1"],
+        "int_eq",
+        5,
+    );
+    // The dialect gives the elements once per row.
+    assert_eq!(dialect.calls("array_elements"), 3);
+}
+
+/// A cast that keeps the stored value runs no code. A cast through text runs the source
+/// type's output function and the target type's input function.
+#[test]
+fn typer_runs_casts() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_casts.db");
+    assert_eq!(
+        typed_rows(&conn, "SELECT CAST(b AS VARCHAR), CAST(a AS TEXT) FROM t"),
+        ["'x'|'1'", "'Y'|'2'", "NULL|'3'"]
+    );
+    assert_eq!(dialect.calls("int_out"), 3);
+    assert_eq!(dialect.calls("text_in"), 3);
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(&conn, "SELECT CAST('1' || '2' AS INTEGER) + 1"),
+        ["13"]
+    );
+    assert_eq!((dialect.calls("text_out"), dialect.calls("int_in")), (1, 1));
+    // The output function skips NULL. The input function runs on NULL only when not strict.
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CAST(nullif(1, 1) AS TEXT), CAST(nullif('a', 'a') AS INTEGER)"
+        ),
+        ["NULL|NULL"]
+    );
+    assert_eq!((dialect.calls("int_out"), dialect.calls("text_in")), (0, 1));
+    assert_eq!((dialect.calls("text_out"), dialect.calls("int_in")), (0, 0));
+    // An expression's collation is the collation of the call site.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT 'a' = 'A', 'a' COLLATE exact = 'A', collation_of('a' COLLATE exact), \
+             collation_of('a')"
+        ),
+        ["1|0|'exact'|'none'"]
+    );
+    assert_eq!(
+        typed_rows(&conn, "SELECT a FROM t WHERE b COLLATE exact = 'y'"),
+        [] as [&str; 0]
+    );
+}
+
+/// The dialect builds arrays, rows and blob values, and the engine reads none of their
+/// bytes. An array cast casts each element, NULL too.
+#[test]
+fn typer_runs_arrays_rows_and_blob_values() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_arrays_rows_and_blob_values.db");
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT arr(1, NULL), pair(1, 2), pair_first(pair(a, 7)) FROM t WHERE a = 3"
+        ),
+        ["x'010000000100'|x'0000000100000002'|3"]
+    );
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CAST(arr(a, 5) AS TEXT), CAST(pair(a, a) AS TEXT), CAST(arr('p', b) AS TEXT) FROM t"
+        ),
+        [
+            "'{1,5}'|'(1,1)'|'{p,x}'",
+            "'{2,5}'|'(2,2)'|'{p,Y}'",
+            "'{3,5}'|'(3,3)'|'{p,NULL}'"
+        ]
+    );
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CAST(CAST(arr(1, NULL, 3) AS TEXTARRAY) AS TEXT), \
+             CAST(CAST(CAST(NULL AS INTARRAY) AS TEXTARRAY) AS TEXT)"
+        ),
+        ["'{1,NULL,3}'|NULL"]
+    );
+    assert_eq!(dialect.calls("array_elements"), 1);
+    assert_eq!(dialect.calls("array_with_elements"), 1);
+    // The output function runs for the two non-NULL elements, and the input function, which
+    // is not strict, for all three. The two casts to text run the input function too.
+    assert_eq!((dialect.calls("int_out"), dialect.calls("text_in")), (2, 5));
+    assert_eq!(dialect.calls("text_array_out"), 1);
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CAST(CAST(arr(a, 0) AS TEXTARRAY) AS TEXT) FROM t"
+        ),
+        ["'{1,0}'", "'{2,0}'", "'{3,0}'"]
+    );
+    // A row, and the test of a row for NULL.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CAST(rec(a, b, NULL) AS TEXT), row_is_null(rec(b, NULL)), \
+             row_is_not_null(rec(a, b)) FROM t"
+        ),
+        ["'(1,x,)'|0|1", "'(2,Y,)'|0|1", "'(3,,)'|1|0"]
+    );
+}
+
+/// CASE computes its operand once, and stops at the first true condition.
+#[test]
+fn typer_runs_case() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_case.db");
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CASE WHEN a < 2 THEN 'low' WHEN a < 3 THEN 'mid' ELSE 'high' END FROM t"
+        ),
+        ["'low'", "'mid'", "'high'"]
+    );
+    assert_eq!(dialect.calls("int_lt"), 5);
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CASE tick(a) WHEN 1 THEN 'one' WHEN 2 THEN 'two' END FROM t"
+        ),
+        ["'one'", "'two'", "NULL"]
+    );
+    assert_eq!((dialect.calls("tick"), dialect.calls("int_eq")), (3, 5));
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CASE WHEN a = 1 THEN tick(10) ELSE tick(20) END FROM t"
+        ),
+        ["10", "20", "20"]
+    );
+    assert_eq!(dialect.calls("tick"), 3);
+    // A CASE in a CASE: each reads its own operand.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CASE a WHEN 1 THEN CASE b WHEN 'X' THEN 'in' ELSE 'out' END \
+             WHEN 2 THEN CASE a WHEN 2 THEN b END END FROM t"
+        ),
+        ["'in'", "'Y'", "NULL"]
+    );
+    // A CASE of constants, with a NULL condition.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT CASE WHEN nullif(1, 1) = 1 THEN 1 WHEN 2 = 2 THEN 2 END, \
+             CASE 5 WHEN 6 THEN 1 END"
+        ),
+        ["2|NULL"]
+    );
+}
+
+/// COALESCE stops at the first non-NULL argument. GREATEST and LEAST skip NULLs.
+#[test]
+fn typer_runs_coalesce_greatest_and_least() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_coalesce_greatest_and_least.db");
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT coalesce(nullif(a, 1), tick(100), tick(200)) FROM t"
+        ),
+        ["100", "2", "3"]
+    );
+    assert_eq!(dialect.calls("tick"), 1);
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT coalesce(b, 'none'), coalesce(NULL, NULL) FROM t"
+        ),
+        ["'x'|NULL", "'Y'|NULL", "'none'|NULL"]
+    );
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT greatest(1, 3, 2), least(3, 1, 2), greatest(nullif(1, 1), 2), \
+             least(2, nullif(1, 1)), greatest(nullif(1, 1), nullif(2, 2))"
+        ),
+        ["3|1|2|2|NULL"]
+    );
+    assert_eq!(dialect.calls("int_cmp"), 4);
+    assert_eq!(
+        typed_rows(&conn, "SELECT greatest(a, 2), least(a, 2) FROM t"),
+        ["2|1", "2|2", "3|2"]
+    );
+}
+
+/// Rows compare pair by pair, and the first pair that is not equal decides.
+/// A NULL in a pair that the comparison reaches returns NULL. Later pairs are not compared.
+#[test]
+fn typer_runs_row_comparisons() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_row_comparisons.db");
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT row_lt(1, 2, 1, 3), row_lt(1, 3, 1, 3), row_le(1, 3, 1, 3), \
+             row_ge(1, 3, 1, 3), row_gt(1, 3, 1, 3), row_gt(2, 0, 1, 9), row_le(2, 0, 1, 9)"
+        ),
+        ["1|0|1|1|0|1|0"]
+    );
+    assert_eq!(dialect.calls("int_cmp"), 12);
+    dialect.reset_calls();
+    // The first pair decides before the NULL of the second pair.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT row_lt(1, nullif(1, 1), 2, 0), row_lt(1, nullif(1, 1), 1, 0), \
+             row_lt(nullif(1, 1), 0, 1, 0)"
+        ),
+        ["1|NULL|NULL"]
+    );
+    assert_eq!(dialect.calls("int_cmp"), 2);
+    assert_eq!(
+        typed_rows(&conn, "SELECT a FROM t WHERE row_ge(a, 0, 2, 0)"),
+        ["2", "3"]
+    );
+}
+
+/// AND, OR, NOT and boolean tests follow SQL three-valued logic on stored booleans,
+/// and skip the right operand when the left decides.
+#[test]
+fn typer_runs_boolean_logic() {
+    let (_dialect, _db, conn) = typed_table_db("typer_runs_boolean_logic.db");
+    // Each test's operand is true, false and NULL.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT is_true(b = 'x'), is_not_true(b = 'x'), is_false(b = 'x'), \
+             is_not_false(b = 'x'), is_unknown(b = 'x'), is_not_unknown(b = 'x') FROM t"
+        ),
+        ["1|0|0|1|0|1", "0|1|1|0|0|1", "0|1|0|1|1|0"]
+    );
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT NOT b = 'x', b = 'x' AND a < 3, b = 'x' OR a < 3, b = 'x' AND a < 1, \
+             b = 'x' OR a < 4 FROM t"
+        ),
+        ["0|1|1|0|1", "1|0|1|0|1", "NULL|0|NULL|0|1"]
+    );
+    assert_eq!(
+        typed_rows(&conn, "SELECT b IS NULL, b IS NOT NULL, a IS NULL FROM t"),
+        ["0|1|0", "0|1|0", "1|0|0"]
+    );
+}
+
+/// A parameter's value is read in the stored form of its typed type.
+#[test]
+fn typer_runs_parameters() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_parameters.db");
+    let mut statement = conn
+        .prepare("SELECT ? + 1, length(?), a FROM t WHERE a = ?")
+        .unwrap();
+    let one = std::num::NonZero::new(1).unwrap();
+    statement
+        .bind_at(one, Value::Numeric(Numeric::Integer(41)))
+        .unwrap();
+    statement
+        .bind_at(one.saturating_add(1), Value::build_text("four"))
+        .unwrap();
+    statement
+        .bind_at(one.saturating_add(2), Value::Numeric(Numeric::Integer(2)))
+        .unwrap();
+    assert_eq!(
+        rows_as_text(&statement.run_collect_rows().unwrap()),
+        ["42|4|2"]
+    );
+    // The parameters are constants of the statement.
+    assert_eq!((dialect.calls("int_add"), dialect.calls("length")), (1, 1));
+}
+
+/// The float NaN too.
+#[test]
+fn typer_runs_constants_in_stored_form() {
+    let (_dialect, _db, conn) = typed_table_db("typer_runs_constants_in_stored_form.db");
+    assert_eq!(
+        typed_rows(&conn, "SELECT 7, 'k', NULL, nan() FROM t WHERE a = 1"),
+        ["7|'k'|NULL|NaN"]
+    );
+}
+
+/// PostgreSQL sends these types to the client.
+#[test]
+fn typer_gives_the_type_of_each_result_column() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_gives_result_column_types.db");
+    let check = |sql: &str, types: &[turso_core::ast::TypeId]| {
+        let statement = conn
+            .prepare(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let actual: Vec<_> = (0..statement.num_columns())
+            .map(|index| {
+                statement
+                    .get_column_type_info(index)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                    .and_then(|info| info.dialect_type)
+                    .map(|ty| ty.id)
+            })
+            .collect();
+        let expected: Vec<_> = types.iter().copied().map(Some).collect();
+        assert_eq!(actual, expected, "{sql}");
+    };
+    use typing::{BOOL, INT, TEXT};
+    check("SELECT 1 + 1, 'k', 1 < 2", &[INT, TEXT, BOOL]);
+    check("SELECT *, b || 'x' FROM t", &[INT, TEXT, TEXT]);
+    check("SELECT s.* FROM (SELECT b, a FROM t) AS s", &[TEXT, INT]);
+    check(
+        "SELECT count(*), (SELECT c FROM u LIMIT 1) FROM t",
+        &[INT, TEXT],
+    );
+    check("VALUES (1, 'x'), (2, NULL)", &[INT, TEXT]);
+    check("INSERT INTO t VALUES (4, 'z') RETURNING *", &[INT, TEXT]);
+    check("UPDATE t SET a = 5 RETURNING b, a < 3", &[TEXT, BOOL]);
+    check("DELETE FROM t RETURNING b, a", &[TEXT, INT]);
+    check("DELETE FROM t", &[]);
+}
+
+/// As [typed_table_db], plus the table `u(a INTEGER, c TEXT)` with the rows `(1, 'one')`,
+/// `(3, 'three')` and `(NULL, 'none')`.
+fn typed_tables_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
+    let (dialect, db, conn) = typed_table_db(path);
+    conn.execute("CREATE TABLE u (a INTEGER, c TEXT)").unwrap();
+    conn.execute("INSERT INTO u VALUES (1, 'one'), (3, 'three'), (NULL, 'none')")
+        .unwrap();
+    dialect.take_log();
+    dialect.reset_calls();
+    (dialect, db, conn)
+}
+
+/// The name of a table of the query that no column has is the row of the table, when the dialect
+/// accepts it. The code of the dialect makes the value from the columns. The value is NULL for a
+/// row that an outer join left out, also in a query that groups its rows.
+#[test]
+fn typer_reads_the_row_of_a_table() {
+    let (dialect, _db, conn) = typed_tables_db("typer_reads_the_row_of_a_table.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT CAST(t AS TEXT) FROM t",
+        &["'(1,x)'", "'(2,Y)'", "'(3,)'"],
+    );
+    assert_eq!(dialect.calls("row"), 3);
+    // The name that the query gives the table, and a column before a table.
+    check(
+        "SELECT CAST(x AS TEXT) FROM t AS x WHERE a = 1",
+        &["'(1,x)'"],
+    );
+    check("SELECT CAST(a AS TEXT) FROM t AS a WHERE a = 1", &["'1'"]);
+    // The row of a table of the query around a subquery.
+    check(
+        "SELECT (SELECT CAST(t AS TEXT)) FROM t WHERE a = 2",
+        &["'(2,Y)'"],
+    );
+    // A row that the outer join found is not NULL, and a row that it left out is NULL: the
+    // code of the row does not run for it.
+    dialect.reset_calls();
+    check(
+        "SELECT t.a, CAST(u AS TEXT), row_is_null(u) FROM t LEFT JOIN u ON t.a = u.a",
+        &["1|'(1,one)'|0", "2|NULL|1", "3|'(3,three)'|0"],
+    );
+    assert_eq!(dialect.calls("row"), 4);
+    // A query that groups its rows computes the row from the row that it sorted, which has the
+    // row id of the table.
+    check(
+        "SELECT t.a, count(u), list(CAST(u AS TEXT)) FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a",
+        &["1|1|'(1,one)'", "2|0|NULL", "3|1|'(3,three)'"],
+    );
+    // A subquery in FROM has a row too, and no row id. The engine cannot tell a row of it that
+    // an outer join left out from a row of NULLs, and refuses the read.
+    check(
+        "SELECT CAST(s AS TEXT) FROM (SELECT a, c FROM u WHERE a = 1) AS s",
+        &["'(1,one)'"],
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT a, c FROM u) AS s ON t.a = s.a",
+        "the row of a table without a row id that an outer join can leave out",
+    );
+    // A result column that is the row of a table has the name of the table in the query.
+    for (sql, name) in [("SELECT t FROM t", "t"), ("SELECT x FROM t AS x", "x")] {
+        let statement = conn.prepare(sql).unwrap();
+        assert_eq!(statement.get_column_name(0), name, "{sql}");
+    }
+}
+
+/// A condition keeps a row only when it is true, not when it is false or NULL.
+#[test]
+fn typer_runs_conditions() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_runs_conditions.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check("SELECT a FROM t WHERE b = 'x' OR a < 3", &["1", "2"]);
+    check("SELECT a FROM t WHERE NOT b = 'x'", &["2"]);
+    check("SELECT a FROM t WHERE b = 'x' AND a < 3", &["1"]);
+    check("SELECT a FROM t WHERE NOT (b = 'x' AND a < 3)", &["2", "3"]);
+    check("SELECT a FROM t WHERE NOT (b = 'x' OR a < 3)", &[]);
+    check("SELECT a FROM t WHERE b IS NULL", &["3"]);
+    check("SELECT a FROM t WHERE b IS NOT NULL AND NOT a = 1", &["2"]);
+    check("SELECT a FROM t WHERE is_not_true(b = 'x')", &["2", "3"]);
+    check("SELECT a FROM t WHERE a BETWEEN 2 AND 3", &["2", "3"]);
+    check("SELECT a FROM t WHERE a NOT BETWEEN 2 AND 3", &["1"]);
+    check("SELECT a FROM t WHERE a IN (1, 3)", &["1", "3"]);
+    check("SELECT a FROM t WHERE b NOT IN ('X', 'z')", &["2"]);
+    check(
+        "SELECT a FROM t WHERE CASE WHEN a = 1 THEN b = 'X' ELSE a < 3 END",
+        &["1", "2"],
+    );
+    check(
+        "SELECT a FROM t WHERE coalesce(b = 'y', a = 3)",
+        &["2", "3"],
+    );
+    check("SELECT a FROM t WHERE eq_any(a, arr(3, 1))", &["1", "3"]);
+    check("SELECT a FROM t WHERE b IS NOT 'x'", &["2", "3"]);
+    // A constant condition.
+    check("SELECT a FROM t WHERE 1 = 2", &[]);
+    check("SELECT a FROM t WHERE 'a' = 'A'", &["1", "2", "3"]);
+    check("SELECT a FROM t WHERE nullif(1, 1) = 1", &[]);
+    // JOIN ON, JOIN USING, and a join with its condition in WHERE.
+    check(
+        "SELECT t.a, u.c FROM t JOIN u ON t.a = u.a",
+        &["1|'one'", "3|'three'"],
+    );
+    check(
+        "SELECT t.a, u.c FROM t LEFT JOIN u ON t.a = u.a AND u.c = 'ONE'",
+        &["1|'one'", "2|NULL", "3|NULL"],
+    );
+    check(
+        "SELECT t.b, u.c FROM t JOIN u USING (a)",
+        &["'x'|'one'", "NULL|'three'"],
+    );
+    check(
+        "SELECT t.a, u.c FROM t, u WHERE t.a + 2 = u.a",
+        &["1|'three'"],
+    );
+}
+
+/// LIMIT and OFFSET read a count that the dialect's function computed.
+#[test]
+fn typer_runs_limit_and_offset() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_runs_limit_and_offset.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check("SELECT a FROM t LIMIT 2", &["1", "2"]);
+    check("SELECT a FROM t LIMIT 1 + 1 OFFSET 0 + 1", &["2", "3"]);
+    check("SELECT a FROM t LIMIT 0", &[]);
+    let mut statement = conn.prepare("SELECT a FROM t LIMIT ? OFFSET ?").unwrap();
+    let one = std::num::NonZero::new(1).unwrap();
+    statement
+        .bind_at(one, Value::Numeric(Numeric::Integer(1)))
+        .unwrap();
+    statement
+        .bind_at(one.saturating_add(1), Value::Numeric(Numeric::Integer(2)))
+        .unwrap();
+    assert_eq!(rows_as_text(&statement.run_collect_rows().unwrap()), ["3"]);
+}
+
+/// A scalar subquery and EXISTS, with and without a read of the outer query.
+#[test]
+fn typer_runs_subqueries() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_runs_subqueries.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, (SELECT c FROM u WHERE u.a = t.a) FROM t",
+        &["1|'one'", "2|NULL", "3|'three'"],
+    );
+    check(
+        "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)",
+        &["1", "3"],
+    );
+    check(
+        "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a)",
+        &["2"],
+    );
+    check(
+        "SELECT a, EXISTS (SELECT 1 FROM u WHERE u.c = 'ONE') FROM t WHERE a = 1",
+        &["1|1"],
+    );
+    check(
+        "SELECT a FROM t WHERE a + 2 = (SELECT a FROM u WHERE c = 'THREE')",
+        &["1"],
+    );
+    check(
+        "SELECT (SELECT a + 1 FROM u WHERE c = 'one') % 5, (SELECT a FROM u WHERE a = 7)",
+        &["25|NULL"],
+    );
+    // A subquery in FROM.
+    check(
+        "SELECT s.x % 1 FROM (SELECT a + 1 AS x FROM t WHERE a < 3) AS s",
+        &["21", "31"],
+    );
+}
+
+/// `series(n)` returns 1 to n. Core runs it as a scan in FROM, and runs a call in a select list
+/// as a join with that scan.
+#[test]
+fn typer_runs_a_set_returning_function() {
+    let (dialect, _db, conn) = typed_db("typer_runs_a_set_returning_function.db");
+    conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    conn.execute("INSERT INTO t VALUES (10), (20)").unwrap();
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(&conn, "SELECT * FROM series(3)"),
+        ["1", "2", "3"]
+    );
+    assert_eq!(
+        typed_rows(&conn, "SELECT s FROM series(2) AS s"),
+        ["1", "2"]
+    );
+    assert_eq!(dialect.calls("series"), 2);
+    // The scan is the inner loop, so the rows of one row of t come together.
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, series(2) FROM t"),
+        ["10|1", "10|2", "20|1", "20|2"]
+    );
+    assert_eq!(dialect.calls("series"), 4);
+    assert_eq!(typed_rows(&conn, "SELECT series(2)"), ["1", "2"]);
+}
+
+#[test]
+fn typer_refuses_a_set_returning_call_that_core_cannot_run() {
+    let (_dialect, _db, conn) = typed_db("typer_refuses_a_set_returning_call.db");
+    conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    assert_not_supported(
+        &conn,
+        "SELECT series(2), series(3)",
+        "more than one set-returning function in a select list is not supported",
+    );
+    for sql in [
+        "SELECT a FROM t WHERE series(2) = 1",
+        "SELECT nz(series(2))",
+    ] {
+        assert_not_supported(
+            &conn,
+            sql,
+            "a set-returning function is supported only in FROM and as a column of a select list",
+        );
+    }
+}
+
+/// INSERT, UPDATE and DELETE store and read each value through the dialect's functions.
+#[test]
+fn typer_runs_insert_update_and_delete() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_insert_update_and_delete.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    conn.execute("CREATE TABLE d (a INTEGER, b TEXT DEFAULT 8, c INTEGER DEFAULT (2 % 3))")
+        .unwrap();
+    // The dialect's cast converts the DEFAULT of a text column.
+    conn.execute("INSERT INTO d (a) VALUES (1)").unwrap();
+    conn.execute("INSERT INTO d VALUES (2, 7, 5 + 1), (3, 'k', NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO d DEFAULT VALUES").unwrap();
+    check(
+        "SELECT a, b, c FROM d",
+        &["1|'#8'|23", "2|'#7'|6", "3|'k'|NULL", "NULL|'#8'|23"],
+    );
+    // INSERT from a query: the dialect's cast converts an integer to text.
+    conn.execute("DELETE FROM d").unwrap();
+    conn.execute("INSERT INTO d (a, b) SELECT a % 2, a FROM t WHERE b = 'X' OR a = 3")
+        .unwrap();
+    conn.execute("INSERT INTO d (b, a) SELECT c, a FROM u")
+        .unwrap();
+    check(
+        "SELECT a, b, c FROM d",
+        &[
+            "12|'#1'|23",
+            "32|'#3'|23",
+            "1|'one'|23",
+            "3|'three'|23",
+            "NULL|'none'|23",
+        ],
+    );
+    // UPDATE with a dialect condition and dialect values.
+    dialect.reset_calls();
+    conn.execute("UPDATE d SET b = a, c = c % 1 WHERE b = 'ONE' OR a IS NULL")
+        .unwrap();
+    assert_eq!(dialect.calls("int_to_text"), 1);
+    check(
+        "SELECT a, b, c FROM d",
+        &[
+            "12|'#1'|23",
+            "32|'#3'|23",
+            "1|'#1'|231",
+            "3|'three'|23",
+            "NULL|NULL|231",
+        ],
+    );
+    conn.execute("UPDATE d SET a = a + 1").unwrap();
+    check("SELECT a FROM d", &["13", "33", "2", "4", "NULL"]);
+    // DELETE with a dialect condition.
+    conn.execute("DELETE FROM d WHERE b = 'THREE' OR a < 3")
+        .unwrap();
+    check("SELECT a FROM d", &["13", "33", "NULL"]);
+    // An error of the code ends the statement, and it changes no row.
+    assert!(matches!(
+        typed_error(&conn, "UPDATE d SET a = a + 2147483640"),
+        LimboError::Dialect(_)
+    ));
+    check("SELECT a FROM d", &["13", "33", "NULL"]);
+}
+
+/// ADD COLUMN writes the converted DEFAULT of a typed column into each existing row, also a
+/// DEFAULT that SQLite accepts only for an empty table.
+#[test]
+fn typer_converts_the_default_of_add_column_for_existing_rows() {
+    let (_dialect, _db, conn) = typed_table_db("typer_converts_the_default_of_add_column.db");
+    conn.execute("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 8")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN d INTEGER DEFAULT (2 % 3)")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (4)").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, c, d FROM t"),
+        ["1|'#8'|23", "2|'#8'|23", "3|'#8'|23", "4|'#8'|23"]
+    );
+    typed_error(&conn, "ALTER TABLE t ADD COLUMN e INTEGER NOT NULL");
+}
+
+/// RETURNING uses the dialect's functions, on the row that was written or deleted.
+#[test]
+fn typer_runs_returning() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_runs_returning.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "INSERT INTO t VALUES (4, 9), (5, 'z') RETURNING a % 1, b || '!'",
+        &["41|'#9!'", "51|'z!'"],
+    );
+    check(
+        "UPDATE t SET a = a + 10 WHERE b = 'Z' RETURNING a, length(b)",
+        &["15|1"],
+    );
+    check(
+        "DELETE FROM t WHERE a < 3 RETURNING a + 1, b = 'X'",
+        &["2|1", "3|0"],
+    );
+    check(
+        "INSERT INTO t SELECT a, c FROM u WHERE a = 1 RETURNING a, 'k'",
+        &["1|'k'"],
+    );
+    check("SELECT a FROM t", &["3", "4", "15", "1"]);
+}
+
+/// CHECK constraints and partial index conditions use the dialect's rules.
+#[test]
+fn typer_runs_check_constraints_and_partial_indexes() {
+    let (_dialect, _db, conn) = typed_db("typer_runs_check_constraints.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    conn.execute(
+        "CREATE TABLE c (a INTEGER CHECK (a < 10), b TEXT, CHECK (b = 'ok' OR a % 1 = 11))",
+    )
+    .unwrap();
+    // The dialect's equality ignores case, and a CHECK accepts a NULL condition.
+    conn.execute("INSERT INTO c VALUES (2, 'OK'), (1, 'no'), (NULL, NULL), (3, NULL)")
+        .unwrap();
+    for sql in [
+        "INSERT INTO c VALUES (10, 'ok')",
+        "INSERT INTO c VALUES (2, 'no')",
+        "UPDATE c SET a = a + 8 WHERE a = 2",
+        "UPDATE c SET b = 'bad' WHERE a = 2",
+    ] {
+        let error = typed_error(&conn, sql);
+        assert!(
+            error.to_string().contains("CHECK constraint failed"),
+            "{sql}: {error}"
+        );
+    }
+    check(
+        "SELECT a, b FROM c",
+        &["2|'OK'", "1|'no'", "NULL|NULL", "3|NULL"],
+    );
+    // A partial index keeps the rows for which its condition is true.
+    conn.execute("CREATE INDEX c_a ON c (a) WHERE b = 'ok'")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES (4, 'Ok'), (5, NULL)")
+        .unwrap();
+    conn.execute("UPDATE c SET b = 'ok' WHERE a = 1").unwrap();
+    conn.execute("DELETE FROM c WHERE a = 2").unwrap();
+    check(
+        "SELECT a, b FROM c",
+        &["1|'ok'", "NULL|NULL", "3|NULL", "4|'Ok'", "5|NULL"],
+    );
+    check("PRAGMA integrity_check", &["'ok'"]);
+}
+
+/// SQLite's affinity converts no value. With it, the first row would be `12|'1'|7|5.0`.
+#[test]
+fn typer_stores_each_value_in_the_stored_form_of_the_dialect() {
+    let (_dialect, _db, conn) = typed_table_db("typer_stores_each_value.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    conn.execute("CREATE TABLE s (x LABEL, y CHARFLAG, z INTLABEL, r FLOATY, p PAIR, q INTARRAY)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO s VALUES ('12', 't', '7', 5, pair(1, 2), arr(1, 2)), \
+         ('1e3', 'f', '0x10', 6, NULL, NULL)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO s (x, z, r) SELECT '34', b || '5', a FROM t WHERE a = 1")
+        .unwrap();
+    let rows = [
+        "'12'|1|'7'|5|x'0000000100000002'|x'01000000010100000002'",
+        "'1e3'|0|'0x10'|6|NULL|NULL",
+        "'34'|NULL|'x5'|1|NULL|NULL",
+    ];
+    check("SELECT x, y, z, r, p, q FROM s", &rows);
+    // Each code fails on a value that is not in its type's stored form.
+    check(
+        "SELECT length(x), is_true(y), z || '!', r + 1, pair_first(p), eq_any(2, q) FROM s",
+        &[
+            "2|1|'7!'|6|1|1",
+            "3|0|'0x10!'|7|NULL|NULL",
+            "2|0|'x5!'|2|NULL|NULL",
+        ],
+    );
+    conn.execute("UPDATE s SET x = '56', z = '78', y = 't', r = r + 1 WHERE r = 1")
+        .unwrap();
+    check(
+        "SELECT x, y, z, r FROM s WHERE x = '56'",
+        &["'56'|1|'78'|2"],
+    );
+    check(
+        "UPDATE s SET r = 9 WHERE z = '78' RETURNING x, y, z, r",
+        &["'56'|1|'78'|9"],
+    );
+}
+
+/// A NULL LIMIT or OFFSET means none. A scalar subquery keeps its constant LIMIT.
+#[test]
+fn typer_runs_null_and_subquery_limits() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_runs_null_and_subquery_limits.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check("SELECT a FROM t LIMIT nullif(1, 1)", &["1", "2", "3"]);
+    check("SELECT a FROM t LIMIT 2 OFFSET nullif(1, 1)", &["1", "2"]);
+    check("SELECT a FROM t LIMIT nullif(1, 1) OFFSET 2", &["3"]);
+    check(
+        "SELECT (SELECT c FROM u LIMIT 1), (SELECT c FROM u LIMIT 0)",
+        &["'one'|NULL"],
+    );
+    check(
+        "SELECT (SELECT c FROM u LIMIT 1 + 1), (SELECT c FROM u LIMIT nullif(1, 1) OFFSET 1)",
+        &["'one'|'three'"],
+    );
+    check(
+        "SELECT a FROM t LIMIT (SELECT 2) OFFSET (SELECT 1)",
+        &["2", "3"],
+    );
+}
+
+/// The dialect tests each LIMIT and OFFSET, OFFSET first, wherever the query is.
+#[test]
+fn typer_tests_the_count_of_limit_and_offset() {
+    let (dialect, _db, conn) = typed_tables_db("typer_tests_the_count_of_limit.db");
+    // Each parameter is -1: the test dialect has no negative constant.
+    let fails = |sql: &str, clause: &str| {
+        let mut statement = conn.prepare(sql).unwrap();
+        for index in 1..=statement.parameters_count() {
+            statement
+                .bind_at(
+                    std::num::NonZero::new(index).unwrap(),
+                    Value::Numeric(Numeric::Integer(-1)),
+                )
+                .unwrap();
+        }
+        match statement.run_collect_rows() {
+            Err(LimboError::Dialect(error)) => {
+                assert_eq!(error.message, format!("negative {clause}"), "{sql}")
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for (sql, clause) in [
+        ("SELECT 1 LIMIT ?", "LIMIT"),
+        ("SELECT 1 LIMIT 1 OFFSET ?", "OFFSET"),
+        ("SELECT a FROM t LIMIT ? OFFSET ?", "OFFSET"),
+        ("SELECT a FROM t LIMIT (SELECT 0 + ?)", "LIMIT"),
+        ("SELECT (SELECT a FROM t LIMIT ?)", "LIMIT"),
+        ("SELECT 1 WHERE EXISTS (SELECT a FROM t LIMIT ?)", "LIMIT"),
+        (
+            "SELECT 1 WHERE EXISTS (SELECT a FROM t LIMIT 1 OFFSET ?)",
+            "OFFSET",
+        ),
+        ("SELECT 1 WHERE 1 IN (SELECT a FROM t LIMIT ?)", "LIMIT"),
+        ("SELECT * FROM (SELECT a FROM t LIMIT ?) AS s", "LIMIT"),
+        ("SELECT count(*) FROM t LIMIT ?", "LIMIT"),
+    ] {
+        fails(sql, clause);
+    }
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a FROM t LIMIT 2 OFFSET 1"),
+        ["2", "3"]
+    );
+    assert_eq!((dialect.calls("LIMIT"), dialect.calls("OFFSET")), (1, 1));
+}
+
+/// `x IN (subquery)` uses the typer's `=`. When no index search can run that operator in both
+/// directions, as for INTEGER against BIGINT, the probe calls it on each stored value. Two types
+/// with no `=` get the dialect's error.
+#[test]
+fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_in_subquery.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check("SELECT a FROM t WHERE a IN (SELECT a FROM u)", &["1", "3"]);
+    check(
+        "SELECT a FROM t WHERE a + 2 IN (SELECT a % 0 + 1 FROM u)",
+        &[],
+    );
+    check(
+        "SELECT a, a + 2 IN (SELECT a FROM u WHERE a = 3) FROM t",
+        &["1|1", "2|0", "3|0"],
+    );
+    check("SELECT a FROM t WHERE a NOT IN (SELECT a FROM u)", &[]);
+    dialect.reset_calls();
+    check(
+        "SELECT a FROM t WHERE b IN (SELECT 'X' UNION ALL SELECT c FROM u)",
+        &["1"],
+    );
+    assert!(dialect.calls("text_cmp.keys") > 0);
+    check(
+        "SELECT a, b NOT IN (SELECT 'y' UNION ALL SELECT c FROM u) FROM t",
+        &["1|1", "2|0", "3|NULL"],
+    );
+    // SQLite's order is stated only for a BIGINT key and an INTEGER value, but the optimizer
+    // could search an index on `a` with each stored BIGINT.
+    conn.execute("CREATE TABLE big (b BIGINT)").unwrap();
+    conn.execute("INSERT INTO big VALUES (2), (NULL)").unwrap();
+    check("SELECT a FROM t WHERE a IN (SELECT b FROM big)", &["2"]);
+    check(
+        "SELECT a, a NOT IN (SELECT b FROM big) FROM t",
+        &["1|NULL", "2|0", "3|NULL"],
+    );
+    match conn
+        .prepare("SELECT a FROM t WHERE CAST(b AS VARCHAR) IN (SELECT a FROM u)")
+        .err()
+    {
+        Some(LimboError::ParseError(message)) => {
+            assert_eq!(message, "operator does not exist: varchar = integer")
+        }
+        other => panic!("the error is {other:?}"),
+    }
+}
+
+/// A VALUES column in IN has the type that the typer gave it.
+#[test]
+fn typer_runs_in_of_values() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_runs_in_of_values.db");
+    assert_eq!(
+        typed_rows(&conn, "SELECT 1 IN (VALUES (1)), 2 IN (VALUES (1), (3))"),
+        ["1|0"]
+    );
+}
+
+/// The test dialect has no generate_series, so the call fails, and SQLite's
+/// generate_series module does not run.
+#[test]
+fn typer_chooses_a_function_in_from() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_chooses_a_function_in_from.db");
+    match conn.prepare("SELECT * FROM generate_series(1, 3)").err() {
+        Some(LimboError::ParseError(message)) => assert_eq!(
+            message,
+            "function generate_series(integer, integer) does not exist"
+        ),
+        other => panic!("the error is {other:?}"),
+    }
+}
+
+/// A module with the columns of `schema` and the rows of [TestCatalogTable].
 #[derive(Debug)]
-struct Loud;
+struct DeclaredColumns(&'static str);
 
-impl Type for Loud {
-    fn name(&self) -> &str {
-        "loud"
+impl VirtualTableModule for DeclaredColumns {
+    type Table = TestCatalogTable;
+
+    fn schema(&self, _args: &[Value]) -> Result<String> {
+        Ok(self.0.to_string())
     }
 
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("text")]
+    fn create(&self, _args: &[Value]) -> Result<Self::Table> {
+        Ok(TestCatalogTable)
+    }
+}
+
+/// A typed database with the module `declared`, whose columns `schema` declares.
+fn typed_db_with_module(schema: &'static str) -> Arc<Connection> {
+    let options = OpenOptions::new(Arc::new(typing::TypingDialect::default())).native_module(
+        "declared",
+        turso_ext::VTabKind::VirtualTable,
+        DeclaredColumns(schema),
+    );
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+}
+
+/// The error names the table and the column. The table does not get an untyped column.
+#[test]
+fn typer_refuses_a_virtual_table_column_with_a_type_it_does_not_have() {
+    let conn = typed_db_with_module("CREATE TABLE x (value INTEGER, other REAL)");
+    match conn.execute("CREATE VIRTUAL TABLE v USING declared") {
+        Err(LimboError::NotSupported(message)) => assert!(
+            message.contains("column \"other\" of virtual table \"v\""),
+            "{message}"
+        ),
+        other => panic!("the error is {other:?}"),
+    }
+}
+
+/// HIDDEN marks the column, and the typer types the rest of the declared type.
+#[test]
+fn typer_types_a_hidden_column_of_a_virtual_table() {
+    let conn = typed_db_with_module("CREATE TABLE x (value INTEGER, arg INTEGER HIDDEN)");
+    conn.execute("CREATE VIRTUAL TABLE v USING declared")
+        .unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT value, arg FROM v"), ["42|NULL"]);
+}
+
+/// A statement and a column definition get the connection's search order.
+#[test]
+fn typer_gets_the_search_order_of_the_statement() {
+    let (dialect, _db, conn) = typed_tables_db("typer_gets_the_search_order.db");
+    let main = vec![turso_core::NamespaceRef::root_of(turso_core::MAIN_DB_ID)];
+    typed_rows(&conn, "SELECT a FROM t");
+    assert_eq!(dialect.search_order(), main);
+    // A search path with no namespace that exists finds no name.
+    conn.set_search_path(Some(vec!["nosuch".to_string()]));
+    typed_rows(&conn, "SELECT 1");
+    assert_eq!(dialect.search_order(), Vec::new());
+    conn.set_search_path(None);
+    conn.execute("CREATE TABLE k (a INTEGER)").unwrap();
+    assert_eq!(dialect.search_order(), main);
+    conn.set_search_path(Some(vec!["nosuch".to_string()]));
+    let _ = conn.execute("CREATE TABLE n (a INTEGER)");
+    assert_eq!(dialect.search_order(), Vec::new());
+}
+
+/// The engine starts a state for each group, gives it each row that FILTER and DISTINCT
+/// keep, and asks for the value once.
+#[test]
+fn typer_runs_aggregates() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_aggregates.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT count(*), count(b), sum(a), list(b) FROM t",
+        &["3|2|6|'x,Y'"],
+    );
+    for (name, calls) in [
+        ("count_star.start", 1),
+        ("count_star.step", 3),
+        ("count_star.finish", 1),
+        // The code gets a NULL argument too, and decides what to do with it.
+        ("count.step", 3),
+        ("list.step", 3),
+        ("sum.finish", 1),
+    ] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    // A group with no row has the value of a new state.
+    dialect.reset_calls();
+    check(
+        "SELECT count(*), sum(a), list(b) FROM t WHERE a = 9",
+        &["0|NULL|NULL"],
+    );
+    assert_eq!(
+        (dialect.calls("sum.start"), dialect.calls("sum.step")),
+        (1, 0)
+    );
+    // An aggregate's value is an operand of the dialect's code.
+    check("SELECT sum(a) % 1, length(list(b)) + 1 FROM t", &["61|4"]);
+    check(
+        "SELECT sum(a) FILTER (WHERE b = 'X'), count(*) FILTER (WHERE a < 3), \
+         sum(a) FILTER (WHERE a = 9) FROM t",
+        &["1|2|NULL"],
+    );
+    check("SELECT a FROM t WHERE a = (SELECT count(*) FROM u)", &["3"]);
+    check(
+        "SELECT a, (SELECT sum(u.a) FROM u WHERE u.a < t.a + 1) FROM t",
+        &["1|1", "2|1", "3|4"],
+    );
+    // Groups. SQLite's order of stored integers is the dialect's order.
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    check(
+        "SELECT a, count(*), list(b), sum(a + 1) FROM t GROUP BY a",
+        &["1|2|'x,z'|4", "2|2|'Y'|6", "3|1|NULL|4"],
+    );
+    assert_eq!(
+        (
+            dialect.calls("list.start"),
+            dialect.calls("list.step"),
+            dialect.calls("list.finish")
+        ),
+        (3, 5, 3)
+    );
+    check(
+        "SELECT a, sum(a) FROM t GROUP BY a HAVING count(b) = 1 AND sum(a) < 5",
+        &["2|4"],
+    );
+    // DISTINCT in a call, on a type whose equality is SQLite's.
+    check(
+        "SELECT count(DISTINCT a), sum(DISTINCT a), count(a) FROM t",
+        &["3|6|5"],
+    );
+}
+
+#[test]
+fn typer_refuses_aggregate_calls_that_the_engine_cannot_run() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_refuses_aggregate_calls.db");
+    assert_not_supported(
+        &conn,
+        "SELECT nocode_agg(a) FROM t",
+        "no implementation for aggregate 9131",
+    );
+    let error = typed_error(&conn, "SELECT a FROM t WHERE sum(a) = 1");
+    assert!(error.to_string().contains("misuse of aggregate"), "{error}");
+    let error = typed_error(&conn, "CREATE TABLE c (a INTEGER CHECK (sum(a) > 0))");
+    assert!(
+        matches!(error, LimboError::MisusedAggregate(_)),
+        "{error:?}"
+    );
+}
+
+/// The table `k(a INTEGER, n ABSINT, b TEXT)`. SQLite cannot order `n` (by absolute value)
+/// or `b` (reversed, case ignored) as the dialect does.
+fn typed_keys_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
+    let (dialect, db, conn) = typed_db(path);
+    conn.execute("CREATE TABLE k (a INTEGER, n ABSINT, b TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO k VALUES (1, '-3', 'b'), (2, 2, 'C'), (3, 3, 'B'), (4, NULL, 'a'), \
+         (5, '-1', NULL), (6, '-2', 'c')",
+    )
+    .unwrap();
+    dialect.reset_calls();
+    (dialect, db, conn)
+}
+
+/// SQLite decides only where NULLs go.
+#[test]
+fn typer_sorts_with_the_comparison_of_the_dialect() {
+    let (dialect, _db, conn) = typed_keys_db("typer_sorts_with_the_comparison.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // Rows with equal keys keep the order of the scan.
+    check(
+        "SELECT a FROM k ORDER BY n",
+        &["4", "5", "2", "6", "1", "3"],
+    );
+    assert!(dialect.calls("abs_cmp.keys") > 0);
+    check(
+        "SELECT a FROM k ORDER BY n DESC",
+        &["1", "3", "2", "6", "5", "4"],
+    );
+    check(
+        "SELECT a FROM k ORDER BY b",
+        &["5", "2", "6", "1", "3", "4"],
+    );
+    check(
+        "SELECT a FROM k ORDER BY b NULLS LAST",
+        &["2", "6", "1", "3", "4", "5"],
+    );
+    check(
+        "SELECT a FROM k ORDER BY b DESC NULLS FIRST",
+        &["5", "4", "1", "3", "2", "6"],
+    );
+    check(
+        "SELECT a FROM k ORDER BY b, n",
+        &["5", "2", "6", "1", "3", "4"],
+    );
+    check(
+        "SELECT a FROM k ORDER BY n, b, a DESC",
+        &["4", "5", "6", "2", "3", "1"],
+    );
+    // SQLite's order for an integer key together with a dialect key.
+    check(
+        "SELECT a FROM k ORDER BY n DESC, a DESC",
+        &["3", "1", "6", "2", "5", "4"],
+    );
+    // A LIMIT sorts in an index of the first rows, and not in a sorter.
+    check("SELECT a FROM k ORDER BY n LIMIT 3", &["4", "5", "2"]);
+    check(
+        "SELECT a FROM k ORDER BY n DESC LIMIT 2 OFFSET 1",
+        &["3", "2"],
+    );
+    check("SELECT a FROM k ORDER BY b LIMIT 4", &["5", "2", "6", "1"]);
+    // An expression, the number of a result column, and an alias.
+    check(
+        "SELECT a FROM k ORDER BY b || 'z'",
+        &["5", "2", "6", "1", "3", "4"],
+    );
+    check(
+        "SELECT a, b AS x FROM k WHERE a < 4 ORDER BY 2",
+        &["2|'C'", "1|'b'", "3|'B'"],
+    );
+    check(
+        "SELECT a, b AS x FROM k WHERE a < 4 ORDER BY x DESC",
+        &["1|'b'", "3|'B'", "2|'C'"],
+    );
+    // The key's collation reaches the comparison: with `exact`, case counts.
+    check(
+        "SELECT b FROM k ORDER BY b COLLATE exact NULLS LAST",
+        &["'c'", "'b'", "'a'", "'C'", "'B'", "NULL"],
+    );
+    // A key of a subquery.
+    check(
+        "SELECT a FROM (SELECT a, b FROM k ORDER BY b LIMIT 3) AS s",
+        &["5", "2", "6"],
+    );
+    check(
+        "SELECT a, (SELECT b FROM k AS i WHERE i.a < k.a ORDER BY b LIMIT 1) FROM k",
+        &["1|NULL", "2|'b'", "3|'C'", "4|'C'", "5|'C'", "6|NULL"],
+    );
+}
+
+/// A group has the values of its first row in scan order.
+#[test]
+fn typer_groups_and_deduplicates_with_the_comparison_of_the_dialect() {
+    let (dialect, _db, conn) = typed_keys_db("typer_groups_and_deduplicates.db");
+    let check = |sql: &str, rows: &[&str]| {
+        dialect.reset_calls();
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+        let calls = dialect.calls("abs_cmp.keys") + dialect.calls("text_cmp.keys");
+        assert!(calls > 0, "{sql} does not call the dialect's comparison");
+    };
+    check(
+        "SELECT n, count(*), sum(a) FROM k GROUP BY n",
+        &["NULL|1|4", "-1|1|5", "2|2|8", "-3|2|4"],
+    );
+    check(
+        "SELECT b, count(*) FROM k GROUP BY b",
+        &["NULL|1", "'C'|2", "'b'|2", "'a'|1"],
+    );
+    check(
+        "SELECT count(*) FROM k GROUP BY b || 'z' HAVING count(*) < 2",
+        &["1", "1"],
+    );
+    check(
+        "SELECT n, b, count(*) FROM k WHERE a < 4 GROUP BY n, b",
+        &["2|'C'|1", "-3|'b'|2"],
+    );
+    check(
+        "SELECT n, count(*) FROM k GROUP BY n ORDER BY n DESC",
+        &["-3|2", "2|2", "-1|1", "NULL|1"],
+    );
+    check(
+        "SELECT b, sum(a) FROM k GROUP BY b ORDER BY sum(a) DESC, b",
+        &["'C'|8", "NULL|5", "'b'|4", "'a'|4"],
+    );
+    check(
+        "SELECT a FROM k GROUP BY a ORDER BY list(b) LIMIT 2",
+        &["5", "2"],
+    );
+    check("SELECT DISTINCT n FROM k", &["-3", "2", "NULL", "-1"]);
+    check("SELECT DISTINCT b FROM k", &["'b'", "'C'", "'a'", "NULL"]);
+    check(
+        "SELECT DISTINCT b || 'z' FROM k WHERE a < 4",
+        &["'bz'", "'Cz'"],
+    );
+    check(
+        "SELECT DISTINCT n, b FROM k WHERE a < 4",
+        &["-3|'b'", "2|'C'"],
+    );
+    check(
+        "SELECT DISTINCT b FROM k ORDER BY b LIMIT 2",
+        &["NULL", "'C'"],
+    );
+    // With the collation of the key, the case of a letter counts.
+    check(
+        "SELECT DISTINCT b COLLATE exact FROM k WHERE a < 4",
+        &["'b'", "'C'", "'B'"],
+    );
+    // A DISTINCT aggregate gets its values in the type's order, and the first of equal values.
+    check(
+        "SELECT count(DISTINCT n), count(DISTINCT b), list(DISTINCT b) FROM k",
+        &["3|3|'C,b,a'"],
+    );
+    // Two NULL keys are one key.
+    conn.execute("INSERT INTO k VALUES (8, NULL, NULL)")
+        .unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT DISTINCT n FROM k WHERE 3 < a"),
+        ["NULL", "-1", "-2"]
+    );
+    assert_eq!(
+        typed_rows(&conn, "SELECT b, count(*) FROM k WHERE 3 < a GROUP BY b"),
+        ["NULL|2", "'c'|1", "'a'|1"]
+    );
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT count(DISTINCT n), list(DISTINCT b) FROM k WHERE 3 < a"
+        ),
+        ["2|'c,a'"]
+    );
+    conn.execute("DELETE FROM k WHERE a = 8").unwrap();
+    // Keys in one group are not duplicates of keys in another group.
+    conn.execute("CREATE TABLE g (id INTEGER, n ABSINT)")
+        .unwrap();
+    conn.execute("INSERT INTO g VALUES (1, 5), (2, '-5'), (1, '-5'), (2, 6)")
+        .unwrap();
+    check(
+        "SELECT id, count(DISTINCT n) FROM g GROUP BY id",
+        &["1|1", "2|2"],
+    );
+    // A subquery that runs for each row starts with no key.
+    check(
+        "SELECT a, (SELECT count(*) FROM (SELECT DISTINCT b FROM k AS i WHERE i.a < k.a) AS s) FROM k WHERE a < 4",
+        &["1|0", "2|1", "3|2"],
+    );
+}
+
+/// UNION ALL compares no rows, so a column can have a type with no equality.
+#[test]
+fn typer_runs_union_all() {
+    let (dialect, _db, conn) = typed_keys_db("typer_runs_union_all.db");
+    let check = |sql: &str, rows: &[&str]| {
+        dialect.reset_calls();
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    };
+    check(
+        "SELECT a FROM k WHERE a < 3 UNION ALL SELECT a FROM k WHERE a < 2",
+        &["1", "2", "1"],
+    );
+    check(
+        "SELECT b FROM k WHERE a < 3 UNION ALL SELECT 'x' UNION ALL SELECT NULL",
+        &["'b'", "'C'", "'x'", "NULL"],
+    );
+    // The typer converts the untyped constant and the integer arm to the other arm's type.
+    check(
+        "SELECT n FROM k WHERE a = 1 UNION ALL SELECT '-7' UNION ALL SELECT a FROM k WHERE a = 2",
+        &["-3", "-7", "2"],
+    );
+    check("SELECT 1 UNION ALL VALUES (2), (3)", &["1", "2", "3"]);
+    // A type with no equality and no order.
+    check(
+        "SELECT pair_first(p) FROM (SELECT pair(a, a) AS p FROM k WHERE a < 3 UNION ALL SELECT pair(7, 8)) AS s",
+        &["1", "2", "7"],
+    );
+    assert_eq!(dialect.calls("abs_cmp.keys"), 0);
+    assert_eq!(dialect.calls("text_cmp.keys"), 0);
+    // LIMIT and OFFSET count the rows of all arms.
+    check(
+        "SELECT a FROM k WHERE a < 3 UNION ALL SELECT a FROM k WHERE 4 < a LIMIT 2 OFFSET 1",
+        &["2", "5"],
+    );
+    // ORDER BY: ABSINT by absolute value, TEXT reversed and case ignored. Equal keys keep the
+    // order of the arms.
+    check(
+        "SELECT n, a FROM k WHERE a < 3 UNION ALL SELECT n, a FROM k WHERE 4 < a ORDER BY n",
+        &["-1|5", "2|2", "-2|6", "-3|1"],
+    );
+    assert!(dialect.calls("abs_cmp.keys") > 0);
+    check(
+        "SELECT b FROM k WHERE a < 3 UNION ALL SELECT b FROM k WHERE 4 < a ORDER BY b DESC NULLS LAST",
+        &["'b'", "'C'", "'c'", "NULL"],
+    );
+    assert!(dialect.calls("text_cmp.keys") > 0);
+    check(
+        "SELECT n, a FROM k WHERE a < 3 UNION ALL SELECT n, a FROM k WHERE 4 < a ORDER BY 1 DESC, 2 DESC LIMIT 3",
+        &["-3|1", "-2|6", "2|2"],
+    );
+    // A sort key of a type with no order gets the dialect's error.
+    let error = typed_error(
+        &conn,
+        "SELECT pair(a, a) FROM k UNION ALL SELECT pair(1, 2) ORDER BY 1",
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("could not identify an ordering operator for type pair"),
+        "{error}"
+    );
+}
+
+/// `3` and `-3` are one ABSINT value, `b` and `B` are one text, and two NULLs are one value.
+/// Both journal modes are tested, because the rows go in temporary indexes.
+#[test]
+fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect() {
+    for mvcc in [false, true] {
+        let (dialect, _db, conn) = typed_db(&format!("typer_removes_duplicates_{mvcc}.db"));
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        conn.execute("CREATE TABLE k (a INTEGER, n ABSINT, b TEXT)")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO k VALUES (1, '-3', 'b'), (2, 2, 'C'), (3, 3, 'B'), (4, NULL, 'a'), \
+             (5, '-1', NULL), (6, '-2', 'c')",
+        )
+        .unwrap();
+        let check = |sql: &str, rows: &[&str]| {
+            dialect.reset_calls();
+            assert_eq!(typed_rows(&conn, sql), rows, "mvcc {mvcc}: {sql}");
+            let calls = dialect.calls("abs_cmp.keys") + dialect.calls("text_cmp.keys");
+            assert!(calls > 0, "{sql} does not call the dialect's comparison");
+        };
+        // Rows come out in the dialect's order, and the first of equal rows is kept.
+        check(
+            "SELECT n FROM k WHERE a < 4 UNION SELECT n FROM k WHERE 3 < a",
+            &["NULL", "-1", "2", "-3"],
+        );
+        check(
+            "SELECT b FROM k WHERE a < 3 UNION SELECT b FROM k WHERE 2 < a",
+            &["NULL", "'C'", "'b'", "'a'"],
+        );
+        check(
+            "SELECT n, b FROM k WHERE a < 4 UNION SELECT n, b FROM k",
+            &["NULL|'a'", "-1|NULL", "2|'C'", "-3|'b'"],
+        );
+        check(
+            "SELECT n FROM k WHERE a < 3 INTERSECT SELECT n FROM k WHERE 2 < a",
+            &["2", "-3"],
+        );
+        check(
+            "SELECT n FROM k EXCEPT SELECT n FROM k WHERE a = 3 OR a = 5",
+            &["NULL", "2"],
+        );
+        check(
+            "SELECT b FROM k EXCEPT SELECT 'A' EXCEPT SELECT NULL",
+            &["'C'", "'b'"],
+        );
+        // Each operator works on the rows of the operators before it.
+        check(
+            "SELECT n FROM k WHERE a < 3 UNION ALL SELECT n FROM k WHERE a = 3 UNION SELECT '1'",
+            &["1", "2", "-3"],
+        );
+        check(
+            "SELECT n FROM k WHERE a < 3 UNION SELECT n FROM k WHERE a = 6 UNION ALL SELECT n FROM k WHERE a = 3",
+            &["2", "-3", "3"],
+        );
+        check(
+            "SELECT n FROM k INTERSECT SELECT n FROM k WHERE a < 4 EXCEPT SELECT '2'",
+            &["-3"],
+        );
+        // ORDER BY, LIMIT and OFFSET work on the rows that are left.
+        check(
+            "SELECT n FROM k UNION SELECT n FROM k ORDER BY n DESC LIMIT 2 OFFSET 1",
+            &["2", "-1"],
+        );
+        check(
+            "SELECT b FROM k UNION SELECT b FROM k ORDER BY 1 NULLS LAST",
+            &["'C'", "'b'", "'a'", "NULL"],
+        );
+        check(
+            "SELECT n FROM k UNION SELECT n FROM k LIMIT 2 OFFSET 1",
+            &["-1", "2"],
+        );
+        // A set operation in a subquery and in a CTE.
+        check(
+            "SELECT count(*) FROM (SELECT n FROM k UNION SELECT n FROM k) AS s",
+            &["4"],
+        );
+        check(
+            "WITH c AS (SELECT b FROM k INTERSECT SELECT b FROM k WHERE a < 4) SELECT count(*) FROM c",
+            &["2"],
+        );
+        check(
+            "SELECT a FROM k WHERE EXISTS (SELECT n FROM k AS i WHERE i.a = k.a EXCEPT SELECT '3') ORDER BY a",
+            &["2", "4", "5", "6"],
+        );
+        // SQLite's integer order needs no call.
+        dialect.reset_calls();
+        assert_eq!(
+            typed_rows(
+                &conn,
+                "SELECT a FROM k WHERE a < 3 UNION SELECT a FROM k WHERE a < 4"
+            ),
+            ["1", "2", "3"],
+            "mvcc {mvcc}"
+        );
+        assert_eq!(dialect.calls("int_cmp.keys"), 0);
+        // The typer converts the integer arm to ABSINT, so its `-3` is a duplicate of `3`.
+        conn.execute("CREATE TABLE m (i INTEGER)").unwrap();
+        conn.execute("INSERT INTO m VALUES ('-3'), ('-1'), (7)")
+            .unwrap();
+        check(
+            "SELECT n FROM k WHERE a = 3 UNION SELECT i FROM m",
+            &["-1", "3", "7"],
+        );
+        // The first operator removes integer duplicates, but the second makes the column ABSINT,
+        // and the engine would then remove duplicates as ABSINT values.
+        assert_not_supported(
+            &conn,
+            "SELECT i FROM m UNION SELECT i FROM m UNION ALL SELECT n FROM k",
+            "a set operation that removes duplicates before a later set operation changes the type",
+        );
+        assert_eq!(
+            typed_rows(
+                &conn,
+                "SELECT a FROM k WHERE a < 3 UNION ALL SELECT a FROM k WHERE a < 2 UNION SELECT n FROM k WHERE a = 6"
+            ),
+            ["1", "2"],
+            "mvcc {mvcc}"
+        );
+        // A type with no equality gets the dialect's error.
+        let error = typed_error(&conn, "SELECT pair(a, a) FROM k UNION SELECT pair(1, 2)");
+        assert!(
+            error
+                .to_string()
+                .contains("could not identify an equality operator for type pair"),
+            "{error}"
+        );
+    }
+}
+
+/// UNION ALL compares no rows. UNION finds rows that it gave before with the type's
+/// comparison, so `b` and `B` are one text. Both journal modes are tested.
+#[test]
+fn typer_runs_recursive_ctes() {
+    for mvcc in [false, true] {
+        let (dialect, _db, conn) = typed_db(&format!("typer_runs_recursive_ctes_{mvcc}.db"));
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        conn.execute("CREATE TABLE e (a INTEGER, b TEXT, c TEXT, n ABSINT)")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO e VALUES (1, 'a', 'B', 1), (2, 'b', 'c', '-1'), (3, 'C', 'a', 2), (4, 'c', 'D', NULL)",
+        )
+        .unwrap();
+        let check = |sql: &str, rows: &[&str]| {
+            dialect.reset_calls();
+            assert_eq!(typed_rows(&conn, sql), rows, "mvcc {mvcc}: {sql}");
+        };
+        check(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r",
+            &["1", "2", "3", "4"],
+        );
+        // The first query is a VALUES list, and a set operation.
+        check(
+            "WITH RECURSIVE r(n) AS (VALUES (1), (10) UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+            &["1", "10", "2", "3"],
+        );
+        check(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+            &["1", "2", "3"],
+        );
+        // A constant with no type is a text for the recursive query.
+        check(
+            "WITH RECURSIVE r(s) AS (SELECT 'x' UNION ALL SELECT s || 'y' FROM r WHERE length(s) < 3) SELECT s FROM r",
+            &["'x'", "'xy'", "'xyy'"],
+        );
+        assert_eq!(dialect.calls("text_cmp.keys"), 0);
+        // The edges a -> B, b -> c, C -> a and c -> D make a cycle when the
+        // case of a letter does not count. UNION ends it: `B` is the row `b`.
+        check(
+            "WITH RECURSIVE r(x) AS (SELECT 'b' UNION SELECT e.c FROM e, r WHERE e.b = r.x) SELECT x FROM r",
+            &["'b'", "'c'", "'a'", "'D'"],
+        );
+        assert!(dialect.calls("text_cmp.keys") > 0);
+        // Two NULLs are one row.
+        check(
+            "WITH RECURSIVE r(x) AS (SELECT b FROM e WHERE a = 5 UNION SELECT NULL FROM e, r) SELECT x FROM r",
+            &[],
+        );
+        check(
+            "WITH RECURSIVE r(x, i) AS (SELECT NULL, 1 UNION SELECT NULL, 1 FROM e, r) SELECT x, i FROM r",
+            &["NULL|1"],
+        );
+        // LIMIT of the query that reads the CTE ends the recursion.
+        check(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 3",
+            &["1", "2", "3"],
+        );
+        // A recursive CTE in a subquery and in a join.
+        check(
+            "SELECT a FROM e WHERE a IN (WITH RECURSIVE r(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r) ORDER BY a",
+            &["2", "3"],
+        );
+        // A recursive UNION needs a hash function, and ABSINT has none.
+        let error = typed_error(
+            &conn,
+            "WITH RECURSIVE r(n) AS (SELECT n FROM e UNION SELECT r.n FROM r) SELECT n FROM r",
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("could not implement recursive UNION"),
+            "{error}"
+        );
+        check(
+            "WITH RECURSIVE r(n, i) AS (SELECT n, 1 FROM e WHERE a = 2 UNION ALL SELECT n, i + 1 FROM r WHERE i < 2) SELECT n, i FROM r",
+            &["-1|1", "-1|2"],
+        );
+        check(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + (SELECT count(*) FROM e WHERE a < 2) FROM r WHERE n < 3) SELECT n FROM r",
+            &["1", "2", "3"],
+        );
+        assert_not_supported(
+            &conn,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY 1) SELECT n FROM r",
+            "ORDER BY in a recursive query is not implemented",
+        );
+    }
+}
+
+/// Without RECURSIVE, a WITH query sees only earlier queries. Its own name and later
+/// names mean tables, or queries of an outer WITH.
+#[test]
+fn plain_with_query_sees_only_the_queries_before_it() {
+    let (_dialect, _db, conn) = typed_db("plain_with_query_sees_only_the_queries_before_it.db");
+    conn.execute("CREATE TABLE x (n INTEGER)").unwrap();
+    conn.execute("INSERT INTO x VALUES (10), (20)").unwrap();
+    conn.execute("CREATE TABLE b (v INTEGER)").unwrap();
+    conn.execute("INSERT INTO b VALUES (7)").unwrap();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The query reads the table with its own name.
+    check(
+        "WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x",
+        &["11", "21"],
+    );
+    // `a` reads the table `b`. The outer SELECT reads the query `b`.
+    check(
+        "WITH a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT a.v, b.v FROM a, b",
+        &["7|1"],
+    );
+    // No table has the name.
+    for sql in [
+        "WITH y(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM y WHERE n < 3) SELECT n FROM y",
+        "WITH a AS (SELECT v FROM c), c AS (SELECT 1 AS v) SELECT v FROM a",
+    ] {
+        let error = conn.prepare(sql).err().map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("no such table")),
+            "{sql}: {error:?}"
+        );
+    }
+    // With RECURSIVE each query sees all queries.
+    check(
+        "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT n FROM x",
+        &["1", "2", "3"],
+    );
+    check(
+        "WITH RECURSIVE a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT v FROM a",
+        &["1"],
+    );
+    // A later name is an outer WITH query before it is a table.
+    check(
+        "WITH b AS (SELECT 5 AS v) SELECT av, bv FROM (WITH a AS (SELECT v FROM b), b AS (SELECT 6 AS v) SELECT a.v AS av, b.v AS bv FROM a, b) s",
+        &["5|6"],
+    );
+    // The inner `x` reads the outer `x`.
+    check(
+        "WITH x AS (SELECT 1 AS n) SELECT n FROM (WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x) s",
+        &["2"],
+    );
+}
+
+/// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
+/// has no rowid column, because a rowid has no type.
+#[test]
+fn typer_completes_the_result_list_of_a_parenthesized_join() {
+    let (_dialect, _db, conn) =
+        typed_db("typer_completes_the_result_list_of_a_parenthesized_join.db");
+    for sql in [
+        "CREATE TABLE a (x INTEGER)",
+        "CREATE TABLE b (y INTEGER, s TEXT)",
+        "CREATE TABLE c (z INTEGER, x INTEGER)",
+        "INSERT INTO a VALUES (1), (5)",
+        "INSERT INTO b VALUES (2, 'two'), (4, 'four')",
+        "INSERT INTO c VALUES (3, 1)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT * FROM a JOIN (b JOIN c ON b.y < c.z) ON a.x < b.y",
+        &["1|2|'two'|3|1"],
+    );
+    check(
+        "SELECT a.x, b.s, c.z FROM a LEFT JOIN (b JOIN c ON b.y < c.z) ON a.x < b.y",
+        &["1|'two'|3", "5|NULL|NULL"],
+    );
+    // The column that USING merges is one column of the join.
+    check(
+        "SELECT * FROM b JOIN (a JOIN c USING (x)) ON b.y < c.z",
+        &["2|'two'|1|3"],
+    );
+    // The row id of a table in the join is not a column of the join.
+    let error = typed_error(
+        &conn,
+        "SELECT b.rowid FROM a JOIN (b JOIN c ON b.y < c.z) ON true",
+    );
+    assert!(error.to_string().contains("no such column"), "{error}");
+    // FIXME(pg-typer-hooks): a FULL JOIN USING column needs a typed COALESCE, so `*` refuses it.
+    for sql in [
+        "SELECT * FROM a FULL JOIN c USING (x)",
+        "SELECT b.y FROM b JOIN (a FULL JOIN c USING (x)) ON true",
+    ] {
+        let error = typed_error(&conn, sql);
+        assert!(
+            matches!(error, LimboError::NotSupported(_)),
+            "{sql}: {error}"
+        );
+    }
+}
+
+/// A GROUP BY or ORDER BY alias of a column with a subquery copies the value, and the
+/// copy's subquery gets a new id. The typer must read the copy's column types by that id.
+#[test]
+fn typer_types_a_copy_of_an_alias_with_a_subquery() {
+    let (_dialect, _db, conn) = typed_table_db("typer_types_a_copy_of_an_alias_with_a_subquery.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The alias, the number of the column and the same expression.
+    for key in ["k", "1", "(SELECT 7)"] {
+        check(
+            &format!("SELECT (SELECT 7) AS k, count(*) FROM t GROUP BY {key}"),
+            &["7|3"],
+        );
+    }
+    check(
+        "SELECT (SELECT u.a FROM t u WHERE u.a = t.a) AS k, count(*) FROM t GROUP BY k",
+        &["1|1", "2|1", "3|1"],
+    );
+    check(
+        "SELECT a, (SELECT u.a FROM t u WHERE u.a + t.a = 4) AS k FROM t ORDER BY k",
+        &["3|1", "2|2", "1|3"],
+    );
+}
+
+/// A compound ORDER BY term can be limited to a column number or a column name of the
+/// first SELECT.
+#[test]
+fn compound_order_by_names_a_column_of_the_first_select() {
+    let (_dialect, _db, conn) =
+        typed_table_db("compound_order_by_names_a_column_of_the_first_select.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY x",
+        &["0", "1", "2", "3"],
+    );
+    check(
+        "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY 1 DESC",
+        &["3", "2", "1", "0"],
+    );
+    for (sql, error) in [
+        // A column name of the second SELECT.
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY y",
+            "column \"y\" does not exist",
+        ),
+        // A table column name that the result column does not have.
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY a",
+            "column \"a\" does not exist",
+        ),
+        (
+            "SELECT a AS x, a AS x FROM t UNION ALL SELECT 0, 0 ORDER BY x",
+            "ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY x + 1",
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+        (
+            "SELECT b AS x FROM t UNION ALL SELECT 'q' ORDER BY x COLLATE nocase",
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+    ] {
+        let found = typed_error(&conn, sql).to_string();
+        assert!(found.contains(error), "{sql}: {found}");
+    }
+}
+
+/// ORDER BY in an aggregate call feeds the rows in the dialect's order.
+#[test]
+fn typer_runs_ordered_aggregates() {
+    let (_dialect, _db, conn) = typed_keys_db("typer_runs_ordered_aggregates.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT list(b ORDER BY b), list(b ORDER BY b DESC), list(b ORDER BY n), list(b ORDER BY a DESC) FROM k",
+        &["'C,c,b,B,a'|'a,b,B,C,c'|'a,C,c,b,B'|'c,a,B,C,b'"],
+    );
+    check(
+        "SELECT list(b ORDER BY n DESC NULLS LAST, a DESC) FROM k",
+        &["'B,b,c,C,a'"],
+    );
+    // DISTINCT keeps the first of the equal values.
+    check(
+        "SELECT list(DISTINCT b ORDER BY b), list(DISTINCT b ORDER BY b DESC) FROM k",
+        &["'C,b,a'|'a,b,C'"],
+    );
+    conn.execute("CREATE TABLE g (id INTEGER, b TEXT)").unwrap();
+    conn.execute("INSERT INTO g VALUES (1, 'a'), (2, 'C'), (1, 'B'), (2, NULL), (2, 'd')")
+        .unwrap();
+    check(
+        "SELECT id, list(b ORDER BY b), count(*) FROM g GROUP BY id",
+        &["1|'B,a'|2", "2|'d,C'|3"],
+    );
+    check(
+        "SELECT list(b ORDER BY b) FILTER (WHERE a < 4), list(b ORDER BY a) FROM k WHERE a < 5",
+        &["'C,b,B'|'b,C,B,a'"],
+    );
+    check("SELECT list(b ORDER BY b) FROM k WHERE a = 9", &["NULL"]);
+}
+
+/// A WITHIN GROUP call gets the group's rows in key order, and then its direct arguments, also for
+/// a group with no rows.
+#[test]
+fn typer_runs_ordered_set_aggregates() {
+    let (dialect, _db, conn) = typed_keys_db("typer_runs_ordered_set_aggregates.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b), joined('+') WITHIN GROUP (ORDER BY b DESC), \
+         list(b ORDER BY a), count(*) FROM k",
+        &["'-:C-c-b-B-a'|'+:a+b+B+C+c'|'b,C,B,a,c'|6"],
+    );
+    assert_eq!(dialect.calls("joined.start"), 2);
+    assert_eq!(dialect.calls("joined.step"), 2 * 6);
+    // A group with no rows gets its direct argument too.
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FROM k WHERE a = 9",
+        &["'-:'"],
+    );
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FILTER (WHERE a < 4) FROM k",
+        &["'-:C-b-B'"],
+    );
+    conn.execute("CREATE TABLE g (id INTEGER, b TEXT)").unwrap();
+    conn.execute("INSERT INTO g VALUES (1, 'a'), (2, 'C'), (1, 'B'), (2, NULL), (2, 'd')")
+        .unwrap();
+    check(
+        "SELECT id, joined('/') WITHIN GROUP (ORDER BY b), list(b ORDER BY b DESC) FROM g GROUP BY id",
+        &["1|'/:B/a'|'a,B'", "2|'/:d/C'|'C,d'"],
+    );
+    // A direct argument can read a GROUP BY value, and no other column.
+    check(
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM g WHERE b IS NOT NULL GROUP BY b",
+        &["'d:d'", "'C:C'", "'B:B'", "'a:a'"],
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM k",
+        "a direct argument of an ordered-set aggregate that reads a column outside GROUP BY",
+    );
+}
+
+#[test]
+fn typer_passes_the_errors_of_the_comparison_on() {
+    let (_dialect, _db, conn) = typed_keys_db("typer_passes_the_errors_of_the_comparison_on.db");
+    conn.execute("INSERT INTO k VALUES (7, 9, '!')").unwrap();
+    for sql in [
+        "SELECT a FROM k ORDER BY b",
+        "SELECT a FROM k ORDER BY b LIMIT 2",
+        "SELECT b FROM k GROUP BY b",
+        "SELECT DISTINCT b FROM k",
+        "SELECT count(DISTINCT b) FROM k",
+        "SELECT list(b ORDER BY b) FROM k",
+    ] {
+        let error = typed_error(&conn, sql);
+        assert!(
+            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
+            "{sql}: {error:?}"
+        );
+    }
+    // The key is compared with no other key.
+    assert_eq!(
+        typed_rows(&conn, "SELECT b FROM k WHERE a = 7 ORDER BY b"),
+        ["'!'"]
+    );
+    assert_eq!(typed_rows(&conn, "SELECT count(*) FROM k"), ["7"]);
+}
+
+/// A sort that spills to disk merges its chunks with the dialect's comparison too, and a
+/// comparison error in the merge ends the statement.
+#[test]
+fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
+    let (dialect, _db, conn) = typed_keys_db("typer_merges_sorted_chunks.db");
+    conn.execute("CREATE TABLE big (a INTEGER, n ABSINT, b TEXT)")
+        .unwrap();
+    const ROWS: i64 = 600;
+    let filler = "x".repeat(1000);
+    for first in (0..ROWS).step_by(100) {
+        // Each `n` from 0 to 599 once, half of them negative, not sorted.
+        let rows: Vec<String> = (first..first + 100)
+            .map(|a| {
+                let n = (a * 7) % ROWS;
+                let sign = if a % 2 == 0 { "-" } else { "" };
+                format!("({a}, '{sign}{n}', '{filler}{n:04}')")
+            })
+            .collect();
+        conn.execute(format!("INSERT INTO big VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    conn.execute("PRAGMA cache_size = -100").unwrap();
+    let values = |sql: &str| -> Vec<i64> {
+        typed_rows(&conn, sql)
+            .iter()
+            .map(|row| row.parse::<i64>().unwrap().abs())
+            .collect()
+    };
+    dialect.reset_calls();
+    // `b` is in the record of the sorter, and makes it large.
+    let sorted: Vec<i64> = (0..ROWS).collect();
+    assert_eq!(
+        values("SELECT n FROM (SELECT n, b FROM big ORDER BY n) AS s WHERE length(b) = 1004"),
+        sorted
+    );
+    assert!(dialect.calls("abs_cmp.keys") > 0);
+    let reversed: Vec<i64> = (0..ROWS).rev().collect();
+    assert_eq!(values("SELECT n FROM big ORDER BY b"), reversed);
+    assert_eq!(values("SELECT n FROM big ORDER BY n DESC, b"), reversed);
+    // The last row is alone or nearly alone in its chunk, so the merge compares it.
+    conn.execute("INSERT INTO big VALUES (600, 600, '!')")
+        .unwrap();
+    let error = typed_error(&conn, "SELECT n FROM big ORDER BY b");
+    assert!(
+        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
+        "{error:?}"
+    );
+}
+
+/// A type with no order and no equality gets the dialect's error.
+#[test]
+fn typer_refuses_keys_of_a_type_with_no_order() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_refuses_keys_with_no_order.db");
+    for (sql, error) in [
+        (
+            "SELECT a FROM t ORDER BY pair(a, a)",
+            "could not identify an ordering operator for type pair",
+        ),
+        (
+            "SELECT DISTINCT pair(a, a) FROM t",
+            "could not identify an equality operator for type pair",
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY pair(a, a)",
+            "could not identify an equality operator for type pair",
+        ),
+    ] {
+        let actual = conn.prepare(sql).err().map(|error| error.to_string());
+        assert!(
+            actual
+                .as_deref()
+                .is_some_and(|actual| actual.contains(error)),
+            "{sql}: {actual:?}"
+        );
+    }
+}
+
+/// Such a key works when SQLite's comparison is its type's order, and then the dialect's
+/// comparison code does not run.
+#[test]
+fn typer_runs_keys_of_expressions_with_the_engine_order_of_their_type() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_keys_of_expressions.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    conn.execute("INSERT INTO t VALUES (2, 'z'), (1, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    check("SELECT DISTINCT a + 1 FROM t", &["2", "3", "4"]);
+    check(
+        "SELECT a + 1, count(*) FROM t GROUP BY a + 1",
+        &["2|2", "3|2", "4|1"],
+    );
+    check(
+        "SELECT a, b FROM t ORDER BY a % 2 DESC, a + 1",
+        &["3|NULL", "2|'Y'", "2|'z'", "1|'x'", "1|NULL"],
+    );
+    check(
+        "SELECT a FROM t GROUP BY a ORDER BY count(*), a DESC",
+        &["3", "2", "1"],
+    );
+    check("SELECT a FROM t ORDER BY a DESC LIMIT 2", &["3", "2"]);
+    for name in ["int_cmp", "int_cmp.keys", "int_eq", "int_lt"] {
+        assert_eq!(dialect.calls(name), 0, "{name}");
+    }
+}
+
+/// SQLite's own column type rules, such as arrays only in STRICT tables, do not apply.
+#[test]
+fn typer_decides_the_types_of_columns() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_decides_the_types_of_columns.db");
+    conn.execute("CREATE TABLE k (a INTARRAY, p PAIR)").unwrap();
+    conn.execute("INSERT INTO k VALUES (arr(1, 2), pair(3, 4))")
+        .unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT CAST(a AS TEXT), CAST(p AS TEXT) FROM k"),
+        typed_rows(
+            &conn,
+            "SELECT CAST(arr(1, 2) AS TEXT), CAST(pair(3, 4) AS TEXT)"
+        )
+    );
+    for sql in [
+        "CREATE TABLE n (a nosuch)",
+        "ALTER TABLE k ADD COLUMN z nosuch",
+        "ALTER TABLE k ALTER COLUMN p TO p nosuch",
+    ] {
+        let error = typed_error(&conn, sql).to_string();
+        assert!(
+            error.contains("type \"nosuch\" does not exist"),
+            "{sql}: {error}"
+        );
+    }
+}
+
+/// STRICT tables are a SQLite feature. Typed dialects cannot have STRICT tables.
+/// A table from CREATE TABLE AS is not STRICT either.
+#[test]
+fn typer_refuses_a_strict_table() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_refuses_a_strict_table.db");
+    for sql in [
+        "CREATE TABLE s (a INTEGER) STRICT",
+        "CREATE TABLE s (a INTEGER PRIMARY KEY, b TEXT) STRICT",
+        "CREATE TABLE s (a nosuch) STRICT",
+    ] {
+        assert_not_supported(&conn, sql, "a STRICT table with typed columns");
+    }
+    let sql = "CREATE TABLE s STRICT AS SELECT a FROM t";
+    let error = typed_error(&conn, sql);
+    assert!(matches!(error, LimboError::LexerError(_)), "{sql}: {error}");
+    conn.execute("CREATE TABLE c AS SELECT a, b FROM t")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES (4, 'w')").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, b FROM c WHERE a = 4"),
+        ["4|'w'"]
+    );
+}
+
+/// UNIQUE and PRIMARY KEY find the keys that the dialect calls equal, such as `'b'` and
+/// `'B'`, or `3` and `-3` as ABSINT. SQLite's comparison calls them different.
+#[test]
+fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "typer_keeps_index_keys.db";
+    let constraint = |conn: &Arc<Connection>, sql: &str| {
+        let error = typed_error(conn, sql);
+        assert!(matches!(error, LimboError::Constraint(_)), "{sql}: {error}");
+    };
+    {
+        let dialect = Arc::new(typing::TypingDialect::default());
+        let db = open_db(&io, path, dialect.clone()).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE k (a INTEGER, n ABSINT UNIQUE, b TEXT PRIMARY KEY)")
+            .unwrap();
+        conn.execute("CREATE INDEX k_bn ON k (b DESC, n)").unwrap();
+        conn.execute(
+            "INSERT INTO k VALUES (1, '-3', 'b'), (2, 2, 'C'), (3, NULL, 'a'), (4, NULL, 'x')",
+        )
+        .unwrap();
+        dialect.reset_calls();
+        constraint(&conn, "INSERT INTO k VALUES (9, 3, 'z')");
+        assert!(dialect.calls("abs_cmp.keys") > 0);
+        dialect.reset_calls();
+        constraint(&conn, "INSERT INTO k VALUES (9, 7, 'B')");
+        assert!(dialect.calls("text_cmp.keys") > 0);
+        // A row can get a key that is equal to its own key.
+        conn.execute("UPDATE k SET n = '-2', b = 'c' WHERE a = 2")
+            .unwrap();
+        constraint(&conn, "UPDATE k SET b = 'C' WHERE a = 1");
+        constraint(&conn, "UPDATE k SET n = '-2' WHERE a = 1");
+        // The key of a deleted row is free.
+        conn.execute("DELETE FROM k WHERE a = 1").unwrap();
+        conn.execute("INSERT INTO k VALUES (5, 3, 'B')").unwrap();
+        // A conflict clause replaces or updates the row whose key the dialect calls equal.
+        conn.execute("INSERT OR REPLACE INTO k VALUES (6, '-3', 'q')")
+            .unwrap();
+        conn.execute("INSERT INTO k VALUES (7, 7, 'Q') ON CONFLICT (b) DO UPDATE SET a = 60")
+            .unwrap();
+        conn.execute("INSERT INTO k VALUES (8, 8, 'A') ON CONFLICT DO NOTHING")
+            .unwrap();
+        assert_eq!(
+            typed_rows(&conn, "SELECT a, n, b FROM k ORDER BY a"),
+            ["2|-2|'c'", "3|NULL|'a'", "4|NULL|'x'", "60|-3|'q'"]
+        );
+        conn.execute("REINDEX").unwrap();
+        // An index on existing rows is in the same order, and a unique one finds their equal keys.
+        conn.execute("CREATE TABLE d (n ABSINT)").unwrap();
+        conn.execute("INSERT INTO d VALUES (4), ('-5'), (1), ('-4')")
+            .unwrap();
+        constraint(&conn, "CREATE UNIQUE INDEX d_n ON d (n)");
+        conn.execute("CREATE INDEX d_n ON d (n)").unwrap();
+        assert_eq!(
+            typed_rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "integrity_check"
+        );
+        // A comparison function's error is the statement's error.
+        let error = typed_error(&conn, "INSERT INTO k VALUES (6, 6, '!')");
+        assert!(
+            matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
+            "{error:?}"
+        );
+        assert_eq!(
+            typed_rows(&conn, "SELECT a, n, b FROM k ORDER BY a"),
+            ["2|-2|'c'", "3|NULL|'a'", "4|NULL|'x'", "60|-3|'q'"]
+        );
+        conn.close().unwrap();
+    }
+    // A reopened database asks the dialect for each index's order, and gets the order that
+    // the index was written in.
+    let dialect = Arc::new(typing::TypingDialect::default());
+    let db = open_db(&io, path, dialect.clone()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    constraint(&conn, "INSERT INTO k VALUES (9, 3, 'z')");
+    constraint(&conn, "INSERT INTO k VALUES (9, 7, 'C')");
+    assert!(dialect.calls("abs_cmp.keys") > 0);
+    assert!(dialect.calls("text_cmp.keys") > 0);
+    conn.execute("INSERT INTO k VALUES (9, '-7', 'Z')").unwrap();
+    conn.execute("INSERT INTO d VALUES (2), ('-9')").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "PRAGMA integrity_check"),
+        ["'ok'"],
+        "integrity_check"
+    );
+}
+
+/// The text of each plan step of `sql`.
+#[track_caller]
+fn typed_plan(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
+    let mut statement = conn
+        .prepare(format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let rows = statement
+        .run_collect_rows()
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    rows.iter()
+        .map(|row| match row.last() {
+            Some(Value::Text(text)) => text.as_str().to_string(),
+            other => panic!("{sql}: a step of the plan is {other:?}"),
+        })
+        .collect()
+}
+
+/// A comparison with an operator in an index column's family is an index search, and the
+/// search uses the family's comparison function. SQLite's order would find other rows.
+#[test]
+fn typer_searches_an_index_with_the_operators_of_its_family() {
+    let (dialect, _db, conn) = typed_db("typer_searches_an_index.db");
+    conn.execute("CREATE TABLE k (a INTEGER, n ABSINT UNIQUE, b TEXT PRIMARY KEY, c INTEGER)")
+        .unwrap();
+    conn.execute("CREATE INDEX k_a ON k (a)").unwrap();
+    conn.execute("CREATE TABLE r (id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO k VALUES (1, '-3', 'b', 1), (2, 2, 'C', 2), (3, NULL, 'a', 3), \
+         (4, NULL, 'x', 4), (5, 1, 'D', 5)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO r VALUES (1, 'one'), (2, 'two'), (3, 'three'), (5, 'five')")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, plan: &[&str], rows: &[&str]| {
+        assert_eq!(typed_plan(&conn, sql), plan, "{sql}");
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    };
+    const N: &str = "SEARCH k USING INDEX sqlite_autoindex_k_1";
+    const B: &str = "SEARCH k USING INDEX sqlite_autoindex_k_2";
+    const A: &str = "SEARCH k USING COVERING INDEX k_a";
+    const R: &str = "SEARCH r USING INTEGER PRIMARY KEY";
+    // The operand on the other side of the column is the key of the search.
+    check(
+        "SELECT a FROM k WHERE n = 3",
+        &[&format!("{N} (n=?)")],
+        &["1"],
+    );
+    check(
+        "SELECT a FROM k WHERE 3 = n",
+        &[&format!("{N} (n=?)")],
+        &["1"],
+    );
+    check(
+        "SELECT a FROM k WHERE n < 3",
+        &[&format!("{N} (n<?)")],
+        &["5", "2"],
+    );
+    check(
+        "SELECT a FROM k WHERE 1 < n",
+        &[&format!("{N} (n>?)")],
+        &["2", "1"],
+    );
+    check(
+        "SELECT a FROM k WHERE 1 < n AND n < 3",
+        &[&format!("{N} (n>? AND n<?)")],
+        &["2"],
+    );
+    assert!(dialect.calls("abs_cmp.keys") > 0);
+    check(
+        "SELECT a FROM k WHERE b = 'c'",
+        &[&format!("{B} (b=?)")],
+        &["2"],
+    );
+    check(
+        "SELECT a FROM k WHERE b < 'c'",
+        &[&format!("{B} (b<?)")],
+        &["4", "5"],
+    );
+    check(
+        "SELECT a FROM k WHERE 'c' < b",
+        &[&format!("{B} (b>?)")],
+        &["1", "3"],
+    );
+    assert!(dialect.calls("text_cmp.keys") > 0);
+    // A key in SQLite's order, and the row id.
+    check(
+        "SELECT a FROM k WHERE a = 3",
+        &[&format!("{A} (a=?)")],
+        &["3"],
+    );
+    check(
+        "SELECT a FROM k WHERE 3 < a",
+        &[&format!("{A} (a>?)")],
+        &["4", "5"],
+    );
+    check(
+        "SELECT a FROM k WHERE a = 2 OR a = 4",
+        &["MULTI-INDEX OR k (k_a, k_a)"],
+        &["2", "4"],
+    );
+    check(
+        "SELECT v FROM r WHERE id = 3",
+        &[&format!("{R} (rowid=?)")],
+        &["'three'"],
+    );
+    check(
+        "SELECT v FROM r WHERE id < 3",
+        &[&format!("{R} (rowid<?)")],
+        &["'one'", "'two'"],
+    );
+    // A list of values is one search per value. The dialect writes `a IN (3, 1)` as
+    // `a = ANY (array)`.
+    check(
+        "SELECT a FROM k WHERE eq_any(a, arr(3, 1, 3, NULL))",
+        &[&format!("{A} (a=?)")],
+        &["1", "3"],
+    );
+    check(
+        "SELECT a FROM k WHERE eq_any(a, arr0())",
+        &[&format!("{A} (a=?)")],
+        &[],
+    );
+    check(
+        "SELECT v FROM r WHERE eq_any(id, arr(5, 2, 7))",
+        &[&format!("{R} (rowid=?)")],
+        &["'two'", "'five'"],
+    );
+    check(
+        "SELECT k.a, r.v FROM k JOIN r ON eq_any(r.id, arr(k.a, k.c + 1)) WHERE k.a < 3",
+        &["SEARCH k USING INDEX k_a (a<?)", &format!("{R} (rowid=?)")],
+        &["1|'one'", "1|'two'", "2|'two'", "2|'three'"],
+    );
+    // No operator of a family is true for a NULL.
+    check(
+        "SELECT a FROM k WHERE n = NULL",
+        &[&format!("{N} (n=?)")],
+        &[],
+    );
+    check(
+        "SELECT a FROM k WHERE a = NULL",
+        &[&format!("{A} (a=?)")],
+        &[],
+    );
+    // The key of a join.
+    check(
+        "SELECT k.a, r.v FROM k JOIN r ON k.a = r.id WHERE k.a < 3",
+        &[&format!("{A} (a<?)"), &format!("{R} (rowid=?)")],
+        &["1|'one'", "2|'two'"],
+    );
+    check(
+        "SELECT k.a, j.a FROM k JOIN k AS j ON k.n = j.n",
+        &["SCAN k", "SEARCH j USING INDEX sqlite_autoindex_k_1 (n=?)"],
+        &["1|1", "2|2", "5|5"],
+    );
+    // UPDATE and DELETE find their rows with the same search.
+    assert_eq!(
+        typed_plan(&conn, "UPDATE k SET c = 30 WHERE n = '-1'"),
+        ["SEARCH k USING COVERING INDEX sqlite_autoindex_k_1 (n=?)"]
+    );
+    conn.execute("UPDATE k SET c = 30 WHERE n = '-1'").unwrap();
+    conn.execute("DELETE FROM k WHERE b = 'X'").unwrap();
+    check(
+        "SELECT a, c FROM k WHERE 0 < a",
+        &["SEARCH k USING INDEX k_a (a>?)"],
+        &["1|1", "2|2", "3|3", "5|30"],
+    );
+    // These comparisons are no search:
+    // - the operator compares with another collation than the index
+    check(
+        "SELECT a FROM k WHERE b = 'c' COLLATE exact",
+        &["SCAN k"],
+        &[],
+    );
+    // - the operand is no column
+    check("SELECT a FROM k WHERE b || '' = 'c'", &["SCAN k"], &["2"]);
+    // - the operator is not in the column's operator family
+    check(
+        "SELECT a FROM k WHERE same_any(a, arr(3, 1))",
+        &["SCAN k USING COVERING INDEX k_a"],
+        &["1", "3"],
+    );
+    // - the column has no index
+    check("SELECT a FROM k WHERE c = 3", &["SCAN k"], &["3"]);
+    // - the operator compares another type than the column. Here the dialect casts `r.id` to
+    //   ABSINT, so `r`'s row id is no key, and the cast value is the key for `k`.
+    check(
+        "SELECT r.id FROM k JOIN r ON r.id = k.n WHERE k.a = 1",
+        &["SCAN r", "SEARCH k USING INDEX sqlite_autoindex_k_1 (n=?)"],
+        &["3"],
+    );
+    // A comparison function's error is the statement's error.
+    let error = typed_error(&conn, "SELECT a FROM k WHERE b = '!'");
+    assert!(
+        matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
+        "{error:?}"
+    );
+}
+
+/// An MVCC database keeps a key whose comparison is total, and uses the index as a WAL
+/// database does. ABSINT's comparison (by absolute value) is total.
+#[test]
+fn typer_keeps_keys_with_a_total_comparison_in_each_journal_mode() {
+    for mvcc in [false, true] {
+        let (dialect, _db, conn) = typed_db(&format!("typer_keeps_total_keys_{mvcc}.db"));
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let check = |sql: &str, plan: &[&str], rows: &[&str]| {
+            assert_eq!(typed_plan(&conn, sql), plan, "mvcc {mvcc}: {sql}");
+            assert_eq!(typed_rows(&conn, sql), rows, "mvcc {mvcc}: {sql}");
+        };
+        let constraint = |sql: &str| {
+            let error = typed_error(&conn, sql);
+            assert!(
+                matches!(error, LimboError::Constraint(_)),
+                "mvcc {mvcc}: {sql}: {error}"
+            );
+        };
+        conn.execute("CREATE TABLE m (id INTEGER, n ABSINT UNIQUE, c ABSINT)")
+            .unwrap();
+        conn.execute("CREATE INDEX m_c ON m (c DESC, n)").unwrap();
+        conn.execute("INSERT INTO m VALUES (1, '-3', 7), (2, 2, '-8'), (3, 5, '-7'), (4, NULL, 1)")
+            .unwrap();
+        dialect.reset_calls();
+        constraint("INSERT INTO m VALUES (9, 3, 0)");
+        constraint("INSERT INTO m VALUES (9, '-5', 0)");
+        // Rows before the checkpoint are in each index's tree, and rows after it are not yet.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.execute("INSERT INTO m VALUES (5, '-4', 8), (6, 1, NULL)")
+            .unwrap();
+        conn.execute("UPDATE m SET c = '-9' WHERE n = 3").unwrap();
+        conn.execute("DELETE FROM m WHERE n = '-2'").unwrap();
+        constraint("INSERT INTO m VALUES (9, 4, 0)");
+        constraint("INSERT INTO m VALUES (9, '-1', 0)");
+        constraint("UPDATE m SET n = '-5' WHERE id = 1");
+        conn.execute("INSERT INTO m VALUES (7, '-2', 2)").unwrap();
+        check(
+            "SELECT id, n, c FROM m ORDER BY id",
+            &["SCAN m", "USE SORTER FOR ORDER BY"],
+            &[
+                "1|-3|-9", "3|5|-7", "4|NULL|1", "5|-4|8", "6|1|NULL", "7|-2|2",
+            ],
+        );
+        check(
+            "SELECT n FROM m ORDER BY n",
+            &["SCAN m USING COVERING INDEX sqlite_autoindex_m_1"],
+            &["NULL", "1", "-2", "-3", "-4", "5"],
+        );
+        check(
+            "SELECT c, n FROM m ORDER BY c DESC, n",
+            &["SCAN m USING COVERING INDEX m_c"],
+            &["-9|-3", "8|-4", "-7|5", "2|-2", "1|NULL", "NULL|1"],
+        );
+        check(
+            "SELECT id FROM m WHERE n = 4",
+            &["SEARCH m USING INDEX sqlite_autoindex_m_1 (n=?)"],
+            &["5"],
+        );
+        check(
+            "SELECT id FROM m WHERE n < 3",
+            &["SEARCH m USING INDEX sqlite_autoindex_m_1 (n<?)"],
+            &["6", "7"],
+        );
+        check(
+            "SELECT id FROM m WHERE 3 < n",
+            &["SEARCH m USING INDEX sqlite_autoindex_m_1 (n>?)"],
+            &["5", "3"],
+        );
+        check(
+            "SELECT id FROM m WHERE c = '-8'",
+            &["SEARCH m USING INDEX m_c (c=?)"],
+            &["5"],
+        );
+        check(
+            "SELECT m.id, j.id FROM m JOIN m AS j ON j.n = m.c WHERE m.id < 5",
+            &["SCAN m", "SEARCH j USING INDEX sqlite_autoindex_m_1 (n=?)"],
+            &["4|6"],
+        );
+        assert!(dialect.calls("abs_cmp.keys") > 0, "mvcc {mvcc}");
+        assert_eq!(
+            typed_rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc {mvcc}"
+        );
+    }
+}
+
+/// Only when the dialect says SQLite orders both types as the family does. The test
+/// dialect says so for a BIGINT column with an INTEGER key, and not the other way round.
+#[test]
+fn typer_searches_an_index_with_an_operator_between_two_types() {
+    let (_dialect, _db, conn) = typed_db("typer_searches_between_two_types.db");
+    conn.execute("CREATE TABLE k (a INTEGER, c INTEGER)")
+        .unwrap();
+    conn.execute("CREATE INDEX k_a ON k (a)").unwrap();
+    conn.execute("CREATE TABLE g (id BIGINT, v INTEGER)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX g_id ON g (id)").unwrap();
+    conn.execute("INSERT INTO k VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)")
+        .unwrap();
+    conn.execute("INSERT INTO g VALUES (2, 200), (3, 300), (5000000000, 500), (NULL, 0)")
+        .unwrap();
+    let check = |sql: &str, plan: &[&str], rows: &[&str]| {
+        assert_eq!(typed_plan(&conn, sql), plan, "{sql}");
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    };
+    // An untyped constant takes the column's type.
+    check(
+        "SELECT v FROM g WHERE id = 5000000000",
+        &["SEARCH g USING INDEX g_id (id=?)"],
+        &["500"],
+    );
+    // `1 + 2` is an INTEGER, so the operator is BIGINT = INTEGER.
+    check(
+        "SELECT v FROM g WHERE id = 1 + 2",
+        &["SEARCH g USING INDEX g_id (id=?)"],
+        &["300"],
+    );
+    check(
+        "SELECT v FROM g WHERE 1 + 2 = id",
+        &["SEARCH g USING INDEX g_id (id=?)"],
+        &["300"],
+    );
+    check(
+        "SELECT v FROM g WHERE id < 1 + 2",
+        &["SEARCH g USING INDEX g_id (id<?)"],
+        &["200"],
+    );
+    check(
+        "SELECT v FROM g WHERE 1 + 1 < id",
+        &["SEARCH g USING INDEX g_id (id>?)"],
+        &["300", "500"],
+    );
+    check(
+        "SELECT k.a, g.v FROM k JOIN g ON k.a = g.id",
+        &[
+            "SCAN k USING COVERING INDEX k_a",
+            "SEARCH g USING INDEX g_id (id=?)",
+        ],
+        &["2|200", "3|300"],
+    );
+    // Not for an INTEGER column and a BIGINT key: `h.b` is no key for the index on `k.a`.
+    // A temporary index on `h.b` serves the term in the order of BIGINT.
+    conn.execute("CREATE TABLE h (b BIGINT)").unwrap();
+    conn.execute("INSERT INTO h VALUES (3), (1)").unwrap();
+    let sql = "SELECT k.c FROM h JOIN k ON k.a = h.b";
+    assert_eq!(
+        typed_plan(&conn, sql),
+        [
+            "SCAN k",
+            "SEARCH h USING COVERING INDEX ephemeral_h_t1 (b=?)"
+        ]
+    );
+    let mut rows = typed_rows(&conn, sql);
+    rows.sort();
+    assert_eq!(rows, ["10", "30"]);
+}
+
+/// WAL and MVCC databases use an index with keys in SQLite's order the same way: unique
+/// checks, scan order and searches.
+#[test]
+fn typer_reads_engine_order_keys_in_each_journal_mode() {
+    for mvcc in [false, true] {
+        let (_dialect, _db, conn) = typed_db(&format!("typer_reads_engine_order_keys_{mvcc}.db"));
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let check = |sql: &str, plan: &[&str], rows: &[&str]| {
+            assert_eq!(typed_plan(&conn, sql), plan, "mvcc {mvcc}: {sql}");
+            assert_eq!(typed_rows(&conn, sql), rows, "mvcc {mvcc}: {sql}");
+        };
+        let constraint = |sql: &str| {
+            let error = typed_error(&conn, sql);
+            assert!(
+                matches!(error, LimboError::Constraint(_)),
+                "mvcc {mvcc}: {sql}: {error}"
+            );
+        };
+        conn.execute(
+            "CREATE TABLE m (id INTEGER PRIMARY KEY, a INTEGER UNIQUE, c INTEGER, v TEXT)",
+        )
+        .unwrap();
+        conn.execute("CREATE INDEX m_c ON m (c)").unwrap();
+        conn.execute(
+            "INSERT INTO m VALUES (1, 10, 7, 'one'), (2, 20, 8, 'two'), (3, 30, 7, 'three'), \
+             (4, 40, NULL, 'four')",
+        )
+        .unwrap();
+        constraint("INSERT INTO m VALUES (9, 30, 1, 'dup')");
+        constraint("INSERT INTO m VALUES (3, 99, 1, 'dup')");
+        check(
+            "SELECT a FROM m ORDER BY a",
+            &["SCAN m USING COVERING INDEX sqlite_autoindex_m_1"],
+            &["10", "20", "30", "40"],
+        );
+        // Rows before the checkpoint are in each index's tree, and rows after it are not yet.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.execute("INSERT INTO m VALUES (5, 50, 30, 'five'), (6, 5, 7, 'six')")
+            .unwrap();
+        conn.execute("UPDATE m SET c = 9 WHERE a = 10").unwrap();
+        conn.execute("DELETE FROM m WHERE c = 8").unwrap();
+        constraint("INSERT INTO m VALUES (9, 5, 1, 'dup')");
+        constraint("UPDATE m SET a = 50 WHERE id = 1");
+        check(
+            "SELECT id, a, c, v FROM m ORDER BY id",
+            &["SCAN m"],
+            &[
+                "1|10|9|'one'",
+                "3|30|7|'three'",
+                "4|40|NULL|'four'",
+                "5|50|30|'five'",
+                "6|5|7|'six'",
+            ],
+        );
+        check(
+            "SELECT a FROM m ORDER BY a",
+            &["SCAN m USING COVERING INDEX sqlite_autoindex_m_1"],
+            &["5", "10", "30", "40", "50"],
+        );
+        check(
+            "SELECT DISTINCT c FROM m",
+            &["SCAN m USING COVERING INDEX m_c"],
+            &["NULL", "7", "9", "30"],
+        );
+        check(
+            "SELECT c, count(*) FROM m GROUP BY c",
+            &["SCAN m USING COVERING INDEX m_c"],
+            &["NULL|1", "7|2", "9|1", "30|1"],
+        );
+        check(
+            "SELECT v FROM m WHERE id = 3",
+            &["SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"],
+            &["'three'"],
+        );
+        check(
+            "SELECT v FROM m WHERE a = 30",
+            &["SEARCH m USING INDEX sqlite_autoindex_m_1 (a=?)"],
+            &["'three'"],
+        );
+        check(
+            "SELECT v FROM m WHERE a < 30",
+            &["SEARCH m USING INDEX sqlite_autoindex_m_1 (a<?)"],
+            &["'six'", "'one'"],
+        );
+        check(
+            "SELECT v FROM m WHERE 20 < a AND a < 50",
+            &["SEARCH m USING INDEX sqlite_autoindex_m_1 (a>? AND a<?)"],
+            &["'three'", "'four'"],
+        );
+        check(
+            "SELECT v FROM m WHERE c = 7",
+            &["SEARCH m USING INDEX m_c (c=?)"],
+            &["'three'", "'six'"],
+        );
+        check(
+            "SELECT v FROM m WHERE 7 < c",
+            &["SEARCH m USING INDEX m_c (c>?)"],
+            &["'one'", "'five'"],
+        );
+        check(
+            "SELECT m.v, j.v FROM m JOIN m AS j ON m.c = j.a",
+            &["SCAN m", "SEARCH j USING INDEX sqlite_autoindex_m_1 (a=?)"],
+            &["'five'|'three'"],
+        );
+        assert_eq!(
+            typed_rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc {mvcc}"
+        );
+    }
+}
+
+/// Each key is refused with SQLSTATE 0A000 when the table or index is created, so no
+/// index is in an order that the dialect does not have.
+#[test]
+fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_refuses_index_keys.db");
+    // A dialect expression key has no column that keeps its type.
+    for sql in [
+        "CREATE INDEX t_e ON t (b || 'x')",
+        "CREATE INDEX t_e ON t (a, length(b) + 1, b || 'x')",
+    ] {
+        assert_not_supported(&conn, sql, NO_ENGINE_ORDER);
+    }
+    // An MVCC index needs a comparison that cannot fail. This dialect's text comparison
+    // can fail, so a text key is refused when it is defined, not on each row.
+    let (_dialect, _mvcc_db, mvcc) = typed_db("typer_refuses_index_keys_mvcc.db");
+    mvcc.execute("PRAGMA journal_mode = mvcc").unwrap();
+    mvcc.execute("CREATE TABLE k (a INTEGER, n ABSINT, b TEXT)")
+        .unwrap();
+    for sql in [
+        "CREATE TABLE k2 (a INTEGER UNIQUE, n ABSINT UNIQUE, b TEXT UNIQUE)",
+        "CREATE TABLE k2 (a INTEGER, b TEXT, PRIMARY KEY (a, b))",
+        "CREATE INDEX k_b ON k (b)",
+        "CREATE UNIQUE INDEX k_ab ON k (a, b)",
+    ] {
+        assert_not_supported(&mvcc, sql, NO_ENGINE_ORDER);
+    }
+    mvcc.execute("CREATE INDEX k_a ON k (a)").unwrap();
+    mvcc.execute("INSERT INTO k VALUES (1, 1, 'x')").unwrap();
+    // A type with no order gives the dialect's error.
+    for sql in [
+        "CREATE TABLE k (p PAIR PRIMARY KEY)",
+        "CREATE TABLE k (a INTEGER, p PAIR, UNIQUE (a, p))",
+    ] {
+        let error = typed_error(&conn, sql);
+        assert!(
+            error
+                .to_string()
+                .contains("could not identify an ordering operator for type pair"),
+            "{sql}: {error}"
+        );
+    }
+    // The typer decides how a foreign key compares its columns.
+    let error = typed_error(&conn, "CREATE TABLE k (b PAIR, a TEXT REFERENCES t(a))");
+    assert!(
+        error
+            .to_string()
+            .contains("foreign key columns a and a have other types"),
+        "{error}"
+    );
+    // Keys in SQLite's order.
+    conn.execute("CREATE TABLE k (a INTEGER PRIMARY KEY, b TEXT, c INTEGER UNIQUE)")
+        .unwrap();
+    conn.execute("CREATE INDEX k_e ON k (c + 1, length(b))")
+        .unwrap();
+    conn.execute("INSERT INTO k VALUES (1, 'x', 5), (2, 'X', 6)")
+        .unwrap();
+    for sql in [
+        "INSERT INTO k VALUES (1, 'y', 7)",
+        "INSERT INTO k VALUES (3, 'y', 6)",
+    ] {
+        let error = typed_error(&conn, sql);
+        assert!(matches!(error, LimboError::Constraint(_)), "{sql}: {error}");
+    }
+    assert_eq!(
+        typed_rows(&conn, "PRAGMA integrity_check"),
+        ["'ok'"],
+        "integrity_check"
+    );
+}
+
+/// SQLite applies no type rule of its own: not at CREATE INDEX, not when a column of the
+/// expression changes type, and not when the schema is read again.
+#[test]
+fn typer_decides_the_type_of_an_expression_key() {
+    for mvcc in [false, true] {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let path = format!("typer_decides_the_type_of_an_expression_key_{mvcc}.db");
+        let db = open_db(&io, &path, Arc::new(typing::TypingDialect::default())).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let check = |sql: &str, plan: &[&str], rows: &[&str]| {
+            assert_eq!(typed_plan(&conn, sql), plan, "mvcc {mvcc}: {sql}");
+            assert_eq!(typed_rows(&conn, sql), rows, "mvcc {mvcc}: {sql}");
+        };
+        let constraint = |conn: &Arc<Connection>, sql: &str| {
+            let error = typed_error(conn, sql);
+            assert!(
+                matches!(error, LimboError::Constraint(_)),
+                "mvcc {mvcc}: {sql}: {error}"
+            );
+        };
+        conn.execute("CREATE TABLE e (a INTEGER, b TEXT)").unwrap();
+        conn.execute("CREATE UNIQUE INDEX e_u ON e (a + 1, length(b))")
+            .unwrap();
+        conn.execute("INSERT INTO e VALUES (3, 'x'), (1, 'yy'), (12, 'zzz'), (2, NULL)")
+            .unwrap();
+        constraint(&conn, "INSERT INTO e VALUES (1, 'ww')");
+        constraint(&conn, "INSERT INTO e VALUES (3, 'w')");
+        conn.execute("INSERT INTO e VALUES (2, NULL)").unwrap();
+        check(
+            "SELECT a, b FROM e ORDER BY a + 1, length(b)",
+            &["SCAN e USING INDEX e_u"],
+            &["1|'yy'", "2|NULL", "2|NULL", "3|'x'", "12|'zzz'"],
+        );
+        check(
+            "SELECT a + 1, count(*) FROM e GROUP BY a + 1",
+            &["SCAN e USING INDEX e_u"],
+            &["2|1", "3|2", "4|1", "13|1"],
+        );
+
+        // The type of GREATEST comes from its arguments, which are columns of the key's table.
+        conn.execute("CREATE TABLE g (a INTEGER, b INTEGER)")
+            .unwrap();
+        conn.execute("CREATE INDEX g_g ON g (greatest(a, b))")
+            .unwrap();
+        conn.execute("INSERT INTO g VALUES (5, 1), (2, 3), (1, 1)")
+            .unwrap();
+        check(
+            "SELECT a, b FROM g ORDER BY greatest(a, b)",
+            &["SCAN g USING INDEX g_g"],
+            &["1|1", "2|3", "5|1"],
+        );
+
+        // ALTER COLUMN types each key expression over the new column.
+        conn.execute("CREATE TABLE f (a INTEGER, n ABSINT)")
+            .unwrap();
+        conn.execute("CREATE INDEX f_a ON f (nullif(a, a))")
+            .unwrap();
+        conn.execute("CREATE INDEX f_n ON f (a + 1)").unwrap();
+        conn.execute("INSERT INTO f VALUES (1, 1)").unwrap();
+        for sql in [
+            "CREATE INDEX f_e ON f (nullif(n, n))",
+            "CREATE INDEX f_e ON f (CASE WHEN a = a THEN n END)",
+        ] {
+            assert_not_supported(&conn, sql, NO_ENGINE_ORDER);
+        }
+        let error = typed_error(&conn, "ALTER TABLE f ALTER COLUMN a TO a ABSINT");
+        assert!(
+            error
+                .to_string()
+                .contains("operator does not exist: absint + absint"),
+            "mvcc {mvcc}: {error}"
+        );
+        conn.execute("DROP INDEX f_n").unwrap();
+        assert_not_supported(
+            &conn,
+            "ALTER TABLE f ALTER COLUMN a TO a ABSINT",
+            NO_ENGINE_ORDER,
+        );
+        conn.execute("ALTER TABLE f ALTER COLUMN n TO n INTEGER")
+            .unwrap();
+        assert_eq!(typed_rows(&conn, "SELECT a, n FROM f"), ["1|1"]);
+        assert_eq!(
+            typed_rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc {mvcc}"
+        );
+        conn.close().unwrap();
+        if mvcc {
+            // The test dialect cannot reopen an MVCC database, because the row ids of the schema
+            // table have no type in it.
+            continue;
+        }
+        let db = open_db(&io, &path, Arc::new(typing::TypingDialect::default())).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("INSERT INTO e VALUES (1, 'q')").unwrap();
+        constraint(&conn, "INSERT INTO e VALUES (1, 'qq')");
+        assert_eq!(
+            typed_rows(&conn, "SELECT a, b FROM e ORDER BY a + 1, length(b)"),
+            ["1|'q'", "1|'yy'", "2|NULL", "2|NULL", "3|'x'", "12|'zzz'"]
+        );
+        conn.execute("INSERT INTO g VALUES (0, 2)").unwrap();
+        assert_eq!(
+            typed_rows(&conn, "SELECT a, b FROM g ORDER BY greatest(a, b)"),
+            ["1|1", "0|2", "2|3", "5|1"]
+        );
+        assert_eq!(typed_rows(&conn, "PRAGMA integrity_check"), ["'ok'"]);
+    }
+}
+
+/// A BIGINT key is the row id, though SQLite accepts only the name INTEGER. An ABSINT key
+/// is not, because its order is not the row id order, so it gets an index.
+#[test]
+fn typer_decides_which_primary_key_is_the_row_id() {
+    const ROW_ID: &str = "USING INTEGER PRIMARY KEY (rowid=?)";
+    for mvcc in [false, true] {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let path = format!("typer_decides_which_primary_key_is_the_row_id_{mvcc}.db");
+        let db = open_db(&io, &path, Arc::new(typing::TypingDialect::default())).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let check = |conn: &Arc<Connection>, sql: &str, plan: &[String], rows: &[&str]| {
+            assert_eq!(typed_plan(conn, sql), plan, "mvcc {mvcc}: {sql}");
+            assert_eq!(typed_rows(conn, sql), rows, "mvcc {mvcc}: {sql}");
+        };
+        let search = |table: &str, access: &str| [format!("SEARCH {table} {access}")];
+        conn.execute("CREATE TABLE b (id BIGINT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE c (id BIGINT, v TEXT, PRIMARY KEY (id))")
+            .unwrap();
+        conn.execute("CREATE TABLE two (id BIGINT, n INTEGER, v TEXT, PRIMARY KEY (id, n))")
+            .unwrap();
+        // As in SQLite, a key written with DESC in its column definition is not the row id.
+        conn.execute("CREATE TABLE down (id BIGINT PRIMARY KEY DESC, v TEXT)")
+            .unwrap();
+        for table in ["b", "c", "down"] {
+            conn.execute(format!(
+                "INSERT INTO {table} VALUES (3, 'c'), (1, 'a'), (2, 'b')"
+            ))
+            .unwrap();
+        }
+        conn.execute("INSERT INTO two VALUES (3, 1, 'c'), (1, 1, 'a'), (2, 1, 'b')")
+            .unwrap();
+        for table in ["b", "c"] {
+            check(
+                &conn,
+                &format!("SELECT id, v FROM {table} WHERE id = 2"),
+                &search(table, ROW_ID),
+                &["2|'b'"],
+            );
+            // The table's tree is in key order.
+            check(
+                &conn,
+                &format!("SELECT id FROM {table} ORDER BY id"),
+                &[format!("SCAN {table}")],
+                &["1", "2", "3"],
+            );
+            let error = typed_error(&conn, &format!("INSERT INTO {table} VALUES (2, 'again')"));
+            assert!(
+                matches!(error, LimboError::Constraint(_)),
+                "mvcc {mvcc}: {table}: {error}"
+            );
+        }
+        check(
+            &conn,
+            "SELECT id, v FROM two WHERE id = 2",
+            &search("two", "USING INDEX sqlite_autoindex_two_1 (id=?)"),
+            &["2|'b'"],
+        );
+        check(
+            &conn,
+            "SELECT id, v FROM down WHERE id = 2",
+            &search("down", "USING INDEX sqlite_autoindex_down_1 (id=?)"),
+            &["2|'b'"],
+        );
+
+        // ALTER COLUMN asks the typer about the new type. A key cannot become or stop being the
+        // row id, because that would add or drop an index.
+        for ty in ["INTEGER", "BIGINT"] {
+            conn.execute(format!("ALTER TABLE c ALTER COLUMN id TO id {ty}"))
+                .unwrap();
+            check(
+                &conn,
+                "SELECT id, v FROM c WHERE id = 3",
+                &search("c", ROW_ID),
+                &["3|'c'"],
+            );
+        }
+        let error = typed_error(&conn, "ALTER TABLE c ALTER COLUMN id TO id ABSINT");
+        assert!(
+            error
+                .to_string()
+                .contains("PRIMARY KEY constraint cannot be altered"),
+            "mvcc {mvcc}: {error}"
+        );
+        assert_eq!(
+            typed_rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc {mvcc}"
+        );
+        if mvcc {
+            // FIXME(pg-opfamily): an MVCC database keeps no key that only a dialect comparison can
+            // order, and the test dialect cannot reopen an MVCC database.
+            continue;
+        }
+
+        conn.execute("CREATE TABLE n (id ABSINT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO n VALUES ('-3', 'c'), (1, 'a'), ('-2', 'b')")
+            .unwrap();
+        check(
+            &conn,
+            "SELECT id, v FROM n WHERE id = 2",
+            &search("n", "USING INDEX sqlite_autoindex_n_1 (id=?)"),
+            &["-2|'b'"],
+        );
+        check(
+            &conn,
+            "SELECT id FROM n ORDER BY id",
+            &["SCAN n USING COVERING INDEX sqlite_autoindex_n_1".to_string()],
+            &["1", "-2", "-3"],
+        );
+        conn.close().unwrap();
+
+        // The reopened schema asks the typer too.
+        let db = open_db(&io, &path, Arc::new(typing::TypingDialect::default())).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        for table in ["b", "c"] {
+            check(
+                &conn,
+                &format!("SELECT id, v FROM {table} WHERE id = 1"),
+                &search(table, ROW_ID),
+                &["1|'a'"],
+            );
+        }
+        check(
+            &conn,
+            "SELECT id, v FROM n WHERE id = 3",
+            &search("n", "USING INDEX sqlite_autoindex_n_1 (id=?)"),
+            &["-3|'c'"],
+        );
+        assert_eq!(typed_rows(&conn, "PRAGMA integrity_check"), ["'ok'"]);
+    }
+}
+
+/// When the dialect generates no keys, a NULL rowid key is a NOT NULL error, and a missing
+/// rowid key gets its DEFAULT.
+#[test]
+fn dialect_that_generates_no_keys_refuses_a_null_rowid_key() {
+    for mvcc in [false, true] {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let path = format!("dialect_that_generates_no_keys_{mvcc}.db");
+        let dialect = || Arc::new(typing::TypingDialect::with_keys_that_are_not_generated());
+        let db = open_db(&io, &path, dialect()).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let refused = |conn: &Arc<Connection>, sql: &str, message: &str| {
+            let error = typed_error(conn, sql);
+            assert!(
+                matches!(&error, LimboError::Constraint(text) if text.contains(message)),
+                "mvcc {mvcc}: {sql}: {error}"
+            );
+        };
+        conn.execute("CREATE TABLE r (id BIGINT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE d (id INTEGER PRIMARY KEY DEFAULT 7, v TEXT)")
+            .unwrap();
+
+        // The rowid key.
+        for sql in [
+            "INSERT INTO r VALUES (NULL, 'a')",
+            "INSERT INTO r (v) VALUES ('a')",
+            "INSERT INTO r DEFAULT VALUES",
+            "INSERT INTO r SELECT NULL, 'a'",
+        ] {
+            refused(&conn, sql, "NOT NULL constraint failed: r.id");
+        }
+        conn.execute("INSERT INTO r VALUES (5, 'a')").unwrap();
+        refused(
+            &conn,
+            "UPDATE r SET id = NULL",
+            "NOT NULL constraint failed: r.id",
+        );
+        refused(
+            &conn,
+            "INSERT INTO r VALUES (5, 'b') ON CONFLICT (id) DO UPDATE SET id = NULL",
+            "NOT NULL constraint failed: r.id",
+        );
+        refused(&conn, "INSERT INTO r VALUES (5, 'b')", "r.id");
+        assert_eq!(typed_rows(&conn, "SELECT id, v FROM r"), ["5|'a'"]);
+
+        // A missing key gets its DEFAULT, not a new rowid.
+        conn.execute("INSERT INTO d (v) VALUES ('x')").unwrap();
+        refused(&conn, "INSERT INTO d (v) VALUES ('y')", "d.id");
+        refused(
+            &conn,
+            "INSERT INTO d VALUES (NULL, 'y')",
+            "NOT NULL constraint failed: d.id",
+        );
+        assert_eq!(typed_rows(&conn, "SELECT id, v FROM d"), ["7|'x'"]);
+
+        assert_eq!(
+            typed_rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc {mvcc}"
+        );
+
+        // With SQLite's rule, NULL makes a new rowid.
+        let (_dialect, _db, sqlite_keys) =
+            typed_db(&format!("dialect_that_generates_keys_{mvcc}.db"));
+        if mvcc {
+            sqlite_keys.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        sqlite_keys
+            .execute("CREATE TABLE r (id BIGINT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        sqlite_keys
+            .execute("INSERT INTO r VALUES (NULL, 'a')")
+            .unwrap();
+        assert_eq!(typed_rows(&sqlite_keys, "SELECT id, v FROM r"), ["1|'a'"]);
+
+        conn.close().unwrap();
+        if mvcc {
+            // The test dialect cannot reload an MVCC schema: the schema table's rowids
+            // have no dialect type.
+            continue;
+        }
+        // A reloaded schema keeps the rule.
+        let db = open_db(&io, &path, dialect()).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        refused(
+            &conn,
+            "INSERT INTO r VALUES (NULL, 'a')",
+            "NOT NULL constraint failed: r.id",
+        );
+    }
+}
+
+/// A subquery, VALUES, CTE or view in FROM has typed columns. The outer statement
+/// sorts again only when the rows are not already in the types' order.
+#[test]
+fn typer_orders_the_rows_of_a_subquery_in_from() {
+    for mvcc in [false, true] {
+        let (_dialect, _db, conn) =
+            typed_db(&format!("typer_orders_the_rows_of_a_subquery_{mvcc}.db"));
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let check = |sql: &str, plan: &[&str], rows: &[&str]| {
+            assert_eq!(typed_plan(&conn, sql), plan, "mvcc {mvcc}: {sql}");
+            assert_eq!(typed_rows(&conn, sql), rows, "mvcc {mvcc}: {sql}");
+        };
+        conn.execute("CREATE TABLE k (a INTEGER, n ABSINT, b TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX k_a ON k (a)").unwrap();
+        conn.execute("CREATE VIEW w AS SELECT n, a FROM k").unwrap();
+        conn.execute(
+            "INSERT INTO k VALUES (1, '-3', 'b'), (2, 2, 'C'), (3, 3, 'B'), (4, NULL, 'a'), \
+             (5, '-1', NULL), (6, '-2', 'c')",
+        )
+        .unwrap();
+        let by_a = ["1", "2", "3", "4", "5", "6"];
+        let by_n = ["NULL", "-1", "2", "-2", "-3", "3"];
+
+        // The subquery has no order of its own: its rows are in its scan order.
+        check(
+            "SELECT a FROM (SELECT a FROM k) s ORDER BY a",
+            &["SCAN s", "SCAN k USING COVERING INDEX k_a"],
+            &by_a,
+        );
+        check(
+            "SELECT a FROM (SELECT a FROM (SELECT a FROM k) r) s ORDER BY a",
+            &["SCAN s", "SCAN r", "SCAN k USING COVERING INDEX k_a"],
+            &by_a,
+        );
+        check(
+            "SELECT n FROM (SELECT n FROM k) s ORDER BY n",
+            &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &by_n,
+        );
+        check(
+            "SELECT a FROM (SELECT pair(a, a) AS p, a FROM k) s ORDER BY a",
+            &["SCAN s", "SCAN k USING COVERING INDEX k_a"],
+            &by_a,
+        );
+
+        // The subquery sorts its rows. The statement sorts again only for another order.
+        check(
+            "SELECT a FROM (SELECT a FROM k ORDER BY a) s ORDER BY a",
+            &["SCAN s", "SCAN k USING COVERING INDEX k_a"],
+            &by_a,
+        );
+        check(
+            "SELECT a FROM (SELECT a FROM k ORDER BY a DESC) s ORDER BY a",
+            &[
+                "SCAN s",
+                "SCAN k USING COVERING INDEX k_a",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &by_a,
+        );
+        check(
+            "SELECT n FROM (SELECT n FROM k ORDER BY n) s ORDER BY n",
+            &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &by_n,
+        );
+        check(
+            "SELECT n FROM (SELECT n FROM k ORDER BY n) s ORDER BY n DESC",
+            &[
+                "SCAN s",
+                "SCAN k",
+                "USE SORTER FOR ORDER BY",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["-3", "3", "2", "-2", "-1", "NULL"],
+        );
+        check(
+            "SELECT a, n FROM (SELECT a, n FROM k ORDER BY n, a) s ORDER BY n",
+            &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &["4|NULL", "5|-1", "2|2", "6|-2", "1|-3", "3|3"],
+        );
+        check(
+            "SELECT a, n FROM (SELECT a, n FROM k ORDER BY n) s ORDER BY n, a",
+            &[
+                "SCAN s",
+                "SCAN k",
+                "USE SORTER FOR ORDER BY",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["4|NULL", "5|-1", "2|2", "6|-2", "1|-3", "3|3"],
+        );
+        // TEXT with `exact` has another order than plain TEXT.
+        check(
+            "SELECT x FROM (SELECT b COLLATE exact AS x FROM k ORDER BY 1) s ORDER BY x",
+            &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &["NULL", "'c'", "'b'", "'a'", "'C'", "'B'"],
+        );
+        check(
+            "SELECT x FROM (SELECT b COLLATE exact AS x FROM k ORDER BY b) s ORDER BY x",
+            &[
+                "SCAN s",
+                "SCAN k",
+                "USE SORTER FOR ORDER BY",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["NULL", "'c'", "'b'", "'a'", "'C'", "'B'"],
+        );
+        check(
+            "SELECT b FROM (SELECT b FROM k ORDER BY b) s ORDER BY b COLLATE exact",
+            &[
+                "SCAN s",
+                "SCAN k",
+                "USE SORTER FOR ORDER BY",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["NULL", "'c'", "'b'", "'a'", "'C'", "'B'"],
+        );
+
+        // GROUP BY rows are in key order, so equal keys are next to each other.
+        check(
+            "SELECT n FROM (SELECT n FROM k GROUP BY n) s ORDER BY n",
+            &["SCAN s", "SCAN k", "USE SORTER FOR GROUP BY"],
+            &["NULL", "-1", "2", "-3"],
+        );
+        check(
+            "SELECT DISTINCT n FROM (SELECT n FROM k ORDER BY n) s",
+            &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &["NULL", "-1", "2", "-3"],
+        );
+        check(
+            "SELECT n, count(*) FROM (SELECT n FROM k ORDER BY n) s GROUP BY n",
+            &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &["NULL|1", "-1|1", "2|2", "-3|2"],
+        );
+
+        check(
+            "SELECT * FROM (VALUES (3), (1), (2)) v ORDER BY 1",
+            &["SCAN v", "USE SORTER FOR ORDER BY"],
+            &["1", "2", "3"],
+        );
+        check(
+            "SELECT * FROM (VALUES ('b'), ('C'), ('a')) v ORDER BY 1",
+            &["SCAN v", "USE SORTER FOR ORDER BY"],
+            &["'C'", "'b'", "'a'"],
+        );
+
+        check(
+            "SELECT k.a, s.a FROM k JOIN (SELECT a FROM k) s ON k.a = s.a ORDER BY s.a",
+            &[
+                "SCAN s",
+                "SCAN k USING COVERING INDEX k_a",
+                "SEARCH k USING COVERING INDEX k_a (a=?)",
+            ],
+            &["1|1", "2|2", "3|3", "4|4", "5|5", "6|6"],
+        );
+        check(
+            "SELECT k.a, s.n FROM k JOIN (SELECT n FROM k ORDER BY n) s ON k.n = s.n \
+             ORDER BY s.n",
+            &[
+                "SCAN k",
+                "MATERIALIZE s",
+                "SCAN k",
+                "USE SORTER FOR ORDER BY",
+                "SEARCH s USING INDEX ephemeral_subquery_t3 (n=?)",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &[
+                "5|-1", "2|2", "2|-2", "6|2", "6|-2", "1|-3", "1|3", "3|-3", "3|3",
+            ],
+        );
+        check(
+            "SELECT k.a, s.a FROM k LEFT JOIN (SELECT a FROM k WHERE a < 4) s ON k.a = s.a \
+             ORDER BY k.a",
+            &[
+                "SCAN k USING COVERING INDEX k_a",
+                "MATERIALIZE s",
+                "SEARCH k USING COVERING INDEX k_a (a<?)",
+                "SEARCH s USING INDEX ephemeral_subquery_t3 (a=?) LEFT-JOIN",
+            ],
+            &["1|1", "2|2", "3|3", "4|NULL", "5|NULL", "6|NULL"],
+        );
+        // The second subquery is read from a temp table. The join searches a temp index on it
+        // in the order of ABSINT, so `-3` finds `3`.
+        check(
+            "SELECT s.a, r.a FROM (SELECT a, n FROM k LIMIT 5) s \
+             JOIN (SELECT a, n FROM k LIMIT 6) r ON s.n = r.n ORDER BY s.a, r.a",
+            &[
+                "SCAN s",
+                "SCAN k",
+                "MATERIALIZE r",
+                "SCAN k",
+                "SEARCH r USING INDEX ephemeral_subquery_t4 (n=?)",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["1|1", "1|3", "2|2", "2|6", "3|1", "3|3", "5|5"],
+        );
+        check(
+            "SELECT s.a FROM (SELECT a, n FROM k) s WHERE s.n = 3 ORDER BY s.a",
+            &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &["1", "3"],
+        );
+
+        check(
+            "WITH c AS (SELECT n FROM k ORDER BY n) SELECT n FROM c ORDER BY n",
+            &["SCAN c", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &by_n,
+        );
+        // A scan from the end of the stored rows gives the reverse order.
+        check(
+            "WITH c AS MATERIALIZED (SELECT n FROM k ORDER BY n) SELECT n FROM c \
+             ORDER BY n DESC",
+            &[
+                "MATERIALIZE c",
+                "SCAN k",
+                "USE SORTER FOR ORDER BY",
+                "SCAN c",
+            ],
+            &["3", "-3", "-2", "2", "-1", "NULL"],
+        );
+        check(
+            "WITH c AS (SELECT a, n FROM k) SELECT c.a FROM c JOIN c d ON c.n = d.n \
+             ORDER BY c.n",
+            &[
+                "MATERIALIZE c",
+                "SCAN k",
+                "SCAN c",
+                "SEARCH d USING INDEX ephemeral_subquery_t4 (n=?)",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["5", "2", "2", "6", "6", "1", "1", "3", "3"],
+        );
+        check(
+            "SELECT n FROM w ORDER BY n",
+            &["SCAN w", "SCAN k", "USE SORTER FOR ORDER BY"],
+            &by_n,
+        );
+        check(
+            "SELECT w.a, k.a FROM k JOIN w ON k.a = w.a ORDER BY w.a",
+            &[
+                "SCAN w",
+                "SCAN k",
+                "SEARCH k USING COVERING INDEX k_a (a=?)",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["1|1", "2|2", "3|3", "4|4", "5|5", "6|6"],
+        );
+
+        let error = typed_error(
+            &conn,
+            "SELECT p FROM (SELECT pair(a, a) AS p FROM k) s ORDER BY p",
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("could not identify an ordering operator for type pair"),
+            "mvcc {mvcc}: {error}"
+        );
+    }
+}
+
+/// A subquery that scans an index gives rows in the index key's order. Asking for that
+/// order needs no sort, and another order of the same column does.
+#[test]
+fn typer_orders_the_rows_of_a_subquery_with_an_index_of_the_dialect() {
+    let (_dialect, _db, conn) = typed_keys_db("typer_orders_the_rows_of_a_subquery_index.db");
+    conn.execute("CREATE INDEX k_n ON k (n)").unwrap();
+    conn.execute("CREATE INDEX k_b ON k (b)").unwrap();
+    let check = |sql: &str, plan: &[&str], rows: &[&str]| {
+        assert_eq!(typed_plan(&conn, sql), plan, "{sql}");
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    };
+    let by_n = ["NULL", "-1", "2", "-2", "-3", "3"];
+    check(
+        "SELECT n FROM (SELECT n FROM k) s ORDER BY n",
+        &["SCAN s", "SCAN k USING COVERING INDEX k_n"],
+        &by_n,
+    );
+    check(
+        "SELECT n FROM (SELECT n FROM (SELECT n FROM k) r) s ORDER BY n",
+        &["SCAN s", "SCAN r", "SCAN k USING COVERING INDEX k_n"],
+        &by_n,
+    );
+    check(
+        "SELECT n FROM (SELECT n FROM k ORDER BY n) s ORDER BY n",
+        &["SCAN s", "SCAN k USING COVERING INDEX k_n"],
+        &by_n,
+    );
+    check(
+        "SELECT n FROM (SELECT n FROM k GROUP BY n) s ORDER BY n",
+        &["SCAN s", "SCAN k USING COVERING INDEX k_n"],
+        &["NULL", "-1", "2", "-3"],
+    );
+    check(
+        "SELECT b FROM (SELECT b FROM k) s ORDER BY b",
+        &["SCAN s", "SCAN k USING COVERING INDEX k_b"],
+        &["NULL", "'C'", "'c'", "'b'", "'B'", "'a'"],
+    );
+    for sql in [
+        "SELECT x FROM (SELECT b COLLATE exact AS x FROM k) s ORDER BY x",
+        "SELECT b FROM (SELECT b FROM k) s ORDER BY b COLLATE exact",
+    ] {
+        check(
+            sql,
+            &[
+                "SCAN s",
+                "SCAN k USING COVERING INDEX k_b",
+                "USE SORTER FOR ORDER BY",
+            ],
+            &["NULL", "'c'", "'b'", "'a'", "'C'", "'B'"],
+        );
+    }
+    check(
+        "SELECT k.a, s.n FROM k JOIN (SELECT n FROM k) s ON k.n = s.n ORDER BY s.n",
+        &[
+            "SCAN s",
+            "SCAN k USING COVERING INDEX k_n",
+            "SEARCH k USING INDEX k_n (n=?)",
+        ],
+        &[
+            "5|-1", "2|2", "6|2", "2|-2", "6|-2", "1|-3", "3|-3", "1|3", "3|3",
+        ],
+    );
+    check(
+        "WITH c AS MATERIALIZED (SELECT n FROM k) SELECT n FROM c ORDER BY n DESC",
+        &["MATERIALIZE c", "SCAN k USING COVERING INDEX k_n", "SCAN c"],
+        &["3", "-3", "-2", "2", "-1", "NULL"],
+    );
+}
+
+/// RENAME has only the new name, so the column must keep the type that the dialect gave it.
+#[test]
+fn typer_keeps_the_type_of_a_renamed_column() {
+    let (_dialect, _db, conn) = typed_table_db("typer_keeps_the_type_of_a_renamed_column.db");
+    conn.execute("ALTER TABLE t RENAME COLUMN a TO n").unwrap();
+    // The test dialect's `%` joins the digits of two integers.
+    assert_eq!(
+        typed_rows(&conn, "SELECT n % 7, b FROM t"),
+        ["17|'x'", "27|'Y'", "37|NULL"]
+    );
+}
+
+/// ALTER TABLE updates `sqlite_schema`, a SQLite table, with its own UPDATE, so the typer
+/// gets only what the user wrote. The database opens again with the new definitions.
+#[test]
+fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
+    let open = |builder: crate::common::TempDatabaseBuilder| {
+        let dialect = Arc::new(typing::TypingDialect::default());
+        let db = builder.with_dialect(dialect.clone()).build();
+        (dialect, db)
+    };
+    let (dialect, db) = open(crate::common::TempDatabase::builder());
+    let path = db.path.clone();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'Y')")
+        .unwrap();
+    dialect.take_log();
+    // The typer gets nothing for the sqlite_schema update. For a new column with no DEFAULT
+    // it gets only the NULL that existing rows store, to check it against the column's type.
+    for (sql, hooks) in [
+        (
+            "ALTER TABLE t ADD COLUMN z INTEGER",
+            &[
+                "type_node Literal",
+                "assign z integer Default",
+                "finish Stored",
+                "finish_statement",
+            ][..],
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN d INTEGER",
+            &[
+                "type_node Literal",
+                "assign d integer Default",
+                "finish Stored",
+                "finish_statement",
+            ][..],
+        ),
+        ("ALTER TABLE t DROP COLUMN z", &["finish_statement"][..]),
+    ] {
+        conn.execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(dialect.take_log(), hooks, "{sql}");
+    }
+    // The view's text changes too. The typer types the view's query, which the user wrote.
+    conn.execute("CREATE VIEW v AS SELECT a, b FROM t").unwrap();
+    for sql in [
+        "ALTER TABLE t RENAME COLUMN b TO c",
+        "ALTER TABLE t RENAME TO u",
+    ] {
+        conn.execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    conn.execute("INSERT INTO u VALUES (3, 'z', 4)").unwrap();
+    let rows = ["1|'x'|NULL", "2|'Y'|NULL", "3|'z'|4"];
+    assert_eq!(typed_rows(&conn, "SELECT a, c, d FROM u ORDER BY a"), rows);
+    conn.close().unwrap();
+    drop(conn);
+    drop(db);
+
+    let (_dialect, db) = open(crate::common::TempDatabase::builder().with_db_path(&path));
+    let conn = db.connect_limbo();
+    assert_eq!(typed_rows(&conn, "SELECT a, c, d FROM u ORDER BY a"), rows);
+    assert_eq!(typed_rows(&conn, "SELECT c FROM v"), ["'x'", "'Y'", "'z'"]);
+    // The typer types the new column. `%` joins the digits of its operands.
+    assert_eq!(typed_rows(&conn, "SELECT d % 2 FROM u WHERE a = 3"), ["42"]);
+}
+
+/// A dialect with one state table, `st`. Its state is the number of rows of `st`. The
+/// table `w` can only be built when the state is loaded.
+struct DialectWithAStateTable;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for DialectWithAStateTable {
+    fn name(&self) -> &'static str {
+        "state-table-test"
     }
 
-    fn base(&self) -> &str {
-        "text"
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                state_tables: &["st"],
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            Ok(Value::build_text(value.to_string().to_uppercase()))
-        }))
+    fn apply_schema_state_rows(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        rows: &[SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.iter().all(|row| row.table == "st"));
+        schema.dialect_schema = Some(Arc::new(rows.len()));
+        Ok(())
     }
 
-    fn order(&self) -> Order {
-        Order::Stored
+    fn parse_table_sql(
+        &self,
+        schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<BTreeTable> {
+        if sql.starts_with("CREATE TABLE w ") && schema.dialect_schema.is_none() {
+            return Err(LimboError::InternalError(
+                "w is built before the state".into(),
+            ));
+        }
+        turso_sqlite::SqliteDialect.parse_table_sql(schema, sql, root_page)
     }
+}
+
+/// Open and reload build the state tables, give their rows to the dialect, and only then
+/// build the other tables. `w` is created before `st`, so creation order is not enough.
+#[test]
+fn a_load_gives_the_state_rows_to_the_dialect_before_it_builds_other_tables() {
+    let open = |builder: crate::common::TempDatabaseBuilder| {
+        builder
+            .with_dialect(Arc::new(DialectWithAStateTable))
+            .build()
+    };
+    let state_of = |conn: &Arc<Connection>| {
+        *conn
+            .current_schema()
+            .dialect_schema
+            .as_ref()
+            .expect("the load gave the rows to the dialect")
+            .downcast_ref::<usize>()
+            .unwrap()
+    };
+    let db = open(crate::common::TempDatabase::builder());
+    let path = db.path.clone();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE w (x)").unwrap();
+    conn.execute("CREATE INDEX wi ON w (x)").unwrap();
+    conn.execute("CREATE TABLE st (x)").unwrap();
+    conn.execute("INSERT INTO st VALUES (1), (2)").unwrap();
+    conn.execute("INSERT INTO w VALUES (7)").unwrap();
+
+    conn.force_reparse_schema_without_publish().unwrap();
+    assert_eq!(state_of(&conn), 2);
+    conn.close().unwrap();
+    drop(conn);
+    drop(db);
+
+    let db = open(crate::common::TempDatabase::builder().with_db_path(&path));
+    let conn = db.connect_limbo();
+    assert_eq!(state_of(&conn), 2);
+    let mut stmt = conn.prepare("SELECT x FROM w WHERE x = 7").unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(7)]]
+    );
+}
+
+/// The typer does not see the engine's own statements, such as the MVCC metadata
+/// statements at open, which read the untyped `rowid` of `sqlite_schema`.
+#[test]
+fn typer_does_not_get_the_statements_of_the_engine() {
+    let open = |builder: crate::common::TempDatabaseBuilder| {
+        let dialect = Arc::new(typing::TypingDialect::default());
+        let db = builder
+            .with_dialect(dialect.clone())
+            .with_opts(DatabaseOpts::new().with_mvcc(true))
+            .build();
+        (dialect, db)
+    };
+    let (dialect, db) = open(crate::common::TempDatabase::builder());
+    let path = db.path.clone();
+    let conn = db.connect_limbo();
+    assert_eq!(dialect.take_log(), [""; 0], "a new file");
+    conn.execute("CREATE TABLE t (a INTEGER UNIQUE, b TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'Y')")
+        .unwrap();
+    conn.close().unwrap();
+    drop(conn);
+    drop(db);
+
+    // The rows are in the logical log, so the open reads `sqlite_schema` to replay it.
+    let (dialect, db) = open(crate::common::TempDatabase::builder().with_db_path(&path));
+    let conn = db.connect_limbo();
+    assert_eq!(dialect.take_log(), [""; 0], "a file that is opened again");
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, b FROM t WHERE a = 2"),
+        ["2|'Y'"]
+    );
+    conn.execute("INSERT INTO t VALUES (3, 'z')").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, b FROM t ORDER BY a"),
+        ["1|'x'", "2|'Y'", "3|'z'"]
+    );
+}
+
+/// [typing::TypingDialect], whose triggers run their commands and then set NEW.a to '7'.
+/// No SQL syntax assigns to NEW, so the dialect's trigger compiler adds the assignment.
+#[derive(Default)]
+struct AssignsNewDialect(typing::TypingDialect);
+
+#[turso_macros::delegate(to = self.0)]
+impl Dialect for AssignsNewDialect {
+    fn compile_trigger_body(
+        &self,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        SqliteDialect.compile_trigger_body(trigger, builder)?;
+        builder.append_new_row_assignment(
+            &turso_core::ast::Name::exact("a".to_string()),
+            text_literal_7(),
+        )
+    }
+}
+
+/// The expression `'7'`, a text literal.
+fn text_literal_7() -> Expr {
+    let mut parser = turso_parser::parser::Parser::new(b"SELECT '7'");
+    let Some(Cmd::Stmt(Stmt::Select(select))) = parser.next_cmd().unwrap() else {
+        panic!("a SELECT parses to a SELECT");
+    };
+    let turso_core::ast::OneSelect::Select { mut columns, .. } = select.body.select else {
+        panic!("a plain SELECT");
+    };
+    let turso_core::ast::ResultColumn::Expr(expr, _) = columns.remove(0) else {
+        panic!("an expression column");
+    };
+    *expr
+}
+
+/// A typed database with `t(a INTEGER, b TEXT)` and an index on `a`, in [AssignsNewDialect].
+fn assigning_db(path: &str) -> Arc<Connection> {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, path, Arc::new(AssignsNewDialect::default())).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    conn.execute("CREATE INDEX ta ON t (a)").unwrap();
+    conn
+}
+
+/// A BEFORE INSERT trigger of a typed table sets NEW.a. The typer casts the text '7' to the
+/// integer column, so the row stores the integer 7.
+#[test]
+fn typed_before_insert_trigger_sets_new() {
+    let conn = assigning_db("assigns-new-insert.db");
+    conn.execute("CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
+    assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'x'"]);
+}
+
+/// A BEFORE UPDATE trigger of a typed table sets NEW.a, a column that SET does not change. The
+/// UPDATE writes the cast value and changes the index on `a`.
+#[test]
+fn typed_before_update_trigger_sets_new() {
+    let conn = assigning_db("assigns-new-update.db");
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    conn.execute("CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT 1; END")
+        .unwrap();
+    conn.execute("UPDATE t SET b = 'y'").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'y'"]);
+    assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'y'"]);
+    assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 1"), [""; 0]);
+}
+
+/// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]
+/// nodes, as a PostgreSQL parser writes them, and when they are SQLite's `Expr::Binary` nodes.
+#[test]
+fn unresolved_operators_give_the_rows_of_binary_operators() {
+    let open = |path: &str, dialect: Arc<dyn Dialect>| {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'x'), (4, NULL)")
+            .unwrap();
+        conn.execute("CREATE TABLE u (a INTEGER, c TEXT)").unwrap();
+        conn.execute("INSERT INTO u VALUES (1, 'p'), (2, 'q'), (4, 'r')")
+            .unwrap();
+        (db, conn)
+    };
+    let (_binary_db, binary) = open(
+        "binary-operators.db",
+        Arc::new(typing::TypingDialect::default()),
+    );
+    let dialect = Arc::new(UnresolvedOperatorsDialect {
+        inner: typing::TypingDialect::default(),
+    });
+    let (_unresolved_db, unresolved) = open("unresolved-operators.db", dialect.clone());
+    for (sql, rows) in [
+        // A column of a joined table, in WHERE and in ORDER BY.
+        (
+            "SELECT t.a, u.c FROM t JOIN u ON t.a = u.a WHERE t.a + u.a < 5 ORDER BY u.a + t.a",
+            &["1|'p'", "2|'q'"][..],
+        ),
+        // A column of the outer query in a correlated scalar subquery, in the select list.
+        (
+            "SELECT a, (SELECT u.c FROM u WHERE u.a = t.a + 1) || '!' FROM t ORDER BY a",
+            &["1|'q!'", "2|NULL", "3|'r!'", "4|NULL"],
+        ),
+        // A correlated scalar subquery under an operator in WHERE.
+        (
+            "SELECT a FROM t WHERE (SELECT count(*) FROM u WHERE u.a < t.a) = 2",
+            &["3", "4"],
+        ),
+        // The same expression in GROUP BY, in the select list and in ORDER BY. The test
+        // dialect sorts text in reverse.
+        (
+            "SELECT b || '!', count(*) FROM t GROUP BY b || '!' ORDER BY b || '!'",
+            &["NULL|1", "'y!'|1", "'x!'|2"],
+        ),
+    ] {
+        dialect.inner.take_log();
+        let actual = typed_rows(&unresolved, sql);
+        let log = dialect.inner.take_log();
+        assert!(
+            log.iter().any(|line| line == "type_node Unresolved"),
+            "{sql}: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|line| line == "type_node Binary"),
+            "{sql}: {log:?}"
+        );
+        assert_eq!(actual, typed_rows(&binary, sql), "{sql}");
+        assert_eq!(actual, rows, "{sql}");
+    }
+}
+
+/// The typed test dialect. Its parser writes each operator of a SELECT that the typer has as an
+/// [turso_core::ast::Unresolved::Operator], also in subqueries.
+struct UnresolvedOperatorsDialect {
+    inner: typing::TypingDialect,
+}
+
+#[turso_macros::delegate(to = self.inner)]
+impl Dialect for UnresolvedOperatorsDialect {
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        let (mut cmd, offset) = self.inner.parse(sql)?;
+        if let Some(Cmd::Stmt(Stmt::Select(select))) = &mut cmd {
+            unresolve_operators(select)?;
+        }
+        Ok((cmd, offset))
+    }
+}
+
+fn unresolve_operators(select: &mut turso_core::ast::Select) -> Result<()> {
+    use turso_core::ast::{OperatorName, Unresolved};
+    turso_core::rewrite_select_expressions(select, &mut |node| {
+        match node {
+            // AND, OR and IS are not operators in PostgreSQL, so they stay binary nodes.
+            Expr::Binary(_, operator, _) => {
+                if let Some(name) = typing::operator_name(*operator) {
+                    let Expr::Binary(left, _, right) = std::mem::take(node) else {
+                        unreachable!("the node is a binary operator");
+                    };
+                    *node = Expr::Unresolved(Box::new(Unresolved::Operator {
+                        name: OperatorName::unqualified(name),
+                        left: Some(*left),
+                        right: *right,
+                    }));
+                }
+            }
+            // The walk does not enter subqueries.
+            Expr::Subquery(select) | Expr::Exists(select) | Expr::InSelect { rhs: select, .. } => {
+                unresolve_operators(select)?
+            }
+            _ => {}
+        }
+        Ok(())
+    })
 }

@@ -20,3 +20,82 @@ test pragma-query-only-float-disable {
 expect {
     0
 }
+
+# SQLite refuses a write in query_only mode when the write transaction starts,
+# with the error of a read-only database.
+setup one_table {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+}
+
+@setup one_table
+test pragma-query-only-refuses-a-write-as-read-only {
+    PRAGMA query_only = 1;
+    INSERT INTO t VALUES (2);
+}
+expect error {
+    readonly
+}
+
+@setup one_table
+test pragma-query-only-refuses-a-pragma-write-as-read-only {
+    PRAGMA query_only = 1;
+    PRAGMA user_version = 5;
+}
+expect error {
+    readonly
+}
+
+# BEGIN IMMEDIATE and BEGIN EXCLUSIVE start a write transaction, so query_only
+# refuses them. A deferred BEGIN starts none.
+test pragma-query-only-refuses-begin-immediate {
+    PRAGMA query_only = 1;
+    BEGIN IMMEDIATE;
+}
+expect error {
+    readonly
+}
+
+test pragma-query-only-refuses-begin-exclusive {
+    PRAGMA query_only = 1;
+    BEGIN EXCLUSIVE;
+}
+expect error {
+    readonly
+}
+
+@setup one_table
+test pragma-query-only-allows-a-deferred-transaction {
+    PRAGMA query_only = 1;
+    BEGIN;
+    SELECT a FROM t;
+    COMMIT;
+}
+expect {
+    1
+}
+
+# query_only that is set in a write transaction refuses the next write, and
+# the COMMIT keeps the writes before it.
+@setup one_table
+test pragma-query-only-set-in-a-write-transaction {
+    BEGIN;
+    INSERT INTO t VALUES (2);
+    PRAGMA query_only = 1;
+    INSERT INTO t VALUES (3);
+}
+expect error {
+    readonly
+}
+
+@setup one_table
+test pragma-query-only-commits-the-writes-before-it {
+    BEGIN;
+    INSERT INTO t VALUES (2);
+    PRAGMA query_only = 1;
+    COMMIT;
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}

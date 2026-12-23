@@ -6,7 +6,7 @@ use clap::{command, Parser};
 /// Transaction mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[clap(rename_all = "lowercase")]
-pub enum TxMode {
+pub(crate) enum TxMode {
     /// SQLite transaction mode with single-writer, multiple-reader semantics.
     SQLite,
     /// Concurrent transaction mode with multiple-writer, multiple-reader semantics.
@@ -28,11 +28,16 @@ impl fmt::Display for TxMode {
 #[command(args_override_self = true)]
 pub struct Opts {
     #[clap(long, conflicts_with = "db_ref", help = "Run the FTS workload")]
-    pub fts: bool,
+    pub(crate) fts: bool,
+
+    /// Create a read-only AFTER trigger on each generated table. On by default;
+    /// pass `--triggers false` to turn it off.
+    #[clap(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub(crate) triggers: bool,
 
     /// Transaction mode
     #[clap(long, help = "transaction mode", default_value_t = TxMode::SQLite)]
-    pub tx_mode: TxMode,
+    pub(crate) tx_mode: TxMode,
 
     /// Number of threads to run
     #[clap(short = 't', long, help = "the number of threads", default_value_t = 1)]
@@ -49,18 +54,18 @@ pub struct Opts {
 
     /// Database file
     #[clap(short = 'd', long, help = "database file")]
-    pub db_file: Option<String>,
+    pub(crate) db_file: Option<String>,
 
     /// Select VFS
     #[clap(
         long,
         help = "Select VFS. options are io_uring (if feature enabled), win_iocp (if feature enabled), memory, memory_yield (defers every IO completion to force yield points), and syscall"
     )]
-    pub vfs: Option<String>,
+    pub(crate) vfs: Option<String>,
 
     /// Number of tables to use
     #[clap(long, help = "Select number of tables to create")]
-    pub tables: Option<usize>,
+    pub(crate) tables: Option<usize>,
 
     /// Busy timeout in milliseconds
     #[clap(
@@ -68,20 +73,20 @@ pub struct Opts {
         help = "Set busy timeout in milliseconds",
         default_value_t = 5000
     )]
-    pub busy_timeout: u64,
+    pub(crate) busy_timeout: u64,
 
     #[clap(
         long,
         help = "Skip the integrity checks that run during and after the workload"
     )]
-    pub skip_integrity_check: bool,
+    pub(crate) skip_integrity_check: bool,
 
     /// Random seed for reproducibility
     #[clap(long, help = "Random seed for reproducibility")]
     pub seed: Option<u64>,
 
     #[clap(long, help = "Reference DB to take schema and initial state")]
-    pub db_ref: Option<PathBuf>,
+    pub(crate) db_ref: Option<PathBuf>,
 
     #[clap(
         long,

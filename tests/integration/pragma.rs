@@ -1,10 +1,14 @@
 use crate::assertions::{AssertColumn, Cell};
-use crate::common::{limbo_exec_rows, TempDatabase};
+use crate::common::{limbo_exec_rows, rng_from_time_or_env, TempDatabase};
 use crate::queued_io::QueuedIo;
 use asserting::prelude::*;
+use rand::Rng;
 use rusqlite::types::Value as RValue;
 use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, IOResult, SessionRole, StepResult, Value};
+use turso_core::{
+    ConnectOpts, Connection, Database, IOResult, LimboError, SessionRole, StepResult, StorageStats,
+    Value,
+};
 use turso_sqlite::SqliteDialect;
 
 #[turso_macros::test(mvcc)]
@@ -505,14 +509,167 @@ fn test_storage_stats_returns_io_and_matches_pragmas() -> anyhow::Result<()> {
     let pragma = |name: &str| -> anyhow::Result<i64> {
         Ok(conn.pragma_query(name)?[0][0].as_int().unwrap())
     };
-    assert_eq!(stats.page_size as i64, pragma("page_size")?);
-    assert_eq!(stats.page_count as i64, pragma("page_count")?);
-    assert_eq!(stats.freelist_count as i64, pragma("freelist_count")?);
-    assert!(stats.freelist_count > 0, "{stats:?}");
-    assert_eq!(stats.logical_log_bytes, 0);
+    assert_eq!(stats.page_size() as i64, pragma("page_size")?);
+    assert_eq!(stats.page_count() as i64, pragma("page_count")?);
+    assert_eq!(stats.freelist_count() as i64, pragma("freelist_count")?);
+    assert!(stats.freelist_count() > 0, "{stats:?}");
+    assert_eq!(stats.logical_log_bytes(), 0);
     // The read ended its read transaction, so the connection can write.
     conn.execute("INSERT INTO t1 VALUES (1)")?;
     Ok(())
+}
+
+/// After any writes and a checkpoint, the used bytes and the free bytes
+/// add up to the file bytes, and the database file has that size.
+#[turso_macros::test(mvcc)]
+fn test_storage_stats_sizes_add_up_to_the_database_file(db: TempDatabase) {
+    let (mut rng, seed) = rng_from_time_or_env();
+    println!("seed: {seed}");
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b)")
+        .unwrap();
+    for step in 0..20 {
+        let write = if rng.random_bool(0.7) {
+            let bytes = rng.random_range(1..20_000);
+            format!("INSERT INTO t(b) VALUES (randomblob({bytes}))")
+        } else {
+            let divisor = rng.random_range(1..4);
+            format!("DELETE FROM t WHERE id % {divisor} = 0")
+        };
+        conn.execute(&write).unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        let stats = read_storage_stats(&db, &conn).unwrap();
+        let context = format!("seed {seed}, step {step}, after {write}: {stats:?}");
+        assert_eq!(
+            stats.used_bytes() + stats.free_bytes(),
+            stats.file_bytes(),
+            "{context}"
+        );
+        assert_eq!(
+            stats.file_bytes(),
+            std::fs::metadata(&db.path).unwrap().len(),
+            "{context}"
+        );
+    }
+}
+
+/// A database that has no pages has 0 free pages in 0 pages. These equal
+/// counts are not a damaged header, and each size is 0.
+#[test]
+fn test_storage_stats_of_a_database_without_pages_are_zero() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    let stats = read_storage_stats(&db, &conn).unwrap();
+
+    assert_eq!(stats.page_count(), 0);
+    assert_eq!(stats.freelist_count(), 0);
+    assert_eq!(stats.file_bytes(), 0);
+    assert_eq!(stats.free_bytes(), 0);
+    assert_eq!(stats.used_bytes(), 0);
+}
+
+/// A DELETE leaves its pages in the database file, so their bytes move
+/// from the used bytes to the free bytes.
+#[turso_macros::test(mvcc)]
+fn test_storage_stats_count_the_pages_of_deleted_rows_as_free(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let full = read_storage_stats(&db, &conn).unwrap();
+
+    conn.execute("DELETE FROM t").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let emptied = read_storage_stats(&db, &conn).unwrap();
+
+    assert!(
+        emptied.free_bytes() > full.free_bytes(),
+        "{full:?} {emptied:?}"
+    );
+    let freed = emptied.free_bytes() - full.free_bytes();
+    assert_eq!(emptied.file_bytes(), full.file_bytes());
+    assert_eq!(emptied.used_bytes(), full.used_bytes() - freed);
+}
+
+/// Under MVCC a committed row is only in the logical log until a
+/// checkpoint, so the used bytes count it only after the checkpoint.
+#[test]
+fn test_storage_stats_count_mvcc_rows_as_used_after_a_checkpoint() {
+    let db = TempDatabase::new_with_mvcc("storage-stats-mvcc.db");
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let before = read_storage_stats(&db, &conn).unwrap();
+
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let in_log = read_storage_stats(&db, &conn).unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let checkpointed = read_storage_stats(&db, &conn).unwrap();
+
+    assert_eq!(in_log.used_bytes(), before.used_bytes());
+    assert!(
+        in_log.logical_log_bytes() > before.logical_log_bytes(),
+        "{before:?} {in_log:?}"
+    );
+    assert!(
+        checkpointed.used_bytes() > in_log.used_bytes(),
+        "{in_log:?} {checkpointed:?}"
+    );
+    assert_eq!(checkpointed.logical_log_bytes(), 0);
+}
+
+/// Page 1 is never free. So a header that counts as many free pages as
+/// pages, or more, is damaged. The read reports the damage, and gives no
+/// size.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_storage_stats_refuses_as_many_free_pages_as_pages(db: TempDatabase) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let page_count = read_storage_stats(&db, &conn).unwrap().page_count();
+    // Close the database, so that the next open reads the header from the
+    // file.
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+
+    for free_pages in [page_count, page_count + 1] {
+        // The 4 bytes at offset 36 of the header are the count of freelist
+        // pages.
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(36)).unwrap();
+        file.write_all(&free_pages.to_be_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        let error = read_storage_stats(&db, &conn).unwrap_err();
+        assert!(
+            matches!(error, turso_core::LimboError::Corrupt(_)),
+            "{free_pages} free pages in {page_count} pages: {error}"
+        );
+    }
+}
+
+/// Reads the storage stats of `conn`, and waits for the page reads.
+fn read_storage_stats(
+    db: &TempDatabase,
+    conn: &Arc<Connection>,
+) -> turso_core::Result<StorageStats> {
+    let mut read = conn.storage_stats();
+    loop {
+        match read.read()? {
+            IOResult::Done(stats) => return Ok(stats),
+            IOResult::IO(completions) => completions.wait(&*db.io)?,
+        }
+    }
 }
 
 /// A pragma table-valued function must wait for the page reads of the
@@ -540,5 +697,21 @@ fn test_pragma_vtab_waits_for_io() -> anyhow::Result<()> {
         vec![Value::from_i64(1), Value::from_text("ok")],
         vec![Value::from_i64(2), Value::from_text("ok")],
     ]);
+    Ok(())
+}
+
+/// SQLite refuses a write in query_only mode when the write transaction starts,
+/// and not when it compiles the statement. So a write statement prepares, and
+/// EXPLAIN of a write runs.
+#[turso_macros::test]
+fn query_only_refuses_a_write_when_it_runs(db: TempDatabase) -> anyhow::Result<()> {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("PRAGMA query_only = 1")?;
+    let mut stmt = conn.prepare("INSERT INTO t VALUES (1)")?;
+    let err = stmt.run_ignore_rows().unwrap_err();
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+    conn.prepare("EXPLAIN INSERT INTO t VALUES (1)")?
+        .run_ignore_rows()?;
     Ok(())
 }

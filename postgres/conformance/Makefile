@@ -21,13 +21,38 @@ else
     FUZZER_TARGET_DIR := debug
 endif
 
-# Honor a CARGO_TARGET_DIR override; default to the workspace target dir.
-TARGET_ROOT := $(or $(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
+# A debug build of the runner is enough when the runner does not run Turso
+# itself, as against a PostgreSQL server. SQLTEST_RUNNER_DEBUG=1 selects it.
+ifdef SQLTEST_RUNNER_DEBUG
+    RUNNER_PROFILE :=
+    RUNNER_TARGET_DIR := debug
+else
+    RUNNER_PROFILE := $(CARGO_PROFILE)
+    RUNNER_TARGET_DIR := $(TARGET_DIR)
+endif
+
+# Ask Cargo for its target directory, because CARGO_TARGET_DIR,
+# CARGO_BUILD_TARGET_DIR and the configuration files of Cargo can all set it.
+# $(shell) does not get variables from the make command line, so pass them.
+TARGET_ROOT := $(shell cd $(ROOT_DIR) && $(foreach v,CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR,$(if $($(v)),$(v)="$($(v))")) scripts/cargo-target-dir)
+ifeq ($(TARGET_ROOT),)
+    $(error scripts/cargo-target-dir printed no directory)
+endif
+# Cargo reads a relative directory from the current directory, which is not the
+# same in all recipes. Give all of them the absolute path.
+override CARGO_TARGET_DIR := $(TARGET_ROOT)
+export CARGO_TARGET_DIR
 TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
 FUZZ_ARGS ?= --cases 100
-SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(CARGO_PROFILE)
+# `cargo run` finds the runner that it built, also when a setting such as
+# CARGO_BUILD_TARGET changes the path. See PREBUILT below.
+ifdef PREBUILT
+    SQLTEST := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest-pg
+else
+    SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(RUNNER_PROFILE)
+endif
 
 # Test corpora (relative to this directory)
 PG_TESTS := pg-sqltests
@@ -39,22 +64,34 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
 
-# Build both tursopg and the sqltest runner
+# CI builds in a separate step and sets PREBUILT=1. Then the run targets use
+# the binaries as they are and do not call cargo again.
+ifdef PREBUILT
+build build-tursopg build-runner:
+else
+# Build both tursopg and the sqltest runner. One cargo command builds
+# turso_core once. Two commands build it two times, because the packages turn
+# on different features of it. One command cannot build two profiles.
+ifeq ($(RUNNER_PROFILE),$(CARGO_PROFILE))
+build:
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --package sqltest-pg
+else
 build: build-tursopg build-runner
+endif
 
-# Build the tursopg server binary, with the test_assign trigger function that
-# the tests use
+# Build the tursopg server binary
 build-tursopg:
-	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --features test_assign
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg
 
 # Build the sqltest runner
 build-runner:
-	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(CARGO_PROFILE)
+	cd $(ROOT_DIR) && cargo build $(RUNNER_PROFILE) --package sqltest-pg
+endif
 
 # Check syntax of all test files
 check: build-runner
@@ -124,7 +161,10 @@ run-identifier-fuzzer:
 build-dump-fuzzer:
 	cd $(ROOT_DIR) && cargo build $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer
 
-test-pgdump: build-tursopg build-dump-fuzzer
+test-pgdump-integration: build-tursopg
+	./with-postgres.sh sh -c 'cd $(ROOT_DIR) && TURSOPG_BINARY="$(TURSOPG)" cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer --test pg_dump -- --ignored'
+
+test-pgdump: build-tursopg build-dump-fuzzer test-pgdump-integration
 	cd $(ROOT_DIR) && cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer
 	@for fixture in $(or $(FILE),$(wildcard pgdump/*.sql)); do \
 		./with-postgres.sh "$(PGDUMP_FUZZER)" --binary "$(TURSOPG)" --output pgdump/results replay "$$fixture" || exit $$?; \

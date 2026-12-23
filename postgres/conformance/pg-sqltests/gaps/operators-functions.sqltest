@@ -21,7 +21,7 @@ setup v_x_with_rows {
     INSERT INTO v VALUES (1), (NULL), (2);
 }
 
-@backend postgres
+# The name is from the time when this setup ran only on PostgreSQL.
 setup auth_role_from_claims_on_postgres {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'))::text $$;
@@ -132,7 +132,6 @@ expect {
 
 # B-15: LIKE ANY(array)
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "syntax:any-all"
 test like-any-array {
     SELECT id FROM t WHERE s LIKE ANY (ARRAY['ab%','a_c']) ORDER BY id;
 }
@@ -141,12 +140,9 @@ expect {
     3
     4
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-16: ILIKE ALL(array)
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "syntax:any-all"
 test ilike-all-array {
     SELECT id FROM t WHERE s ILIKE ALL (ARRAY['a%','%c']) ORDER BY id;
 }
@@ -155,8 +151,6 @@ expect {
     3
     4
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-17: ~ regex is case-sensitive
 @setup t_id_s_n_arr_ia_j_ok_with_rows
@@ -199,15 +193,12 @@ expect {
 }
 
 # B-26: > ALL / < ANY (non-equality)
-@compat-gap "syntax:any-all"
 test all-any-non-equality {
     SELECT 3 > ALL (ARRAY[1,2]), 1 < ANY (ARRAY[0,2]);
 }
 expect {
     t|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-28: = ANY(array) with NULL element
 test any-array-with-null-element {
@@ -285,7 +276,6 @@ expect {
 
 # B-38: unnest
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:unnest"
 test unnest {
     SELECT unnest(arr) FROM t WHERE id = 1;
 }
@@ -293,8 +283,6 @@ expect {
     a
     b
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-41: jsonb -> int index
 @setup t_id_s_n_arr_ia_j_ok_with_rows
@@ -450,8 +438,10 @@ test to-tsvector-output {
 expect {
     'brown':3 'fox':4 'quick':2
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function regconfigin is not supported
+}
 
 # B-60: int4range @> elem
 @compat-gap "operator:int4range @> int4"
@@ -461,8 +451,10 @@ test int4range-elem {
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function int4range\(integer, integer\) is not supported
+}
 
 # B-61: range overlap / strictly left / adjacent
 @compat-gap "operator:int4range && int4range"
@@ -483,56 +475,46 @@ test tstzrange-contains {
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function tstzrange\(timestamp with time zone, timestamp with time zone\) is not supported
+}
 
 # B-63: json_build_object
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:json_build_object"
 test json-build-object {
     SELECT json_build_object('id', id, 's', s) FROM t WHERE id = 1;
 }
 expect {
     {"id" : 1, "s" : "abc"}
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-64: jsonb_build_object
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:jsonb_build_object"
 test jsonb-build-object {
     SELECT jsonb_build_object('id', id, 's', s) FROM t WHERE id = 1;
 }
 expect {
     {"s": "abc", "id": 1}
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-65: json_agg
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:json_agg"
 test json-agg {
     SELECT json_agg(id ORDER BY id) FROM t;
 }
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-66: jsonb_agg
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:jsonb_agg"
 test jsonb-agg {
     SELECT jsonb_agg(id ORDER BY id) FROM t;
 }
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-70: array_to_json
 @setup t_id_s_n_arr_ia_j_ok_with_rows
@@ -545,36 +527,35 @@ expect {
 
 # B-71: json_object_agg
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:json_object_agg"
 test json-object-agg {
     SELECT json_object_agg(s, n ORDER BY id) FROM t WHERE id < 3;
 }
 expect {
     { "abc" : 10, "Abd" : null }
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-72: coalesce(json_agg(...), '[]')
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:json_agg"
 test coalesce-json-agg {
     SELECT coalesce(json_agg(id), '[]') FROM t WHERE id > 99;
 }
 expect {
     []
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-73: count(*) OVER ()
 @setup t_id_s_n_arr_ia_j_ok_with_rows
+@compat-gap "syntax:window-function"
 test count-over {
     SELECT id, count(*) OVER () FROM t ORDER BY id LIMIT 2;
 }
 expect {
     1|4
     2|4
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 # B-74: string_agg ORDER BY
@@ -635,15 +616,12 @@ expect {
 }
 
 # B-81: pg_typeof
-@compat-gap "function:pg_typeof"
 test pg-typeof {
     SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof('a'::text), pg_typeof(true);
 }
 expect {
     integer|numeric|text|boolean
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-82: integer division truncates
 test integer-division-truncates {
@@ -654,15 +632,12 @@ expect {
 }
 
 # B-83: ^ is power
-@compat-gap "operator:float8 ^ float8"
 test caret-is-the-power-operator {
     SELECT 2 ^ 3;
 }
 expect {
     8
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-84: || with NULL and int
 test with-null-and-int {
@@ -768,15 +743,11 @@ expect {
 }
 
 # B-94: lower/upper non-ASCII
-@compat-gap "function:upper"
 test lower-upper-non-ascii {
     SELECT upper('äb'), lower('ÄB');
 }
 expect {
     ÄB|äb
-}
-expect @tursopg {
-    äB|Äb
 }
 
 # B-95: string comparison order
@@ -820,7 +791,6 @@ expect {
 expect @tursopg error {}
 
 # B-100: TRUNCATE a, b
-@compat-gap "syntax:truncate"
 test truncate-a-b {
     CREATE TABLE a (x int);
     CREATE TABLE b (x int);
@@ -832,8 +802,6 @@ test truncate-a-b {
 expect {
     0|0
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-101: UPDATE ... FROM
 @setup t_id_s_n_arr_ia_j_ok_with_rows
@@ -893,7 +861,6 @@ expect {
 }
 
 # B-120: jsonb_array_elements
-@compat-gap "function:jsonb_array_elements"
 test jsonb-array-elements {
     SELECT value FROM jsonb_array_elements('[1, {"a": 2}]');
 }
@@ -901,41 +868,30 @@ expect {
     1
     {"a": 2}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-121: jsonb_each
-@compat-gap "function:jsonb_each"
 test jsonb-each {
     SELECT key, value FROM jsonb_each('{"a": 1}');
 }
 expect {
     a|1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-122: jsonb_set / || / - operators
-@compat-gap "function:jsonb_set"
 test jsonb-set-operators {
     SELECT jsonb_set('{"a":1}', '{a}', '2'), '{"a":1}'::jsonb || '{"b":2}'::jsonb, '{"a":1,"b":2}'::jsonb - 'a';
 }
 expect {
     {"a": 2}|{"a": 1, "b": 2}|{"b": 2}
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 # B-123: jsonb_typeof / jsonb_array_length
-@compat-gap "function:jsonb_typeof"
 test jsonb-typeof-jsonb-array-length {
     SELECT jsonb_typeof('[1]'), jsonb_array_length('[1,2]');
 }
 expect {
     array|2
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-108: generate_series column alias
 test generate-series-column-alias {
@@ -986,7 +942,7 @@ expect raw {
 [{"id":1,"s":"abc"}, 
  {"id":2,"s":"Abd"}]
 }
-@sqlstate 42703
+@sqlstate 0A000
 expect @tursopg error {}
 
 # The name of a function in FROM that returns one value for each row is the
@@ -1053,20 +1009,13 @@ expect {
 }
 
 # B-116: to_char(timestamptz)
-@compat-gap "function:to_char"
 test to-char-timestamptz {
     SELECT to_char('2026-10-08 12:00:00+00'::timestamptz, 'YYYY-MM-DD HH24:MI');
 }
 expect {
     2026-10-08 12:00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-# PostgreSQL has no to_char for boolean, text or jsonb. tursopg decides from
-# each row's value, so it formats a row that holds a number and returns NULL
-# for a NULL row.
-@compat-gap "function:to_char"
 test to-char-boolean-column {
     CREATE TABLE to_char_flags (flag boolean);
     INSERT INTO to_char_flags VALUES (true);
@@ -1076,11 +1025,7 @@ test to-char-boolean-column {
 expect error {
     function to_char\(boolean, unknown\) does not exist
 }
-expect @tursopg raw {
-  1
-}
 
-@compat-gap "function:to_char"
 test to-char-text-column {
     CREATE TABLE to_char_texts (t text);
     INSERT INTO to_char_texts VALUES ('12');
@@ -1090,11 +1035,7 @@ test to-char-text-column {
 expect error {
     function to_char\(text, unknown\) does not exist
 }
-expect @tursopg raw {
- 12
-}
 
-@compat-gap "function:to_char"
 test to-char-jsonb-column {
     CREATE TABLE to_char_documents (doc jsonb);
     INSERT INTO to_char_documents VALUES ('12');
@@ -1104,20 +1045,14 @@ test to-char-jsonb-column {
 expect error {
     function to_char\(jsonb, unknown\) does not exist
 }
-expect @tursopg raw {
- 12
-}
 
 # to_timestamp(double precision)
-@compat-gap "function:to_timestamp"
 test to-timestamp-epoch {
     SELECT to_timestamp(0);
 }
 expect {
     1970-01-01 00:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-124: 64 nested scalar subqueries
 @compat-gap "syntax:nested-subquery"
@@ -1127,12 +1062,11 @@ test nested-scalar-subqueries-64-deep {
 expect {
     1
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-126: auth.role() reads the role claim
 @setup auth_role_from_claims_on_postgres
-@compat-gap "syntax:create-function"
 test auth-role-reads-the-role-claim {
     SELECT set_config('request.jwt.claims', '{"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}', false);
     SELECT auth.role();
@@ -1141,20 +1075,14 @@ expect {
     {"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}
     authenticated
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-128: jsonb || concatenates two objects
 # B-122 also uses ||. tursopg concatenates the text of the two values.
-@compat-gap "operator:jsonb || jsonb"
 test jsonb-concatenates-two-objects {
     SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
 }
 expect {
     {"a": 1, "b": 2}
-}
-expect @tursopg {
-    {"a": 1}{"b": 2}
 }
 
 # B-130: 16 nested scalar subqueries
@@ -1166,67 +1094,48 @@ test nested-scalar-subqueries-16-deep {
 expect {
     1
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-131: pg_options_to_table with a column alias list
-@compat-gap "function:pg_options_to_table"
 test pg-options-to-table-with-a-column-alias-list {
     SELECT o.k, o.v FROM pg_options_to_table(ARRAY['a=1']) AS o(k, v);
 }
 expect {
     a|1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-132: pg_size_pretty
-@compat-gap "function:pg_size_pretty"
 test pg-size-pretty {
     SELECT pg_size_pretty(8192::bigint), pg_size_pretty(10485760::bigint);
 }
 expect {
     8192 bytes|10 MB
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # to_char with the numeric format patterns: PostgreSQL's answers recorded
 # below come from PostgreSQL 18; the tursopg answers are filled in from a run.
-@compat-gap "function:to_char"
 test to-char-group-separator-bigint {
     SELECT to_char(100000::bigint, '999,999');
 }
 expect raw {
  100,000
 }
-expect @tursopg raw {
- 100000
-}
 
-@compat-gap "function:to_char"
 test to-char-fm-no-leading-space {
     SELECT to_char(12, 'FM999');
 }
 expect {
     12
 }
-expect @tursopg raw {
- 12
-}
 
-@compat-gap "function:to_char"
 test to-char-overflow-hashes {
     SELECT to_char(12345, '999'), to_char(99.99, '9.9');
 }
 expect raw {
  ###| #.#
 }
-expect @tursopg raw {
- 12345| 100.0
-}
 
-@compat-gap "function:to_char"
 test to-char-unknown-literal-is-ambiguous {
     SELECT to_char('12', '99');
 }
@@ -1234,20 +1143,13 @@ test to-char-unknown-literal-is-ambiguous {
 expect error {
     function to_char\(unknown, unknown\) is not unique
 }
-expect @tursopg raw {
- 12
-}
 
 # Unquoted C folds to c, and PostgreSQL has no collation named "c".
-@compat-gap "syntax:collate"
 test unquoted-collate-c-does-not-exist {
     SELECT 'a' COLLATE C;
 }
 @sqlstate 42704
 expect error {}
-expect @tursopg {
-    a
-}
 
 # The default collation of the database is en_US.utf8 in PostgreSQL 18;
 # tursopg compares text bytewise, so uppercase sorts before lowercase.
@@ -1268,13 +1170,58 @@ expect @tursopg {
     b
 }
 
-@compat-gap "function:pg_is_in_recovery"
-test pg-is-in-recovery-is-false-on-a-primary {
-    SELECT pg_is_in_recovery();
+test percentile-disc-of-numeric {
+    CREATE TABLE demo (n numeric);
+    INSERT INTO demo VALUES (1.5), (2.5), (3.5);
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY n) FROM demo;
 }
 expect {
-    f
+    2.5
 }
-expect @tursopg {
-    t
+
+test percentile-disc-of-inet {
+    CREATE TABLE demo (ip inet);
+    INSERT INTO demo VALUES ('10.0.0.1'), ('10.0.0.2'), ('10.0.0.3');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ip) FROM demo;
+}
+expect {
+    10.0.0.2
+}
+
+test mode-of-an-untyped-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY 'a');
+}
+@sqlstate 42804
+expect error {}
+
+test mode-of-a-null-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY NULL) IS NULL;
+}
+@sqlstate 42804
+expect error {}
+
+# The SQL/JSON constructors are syntax of their own, and not calls of
+# functions of pg_proc.
+@compat-gap "syntax:sql-json"
+test sql-json-constructor-json {
+    SELECT JSON('1');
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    JSON\(\) is not supported
+}
+
+@compat-gap "syntax:sql-json"
+test sql-json-constructor-json-array {
+    SELECT JSON_ARRAY(1, 2);
+}
+expect {
+    [1, 2]
+}
+@sqlstate 0A000
+expect @tursopg error {
+    JSON_ARRAY\(\) is not supported
 }

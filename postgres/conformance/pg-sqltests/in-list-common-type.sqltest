@@ -1,0 +1,50 @@
+# `x IN (a, b, c)` puts the items that read no column of its own query into
+# one array, of the common type of x and those items, and compares x with
+# each other item alone. 0.1000000000000000000001 and 0.1 are different
+# numerics but the same float8, so the answer shows which way an item went.
+
+@database :memory:
+
+setup numbers {
+    CREATE TABLE outer_numbers (n numeric);
+    INSERT INTO outer_numbers VALUES (0.1);
+}
+
+test uncorrelated-subquery-goes-into-the-array {
+    SELECT 0.1000000000000000000001 IN ((SELECT 0.1::numeric), 2::float8);
+}
+expect {
+    t
+}
+
+@setup numbers
+test column-of-the-same-query-is-compared-alone {
+    SELECT 0.1000000000000000000001 IN (n, 2::float8) FROM outer_numbers;
+}
+expect {
+    f
+}
+
+@setup numbers
+test column-of-the-outer-query-goes-into-the-array {
+    SELECT (SELECT 0.1000000000000000000001 IN (n, 2::float8)) FROM outer_numbers;
+}
+expect {
+    t
+}
+
+@setup numbers
+test subquery-that-reads-the-same-query-is-compared-alone {
+    SELECT 0.1000000000000000000001 IN ((SELECT (SELECT n)), 2::float8) FROM outer_numbers;
+}
+expect {
+    f
+}
+
+@setup numbers
+test subquery-that-reads-the-outer-query-goes-into-the-array {
+    SELECT (SELECT 0.1000000000000000000001 IN ((SELECT n), 2::float8)) FROM outer_numbers;
+}
+expect {
+    t
+}

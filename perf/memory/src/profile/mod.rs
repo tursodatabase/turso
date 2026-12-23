@@ -1,4 +1,5 @@
 pub mod checkpoint;
+pub mod indexed_insert;
 pub mod insert;
 pub mod mixed;
 pub mod read;
@@ -9,7 +10,7 @@ pub mod update_churn;
 
 /// Fixed RNG seed so randomized profiles generate the same workload on every
 /// run, keeping benchmark measurements comparable across runs.
-pub const WORKLOAD_RNG_SEED: u64 = 0x7475_7273_6f5f_6462;
+const WORKLOAD_RNG_SEED: u64 = 0x7475_7273_6f5f_6462;
 
 /// A phase of the workload. Memory snapshots are taken at phase boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub enum Phase {
 /// A single unit of work the benchmark should execute.
 pub struct WorkItem {
     pub sql: String,
-    pub params: Vec<turso::Value>,
+    pub(crate) params: Vec<turso::Value>,
 }
 
 /// Trait that workload profiles implement to generate SQL workloads.

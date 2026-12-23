@@ -278,7 +278,8 @@ fn gap_a_69_untyped_1_2026_10_08_14_00_02_into_timestamptz_c(db: TempDatabase) {
 fn gap_a_70_insert_jsonb_text_param_into_jsonb_column(db: TempDatabase) {
     let out = GapCase {
         setup: &["CREATE TABLE t (j jsonb)"],
-        sql: "INSERT INTO t VALUES ($1) RETURNING j",
+        // The embedded API returns jsonb's stored value. The cast gives its text.
+        sql: "INSERT INTO t VALUES ($1) RETURNING j::text",
         params: &[P::Text(r#"{"b": 1, "a": 2}"#)],
         ..GapCase::default()
     }
@@ -433,8 +434,9 @@ fn gap_b_24_in_list_with_params(db: TempDatabase) {
 }
 
 // B-27 (S2): col > ANY($1::int[])
-// tursopg: > ANY with an array param is refused as not supported.
-// PostgreSQL: 3
+// PostgreSQL 18.7, with the same rows of t:
+//   PREPARE p AS SELECT id FROM t WHERE n > ANY($1::int[]) ORDER BY id;
+//   EXECUTE p('{20,40}');  -- gives 3
 #[turso_macros::test(views)]
 fn gap_b_27_tursopg_returns_wrong_result_col_any_1_int(db: TempDatabase) {
     let out = GapCase {
@@ -447,7 +449,7 @@ fn gap_b_27_tursopg_returns_wrong_result_col_any_1_int(db: TempDatabase) {
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "ERROR 0A000");
+    assert_eq!(out, "3");
 }
 
 // B-32: int[] @> $1::int[]
@@ -583,7 +585,6 @@ fn gap_d_43_statement_after_error_in_tx_25p02(db: TempDatabase) {
 fn gap_d_50_tursopg_returns_wrong_result_prepared_statement_with_two_commands(db: TempDatabase) {
     let out = GapCase {
         sql: "SELECT 1; SELECT 2",
-        fk_off: true,
         ..GapCase::default()
     }
     .run(db);
@@ -654,7 +655,6 @@ fn gap_e_75_in_memory_schema_stays_in_memory(db: TempDatabase) {
         reopen: true,
         reopen_setup: &["CREATE SCHEMA api"],
         memory: true,
-        fk_off: true,
         ..GapCase::default()
     }
     .run(db);
@@ -684,7 +684,6 @@ fn gap_e_77_ddl_in_a_schema_right_after_create_schema_mvcc(db: TempDatabase) {
         setup: &["CREATE SCHEMA IF NOT EXISTS auth"],
         sql: "CREATE TABLE auth.users (id uuid PRIMARY KEY)",
         mvcc: true,
-        fk_off: true,
         ..GapCase::default()
     }
     .run(db);
@@ -692,7 +691,7 @@ fn gap_e_77_ddl_in_a_schema_right_after_create_schema_mvcc(db: TempDatabase) {
 }
 
 // E-78 (S2): CREATE MATERIALIZED VIEW then select (MVCC)
-// tursopg: CREATE MATERIALIZED VIEW fails with a syntax error (42601) in MVCC mode.
+// tursopg: CREATE MATERIALIZED VIEW is refused with 0A000 (views are not supported).
 // PostgreSQL: 1
 #[turso_macros::test(views)]
 fn gap_e_78_tursopg_returns_wrong_result_create_materialized_view_then_select_mvcc(
@@ -709,7 +708,7 @@ fn gap_e_78_tursopg_returns_wrong_result_create_materialized_view_then_select_mv
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "[SETUP-ERR 42601] ERROR 42P01");
+    assert_eq!(out, "[SETUP-ERR 0A000] ERROR 42P01");
 }
 
 // E-83: enum column rejects an unknown label after reopen
@@ -742,11 +741,13 @@ fn gap_e_84_enum_type_survives_reopen(db: TempDatabase) {
 }
 
 // E-88: DEFAULT auth.uid() / auth.email() fill the claims after reopen
-// PostgreSQL first creates the auth functions that tursopg has built in.
 #[turso_macros::test(views)]
 fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
     let out = GapCase {
         setup: &[
+            "CREATE SCHEMA auth",
+            "CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid $$",
+            "CREATE FUNCTION auth.email() RETURNS text LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'email' $$",
             "CREATE TABLE t (id int, owner uuid DEFAULT auth.uid(), email text DEFAULT auth.email())",
         ],
         sql: "INSERT INTO t (id) VALUES (1) RETURNING owner::text, email",
@@ -758,6 +759,25 @@ fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
     }
     .run(db);
     assert_eq!(out, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|a@b.co");
+}
+
+// E-132: a failed statement outside BEGIN undoes its nextval.
+// PostgreSQL 18 keeps it, so the next nextval gives 2.
+#[turso_macros::test(views)]
+fn gap_e_132_tursopg_returns_wrong_result_a_failed_statement_undoes_its_nextval(db: TempDatabase) {
+    let out = GapCase {
+        setup: &[
+            "CREATE SEQUENCE s",
+            "CREATE TABLE z (x int)",
+            "INSERT INTO z VALUES (0)",
+            "SELECT nextval('s'), 1 / x FROM z",
+        ],
+        sql: "SELECT nextval('s')",
+        mvcc: true,
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "[SETUP-ERR 22012] 1");
 }
 
 // A parameter of unknown type next to an inet is read as an inet, as in
@@ -835,8 +855,6 @@ struct GapCase {
     memory: bool,
     /// `PRAGMA journal_mode = 'mvcc'` right after open.
     mvcc: bool,
-    /// Leave foreign keys off.
-    fk_off: bool,
 }
 
 impl GapCase {
@@ -877,9 +895,7 @@ impl GapCase {
                 .pragma_update("journal_mode", "'mvcc'")
                 .unwrap();
         }
-        if !self.fk_off {
-            conn.inner().set_foreign_keys_enabled(true);
-        }
+
         conn
     }
 

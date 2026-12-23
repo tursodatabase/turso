@@ -108,8 +108,8 @@ pub struct DatabaseSyncEngineOpts {
 pub const DEFAULT_SYNC_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct DataStats {
-    pub written_bytes: AtomicUsize,
-    pub read_bytes: AtomicUsize,
+    written_bytes: AtomicUsize,
+    read_bytes: AtomicUsize,
 }
 
 impl DatabaseSyncEngineOpts {

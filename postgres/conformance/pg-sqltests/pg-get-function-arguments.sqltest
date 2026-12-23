@@ -1,0 +1,41 @@
+# pg_get_function_arguments and pg_get_function_result, which psql \df and
+# \da call. Each expected text is the answer of PostgreSQL 18.7.
+
+@database :memory:
+
+test pg-get-function-arguments-and-result-of-built-in-functions {
+    SELECT p.oid, p.proname, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid)
+    FROM pg_proc p
+    WHERE p.oid IN (1067, 1397, 1686, 2107, 3058, 3078, 3464, 3960, 3972, 4350)
+    ORDER BY p.oid;
+}
+expect {
+    1067|generate_series|integer, integer|SETOF integer
+    1397|abs|integer|integer
+    1686|pg_get_keywords|OUT word text, OUT catcode "char", OUT barelabel boolean, OUT catdesc text, OUT baredesc text|SETOF record
+    2107|sum|bigint|numeric
+    3058|concat|VARIADIC "any"|text
+    3078|pg_sequence_parameters|sequence_oid oid, OUT start_value bigint, OUT minimum_value bigint, OUT maximum_value bigint, OUT increment bigint, OUT cycle_option boolean, OUT cache_size bigint, OUT data_type oid|record
+    3464|make_interval|years integer DEFAULT 0, months integer DEFAULT 0, weeks integer DEFAULT 0, days integer DEFAULT 0, hours integer DEFAULT 0, mins integer DEFAULT 0, secs double precision DEFAULT 0.0|interval
+    3960|json_populate_record|base anyelement, from_json json, use_json_as_text boolean DEFAULT false|anyelement
+    3972|percentile_disc|double precision ORDER BY anyelement|anyelement
+    4350|normalize|text, text DEFAULT 'NFC'::text|text
+}
+
+test pg-get-function-arguments-and-result-of-sql-functions-of-a-user {
+    CREATE FUNCTION add_one(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x + 1';
+    CREATE FUNCTION two(integer, "Big N" text) RETURNS text LANGUAGE sql AS 'SELECT $2';
+    SELECT proname, pg_get_function_arguments(oid), pg_get_function_result(oid)
+    FROM pg_proc WHERE proname IN ('add_one', 'two') ORDER BY proname;
+}
+expect {
+    add_one|x integer|integer
+    two|integer, "Big N" text|text
+}
+
+test pg-get-function-arguments-and-result-of-no-function-are-null {
+    SELECT pg_get_function_arguments(0) IS NULL, pg_get_function_result(0) IS NULL;
+}
+expect {
+    t|t
+}

@@ -1,0 +1,326 @@
+# Foreign keys whose key columns have PostgreSQL types.
+#
+# PostgreSQL compares a date with a timestamp as the timestamp at midnight of
+# the date. Thus a date child key finds the parent row at that midnight, and
+# a timestamp child key finds a date parent row only at midnight.
+#
+# When the operator class of the parent key has no `=` for the child type,
+# PostgreSQL casts the child key to the type of the class: a char(n) key to
+# text, which removes the spaces at its end, and a numeric or bigint key to
+# float8.
+#
+# An ON DELETE or ON UPDATE action gets the parent key as parameters. Each
+# parameter has the type of its key value, so that the action reads a stored
+# date, time, timestamp or float8 key as a value of its type.
+
+@database :memory:
+
+# The gap tests of this file: tursopg refuses the key with 0A000. PostgreSQL
+# compares it with the cross-type btree operator of pg_constraint.conpfeqop,
+# such as =(date,timestamp), and tursopg seeks a parent key only with values
+# of its own type.
+
+@compat-gap "syntax:foreign-key"
+test date-child-row-finds-its-timestamp-parent-row {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (d date REFERENCES p (ts));
+    INSERT INTO p VALUES ('2024-01-01 00:00:00');
+    INSERT INTO c VALUES ('2024-01-01');
+    SELECT d::text FROM c;
+}
+expect {
+    2024-01-01
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:foreign-key"
+test cascade-from-a-timestamp-parent-row-reaches-its-date-child-rows {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY,
+                    d date REFERENCES p (ts) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01 00:00:00'), ('2024-01-02 00:00:00');
+    INSERT INTO c VALUES (1, '2024-01-01'), (2, '2024-01-02');
+    UPDATE p SET ts = '2024-01-05 00:00:00' WHERE ts = '2024-01-01 00:00:00';
+    DELETE FROM p WHERE ts = '2024-01-02 00:00:00';
+    SELECT id || ' ' || d FROM c ORDER BY id;
+}
+expect {
+    1 2024-01-05
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# No timestamp is equal to a date after the last timestamp, so the cascade
+# deletes no child row and does not fail, as in PostgreSQL.
+@compat-gap "syntax:foreign-key"
+test cascade-from-a-date-parent-after-the-last-timestamp-finds-no-child-row {
+    CREATE TABLE p (d date PRIMARY KEY);
+    CREATE TABLE c (ts timestamp REFERENCES p (d) ON DELETE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01'), ('300000-01-01');
+    INSERT INTO c VALUES ('2024-01-01 00:00:00');
+    DELETE FROM p WHERE d = '300000-01-01';
+    SELECT d::text FROM p;
+    SELECT ts::text FROM c;
+}
+expect {
+    2024-01-01
+    2024-01-01 00:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The row of `c1` has a parent key at its midnight. The row of `c2` has a
+# parent key only at noon of its day.
+@compat-gap "syntax:foreign-key"
+test added-foreign-key-from-date-to-timestamp-checks-rows-at-midnight {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c1 (d date);
+    CREATE TABLE c2 (d date);
+    INSERT INTO p VALUES ('2024-01-01 00:00:00'), ('2024-01-02 12:00:00');
+    INSERT INTO c1 VALUES ('2024-01-01');
+    INSERT INTO c2 VALUES ('2024-01-02');
+    ALTER TABLE c1 ADD FOREIGN KEY (d) REFERENCES p (ts);
+    ALTER TABLE c2 ADD FOREIGN KEY (d) REFERENCES p (ts);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c2" violates foreign key constraint "c2_d_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The next four tests: tursopg stores date, time, timestamp and timestamptz
+# keys as numbers, and the cascades must give the child rows keys of the same
+# type.
+test cascades-reach-child-rows-of-a-date-key {
+    CREATE TABLE p_date (k date PRIMARY KEY);
+    CREATE TABLE c_date (k date REFERENCES p_date ON UPDATE CASCADE ON DELETE CASCADE);
+    INSERT INTO p_date VALUES ('2024-01-01');
+    INSERT INTO c_date VALUES ('2024-01-01');
+    UPDATE p_date SET k = '2024-02-02';
+    SELECT k::text FROM c_date;
+    DELETE FROM p_date;
+    SELECT k FROM c_date;
+}
+expect {
+    2024-02-02
+}
+
+test cascades-reach-child-rows-of-a-time-key {
+    CREATE TABLE p_time (k time PRIMARY KEY);
+    CREATE TABLE c_time (k time REFERENCES p_time ON UPDATE CASCADE ON DELETE CASCADE);
+    INSERT INTO p_time VALUES ('10:00:00');
+    INSERT INTO c_time VALUES ('10:00:00');
+    UPDATE p_time SET k = '11:00:00';
+    SELECT k::text FROM c_time;
+    DELETE FROM p_time;
+    SELECT k FROM c_time;
+}
+expect {
+    11:00:00
+}
+
+test cascades-reach-child-rows-of-a-timestamp-key {
+    CREATE TABLE p_timestamp (k timestamp PRIMARY KEY);
+    CREATE TABLE c_timestamp (k timestamp REFERENCES p_timestamp ON UPDATE CASCADE ON DELETE CASCADE);
+    INSERT INTO p_timestamp VALUES ('2024-01-01 10:00:00');
+    INSERT INTO c_timestamp VALUES ('2024-01-01 10:00:00');
+    UPDATE p_timestamp SET k = '2024-02-02 11:00:00';
+    SELECT k::text FROM c_timestamp;
+    DELETE FROM p_timestamp;
+    SELECT k FROM c_timestamp;
+}
+expect {
+    2024-02-02 11:00:00
+}
+
+test cascades-reach-child-rows-of-a-timestamptz-key {
+    CREATE TABLE p_timestamptz (k timestamptz PRIMARY KEY);
+    CREATE TABLE c_timestamptz (k timestamptz REFERENCES p_timestamptz ON UPDATE CASCADE ON DELETE CASCADE);
+    INSERT INTO p_timestamptz VALUES ('2024-01-01 10:00:00+00');
+    INSERT INTO c_timestamptz VALUES ('2024-01-01 10:00:00+00');
+    UPDATE p_timestamptz SET k = '2024-02-02 11:00:00+00';
+    SELECT k::text FROM c_timestamptz;
+    DELETE FROM p_timestamptz;
+    SELECT k FROM c_timestamptz;
+}
+expect {
+    2024-02-02 11:00:00+00
+}
+
+test set-null-and-set-default-reach-child-rows-of-timestamptz-and-date-keys {
+    CREATE TABLE p1 (k timestamptz PRIMARY KEY);
+    CREATE TABLE c1 (k timestamptz REFERENCES p1 ON DELETE SET NULL);
+    INSERT INTO p1 VALUES ('2024-01-01 10:00:00+00');
+    INSERT INTO c1 VALUES ('2024-01-01 10:00:00+00');
+    CREATE TABLE p2 (k date PRIMARY KEY);
+    CREATE TABLE c2 (k date DEFAULT '2000-01-01' REFERENCES p2 ON DELETE SET DEFAULT);
+    INSERT INTO p2 VALUES ('2000-01-01'), ('2024-01-01');
+    INSERT INTO c2 VALUES ('2024-01-01');
+    DELETE FROM p1;
+    DELETE FROM p2 WHERE k = '2024-01-01';
+    SELECT coalesce(k::text, 'NULL') FROM c1;
+    SELECT k::text FROM c2;
+}
+expect {
+    NULL
+    2000-01-01
+}
+
+# The varchar(5) child keys compare in the order of bpchar, which is not a
+# collation that SQL can name.
+test set-null-from-a-char-parent-row-reaches-its-varchar-child-rows {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k varchar(5) REFERENCES p (k) ON DELETE SET NULL);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab  '), (3, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id || ' ' || coalesce(k, 'NULL') FROM c ORDER BY id;
+}
+expect {
+    1 NULL
+    2 NULL
+    3 cd
+}
+
+# The new float8 key goes to the int column with the cast of an assignment,
+# and not as text that the input function of int reads.
+test cascade-from-a-float8-parent-key-assigns-the-new-key-to-an-int-child-key {
+    CREATE TABLE p (k float8 PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+    SELECT k FROM c;
+}
+expect {
+    2
+}
+
+# Column d of the key is a date child of a date parent, and column d2 is a
+# date child of a timestamp parent. The action gets the OLD value of d with
+# the parent type and the OLD value of d2 with the child type, and finds both
+# child rows.
+@compat-gap "syntax:foreign-key"
+test actions-on-a-key-with-a-converted-and-an-unconverted-column {
+    CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
+    CREATE TABLE c (d date, d2 date,
+        FOREIGN KEY (d, d2) REFERENCES p (d, ts) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01', '2024-01-01 00:00'), ('2024-03-03', '2024-03-03 00:00');
+    INSERT INTO c VALUES ('2024-01-01', '2024-01-01'), ('2024-03-03', '2024-03-03');
+    UPDATE p SET d = '2024-02-02', ts = '2024-02-02 00:00' WHERE d = '2024-01-01';
+    DELETE FROM p WHERE d = '2024-03-03';
+    SELECT d::text || '|' || d2::text FROM c;
+}
+expect {
+    2024-02-02|2024-02-02
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL compares the text child key 'ab ' as a bpchar, so it references
+# the char(5) key 'ab'.
+test delete-cascade-from-a-char-parent-row-reaches-its-text-child-rows {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id FROM c;
+}
+expect {
+    3
+}
+
+# Both child rows get 'xy' without the spaces of the char(5) value, as the
+# cast of a bpchar to text removes them.
+test update-cascade-from-a-char-parent-row-gives-its-text-child-rows-the-new-text {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');
+    UPDATE p SET k = 'xy' WHERE k = 'ab';
+    SELECT id || ' [' || k || ']' || octet_length(k) FROM c ORDER BY id;
+}
+expect {
+    1 [xy]2
+    2 [xy]2
+    3 [cd]2
+}
+
+test char-child-row-finds-its-varchar-parent-row {
+    CREATE TABLE p (k varchar(5) PRIMARY KEY);
+    CREATE TABLE c (k char(5) REFERENCES p (k));
+    INSERT INTO p VALUES ('ab');
+    INSERT INTO c VALUES ('ab');
+    SELECT k::text FROM c;
+}
+expect {
+    ab
+}
+
+setup char_rows_and_text_keys {
+    CREATE TABLE p (k text PRIMARY KEY);
+    CREATE TABLE c1 (k char(5));
+    CREATE TABLE c2 (k char(5));
+    INSERT INTO p VALUES ('ab'), ('cd ');
+    INSERT INTO c1 VALUES ('ab');
+    INSERT INTO c2 VALUES ('cd');
+    ALTER TABLE c1 ADD FOREIGN KEY (k) REFERENCES p (k);
+}
+
+# The row 'ab' of `c1` matches the parent key 'ab'. The row 'cd' of `c2`
+# matches no parent key: `p` has only 'cd ', with a space at the end.
+@setup char_rows_and_text_keys
+test added-foreign-key-from-char-to-text-checks-rows-without-their-spaces {
+    ALTER TABLE c2 ADD FOREIGN KEY (k) REFERENCES p (k);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c2" violates foreign key constraint "c2_k_fkey"
+}
+
+# The bigint 2^53 + 1 is 2^53 as a float8. As in PostgreSQL, which casts the
+# bigint to float8, the row finds its parent and keeps its own value.
+test bigint-child-row-finds-its-float8-parent-row-as-a-float8 {
+    CREATE TABLE p (k float8 PRIMARY KEY);
+    CREATE TABLE c (k bigint REFERENCES p (k));
+    INSERT INTO p VALUES (9007199254740992);
+    INSERT INTO c VALUES (9007199254740993);
+    SELECT k::text FROM c;
+}
+expect {
+    9007199254740993
+}
+
+@compat-gap "syntax:foreign-key"
+test set-null-reaches-the-date-child-rows-of-a-timestamp-parent-row {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE SET NULL);
+    INSERT INTO p VALUES ('2024-01-01 00:00:00');
+    INSERT INTO c VALUES (1, '2024-01-01');
+    DELETE FROM p;
+    SELECT id || ':' || coalesce(d::text, 'NULL') FROM c;
+}
+expect {
+    1:NULL
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# A NULL key matches no row, so the cascade finds no child row.
+@compat-gap "syntax:foreign-key"
+test parent-row-with-a-null-key-of-a-converted-key-reaches-no-child-row {
+    CREATE TABLE p (id int PRIMARY KEY, ts timestamp UNIQUE);
+    CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, NULL);
+    INSERT INTO c VALUES (1, NULL);
+    DELETE FROM p;
+    SELECT id FROM c;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}

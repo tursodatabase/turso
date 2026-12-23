@@ -18,39 +18,39 @@ const LATERAL_ROWS_ALIAS: &str = "q";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LateralSelect {
-    pub table: String,
-    pub table_alias: String,
-    pub columns: Vec<String>,
-    pub joins: Vec<LateralJoin>,
-    pub where_clause: Predicate,
+    pub(crate) table: String,
+    pub(crate) table_alias: String,
+    pub(crate) columns: Vec<String>,
+    pub(crate) joins: Vec<LateralJoin>,
+    pub(crate) where_clause: Predicate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LateralJoin {
-    pub join_type: LateralJoinType,
-    pub form: LateralForm,
-    pub alias: String,
-    pub table: String,
-    pub table_alias: String,
-    pub joined_tables: Vec<SubqueryJoin>,
-    pub distinct: bool,
-    pub columns: Vec<LateralColumn>,
-    pub correlation: Comparison,
-    pub filter_operator: ast::Operator,
-    pub filter: Predicate,
-    pub order_by: Vec<(usize, ast::SortOrder)>,
-    pub limit: Option<u64>,
+pub(crate) struct LateralJoin {
+    pub(crate) join_type: LateralJoinType,
+    pub(crate) form: LateralForm,
+    pub(crate) alias: String,
+    pub(crate) table: String,
+    pub(crate) table_alias: String,
+    pub(crate) joined_tables: Vec<SubqueryJoin>,
+    pub(crate) distinct: bool,
+    pub(crate) columns: Vec<LateralColumn>,
+    pub(crate) correlation: Comparison,
+    pub(crate) filter_operator: ast::Operator,
+    pub(crate) filter: Predicate,
+    pub(crate) order_by: Vec<(usize, ast::SortOrder)>,
+    pub(crate) limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubqueryJoin {
-    pub table: String,
-    pub alias: String,
-    pub on: Vec<Comparison>,
+pub(crate) struct SubqueryJoin {
+    pub(crate) table: String,
+    pub(crate) alias: String,
+    pub(crate) on: Vec<Comparison>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum LateralJoinType {
+pub(crate) enum LateralJoinType {
     Comma,
     Cross,
     Inner { on: Predicate },
@@ -58,26 +58,26 @@ pub enum LateralJoinType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LateralForm {
+pub(crate) enum LateralForm {
     Lateral,
     JsonEach,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LateralColumn {
-    pub source: ColumnRef,
-    pub quoted: bool,
+pub(crate) struct LateralColumn {
+    pub(crate) source: ColumnRef,
+    pub(crate) quoted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Comparison {
-    pub left: ColumnRef,
-    pub operator: ast::Operator,
-    pub right: ColumnRef,
+pub(crate) struct Comparison {
+    pub(crate) left: ColumnRef,
+    pub(crate) operator: ast::Operator,
+    pub(crate) right: ColumnRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ColumnRef {
+pub(crate) enum ColumnRef {
     Table { alias: String, column: String },
     Lateral { join: usize, column: usize },
 }
@@ -103,7 +103,7 @@ impl Shadow for LateralSelect {
 }
 
 impl LateralSelect {
-    pub fn dependencies(&self) -> IndexSet<String> {
+    pub(crate) fn dependencies(&self) -> IndexSet<String> {
         let subquery_tables = self.joins.iter().flat_map(|join| {
             std::iter::once(&join.table).chain(join.joined_tables.iter().map(|t| &t.table))
         });
@@ -113,7 +113,7 @@ impl LateralSelect {
             .collect()
     }
 
-    pub fn with_json_each_joins(&self, joins: &[usize]) -> LateralSelect {
+    pub(crate) fn with_json_each_joins(&self, joins: &[usize]) -> LateralSelect {
         let mut select = self.clone();
         for &join in joins {
             select.joins[join].form = LateralForm::JsonEach;
@@ -169,6 +169,7 @@ impl LateralSelect {
                 select: self.lateral_subquery(join, None),
                 alias: Some(alias(&join.alias)),
                 lateral: true,
+                set_operation_input: false,
             },
             LateralForm::JsonEach => ast::SelectTable::TableCall(
                 ast::QualifiedName::single(ast::Name::exact("json_each".to_string())),
@@ -176,6 +177,7 @@ impl LateralSelect {
                     self.json_group_array_subquery(join),
                 )))],
                 Some(alias(&join.alias)),
+                None,
             ),
         };
         ast::JoinedSelectTable {
@@ -213,6 +215,7 @@ impl LateralSelect {
                 select: self.lateral_subquery(join, Some(ast::Indexed::NotIndexed)),
                 alias: Some(alias(LATERAL_ROWS_ALIAS)),
                 lateral: false,
+                set_operation_input: false,
             }),
             joins: Vec::new(),
         };

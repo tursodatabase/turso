@@ -2018,7 +2018,7 @@ fn step_until_yield_or_done_pumping_io(
 type Store = MvStore<MvccClock, DynAllocator>;
 
 pub(crate) struct MvccTestDb {
-    pub(crate) mvcc_store: Arc<Store>,
+    pub(super) mvcc_store: Arc<Store>,
     pub(crate) db: Arc<Database>,
     pub(crate) conn: Arc<Connection>,
 }
@@ -2182,6 +2182,34 @@ fn mvcc_reset_after_vacuum_clears_checkpointed_empty_version_buckets() {
         assert!(
             db.mvcc_store.index_rows.get(&index_id).is_none(),
             "empty index buckets must be cleared across VACUUM reset"
+        );
+    }
+}
+
+/// Each statement opens its index cursors with a new IndexInfo. The keys of an index share
+/// one IndexInfo, so that the index does not keep a copy for each statement that wrote to it.
+#[test]
+fn mvcc_index_keys_of_many_statements_share_one_index_info() {
+    let db = MvccTestDb::new();
+    db.conn
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    db.conn.execute("CREATE INDEX idx_t_v ON t(v)").unwrap();
+    for i in 0..4 {
+        db.conn
+            .execute(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .unwrap();
+    }
+
+    let indexes = db.mvcc_store.index_rows.iter().collect::<Vec<_>>();
+    assert_eq!(indexes.len(), 1, "only idx_t_v has keys");
+    let keys = indexes[0].value();
+    assert_eq!(keys.len(), 4);
+    let first = keys.front().unwrap();
+    for key in keys.iter() {
+        assert!(
+            Arc::ptr_eq(&key.key().metadata, &first.key().metadata),
+            "the keys of the index must share one IndexInfo"
         );
     }
 }
@@ -4315,6 +4343,29 @@ fn test_sequence_watermark_tracks_nextval_allocations() {
     assert_eq!(rows[0][0].as_int().unwrap(), 3);
 }
 
+#[test]
+fn test_sequence_state_read_in_a_transaction_sees_nextval_of_other_connections() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let reader = db.connect();
+    let writer = db.connect();
+    reader.execute("CREATE SEQUENCE s START WITH 1").unwrap();
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let rows = get_rows(&reader, "SELECT last_value, is_called FROM s");
+    assert_eq!(rows[0][0].as_int().unwrap(), 1);
+    assert_eq!(rows[0][1].as_int().unwrap(), 0);
+
+    let rows = get_rows(&writer, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 1);
+    let rows = get_rows(&writer, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 2);
+
+    let rows = get_rows(&reader, "SELECT last_value, is_called FROM s");
+    assert_eq!(rows[0][0].as_int().unwrap(), 2);
+    assert_eq!(rows[0][1].as_int().unwrap(), 1);
+    reader.execute("COMMIT").unwrap();
+}
+
 /// What this test checks: a sync-style cursor that bounds its scan by
 /// `sequence_watermark_experimental()` (read *outside* a transaction, as the
 /// contract requires) never skips a committed row, even while many writers
@@ -5141,7 +5192,7 @@ fn test_cursor_with_btree_and_mvcc_fuzz() {
     }
 }
 
-pub fn rng_from_time_or_env() -> (ChaCha8Rng, u64) {
+fn rng_from_time_or_env() -> (ChaCha8Rng, u64) {
     let seed = std::env::var("SEED").map_or(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

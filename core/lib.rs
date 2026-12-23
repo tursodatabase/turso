@@ -41,7 +41,6 @@ pub mod security;
 pub mod skiplist;
 pub mod state_machine;
 pub mod storage;
-pub mod type_ordering;
 pub mod types;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub mod vdbe;
@@ -87,6 +86,7 @@ mod stats;
 #[cfg(feature = "time")]
 mod time;
 mod translate;
+pub mod trigger_body;
 mod util;
 #[cfg(feature = "uuid")]
 mod uuid;
@@ -97,8 +97,6 @@ pub mod vtab;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub use function::MathFunc;
 pub use function::{Deterministic, ExternalFunc, Func, ScalarFunc};
-/// The ENCODE of the built-in date and time types, also used by the PostgreSQL
-/// frontend to check input in `pg_input_is_valid`.
 /// The printf engine backing the SQL printf()/format() functions, also used
 /// by the C API's sqlite3_mprintf/sqlite3_snprintf so both share one
 /// formatting implementation.
@@ -118,10 +116,6 @@ use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
 pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
-pub use translate::collate::{
-    GENERATION_EXPRESSION_NOT_IMMUTABLE, INDEX_EXPRESSION_NOT_IMMUTABLE,
-    INDEX_PREDICATE_NOT_IMMUTABLE,
-};
 pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
 
@@ -134,7 +128,7 @@ pub use cdc::{
 pub use connection::SubqueryUnnestingMode;
 pub(crate) use connection::TransactionState;
 pub use connection::{
-    resolve_ext_path, Connection, ReparseSchemaState, Row, StepResult, StorageStats,
+    resolve_ext_path, Connection, RemovalScope, ReparseSchemaState, Row, StepResult, StorageStats,
     StorageStatsRead, SymbolTable,
 };
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
@@ -152,16 +146,17 @@ pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
-    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
-    DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, EnumLabelChange, FunctionScope, NewOwner, OwnerColumn, RelationName,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqlFunction, SqliteCatalog,
-    StatementTimes, TableText, TempTriggerOfRenamedTable,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable,
+    Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks, DialectTyper, DropColumn,
+    DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes, TableText,
+    TempTriggerOfRenamedTable,
 };
+pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -184,19 +179,10 @@ pub use io::{
     SyscallIO, WriteCompletion, IO,
 };
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
-pub use numeric::{
-    decimal::{
-        fit_stored_numeric, format_numeric_text, numeric_arithmetic, numeric_function,
-        stored_numeric_from_text, stored_numeric_text, Decimal, NumericFunction, NumericOperator,
-    },
-    double::Double,
-    Numeric,
-};
+pub use numeric::{double::Double, Numeric};
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
-pub use security::roles::SessionRole;
-pub use statement::{
-    ColumnOrigin, ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter,
-};
+pub use security::roles::{SessionRole, UsageRole};
+pub use statement::{ColumnOrigin, ColumnTypeInfo, Statement, StatementStatusCounter};
 pub use storage::{
     buffer_pool::BufferPool,
     database::{DatabaseStorage, IOContext},
@@ -209,7 +195,7 @@ pub use storage::{
     },
 };
 pub use translate::collate::CollationSeq;
-pub use translate::expr::{walk_expr, walk_expr_mut, WalkControl};
+pub use translate::expr::{walk_expr, walk_expr_mut, AnalyzedExpression, WalkControl};
 pub use translate::sequence::{emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write};
 pub use turso_ext::ContextDestructor;
 pub use turso_macros::{
@@ -220,20 +206,14 @@ pub use turso_macros::{
     turso_assert_sometimes_less_than, turso_assert_sometimes_less_than_or_equal,
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
-pub use types::array_text::{
-    array_text, parse_text_array_of_texts, parse_text_array_of_texts_value, parse_text_array_value,
-    read_text_array_of_texts, text_array_literal, ArrayTextError,
-};
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{
     database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
     SchemaExprOwner,
 };
-pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
-pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
-    to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
+    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral,
 };
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{
@@ -246,15 +226,13 @@ pub use vtab::{InternalVirtualTable, InternalVirtualTableCursor, VirtualTable};
 /// Database index for the main database (always 0 in SQLite).
 pub const MAIN_DB_ID: usize = 0;
 
-mod turso_types_vtab;
-
 /// Database index for the temp database (always 1 in SQLite).
 pub const TEMP_DB_ID: usize = 1;
 
 /// First database index used for ATTACH-ed databases.
 /// SQLite reserves 0 for "main" and 1 for "temp", so attached databases
 /// start at index 2.
-pub const FIRST_ATTACHED_DB_ID: usize = 2;
+const FIRST_ATTACHED_DB_ID: usize = 2;
 
 /// Sentinel used when a SQL schema qualifier references an attached
 /// database name that cannot be resolved against the current
@@ -264,7 +242,7 @@ pub const FIRST_ATTACHED_DB_ID: usize = 2;
 /// `Trigger::target_database_id` so filters never accidentally match a
 /// real database. Never equal to any real db id — guaranteed by
 /// `usize::MAX`.
-pub const INVALID_DB_ID: usize = usize::MAX;
+const INVALID_DB_ID: usize = usize::MAX;
 
 /// Returns true if the database index refers to "main" or "temp"
 pub const fn is_main_or_temp_db(database_id: usize) -> bool {

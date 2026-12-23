@@ -515,7 +515,7 @@ mod mvcc_rowid_allocator_fuzz_tests {
     }
 
     #[test]
-    pub fn mvcc_rowid_allocator_fuzz() {
+    fn mvcc_rowid_allocator_fuzz() {
         let (mut rng, seed) = helpers::init_fuzz_test("mvcc_rowid_allocator_fuzz");
         let iterations = helpers::fuzz_iterations(10);
         let steps = std::env::var("FUZZ_ROWID_STEPS")

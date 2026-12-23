@@ -196,26 +196,19 @@ expect error {}
 # PostgreSQL reads the text from the start, so it reports the NUL escape
 # before the text that is not JSON. tursopg checks first that all the text
 # is JSON.
-@compat-gap "type:jsonb"
 test cast-text-with-the-nul-escape-before-text-that-is-not-json-to-jsonb-errors {
     SELECT '["\u0000", nope'::jsonb;
 }
 @sqlstate 22P05
 expect error {}
-@sqlstate 22P02
-expect @tursopg error {}
 
-# pg_get_expr writes the cast with CAST, where PostgreSQL writes it with `::`.
-@compat-gap "function:pg_get_expr"
+# pg_get_expr writes a constant of jsonb with its type.
 test default-with-a-cast-to-jsonb-in-pg-get-expr {
     CREATE TABLE j (id int, d jsonb DEFAULT '{}'::jsonb);
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
 }
 expect {
     '{}'::jsonb
-}
-expect @tursopg {
-    CAST ('{}' AS jsonb)
 }
 
 # A value that is written to a column of jsonb is read as a cast to jsonb

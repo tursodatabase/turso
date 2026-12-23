@@ -303,6 +303,10 @@ test regclass-refuses-another-database {
 expect error {
     cross-database references are not implemented: "db.pg_catalog.pg_class"
 }
+@sqlstate 0A000
+expect @tursopg error {
+    a name with a database is not supported in a constant: "db\.pg_catalog\.pg_class"
+}
 
 test regclass-refuses-a-cast-to-boolean {
     SELECT 'pg_class'::regclass::boolean;
@@ -346,6 +350,7 @@ expect error {
 }
 
 @setup relations
+@compat-gap "syntax:create-view"
 test regclass-finds-a-view {
     CREATE VIEW v AS SELECT id FROM t;
     SELECT 'v'::regclass::text, (SELECT relkind FROM pg_class WHERE oid = 'v'::regclass);
@@ -353,6 +358,8 @@ test regclass-finds-a-view {
 expect {
     v|v
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup relations
 test regclass-finds-a-catalog-view {
@@ -409,6 +416,7 @@ test regclass-looks-up-an-empty-quoted-schema {
 @sqlstate 42P01
 expect error {}
 
+@compat-gap "syntax:create-view"
 test regclass-in-a-view-keeps-the-relation-when-it-is-renamed {
     CREATE TABLE t (a int);
     CREATE VIEW w AS SELECT 't'::regclass::text AS x;
@@ -418,6 +426,8 @@ test regclass-in-a-view-keeps-the-relation-when-it-is-renamed {
 expect {
     t2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test regclass-in-a-default-keeps-the-relation-when-it-is-renamed {
     CREATE TABLE t (a int);
@@ -491,6 +501,7 @@ expect {
     t
 }
 
+@compat-gap "type:regclass"
 test regclass-default-may-name-the-table-it-is-created-in {
     CREATE TABLE r (c regclass DEFAULT 'r', d int, CHECK (c <> 'r'::regclass OR d IS NULL));
     INSERT INTO r (d) VALUES (NULL);
@@ -499,7 +510,12 @@ test regclass-default-may-name-the-table-it-is-created-in {
 expect {
     r
 }
+@sqlstate 42P01
+expect @tursopg error {
+    relation "r" does not exist
+}
 
+@compat-gap "syntax:create-view"
 test regclass-reads-a-unicode-escape-string-in-a-view {
     CREATE TABLE src (a int);
     CREATE VIEW w AS SELECT U&'src'::regclass::text AS x, U&'s!0072c' UESCAPE '!'::regclass::text AS y;
@@ -509,6 +525,8 @@ test regclass-reads-a-unicode-escape-string-in-a-view {
 expect {
     src2|src2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup relations
 test regclass-reads-a-vertical-tab-as-white-space {

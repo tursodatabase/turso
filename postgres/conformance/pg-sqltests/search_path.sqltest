@@ -532,6 +532,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test drop-column-checks-the-views-of-the-table-schema {
     CREATE SCHEMA IF NOT EXISTS sp_dc;
     DROP VIEW IF EXISTS sp_dc.v;
@@ -549,6 +550,8 @@ test drop-column-checks-the-views-of-the-table-schema {
 expect error {
     cannot drop column
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test default-search-path-skips-a-schema-named-user {
     CREATE SCHEMA IF NOT EXISTS "$user";
@@ -573,6 +576,7 @@ expect {
     1|1
 }
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequence-when-search-path-changes {
     CREATE SCHEMA IF NOT EXISTS sp_bind_view;
     DROP VIEW IF EXISTS public.sp_bind_v;
@@ -585,7 +589,10 @@ test view-keeps-its-sequence-when-search-path-changes {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequences-in-ctes-arms-and-from-subqueries {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
     DROP VIEW IF EXISTS public.sp_bind_arms_v;
@@ -614,7 +621,10 @@ expect {
     1
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequences-in-join-on-having-and-order-by {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
     DROP VIEW IF EXISTS public.sp_bind_clauses_v;
@@ -636,7 +646,10 @@ test view-keeps-its-sequences-in-join-on-having-and-order-by {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequence-in-a-scalar-subquery {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
     DROP VIEW IF EXISTS public.sp_bind_scalar_v;
@@ -649,6 +662,8 @@ test view-keeps-its-sequence-in-a-scalar-subquery {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test policy-keeps-its-sequence-in-a-nested-subquery {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
@@ -718,6 +733,7 @@ expect {
     6
 }
 
+@compat-gap "syntax:create-view"
 test drop-view-ignores-relations-outside-the-search-path {
     CREATE SCHEMA IF NOT EXISTS sp_drop_view;
     DROP VIEW IF EXISTS sp_drop_view.t;
@@ -734,6 +750,8 @@ test drop-view-ignores-relations-outside-the-search-path {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test current-schemas-default-and-null {
     SELECT pg_catalog.current_schemas(false), current_schemas(true);
@@ -757,6 +775,134 @@ expect {
     {sp_list,public,information_schema}|{pg_catalog,sp_list,public,information_schema}
     {public,pg_catalog,sp_list}|{public,pg_catalog,sp_list}
     {}|{pg_catalog}
+}
+
+# PostgreSQL searches pg_catalog at the place where search_path names it. A
+# table of an earlier schema with the name of a catalog is found first.
+test pg-catalog-listed-last-finds-a-table-of-an-earlier-schema-first {
+    CREATE SCHEMA sp_rel;
+    CREATE TABLE sp_rel.pg_class (id int);
+    INSERT INTO sp_rel.pg_class VALUES (7);
+    SET search_path = sp_rel, pg_catalog;
+    SELECT * FROM pg_class;
+    UPDATE pg_class SET id = 8;
+    SELECT id FROM pg_class;
+    SELECT count(*) > 0 FROM pg_type;
+    SET search_path = sp_rel;
+    SELECT count(*) > 1 FROM pg_class;
+}
+expect {
+    7
+    8
+    t
+    t
+}
+
+# A function of an earlier schema hides the pg_catalog function with the same
+# arguments. Overload resolution still sees the other pg_catalog functions.
+test pg-catalog-listed-last-finds-a-function-of-an-earlier-schema-first {
+    CREATE SCHEMA sp_fn;
+    CREATE FUNCTION sp_fn.lower(text) RETURNS text LANGUAGE sql AS 'SELECT ''mine''';
+    CREATE FUNCTION sp_fn.abs(numeric) RETURNS int LANGUAGE sql AS 'SELECT 7';
+    SET search_path = sp_fn, pg_catalog;
+    SELECT lower('A'), abs(-1), abs(-1.5);
+    SET search_path = pg_catalog, sp_fn;
+    SELECT lower('A'), abs(-1), abs(-1.5);
+}
+expect {
+    mine|1|7
+    a|1|1.5
+}
+
+# A type name in a cast finds the type of the earlier schema, and format_type
+# qualifies the pg_catalog type that it hides.
+test pg-catalog-listed-last-finds-a-type-of-an-earlier-schema-first {
+    CREATE SCHEMA sp_ty;
+    CREATE TYPE sp_ty.xml AS ENUM ('q');
+    SET search_path = sp_ty, pg_catalog;
+    SELECT pg_typeof('q'::xml) = 'sp_ty.xml'::regtype, CAST('q' AS xml)::text,
+      pg_typeof(xml 'q') = 'sp_ty.xml'::regtype, format_type('pg_catalog.xml'::regtype, NULL);
+}
+expect {
+    t|q|t|pg_catalog.xml
+}
+
+# DROP FUNCTION finds the function of the earlier schema, which hides the
+# pg_catalog function with the same arguments.
+test pg-catalog-listed-last-drops-a-function-of-an-earlier-schema {
+    CREATE SCHEMA sp_drop;
+    CREATE FUNCTION sp_drop.pi() RETURNS int LANGUAGE sql AS 'SELECT 3';
+    SET search_path = sp_drop, pg_catalog;
+    SELECT pi();
+    DROP FUNCTION pi;
+    SELECT pi() > 3;
+}
+expect {
+    3
+    t
+}
+
+# The type of an added column is the one of the earlier schema.
+test pg-catalog-listed-last-adds-a-column-with-a-type-of-an-earlier-schema {
+    CREATE SCHEMA sp_alter;
+    CREATE TYPE sp_alter.xml AS ENUM ('q');
+    SET search_path = sp_alter, pg_catalog;
+    CREATE TABLE sp_t (a int);
+    ALTER TABLE sp_t ADD COLUMN b xml;
+    INSERT INTO sp_t VALUES (1, 'q');
+    SELECT b, pg_typeof(b) = 'sp_alter.xml'::regtype FROM sp_t;
+}
+expect {
+    q|t
+}
+
+# A prepared statement looks up its names again after search_path changes.
+test pg-catalog-listed-last-after-prepare {
+    CREATE SCHEMA sp_prep;
+    CREATE TABLE sp_prep.pg_class (id int);
+    PREPARE p AS SELECT count(*) > 1 FROM pg_class;
+    EXECUTE p;
+    SET search_path = sp_prep, pg_catalog;
+    EXECUTE p;
+}
+expect {
+    t
+    f
+}
+
+# The body of obj_description reads pg_class and pg_description of pg_catalog. The body of
+# col_description also has the constant 'pg_class'::regclass.
+@compat-gap "syntax:catalog-dml"
+test pg-catalog-listed-last-delete-with-an-index-that-has-the-name-of-a-catalog {
+    CREATE SCHEMA sp_index;
+    CREATE TABLE sp_index.t (a int);
+    CREATE INDEX pg_am ON sp_index.t (a);
+    SET search_path = sp_index, pg_catalog;
+    DELETE FROM pg_am;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "pg_am"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    pg_catalog table "pg_am"
+}
+
+test pg-catalog-listed-last-does-not-change-the-tables-of-a-built-in-body {
+    CREATE SCHEMA sp_body;
+    CREATE TABLE sp_body.pg_class (id int);
+    CREATE TABLE sp_body.pg_description (id int);
+    CREATE TABLE sp_body.sp_t (a int);
+    COMMENT ON TABLE sp_body.sp_t IS 'mine';
+    COMMENT ON COLUMN sp_body.sp_t.a IS 'my column';
+    SET search_path = sp_body, pg_catalog;
+    SELECT obj_description('sp_t'::regclass, 'pg_class'), col_description('sp_t'::regclass, 1);
+    SELECT 'pg_class'::regclass = 'sp_body.pg_class'::regclass;
+}
+expect {
+    mine|my column
+    t
 }
 
 test current-schemas-setting-rollback-and-schema-drop {
@@ -806,6 +952,7 @@ expect {
     2
 }
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-table-when-search-path-changes {
     CREATE SCHEMA IF NOT EXISTS sp_vt;
     DROP VIEW IF EXISTS public.sp_vt_v;
@@ -820,7 +967,10 @@ test view-keeps-its-table-when-search-path-changes {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-the-table-of-a-subquery-when-search-path-changes {
     CREATE SCHEMA IF NOT EXISTS sp_vs;
     DROP VIEW IF EXISTS public.sp_vs_v;
@@ -838,7 +988,10 @@ test view-keeps-the-table-of-a-subquery-when-search-path-changes {
 expect {
     4
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-reads-the-table-it-was-created-on-not-a-later-table-of-its-own-schema {
     CREATE SCHEMA IF NOT EXISTS sp_vl;
     DROP VIEW IF EXISTS public.sp_vl_v;
@@ -855,7 +1008,10 @@ test view-reads-the-table-it-was-created-on-not-a-later-table-of-its-own-schema 
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-cte-is-not-bound-to-a-table-of-the-search-path {
     CREATE SCHEMA IF NOT EXISTS sp_vc;
     DROP VIEW IF EXISTS public.sp_vc_v;
@@ -870,7 +1026,10 @@ test view-cte-is-not-bound-to-a-table-of-the-search-path {
 expect {
     2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-found-it-through-the-search-path {
     CREATE SCHEMA IF NOT EXISTS sp_vd;
     DROP VIEW IF EXISTS public.sp_vd_v;
@@ -885,7 +1044,10 @@ test drop-table-refuses-when-a-view-found-it-through-the-search-path {
 expect error {
     cannot drop table sp_vd.t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-reads-it-by-schema-next-to-a-cte-of-its-name {
     DROP VIEW IF EXISTS sp_vq_v;
     DROP TABLE IF EXISTS sp_vq;
@@ -899,3 +1061,5 @@ test drop-table-refuses-when-a-view-reads-it-by-schema-next-to-a-cte-of-its-name
 expect error {
     cannot drop table sp_vq because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}

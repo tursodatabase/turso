@@ -1294,6 +1294,30 @@ expect {
     1
 }
 
+# Both names supply the same key. The last value determines the conflict.
+@cross-check-integrity
+test upsert-last-rowid-target-wins {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (7, 'original');
+    INSERT INTO t(id, rowid, v) VALUES (3, 7, 'rowid')
+        ON CONFLICT(id) DO UPDATE SET v = excluded.v;
+    INSERT INTO t(_rowid_, id, v) VALUES (4, 7, 'alias')
+        ON CONFLICT(id) DO UPDATE SET v = t.v || '+' || excluded.v;
+    SELECT id, v FROM t ORDER BY id;
+}
+expect {
+    7|rowid+alias
+}
+
+test upsert-shadowed-rowid-does-not-reach-update {
+    CREATE TABLE t(rowid TEXT, id INTEGER PRIMARY KEY);
+    INSERT INTO t(rowid) VALUES ('text') ON CONFLICT DO UPDATE SET nosuch = 1;
+    SELECT rowid, id FROM t;
+}
+expect {
+    text|1
+}
+
 test upsert-do-update-compiled-when-insert-sets-rowid {
     CREATE TABLE t(a, b INTEGER PRIMARY KEY);
     INSERT INTO t(a, b) VALUES (1, 1) ON CONFLICT DO UPDATE SET nosuch = 1;
@@ -1997,4 +2021,32 @@ test upsert-target-where-subquery-cte {
 }
 expect {
     1|4
+}
+
+# SQLite takes the newest unique index that has as many keys as there are
+# targets, each key a target, so the target (a, b) names the index on (b, b)
+# and the target (b) names no index. PostgreSQL compares sets of columns.
+@cross-check-integrity
+test upsert-target-names-index-with-repeated-key {
+    CREATE TABLE q(a INT PRIMARY KEY, b REAL, UNIQUE (a, b));
+    CREATE UNIQUE INDEX q_bb ON q(b, b);
+    INSERT INTO q VALUES (7, 7.0);
+    INSERT INTO q VALUES (649522, 7.0) ON CONFLICT(a, b) DO UPDATE SET a = 8;
+    SELECT a, b FROM q;
+}
+expect {
+    8|7.0
+}
+expect @js {
+    8|7
+}
+
+@cross-check-integrity
+test upsert-target-with-fewer-columns-than-repeated-key {
+    CREATE TABLE q(a INT PRIMARY KEY, b REAL);
+    CREATE UNIQUE INDEX q_bb ON q(b, b);
+    INSERT INTO q VALUES (1, 7.0) ON CONFLICT(b) DO UPDATE SET a = 9;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
 }

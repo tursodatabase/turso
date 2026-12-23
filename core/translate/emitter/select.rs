@@ -12,15 +12,17 @@ use crate::{
             OperationMode, ResultSetColumn, TableMask, TranslateCtx,
         },
         expr::expr_references_subquery_id,
+        expr_context::ExprContext,
         group_by::{group_by_agg_phase, group_by_emit_row_phase, EmitGroupBy, GroupByRowSource},
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
         order_by::EmitOrderBy,
+        plan::NameSource,
         plan::{
             BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
-            IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
-            Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
-            SubqueryOrigin, SubqueryState, TableReferences,
+            IndexMethodQuery, JoinOrder, JoinOrderMember, NonFromClauseSubquery, Operation,
+            QueryDestination, Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate,
+            SubqueryEvalPhase, SubqueryOrigin, SubqueryState, TableReferences,
         },
         planner::table_mask_from_expr,
         select::emit_simple_count,
@@ -39,7 +41,7 @@ use tracing::{instrument, Level};
 use turso_macros::turso_assert;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_select(
+pub(super) fn emit_program_for_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: SelectPlan,
@@ -47,7 +49,7 @@ pub fn emit_program_for_select(
     emit_program_for_select_with_resolver(program, resolver.fork(), plan)
 }
 
-pub fn emit_program_for_select_with_resolver(
+pub(in crate::translate) fn emit_program_for_select_with_resolver(
     program: &mut ProgramBuilder,
     resolver: Resolver,
     mut plan: SelectPlan,
@@ -87,7 +89,7 @@ fn emit_program_for_select_with_inputs(
 /// which is not inlined, so that its values are not in this frame while the
 /// subqueries are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_query<'a>(
+pub(in crate::translate) fn emit_query<'a>(
     program: &mut ProgramBuilder,
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
@@ -146,6 +148,7 @@ fn emit_values_query<'a>(
         t_ctx,
         &plan.limit,
         &plan.offset,
+        &plan.query_destination,
         after_main_loop_label,
     )?;
     let reg_result_cols_start = emit_values(program, plan, t_ctx)?;
@@ -291,7 +294,14 @@ fn emit_query_loops<'a>(
     }
 
     let end_label = program.allocate_label();
-    init_limit(program, t_ctx, &plan.limit, &plan.offset, end_label)?;
+    init_limit(
+        program,
+        t_ctx,
+        &plan.limit,
+        &plan.offset,
+        &plan.query_destination,
+        end_label,
+    )?;
 
     for aggregate in &mut plan.aggregates {
         if aggregate.order_by().is_empty() {
@@ -431,7 +441,7 @@ struct MaterializationSpec {
 /// represents the minimal context needed to evaluate build-side constraints.
 /// The table stores keys and payload for a filtered read or a multi-table
 /// prefix. It can store rowids for a single unfiltered table.
-pub(crate) fn emit_materialized_build_inputs(
+pub(in crate::translate) fn emit_materialized_build_inputs(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &mut SelectPlan,
@@ -513,8 +523,13 @@ pub(crate) fn emit_materialized_build_inputs(
             let prefix_has_other_tables = included_tables
                 .iter()
                 .any(|table_idx| table_idx != hash_join_op.build_table_idx);
-            let build_read_is_in_seek =
-                matches!(build_table.op, Operation::Search(Search::InSeek { .. }));
+            let build_read_is_in_seek = match &build_table.op {
+                Operation::Search(Search::InSeek { .. }) => true,
+                Operation::Search(Search::Seek { seek_def, .. }) => {
+                    seek_def.in_key_component().is_some()
+                }
+                _ => false,
+            };
 
             if build_table_was_prior_probe
                 || prefix_has_other_tables
@@ -522,11 +537,16 @@ pub(crate) fn emit_materialized_build_inputs(
                 || build_table.selected_index_stores_used_columns()
             {
                 let payload_columns = collect_materialized_payload_columns(plan, &included_tables)?;
+                // The table stores the hash table's keys.
+                let context = ExprContext::new(Some(&plan.table_references), resolver);
                 let key_exprs: Vec<Expr> = hash_join_op
                     .join_keys
                     .iter()
-                    .map(|key| key.get_build_expr(&plan.where_clause).clone())
-                    .collect();
+                    .map(|key| {
+                        let key_use = key.hash_use(&plan.where_clause, &context)?;
+                        Ok(key_use.build_key.into_owned())
+                    })
+                    .collect::<Result<_>>()?;
                 let mode = MaterializedBuildInputMode::KeyPayload {
                     num_keys: key_exprs.len(),
                     payload_columns: payload_columns.clone(),
@@ -812,7 +832,7 @@ fn materialization_prefix(
     plan: &SelectPlan,
     build_table_idx: usize,
     probe_table_idx: usize,
-) -> Result<(Vec<JoinOrderMember>, TableMask)> {
+) -> Result<(JoinOrder, TableMask)> {
     let mut join_order = plan.join_order.clone();
     if join_order
         .iter()
@@ -835,7 +855,7 @@ fn materialization_prefix(
 
     // Only include tables prior to the probe table. The materialization subplan
     // should filter the build table using prior join constraints, not scan the probe.
-    let mut prefix_join_order = join_order[..probe_pos].to_vec();
+    let mut prefix_join_order = JoinOrder::from_slice(&join_order[..probe_pos]);
     if prefix_join_order
         .iter()
         .all(|member| member.original_idx != build_table_idx)
@@ -912,9 +932,9 @@ fn build_materialized_input_columns(
     payload_columns: &[MaterializedColumnRef],
 ) -> Result<crate::alloc::Vec<Column>> {
     Ok((0..num_keys)
-        .map(|i| Column::new_default_text(Some(format!("key_{i}")), "BLOB".to_string(), None))
+        .map(|i| Column::new_default_text(format!("key_{i}"), "BLOB".to_string(), None))
         .chain(payload_columns.iter().enumerate().map(|(i, payload)| {
-            let name = Some(format!("payload_{i}"));
+            let name = format!("payload_{i}");
             match payload {
                 MaterializedColumnRef::RowId { .. } => {
                     Column::new_default_integer(name, "INTEGER".to_string(), None)
@@ -1122,7 +1142,8 @@ fn build_materialized_build_input_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
+            value_type: None,
+            name_source: NameSource::Expression,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
             turso_assert!(
@@ -1137,7 +1158,8 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_type: None,
+                    value_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             for payload in payload_columns.iter() {
@@ -1163,7 +1185,8 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_type: None,
+                    value_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             result_columns
@@ -1211,6 +1234,7 @@ fn build_materialized_build_input_plan(
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

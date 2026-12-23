@@ -28,7 +28,7 @@ INSERT [OR conflict_action] INTO table_name [(column_name [, ...])]
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `conflict_action` | keyword | One of REPLACE, IGNORE, ABORT, ROLLBACK, or FAIL. Controls behavior on constraint violations |
+| `conflict_action` | keyword | One of REPLACE, IGNORE, ABORT, ROLLBACK, or FAIL. Controls behavior on UNIQUE, PRIMARY KEY, NOT NULL, and CHECK constraint violations. See [Conflict Handling](#conflict-handling) |
 | `table_name` | identifier | The table to insert rows into |
 | `column_name` | identifier | Column to assign a value to. Unlisted columns receive their default value or NULL |
 | `expression` | expression | A value to insert, or the keyword `DEFAULT` to use the column's default value. Must match the position or name of the target column |
@@ -126,6 +126,18 @@ CREATE TABLE tasks (
 INSERT INTO tasks (title) VALUES ('Review pull request');
 ```
 
+In the PostgreSQL frontend, a column of a domain that has no default of its own takes the default of the domain, as in PostgreSQL.
+
+```sql
+CREATE DOMAIN d AS int DEFAULT 7;
+CREATE TABLE t (a int, b d, c d DEFAULT 9);
+INSERT INTO t (a) VALUES (1);
+SELECT b, c FROM t;
+-- 7|9
+```
+
+In `CREATE DOMAIN`, a call of a user function in the default must name the schema of the function, as in `DEFAULT public.f()`. Otherwise the statement fails with SQLSTATE `0A000`, where PostgreSQL accepts it.
+
 ## DEFAULT Keyword in VALUES
 
 <Info>
@@ -170,6 +182,8 @@ The `OR` clause specifies what happens when an INSERT violates a uniqueness or N
 | `REPLACE` | Delete the conflicting row and insert the new row in its place |
 
 Conflict actions do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the rows of a statement that leaves one of these violations.
+
+Conflict actions also do not apply to other errors. For example, a STRICT column can refuse a value (`cannot store TEXT value in INTEGER column t.a`), also a value that a statement in a trigger stores. The statement then fails as with `ABORT`, whatever its conflict action: `IGNORE` does not skip the row, and `ROLLBACK` does not end the transaction. In autocommit mode, the rows that the statement inserted before the error are not kept, also under `FAIL`. In an explicit transaction, these rows can stay, as in SQLite 3.50. For example, after `CREATE TABLE t(a INTEGER, b INTEGER) STRICT; BEGIN; INSERT INTO t VALUES (1, 1), (2, 'x');` the row `(1, 1)` stays. To remove such rows, roll back the transaction.
 
 ```sql
 -- Skip rows that violate a UNIQUE constraint

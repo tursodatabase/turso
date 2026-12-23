@@ -879,3 +879,94 @@ impl File for SyncCountingFile {
         self.inner.truncate(len, c)
     }
 }
+
+/// A reader that speculatively read a Preparing group waiter must be released
+/// when that waiter's COMMIT statement is dropped after the leader issued its
+/// record. The leader finishes the waiter in `finish_abandoned_group_waiter`;
+/// it must notify the waiter's commit dependents, or the reader's COMMIT
+/// waits forever on `commit_dep_counter`.
+#[test]
+fn dropped_waiter_after_log_tx_releases_its_commit_dependents() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t (pk INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup.execute("PRAGMA mvcc_group_commit = yes").unwrap();
+    setup.close().unwrap();
+    drop(setup);
+
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    conn_b.execute("INSERT INTO t VALUES (2, 1)").unwrap();
+
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+        CommitYieldPoint::LogicalLogWriteIssued.point(),
+    ])));
+    conn_b.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+        CommitYieldPoint::LogicalLogWriteIssued.point(),
+    ])));
+
+    let store = db.get_mvcc_store();
+    assert!(store.lock_commits_for_testing());
+
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        step_until_yield_or_done(&mut commit_a),
+        StepResult::Yield
+    ));
+    assert!(matches!(
+        step_until_yield_or_done(&mut commit_b),
+        StepResult::Yield
+    ));
+    // Both writers are Preparing. This reader begins after both commit
+    // timestamps, so it reads both rows speculatively and takes a commit
+    // dependency on each (Hekaton 2.7).
+    let dependent = db.connect();
+    dependent.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&dependent, "SELECT pk FROM t ORDER BY pk"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]],
+        "the reader sees both Preparing rows speculatively"
+    );
+
+    assert!(matches!(commit_a.step().unwrap(), StepResult::IO));
+    assert!(matches!(commit_b.step().unwrap(), StepResult::IO));
+    assert_eq!(store.waiting_commit_count_for_testing(), 2);
+    store.unlock_commits_for_testing();
+
+    assert!(
+        matches!(step_until_yield_or_done(&mut commit_a), StepResult::Yield),
+        "leader should yield after issuing log_tx for the waiter"
+    );
+    assert!(store.last_group_commit_size() >= 2);
+
+    // The waiter's COMMIT is dropped after the leader issued its record:
+    // `abandon_if_issued` leaves it for the leader to finish.
+    drop(commit_b);
+    conn_a.set_yield_injector(None);
+    step_until_done(&mut commit_a);
+
+    // Both writers are committed now, so the dependent reader must commit.
+    let mut commit_dep = dependent.prepare("COMMIT").unwrap();
+    let mut steps = 0;
+    loop {
+        match commit_dep.step().unwrap() {
+            StepResult::Done => break,
+            StepResult::IO | StepResult::Yield => {
+                steps += 1;
+                assert!(
+                    steps < 100_000,
+                    "the dependent reader's COMMIT never finished: it still waits on the abandoned waiter"
+                );
+            }
+            other => panic!("dependent COMMIT ended with {other:?}"),
+        }
+    }
+}

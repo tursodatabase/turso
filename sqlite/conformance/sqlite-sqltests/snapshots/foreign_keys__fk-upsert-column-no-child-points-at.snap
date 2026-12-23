@@ -35,7 +35,7 @@ addr  opcode         p1  p2  p3  p4        p5  comment
   17  Copy            2   8   0             0  r[8]=r[2]
   18  Affinity        7   1   0             0  r[7..8] = D
   19  NoConflict      0  21   7  1          0  key=r[7..7]
-  20  Halt         2067   0   0  parent.k   0
+  20  Halt         2067   0   0  parent.k   0  ABORT
   21  MakeRecord      3   3   6             0  r[6]=mkrec(r[3..5])
   22  Copy            4   9   0             0  r[9]=r[4]
   23  Copy            2  10   0             0  r[10]=r[2]

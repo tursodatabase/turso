@@ -25,22 +25,28 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::{
-    CmpInsFlags, CollationSeq, Connection, Insn, ProgramBuilder, Result, Value, MAIN_DB_ID,
+    CmpInsFlags, CollationSeq, Connection, Insn, LimboError, ProgramBuilder, Result, Value,
+    MAIN_DB_ID,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
-    SQLSTATE_WRONG_OBJECT_TYPE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::translator::{
-    is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
-    PG_PROC_OID,
-};
+use turso_pg_parser::translator::{is_catalog_table_name, PgCommentObject, PgCommentOnStmt};
 
+/// The oids of the catalog tables whose objects can have a comment, such as pg_class.
+const PG_CLASS_OID: i64 = <turso_pg_catalog::PgClass as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_NAMESPACE_OID: i64 =
+    <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_PROC_OID: i64 = <turso_pg_catalog::PgProc as turso_pg_catalog::CatalogTable>::OID as i64;
+
+use crate::attributes::AttrNumber;
 use crate::catalog_table::Catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::catalog_writer::CatalogWriter;
 use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
-use crate::namespaces::namespace_oid;
+use crate::namespace::acl::check_schema_usage;
+use crate::namespace::namespace_oid;
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
 
@@ -134,7 +140,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             let (_, class) = find_relation(conn, &schema, schema_name.as_deref(), name)?;
             if class.relkind != *kind {
                 return Err(sqlstate_error(
-                    SQLSTATE_WRONG_OBJECT_TYPE,
+                    ERRCODE_WRONG_OBJECT_TYPE,
                     format!("\"{name}\" is not {}", kind.with_article()),
                     None,
                 ));
@@ -164,7 +170,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             };
             let Some((position, _)) = stored_table.get_column(column) else {
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_COLUMN,
+                    ERRCODE_UNDEFINED_COLUMN,
                     format!("column \"{column}\" of relation \"{table}\" does not exist"),
                     None,
                 ));
@@ -173,7 +179,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             Ok(DescribedObject {
                 objoid: class.oid,
                 classoid: PG_CLASS_OID,
-                objsubid: position as i64 + 1,
+                objsubid: class.columns.number(position).stored(),
             })
         }
         PgCommentObject::Schema(name) => {
@@ -188,7 +194,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             };
             if !conn.current_role_is_superuser() {
                 return Err(sqlstate_error(
-                    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                    ERRCODE_INSUFFICIENT_PRIVILEGE,
                     format!("must be owner of schema {name}"),
                     None,
                 ));
@@ -202,7 +208,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
         PgCommentObject::Function(target) => {
             crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
             let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
-                .ok_or_else(|| crate::sql_functions::undefined_function(conn, target))?;
+                .ok_or_else(|| crate::sql_functions::undefined_function(conn, &schema, target))?;
             crate::sql_functions::check_owner(conn, &schema, &function)?;
             Ok(DescribedObject {
                 objoid: function.oid,
@@ -214,6 +220,32 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
     }
 }
 
+/// Fails unless the current role has the privileges of the owner of the
+/// table `name`, of `schema_name` or else of the search path, as PostgreSQL
+/// finds and checks the table of ALTER TABLE, CREATE INDEX and CREATE
+/// POLICY: the schema, then the table, then its owner. Passes for a relation
+/// that is not a table and for a catalog: the statement says what it does
+/// with those.
+pub(crate) fn check_table_owner(
+    conn: &Arc<Connection>,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<()> {
+    let schema = conn.current_schema();
+    match lookup_relation(conn, &schema, schema_name, name)? {
+        Some((_, class)) if class.relkind == RelationKind::Table => {
+            check_owner(conn, &schema, class, "table")
+        }
+        Some(_) => Ok(()),
+        None if is_catalog_relation(schema_name, name)
+            || is_constraint_index(&schema, &lookup_namespaces(conn, schema_name), name) =>
+        {
+            Ok(())
+        }
+        None => Err(undefined_relation(schema_name, name)),
+    }
+}
+
 /// The relation `name` of the main database, in `schema_name` or else in
 /// the first namespace of the search path that has it, with its namespace.
 fn find_relation<'a>(
@@ -222,37 +254,65 @@ fn find_relation<'a>(
     schema_name: Option<&str>,
     name: &str,
 ) -> Result<(NamespaceId, &'a RelationClass)> {
-    if let Some(schema_name) = schema_name {
-        if !crate::catalog::namespace_exists(conn, schema_name) {
-            return Err(crate::session::undefined_schema(schema_name));
+    lookup_relation(conn, schema, schema_name, name)?.ok_or_else(|| {
+        if is_catalog_relation(schema_name, name) {
+            return not_supported("COMMENT ON a system catalog relation");
         }
+        if is_constraint_index(schema, &lookup_namespaces(conn, schema_name), name) {
+            return not_supported("COMMENT ON the index of a constraint");
+        }
+        undefined_relation(schema_name, name)
+    })
+}
+
+/// [`find_relation`], with None when pg_class lists no relation of that
+/// name. Fails when `schema_name` names no schema, or a schema that the
+/// current role has no USAGE on.
+fn lookup_relation<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
+    match schema_name {
+        Some(schema_name) => {
+            if !crate::catalog::namespace_exists(conn, schema_name) {
+                return Err(crate::session::undefined_schema(schema_name));
+            }
+            check_schema_usage(conn, schema_name)?;
+        }
+        // pg_class has no rows for the catalogs, so the callers tell them by name.
+        None if crate::session::finds_catalog_relation(conn, name) => return Ok(None),
+        None => {}
     }
     let classes = class_catalog(schema);
-    let namespaces: Vec<NamespaceId> = relation_lookup_namespaces(conn, schema_name)
+    Ok(lookup_namespaces(conn, schema_name)
+        .into_iter()
+        .find_map(|namespace| Some((namespace, classes?.get_by_name(namespace, name)?))))
+}
+
+/// The namespaces of the main database that a relation of `schema_name`, or
+/// else of the search path, is looked up in, in order.
+fn lookup_namespaces(conn: &Arc<Connection>, schema_name: Option<&str>) -> Vec<NamespaceId> {
+    relation_lookup_namespaces(conn, schema_name)
         .into_iter()
         .filter(|namespace| namespace.database_id() == MAIN_DB_ID)
         .map(|namespace| namespace.target.id)
-        .collect();
-    namespaces
-        .iter()
-        .find_map(|namespace| Some((*namespace, classes?.get_by_name(*namespace, name)?)))
-        .ok_or_else(|| {
-            if is_catalog_relation(schema_name, name) {
-                return not_supported("COMMENT ON a system catalog relation");
-            }
-            if is_constraint_index(schema, &namespaces, name) {
-                return not_supported("COMMENT ON the index of a constraint");
-            }
-            let name = match schema_name {
-                Some(schema_name) => format!("{schema_name}.{name}"),
-                None => name.to_string(),
-            };
-            sqlstate_error(
-                SQLSTATE_UNDEFINED_TABLE,
-                format!("relation \"{name}\" does not exist"),
-                None,
-            )
-        })
+        .collect()
+}
+
+/// PostgreSQL's error for a relation name, written with or without a
+/// schema, that names no relation.
+fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
+    let name = match schema_name {
+        Some(schema_name) => format!("{schema_name}.{name}"),
+        None => name.to_string(),
+    };
+    sqlstate_error(
+        ERRCODE_UNDEFINED_TABLE,
+        format!("relation \"{name}\" does not exist"),
+        None,
+    )
 }
 
 fn is_catalog_relation(schema_name: Option<&str>, name: &str) -> bool {
@@ -290,7 +350,7 @@ fn check_owner(
         return Ok(());
     }
     Err(sqlstate_error(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!("must be owner of {kind_name} {}", class.relname),
         None,
     ))
@@ -304,9 +364,8 @@ pub(crate) enum Dropped {
     Relation,
     /// A function: its comment goes.
     Function,
-    /// The column with this number. Its comment goes, and the comments of
-    /// the columns after it move to the numbers those columns now have.
-    Column(i64),
+    /// The column with this number: its comment goes.
+    Column(AttrNumber),
 }
 
 /// Deletes the comments that go with what the running statement drops from
@@ -342,48 +401,18 @@ pub(crate) fn emit_delete_comments(
                 collation: CollationSeq::for_internal_values(),
             });
         }
-        let Dropped::Column(number) = dropped else {
-            writer.delete(program, row);
-            return;
-        };
-        let objsubid_reg = row.column(OBJSUBID_COLUMN);
-        let number_reg = program.alloc_register();
-        program.emit_int(number, number_reg);
-        program.emit_insn(Insn::Lt {
-            lhs: objsubid_reg,
-            rhs: number_reg,
-            target_pc: next,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        let later_column = program.allocate_label();
-        program.emit_insn(Insn::Gt {
-            lhs: objsubid_reg,
-            rhs: number_reg,
-            target_pc: later_column,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
+        if let Dropped::Column(number) = dropped {
+            let number_reg = program.alloc_register();
+            program.emit_int(number.stored(), number_reg);
+            program.emit_insn(Insn::Ne {
+                lhs: row.column(OBJSUBID_COLUMN),
+                rhs: number_reg,
+                target_pc: next,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: CollationSeq::for_internal_values(),
+            });
+        }
         writer.delete(program, row);
-        program.emit_insn(Insn::Goto { target_pc: next });
-
-        // A later column gets the number before its own. The new key can
-        // be equal to the key of a row that the loop has not reached. That
-        // row gets a new key too, or is deleted, before the statement ends,
-        // so the new key is added without a check for a duplicate.
-        program.preassign_label_to_next_insn(later_column);
-        writer.update(
-            program,
-            row,
-            &[OBJSUBID_COLUMN],
-            Duplicates::Allow,
-            |program| {
-                program.emit_insn(Insn::AddImm {
-                    register: objsubid_reg,
-                    value: -1,
-                });
-            },
-        );
     });
     Ok(())
 }

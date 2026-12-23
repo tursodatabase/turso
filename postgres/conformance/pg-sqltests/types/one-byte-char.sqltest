@@ -324,10 +324,6 @@ test char-column-does-not-take-an-int4-on-assignment {
 expect error {
     column "c" is of type "char" but expression is of type integer
 }
-@sqlstate 42804
-expect @tursopg error {
-    a value of type int4 cannot be assigned to type char
-}
 
 test char-is-null {
     select ('a'::"char") is null, (null::"char") is null, coalesce(null::"char", 'z'::"char")

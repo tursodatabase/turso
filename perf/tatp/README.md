@@ -56,12 +56,13 @@ You get:
 
 ## Methodology
 
-The workload follows the TATP specification,
-`upstream/doc/TATP_Description.pdf`, and where the specification leaves
-something open, the reference implementation in `upstream/source/src/`.
+The workload follows the TATP specification, `doc/TATP_Description.pdf`
+in [the reference implementation](#the-reference-implementation), and
+where the specification leaves something open, the reference's code in
+`source/src/`. The file names below are paths in that release.
 
 **Schema.** `subscriber`, `access_info`, `special_facility` and
-`call_forwarding`, exactly as `upstream/bin/targetDBSchema.sql` defines
+`call_forwarding`, exactly as `bin/targetDBSchema.sql` defines
 them, with `PRAGMA foreign_keys = ON` in both engines so the foreign keys
 are checked.
 
@@ -81,7 +82,7 @@ database file, so copying that file copies the whole database;
 `scripts/bench.sh` checks that the files next to it are empty.
 
 **Transactions.** The seven transactions of
-`upstream/bin/tr_mix_generic.sql`, in the standard mix:
+`bin/tr_mix_generic.sql`, in the standard mix:
 
 | Transaction | Share | Rows found, spec | Rows found, measured |
 |---|---|---|---|
@@ -97,7 +98,7 @@ The specification's 23.9% for GET_NEW_DESTINATION does not follow from its
 own value rules: drawing the rows and keys the way the reference
 implementation does finds a row in about 15% of the cases, and that is
 what this harness measures too. `--mix read` runs only the three reads,
-the `read_mix` of `upstream/tdf/example.tdf`.
+the `read_mix` of `tdf/example.tdf`.
 
 **Keys.** Subscriber ids are drawn with the specification's non-uniform
 distribution, `NURand(A, 1, P) = ((random(0, A) | random(1, P)) % P) + 1`,
@@ -211,12 +212,12 @@ tatp run --engine turso --db turso.db --subscribers 100000 --connections 8 --out
 
 ## The reference implementation
 
-`upstream/` is release 1.1.1 of the TATP Benchmark Suite, from
-<https://tatpbenchmark.sourceforge.net/>, unchanged except that the
-prebuilt solidDB binaries in `bin/` are left out. It is an ODBC client
-written in C and needs an ODBC driver for the database it tests, which
-Turso does not have, so this harness implements the same workload in
-Rust instead. The suite is copyright IBM Corporation 2004, 2011 and is
-distributed under the Common Public License 1.0
-(`../../licenses/perf/tatp-cpl-license.md`); its
-`upstream/license_agreement.html` covers the parts it includes from others.
+The reference implementation is release 1.1.1 of the TATP Benchmark
+Suite, from <https://tatpbenchmark.sourceforge.net/>. It is not kept in
+this repository; download it from there to read the specification and the
+code this harness follows. It is an ODBC client written in C and needs an
+ODBC driver for the database it tests, which Turso does not have, so this
+harness implements the same workload in Rust instead. The suite is
+copyright IBM Corporation 2004, 2011 and is distributed under the Common
+Public License 1.0 (`../../licenses/perf/tatp-cpl-license.md`), which
+covers the schema and the SQL statements this harness takes from it.
