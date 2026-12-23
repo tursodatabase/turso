@@ -2133,6 +2133,7 @@ pub(super) fn write_set_plan(
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        unused_window_offsets: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,

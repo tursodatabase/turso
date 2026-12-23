@@ -311,6 +311,7 @@ fn split_window_layer(
         distinctness: Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        unused_window_offsets: vec![],
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
@@ -1492,7 +1493,6 @@ impl EmitWindow {
         }
         let minmax =
             allocate_window_minmax(program, window, &plan.table_references, &t_ctx.resolver)?;
-        emit_unused_constant_offsets(program, plan, &t_ctx.resolver)?;
         let computed_offsets =
             dialect_computes_offsets(window, &t_ctx.resolver).then(|| program.alloc_registers(2));
         let range_offsets_checked = (computed_offsets.is_some()
@@ -2144,17 +2144,26 @@ impl EmitWindow {
     }
 }
 
-/// The window's functions ignore these offsets. Compute them anyway, so that `1/0` is an error.
-fn emit_unused_constant_offsets(
+/// Nobody reads these offsets. Compute them anyway, so that `1/0` is an error. PostgreSQL does it
+/// when it plans the query, so do it before the LIMIT: `LIMIT 0` does not hide the error.
+///
+/// FIXME(pg-window): for a window that no call uses, only the query that returns rows to the
+/// client does this. PostgreSQL also does it in a subquery, unless it merges the subquery into the
+/// query around it. We do not know when it merges, and a missing error is better than a wrong one.
+pub(super) fn emit_unused_constant_offsets(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    let frame = &plan.window.as_ref().expect("missing window").frame;
-    let Some(UnusedFrame::Constants(offsets)) = frame.unused.as_deref() else {
-        return Ok(());
+    let ignored = match plan.window.as_ref().and_then(|w| w.frame.unused.as_deref()) {
+        Some(UnusedFrame::Constants(offsets)) => &offsets[..],
+        Some(UnusedFrame::Checked(_)) | None => &[],
     };
-    for offset in offsets {
+    let of_unused_windows = match plan.query_destination {
+        QueryDestination::ResultRows => &plan.unused_window_offsets[..],
+        _ => &[],
+    };
+    for offset in ignored.iter().chain(of_unused_windows) {
         let register = program.alloc_register();
         translate_expr(
             program,

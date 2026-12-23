@@ -786,6 +786,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        unused_window_offsets: vec![],
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,

@@ -522,6 +522,61 @@ pub(in crate::translate) fn bind_names_and_subqueries(
     )
 }
 
+/// Checks the windows that nobody uses, so that a bad name in them is an error: `SELECT a FROM t
+/// WINDOW w AS (ORDER BY nosuch)`. Returns their constant frame offsets, because `ROWS 1/0
+/// PRECEDING` is an error there too.
+///
+/// FIXME(pg-window): PostgreSQL also computes the keys of such a window. `WINDOW w AS (ORDER BY 1
+/// / (a - 1))` can fail there with a division by zero. Here it never does.
+pub(in crate::translate) fn bind_unused_windows(
+    tables: &mut TableReferences,
+    query: &QueryBindContext,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<Vec<Expr>> {
+    let mut offsets = Vec::new();
+    let unused: Vec<String> = query
+        .windows
+        .borrow()
+        .1
+        .iter()
+        .filter(|def| !def.names_bound)
+        .map(|def| def.name.clone())
+        .collect();
+    if unused.is_empty() {
+        return Ok(offsets);
+    }
+    let mut binding = NameBinding {
+        tables: Some(tables),
+        subquery_context: Some((binder, connection)),
+        error: None,
+        inlinable_calls: 0,
+        inlined_functions: scope.inlined_functions.to_vec(),
+        // A window in a body has the arguments in it already.
+        inlined_arguments: Vec::new(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: false,
+    };
+    let scope = window_definition_scope(scope);
+    for name in unused {
+        let window = bind_typed_named_window(
+            &mut binding,
+            &name,
+            query,
+            &scope,
+            resolver,
+            resolver.typing.typer(),
+        )?
+        .expect("the name comes from the list of windows");
+        let frame = typed_window_frame(window.user_frame_clause);
+        offsets.extend(constant_frame_offsets(&frame, resolver));
+    }
+    Ok(offsets)
+}
+
 /// Binds an expression of `table`'s schema, as SQLite's
 /// sqlite3ResolveSelfReference: a CHECK constraint, the WHERE clause of a
 /// partial index, an index expression, a generated column or a row security
@@ -2389,23 +2444,29 @@ fn unused_frame(
     resolver: &Resolver<'_>,
 ) -> Option<Box<crate::translate::plan::UnusedFrame>> {
     use crate::translate::plan::UnusedFrame;
-    let mut offsets = [&frame.start, &frame.end]
-        .into_iter()
-        .filter_map(|bound| bound.offset())
-        .peekable();
-    offsets.peek()?;
     if needs_valid {
-        return Some(Box::new(UnusedFrame::Checked(frame.clone())));
+        let has_offset = frame.offsets().next().is_some();
+        return has_offset.then(|| Box::new(UnusedFrame::Checked(frame.clone())));
     }
-    let constants: Vec<Expr> = offsets
+    let constants = constant_frame_offsets(frame, resolver);
+    (!constants.is_empty()).then(|| Box::new(UnusedFrame::Constants(constants)))
+}
+
+/// The offsets that PostgreSQL computes when it plans the query, such as `1/0`. A plain `1` is
+/// not in the list, because it cannot fail.
+fn constant_frame_offsets(
+    frame: &crate::translate::plan::Frame,
+    resolver: &Resolver<'_>,
+) -> Vec<Expr> {
+    frame
+        .offsets()
         .filter(|offset| {
             let is_value =
                 matches!(offset, Expr::Typed(typed) if matches!(**typed, ast::Typed::Const { .. }));
             !is_value && offset.is_constant(resolver)
         })
         .cloned()
-        .collect();
-    (!constants.is_empty()).then(|| Box::new(UnusedFrame::Constants(constants)))
+        .collect()
 }
 
 /// Works out the window of one call: PARTITION BY, ORDER BY, the frame, and what it takes from a

@@ -63,6 +63,10 @@ pub struct NameFacts {
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
     pub binding_stops_at_first_error: bool,
+
+    /// Is a bad name an error in a window that nobody uses? `SELECT a FROM t WINDOW w AS (ORDER
+    /// BY nosuch)` fails in PostgreSQL and works in SQLite.
+    pub binds_unused_windows: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -248,6 +252,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &ROWID_STRS,
         binding_stops_at_first_error: false,
+        binds_unused_windows: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,

@@ -3012,6 +3012,7 @@ mod typing {
                 names: NameFacts {
                     plain_with_query_sees_itself_and_later_queries: false,
                     binding_stops_at_first_error: true,
+                    binds_unused_windows: true,
                     ..SQLITE_FACTS.names
                 },
                 queries: QueryFacts {

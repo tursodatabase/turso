@@ -19,6 +19,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // 12, so `SELECT oid FROM t` fails with 42703.
         row_id_names: &[],
         binding_stops_at_first_error: true,
+        binds_unused_windows: true,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,

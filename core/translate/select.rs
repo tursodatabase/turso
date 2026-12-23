@@ -17,9 +17,9 @@ use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name, expr_is_volatile,
-    expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope,
-    QueryBindContext, WalkControl,
+    bind_and_rewrite_expr, bind_names_and_subqueries, bind_unused_windows, column_reference_name,
+    expr_is_volatile, expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut,
+    BindScope, QueryBindContext, WalkControl,
 };
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::insert::expr_contains_subquery;
@@ -571,6 +571,12 @@ fn finish_compound_binding(
     last.non_from_clause_subqueries
         .extend(query.subqueries.into_inner());
 
+    // PostgreSQL merges the arms of a UNION ALL into one query and forgets their unused windows.
+    for arm in left.iter_mut().map(|(arm, _)| arm) {
+        arm.unused_window_offsets.clear();
+    }
+    last.unused_window_offsets.clear();
+
     // ORDER BY names can come from any arm of a compound SELECT.
     let all_plans: Vec<&SelectPlan> = left
         .iter()
@@ -752,6 +758,7 @@ fn bind_expanded_select(
         },
         values: vec![],
         window: None,
+        unused_window_offsets: vec![],
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
@@ -1101,6 +1108,21 @@ fn bind_select_clauses(
                 connection,
             )
         })?;
+
+        if resolver.facts().names.binds_unused_windows {
+            plan.unused_window_offsets = bind_unused_windows(
+                &mut plan.table_references,
+                &query,
+                &BindScope {
+                    clause: SubqueryOrigin::SelectList,
+                    computes_aggregates: true,
+                    ..*scope
+                },
+                resolver,
+                binder,
+                connection,
+            )?;
+        }
 
         // FIXME(pg-project-set): PostgreSQL runs set-returning calls in the select list after
         // grouping, aggregates and windows. Our call scan is a join table that runs before them.
@@ -1653,7 +1675,8 @@ fn bind_result_columns(
     Ok(())
 }
 /// The named windows of `window_clause` that a result column or an ORDER BY
-/// term of the query uses, with their bases resolved.
+/// term of the query uses, with their bases resolved. All of them for a dialect
+/// that binds unused windows too ([bind_unused_windows]).
 ///
 /// [bind_expanded_select] is on the stack one time for each level of nested
 /// subquery. This function is not inlined, so that its values are not in that
@@ -1763,6 +1786,9 @@ fn bind_window_clause(
             }),
             names_bound: false,
         });
+    }
+    if resolver.facts().names.binds_unused_windows {
+        return Ok(named_windows);
     }
     // SQLite resolves the names in a named window only when a call uses
     // the window: sqlite3WindowUpdate copies the window into the call,
@@ -1979,6 +2005,7 @@ fn bind_values(
         distinctness: Distinctness::NonDistinct,
         values,
         window: None,
+        unused_window_offsets: vec![],
         non_from_clause_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,

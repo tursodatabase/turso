@@ -1339,6 +1339,9 @@ pub struct SelectPlan {
     /// Boxed because only queries with window functions have a window, and each move of a
     /// `SelectPlan` would copy its 152 bytes.
     pub(crate) window: Option<Box<Window>>,
+    /// Constant frame offsets of windows that no call uses. We compute them only to see if they
+    /// fail: `SELECT a FROM t WINDOW w AS (ROWS 1/0 PRECEDING)`.
+    pub(super) unused_window_offsets: Vec<Expr>,
     /// Subqueries that appear in any part of the query apart from the FROM clause
     pub(crate) non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Estimated number of times this SELECT will be invoked by its parent scope.
