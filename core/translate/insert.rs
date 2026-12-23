@@ -1091,12 +1091,23 @@ pub(super) fn compile_insert(
     )?;
 
     // Create and insert the record
-    emit_make_record(
-        program,
-        insertion.col_mappings.iter().map(|m| m.column),
-        insertion.base_reg,
-        insertion.record_register(),
-    );
+    if let StatementValues::Stored = StatementValues::of_insert(program) {
+        emit_make_record(
+            program,
+            insertion.col_mappings.iter().map(|m| m.column),
+            insertion.base_reg,
+            insertion.record_register(),
+        );
+    } else {
+        // The values have the affinity of their columns since the input conversion.
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(insertion.base_reg),
+            count: to_u32(insertion.num_non_virtual_cols),
+            dest_reg: to_u32(insertion.record_register()),
+            index_name: None,
+            affinity_str: None,
+        });
+    }
 
     // The AFTER INSERT triggers fire after the row is written, but the foreign
     // key checks below need to know whether there are any.
