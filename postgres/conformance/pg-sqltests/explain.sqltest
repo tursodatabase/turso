@@ -432,7 +432,7 @@ Seq Scan on explain_policy_docs  (cost=0.00..28.75 rows=3 width=4)
   Filter: ((NOT archived) AND (owner = CURRENT_USER))
 }
 expect @tursopg {
-    1|0|0|SCAN explain_policy_docs
+    1|0|0|SEARCH explain_policy_docs USING INDEX explain_policy_docs_owner (owner=?)
 }
 
 # A subquery of a policy that reads no column is computed once, so the role
@@ -455,7 +455,7 @@ Seq Scan on explain_policy_subquery_docs  (cost=0.01..25.89 rows=6 width=4)
     ->  Result  (cost=0.00..0.01 rows=1 width=64)
 }
 expect @tursopg {
-    1|0|0|SCAN explain_policy_subquery_docs
+    1|0|0|SEARCH explain_policy_subquery_docs USING COVERING INDEX explain_policy_subquery_docs_owner (owner=?)
 }
 
 # The body of an SQL function takes the place of the call, so the planner

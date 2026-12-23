@@ -73,7 +73,8 @@ pub struct ConstraintViolation {
     pub message: String,
     pub table_name: Option<String>,
     pub constraint_name: Option<String>,
-    pub index_name: Option<String>,
+    /// The index that found a duplicate key. None for the key of a rowid table.
+    pub index: Option<crate::sync::Arc<crate::schema::Index>>,
     pub column_names: Vec<String>,
     pub values: Vec<crate::Value>,
     pub row_values: bool,
@@ -116,7 +117,7 @@ impl ConstraintViolation {
             message,
             table_name: None,
             constraint_name: None,
-            index_name: None,
+            index: None,
             column_names: Vec::new(),
             values: Vec::new(),
             row_values: false,

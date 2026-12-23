@@ -148,6 +148,63 @@ fn index_expression_keeps_the_type_that_the_search_path_found() {
     }
 }
 
+/// A key with a COLLATE keeps the order of its collation after a reopen, and a unique index
+/// on such a key still refuses a duplicate.
+#[test]
+fn index_key_with_collate_is_kept_after_reopening() {
+    for mvcc in [false, true] {
+        let db = TempDatabase::builder().build();
+        let conn = connect(&db, mvcc);
+        for sql in [
+            "CREATE TABLE t (id int, s text)",
+            "INSERT INTO t VALUES (1, 'b'), (2, 'B'), (3, 'a'), (4, 'A')",
+            "CREATE INDEX t_c ON t (s COLLATE \"C\" DESC)",
+            "CREATE UNIQUE INDEX t_posix ON t ((lower(s)) COLLATE \"POSIX\", id)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let ordered = "SELECT id FROM t ORDER BY s COLLATE \"C\" DESC";
+        let classes = "SELECT indexrelid::regclass::text, indcollation::text FROM pg_index \
+                       WHERE indrelid = 't'::regclass ORDER BY 1";
+        let check = |conn: &Connection, when: &str| {
+            assert_eq!(
+                rows(conn, ordered),
+                ["1", "3", "2", "4"],
+                "mvcc {mvcc}, {when}"
+            );
+            assert_eq!(
+                rows(conn, classes),
+                ["t_c|950", "t_posix|951 0"],
+                "mvcc {mvcc}, {when}"
+            );
+            let error = conn.execute("INSERT INTO t VALUES (1, 'B')").unwrap_err();
+            assert_eq!(error.sqlstate, "23505", "mvcc {mvcc}, {when}");
+        };
+        check(&conn, "in the session of CREATE INDEX");
+        conn.close().unwrap();
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = connect(&db, mvcc);
+        check(&conn, "after the reopen");
+        conn.execute("INSERT INTO t VALUES (5, 'Z')").unwrap();
+        assert_eq!(
+            rows(&conn, ordered),
+            ["1", "3", "5", "2", "4"],
+            "mvcc {mvcc}"
+        );
+        if mvcc {
+            // The check reads the database file, which gets the keys at a checkpoint.
+            conn.inner()
+                .checkpoint(turso_core::CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(integrity_check(&conn), ["ok"], "mvcc {mvcc}");
+    }
+}
+
 /// The stored index text names the schema of each user function that the search path found,
 /// so the index still works after the search path changes and after a reopen.
 #[test]

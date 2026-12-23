@@ -907,6 +907,18 @@ impl Expr {
         Expr::Binary(Box::new(lhs), operator, Box::new(rhs))
     }
 
+    /// The expression under each [Typed::Collate] around this one.
+    /// Example: `s COLLATE "C"` gives `s`.
+    pub fn without_typed_collate(&self) -> &Expr {
+        match self {
+            Expr::Typed(typed) => match &**typed {
+                Typed::Collate { arg, .. } => arg.without_typed_collate(),
+                _ => self,
+            },
+            _ => self,
+        }
+    }
+
     /// The value in `register`.
     pub fn register(register: usize) -> Expr {
         Expr::Register { register }

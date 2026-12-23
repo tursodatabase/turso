@@ -2800,7 +2800,7 @@ fn emit_unique_conflict_halt(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     target_table: &JoinedTable,
-    index: &Index,
+    index: &Arc<Index>,
     idx_start_reg: usize,
     num_cols: usize,
     on_conflict: ResolveType,

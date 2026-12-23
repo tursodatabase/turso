@@ -3027,6 +3027,11 @@ mod typing {
             }
         }
 
+        // The mock has no collations, as in type_of_declaration.
+        fn type_with_collation(&self, ty: ValueType, _collation: &ast::Name) -> Result<ValueType> {
+            Ok(ty)
+        }
+
         fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
             let (family, equal, less, compare) = match ty.ty.id {
                 INT => (INT_FAMILY, INT_EQ.0, INT_LT.0, INT_CMP),

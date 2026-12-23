@@ -74,6 +74,15 @@ pub trait DialectTyper {
     /// Example: `ORDER BY price` on a numeric column sorts with numeric's `<`, not as text.
     fn key_order(&self, ty: ast::ValueType, need: KeyRequirement) -> Result<KeyOrder>;
 
+    /// The type `ty` with the collation of the clause `COLLATE collation`.
+    /// Example: `CREATE INDEX ON t (s COLLATE "C")` sorts its keys in the order of "C",
+    /// whatever the collation of the column `s` is.
+    fn type_with_collation(
+        &self,
+        ty: ast::ValueType,
+        collation: &ast::Name,
+    ) -> Result<ast::ValueType>;
+
     /// Whether a single-column PRIMARY KEY of this type can also be the table's rowid.
     /// Example: true for `id int4 PRIMARY KEY`, false for `id numeric PRIMARY KEY`.
     /// False is always safe.

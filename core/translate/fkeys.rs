@@ -2481,7 +2481,7 @@ fn emit_fk_referenced_parent_violation(
     let mut info = ConstraintInfo {
         kind: crate::ConstraintKind::ForeignKey,
         constraint_name: fk_ref.fk.constraint_name.clone(),
-        index_name: None,
+        index: None,
         table_name: Name::exact_str(fk_ref.parent_table.name.as_str()),
         column_names: fk_ref
             .parent_cols

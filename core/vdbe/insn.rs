@@ -512,7 +512,7 @@ pub enum ClearBtreeCount {
 pub struct ConstraintInfo {
     pub kind: crate::ConstraintKind,
     pub(crate) constraint_name: Option<String>,
-    pub(crate) index_name: Option<String>,
+    pub(crate) index: Option<Arc<Index>>,
     /// The table of the constraint. A [Name] keeps a name of up to 24 bytes
     /// inline.
     pub(crate) table_name: Name,
@@ -547,7 +547,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(&crate::namespace::mangle_name(namespace, table)),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: Self::violation_regs(regs),
@@ -569,7 +569,7 @@ impl ConstraintInfo {
     pub(crate) fn unique_index(
         namespace: crate::namespace::NamespaceId,
         table: &BTreeTable,
-        index: &Index,
+        index: &Arc<Index>,
         regs: impl IntoIterator<Item = usize>,
     ) -> Self {
         let kind = if table.is_primary_key_index(index) {
@@ -580,7 +580,7 @@ impl ConstraintInfo {
         Self {
             kind,
             constraint_name: index.constraint_name.clone(),
-            index_name: Some(index.name.as_str().to_string()),
+            index: Some(index.clone()),
             table_name: Name::exact_str(&crate::namespace::mangle_name(
                 namespace,
                 &table.name.rules().key(table.name.as_str()),
@@ -600,7 +600,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::NotNull,
             constraint_name: None,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(table),
             column_names: smallvec::smallvec![Name::exact_str(col)],
             violation_regs: smallvec::SmallVec::new(),
@@ -615,7 +615,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::Check,
             constraint_name: name,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(table),
             column_names: smallvec::SmallVec::new(),
             row_values: !violation_regs.is_empty(),
@@ -635,7 +635,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::ForeignKey,
             constraint_name: name,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(child_table),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: Self::violation_regs(regs),

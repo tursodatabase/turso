@@ -91,7 +91,8 @@ expect {
     orders|orders_item_idx
 }
 
-@compat-gap "syntax:create-index"
+# tursopg refuses the key ARRAY[c].
+@compat-gap "syntax:index-key-order"
 test pg-indexes-lists-names-chosen-for-unnamed-indexes {
     CREATE TABLE t (a int, b int, c text);
     CREATE INDEX ON t (a);
@@ -146,7 +147,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    COLLATE in an index key
+    a key that the engine cannot compare as the dialect does
 }
 
 test catalog-pg-type-enum-and-domain {
