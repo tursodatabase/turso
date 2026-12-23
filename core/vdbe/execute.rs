@@ -5150,6 +5150,12 @@ pub(super) fn op_savepoint(
             if !matches!(state.commit_state, CommitState::Ready) {
                 return op_auto_commit(program, state, &release_commit_insn(), connection, pager);
             }
+            if conn.release_commits_transaction(name) {
+                // The savepoints stay until the commit succeeds, because a commit
+                // that fails, for example on a deferred foreign key, leaves the
+                // transaction open.
+                return op_auto_commit(program, state, &release_commit_insn(), connection, pager);
+            }
             let release_result = if let Some(mv_store) = mv_store.as_ref() {
                 match conn.get_mv_tx_id() {
                     Some(tx_id) => mv_store.release_named_savepoint(tx_id, name)?,
@@ -5167,26 +5173,14 @@ pub(super) fn op_savepoint(
                     .into());
                 }
                 SavepointResult::Release => {
-                    let _ = conn.release_named_savepoint_frame(name);
+                    conn.release_named_savepoint_frame(name);
                     mirror_named_savepoint_to_active_non_main_databases(
                         &conn,
                         SavepointMirror::Release(name),
                     )?;
                 }
                 SavepointResult::Commit => {
-                    let _ = conn.release_named_savepoint_frame(name);
-                    mirror_named_savepoint_to_active_non_main_databases(
-                        &conn,
-                        SavepointMirror::Release(name),
-                    )?;
-                    // This means that releasing the savepoint caused the transaction to commit, so we need to auto-commit here.
-                    return op_auto_commit(
-                        program,
-                        state,
-                        &release_commit_insn(),
-                        connection,
-                        pager,
-                    );
+                    unreachable!("RELEASE {name} commits in the storage but not in the connection")
                 }
             }
 

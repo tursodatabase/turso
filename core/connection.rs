@@ -10,7 +10,7 @@ use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
-use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
+use crate::storage::checksum::CHECKSUM_REQUIRED_RESERVED_BYTES;
 use crate::sync::{
     atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
@@ -5398,19 +5398,26 @@ impl Connection {
         )
     }
 
-    pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
+    /// Whether RELEASE of the newest savepoint `name` commits the transaction:
+    /// it is the outermost savepoint, and it started the transaction.
+    pub(crate) fn release_commits_transaction(&self, name: &str) -> bool {
+        self.with_named_savepoints(|savepoints| {
+            savepoints
+                .iter()
+                .rposition(|savepoint| savepoint.name == name)
+                == Some(0)
+                && savepoints[0].starts_transaction
+        })
+    }
+
+    /// Removes the newest savepoint `name` and the savepoints inside it.
+    pub(crate) fn release_named_savepoint_frame(&self, name: &str) {
         let mut savepoints = self.named_savepoints.write();
-        let Some(target_idx) = savepoints
+        let target_idx = savepoints
             .iter()
             .rposition(|savepoint| savepoint.name == name)
-        else {
-            return SavepointResult::NotFound;
-        };
-        if savepoints[target_idx].starts_transaction && target_idx == 0 {
-            return SavepointResult::Commit;
-        }
+            .expect("a savepoint of the storage is a savepoint of the connection");
         savepoints.truncate(target_idx);
-        SavepointResult::Release
     }
 
     pub(crate) fn rollback_named_savepoint_frame(&self, name: &str) -> Option<RollbackFrameInfo> {
