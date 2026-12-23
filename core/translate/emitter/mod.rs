@@ -599,6 +599,12 @@ impl<'a> Resolver<'a> {
         fork
     }
 
+    pub(in crate::translate) fn table_definition_source(
+        &self,
+    ) -> crate::schema::TableDefinitionSource {
+        self.origin.table_definition_source()
+    }
+
     /// The outermost SELECT opens a scope but does not count as nesting.
     pub(super) fn remaining_query_depth(&self) -> usize {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()

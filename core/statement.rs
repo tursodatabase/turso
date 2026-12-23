@@ -85,6 +85,9 @@ pub(crate) enum SqlText {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatementOrigin {
     Root,
+    /// Replay a table whose quoted INTEGER key has its own index. Like
+    /// Root, this uses the frontend dialect and the connection's role.
+    VacuumLegacyTable,
     InternalHelper,
     Subprogram,
     EngineMetadataRead,
@@ -106,6 +109,17 @@ pub enum StatementStatusCounter {
 }
 
 impl StatementOrigin {
+    pub(crate) const fn is_root(self) -> bool {
+        matches!(self, Self::Root | Self::VacuumLegacyTable)
+    }
+
+    pub(crate) fn table_definition_source(self) -> crate::schema::TableDefinitionSource {
+        match self {
+            Self::VacuumLegacyTable => crate::schema::TableDefinitionSource::Stored,
+            _ => crate::schema::TableDefinitionSource::New,
+        }
+    }
+
     /// Whether the engine made the statement: a helper statement, a read of
     /// the engine's own metadata or a schema write of the engine. Such a
     /// statement is SQLite text, and it reads and writes the stored table
@@ -126,7 +140,10 @@ impl StatementOrigin {
     const fn is_top_level(self) -> bool {
         matches!(
             self,
-            Self::Root | Self::EngineMetadataRead | Self::EngineSchemaWrite
+            Self::Root
+                | Self::VacuumLegacyTable
+                | Self::EngineMetadataRead
+                | Self::EngineSchemaWrite
         )
     }
 }
@@ -280,6 +297,7 @@ impl Statement {
                 // slots, so that a statement that is prepared and not run, as
                 // in a cache of statements, does not keep them.
                 StatementOrigin::Root
+                | StatementOrigin::VacuumLegacyTable
                 | StatementOrigin::InternalHelper
                 | StatementOrigin::EngineMetadataRead
                 | StatementOrigin::EngineSchemaWrite => (0, 0),

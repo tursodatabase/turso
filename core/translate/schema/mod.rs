@@ -25,7 +25,8 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
     create_table, translate_ident_to_string_literal, BTreeCharacteristics, BTreeTable, ColDef,
     Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem, RelationKind, Schema,
-    SchemaObjectType, Table, Type, SQLITE_SEQUENCE_TABLE_NAME,
+    SchemaObjectType, Table, TableDefinitionOptions, TableDefinitionSource, Type,
+    SQLITE_SEQUENCE_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -678,9 +679,12 @@ fn validate(
             table_name,
             body,
             0,
-            resolver.dialect.facts().schema.supports_namespaces,
-            resolver.schema().ident_rules(),
-            resolver.dialect.facts().foreign_keys.column_count_check,
+            TableDefinitionOptions {
+                supports_namespaces: resolver.dialect.facts().schema.supports_namespaces,
+                rules: resolver.schema().ident_rules(),
+                fk_column_count_check: resolver.dialect.facts().foreign_keys.column_count_check,
+                source: binder.table_definition_source(),
+            },
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
                 search_order: resolver.search_order(),
@@ -1401,10 +1405,13 @@ fn emit_ctas_insert(
         table_name,
         body,
         0,
-        resolver.facts().schema.supports_namespaces,
-        resolver.schema().ident_rules(),
-        // CREATE TABLE AS has no foreign keys.
-        ForeignKeyColumnCountCheck::WhenParsed,
+        TableDefinitionOptions {
+            supports_namespaces: resolver.facts().schema.supports_namespaces,
+            rules: resolver.schema().ident_rules(),
+            // CREATE TABLE AS has no foreign keys.
+            fk_column_count_check: ForeignKeyColumnCountCheck::WhenParsed,
+            source: TableDefinitionSource::New,
+        },
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
@@ -1703,9 +1710,12 @@ pub(super) fn translate_create_table(
         &mangled_tbl_name,
         &body,
         0,
-        resolver.facts().schema.supports_namespaces,
-        resolver.schema().ident_rules(),
-        resolver.facts().foreign_keys.column_count_check,
+        TableDefinitionOptions {
+            supports_namespaces: resolver.facts().schema.supports_namespaces,
+            rules: resolver.schema().ident_rules(),
+            fk_column_count_check: resolver.facts().foreign_keys.column_count_check,
+            source: resolver.table_definition_source(),
+        },
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
