@@ -216,12 +216,18 @@ fn emit_create_index_row(
     let stored_name = resolver.mangle_name(namespace, index.written_name.as_str());
     let idx_name = resolver.name_in_sql(namespace, index.written_name);
     let tbl_name = resolver.name_in_sql(namespace, index.written_table);
-    let sql = canonical_create_index_sql(index.statement, idx_name.clone(), tbl_name.clone());
     // The resolver's dialect parsed the statement, as for a table ([table_sql]).
-    let sql = resolver
-        .catalog
-        .dialect
-        .format_index_sql(index, sql, &idx_name, &tbl_name)?;
+    let dialect = &resolver.catalog.dialect;
+    let as_rows = ctx
+        .schema
+        .get_btree_table(index.namespace, index.table)
+        .is_some_and(|table| dialect.stores_index_as_rows(&table, index.index));
+    let sql = if as_rows {
+        None
+    } else {
+        let sql = canonical_create_index_sql(index.statement, idx_name.clone(), tbl_name.clone());
+        Some(dialect.format_index_sql(index, sql, &idx_name, &tbl_name)?)
+    };
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     let cdc_table = prepare_cdc_if_necessary(
@@ -239,7 +245,7 @@ fn emit_create_index_row(
         &stored_name,
         &resolver.mangle_name(namespace, index.declared_table),
         index.root_reg,
-        Some(sql),
+        sql,
     )?;
 
     Ok(())

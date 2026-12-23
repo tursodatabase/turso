@@ -21,7 +21,7 @@ use turso_core::{
     MAIN_DB_ID,
 };
 use turso_pg_catalog::{
-    CatalogTable, PgAttribute, PgClass, PgConstraint, PgEnum, PgNamespace, PgType,
+    CatalogTable, PgAttribute, PgClass, PgConstraint, PgEnum, PgIndex, PgNamespace, PgType,
 };
 
 use crate::attrdefs::{self, ColumnDefaults};
@@ -294,6 +294,7 @@ pub(crate) const RECOVERED_TABLES: &[&str] = &[
     PgConstraint::NAME,
     PgClass::NAME,
     PgAttribute::NAME,
+    PgIndex::NAME,
 ];
 
 /// Applies rows of [`RECOVERED_TABLES`]: the rows that a logical log

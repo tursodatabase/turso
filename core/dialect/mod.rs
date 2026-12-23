@@ -303,6 +303,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// `schema`. It must not run SQL: recovery calls it.
     fn build_table(&self, schema: &Schema, stored: StoredTable<'_>) -> Result<BTreeTable>;
 
+    /// Whether the new index `index` on `table` keeps its definition only in the catalog
+    /// rows of the dialect, so that the engine stores no text for it.
+    fn stores_index_as_rows(&self, table: &BTreeTable, index: &Index) -> bool;
+
     /// Builds the indexes `stored` of `table`, from the definitions that the dialect
     /// keeps for them. `stored` has the indexes of `table` that the engine reads now,
     /// in their stored order. These are all its indexes when the schema is loaded,

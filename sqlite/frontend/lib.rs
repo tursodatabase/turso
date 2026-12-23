@@ -122,6 +122,10 @@ impl Dialect for SqliteDialect {
         turso_core::dialect::table_from_text(self, schema, stored)
     }
 
+    fn stores_index_as_rows(&self, _table: &BTreeTable, _index: &Index) -> bool {
+        false
+    }
+
     fn build_indexes(
         &self,
         schema: &Schema,

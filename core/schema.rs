@@ -8712,6 +8712,35 @@ impl Index {
         }
     }
 
+    /// The index `name` on the columns `columns` of `table`, which the catalog rows of
+    /// a dialect define ([`crate::dialect::Dialect::build_indexes`]). It has no
+    /// expression and no WHERE clause.
+    pub fn from_rows(
+        dialect: &dyn crate::dialect::Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+        name: String,
+        root_page: i64,
+        unique: bool,
+        columns: &[ast::SortedColumn],
+    ) -> Result<Index> {
+        Ok(Index {
+            name: Ident::with_rules(name, schema.ident_rules()),
+            table_name: table.name.key(),
+            root_page,
+            columns: resolve_sorted_columns(table, columns, schema, dialect)?,
+            unique,
+            ephemeral: false,
+            has_rowid: table.has_rowid,
+            where_clause: None,
+            prefilter: None,
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        })
+    }
+
     /// Check if this is an expression index.
     pub(crate) fn is_expression_index(&self) -> bool {
         self.columns.iter().any(|c| c.expr.is_some())
