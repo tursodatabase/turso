@@ -756,14 +756,14 @@ pub(super) fn compile_insert(
         init_autoincrement(program, &mut ctx, resolver)?;
     }
 
-    init_source_emission(
+    let table_row_start_reg = init_source_emission(
         program,
         &table,
         connection,
         &mut ctx,
         resolver,
         source,
-        &columns.targets,
+        &columns,
         &table_references,
         namespace,
     )?;
@@ -779,9 +779,7 @@ pub(super) fn compile_insert(
             .reg_result_cols_start
             .unwrap_or_else(|| ctx.yield_reg_opt.unwrap() + 1)
     });
-    // The rows of a temporary table are not in registers.
-    let coroutine_start_reg = source_start_reg.filter(|_| ctx.temp_table_ctx.is_none());
-    let insertion = build_insertion(program, &table, &columns, coroutine_start_reg)?;
+    let insertion = build_insertion(program, &table, &columns, table_row_start_reg)?;
 
     // The statements of the triggers take the conflict resolution of an
     // enclosing UPSERT DO UPDATE, which forces ABORT, or else of the OR clause
@@ -2633,6 +2631,8 @@ fn bind_insert_source(
 /// Select, we use a coroutine to yield each row from the SELECT into registers,
 /// materializing into a temporary table if the target table is also read by the SELECT.
 ///
+/// If the coroutine puts its values into their places in a complete row of the table, this function
+/// returns the first register of this row. The statement can omit the first columns of the table.
 #[expect(clippy::too_many_arguments)]
 #[allow(clippy::vec_box)]
 #[turso_macros::trace_stack]
@@ -2643,10 +2643,10 @@ fn init_source_emission<'a>(
     ctx: &mut InsertEmitCtx<'a>,
     resolver: &Resolver,
     source: InsertSource,
-    columns: &[InsertTarget],
+    columns: &InsertColumns,
     table_references: &TableReferences,
     namespace: NamespaceRef,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     // Check if INSERT triggers exist - if so, we need to use ephemeral table for VALUES with more than one row
     let has_insert_triggers = has_triggers_including_temp(
         resolver,
@@ -2664,16 +2664,32 @@ fn init_source_emission<'a>(
                 CursorType::BTreeTable(ctx.table.clone()),
             );
             emit_open_table_and_indexes(program, ctx);
+            Ok(None)
         }
         InsertSource::Query(select) => {
             // Multiple rows - use coroutine for value population
-            let (yield_reg, num_result_cols) = emit_insert_select_coroutine(
+            let yield_reg = program.alloc_register();
+            let num_omitted_columns = columns.num_omitted_leading_columns(table.columns().len());
+            let omitted_start_reg = program.alloc_registers(num_omitted_columns.unwrap_or(0));
+            let num_result_cols = emit_insert_select_coroutine(
                 program,
+                yield_reg,
                 *select,
                 ctx.halt_label,
                 resolver,
                 connection,
             )?;
+            // The registers of a result row usually come directly after the last ones that the
+            // program got, but they can also be registers that the program released.
+            let table_row_start_reg = match (num_omitted_columns, program.reg_result_cols_start) {
+                (Some(0), result_start_reg) => result_start_reg,
+                (Some(num_omitted), Some(result_start_reg))
+                    if omitted_start_reg + num_omitted == result_start_reg =>
+                {
+                    Some(omitted_start_reg)
+                }
+                _ => None,
+            };
             ctx.cursor_id = program.alloc_cursor_id_keyed(
                 CursorKey::table(table_references.joined_tables()[0].internal_id),
                 CursorType::BTreeTable(ctx.table.clone()),
@@ -2690,7 +2706,7 @@ fn init_source_emission<'a>(
              ** temp table in the case of row triggers.
              */
             if program.is_table_open(table) || has_insert_triggers {
-                let temp_table = insert_select_temp_table(table, columns)?;
+                let temp_table = insert_select_temp_table(table, &columns.targets)?;
                 ctx.temp_table_ctx = Some(emit_insert_select_into_temp_table(
                     program,
                     temp_table,
@@ -2716,9 +2732,10 @@ fn init_source_emission<'a>(
             }
 
             ctx.yield_reg_opt = Some(yield_reg);
+            // The INSERT reads the rows of a temporary table with Column instructions.
+            Ok(table_row_start_reg.filter(|_| ctx.temp_table_ctx.is_none()))
         }
     }
-    Ok(())
 }
 
 fn emit_open_table_and_indexes(program: &mut ProgramBuilder, ctx: &InsertEmitCtx) {
@@ -2948,15 +2965,15 @@ impl InsertColumns {
         })
     }
 
-    /// Whether the source gives a value for each of the `num_cols` columns of the table, in the
-    /// order of the table.
-    fn are_table_columns(&self, num_cols: usize) -> bool {
-        self.targets.len() == num_cols
-            && self
-                .targets
-                .iter()
-                .enumerate()
-                .all(|(i, target)| matches!(target, InsertTarget::Column(index) if *index == i))
+    /// The number of columns before the first column that the source gives, if the source gives
+    /// each column from there to the last of the `num_cols` columns, in the order of the table.
+    fn num_omitted_leading_columns(&self, num_cols: usize) -> Option<usize> {
+        let first = num_cols.checked_sub(self.targets.len())?;
+        self.targets
+            .iter()
+            .zip(first..)
+            .all(|(target, column)| matches!(target, InsertTarget::Column(i) if *i == column))
+            .then_some(first)
     }
 }
 
@@ -3025,12 +3042,12 @@ fn bind_insert_columns(
 
 /// Assign registers to the columns of a bound INSERT.
 /// Returns an [Insertion] struct that contains the key and record for the insertion.
-/// `coroutine_start_reg` is the first of the registers that a coroutine fills for each row.
+/// `table_row_start_reg` is the first register of the row, if a coroutine fills the row in place.
 fn build_insertion<'a>(
     program: &mut ProgramBuilder,
     table: &'a Table,
     columns: &'a InsertColumns,
-    coroutine_start_reg: Option<usize>,
+    table_row_start_reg: Option<usize>,
 ) -> Result<Insertion<'a>> {
     let table_columns = table.columns();
     let num_cols = table_columns.len();
@@ -3063,10 +3080,8 @@ fn build_insertion<'a>(
     // The coroutine writes all of its registers again for the next row. Thus the row can stay in
     // them, as in SQLite, and the INSERT can change them. The record of a WITHOUT ROWID table or
     // of a table with virtual columns can have another order than the columns of the table.
-    let base_reg = match (coroutine_start_reg, &layout) {
-        (Some(start_reg), ColumnLayout::Identity { .. }) if columns.are_table_columns(num_cols) => {
-            start_reg
-        }
+    let base_reg = match (table_row_start_reg, &layout) {
+        (Some(start_reg), ColumnLayout::Identity { .. }) => start_reg,
         _ => program.alloc_registers(num_cols),
     };
     let column_mappings = table_columns
@@ -3897,8 +3912,10 @@ fn translate_virtual_table_insert(
     let loop_start = program.allocate_label();
     let loop_end = program.allocate_label();
     let row_source = if let InsertSource::Query(select) = source {
-        let (yield_reg, num_values) =
-            emit_insert_select_coroutine(program, *select, halt_label, resolver, connection)?;
+        let yield_reg = program.alloc_register();
+        let num_values = emit_insert_select_coroutine(
+            program, yield_reg, *select, halt_label, resolver, connection,
+        )?;
         // As in SQLite, the rows are copied into a temporary table first when
         // the SELECT reads the virtual table that the INSERT writes to.
         let temp_table_ctx = if program.is_table_open(&table) {
@@ -4153,15 +4170,15 @@ pub(super) fn emit_insert_returning_row(
 }
 
 /// Emits a coroutine that yields the rows of the SELECT, or of the multi-row
-/// VALUES, that an INSERT reads. Returns its yield register and width.
+/// VALUES, that an INSERT reads. Returns the number of values in a row.
 fn emit_insert_select_coroutine(
     program: &mut ProgramBuilder,
+    yield_reg: usize,
     mut select: BoundQuery,
     halt_label: BranchOffset,
     resolver: &Resolver,
     connection: &Arc<Connection>,
-) -> Result<(usize, usize)> {
-    let yield_reg = program.alloc_register();
+) -> Result<usize> {
     let jump_on_definition_label = program.allocate_label();
     let start_offset_label = program.allocate_label();
     program.emit_insn(Insn::InitCoroutine {
@@ -4181,7 +4198,7 @@ fn emit_insert_select_coroutine(
 
     program.emit_insn(Insn::EndCoroutine { yield_reg });
     program.preassign_label_to_next_insn(jump_on_definition_label);
-    Ok((yield_reg, num_result_cols))
+    Ok(num_result_cols)
 }
 
 /// Copies every row that the coroutine of [emit_insert_select_coroutine] yields

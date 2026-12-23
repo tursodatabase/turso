@@ -2455,6 +2455,52 @@ expect {
     3.5|3.5
 }
 
+# The row of the source can be a part of the row of the table. The columns before it get a new rowid
+# or their DEFAULT for each row.
+@cross-check-integrity
+test insert-several-rows-without-the-first-columns {
+    CREATE TABLE s(x, y);
+    INSERT INTO s VALUES (1, 'a'), ('2', 2.5), (3.5, NULL);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT);
+    INSERT INTO t(a, b) SELECT x, y FROM s;
+    INSERT INTO t(a, b) VALUES (4, 5), ('6', 7), (NULL, NULL);
+    INSERT INTO t(a, b) SELECT a, b FROM t WHERE id < 3;
+    INSERT INTO t(b) SELECT x FROM s;
+    INSERT INTO t(a, b) SELECT x, y FROM s UNION ALL SELECT x, count(*) FROM s GROUP BY x;
+    SELECT *, typeof(a), typeof(b) FROM t;
+    CREATE TABLE u(p DEFAULT 'def', q INT NOT NULL DEFAULT '8', a INT, b TEXT);
+    INSERT INTO u(a, b) SELECT x, y FROM s;
+    INSERT INTO u(q, a, b) VALUES ('9', 1, 2), (10, '3', 4);
+    INSERT INTO u(b) VALUES (5), (6);
+    SELECT *, typeof(q), typeof(a), typeof(b) FROM u;
+}
+expect {
+    1|1|a|integer|text
+    2|2|2.5|integer|text
+    3|3.5||real|null
+    4|4|5|integer|text
+    5|6|7|integer|text
+    6|||null|null
+    7|1|a|integer|text
+    8|2|2.5|integer|text
+    9||1|null|text
+    10||2|null|text
+    11||3.5|null|text
+    12|1|a|integer|text
+    13|2|2.5|integer|text
+    14|3.5||real|null
+    15|1|1|integer|text
+    16|3.5|1|real|text
+    17|2|1|integer|text
+    def|8|1|a|integer|integer|text
+    def|8|2|2.5|integer|integer|text
+    def|8|3.5||integer|real|null
+    def|9|1|2|integer|integer|text
+    def|10|3|4|integer|integer|text
+    def|8||5|integer|null|text
+    def|8||6|integer|null|text
+}
+
 test insert-several-rows-with-other-column-orders {
     CREATE TABLE s(a, b, c);
     INSERT INTO s VALUES (8, 9, 10), ('11', 12.5, '13');
