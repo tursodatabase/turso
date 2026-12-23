@@ -211,11 +211,11 @@ func (c *tursoDbConnection) Ping(ctx context.Context) error {
 		return err
 	}
 	// trivial ping: simple select constant
-	_, err := c.QueryContext(ctx, "SELECT 1", nil)
+	rows, err := c.QueryContext(ctx, "SELECT 1", nil)
 	if err != nil {
 		return err
 	}
-	return nil
+	return rows.Close()
 }
 
 func (c *tursoDbConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
