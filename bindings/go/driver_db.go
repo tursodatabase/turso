@@ -145,12 +145,12 @@ func (c *tursoDbConnection) Prepare(query string) (driver.Stmt, error) {
 }
 
 func (c *tursoDbConnection) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	if err := c.checkOpen(); err != nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
 		return nil, err
 	}
 	// PREPARE in Prepare - do not delay that
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -219,14 +219,13 @@ func (c *tursoDbConnection) Ping(ctx context.Context) error {
 }
 
 func (c *tursoDbConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if err := c.checkOpen(); err != nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
 		return nil, err
 	}
 	// Multi-statement support for Exec-family
 	var totalAffected int64
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	offset := 0
 	first := true
 	var lastInsert int64 = 0
@@ -281,11 +280,11 @@ func (c *tursoDbConnection) ExecContext(ctx context.Context, query string, args 
 }
 
 func (c *tursoDbConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if err := c.checkOpen(); err != nil {
-		return nil, err
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return nil, err
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -309,6 +308,10 @@ func (c *tursoDbConnection) QueryContext(ctx context.Context, query string, args
 func (c *tursoDbConnection) checkOpen() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.checkOpenLocked()
+}
+
+func (c *tursoDbConnection) checkOpenLocked() error {
 	if c.closed || c.conn == nil {
 		return ErrTursoConnClosed
 	}
@@ -319,11 +322,11 @@ func (c *tursoDbConnection) checkOpen() error {
 // Pass 0 to disable the busy handler (immediate SQLITE_BUSY on contention).
 // This method is thread-safe.
 func (c *tursoDbConnection) SetBusyTimeout(timeoutMs int) error {
-	if err := c.checkOpen(); err != nil {
-		return err
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
 	if timeoutMs < 0 {
 		timeoutMs = 0
 	}
