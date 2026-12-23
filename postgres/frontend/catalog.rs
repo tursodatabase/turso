@@ -255,6 +255,15 @@ impl Dialect for PostgresDialect {
         ))
     }
 
+    // An index on a table without text, with no expression, no WHERE clause and
+    // no index method: its row of `pg_index` says all of it.
+    fn stores_index_as_rows(&self, table: &BTreeTable, index: &turso_core::schema::Index) -> bool {
+        table.stored_as_rows
+            && !index.has_expressions()
+            && index.where_clause.is_none()
+            && index.index_method.is_none()
+    }
+
     fn build_indexes(
         &self,
         schema: &Schema,
@@ -263,7 +272,26 @@ impl Dialect for PostgresDialect {
         stored: Vec<turso_core::dialect::StoredIndex>,
         mvcc_enabled: bool,
     ) -> Result<Vec<turso_core::schema::Index>> {
-        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
+        if !table.stored_as_rows {
+            return schema.indexes_from_text(self, syms, table, stored, mvcc_enabled);
+        }
+        // A table of rows has no constraint, so it has no automatic index: an index
+        // without text on it is an index of rows ([Self::stores_index_as_rows]).
+        let mut indexes = Vec::with_capacity(stored.len());
+        for stored in stored {
+            if stored.definition.is_some() {
+                indexes.extend(schema.indexes_from_text(
+                    self,
+                    syms,
+                    table,
+                    vec![stored],
+                    mvcc_enabled,
+                )?);
+            } else {
+                indexes.push(self.index_from_rows(schema, table, &stored)?);
+            }
+        }
+        Ok(indexes)
     }
 
     fn format_table_sql(
@@ -763,6 +791,59 @@ impl Dialect for PostgresDialect {
 }
 
 impl PostgresDialect {
+    /// The index `stored` on `table`, a table of rows, from its row of `pg_index`.
+    fn index_from_rows(
+        &self,
+        schema: &Schema,
+        table: &BTreeTable,
+        stored: &turso_core::dialect::StoredIndex,
+    ) -> Result<turso_core::schema::Index> {
+        let (namespace, name) = schema.demangle_name(&stored.name);
+        let no_rows =
+            || LimboError::Corrupt(format!("the index {} has no catalog rows", stored.name));
+        let state = crate::schema_state::schema_state(schema).ok_or_else(no_rows)?;
+        // A load and a replay build the index before the class catalog.
+        let oid = state
+            .relations
+            .oid_of(namespace, name)
+            .or_else(|| Some(state.classes.get_by_name(namespace, name)?.oid))
+            .ok_or_else(no_rows)?;
+        let (key, names) = state.relations.index_key_of(oid).ok_or_else(no_rows)?;
+        let columns = names
+            .into_iter()
+            .zip(&key.orders)
+            .map(|(name, order)| {
+                // The engine has its own place for NULLs when an index does not say, so
+                // the index always says, as the text of a PostgreSQL index does.
+                let nulls = if order.nulls_first {
+                    NullsOrder::First
+                } else {
+                    NullsOrder::Last
+                };
+                Ok(ast::SortedColumn {
+                    expr: Box::new(ast::Expr::Id(ast::Name::exact_str(
+                        name.ok_or_else(no_rows)?,
+                    ))),
+                    order: Some(if order.descending {
+                        SortOrder::Desc
+                    } else {
+                        SortOrder::Asc
+                    }),
+                    nulls: Some(nulls),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        turso_core::schema::Index::from_rows(
+            self,
+            schema,
+            table,
+            name.to_string(),
+            stored.root_page,
+            key.unique,
+            &columns,
+        )
+    }
+
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
     /// ([`crate::dialect::SchemaFacts::state_tables`]) before the state, and they use no other types.

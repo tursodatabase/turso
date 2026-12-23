@@ -21,14 +21,17 @@
 //! `{"indpred":<oid>}`. `pg_get_expr` reads it and prints what the index
 //! has now (`crate::catalog::index_expression_text`).
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use turso_core::schema::Schema;
-use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
-use turso_pg_catalog::{CatalogTable, PgIndex};
+use turso_core::{CatalogApply, Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
+use turso_pg_catalog::{column_position, CatalogTable, PgIndex};
 
 use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_oid_reference, CatalogWriter};
+use crate::schema_state::{change_schema_state, emit_catalog_apply};
 
 const INDEXRELID_COLUMN: usize = 0;
 const INDRELID_COLUMN: usize = 1;
@@ -119,14 +122,56 @@ impl StoredExpression {
     }
 }
 
-/// What the load of the schema state reads of the key of an index.
+/// The key of an index: what the frontend keeps of its row in `pg_index`. An
+/// index on a table without SQL text is built from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IndexKey {
     /// `indisprimary`: whether the index is of a PRIMARY KEY constraint.
     pub(crate) primary: bool,
+    /// `indisunique`.
+    pub(crate) unique: bool,
     /// The number of each key column, None for an expression: `indkey`.
     pub(crate) numbers: Vec<Option<AttrNumber>>,
+    /// The order of each key column: `indoption`.
+    pub(crate) orders: Vec<KeyOrder>,
 }
+
+/// The order of a key column of an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyOrder {
+    pub(crate) descending: bool,
+    pub(crate) nulls_first: bool,
+}
+
+impl IndexKey {
+    /// The key of the new index `index`, whose `indkey` is `numbers`.
+    pub(crate) fn of_new(index: &NewIndex, numbers: Vec<Option<AttrNumber>>) -> Self {
+        Self {
+            primary: index.primary,
+            unique: index.unique,
+            numbers,
+            orders: index
+                .columns
+                .iter()
+                .map(|column| KeyOrder {
+                    descending: column.descending,
+                    nulls_first: column.nulls_first,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The columns of `pg_index` that the frontend keeps, in the order that
+/// [`index_table_and_key`] reads them.
+const KEPT_COLUMNS: [&str; 6] = [
+    "indexrelid",
+    "indrelid",
+    "indisprimary",
+    "indkey",
+    "indisunique",
+    "indoption",
+];
 
 /// The query that reads the index, the table and the key of each row of
 /// the stored table of `pg_index`, or None when the database has no such
@@ -134,12 +179,25 @@ pub(crate) struct IndexKey {
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(turso_core::NamespaceId::ROOT, PgIndex::NAME)
-        .then(|| {
-            format!(
-                "SELECT indexrelid, indrelid, indisprimary, indkey FROM {}",
-                PgIndex::NAME
-            )
+        .then(|| format!("SELECT {} FROM {}", KEPT_COLUMNS.join(", "), PgIndex::NAME))
+}
+
+/// [`index_table_and_key`] of a whole stored row of `pg_index` with the rowid
+/// `oid`, as a log replay gives it. The record has NULL for `indexrelid`,
+/// which is the rowid.
+pub(crate) fn stored_index_table_and_key(oid: i64, row: &[Value]) -> Result<(i64, IndexKey)> {
+    let kept = KEPT_COLUMNS
+        .iter()
+        .map(|name| match column_position(PgIndex::COLUMNS, name) {
+            INDEXRELID_COLUMN => Some(Value::from_i64(oid)),
+            column => row.get(column).cloned(),
         })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgIndex::NAME))
+        })?;
+    let (_, table, key) = index_table_and_key(&kept)?;
+    Ok((table, key))
 }
 
 /// The oid of the index, the oid of its table and its key of `row`, a row
@@ -147,7 +205,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
 /// invalid row is corruption.
 pub(crate) fn index_table_and_key(row: &[Value]) -> Result<(i64, i64, IndexKey)> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgIndex::NAME));
-    let [Value::Numeric(Numeric::Integer(index)), Value::Numeric(Numeric::Integer(table)), Value::Numeric(Numeric::Integer(primary @ (0 | 1))), Value::Text(indkey)] =
+    let [Value::Numeric(Numeric::Integer(index)), Value::Numeric(Numeric::Integer(table)), Value::Numeric(Numeric::Integer(primary @ (0 | 1))), Value::Text(indkey), Value::Numeric(Numeric::Integer(unique @ (0 | 1))), Value::Text(indoption)] =
         row
     else {
         return Err(corrupt());
@@ -167,9 +225,28 @@ pub(crate) fn index_table_and_key(row: &[Value]) -> Result<(i64, i64, IndexKey)>
                 .ok_or_else(corrupt)
         })
         .collect::<Result<Vec<_>>>()?;
+    let orders = indoption
+        .as_str()
+        .split_whitespace()
+        .map(|option| {
+            let option: i64 = option.parse().map_err(|_| corrupt())?;
+            if option & !(INDOPTION_DESC | INDOPTION_NULLS_FIRST) != 0 {
+                return Err(corrupt());
+            }
+            Ok(KeyOrder {
+                descending: option & INDOPTION_DESC != 0,
+                nulls_first: option & INDOPTION_NULLS_FIRST != 0,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if orders.len() != numbers.len() {
+        return Err(corrupt());
+    }
     let key = IndexKey {
         primary: *primary == 1,
+        unique: *unique == 1,
         numbers,
+        orders,
     };
     Ok((*index, *table, key))
 }
@@ -187,6 +264,7 @@ pub(crate) fn emit_new_index(
 ) -> Result<()> {
     let writer = CatalogWriter::open_existing(program, schema, catalog::<PgIndex>())?;
     let row = writer.alloc_row(program);
+    let numbers = key.to_vec();
     let key: Vec<i64> = key
         .iter()
         .copied()
@@ -260,7 +338,46 @@ pub(crate) fn emit_new_index(
         emit_oid_reference(program, key, oid_reg, row.column(column));
     }
     writer.insert(program, &row);
+    let key = IndexKey::of_new(index, numbers);
+    emit_catalog_apply(program, IndexKeyAdded { key }, vec![oid_reg, table_oid_reg]);
     Ok(())
+}
+
+/// The key of a new index, whose row the statement inserted. The
+/// instruction carries the oid of the index and the oid of its table.
+#[derive(Debug)]
+struct IndexKeyAdded {
+    key: IndexKey,
+}
+
+impl CatalogApply for IndexKeyAdded {
+    fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()> {
+        let [Some(oid), Some(table_oid)] = [0, 1].map(|at| values.get(at).and_then(Value::as_int))
+        else {
+            return Err(LimboError::InternalError(
+                "a new index carries its oid and the oid of its table".to_string(),
+            ));
+        };
+        change_schema_state(schema, |state| {
+            Arc::make_mut(&mut state.relations).set_index_key(oid, table_oid, self.key.clone());
+            Ok(())
+        })
+    }
+}
+
+/// The key of the index `oid`, whose row the statement deleted.
+#[derive(Debug)]
+struct IndexKeyDropped {
+    oid: i64,
+}
+
+impl CatalogApply for IndexKeyDropped {
+    fn apply(&self, schema: &mut Schema, _values: &[Value]) -> Result<()> {
+        change_schema_state(schema, |state| {
+            Arc::make_mut(&mut state.relations).drop_index_key(self.oid);
+            Ok(())
+        })
+    }
 }
 
 /// Emits the deletion of the row of the index with the oid `oid`.
@@ -274,6 +391,7 @@ pub(crate) fn emit_drop_index(
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(program, oid_reg, missing_row(oid));
     writer.delete(program, &row);
+    emit_catalog_apply(program, IndexKeyDropped { oid }, vec![]);
     Ok(())
 }
 
@@ -319,27 +437,49 @@ mod tests {
 
     #[test]
     fn an_invalid_row_is_corruption() {
-        let row = |index: i64, table: Value, primary: i64, indkey: Value| {
-            vec![
-                Value::from_i64(index),
-                table,
-                Value::from_i64(primary),
-                indkey,
-            ]
-        };
+        let row =
+            |index: i64, table: Value, primary: i64, indkey: Value, indoption: &'static str| {
+                vec![
+                    Value::from_i64(index),
+                    table,
+                    Value::from_i64(primary),
+                    indkey,
+                    Value::from_i64(1),
+                    Value::from_text(indoption),
+                ]
+            };
         let indkey = || Value::from_text("2 0");
-        let valid = row(16390, Value::from_i64(16384), 1, indkey());
+        let valid = row(16390, Value::from_i64(16384), 1, indkey(), "3 0");
         let key = IndexKey {
             primary: true,
+            unique: true,
             numbers: vec![AttrNumber::from_stored(2), None],
+            orders: vec![
+                KeyOrder {
+                    descending: true,
+                    nulls_first: true,
+                },
+                KeyOrder {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ],
         };
         assert_eq!(index_table_and_key(&valid).unwrap(), (16390, 16384, key));
         for invalid in [
-            row(0, Value::from_i64(16384), 0, indkey()),
-            row(16390, Value::Null, 0, indkey()),
-            row(16390, Value::from_i64(16384), 2, indkey()),
-            row(16390, Value::from_i64(16384), 0, Value::from_i64(20)),
-            row(16390, Value::from_i64(16384), 0, Value::from_text("2 x")),
+            row(0, Value::from_i64(16384), 0, indkey(), "0 0"),
+            row(16390, Value::Null, 0, indkey(), "0 0"),
+            row(16390, Value::from_i64(16384), 2, indkey(), "0 0"),
+            row(16390, Value::from_i64(16384), 0, Value::from_i64(20), "0 0"),
+            row(
+                16390,
+                Value::from_i64(16384),
+                0,
+                Value::from_text("2 x"),
+                "0 0",
+            ),
+            row(16390, Value::from_i64(16384), 0, indkey(), "0"),
+            row(16390, Value::from_i64(16384), 0, indkey(), "0 4"),
             vec![Value::from_i64(16390)],
         ] {
             assert!(matches!(

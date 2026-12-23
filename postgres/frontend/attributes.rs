@@ -38,7 +38,7 @@ use turso_core::{
 };
 use turso_pg_catalog::errcodes::{ERRCODE_DUPLICATE_COLUMN, ERRCODE_TOO_MANY_COLUMNS};
 use turso_pg_catalog::{
-    column_position, CatalogTable, PgAttribute, PgType, StoredRow, PG_ATTRIBUTE,
+    column_position, CatalogTable, PgAttribute, PgIndex, PgType, StoredRow, PG_ATTRIBUTE,
 };
 
 use crate::acl::{Acl, ColumnAcls};
@@ -50,7 +50,7 @@ use crate::catalog_writer::{
 };
 use crate::classes::{class_catalog, is_unfinished_table};
 use crate::error::{not_supported, sqlstate_error};
-use crate::indexes::NewIndex;
+use crate::indexes::{IndexKey, NewIndex};
 use crate::roles::RoleCatalog;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 
@@ -355,10 +355,11 @@ const LOADED_COLUMNS: [usize; 12] = [
     column_position(PgAttribute::COLUMNS, "attisdropped"),
 ];
 
-/// The rows of `pg_attribute` in memory, and the names of the relations
-/// while [`crate::classes::ClassCatalog`] does not have them. A table that
-/// has no text ([`turso_core::dialect::Dialect::stores_table_as_rows`]) is
-/// built from them.
+/// The rows of `pg_attribute` and the keys of the indexes in memory, and
+/// the names of the relations while [`crate::classes::ClassCatalog`] does
+/// not have them. A table and an index that have no text
+/// ([`turso_core::dialect::Dialect::stores_table_as_rows`]) are built from
+/// them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StoredRelations {
     /// The schema and the name of each relation, by oid, from the rows of
@@ -368,6 +369,9 @@ pub(crate) struct StoredRelations {
     /// Each whole row of `pg_attribute`, by the oid of the relation and
     /// the number of the column. The row of a dropped column stays.
     columns: BTreeMap<(i64, AttrNumber), Vec<Value>>,
+    /// The oid of the table and the key of each index, by the oid of the
+    /// index, from the rows of `pg_index`.
+    index_keys: BTreeMap<i64, (i64, IndexKey)>,
 }
 
 impl StoredRelations {
@@ -408,6 +412,14 @@ impl StoredRelations {
                     names.remove(&row.rowid);
                     self.drop_columns(row.rowid);
                 }
+            } else if row.table == PgIndex::NAME {
+                // The rowid is the oid of the index, so a changed row puts
+                // its key back.
+                self.index_keys.remove(&row.rowid);
+                if let Some(values) = &row.values {
+                    let key = crate::indexes::stored_index_table_and_key(row.rowid, values)?;
+                    self.index_keys.insert(row.rowid, key);
+                }
             } else if row.table == PgAttribute::NAME {
                 // A deleted row is a row of a dropped relation, or the
                 // first half of a change, see above.
@@ -428,6 +440,7 @@ impl StoredRelations {
         Self {
             names: None,
             columns: self.columns.clone(),
+            index_keys: self.index_keys.clone(),
         }
     }
 
@@ -462,6 +475,33 @@ impl StoredRelations {
             }
         }
         Ok(columns)
+    }
+
+    /// The key of the index with the oid `oid`, with the name of each key
+    /// column. The name is None for an expression and for a column that
+    /// the table does not have.
+    pub(crate) fn index_key_of(&self, oid: i64) -> Option<(&IndexKey, Vec<Option<&str>>)> {
+        let (table_oid, key) = self.index_keys.get(&oid)?;
+        let names = key
+            .numbers
+            .iter()
+            .map(|number| {
+                let row = self.columns.get(&(*table_oid, (*number)?))?;
+                let dropped = row.get(LOADED_COLUMNS[11])?.as_int()? != 0;
+                row.get(ATTNAME_COLUMN)?.to_text().filter(|_| !dropped)
+            })
+            .collect();
+        Some((key, names))
+    }
+
+    /// Keeps `key`, the key of the new index `oid` on the table `table_oid`.
+    pub(crate) fn set_index_key(&mut self, oid: i64, table_oid: i64, key: IndexKey) {
+        self.index_keys.insert(oid, (table_oid, key));
+    }
+
+    /// Forgets the key of the index `oid`, which the statement drops.
+    pub(crate) fn drop_index_key(&mut self, oid: i64) {
+        self.index_keys.remove(&oid);
     }
 
     fn rows_of(&self, oid: i64) -> impl Iterator<Item = (&(i64, AttrNumber), &Vec<Value>)> {
