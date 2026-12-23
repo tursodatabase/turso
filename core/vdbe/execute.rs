@@ -5523,12 +5523,11 @@ pub(super) fn op_program(
                 // When we have triggers or fk-actions with multi-row inserts, we can re-use
                 // cached statements by storing them key'd by the state.pc if we are in a loop
                 let pc_key = state.pc as usize;
-                let mut statement = if let Some(mut cached) = state
+                let mut statement = if let Some(cached) = state
                     .subprogram_stmt_cache
                     .as_deref_mut()
                     .and_then(|cache| cache.remove(&pc_key))
                 {
-                    cached.reset_for_subprogram_reuse();
                     cached
                 } else {
                     new_subprogram_statement(&subprogram, connection, pager)?
@@ -5687,6 +5686,10 @@ pub(super) fn op_program(
                 // Only cache on clean completion - aborted statements have dirty
                 // internal state and cannot be safely reused.
                 if !subprogram_aborted {
+                    // Closes the cursors now, as SQLite does when a trigger
+                    // program halts. While a cursor is open, each write to its
+                    // table by another cursor must save its position.
+                    statement.reset_for_subprogram_reuse();
                     let pc_key = state.pc as usize;
                     state
                         .subprogram_stmt_cache

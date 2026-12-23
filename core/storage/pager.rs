@@ -2144,6 +2144,12 @@ impl Pager {
         self.cursors.record_pool_capacities()
     }
 
+    /// The number of b-tree cursors that are open on this pager.
+    #[cfg(feature = "test_helper")]
+    pub fn open_cursor_count(&self) -> usize {
+        self.cursors.open_cursor_count()
+    }
+
     /// Get the sync type setting.
     /// On non-Apple platforms, always returns Fsync (compile-time constant).
     #[cfg(target_vendor = "apple")]
