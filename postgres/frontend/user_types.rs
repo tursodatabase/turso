@@ -2175,21 +2175,21 @@ fn find_type<'a>(
                 .map(FoundType::User),
             None => return Ok(None),
         },
-        // pg_catalog comes first unless the search_path puts it later, which
-        // `session::set_search_path` refuses.
-        None => builtin().or_else(|| {
-            conn.search_order()
-                .into_iter()
-                .filter(|qualifier| {
-                    qualifier.target.database_id == MAIN_DB_ID && !qualifier.target.id.is_root()
-                })
-                .find_map(|qualifier| {
+        // The root namespace of main is pg_catalog, at its place in the search_path.
+        None => conn
+            .search_order_with_catalog()
+            .into_iter()
+            .filter(|namespace| namespace.database_id == MAIN_DB_ID)
+            .find_map(|namespace| {
+                if namespace.id.is_root() {
+                    builtin()
+                } else {
                     state
                         .types
-                        .by_name(pg_namespace_oid(qualifier.target.id), &name.name)
-                })
-                .map(FoundType::User)
-        }),
+                        .by_name(pg_namespace_oid(namespace.id), &name.name)
+                        .map(FoundType::User)
+                }
+            }),
     };
     match found {
         Some(found) => Ok(Some(found)),

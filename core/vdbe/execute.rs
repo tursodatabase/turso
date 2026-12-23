@@ -17110,11 +17110,7 @@ pub(super) fn op_alter_column(
 
     let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
     // Use the connection's search order, as the statement did when it checked the column.
-    let search_order: Vec<_> = conn
-        .search_order()
-        .into_iter()
-        .map(|qualifier| qualifier.target)
-        .collect();
+    let search_order = conn.search_order_with_catalog();
     let (old_column_name, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)

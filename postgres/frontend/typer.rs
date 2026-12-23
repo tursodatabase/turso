@@ -468,14 +468,10 @@ fn foreign_key_comparison(
 }
 
 /// The session's search path: the `search_path` schemas that exist and that the role has
-/// USAGE on. Statements get the same schemas, so a run-time lookup finds what they found.
+/// USAGE on, with pg_catalog at its place. Statements get the same schemas, so a run-time
+/// lookup finds what they found.
 pub(crate) fn session_search_path(conn: &turso_core::Connection) -> SearchPath {
-    let search_order: Vec<NamespaceRef> = conn
-        .search_order()
-        .into_iter()
-        .map(|qualifier| qualifier.target)
-        .collect();
-    search_path(&search_order)
+    search_path(&conn.search_order_with_catalog())
 }
 
 /// The search path of `search_order`. Each namespace is a schema of the main database.

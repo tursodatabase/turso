@@ -203,6 +203,14 @@ returns the validated value without changing the next statement's settings.
 function in SQL gets the errors of its body also when the setting is off, where
 PostgreSQL accepts the function. `search_path` and dotted custom parameter names
 retain their existing transaction behavior.
+
+`search_path` can name `pg_catalog` at any place. As in PostgreSQL, tables, types,
+functions and casts are then looked up in `pg_catalog` at that place, and before the
+other schemas when the path does not name it. With `SET search_path = s, pg_catalog`,
+a table `s.pg_class` or a type `s.xml` is found before the one of `pg_catalog`.
+The body of a built-in SQL function looks up names only in
+`pg_catalog`, whatever `search_path` is.
+
 `current_setting(name, true)` returns NULL for unknown parameters.
 
 Other supported parameters describe fixed engine modes. Their effective value
