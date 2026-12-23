@@ -2215,6 +2215,9 @@ where
     // Checkpoints for backtracking
     let mut wildcard_p_iter: Option<P> = None;
     let mut wildcard_t_iter: Option<T> = None;
+    // If a literal comes after a wildcard, the rest of the pattern can match only from a text
+    // character that is equal to this literal. So the search goes directly to such a character.
+    let is_literal = |p: u32| Some(p) != escape && p != info.match_one && info.match_set != Some(p);
 
     loop {
         match (p_curr, t_curr) {
@@ -2230,44 +2233,18 @@ where
                         }
                     }
 
-                    let mut lookahead_p = next_p.clone();
-                    if let Some(next_char) = lookahead_p.next() {
-                        let is_wildcard = (next_char == info.match_all
-                            && Some(next_char) != escape)
-                            || (next_char == info.match_one && Some(next_char) != escape)
-                            || (info.match_set == Some(next_char));
-
-                        let is_escaped_next = Some(next_char) == escape;
-
-                        if !is_wildcard && !is_escaped_next {
-                            let mut found = false;
-
-                            // Check current text char
-                            if compare_chars(next_char, t_char, info.no_case) {
-                                found = true;
-                            } else {
-                                // Scan remaining text
-                                let lookahead_t = t_indices.clone();
-                                for t_c in lookahead_t {
-                                    if compare_chars(next_char, t_c, info.no_case) {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if !found {
-                                return CompareResult::NoWildcardMatch;
-                            }
-                        }
-                    }
-
                     p_indices = next_p;
                     wildcard_p_iter = Some(p_indices.clone());
                     p_curr = p_indices.next();
 
-                    if p_curr.is_none() {
+                    let Some(next_char) = p_curr else {
                         return CompareResult::Match;
+                    };
+                    if is_literal(next_char) && !compare_chars(next_char, t_char, info.no_case) {
+                        (t_curr, t_indices) = find_char(t_indices, next_char, info.no_case);
+                        if t_curr.is_none() {
+                            return CompareResult::NoWildcardMatch;
+                        }
                     }
 
                     wildcard_t_iter = Some(t_indices.clone());
@@ -2383,8 +2360,13 @@ where
         if let (Some(wp), Some(wt)) = (wildcard_p_iter.clone(), wildcard_t_iter.clone()) {
             p_indices = wp;
             p_curr = p_indices.next();
-            t_indices = wt.clone();
-            t_curr = t_indices.next();
+            t_indices = wt;
+            match p_curr {
+                Some(p_char) if is_literal(p_char) => {
+                    (t_curr, t_indices) = find_char(t_indices, p_char, info.no_case);
+                }
+                _ => t_curr = t_indices.next(),
+            }
 
             if t_curr.is_some() {
                 wildcard_t_iter = Some(t_indices.clone());
@@ -2394,6 +2376,14 @@ where
 
         return CompareResult::NoMatch;
     }
+}
+
+/// The next character of `text` that the literal `p` of a pattern matches, and the text after it.
+/// This function takes `text` by value and is not inlined, so that [pattern_compare] can keep its
+/// own values in registers.
+#[inline(never)]
+fn find_char<T: Iterator<Item = u32>>(mut text: T, p: u32, no_case: bool) -> (Option<u32>, T) {
+    (text.find(|&t| compare_chars(p, t, no_case)), text)
 }
 
 /// Whether the pattern character `p` matches the text character `t`. Like
@@ -3831,6 +3821,41 @@ mod tests {
                     Value::exec_glob(pattern_str, text_str).unwrap(),
                     expected,
                     "exec_glob: pattern {pattern_str:?}, text {text_str:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glob_with_sets_agrees_with_a_simple_matcher() {
+        fn matches(pattern: &[&str], text: &[u8]) -> bool {
+            let Some((&token, rest)) = pattern.split_first() else {
+                return text.is_empty();
+            };
+            if token == "*" {
+                return (0..=text.len()).any(|len| matches(rest, &text[len..]));
+            }
+            let Some((&c, text)) = text.split_first() else {
+                return false;
+            };
+            let is_match = match token {
+                "?" => true,
+                "[a]" => c == b'a',
+                "[^a]" => c != b'a',
+                literal => literal.as_bytes() == [c],
+            };
+            is_match && matches(rest, text)
+        }
+
+        const TOKENS: [&str; 6] = ["a", "b", "*", "?", "[a]", "[^a]"];
+        for tokens in words(&[0, 1, 2, 3, 4, 5], 4) {
+            let pattern: Vec<&str> = tokens.iter().map(|&i| TOKENS[usize::from(i)]).collect();
+            for text in words(b"ab", 5) {
+                assert_eq!(
+                    Value::exec_glob(&pattern.concat(), std::str::from_utf8(&text).unwrap())
+                        .unwrap(),
+                    matches(&pattern, &text),
+                    "pattern {pattern:?}, text {text:?}"
                 );
             }
         }
