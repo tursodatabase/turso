@@ -493,38 +493,49 @@ func (c *tursoDbConnection) queryLocked(ctx context.Context, query string, args 
 var _ driver.Rows = (*tursoDbRows)(nil)
 
 func (r *tursoDbRows) Columns() []string {
+	r.conn.mu.Lock()
+	defer r.conn.mu.Unlock()
 	if r.columns != nil {
 		return r.columns
 	}
-	n := int(turso_statement_column_count(r.stmt))
-	names := make([]string, n)
-	decltypes := make([]string, n)
-	for i := 0; i < n; i++ {
-		names[i] = turso_statement_column_name(r.stmt, i)
-		decltypes[i] = turso_statement_column_decltype(r.stmt, i)
+	if r.closed || r.stmt == nil || r.conn.checkOpenLocked() != nil {
+		return nil
 	}
-	r.columns = names
-	r.decltypes = decltypes
-	return r.columns
+	n := int(turso_statement_column_count(r.stmt))
+	cols := make([]string, n)
+	for i := 0; i < n; i++ {
+		cols[i] = turso_statement_column_name(r.stmt, i)
+	}
+	r.columns = cols
+	return cols
 }
 
 func (r *tursoDbRows) Close() error {
-	if r.closed {
+	r.conn.mu.Lock()
+	defer r.conn.mu.Unlock()
+	if r.closed || r.stmt == nil {
+		r.closed = true
+		r.stmt = nil
 		return nil
 	}
+	stmt := r.stmt
+	r.stmt = nil
 	r.closed = true
-	_ = turso_statement_finalize(r.stmt)
-	turso_statement_deinit(r.stmt)
+	_ = turso_statement_finalize(stmt)
+	turso_statement_deinit(stmt)
 	return nil
 }
 
 func (r *tursoDbRows) Next(dest []driver.Value) error {
-	if r.closed {
+	r.conn.mu.Lock()
+	defer r.conn.mu.Unlock()
+	if r.closed || r.stmt == nil {
 		return io.EOF
 	}
-	// Ensure decltypes are populated
-	_ = r.Columns()
-	hasRow, err := r.conn.step(r.stmt)
+	if err := r.conn.checkOpenLocked(); err != nil {
+		return err
+	}
+	hasRow, err := r.conn.stepLocked(r.stmt)
 	if err != nil {
 		return err
 	}
@@ -534,6 +545,13 @@ func (r *tursoDbRows) Next(dest []driver.Value) error {
 	n := int(turso_statement_column_count(r.stmt))
 	if len(dest) != n {
 		return fmt.Errorf("turso: expected %d dests, got %d", n, len(dest))
+	}
+	if r.decltypes == nil {
+		decltypes := make([]string, n)
+		for i := 0; i < n; i++ {
+			decltypes[i] = turso_statement_column_decltype(r.stmt, i)
+		}
+		r.decltypes = decltypes
 	}
 	for i := 0; i < n; i++ {
 		switch turso_statement_row_value_kind(r.stmt, i) {
@@ -546,7 +564,7 @@ func (r *tursoDbRows) Next(dest []driver.Value) error {
 		case TURSO_TYPE_TEXT:
 			text := turso_statement_row_value_text(r.stmt, i)
 			// Check if column type indicates a time value
-			if i < len(r.decltypes) && isTimeColumn(r.decltypes[i]) {
+			if isTimeColumn(r.decltypes[i]) {
 				if t, err := parseTimeString(text); err == nil {
 					dest[i] = t
 				} else {
@@ -564,9 +582,10 @@ func (r *tursoDbRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// step steps stmt to its next row and runs the IO that it needs.
+// stepLocked steps stmt to its next row and runs the IO that it needs.
 // It returns false when the statement is done.
-func (c *tursoDbConnection) step(stmt TursoStatement) (bool, error) {
+// Caller must hold c.mu.
+func (c *tursoDbConnection) stepLocked(stmt TursoStatement) (bool, error) {
 	for {
 		status, err := turso_statement_step(stmt)
 		if err != nil {
