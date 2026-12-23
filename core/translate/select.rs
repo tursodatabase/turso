@@ -1,22 +1,21 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource, JoinOrder,
-    JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference,
-    QueryDestination, Search, TableReferences, Window,
+    default_column_name, result_column_name_from_subquery, whole_row_name, Distinctness,
+    InSeekSource, JoinOrder, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
+    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
-use crate::dialect::{ClauseKind, ExistsQuery, ResultAliases};
+use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
 use crate::translate::bind::BindContext;
-use crate::translate::collate::{compound_order_by_collation, CollationSeq, TextCollation};
+use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
-use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
     bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name, expr_is_volatile,
     expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope,
@@ -121,73 +120,8 @@ pub(super) fn compile_query(
     emit_select_plan(plan, resolver, program, connection)
 }
 
-/// The source type of each value of the rows that `plan` gives an INSERT.
-/// The rows of a VALUES list can differ in type, so each of their values is
-/// converted here to its column in `value_columns`, and has no source type
-/// left.
-pub(super) fn insert_value_sources(
-    plan: &mut Plan,
-    value_columns: &[Option<&Column>],
-    resolver: &Resolver,
-) -> Result<Vec<crate::dialect::CastSource>> {
-    if let Plan::Select(select) = plan {
-        if !select.values.is_empty() {
-            cast_values_rows_to_columns(select, value_columns, resolver)?;
-            return Ok(vec![
-                crate::dialect::CastSource::Unnamed;
-                select.result_columns.len()
-            ]);
-        }
-    }
-    let (_, types) = crate::translate::plan::query_output_columns(
-        plan,
-        None,
-        crate::translate::plan::OutputColumnNames::AsWritten,
-        resolver,
-    )?;
-    let dialect_types = crate::translate::plan::query_dialect_column_types(plan, resolver)?;
-    Ok(types
-        .into_iter()
-        .zip(dialect_types)
-        .map(|(ty, dialect_type)| {
-            let mut source =
-                crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema());
-            if let crate::dialect::CastSource::Typed(_, source_dialect_type) = &mut source {
-                *source_dialect_type = dialect_type;
-            }
-            source
-        })
-        .collect())
-}
-
-fn cast_values_rows_to_columns(
-    select: &mut SelectPlan,
-    value_columns: &[Option<&Column>],
-    resolver: &Resolver,
-) -> Result<()> {
-    let env =
-        crate::translate::expr::expr_type::TypeEnv::new(Some(&select.table_references), resolver);
-    for row in &mut select.values {
-        for (value, column) in row.iter_mut().zip(value_columns) {
-            let Some(column) = column else {
-                continue;
-            };
-            let source = || {
-                crate::translate::expr::expr_type::cast_source_of(value, &env, resolver.schema())
-            };
-            let converted = crate::translate::emitter::new_values::assignment_cast(
-                value, &source, column, resolver,
-            )?;
-            if let Some(converted) = converted {
-                **value = converted;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// In a typed dialect, casts each value of an INSERT source to its target column's type.
-/// Example: `INSERT INTO t (a) SELECT 1.4` stores 1 when `a` is an int4 column.
+/// Casts each value of an INSERT source to the type of its target column, with the typer.
+/// Example: `INSERT INTO t (i) SELECT 1.6` stores 2 in an int4 column.
 pub(super) fn assign_insert_source(
     plan: &mut Plan,
     target_column: InsertTargetColumn<'_, '_>,
@@ -416,7 +350,7 @@ pub(super) fn bind_select_arms(
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
     let cte_scope = with
-        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, binder))
+        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, resolver, binder))
         .transpose()?;
     let scope = BindScope {
         parent: start.parent,
@@ -605,13 +539,17 @@ fn finish_compound_binding(
     let right_most_num_result_columns = last.result_columns.len();
     for (plan, operator) in &left {
         if plan.result_columns.len() != right_most_num_result_columns {
-            crate::bail_parse_error!(
-                "SELECTs to the left and right of {} do not have the same number of result columns",
-                operator
-            );
+            return Err(resolver
+                .catalog
+                .dialect
+                .refusal_error(Refusal::CompoundColumnCount {
+                    operator: &operator.to_string(),
+                }));
         }
     }
-    crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
+    resolver
+        .typing
+        .unify_compound_columns(&mut left, &mut last)?;
     let root = scope.root();
     // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
     // the compound.
@@ -843,12 +781,10 @@ fn bind_expanded_select(
     ) && !offset_counts_distinct_on_groups;
     let exists_query = ExistsQuery {
         offset: limit.as_ref().is_some_and(|l| l.offset.is_some()),
-        limit_not_positive_constant: limit
-            .as_ref()
-            .is_some_and(|l| limit_is_not_positive_constant(&l.expr, resolver)),
         having: group_by.as_ref().is_some_and(|g| g.having.is_some()),
-        // Binding finds the aggregates and the windows.
+        // Known only after binding.
         aggregates_or_windows: None,
+        limit_not_positive_constant: None,
         ..ExistsQuery::default()
     };
     let bind_as_never_evaluated = columns_never_evaluated
@@ -968,8 +904,11 @@ fn bind_select_clauses(
         // an aggregate in WHERE, ON and HAVING. One in WHERE or ON is an error
         // too, but a later one.
         let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
-        let having_makes_query_grouped =
-            has_having && resolver.catalog.dialect.having_makes_query_grouped();
+        let having_makes_query_grouped = has_having
+            && resolver
+                .facts()
+                .queries
+                .having_or_sort_aggregate_makes_query_grouped;
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !query.aggregates.borrow().is_empty()
             || having_makes_query_grouped;
@@ -1069,6 +1008,7 @@ fn bind_select_clauses(
                     expr,
                     &plan.result_columns,
                     "GROUP BY",
+                    &*resolver.catalog.dialect,
                 )?;
                 if is_copy {
                     complete_copy_of_result_column(expr, &plan, resolver)?;
@@ -1198,7 +1138,7 @@ fn bind_select_clauses(
             sort_order: Vec::new(),
             nulls_order: Vec::new(),
             sort_elided: false,
-            columns_read_by_group_subqueries: Vec::new(),
+            exprs_saved_for_output: Vec::new(),
             synthesized: false,
         })
     });
@@ -1283,10 +1223,7 @@ pub(super) fn plan_bound_select(
             let ast::Expr::Cast { expr, .. } = &mut plan.result_columns[index].expr else {
                 unreachable!("the sequence view casts its state columns");
             };
-            **expr = ast::Expr::Register {
-                register,
-                custom_type: None,
-            };
+            **expr = ast::Expr::Register { register };
         }
     }
     super::row_security::plan_filters(
@@ -1484,7 +1421,7 @@ pub(super) fn plan_bound_select(
                 .iter()
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
                 .chain(windows.iter().flat_map(|window| {
                     window
                         .partition_by
@@ -1577,7 +1514,7 @@ pub(super) fn plan_bound_select(
                 .iter()
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
                 .chain(windows.iter().flat_map(|window| {
                     window
                         .partition_by
@@ -1602,7 +1539,7 @@ pub(super) fn plan_bound_select(
 
     {
         trace_stack!("validate_plan");
-        validate_expr_correct_column_counts(plan)?;
+        validate_expr_correct_column_counts(plan, &*resolver.catalog.dialect)?;
     }
 
     // Return the unoptimized query plan
@@ -1696,6 +1633,9 @@ fn bind_result_columns(
                             .map(CompactString::from),
                             _ => None,
                         };
+                        let alias = whole_row_name(&expr, &plan.table_references)
+                            .map(CompactString::from)
+                            .or(alias);
                         (alias, None, written_name)
                     }
                 };
@@ -1706,7 +1646,6 @@ fn bind_result_columns(
                     name_source: NameSource::of(&expr, Some(&plan.table_references)),
                     expr: *expr,
                     contains_aggregates,
-                    values_type: None,
                     value_type: None,
                 };
                 resolver
@@ -1835,8 +1774,10 @@ fn bind_window_clause(
     Ok(named_windows)
 }
 
-/// True when the dialect never runs the select list of the EXISTS query `exists_query`.
-/// Example: `EXISTS (SELECT 1/x FROM (VALUES (0)) v(x))` is true in PostgreSQL.
+/// True when the dialect never evaluates the result columns of this EXISTS subquery.
+/// Call it after binding, which finds the aggregates, windows and LIMIT. Example: in
+/// PostgreSQL, `EXISTS (SELECT 1/0 FROM t)` does not fail and `EXISTS (SELECT max(1/0) FROM t)`
+/// fails with division by zero.
 fn exists_drops_result_columns(
     plan: &SelectPlan,
     windows: &[crate::translate::plan::Window],
@@ -1849,6 +1790,11 @@ fn exists_drops_result_columns(
         .dialect
         .exists_drops_result_columns(&ExistsQuery {
             aggregates_or_windows: Some(computes_aggregates_or_windows),
+            limit_not_positive_constant: Some(
+                plan.limit
+                    .as_ref()
+                    .is_some_and(|limit| limit_is_not_positive_constant(limit, resolver)),
+            ),
             ..exists_query
         })
 }
@@ -1860,13 +1806,17 @@ fn exists_drops_result_columns(
 // as 0. Turso does not fold LIMIT, so only the literal 0 counts. Constant
 // folding in the planner would replace this check.
 fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool {
-    if let Expr::Literal(ast::Literal::Numeric(value))
-    | Expr::TypedConst {
-        value: ast::Literal::Numeric(value),
-        ..
-    } = limit
-    {
+    if let Expr::Literal(ast::Literal::Numeric(value)) = limit {
         return value.parse::<i64>().is_ok_and(|value| value <= 0);
+    }
+    if let Expr::Typed(typed) = limit {
+        if let ast::Typed::Const {
+            value: ast::Datum::Integer(value),
+            ..
+        } = typed.as_ref()
+        {
+            return *value <= 0;
+        }
     }
     !limit.is_constant(resolver)
 }
@@ -1969,7 +1919,6 @@ fn bind_values(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
             value_type: None,
             name_source: NameSource::Expression,
         });
@@ -1996,28 +1945,9 @@ fn bind_values(
             &mut result_columns,
             &table_references,
         )?;
-        if crate::translate::plan::result_value_types(&result_columns).is_none() {
-            // The values of a column are one result, so they have one type.
-            crate::translate::collate::cast_values_columns(
-                &mut values,
-                &table_references,
-                resolver,
-            )?;
-            let context =
-                crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
-            for column in 0..len {
-                crate::translate::collate::check_comparable_results(
-                    values
-                        .iter()
-                        .filter_map(|row| row.get(column))
-                        .map(|v| v.as_ref()),
-                    &context,
-                )?;
-            }
-        }
     }
 
-    let mut plan = SelectPlan {
+    let plan = SelectPlan {
         join_order: JoinOrder::new(),
         table_references,
         result_columns,
@@ -2041,34 +1971,9 @@ fn bind_values(
         bound_clauses: None,
     };
 
-    validate_expr_correct_column_counts(&plan)?;
-    if !is_insert_source {
-        set_values_types(&mut plan, resolver);
-    }
+    validate_expr_correct_column_counts(&plan, &*resolver.catalog.dialect)?;
 
     Ok(Box::new(plan))
-}
-
-/// Records the type of each column of a VALUES list in its result column,
-/// which holds only a placeholder. A step that casts the rows afterwards
-/// calls it again.
-pub(super) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
-    if crate::translate::plan::result_value_types(&plan.result_columns).is_some() {
-        return;
-    }
-    resolver
-        .typing
-        .assert_no_untyped_result_columns(&plan.result_columns);
-    for column in 0..plan.result_columns.len() {
-        let ty = select_column_type(plan, column, resolver);
-        let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
-        let is_registered = matches!(
-            ty,
-            crate::translate::expr::expr_type::ExprType::Custom { .. }
-        );
-        plan.result_columns[column].values_type =
-            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
-    }
 }
 
 pub(super) fn first_aggregate_without_over_clause<'a>(
@@ -2124,7 +2029,10 @@ pub(super) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
 
 /// Validate that all expressions in the plan return the correct number of values;
 /// generally this only applies to parenthesized lists and subqueries.
-fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
+fn validate_expr_correct_column_counts(
+    plan: &SelectPlan,
+    dialect: &dyn crate::Dialect,
+) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         // In a typed dialect `SELECT (1, 2)` returns one value of a row type.
         if let ast::Expr::Typed(typed) = &result_column.expr {
@@ -2134,6 +2042,16 @@ fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
         }
         let vec_size = expr_vector_size(&result_column.expr)?;
         if vec_size != 1 {
+            if let ast::Expr::SubqueryResult {
+                query_type: ast::SubqueryType::RowValue { num_regs, .. },
+                ..
+            } = crate::translate::expr::unwrap_parens(&result_column.expr)?
+            {
+                return Err(dialect.refusal_error(Refusal::ScalarSubqueryColumnCount {
+                    columns: *num_regs,
+                    in_result_list: true,
+                }));
+            }
             crate::bail_parse_error!("row value misused");
         }
     }
@@ -2160,7 +2078,7 @@ fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
         }
     }
     for aggregate in plan.aggregates.iter() {
-        for arg in aggregate.input_exprs() {
+        for arg in aggregate.computed_exprs() {
             let vec_size = expr_vector_size(arg)?;
             if vec_size != 1 {
                 crate::bail_parse_error!("row value misused");
@@ -2211,7 +2129,12 @@ fn bind_sort_term(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    if replace_column_number_with_copy_of_column_expr(expr, &plan.result_columns, clause)? {
+    if replace_column_number_with_copy_of_column_expr(
+        expr,
+        &plan.result_columns,
+        clause,
+        &*resolver.catalog.dialect,
+    )? {
         complete_copy_of_result_column(expr, plan, resolver)?;
         return Ok(());
     }
@@ -2475,32 +2398,29 @@ fn check_order_by_of_distinct_is_in_select_list(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    let dialect = &resolver.catalog.dialect;
-    if !dialect.distinct_order_by_must_be_result_column() {
-        return Ok(());
-    }
-    // Complete each result column as a sort key, like the ORDER BY terms, so that the same
-    // expression gets the same collation on both sides.
-    let mut columns: Vec<ast::Expr> = plan.result_columns.iter().map(|c| c.expr.clone()).collect();
-    for column in &mut columns {
-        resolver.typing.finish(
-            column,
-            crate::dialect::ExprClauseKind::SortOrGroup,
-            Some(&plan.table_references),
-        )?;
-    }
-    let is_in_select_list = |expr: &ast::Expr| {
-        columns
-            .iter()
-            .any(|column| exprs_are_equivalent_as_written(column, expr))
+    let terms_are_result_columns = || {
+        // Complete each result column as a sort key, like the ORDER BY terms, so that the same
+        // expression gets the same collation on both sides.
+        let mut columns: Vec<ast::Expr> =
+            plan.result_columns.iter().map(|c| c.expr.clone()).collect();
+        for column in &mut columns {
+            resolver.typing.finish(
+                column,
+                crate::dialect::ExprClauseKind::SortOrGroup,
+                Some(&plan.table_references),
+            )?;
+        }
+        Ok(order_by.iter().all(|(expr, _, _)| {
+            columns
+                .iter()
+                .any(|column| exprs_are_equivalent_as_written(column, expr))
+        }))
     };
-    if !order_by.iter().all(|(expr, _, _)| is_in_select_list(expr)) {
-        crate::bail_error!(
-            InvalidColumnReference,
-            "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
-        );
-    }
-    Ok(())
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_distinct_order_by(&terms_are_result_columns)
 }
 
 fn check_sort_name_is_one_output_column(
@@ -2548,16 +2468,31 @@ fn replace_column_number_with_copy_of_column_expr(
     order_by_or_group_by_expr: &mut ast::Expr,
     columns: &[ResultSetColumn],
     clause_name: &str,
+    dialect: &dyn crate::Dialect,
 ) -> Result<bool> {
+    let out_of_range = |position: i64| {
+        dialect.refusal_error(Refusal::PositionNotInSelectList {
+            clause: clause_name,
+            position,
+            columns: columns.len(),
+            compound: false,
+        })
+    };
     match order_by_or_group_by_expr {
         ast::Expr::Collate(inner, _) => {
-            return replace_column_number_with_copy_of_column_expr(inner, columns, clause_name);
+            return replace_column_number_with_copy_of_column_expr(
+                inner,
+                columns,
+                clause_name,
+                dialect,
+            );
         }
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             return replace_column_number_with_copy_of_column_expr(
                 exprs[0].as_mut(),
                 columns,
                 clause_name,
+                dialect,
             );
         }
         _ => {}
@@ -2577,13 +2512,8 @@ fn replace_column_number_with_copy_of_column_expr(
         }
         ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {
             if let ast::Expr::Literal(ast::Literal::Numeric(num)) = inner.as_ref() {
-                if num.parse::<i32>().is_ok() {
-                    crate::bail_error!(
-                        InvalidColumnReference,
-                        "1st {} term out of range - should be between 1 and {}",
-                        clause_name,
-                        columns.len()
-                    );
+                if let Ok(position) = num.parse::<i32>() {
+                    return Err(out_of_range(-i64::from(position)));
                 }
             }
             None
@@ -2597,12 +2527,7 @@ fn replace_column_number_with_copy_of_column_expr(
         // constant expressions, not column references.
         if let Ok(column_number) = num.parse::<i32>() {
             if column_number <= 0 || column_number as usize > columns.len() {
-                crate::bail_error!(
-                    InvalidColumnReference,
-                    "1st {} term out of range - should be between 1 and {}",
-                    clause_name,
-                    columns.len()
-                );
+                return Err(out_of_range(i64::from(column_number)));
             }
             let ResultSetColumn { expr, .. } = &columns[column_number as usize - 1];
             *order_by_or_group_by_expr = expr.clone();
@@ -2623,7 +2548,7 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
-    let first_arm_name = match resolver.catalog.dialect.compound_order_by_terms() {
+    let first_arm_name = match resolver.facts().queries.compound_order_by_terms {
         crate::dialect::CompoundOrderByTerms::AnyArm => false,
         crate::dialect::CompoundOrderByTerms::FirstArmName => true,
     };
@@ -2634,13 +2559,8 @@ fn resolve_compound_order_by_expr(
         ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
             let (col_idx, _) =
                 resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
-            let collation = compound_order_by_collation(
-                all_plans,
-                col_idx,
-                TextCollation::new(collation_name.as_str())?,
-                resolver,
-            )?;
-            return Ok((col_idx, Some(collation)));
+            let collation = TextCollation::new(collation_name.as_str())?;
+            return Ok((col_idx, Some(CollationSeq::Text(collation))));
         }
         // Case 1: Numeric column reference (e.g., ORDER BY 1). As in SQLite's
         // sqlite3ExprIsInteger, only literals that fit a 32-bit int count as
@@ -2648,12 +2568,14 @@ fn resolve_compound_order_by_expr(
         ast::Expr::Literal(ast::Literal::Numeric(num)) => {
             if let Ok(column_number) = num.parse::<i32>() {
                 if column_number <= 0 || column_number as usize > num_result_columns {
-                    crate::bail_error!(
-                        InvalidColumnReference,
-                        "{} ORDER BY term out of range - should be between 1 and {}",
-                        column_number,
-                        num_result_columns
-                    );
+                    return Err(resolver.catalog.dialect.refusal_error(
+                        Refusal::PositionNotInSelectList {
+                            clause: "ORDER BY",
+                            position: i64::from(column_number),
+                            columns: num_result_columns,
+                            compound: true,
+                        },
+                    ));
                 }
                 return Ok((column_number as usize - 1, None));
             }

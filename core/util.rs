@@ -1,4 +1,4 @@
-use crate::ast::{self, Expr, Literal, TableInternalId, UnaryOperator};
+use crate::ast::{self, Expr, Literal, SubqueryType, TableInternalId, UnaryOperator};
 use crate::dialect::Dialect;
 use crate::namespace::NamespaceId;
 use crate::numeric::StrToF64;
@@ -179,8 +179,8 @@ pub(crate) fn strip_type_name_quotes(type_name: &str) -> Option<&str> {
     None
 }
 
-/// Returns true when a STRICT table accepts the written type name without a
-/// custom type. Like SQLite, quotes are only removed when they wrap the whole
+/// Returns true when the written type name is a SQLite STRICT type. Like SQLite, quotes
+/// are only removed when they wrap the whole
 /// name, so `"INT"` is built in but `"INT" X` is not.
 pub(crate) fn is_builtin_strict_type(written_type_name: &str) -> bool {
     crate::types::StrictType::named(written_type_name).is_some()
@@ -259,6 +259,7 @@ pub(crate) fn renamed_automatic_index_name(
 /// Unparsed index that comes from a sql query, i.e not an automatic index
 ///
 /// CREATE INDEX idx ON table_name(sql)
+#[derive(Clone)]
 pub struct UnparsedFromSqlIndex {
     pub(crate) table_name: String,
     pub(crate) root_page: i64,
@@ -762,40 +763,7 @@ fn exprs_match(
             exprs_match(expr1, expr2, operands_can_swap, self_table)
         }
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
-        (
-            Expr::TypedConst {
-                value: value1,
-                ty: ty1,
-            },
-            Expr::TypedConst {
-                value: value2,
-                ty: ty2,
-            },
-        ) => ty1 == ty2 && check_literal_equivalency(value1, value2),
-        (
-            Expr::TypedCall {
-                function: function1,
-                args: args1,
-                result: result1,
-                comparison: _comparison1,
-            },
-            Expr::TypedCall {
-                function: function2,
-                args: args2,
-                result: result2,
-                comparison: _comparison2,
-            },
-        ) => {
-            function1 == function2
-                && result1 == result2
-                && args1.len() == args2.len()
-                && args1
-                    .iter()
-                    .zip(args2)
-                    .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
-        }
-        // Typed nodes come from the catalog and have no spelling variants, so compare them node by
-        // node.
+        // Typed nodes match only when they are the same node. Their spelling never varies.
         (Expr::Typed(typed1), Expr::Typed(typed2)) => {
             typed_nodes_match(typed1, typed2, operands_can_swap, self_table)
         }
@@ -870,16 +838,22 @@ fn exprs_match(
                 subquery_id: id1,
                 lhs: lhs1,
                 not_in: not_in1,
-                ..
+                query_type: type1,
             },
             Expr::SubqueryResult {
                 subquery_id: id2,
                 lhs: lhs2,
                 not_in: not_in2,
-                ..
+                query_type: type2,
             },
         ) => {
+            // `(a, b) = (SELECT x, y ..)` reads x and y with two nodes of one subquery.
+            let column = |query_type: &SubqueryType| match query_type {
+                SubqueryType::RowValue { column, .. } => Some(*column),
+                _ => None,
+            };
             id1 == id2
+                && column(type1) == column(type2)
                 && not_in1 == not_in2
                 && match (lhs1, lhs2) {
                     (Some(lhs1), Some(lhs2)) => {
@@ -921,22 +895,6 @@ fn exprs_match(
                 table: tbl_2,
             },
         ) => table_of(*tbl_1, self_table) == *tbl_2 && db1 == db2,
-        (
-            Expr::FieldAccess {
-                base: base1,
-                field: field1,
-                resolved: resolved1,
-            },
-            Expr::FieldAccess {
-                base: base2,
-                field: field2,
-                resolved: resolved2,
-            },
-        ) => {
-            field1 == field2
-                && resolved1 == resolved2
-                && exprs_match(base1, base2, operands_can_swap, self_table)
-        }
         (Expr::Raise(type1, message1), Expr::Raise(type2, message2)) => {
             type1 == type2 && options_match(message1, message2)
         }
@@ -1037,6 +995,13 @@ pub(crate) fn type_from_name(type_name: &str) -> (Type, bool) {
     }
 
     (Type::Numeric, false)
+}
+
+/// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and `` `INTEGER` ``
+/// here, and removed only `[INTEGER]` brackets. Existing databases depend on that.
+pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
+    written_type.name.eq_ignore_ascii_case("INTEGER")
+        || written_type.name.eq_ignore_ascii_case("[INTEGER]")
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1594,29 +1559,6 @@ pub(crate) fn parse_string(expr: &Expr) -> Result<String> {
     }
 }
 
-#[allow(unused)]
-fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
-    const TRUE_VALUES: &[&str] = &["yes", "true", "on"];
-    const FALSE_VALUES: &[&str] = &["no", "false", "off"];
-    if let Ok(number) = parse_signed_number(expr) {
-        if let Value::Numeric(crate::numeric::Numeric::Integer(x @ (0 | 1))) = number {
-            return Ok(x != 0);
-        }
-    } else if let Expr::Name(name) = expr {
-        let ident = fold_ascii_case(name.as_str());
-        if TRUE_VALUES.contains(&ident.as_ref()) {
-            return Ok(true);
-        }
-        if FALSE_VALUES.contains(&ident.as_ref()) {
-            return Ok(false);
-        }
-    }
-    Err(LimboError::InvalidArgument(
-        "boolean pragma value must be either 0|1 integer or yes|true|on|no|false|off token"
-            .to_string(),
-    ))
-}
-
 /// Extract column name from an expression (e.g., for SELECT clauses).
 /// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
 /// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
@@ -1928,7 +1870,6 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
             ..
         } => visit_select(select, visitor)?,
         ast::Stmt::AlterTable(_)
-        | ast::Stmt::AlterType { .. }
         | ast::Stmt::Analyze { .. }
         | ast::Stmt::Begin { .. }
         | ast::Stmt::Commit { .. }
@@ -1938,14 +1879,10 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
         | ast::Stmt::CreateView { .. }
         | ast::Stmt::CreateMaterializedView { .. }
         | ast::Stmt::CreateVirtualTable(_)
-        | ast::Stmt::CreateType { .. }
-        | ast::Stmt::CreateDomain { .. }
         | ast::Stmt::DropIndex { .. }
         | ast::Stmt::DropTable { .. }
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropView { .. }
-        | ast::Stmt::DropType { .. }
-        | ast::Stmt::DropDomain { .. }
         | ast::Stmt::Reindex { .. }
         | ast::Stmt::Release { .. }
         | ast::Stmt::Rollback { .. }
@@ -1959,6 +1896,7 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
         | ast::Stmt::DropRole { .. }
         | ast::Stmt::CreateFunction { .. }
         | ast::Stmt::DropFunction { .. }
+        | ast::Stmt::DialectCatalog { .. }
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::DropPolicy { .. }
@@ -2057,7 +1995,6 @@ mod visit_mut {
                 ..
             } => visit_select_mut(select, visitor)?,
             ast::Stmt::AlterTable(_)
-            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::Begin { .. }
             | ast::Stmt::Commit { .. }
@@ -2067,14 +2004,10 @@ mod visit_mut {
             | ast::Stmt::CreateView { .. }
             | ast::Stmt::CreateMaterializedView { .. }
             | ast::Stmt::CreateVirtualTable(_)
-            | ast::Stmt::CreateType { .. }
-            | ast::Stmt::CreateDomain { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
             | ast::Stmt::DropTrigger { .. }
             | ast::Stmt::DropView { .. }
-            | ast::Stmt::DropType { .. }
-            | ast::Stmt::DropDomain { .. }
             | ast::Stmt::Reindex { .. }
             | ast::Stmt::Release { .. }
             | ast::Stmt::Rollback { .. }
@@ -2088,6 +2021,7 @@ mod visit_mut {
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::CreateFunction { .. }
             | ast::Stmt::DropFunction { .. }
+            | ast::Stmt::DialectCatalog { .. }
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }
@@ -2859,7 +2793,7 @@ pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> 
 }
 
 /// The expression of `SELECT <expr>` without FROM or any other clause.
-pub fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
+pub(crate) fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
     if select.with.is_some()
         || !select.body.compounds.is_empty()
         || !select.order_by.is_empty()
@@ -3272,11 +3206,6 @@ pub mod tests {
                     op: ast::LikeOperator::Like,
                     rhs: one(),
                     escape: None,
-                },
-                Expr::FieldAccess {
-                    base: b(col(1)),
-                    field: Name::exact("f".to_string()),
-                    resolved: ast::FieldAccessResolution::StructField { field_index: 0 },
                 },
             ]
         };
@@ -4185,23 +4114,6 @@ pub mod tests {
             parse_numeric_literal("-9223372036854775809").unwrap(),
             Value::from_f64(-9.223_372_036_854_776e18)
         );
-    }
-
-    #[test]
-    fn test_parse_pragma_bool() {
-        assert!(parse_pragma_bool(&Expr::Literal(Literal::Numeric("1".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("true".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("on".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("yes".into()))).unwrap(),);
-
-        assert!(!parse_pragma_bool(&Expr::Literal(Literal::Numeric("0".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("false".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("off".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("no".into()))).unwrap(),);
-
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("nono".into()))).is_err());
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("10".into()))).is_err());
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("-1".into()))).is_err());
     }
 
     #[test]

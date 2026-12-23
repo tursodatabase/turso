@@ -1,0 +1,50 @@
+# Aggregates over values that have a collation (text, varchar, name). The
+# result list, HAVING and ORDER BY read the value of the aggregate that the
+# query computes.
+
+@database :memory:
+
+setup texts {
+    CREATE TABLE s (x int, y text);
+    INSERT INTO s VALUES (1, 'a'), (2, 'b');
+}
+
+@setup texts
+test aggregate-of-a-text-column {
+    SELECT max(y), min(x::text), string_agg(y, ','), string_agg(x::text, ',') FROM s;
+}
+expect {
+    b|1|a,b|1,2
+}
+
+@setup texts
+test aggregate-with-a-text-argument-and-order-by {
+    SELECT string_agg(y, ',' ORDER BY y DESC), json_agg(y ORDER BY y), jsonb_object_agg(y, x) FROM s;
+}
+expect {
+    b,a|["a", "b"]|{"a": 1, "b": 2}
+}
+
+@setup texts
+test aggregate-of-a-text-column-in-having-and-order-by {
+    SELECT y, max(y) FROM s GROUP BY y HAVING max(y) > 'a' ORDER BY max(y);
+}
+expect {
+    b|b
+}
+
+@setup texts
+test aggregate-with-an-explicit-collation {
+    SELECT min(y COLLATE "C"), max(y) FROM s;
+}
+expect {
+    a|b
+}
+
+@setup texts
+test aggregate-of-an-outer-text-column {
+    SELECT (SELECT max(s.y) FROM s AS t LIMIT 1) FROM s;
+}
+expect {
+    b
+}

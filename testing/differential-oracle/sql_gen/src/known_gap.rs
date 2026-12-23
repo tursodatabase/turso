@@ -56,26 +56,127 @@ pub enum KnownGap {
     /// Gaps D-53 and D-54 of the PostgreSQL frontend (see
     /// `postgres/tests/integration/postgres/cross_schema_foreign_keys/`),
     /// documented in PR #13021 and not fixed by it: tursopg checks an ON
-    /// DELETE or ON UPDATE RESTRICT key before it deletes or updates the
-    /// parent row. PostgreSQL checks it after the statement's own changes to
-    /// the parent table and after the actions of the keys created before it,
-    /// in the order of the CREATE TABLE text. So PostgreSQL passes and
-    /// tursopg fails with 23001 when an earlier CASCADE, SET NULL or SET
-    /// DEFAULT key of the same child and parent tables removes the child row
-    /// from the key. This also happens with a separate parent table, and for
-    /// ON UPDATE. Example: `CREATE TABLE t (id bigint PRIMARY KEY, a bigint
-    /// REFERENCES t(id) ON DELETE CASCADE, b bigint REFERENCES t(id) ON
-    /// DELETE RESTRICT); INSERT INTO t VALUES (7,NULL,NULL),(8,7,7); DELETE
-    /// FROM t WHERE id=7;`. The same holds when one statement changes both
-    /// rows of a table that references itself: `CREATE TABLE t (id bigint
-    /// PRIMARY KEY, b bigint REFERENCES t(id) ON DELETE RESTRICT); INSERT
-    /// INTO t VALUES (7,NULL),(8,7); DELETE FROM t WHERE id IN (7,8);`. Keys
-    /// of other child tables do not matter: the actions they cascade to run
-    /// after the RESTRICT check in PostgreSQL too. Avoided by declaring no
-    /// RESTRICT key after a key of the same child and parent tables with an
-    /// action for the same event (DELETE or UPDATE), and no RESTRICT key
-    /// that references its own table.
+    /// DELETE or ON UPDATE RESTRICT key of a parent row before it deletes or
+    /// updates the row, and runs the actions of the row, with all that they
+    /// cascade to, before it goes to the next row. PostgreSQL first deletes
+    /// or updates all rows of the statement. Then it runs the RI triggers of
+    /// each row in the order in which the statement's plan visits the rows
+    /// (the stored order for a sequential scan), and the triggers of one row
+    /// in the order in which the keys were created. The triggers of the rows
+    /// that an action changes go to the end of that queue. So the engines
+    /// differ when another key with an action for the same event removes
+    /// the child row from the RESTRICT key:
+    ///
+    /// - The action key comes first: `CREATE TABLE t (id bigint PRIMARY
+    ///   KEY, a bigint REFERENCES t(id) ON DELETE CASCADE, b bigint
+    ///   REFERENCES t(id) ON DELETE RESTRICT); INSERT INTO t VALUES
+    ///   (7,NULL,NULL),(8,7,7); DELETE FROM t WHERE id=7;` passes in
+    ///   PostgreSQL and fails with 23001 in tursopg.
+    /// - The RESTRICT key comes first, and the DELETE has more than one
+    ///   row: `CREATE TABLE p (id bigint PRIMARY KEY); CREATE TABLE c (id
+    ///   int PRIMARY KEY, r bigint REFERENCES p(id) ON DELETE RESTRICT, k
+    ///   bigint REFERENCES p(id) ON DELETE CASCADE); INSERT INTO p VALUES
+    ///   (6), (5); INSERT INTO c VALUES (1, 5, 6); DELETE FROM p;` passes in
+    ///   PostgreSQL (seed 3845342127523504269), and fails with 23001 in
+    ///   tursopg, which deletes 5 first. With `c VALUES (1, 6, 5)`,
+    ///   PostgreSQL fails and tursopg passes.
+    /// - A CASCADE key of the child to another table that a DELETE of the
+    ///   parent cascades to: `CREATE TABLE p (id bigint PRIMARY KEY); CREATE
+    ///   TABLE b (id bigint PRIMARY KEY, pid bigint REFERENCES p ON DELETE
+    ///   CASCADE); CREATE TABLE a (id bigint PRIMARY KEY, pid bigint
+    ///   REFERENCES p ON DELETE RESTRICT, bid bigint REFERENCES b ON DELETE
+    ///   CASCADE); INSERT INTO p VALUES (1), (2); INSERT INTO b VALUES (10,
+    ///   1); INSERT INTO a VALUES (100, 2, 10); DELETE FROM p;` fails with
+    ///   23001 in PostgreSQL. tursopg deletes the row of `a` through `b`
+    ///   before it checks the second row of `p`, and passes.
+    /// - One statement changes both rows of a table that references itself:
+    ///   `CREATE TABLE t (id bigint PRIMARY KEY, b bigint REFERENCES t(id)
+    ///   ON DELETE RESTRICT); INSERT INTO t VALUES (7,NULL),(8,7); DELETE
+    ///   FROM t WHERE id IN (7,8);` passes in PostgreSQL, which deletes both
+    ///   rows before it checks, and fails with 23001 in tursopg.
+    ///
+    /// When the order in which the plan visits the rows decides, Turso
+    /// cannot copy PostgreSQL. Avoided by giving NO ACTION to one key of
+    /// each such pair: no RESTRICT key shares its child table, parent table
+    /// and event with a CASCADE, SET NULL or SET DEFAULT key, no RESTRICT key
+    /// references its own table, and no ON DELETE RESTRICT key goes to a
+    /// table whose DELETE can also delete rows of the child through CASCADE
+    /// keys.
+    /// An ON DELETE NO ACTION key that this gives can become ON DELETE SET
+    /// NULL when the policy also avoids
+    /// [`KnownGap::TursopgChecksNoActionAtStatementEnd`].
     TursopgChecksRestrictFirst,
+    /// No issue yet, found by this fuzzer (see `FIXME(pg-triggers)` at
+    /// `checks_restrict_before_actions` in `postgres/frontend/facts.rs`):
+    /// PostgreSQL checks an ON DELETE NO ACTION key of a deleted parent row
+    /// when the RI trigger of the key runs. It runs the triggers after it
+    /// deletes all rows of the statement, row by row in the order in which
+    /// the statement's plan visits the rows (the stored order for a
+    /// sequential scan), and the triggers of one row in the order in which
+    /// the keys were created. The triggers of the rows that a CASCADE
+    /// deletes run after those. ON DELETE SET DEFAULT checks the key in the
+    /// same way after it writes the default. tursopg counts the violations
+    /// and checks the count at the end of the statement. So when a CASCADE
+    /// deletes the child row after the check, PostgreSQL fails with 23503
+    /// and tursopg passes:
+    ///
+    /// - The NO ACTION key comes first: `CREATE TABLE p (id bigint PRIMARY
+    ///   KEY); CREATE TABLE c (id bigint PRIMARY KEY, a bigint REFERENCES p
+    ///   ON DELETE NO ACTION, b bigint REFERENCES p ON DELETE CASCADE);
+    ///   INSERT INTO p VALUES (1); INSERT INTO c VALUES (6, 1, 1); DELETE
+    ///   FROM p;`. With the keys in the other order, both engines pass.
+    /// - The CASCADE key comes first, and it deletes the child row for a
+    ///   later parent row: the same tables with `b` before `a`, and `INSERT
+    ///   INTO p VALUES (1), (2); INSERT INTO c VALUES (6, 2, 1); DELETE FROM
+    ///   p;`.
+    /// - The CASCADE key goes to another table that the DELETE cascades to:
+    ///   `CREATE TABLE p (id bigint PRIMARY KEY); CREATE TABLE b (id bigint
+    ///   PRIMARY KEY, pid bigint REFERENCES p ON DELETE CASCADE); CREATE
+    ///   TABLE a (id bigint PRIMARY KEY, bid bigint REFERENCES b ON DELETE
+    ///   CASCADE, pid bigint REFERENCES p ON DELETE NO ACTION); INSERT INTO
+    ///   p VALUES (1); INSERT INTO b VALUES (10, 1); INSERT INTO a VALUES
+    ///   (100, 10, 1); DELETE FROM p;`.
+    ///
+    /// With SET DEFAULT, the result can depend on the order in which the
+    /// plan visits the rows (seed 2035710884855204315), which Turso cannot
+    /// copy. Avoided by giving ON DELETE SET NULL to one key of each such
+    /// pair: no key whose ON DELETE is NO ACTION (written or left out) or
+    /// SET DEFAULT goes to a table whose DELETE can also delete rows of the
+    /// child through CASCADE keys.
+    TursopgChecksNoActionAtStatementEnd,
+    /// No issue yet, found by this fuzzer (see `FIXME(pg-triggers)` in
+    /// `op_program` in `core/vdbe/execute.rs`):
+    /// tursopg runs the action of a foreign key when it writes each parent
+    /// row, so the action can change a later row of the same statement
+    /// before the statement reads or writes that row. PostgreSQL first
+    /// writes all rows of the statement, and then runs the actions and the
+    /// checks as RI triggers, row by row. So the engines differ for a key
+    /// to the table itself with ON UPDATE CASCADE, SET NULL or SET DEFAULT,
+    /// when one UPDATE changes the parent key of some rows and reads or
+    /// writes the child columns of other rows:
+    ///
+    /// - `CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES t ON UPDATE
+    ///   SET NULL); INSERT INTO t VALUES (1, NULL), (2, 1); UPDATE t SET id
+    ///   = id + 10, p = p + 5;` fails with 23503 in PostgreSQL (seed
+    ///   18230411219035848534). tursopg computes `p + 5` from the NULL that
+    ///   the action of the first row wrote, and passes.
+    /// - In PostgreSQL, the check of a row can come before the action of a
+    ///   later row that repairs it, so the result depends on the order in
+    ///   which the plan visits the rows (seed 13700109510681127414).
+    /// - The same table with ON UPDATE CASCADE: `UPDATE t SET id = id + 10
+    ///   RETURNING *` returns `12 | 1` for the second row in PostgreSQL, and
+    ///   `12 | 11` in tursopg.
+    ///
+    /// DELETE ... RETURNING shows the same difference with ON DELETE
+    /// actions, but the generator does not write it: with `ON DELETE SET
+    /// NULL` in place of the ON UPDATE action, `DELETE FROM t RETURNING id,
+    /// p` returns `1|` and `2|1` in PostgreSQL, and `1|` and `2|` in
+    /// tursopg; with `ON DELETE CASCADE`, tursopg returns only `1|`. Avoided
+    /// by giving ON UPDATE NO ACTION to every key to the table itself. To
+    /// avoid it in the UPDATE statements instead, the generator would have
+    /// to keep out every read of the child columns, also in RETURNING,
+    /// upserts and UPDATE ... FROM, whenever the parent key changes.
+    TursopgRunsKeyActionsPerRow,
     /// No issue yet: tursopg does not have the functions `initcap`, `md5`,
     /// `left` and `right`, nor the aggregates `bool_and` and `bool_or`, so a
     /// call fails with 42883 (undefined_function) on tursopg only. Avoided
@@ -115,25 +216,21 @@ pub enum KnownGap {
     /// this. Avoided by not dropping an index when only keys in another
     /// column order would remain for a foreign key.
     TursopgRefusesDropOfLastKeyOrderIndex,
-    /// No issue yet, found by this fuzzer: a join of two tables of the same
-    /// name in different schemas fails with XX000 (internal_error) "index
-    /// column N is not a column of table" when the joined table has an
-    /// index: `CREATE TABLE auth.k (a integer, l numeric UNIQUE); CREATE
-    /// TABLE billing.k (x numeric); SELECT count(*) FROM billing.k c LEFT
-    /// JOIN auth.k p ON c.x = p.l;`. The fuzzer's orphan check joins every
-    /// child with its parent, so this is avoided by not generating foreign
-    /// keys whose parent has the child's name.
-    TursopgConfusesSameNameTablesInJoin,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy: SQLite (3.50 and 3.54) can store an orphan that INSERT
-    /// OR REPLACE, UPDATE OR REPLACE or an upsert's DO UPDATE writes, which
-    /// `PRAGMA foreign_key_check` then reports. Turso checks the row and
-    /// fails. It happens in two ways.
+    /// OR REPLACE, UPDATE OR REPLACE or an upsert's DO UPDATE writes, and,
+    /// when a trigger writes the parent table, also an orphan that another
+    /// write or a foreign key action writes. `PRAGMA foreign_key_check` then
+    /// reports the orphan. Turso checks the row and fails. It happens in two
+    /// ways.
     ///
     /// SQLite does not check a foreign key with an ON DELETE or ON UPDATE
     /// SET NULL action when the bytecode of the statement has that action
-    /// before the check, even if the action never runs. This happens in
-    /// these cases:
+    /// before the check, even if the action never runs. `isSetNullAction`
+    /// reads the trigger program that the statement started to compile
+    /// last, not the one that it compiles now. Without triggers, only the
+    /// conflict handling of REPLACE and DO UPDATE compiles the action of a
+    /// parent table before a check:
     ///
     /// - REPLACE deletes rows of the key's parent table, directly or
     ///   through a CASCADE: `CREATE TABLE t (id INTEGER PRIMARY KEY, c
@@ -142,12 +239,24 @@ pub enum KnownGap {
     /// - DO UPDATE sets the parent key: `CREATE TABLE w (id INTEGER PRIMARY
     ///   KEY, a INTEGER REFERENCES w(id) ON UPDATE SET NULL); INSERT INTO w
     ///   VALUES (6, 1) ON CONFLICT (id) DO UPDATE SET id = 9;`.
-    /// - An UPDATE trigger of the table, which the bytecode of DO UPDATE
-    ///   includes, writes the parent table: the same `w` with a column `j`
-    ///   and `CREATE TRIGGER tr AFTER UPDATE ON w BEGIN UPDATE w SET id = 4
-    ///   WHERE 0; END; INSERT INTO w (id, a) VALUES (6, 1) ON CONFLICT (id)
-    ///   DO UPDATE SET j = 4;`. A BEFORE INSERT trigger that writes the
-    ///   parent table does the same.
+    ///
+    /// A trigger body that changes the rows of the parent table, directly
+    /// or through foreign key actions, compiles the action when SQLite
+    /// compiles the trigger. Then SQLite can skip every later check of the
+    /// key in the statement. SQLite compiles the triggers of an UPDATE, the
+    /// BEFORE triggers of an INSERT and the triggers that DO UPDATE fires
+    /// before their checks, and a body compiles its statements in order.
+    /// For example, with `CREATE TABLE p (id INTEGER PRIMARY
+    /// KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, n INT REFERENCES p(id)
+    /// ON UPDATE SET NULL); CREATE TRIGGER tr AFTER UPDATE ON c BEGIN UPDATE
+    /// p SET id = 5 WHERE 0; END; INSERT INTO c VALUES (1, NULL);`, the
+    /// statement `UPDATE OR ABORT c SET n = 7;` stores an orphan. So does
+    /// the UPDATE that an ON DELETE SET DEFAULT action of the same key runs:
+    /// `CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER DEFAULT (99)
+    /// REFERENCES p(id) ON DELETE SET DEFAULT ON UPDATE SET NULL); CREATE
+    /// TRIGGER tr AFTER UPDATE ON c FOR EACH ROW WHEN NEW.x IS NOT NULL
+    /// BEGIN UPDATE p SET id = 7 WHERE id = NEW.x; END; INSERT INTO p VALUES
+    /// (5), (6); INSERT INTO c VALUES (3, 6); DELETE FROM p WHERE id = 6;`.
     ///
     /// And in a table that references itself, a DO UPDATE that sets the
     /// parent key of a row that references itself cancels the count of an
@@ -157,12 +266,18 @@ pub enum KnownGap {
     /// 'x'), (5, '2', NULL) ON CONFLICT (th) DO UPDATE SET th =
     /// excluded.th;`.
     ///
-    /// Avoided by writing neither OR REPLACE nor DO UPDATE to a table in
-    /// two cases: the table has a foreign key whose parent table the write
-    /// can change through foreign key actions (the table itself counts as
-    /// such a parent), or the table has a SET NULL key and a table that the
-    /// write can change has a trigger. A plain INSERT whose BEFORE INSERT
-    /// trigger writes the parent table of a SET NULL key is not avoided.
+    /// Avoided in two parts. No OR REPLACE and no DO UPDATE is written to a
+    /// table that has a foreign key whose parent table the write can change
+    /// through foreign key actions (the table itself counts as such a
+    /// parent). And no trigger body changes the rows of the parent table of
+    /// a SET NULL key: a body statement does not write a table whose write
+    /// would change them (it is a SELECT when every table is such a table),
+    /// a trigger on a key table does not get a body that would, a new SET
+    /// NULL key does not reference a table that a body changes, a new key
+    /// does not make a body change such a parent, and a new or renamed
+    /// table does not take the name of a table that a body writes. The
+    /// fuzzer reads the tables that each body writes from the stored
+    /// CREATE TRIGGER statement.
     ReplaceOrUpsertSkipsCheckInSqlite,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy: when the parent key of a foreign key lists a column
@@ -176,9 +291,45 @@ pub enum KnownGap {
     /// column once: after `CREATE UNIQUE INDEX pcc ON p (c, c)` on `p (c, d,
     /// UNIQUE (c, d))`, SQLite checks a foreign key to `p (c, d)` through
     /// `pcc` and never compares `d`. Avoided by not referencing a key that
-    /// lists a column twice, and by making a new index that lists a column
-    /// twice non-unique when it would match the parent key of a foreign key.
+    /// lists a column twice or that such a unique index matches, and by
+    /// making a new index that lists a column twice non-unique when it would
+    /// match the parent key of a foreign key.
     RepeatedParentColumnChecksOneChildColumnInSqlite,
+    /// No issue yet, found by this fuzzer; SQLite's behavior (3.50 and
+    /// 3.54), which Turso copies for INSERT but not for UPDATE. An UPDATE or
+    /// an upsert's DO UPDATE writes a row whose key to its own table, through
+    /// a UNIQUE index, equals the row's own parent key only after the
+    /// affinity of the parent column, or only under its collation. SQLite
+    /// counts a violation, and Turso does not. `PRAGMA foreign_keys=ON;
+    /// CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b)); INSERT
+    /// INTO t VALUES (5, NULL); UPDATE t SET d = 5;` fails in SQLite and
+    /// passes in Turso. With a deferred key the difference shows at COMMIT:
+    /// `CREATE TABLE t (u INTEGER UNIQUE, r TEXT REFERENCES t(u) DEFERRABLE
+    /// INITIALLY DEFERRED); BEGIN; INSERT INTO t VALUES (4, NULL); UPDATE t
+    /// SET r = 4; COMMIT;` fails in SQLite and commits in Turso. An INTEGER
+    /// child of a REAL parent shows it above 2^53: `CREATE TABLE r (b REAL
+    /// UNIQUE, d INTEGER REFERENCES r(b)); INSERT INTO r VALUES
+    /// (9007199254740992.0, NULL); UPDATE r SET d = 9007199254740993;`. A
+    /// parent key that is the rowid (INTEGER PRIMARY KEY) does not show it.
+    ///
+    /// `sqlite3Update` deletes the old index entries of the row before it
+    /// checks the new key. The check first compares the new key with the
+    /// row's own parent key (`fkLookupParent`), with `OP_Ne`, which applies
+    /// no affinity and no collation. Then it looks for the key in the index
+    /// with the affinity applied, but the row's own entry is gone. Turso
+    /// checks before it changes the index, so it finds the row's entry, as
+    /// the documented rule and `PRAGMA foreign_key_check` of both engines
+    /// say. For INSERT, Turso copies SQLite on purpose: see the test
+    /// `fk-self-unique-parent-affinity-does-not-coerce-same-row-child` in
+    /// `foreign_keys.sqltest`.
+    ///
+    /// Avoided by giving each child column of a key to its own table the
+    /// type of its parent column, when the parent key is not the rowid. So
+    /// `FkShape::CrossType` uses another parent table or the rowid. The
+    /// generator writes no COLLATE, so the collation case does not show. A
+    /// table that RENAME TO gives the name of the missing parent of its own
+    /// key gets a key to itself; that is not avoided.
+    SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy because Turso's behavior is the correct one. Both
     /// engines count open foreign key violations: the statement has a
@@ -338,6 +489,138 @@ pub enum KnownGap {
     /// transaction is open, and no ON CONFLICT clause in a trigger body.
     /// Delete the gap when the bundled SQLite is 3.54 or later.
     UpsertKeepsEarlierRowsAfterErrorInBundledSqlite,
+    /// No issue needed: a bug of the SQLite that rusqlite bundles in this
+    /// workspace (3.50.2), fixed by SQLite check-in 5d9e5cddec (Git mirror
+    /// 61974281e434) and in 3.54; SQLite 3.54 and Turso agree. When a
+    /// statement writes a new parent key while a counter of foreign key
+    /// violations is not zero, SQLite looks for the child rows of the new
+    /// key (`fkScanChildren`) with an index on the child column. With one
+    /// column in the index, `codeAllEqualityTerms` uses the register of the
+    /// new value itself and converts it in place to the affinity of the
+    /// child column. RETURNING and AFTER triggers then read the converted
+    /// value. The stored value does not change. `PRAGMA foreign_keys=ON;
+    /// CREATE TABLE p (a INTEGER PRIMARY KEY, b TEXT UNIQUE); CREATE TABLE c
+    /// (x INTEGER REFERENCES p(b) DEFERRABLE INITIALLY DEFERRED); CREATE
+    /// INDEX cx ON c(x); BEGIN; INSERT INTO c VALUES (99); INSERT INTO p
+    /// VALUES (4, '5'); UPDATE p SET b = 1 RETURNING b, typeof(b);` returns
+    /// `1|integer` in SQLite 3.50.2, and `1|text` in Turso and SQLite 3.54.
+    /// An INSERT of a parent row (`INSERT INTO p VALUES (4, 1) RETURNING b,
+    /// typeof(b)` in place of the last two statements), the DO UPDATE of an
+    /// upsert, and an AFTER INSERT or AFTER UPDATE trigger on `p` that reads
+    /// `NEW.b` show the same difference. It shows when the child column is
+    /// INTEGER, REAL or NUMERIC and the parent column is neither INTEGER nor
+    /// NUMERIC.
+    ///
+    /// Avoided by not returning, from an UPDATE, a parent key column whose
+    /// child column has such an affinity. The generator does not track the
+    /// counters or the indexes, so it does this for every such key. The
+    /// generator writes no RETURNING clause for an INSERT or an upsert now;
+    /// a generator for one must leave out the same columns. AFTER triggers
+    /// are not avoided. Delete the gap when the bundled SQLite is 3.54 or
+    /// later.
+    ChildScanConvertsNewParentKeyInBundledSqlite,
+    /// No issue needed: a bug of the SQLite that rusqlite bundles in this
+    /// workspace (3.50.2), which SQLite 3.55 removes; SQLite 3.54 removes
+    /// only the INTEGER PRIMARY KEY case. In an open transaction, SQLite
+    /// undoes the writes of a failed statement only with a statement
+    /// journal, a record of the pages that the statement changed. It opens
+    /// one only when the statement can write more than one row in any table
+    /// (a trigger or a foreign key action counts) and has a check that ends
+    /// it with ABORT.
+    /// A check with OR IGNORE, FAIL, ROLLBACK or REPLACE does not count, and
+    /// a statement of a trigger body takes the conflict clause of the
+    /// statement that fired it. SQLite 3.50.2 does not count the type check
+    /// of a STRICT column (`OP_TypeCheck`) or the conversion of a new INTEGER
+    /// PRIMARY KEY value (`OP_MustBeInt`) either. So when one of them fails
+    /// after the statement wrote a row, SQLite keeps that row. The check of
+    /// an immediate foreign key counts and hides the gap, except for the
+    /// CASCADE and SET NULL actions of a key (see
+    /// [`KnownGap::KeyActionMissesCountedChildInSqlite`]), so the
+    /// scripts below use deferred keys. Turso opens a statement journal for
+    /// foreign keys, RETURNING and DO UPDATE, and undoes the row. With
+    /// `PRAGMA foreign_keys=ON; CREATE TABLE p (id INTEGER PRIMARY KEY);`:
+    ///
+    /// - A later row: `CREATE TABLE t (b INTEGER, c INTEGER REFERENCES p
+    ///   DEFERRABLE INITIALLY DEFERRED) STRICT; BEGIN; INSERT INTO t VALUES
+    ///   (1, NULL), ('x', NULL);` fails with "cannot store TEXT value in
+    ///   INTEGER column t.b" in both engines, and then SQLite 3.50.2 and 3.54
+    ///   keep `1|`, and Turso keeps no row. A later row of an UPDATE shows it
+    ///   too.
+    /// - A trigger body, after a statement of one row: `CREATE TABLE s (v
+    ///   INTEGER) STRICT; CREATE TABLE c (x, k INTEGER REFERENCES p
+    ///   DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER tr AFTER INSERT ON c
+    ///   BEGIN INSERT INTO s VALUES (NEW.x); END; BEGIN; INSERT INTO c VALUES
+    ///   ('a', NULL);` fails, and SQLite keeps the row of `c`.
+    /// - An ON DELETE SET DEFAULT action: `CREATE TABLE c (v INTEGER DEFAULT
+    ///   ('x') REFERENCES p ON DELETE SET DEFAULT DEFERRABLE INITIALLY
+    ///   DEFERRED) STRICT; INSERT INTO p VALUES (1); INSERT INTO c VALUES
+    ///   (1); BEGIN; DELETE FROM p;` fails, and SQLite keeps the DELETE. An
+    ///   ON UPDATE CASCADE action shows it when the parent UPDATE has OR
+    ///   IGNORE, FAIL or ROLLBACK.
+    /// - One row: INSERT OR REPLACE deletes the conflicting row before the
+    ///   type check of the new row, and a BEFORE INSERT trigger writes before
+    ///   the type check of a DO UPDATE.
+    /// - A new INTEGER PRIMARY KEY value that is not an integer, also in a
+    ///   table that is not STRICT: `CREATE TABLE t (a INTEGER PRIMARY KEY, c
+    ///   INTEGER REFERENCES t DEFERRABLE INITIALLY DEFERRED); INSERT INTO t
+    ///   VALUES (1, NULL), (2, NULL); BEGIN; UPDATE OR IGNORE t SET a = iif(a
+    ///   = 1, 10, 'x');` fails with "datatype mismatch" and keeps the row 10
+    ///   in SQLite 3.50.2.
+    ///
+    /// A NOT NULL error does not show it, because SQLite counts NOT NULL
+    /// with ABORT as a check that ends the statement. SQLite check-in
+    /// 028f3f96a0 (Git mirror 8532bf12f45b, in 3.54) fixes the INTEGER
+    /// PRIMARY KEY case, and f87579f05f (Git mirror 52acf77f59ba, in 3.55)
+    /// fixes the STRICT case.
+    ///
+    /// Avoided by writing only accepted literals to a column with a checked
+    /// type (a column of a STRICT table that is not ANY, or an INTEGER
+    /// PRIMARY KEY) in every INSERT, upsert DO UPDATE and UPDATE while a
+    /// transaction is open, and in every write of a trigger body. The
+    /// generator counts as accepted: for INTEGER, integers, and reals and
+    /// decimal text that are whole numbers below 2^53; for REAL, finite
+    /// numbers and numeric text; for TEXT, all values but blobs; for BLOB,
+    /// only blobs. A new STRICT table gets such a literal as the DEFAULT of
+    /// such a column. For a deferred key, a key-table trigger does not copy
+    /// a child value to a parent column with a checked type, the rowid
+    /// included, unless the child column has a checked type whose values
+    /// the parent column accepts; an ON UPDATE CASCADE from such a child
+    /// column becomes NO ACTION under the same condition; and a dropped
+    /// parent of such a CASCADE key is not created again. While the policy
+    /// avoids [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`], no new table
+    /// takes the name of a table that a trigger body writes, so the body
+    /// keeps the types it was written for. The generator writes no INSERT
+    /// ... SELECT now; a generator for one must keep the same rule. Delete
+    /// the gap when the bundled SQLite is 3.55 or later.
+    DatatypeErrorKeepsEarlierRowsInBundledSqlite,
+    /// #14053: SQLite up to 3.54, and Turso, which copies 3.54. A CASCADE or
+    /// SET NULL action, ON DELETE or ON UPDATE, finds the child rows with
+    /// `child_col = OLD.parent_col`, where OLD has no affinity. The count of
+    /// violations at the end of the statement compares `parent_col =
+    /// child_col` with the affinities of both columns combined, which is
+    /// numeric when either column has a numeric affinity (INTEGER, REAL or
+    /// NUMERIC). When the parent column has a numeric affinity and the
+    /// child column does not, the action can leave a child row that the
+    /// count finds, so the statement fails in both engines. SQLite opens no
+    /// statement journal for these actions, so in an open transaction it
+    /// keeps the writes of the failed statement, and Turso undoes them.
+    /// `CREATE TABLE p (a INTEGER UNIQUE); CREATE TABLE c (x TEXT REFERENCES
+    /// p(a) ON DELETE CASCADE); INSERT INTO p VALUES (2); INSERT INTO c
+    /// VALUES (' 2'); PRAGMA foreign_keys=ON; BEGIN; DELETE FROM p;` fails
+    /// in both engines, and then `p` has no row in SQLite 3.50.2 and 3.54,
+    /// and keeps `2` in Turso. A parent key that is the rowid does not show
+    /// it, because `OLD.rowid` has INTEGER affinity. SQLite 3.55 (check-in
+    /// feb6d3a3016d) compares with the affinity of the parent column in the
+    /// count and in every action, so the action deletes the child row and
+    /// the DELETE passes; #14053 is to copy that rule in Turso.
+    ///
+    /// Avoided by giving each child column of a key with a CASCADE or SET
+    /// NULL action the type of its parent column, when the parent key is not
+    /// the rowid, the parent column has a numeric affinity and the child
+    /// column does not. A key of `FkShape::CrossType` keeps its child types,
+    /// and its CASCADE and SET NULL actions become NO ACTION instead. Delete
+    /// the gap when #14053 is fixed and the fuzzer's SQLite is 3.55 or later.
+    KeyActionMissesCountedChildInSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
     /// SQLite accepts any order. For example, after `CREATE TABLE p (a, b,
@@ -404,11 +687,15 @@ impl KnownGap {
             KnownGap::FailedStatementKeepsDeferredViolations
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
+            | KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite
             | KnownGap::DropTableUndercountsMissingParentInSqlite
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
+            | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
+            | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
+            | KnownGap::KeyActionMissesCountedChildInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt
@@ -419,12 +706,13 @@ impl KnownGap {
             | KnownGap::TursopgPrintsDefaultsDifferently
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
+            | KnownGap::TursopgChecksNoActionAtStatementEnd
+            | KnownGap::TursopgRunsKeyActionsPerRow
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
             | KnownGap::TursopgReportsMissingIndexAs22000
-            | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex
-            | KnownGap::TursopgConfusesSameNameTablesInJoin => dialect == Dialect::Postgres,
+            | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex => dialect == Dialect::Postgres,
         }
     }
 
@@ -439,19 +727,24 @@ impl KnownGap {
             | KnownGap::TursopgPrintsDefaultsDifferently
             | KnownGap::TursopgLeavesConfkeyEmpty
             | KnownGap::TursopgChecksRestrictFirst
+            | KnownGap::TursopgChecksNoActionAtStatementEnd
+            | KnownGap::TursopgRunsKeyActionsPerRow
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
             | KnownGap::TursopgReportsMissingIndexAs22000
             | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex
-            | KnownGap::TursopgConfusesSameNameTablesInJoin
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
+            | KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite
             | KnownGap::DropTableUndercountsMissingParentInSqlite
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite
+            | KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite
+            | KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite
+            | KnownGap::KeyActionMissesCountedChildInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,

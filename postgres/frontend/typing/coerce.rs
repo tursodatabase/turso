@@ -252,6 +252,18 @@ impl ParseState<'_> {
             }
             // Binary-coercible, such as varchar to text. A RelabelType still carries the new type.
             if base_type_id != target_type_id {
+                // PostgreSQL gives the domain the input's Datum. Here int4 and the oid types
+                // store differently, so the value first gets the base type's stored form.
+                let node = if input_type_id == base_type_id {
+                    node
+                } else {
+                    typed(Typed::Relabel {
+                        arg: node,
+                        ty: dialect_type(base_type_id, -1),
+                        collation: CollationId::NONE,
+                        format: CoercionForm::ImplicitCast,
+                    })
+                };
                 return self.coerce_to_domain(
                     node,
                     base_type_id,
@@ -635,7 +647,7 @@ impl ParseState<'_> {
 
 impl TyperState {
     /// Port of `can_coerce_type`: true when each input type converts to its target in `ccontext`.
-    pub(super) fn can_coerce_type(
+    pub(crate) fn can_coerce_type(
         &self,
         input_typeids: &[Oid],
         target_typeids: &[Oid],

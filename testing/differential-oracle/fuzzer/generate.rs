@@ -692,10 +692,6 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
                     sql_gen::DataType::Boolean => sql_gen_prop::DataType::Integer,
                     sql_gen::DataType::Numeric => sql_gen_prop::DataType::Real,
                     sql_gen::DataType::Any => sql_gen_prop::DataType::Blob,
-                    // Array types have no prop equivalent — map to Blob
-                    sql_gen::DataType::IntegerArray
-                    | sql_gen::DataType::RealArray
-                    | sql_gen::DataType::TextArray => sql_gen_prop::DataType::Blob,
                 };
                 let mut col = sql_gen_prop::ColumnDef::new(c.name.clone(), dt);
                 if !c.nullable {

@@ -2607,6 +2607,53 @@ mod tests {
     }
 
     #[test]
+    fn test_sqlite3_table_column_metadata_reserved_word_name() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"CREATE TABLE \"union\" (id INTEGER PRIMARY KEY, name TEXT NOT NULL)".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+
+            let mut data_type: *const libc::c_char = ptr::null();
+            let mut coll_seq: *const libc::c_char = ptr::null();
+            let mut not_null: libc::c_int = 0;
+            let mut primary_key: libc::c_int = 0;
+            let mut autoinc: libc::c_int = 0;
+
+            assert_eq!(
+                sqlite3_table_column_metadata(
+                    db,
+                    ptr::null(),
+                    c"union".as_ptr(),
+                    c"name".as_ptr(),
+                    &mut data_type,
+                    &mut coll_seq,
+                    &mut not_null,
+                    &mut primary_key,
+                    &mut autoinc,
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(not_null, 1);
+            assert_eq!(primary_key, 0);
+
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
     fn test_sqlite3_table_column_metadata() {
         unsafe {
             let mut db = ptr::null_mut();

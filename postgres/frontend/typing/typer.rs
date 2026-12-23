@@ -31,7 +31,7 @@ pub(crate) struct TyperState {
 }
 
 impl TyperState {
-    pub(super) fn new(
+    pub(crate) fn new(
         catalog: Arc<dyn Catalog>,
         env: Arc<dyn Environment>,
         path: SearchPath,
@@ -39,7 +39,7 @@ impl TyperState {
         Self { catalog, env, path }
     }
 
-    pub(super) fn searching(&self, path: SearchPath) -> Self {
+    pub(crate) fn searching(&self, path: SearchPath) -> Self {
         Self {
             path,
             ..self.clone()
@@ -47,7 +47,7 @@ impl TyperState {
     }
 
     /// Returns the typer for one statement.
-    pub(super) fn statement(&self) -> StatementTyperState {
+    pub(crate) fn statement(&self) -> StatementTyperState {
         StatementTyperState {
             typer: self.clone(),
             params: Params { types: Vec::new() },

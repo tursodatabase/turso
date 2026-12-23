@@ -27,7 +27,7 @@ use crate::functions::hashfn::{
     hash_bytes, hash_bytes_extended, hash_bytes_uint32, hash_bytes_uint32_extended, hash_datum,
     hash_extended_datum,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     hashchar,
@@ -55,8 +55,6 @@ pub(super) const PORTS: &[Port] = ports![
     hashbytea,
     hashbyteaextended,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 fn hashchar(call: &Call<'_>) -> Result<Value> {
     Ok(hash_datum(hash_bytes_uint32(char_key(call))))

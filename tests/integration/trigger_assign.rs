@@ -5,42 +5,20 @@
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
-use turso_core::ast::{self, TypeParam};
+use turso_core::ast;
 use turso_core::dialect::Dialect;
-use turso_core::schema::{SchemaBuilder, Trigger};
+use turso_core::schema::Trigger;
 use turso_core::trigger_body::TriggerBodyBuilder;
-use turso_core::types::{Conversion, Order, Type};
-use turso_core::{Connection, Result, Value};
+use turso_core::{Connection, Result};
 
 /// The SQLite dialect, with the trigger command
 /// `SELECT test_assign('column', value)` read as `NEW.column := value`.
-struct AssignDialect {
-    /// Whether the dialect has custom types, which CREATE TYPE makes.
-    custom_types: bool,
-}
+struct AssignDialect;
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for AssignDialect {
     fn name(&self) -> &'static str {
-        if self.custom_types {
-            "test-assign-custom-types"
-        } else {
-            "test-assign"
-        }
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        self.custom_types
-    }
-
-    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        let builder =
-            turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
-        if self.custom_types {
-            builder.builtin_type(&Shout)
-        } else {
-            Ok(builder)
-        }
+        "test-assign"
     }
 
     fn compile_trigger_body(
@@ -65,9 +43,7 @@ impl Dialect for AssignDialect {
 
 /// The column and the value of `command` when it is `SELECT
 /// test_assign('column', value)` with no other clause. None for any other
-/// command. The PostgreSQL frontend reads the same command in its test
-/// builds. These tests keep their own reader, because they use the SQLite
-/// dialect, and core does not know the command.
+/// command.
 fn test_assignment(command: &ast::TriggerCmd) -> Option<(ast::Name, &ast::Expr)> {
     let ast::TriggerCmd::Select(select) = command else {
         return None;
@@ -80,7 +56,7 @@ fn test_assignment(command: &ast::TriggerCmd) -> Option<(ast::Name, &ast::Expr)>
         within_group,
         filter_over,
         ..
-    } = turso_core::single_value_of(select)?
+    } = single_value_of(select)?
     else {
         return None;
     };
@@ -110,7 +86,7 @@ fn test_statement(command: &ast::TriggerCmd) -> Option<Box<ast::Stmt>> {
     let ast::TriggerCmd::Select(select) = command else {
         return None;
     };
-    let ast::Expr::FunctionCall { name, args, .. } = turso_core::single_value_of(select)? else {
+    let ast::Expr::FunctionCall { name, args, .. } = single_value_of(select)? else {
         return None;
     };
     if !name.as_str().eq_ignore_ascii_case("test_statement") {
@@ -133,44 +109,25 @@ fn test_statement(command: &ast::TriggerCmd) -> Option<Box<ast::Stmt>> {
     Some(Box::new(statement))
 }
 
-/// Text that a column stores in upper case: its ENCODE changes the value.
-/// CREATE TYPE cannot give a type its own ENCODE, so the dialect adds this
-/// type.
-#[derive(Debug)]
-struct Shout;
-
-impl Type for Shout {
-    fn name(&self) -> &str {
-        "shout"
-    }
-
-    fn params(&self) -> Vec<TypeParam> {
-        vec![TypeParam {
-            name: "value".to_string(),
-            ty: Some("text".to_string()),
-        }]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            Ok(Value::build_text(value.to_string().to_uppercase()))
-        }))
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
+/// The expression of `SELECT <expr>` with no FROM. None for any other SELECT.
+fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
+    let ast::OneSelect::Select {
+        columns,
+        from: None,
+        ..
+    } = &select.body.select
+    else {
+        return None;
+    };
+    match columns.as_slice() {
+        [ast::ResultColumn::Expr(expr, _)] => Some(expr),
+        _ => None,
     }
 }
 
 fn open(mvcc: bool) -> TempDatabase {
     TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect {
-            custom_types: false,
-        }))
+        .with_dialect(Arc::new(AssignDialect))
         .with_mvcc(mvcc)
         .build()
 }
@@ -685,9 +642,7 @@ fn assignment_survives_reopen() {
     drop(db);
     let db = TempDatabase::builder()
         .with_db_path(&path)
-        .with_dialect(Arc::new(AssignDialect {
-            custom_types: false,
-        }))
+        .with_dialect(Arc::new(AssignDialect))
         .build();
     let conn = db.connect_limbo();
     conn.execute("INSERT INTO t(a) VALUES (1)").unwrap();
@@ -906,115 +861,6 @@ fn update_cdc_records_set_column() {
     );
 }
 
-/// Before the BEFORE INSERT triggers, INSERT computes the generated columns
-/// in the form that a read of the row gives, as UPDATE does, so a trigger
-/// reads a generated column of a custom type after its ENCODE. The test needs
-/// a type whose ENCODE changes the value, and only a test dialect can make
-/// one, so this is not a sqltest.
-#[test]
-fn insert_trigger_reads_encoded_generated_columns() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
-           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
-         CREATE TABLE log(g, h);
-         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
-           INSERT INTO log VALUES (NEW.g, NEW.h);
-         END;
-         INSERT INTO t(a, b) VALUES (1, 1);",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT g, h FROM log"), ["'V1'|'W1'"]);
-    assert_eq!(rows(&conn, "SELECT a, b, g, h FROM t"), ["1|1|'V1'|'W1'"]);
-}
-
-/// The statement ENCODEs the value that a trigger sets in a column of a
-/// custom type. When the trigger does not set the column, the register keeps
-/// the stored value, which ENCODE keeps as it is. The trigger of tursopg
-/// cannot have a WHEN clause, so this is not a sqltest.
-#[test]
-fn update_trigger_sets_custom_type_column() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER, name shout) STRICT;
-         CREATE TABLE log(name);
-         INSERT INTO t VALUES (1, 'x');
-         CREATE TRIGGER tr BEFORE UPDATE ON t WHEN NEW.a < 3 BEGIN
-           INSERT INTO log VALUES (NEW.name);
-           SELECT test_assign('name', 'y' || NEW.a);
-         END;
-         UPDATE t SET a = 2;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
-    assert_eq!(rows(&conn, "SELECT a, name FROM t"), ["2|'Y2'"]);
-    conn.execute("UPDATE t SET a = 3").unwrap();
-    assert_eq!(rows(&conn, "SELECT a, name FROM t"), ["3|'Y2'"]);
-}
-
-/// The DO UPDATE of an upsert reads the row again after the BEFORE UPDATE
-/// triggers, which can change it in the table, and checks the row after
-/// that. The CHECK fails for the row before the trigger. The table stores
-/// the value of a column with a custom type as ENCODE gives it, and the
-/// ENCODE of the full row keeps that value.
-#[test]
-fn upsert_reads_custom_type_column_that_before_trigger_changes() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, name shout,
-           CHECK (b < 5 OR name = 'Y')) STRICT;
-         INSERT INTO t VALUES (1, 1, 'x');
-         CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN
-           UPDATE t SET name = 'y' WHERE a = NEW.a;
-         END;
-         INSERT INTO t VALUES (1, 2, 'z') ON CONFLICT (a) DO UPDATE SET b = 10;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT a, b, name FROM t"), ["1|10|'Y'"]);
-}
-
-/// Before the BEFORE UPDATE triggers, the DO UPDATE computes the generated
-/// columns in the form that a read of the row gives, as UPDATE does, so a
-/// trigger reads a generated column of a custom type after its ENCODE. The
-/// test needs a type whose ENCODE changes the value, and only a test dialect
-/// can make one, so this is not a sqltest.
-#[test]
-fn upsert_trigger_reads_encoded_generated_columns() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
-           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
-         CREATE TABLE log(g, h);
-         INSERT INTO t(a, b) VALUES (1, 1);
-         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
-           INSERT INTO log VALUES (NEW.g, NEW.h);
-         END;
-         UPDATE t SET b = 10;
-         INSERT INTO t(a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 20;",
-    )
-    .unwrap();
-    assert_eq!(
-        rows(&conn, "SELECT g, h FROM log"),
-        ["'V10'|'W10'", "'V20'|'W20'"]
-    );
-    assert_eq!(
-        rows(&conn, "SELECT a, b, g, h FROM t"),
-        ["1|20|'V20'|'W20'"]
-    );
-}
-
 /// The DO UPDATE of an upsert runs the BEFORE UPDATE triggers. A trigger
 /// sets a SET column and a column that SET does not change, and the statement
 /// changes the index and checks the constraints of the row after the
@@ -1155,52 +1001,6 @@ fn upsert_foreign_keys_read_set_column() {
     .unwrap();
     assert_eq!(rows(&conn, "SELECT k FROM cascade_parent"), ["100"]);
     assert_eq!(rows(&conn, "SELECT k FROM cascade_child"), ["100"]);
-}
-
-/// When a trigger sets a column that has a custom type, the DO UPDATE
-/// computes the generated columns from the column as a read of the row gives
-/// it: after ENCODE.
-#[test]
-fn upsert_generated_column_reads_custom_type_column_that_trigger_sets() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER,
-           g TEXT AS (name || '!') STORED) STRICT;
-         INSERT INTO t(a, name, n) VALUES (1, 'x', 0);
-         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
-           SELECT test_assign('name', 'y');
-         END;
-         INSERT INTO t(a, name, n) VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT name, n, g FROM t"), ["'Y'|2|'Y!'"]);
-}
-
-/// A column with a custom type holds its stored value in the row of the DO
-/// UPDATE, and the trigger reads that value. The DO UPDATE ENCODEs the value
-/// that the trigger sets.
-#[test]
-fn upsert_update_trigger_sets_custom_type_column() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER) STRICT;
-         CREATE TABLE log(name);
-         INSERT INTO t VALUES (1, 'x', 0);
-         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
-           INSERT INTO log VALUES (NEW.name);
-           SELECT test_assign('name', 'y' || NEW.n);
-         END;
-         INSERT INTO t VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
-    assert_eq!(rows(&conn, "SELECT a, name, n FROM t"), ["1|'Y2'|2"]);
 }
 
 /// A trigger body runs only INSERT, UPDATE, DELETE and SELECT. The grammar

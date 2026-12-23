@@ -146,7 +146,7 @@ impl TempDatabaseBuilder {
         let mut opts = self
             .opts
             .unwrap_or_else(|| turso_core::DatabaseOpts::new().with_encryption(true));
-        opts = opts.with_without_rowid(true).with_custom_types(true);
+        opts = opts.with_without_rowid(true);
 
         if self.enable_views {
             opts = opts.with_views(true);
@@ -186,6 +186,31 @@ impl TempDatabaseBuilder {
     }
 }
 
+/// The rows of `stmt` as a client of the server receives them (the type's output text), or
+/// None for NULL. The embedded API returns stored values, which differ for arrays or jsonb.
+#[allow(dead_code)]
+pub(crate) fn output_texts(stmt: &mut turso_pg::Statement) -> Vec<Vec<Option<String>>> {
+    let types: Vec<turso_pg::TextType> = (0..stmt.num_columns())
+        .map(|index| turso_pg::TextType::of_column(stmt, index))
+        .collect();
+    let rows = stmt.run_collect_rows().unwrap();
+    let connection = stmt.connection().clone();
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .zip(&types)
+                .map(|(value, ty)| turso_pg::value_text(value, ty, &connection).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+/// The rows of `sql` on `conn`, as [`output_texts`] returns them.
+#[allow(dead_code)]
+pub(crate) fn query_output_texts(conn: &Connection, sql: &str) -> Vec<Vec<Option<String>>> {
+    output_texts(&mut conn.prepare(sql).unwrap())
+}
+
 #[allow(clippy::arc_with_non_send_sync)]
 impl TempDatabase {
     pub(crate) const fn builder() -> TempDatabaseBuilder {
@@ -212,9 +237,7 @@ impl TempDatabase {
             "close every connection before reopening, or the cached database is reused"
         );
         drop(db);
-        let opts = turso_core::DatabaseOpts::new()
-            .with_encryption(true)
-            .with_custom_types(true);
+        let opts = turso_core::DatabaseOpts::new().with_encryption(true);
         let db = turso_pg::open_database_with_io(
             io.clone(),
             path.to_str().unwrap(),

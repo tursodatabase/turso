@@ -193,6 +193,15 @@ impl ToValue for &'static str {
     }
 }
 
+/// A text that a stored row owns.
+pub(crate) struct Owned<'a>(pub(crate) &'a str);
+
+impl ToValue for Owned<'_> {
+    fn write(self, out: &mut dyn RowSink) {
+        out.text_owned(self.0.to_string());
+    }
+}
+
 impl<T: std::fmt::Display> ToValue for Vector<T> {
     fn write(self, out: &mut dyn RowSink) {
         let mut text = String::new();

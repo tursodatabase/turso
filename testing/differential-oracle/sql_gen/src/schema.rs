@@ -20,29 +20,6 @@ pub enum DataType {
     Any,
     /// PostgreSQL `boolean`. Only the PostgreSQL dialect generates it.
     Boolean,
-    IntegerArray,
-    RealArray,
-    TextArray,
-}
-
-impl DataType {
-    /// Returns true if this is an array type.
-    pub(crate) fn is_array(&self) -> bool {
-        matches!(
-            self,
-            DataType::IntegerArray | DataType::RealArray | DataType::TextArray
-        )
-    }
-
-    /// Returns the element type for array types, or None for scalars.
-    pub(crate) fn array_element_type(&self) -> Option<DataType> {
-        match self {
-            DataType::IntegerArray => Some(DataType::Integer),
-            DataType::RealArray => Some(DataType::Real),
-            DataType::TextArray => Some(DataType::Text),
-            _ => None,
-        }
-    }
 }
 
 impl fmt::Display for DataType {
@@ -56,9 +33,6 @@ impl fmt::Display for DataType {
             DataType::Numeric => write!(f, "NUMERIC"),
             DataType::Any => Ok(()),
             DataType::Boolean => write!(f, "BOOLEAN"),
-            DataType::IntegerArray => write!(f, "INTEGER[]"),
-            DataType::RealArray => write!(f, "REAL[]"),
-            DataType::TextArray => write!(f, "TEXT[]"),
         }
     }
 }
@@ -315,12 +289,7 @@ impl Table {
     pub(crate) fn filterable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
         self.columns
             .iter()
-            .filter(|c| c.data_type != DataType::Blob && !c.data_type.is_array())
-    }
-
-    /// Returns only array-typed columns.
-    pub(crate) fn array_columns(&self) -> impl Iterator<Item = &ColumnDef> {
-        self.columns.iter().filter(|c| c.data_type.is_array())
+            .filter(|c| c.data_type != DataType::Blob)
     }
 
     /// Returns columns with a specific data type.
@@ -383,6 +352,9 @@ pub struct Trigger {
     pub name: String,
     pub table_name: String,
     pub database: Option<String>,
+    /// The names of the tables that the body inserts into, updates or
+    /// deletes from, as the body writes them.
+    pub written_tables: Vec<String>,
 }
 
 impl Trigger {
@@ -391,11 +363,18 @@ impl Trigger {
             name: name.into(),
             table_name: table_name.into(),
             database: None,
+            written_tables: Vec::new(),
         }
     }
 
     pub fn in_database(mut self, db: impl Into<String>) -> Self {
         self.database = Some(db.into());
+        self
+    }
+
+    /// Record that the body of the trigger writes the table `table`.
+    pub fn with_written_table(mut self, table: impl Into<String>) -> Self {
+        self.written_tables.push(table.into());
         self
     }
 
@@ -602,6 +581,18 @@ impl Schema {
         }
         self.parent_of(fk).map(Table::primary_key_columns)
     }
+}
+
+/// Whether SQLite can use the unique index or key `index`, which lists a
+/// column more than once, for a foreign key to the parent key `key`.
+/// SQLite's `sqlite3FkLocateIndex` checks only that every index column is
+/// in the key, so `(c, c)` matches `(c, c)` and also `(c, d)`.
+pub(crate) fn repeated_index_matches(index: &[String], key: &[String]) -> bool {
+    let repeats_column = index
+        .iter()
+        .enumerate()
+        .any(|(i, c)| index[..i].contains(c));
+    repeats_column && index.len() == key.len() && index.iter().all(|c| key.contains(c))
 }
 
 #[cfg(test)]

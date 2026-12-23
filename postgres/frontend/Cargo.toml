@@ -15,6 +15,8 @@ bitflags = { workspace = true }
 chrono = { workspace = true, default-features = false, features = ["clock"] }
 hex = { workspace = true }
 parking_lot = { workspace = true }
+# The type of pg_type that the wire protocol names. pgwire takes it.
+postgres-types = "0.2.9"
 rustc-hash = "2.0"
 ryu = "1.0.19"
 serde = { workspace = true }
@@ -32,7 +34,6 @@ turso_macros = { workspace = true }
 anodized = "=0.5.1"
 turso_ext = { workspace = true, features = ["core_only"] }
 turso_pg_catalog = { workspace = true }
-turso_pg_typing = { workspace = true }
 turso_pg_parser = { workspace = true }
 turso_pg_tz = { workspace = true }
 turso_sqlite = { workspace = true }
@@ -43,10 +44,6 @@ getrandom = { workspace = true }
 pg_query = { workspace = true }
 turso_pg_client = { workspace = true }
 turso_core = { workspace = true, features = ["allocation_metric", "io_memory_yield", "test_helper"] }
-
-[features]
-# See the feature with the same name in turso_pg_parser.
-test_assign = ["turso_pg_parser/test_assign"]
 
 [lints]
 workspace = true

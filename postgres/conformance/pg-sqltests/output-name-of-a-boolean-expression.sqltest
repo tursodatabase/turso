@@ -1,0 +1,105 @@
+# A GROUP BY, ORDER BY or DISTINCT ON term that is the name of a result
+# column whose value is IS NULL, IS NOT NULL, NOT, AND, OR, BETWEEN or a row
+# equality. The term is that result column, as for any other expression.
+
+@database :memory:
+
+setup t {
+    CREATE TABLE t (m int, s text);
+    INSERT INTO t VALUES (1, 'a'), (NULL, 'b'), (2, NULL);
+}
+
+@setup t
+test group-by-the-name-of-a-null-test {
+    SELECT m IS NULL AS g, count(*) FROM t GROUP BY g ORDER BY g;
+    SELECT m IS NOT NULL AS g, count(*) FROM t GROUP BY g ORDER BY g;
+}
+expect {
+    f|2
+    t|1
+    f|1
+    t|2
+}
+
+@setup t
+test order-by-the-name-of-a-null-test {
+    SELECT m IS NULL AS g, m FROM t ORDER BY g, m;
+}
+expect {
+    f|1
+    f|2
+    t|
+}
+
+@setup t
+test distinct-on-the-name-of-a-null-test {
+    SELECT DISTINCT ON (g) m IS NULL AS g, m FROM t ORDER BY g, m;
+}
+expect {
+    f|1
+    t|
+}
+
+@setup t
+test group-by-the-name-of-not-and-or {
+    SELECT NOT (m > 1) AS g, count(*) FROM t GROUP BY g ORDER BY g;
+    SELECT (m > 1 AND s IS NOT NULL) AS g, count(*) FROM t GROUP BY g ORDER BY g;
+    SELECT (m > 1 OR s = 'a') AS g, count(*) FROM t GROUP BY g ORDER BY g;
+}
+expect {
+    f|1
+    t|1
+    |1
+    f|2
+    |1
+    t|2
+    |1
+}
+
+@setup t
+test group-by-the-name-of-a-between {
+    SELECT m BETWEEN 1 AND 1 AS g, count(*) FROM t GROUP BY g ORDER BY g;
+    SELECT m NOT BETWEEN SYMMETRIC 2 AND 1 AS g, count(*) FROM t GROUP BY g ORDER BY g;
+}
+expect {
+    f|1
+    t|1
+    |1
+    f|2
+    |1
+}
+
+@setup t
+test group-by-the-name-of-a-row-equality {
+    SELECT ROW(m, 1) = ROW(1, 1) AS g, count(*) FROM t GROUP BY g ORDER BY g;
+}
+expect {
+    f|1
+    t|1
+    |1
+}
+
+@setup t
+test group-by-the-name-of-a-null-test-with-having {
+    SELECT m IS NULL AS g, count(*) FROM t GROUP BY g HAVING count(*) > 1;
+}
+expect {
+    f|2
+}
+
+@setup t
+test order-by-the-name-of-a-null-test-of-a-comparison {
+    SELECT (m + 1 > 2) IS NOT NULL AS g, m FROM t ORDER BY g, m;
+}
+expect {
+    f|
+    t|1
+    t|2
+}
+
+@setup t
+test group-by-the-name-of-a-null-test-on-an-empty-result {
+    SELECT m IS NULL AS g, count(*) FROM t WHERE m > 5 GROUP BY g;
+}
+expect {
+}

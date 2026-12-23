@@ -11,7 +11,12 @@ The EXPLAIN statement displays information about how Turso executes a SQL statem
 ## PostgreSQL frontend
 
 In the PostgreSQL frontend, `EXPLAIN statement` returns the high-level query
-plan. Prepared EXPLAIN statements retain this output format when schema changes
+plan, the same rows as `EXPLAIN QUERY PLAN` in the SQLite frontend. This is not
+PostgreSQL's output: PostgreSQL returns one column `QUERY PLAN` with its own plan
+tree. The statement is checked as when it runs alone, so a statement with a type
+error or a missing privilege gives that error. EXPLAIN with an option, such as
+`EXPLAIN ANALYZE` or `EXPLAIN (FORMAT JSON)`, fails with SQLSTATE 0A000.
+Prepared EXPLAIN statements retain this output format when schema changes
 cause them to be prepared again; the plan reflects the updated schema.
 
 ## Syntax

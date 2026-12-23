@@ -44,6 +44,8 @@ pub(crate) fn add_aggregate(
         let ast::Typed::Aggregate {
             distinct,
             args,
+            order_by,
+            within_group,
             filter,
             ..
         } = &**typed
@@ -57,7 +59,13 @@ pub(crate) fn add_aggregate(
             aggs.push(Aggregate {
                 order_cursor: None,
                 func: AggFunc::Dialect(resolver.typing.typer().aggregate(expr)),
-                args: args.clone(),
+                // Each row passes the WITHIN GROUP keys. The direct arguments are passed once per
+                // group ([Aggregate::direct_arguments]).
+                args: if *within_group {
+                    order_by.iter().map(|term| (*term.expr).clone()).collect()
+                } else {
+                    args.clone()
+                },
                 original_expr: expr.clone(),
                 distinctness: if *distinct {
                     Distinctness::Distinct {
@@ -686,9 +694,9 @@ pub(super) fn bind_join_conditions(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
-        .catalog
-        .dialect
-        .join_condition_reads_only_tables_since_comma();
+        .facts()
+        .names
+        .join_condition_reads_only_tables_since_comma;
     let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
         table
             .join_info
@@ -1220,31 +1228,14 @@ pub(super) fn append_vtab_predicates_to_where_clause(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let reads_only_earlier_tables = resolver
-        .catalog
-        .dialect
-        .table_function_arguments_read_only_earlier_tables();
     for mut expr in vtab_predicates.drain(..) {
         let table_function = vtab_predicate_table_id(&expr)
             .expect("a table-function argument must constrain its hidden column");
-        let hidden_tables = if reads_only_earlier_tables {
-            tables_from(table_references, table_function)
-        } else {
-            Vec::new()
-        };
         let argument_scope = BindScope {
             completion: crate::translate::expr::FinishMode::Place(
                 crate::dialect::ExprClauseKind::FromFunction,
             ),
-            ..if reads_only_earlier_tables {
-                BindScope {
-                    aliases: &[],
-                    hidden_tables: &hidden_tables,
-                    ..*scope
-                }
-            } else {
-                *scope
-            }
+            ..*scope
         };
         bind_names_and_subqueries(
             &mut expr,
@@ -1274,16 +1265,6 @@ pub(super) fn append_vtab_predicates_to_where_clause(
         });
     }
     Ok(())
-}
-
-/// The table `first` and every table listed after it.
-fn tables_from(table_references: &TableReferences, first: TableInternalId) -> Vec<TableInternalId> {
-    table_references
-        .joined_tables()
-        .iter()
-        .skip_while(|table| table.internal_id != first)
-        .map(|table| table.internal_id)
-        .collect()
 }
 
 /// Get the source table from `hidden_column = +(argument)`.
@@ -1353,6 +1334,7 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
 }
 
 pub(super) fn parse_row_id<F>(
+    dialect: &dyn crate::Dialect,
     column_name: &str,
     table_id: TableInternalId,
     fn_check: F,
@@ -1360,10 +1342,7 @@ pub(super) fn parse_row_id<F>(
 where
     F: FnOnce() -> bool,
 {
-    if ROWID_STRS
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(column_name))
-    {
+    if names_row_id(dialect, column_name) {
         if fn_check() {
             crate::bail_parse_error!("ROWID is ambiguous");
         }
@@ -1374,6 +1353,16 @@ where
         }));
     }
     Ok(None)
+}
+
+/// Whether `name` reads the rowid of a table that has no column with that name.
+pub(super) fn names_row_id(dialect: &dyn crate::Dialect, name: &str) -> bool {
+    dialect
+        .facts()
+        .names
+        .row_id_names
+        .iter()
+        .any(|row_id_name| row_id_name.eq_ignore_ascii_case(name))
 }
 
 #[allow(clippy::type_complexity)]
@@ -1445,7 +1434,7 @@ pub(super) fn parse_limit(
 /// Binds a copy of a LIMIT or OFFSET with the query's tables and the enclosing tables, also
 /// in its subqueries, and returns which query owns the columns it names. A column of the
 /// query comes before a column of an enclosing query. It returns `error`, the error of the
-/// bind without tables, when the copy names a hidden rowid or no column. Example:
+/// bind without tables, when the copy names no column. Example:
 /// PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
 #[expect(clippy::too_many_arguments)]
 fn row_count_column(
@@ -1476,9 +1465,8 @@ fn row_count_column(
         binder,
         connection,
     )?;
-    let (mut of_query, mut of_enclosing_query, mut rowid) = (false, false, false);
-    let mut read = |table: &TableInternalId, reads_rowid: bool| {
-        rowid |= reads_rowid;
+    let (mut of_query, mut of_enclosing_query) = (false, false);
+    let mut read = |table: &TableInternalId| {
         if joined_tables.iter().any(|t| t.internal_id == *table) {
             of_query = true;
         } else if outer_query_refs.iter().any(|t| t.internal_id == *table) {
@@ -1493,11 +1481,13 @@ fn row_count_column(
                 table,
                 column: _column,
                 is_rowid_alias: _is_rowid_alias,
-            } => read(table, false),
+            } => read(table),
+            // The row of a table reads its row id. A dialect that has a name for a row id does
+            // not ask for the columns.
             Expr::RowId {
                 database: _database,
                 table,
-            } => read(table, true),
+            } => read(table),
             Expr::SubqueryResult {
                 subquery_id,
                 lhs: _lhs,
@@ -1512,7 +1502,7 @@ fn row_count_column(
                     unreachable!("a bound subquery keeps its plan until it is emitted");
                 };
                 crate::translate::expr::for_each_outer_read(plan, &mut |outer_ref| {
-                    read(&outer_ref.internal_id, outer_ref.rowid_referenced);
+                    read(&outer_ref.internal_id);
                     Ok(())
                 })?;
             }
@@ -1520,11 +1510,6 @@ fn row_count_column(
         }
         Ok(WalkControl::Continue)
     })?;
-    // A hidden rowid is not a declared column. In PostgreSQL, which has no hidden rowid,
-    // `SELECT a FROM t LIMIT a + rowid` fails with 42703 for `rowid`.
-    if rowid {
-        return Err(error.clone());
-    }
     if of_query {
         return Ok(crate::dialect::RowCountColumn::OfQuery);
     }

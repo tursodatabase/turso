@@ -1,6 +1,7 @@
+use std::num::NonZeroUsize;
+
 use crate::alloc::TursoVecExt;
 use crate::ast;
-use crate::translate::expr::expr_type::{type_of, TypeEnv};
 use crate::translate::expr_context::ExprContext;
 
 use crate::{
@@ -287,6 +288,21 @@ pub(super) fn columns_read_after_ungrouped_aggregation(
     Ok(columns)
 }
 
+/// True when `expr` is or contains one of `aggregates`.
+pub(super) fn contains_aggregate(expr: &ast::Expr, aggregates: &[Aggregate]) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= aggregates.iter().any(|a| a.original_expr == *e);
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    found
+}
+
 /// The register that an aggregate loop tests to decide whether it reads the
 /// bare columns, the columns used outside aggregate functions, from the
 /// current row. As in SQLite's updateAccumulator() (select.c), a query with a
@@ -487,6 +503,9 @@ pub(super) fn emit_aggregate_step(
     for i in 0..aggregate.args.len() {
         let src_reg = if aggregate.distinct_uses_order_key() {
             start
+        } else if aggregate.direct_arguments().is_some() {
+            // The WITHIN GROUP keys are the sorted arguments, and the row already computed them.
+            start + i
         } else {
             source.translate(program, tables, resolver, i)?
         };
@@ -598,10 +617,24 @@ pub(super) fn emit_aggregate_final(
         }
         _ => None,
     };
+    // PostgreSQL computes the direct arguments once per group, after the last row, also for a
+    // group with no rows. Example: `percentile_cont(1.5) WITHIN GROUP (ORDER BY x)` fails with
+    // 22003 in `SELECT ... FROM t WHERE false` too.
+    let direct_args = aggregate.direct_arguments().unwrap_or_default();
+    let direct_args_reg = if direct_args.is_empty() {
+        None
+    } else {
+        let first = program.alloc_registers(direct_args.len());
+        for (i, arg) in direct_args.iter().enumerate() {
+            translate_expr(program, Some(tables), arg, first + i, resolver)?;
+        }
+        Some(NonZeroUsize::new(first).expect("the first register of a program is 1"))
+    };
     program.emit_insn(Insn::AggFinal {
         register: target_register,
         func: AccumulatorFunc::Agg(aggregate.func.clone()),
         collation,
+        direct_args_reg,
     });
     Ok(())
 }
@@ -698,7 +731,7 @@ pub(super) fn translate_aggregation_step(
         AggFunc::Dialect(aggregate) => {
             crate::turso_assert_eq!(
                 num_args,
-                aggregate.site.arguments.len(),
+                aggregate.row_arguments(),
                 "the call site of an aggregate has the type of each argument"
             );
             let expr_reg = contiguous_arguments(
@@ -789,22 +822,6 @@ pub(super) fn translate_aggregation_step(
         }
         AggFunc::Sum => step(distinct_single_arg(program, "sum")?),
         AggFunc::Total => step(distinct_single_arg(program, "total")?),
-        AggFunc::ArrayAgg => {
-            resolver.require_custom_types("Array features")?;
-            let elements_are_arrays = type_of(
-                agg_arg_source.arg_at(0),
-                &TypeEnv::new(Some(referenced_tables), resolver),
-            )
-            .is_array();
-            let col = distinct_single_arg(program, "array_agg")?;
-            let flag = ast::Expr::Literal(ast::Literal::Numeric(
-                u8::from(elements_are_arrays).to_string(),
-            ));
-            AggStepData {
-                delimiter: translate_const_arg(program, referenced_tables, resolver, &flag)?,
-                ..step(col)
-            }
-        }
         AggFunc::Mode => {
             // Planner rewrites `mode() WITHIN GROUP (ORDER BY x)` to a single arg `[x]`.
             if num_args != 1 {

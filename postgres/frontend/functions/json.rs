@@ -12,17 +12,12 @@
 //!   the SQL/JSON predicate `IS JSON` calls them.
 //! - `JsonEncodeDateTime` for `time` and `timetz`, and its argument `tzp`:
 //!   only the jsonpath executor uses them.
-//!
-//! Not done:
-//! - `row_to_json`, `row_to_json_pretty`: they need the form of a composite
-//!   value, which `rowtypes.rs` does not have yet. A value of a composite
-//!   type in the other functions here is refused for the same reason.
 
 pub(super) mod jsonapi;
 
 use std::collections::HashSet;
 
-use turso_core::{LimboError, Result, Value};
+use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
 
 use crate::functions::arrayfuncs::{getarg_arraytype, ArrayElement, ArrayType};
@@ -35,17 +30,18 @@ use crate::functions::datetime::{
 use crate::functions::datum;
 use crate::functions::error::{
     ereport, Report, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_DUPLICATE_JSON_OBJECT_KEY_VALUE,
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_NULL_VALUE_NOT_ALLOWED,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_NULL_VALUE_NOT_ALLOWED,
 };
 use crate::functions::jsonfuncs::{
     json_categorize_type, json_errsave_error, make_json_lex_context, pg_parse_json_or_ereport,
     JsonTypeCategory,
 };
-use crate::functions::lsyscache::{TEXTOID, UNKNOWNOID};
+use crate::functions::lsyscache::{lookup_rowtype_tupdesc, TEXTOID, UNKNOWNOID};
 use crate::functions::pqformat::pq_getmsgtext;
+use crate::functions::rowtypes::{getarg_heaptupleheader, HeapTupleHeader};
 use crate::functions::timestamp::{timestamp2tm, timestamp2tm_zone, timestamp_not_finite};
 use crate::functions::varlena::enlarge_string_info;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 use jsonapi::{json_lex, JsonTokenType, NullSemAction};
 
 pub(super) const PORTS: &[Port] = ports![
@@ -55,6 +51,8 @@ pub(super) const PORTS: &[Port] = ports![
     json_recv,
     array_to_json,
     array_to_json_pretty,
+    row_to_json,
+    row_to_json_pretty,
     to_json,
     json_agg_transfn,
     json_agg_strict_transfn,
@@ -72,8 +70,6 @@ pub(super) const PORTS: &[Port] = ports![
     json_object_two_arg,
     json_typeof,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The pg_proc rows of the output functions of the text types.
 const F_TEXTOUT: Oid = 47;
@@ -126,6 +122,27 @@ fn array_to_json_pretty(call: &Call<'_>) -> Result<Value> {
     let use_line_feeds = call.bool(1);
     let mut result = String::new();
     array_to_json_internal(call, getarg_arraytype(call, 0), &mut result, use_line_feeds)?;
+    Ok(datum::text(result))
+}
+
+/// `row_to_json(record)`.
+fn row_to_json(call: &Call<'_>) -> Result<Value> {
+    let mut result = String::new();
+    composite_to_json(call, getarg_heaptupleheader(call, 0), &mut result, false)?;
+    Ok(datum::text(result))
+}
+
+/// `row_to_json(record, bool)`: [row_to_json], with each field on a line of
+/// its own when the second argument is true.
+fn row_to_json_pretty(call: &Call<'_>) -> Result<Value> {
+    let use_line_feeds = call.bool(1);
+    let mut result = String::new();
+    composite_to_json(
+        call,
+        getarg_heaptupleheader(call, 0),
+        &mut result,
+        use_line_feeds,
+    )?;
     Ok(datum::text(result))
 }
 
@@ -635,7 +652,9 @@ fn datum_to_json_internal(
         JsonTypeCategory::Array => {
             array_to_json_internal(call, ArrayType::from_bytes(val.blob()), result, false)
         }
-        JsonTypeCategory::Composite => Err(composite_not_supported()),
+        JsonTypeCategory::Composite => {
+            composite_to_json(call, HeapTupleHeader::from_bytes(val.blob()), result, false)
+        }
         JsonTypeCategory::Bool => {
             let text = if val.integer() != 0 { "true" } else { "false" };
             if key_scalar {
@@ -791,16 +810,50 @@ fn array_dim_to_json<'a>(
     append_string_info(result, "]")
 }
 
-/// The error of a value of a composite type.
-// FIXME(pg-composite): PostgreSQL writes each column of the row
-// (`composite_to_json`, and `composite_to_jsonb` for jsonb). The composite
-// form and the row types of the family of `rowtypes.c` replace this
-// refusal.
-pub(super) fn composite_not_supported() -> LimboError {
-    ereport(
-        ERRCODE_FEATURE_NOT_SUPPORTED,
-        "conversion of a composite value to JSON is not supported",
-    )
+/// `composite_to_json`: adds the JSON object of the composite value
+/// `composite` to `result`: a key for each column of its type. With
+/// `use_line_feeds`, each key is on a line of its own.
+fn composite_to_json(
+    call: &Call<'_>,
+    composite: HeapTupleHeader<'_>,
+    result: &mut String,
+    use_line_feeds: bool,
+) -> Result<()> {
+    let sep = if use_line_feeds { ",\n " } else { "," };
+
+    // Extract rowtype info and find a tupdesc.
+    let tupdesc = lookup_rowtype_tupdesc(call.session(), composite.type_id(), composite.typmod())?;
+    let values = composite.fields();
+
+    append_string_info(result, "{")?;
+
+    let mut needsep = false;
+    for (i, att) in tupdesc.iter().enumerate() {
+        if att.attisdropped {
+            continue;
+        }
+
+        if needsep {
+            append_string_info(result, sep)?;
+        }
+        needsep = true;
+
+        escape_json(result, &att.attname)?;
+        append_string_info(result, ":")?;
+
+        // heap_getattr: an attribute after the last field is NULL.
+        let val = values.get(i).copied().unwrap_or(ArrayElement::Null);
+
+        let (tcategory, outfuncoid) = if val.is_null() {
+            (JsonTypeCategory::Null, INVALID_OID)
+        } else {
+            json_categorize_type(call.session(), att.atttypid, false)?
+        };
+
+        datum_to_json_internal(call, val, result, tcategory, outfuncoid, false)?;
+    }
+
+    append_string_info(result, "}")
 }
 
 /// One argument of a call with a `VARIADIC "any"` parameter.
@@ -1033,14 +1086,17 @@ mod test_values;
 pub(super) mod tests {
     use std::cell::RefCell;
 
-    use turso_core::DialectError;
+    use turso_core::{DialectError, LimboError};
     use turso_pg_catalog::PgType;
 
     use super::test_values::{ARRAYS, DATETIMES, OBJECTS, OBJECTS_OF_TWO_ARRAYS, VARIADIC};
     use super::*;
+    use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::arrayfuncs::tests::{array, ints};
     use crate::functions::jsonfuncs::tests::assert_value;
     use crate::functions::numeric::numeric_in_internal;
+    use crate::functions::rowtypes::heap_form_tuple;
+    use crate::functions::rowtypes::tests::{shdescription, PG_SHDESCRIPTION};
     use crate::functions::tests::{call, error_of, i, row_of, run};
     use crate::functions::{oid_function_call, FixedSession, Internal, Site};
 
@@ -1064,6 +1120,8 @@ pub(super) mod tests {
     pub(in crate::functions) const NUMERIC: Oid = 1700;
     pub(in crate::functions) const RECORD: Oid = 2249;
     pub(in crate::functions) const JSONB: Oid = 3802;
+    /// The array type of the row type of pg_shdescription.
+    pub(in crate::functions) const PG_SHDESCRIPTION_ARRAY: Oid = 10061;
 
     pub(in crate::functions) fn t(value: &str) -> Value {
         datum::text(value)
@@ -1258,17 +1316,57 @@ pub(super) mod tests {
         }
     }
 
-    /// PostgreSQL writes a value of a composite type, and uses the cast to
-    /// `json` of a type that a user created.
+    /// `select row_to_json(d), row_to_json(d, true), to_json(d),
+    /// to_json(array[d]) from (select (1::oid, 2::oid, 'a "b"
+    /// c')::pg_shdescription as d)`, and the same with `(1::oid, null,
+    /// null)`.
+    #[test]
+    fn row_to_json_and_to_json_write_a_composite_value() {
+        let row = shdescription(Some(1), Some(2), Some("a \"b\" c"));
+        let object = "{\"objoid\":\"1\",\"classoid\":\"2\",\"description\":\"a \\\"b\\\" c\"}";
+        assert_eq!(
+            text_of("row_to_json", &[(PG_SHDESCRIPTION, row.clone())]),
+            object
+        );
+        assert_eq!(
+            text_of(
+                "row_to_json_pretty",
+                &[(PG_SHDESCRIPTION, row.clone()), (BOOL, datum::bool(false))]
+            ),
+            object
+        );
+        assert_eq!(
+            text_of(
+                "row_to_json_pretty",
+                &[(PG_SHDESCRIPTION, row.clone()), (BOOL, datum::bool(true))]
+            ),
+            "{\"objoid\":\"1\",\n \"classoid\":\"2\",\n \"description\":\"a \\\"b\\\" c\"}"
+        );
+        assert_eq!(
+            text_of("to_json", &[(PG_SHDESCRIPTION, row.clone())]),
+            object
+        );
+        let rows = construct_md_array(&[row], &[1], &[1], PG_SHDESCRIPTION).unwrap();
+        assert_eq!(
+            text_of("to_json", &[(PG_SHDESCRIPTION_ARRAY, rows)]),
+            format!("[{object}]")
+        );
+        let nulls = shdescription(Some(1), None, None);
+        assert_eq!(
+            text_of("row_to_json", &[(PG_SHDESCRIPTION, nulls)]),
+            "{\"objoid\":\"1\",\"classoid\":null,\"description\":null}"
+        );
+    }
+
+    /// PostgreSQL writes a value of the type `record`, and uses the cast
+    /// to `json` of a type that a user created.
     #[test]
     fn to_json_refuses_the_types_whose_form_is_not_here() {
-        let error = error_typed("to_json", &[(RECORD, i(0))]);
+        let record = heap_form_tuple(RECORD, -1, [i(0)].iter());
+        let error = error_typed("to_json", &[(RECORD, record)]);
         assert_eq!(
             (error.code, error.message.as_str()),
-            (
-                "0A000",
-                "conversion of a composite value to JSON is not supported"
-            )
+            ("0A000", "a value of the type record is not supported")
         );
         // A type that is not built-in.
         assert_eq!(error_typed("to_json", &[(16384, i(0))]).code, "0A000");

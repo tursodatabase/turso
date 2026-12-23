@@ -1,8 +1,8 @@
 //! Binds the names in the expressions that a statement stores in the schema:
-//! a default, a CHECK constraint, a policy or the query of a view. A name
-//! that is looked up by the search path gets the namespace that it resolves
-//! to when the object is made, so the stored expression keeps its sequence
-//! or function after the search path changes.
+//! a default or a CHECK constraint. A name that is looked up by the search
+//! path gets the namespace that it resolves to when the object is made, so the
+//! stored expression keeps its sequence or function after the search path
+//! changes.
 
 use crate::ast;
 use crate::translate::emitter::Resolver;
@@ -10,11 +10,12 @@ use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::translate::sequence::bind_sequence_call;
 use crate::util::rewrite_select_expressions;
 use crate::Result;
+use std::borrow::Cow;
 
 /// What a statement that makes an object stores for the names in the
 /// expressions of the object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StoredNames {
+pub enum StoredNames {
     /// The names as the statement wrote them, so the text of the statement
     /// says what is stored.
     AsWritten,
@@ -23,16 +24,15 @@ pub(super) enum StoredNames {
     Bound,
 }
 
-/// Qualifies each sequence, and each SQL function of the dialect,
-/// named without a schema in the expressions that `stmt` stores in the
-/// schema with the schema it resolves to now, so the expressions keep that
-/// sequence or function after the search path changes. A dialect that does
-/// not bind names when an object is made keeps them as written.
+/// Qualifies each sequence named without a schema in the expressions that
+/// `stmt` stores in the schema with the schema it resolves to now, so the
+/// expressions keep that sequence after the search path changes. A dialect
+/// that does not bind names when an object is made keeps them as written.
 pub(super) fn bind_names_in_stored_expressions(
     stmt: &mut ast::Stmt,
     resolver: &Resolver,
 ) -> Result<StoredNames> {
-    if !resolver.catalog.dialect.binds_names_at_create() {
+    if !resolver.facts().schema.binds_names_at_create {
         return Ok(StoredNames::AsWritten);
     }
     let bound = match stmt {
@@ -54,42 +54,28 @@ pub(super) fn bind_names_in_stored_expressions(
             | ast::AlterTableBody::EnableRowSecurity
             | ast::AlterTableBody::DisableRowSecurity => Ok(false),
         },
-        ast::Stmt::CreateView { select, .. } | ast::Stmt::CreateMaterializedView { select, .. } => {
-            bind_names_in_select(select, resolver)
-        }
-        ast::Stmt::CreatePolicy(policy) => {
-            let mut bound = false;
-            for expr in [&mut policy.using_expr, &mut policy.check_expr]
-                .into_iter()
-                .flatten()
-            {
-                bound |= bind_names(expr, resolver)?;
-            }
-            Ok(bound)
-        }
-        ast::Stmt::Analyze { .. }
+        ast::Stmt::CreateView { .. }
+        | ast::Stmt::CreateMaterializedView { .. }
+        | ast::Stmt::Analyze { .. }
         | ast::Stmt::Attach { .. }
         | ast::Stmt::Begin { .. }
         | ast::Stmt::Commit { .. }
         | ast::Stmt::CreateIndex { .. }
+        | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::CreateTrigger { .. }
         | ast::Stmt::CreateVirtualTable(_)
-        | ast::Stmt::CreateType { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::DropRole { .. }
         | ast::Stmt::CreateFunction { .. }
+        | ast::Stmt::DialectCatalog { .. }
         | ast::Stmt::DropFunction { .. }
         | ast::Stmt::Grant(_)
-        | ast::Stmt::CreateDomain { .. }
         | ast::Stmt::Delete { .. }
         | ast::Stmt::Detach { .. }
         | ast::Stmt::DropIndex { .. }
         | ast::Stmt::DropTable { .. }
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropView { .. }
-        | ast::Stmt::AlterType { .. }
-        | ast::Stmt::DropType { .. }
-        | ast::Stmt::DropDomain { .. }
         | ast::Stmt::Insert { .. }
         | ast::Stmt::Pragma { .. }
         | ast::Stmt::Reindex { .. }
@@ -112,6 +98,25 @@ pub(super) fn bind_names_in_stored_expressions(
     } else {
         StoredNames::AsWritten
     })
+}
+
+/// Returns the text of a CREATE TABLE, ALTER TABLE, CREATE INDEX or CREATE POLICY with
+/// each unqualified user function or type call qualified by the schema that the typer
+/// chose. Call it after the stored expressions are bound. Example: with search_path `app`,
+/// `CHECK (f(a))` is stored as `CHECK (app.f(a))`.
+pub(super) fn statement_with_call_schemas<'a>(
+    statement: &'a str,
+    resolver: &Resolver,
+) -> Result<Cow<'a, str>> {
+    let written_calls = resolver.typing.written_calls();
+    if written_calls.is_empty() {
+        return Ok(Cow::Borrowed(statement));
+    }
+    resolver
+        .catalog
+        .dialect
+        .qualify_calls_in_ddl(statement, &written_calls, resolver.catalog.typer())
+        .map(Cow::Owned)
 }
 
 fn bind_names_in_table_body(body: &mut ast::CreateTableBody, resolver: &Resolver) -> Result<bool> {
@@ -166,14 +171,7 @@ fn bind_names_in_column_constraints(
 fn bind_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
     let mut bound = false;
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
-        bound |= bind_sequence_call(expr, resolver);
-        bound |= bind_function_name(expr, resolver)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            bound |= bind_names_in_select(select, resolver)?;
-        }
+        bound |= bind_name(expr, resolver)?;
         Ok(WalkControl::Continue)
     })?;
     Ok(bound)
@@ -182,34 +180,21 @@ fn bind_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
 fn bind_names_in_select(select: &mut ast::Select, resolver: &Resolver) -> Result<bool> {
     let mut bound = false;
     rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
-        bound |= bind_sequence_call(expr, resolver);
-        bound |= bind_function_name(expr, resolver)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            bound |= bind_names_in_select(select, resolver)?;
-        }
+        bound |= bind_name(expr, resolver)?;
         Ok(())
     })?;
     Ok(bound)
 }
 
-/// Gives the call `expr` of an SQL function the name that finds the function
-/// with any search path. Returns whether the name changed.
-fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
-    let ast::Expr::FunctionCall { name, args, .. } = expr else {
-        return Ok(false);
-    };
-    let Some(function) = resolver
-        .catalog
-        .resolve_sql_function(name.as_str(), args.len())?
-    else {
-        return Ok(false);
-    };
-    if function.qualified_name == name.as_str() {
-        return Ok(false);
+/// Binds the sequence name of call `expr` and the names in subquery `expr`.
+/// Returns whether a name changed.
+fn bind_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
+    let mut bound = bind_sequence_call(expr, resolver);
+    if let ast::Expr::Subquery(select)
+    | ast::Expr::Exists(select)
+    | ast::Expr::InSelect { rhs: select, .. } = expr
+    {
+        bound |= bind_names_in_select(select, resolver)?;
     }
-    *name = ast::Name::exact(function.qualified_name);
-    Ok(true)
+    Ok(bound)
 }

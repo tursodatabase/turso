@@ -660,11 +660,8 @@ expect {
     0
 }
 
-# A join of two tables with the same name in two schemas fails with an
-# internal error in tursopg when the joined table (auth.k) has an index.
-# The differential fuzzer's KnownGap TursopgConfusesSameNameTablesInJoin
-# avoids this.
-@compat-gap "syntax:join"
+# A join of two tables with the same name in two schemas, where the joined
+# table (auth.k) has an index.
 test join-of-two-tables-with-the-same-name-in-two-schemas {
     CREATE SCHEMA auth;
     CREATE SCHEMA billing;
@@ -675,8 +672,4 @@ test join-of-two-tables-with-the-same-name-in-two-schemas {
 }
 expect {
     1
-}
-@sqlstate XX000
-expect @tursopg error {
-    index column 1 is not a column of table k
 }

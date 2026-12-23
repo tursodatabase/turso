@@ -192,18 +192,50 @@ impl ParseState<'_> {
                         loccontext.collation2,
                     );
                 }
-                Typed::Row { args, .. } => {
+                Typed::Row { args, .. } | Typed::WholeRow { fields: args, .. } => {
                     // A row has no collation, and its fields do not affect the node around it.
                     for arg in args {
                         self.assign_expr_collations(arg)?;
                     }
                     return Ok(());
                 }
+                Typed::RowCompare {
+                    left,
+                    right,
+                    input_collations,
+                    ..
+                } => {
+                    // Each pair gets the common collation of its two fields, or none when two
+                    // implicit collations conflict. The boolean result has no collation.
+                    input_collations.clear();
+                    for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+                        let mut pair = CollationState::new();
+                        self.merge_expr_collation(left, &mut pair)?;
+                        self.merge_expr_collation(right, &mut pair)?;
+                        input_collations.push(CollationId(pair.common_collation(self, true)?));
+                    }
+                    return Ok(());
+                }
                 Typed::InlinableCall { call, body } => {
                     // The call sets the collation. The body replaces the call at plan time,
-                    // so it needs its own collations too.
-                    self.assign_expr_collations(body)?;
-                    return self.assign_collations_walker(call, context);
+                    // so it needs its own collations too. PostgreSQL assigns them when it
+                    // parses the body to inline it, with the call's input collation on `$n`.
+                    self.assign_collations_walker(call, context)?;
+                    let input_collation = match as_typed(call) {
+                        Some(
+                            Typed::Func {
+                                input_collation, ..
+                            }
+                            | Typed::Op {
+                                input_collation, ..
+                            },
+                        ) => input_collation.0,
+                        _ => unreachable!(
+                            "the call of an inlinable call is a function or an operator"
+                        ),
+                    };
+                    self.set_parameter_collations(body, input_collation)?;
+                    return self.assign_expr_collations(body);
                 }
                 _ => {}
             }
@@ -360,6 +392,28 @@ impl ParseState<'_> {
         set_collations(node, result_collation, loccontext.collation_or_none());
 
         context.merge(self, collation, strength, loccontext.collation2)
+    }
+
+    /// Gives each `$n` of an SQL function's `body` its collation, as `sql_fn_make_param` does:
+    /// the collation of its type, or `input_collation`, the call's, when both are valid.
+    /// Example: in `f(name COLLATE "C")`, a text `$1` of the body has the collation "C".
+    fn set_parameter_collations(&self, body: &mut Expr, input_collation: Oid) -> Result<()> {
+        if let Expr::Typed(node) = body {
+            if let Typed::Param { ty, collation, .. } = &mut **node {
+                let type_collation = self.get_typcollation(ty.id.0);
+                *collation = CollationId(
+                    if oid_is_valid(input_collation) && oid_is_valid(type_collation) {
+                        input_collation
+                    } else {
+                        type_collation
+                    },
+                );
+                return Ok(());
+            }
+        }
+        nodes::for_each_child_mut(body, &mut |child| {
+            self.set_parameter_collations(child, input_collation)
+        })
     }
 
     /// Port of `assign_aggregate_collations`.
@@ -524,9 +578,13 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
         | Typed::CaseTest { .. }
         | Typed::CoerceToDomainValue { .. }
         | Typed::Row { .. }
+        | Typed::WholeRow { .. }
         | Typed::BooleanTest { .. }
         | Typed::RowNullTest { .. }
         | Typed::SqlValueFunction { .. }
         | Typed::InlinableCall { .. } => {}
+        Typed::RowCompare { .. } => {
+            unreachable!("assign_collations_walker gives a row comparison its collations")
+        }
     }
 }

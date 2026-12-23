@@ -39,6 +39,15 @@ setup schema {
     CREATE TABLE tree (id INTEGER PRIMARY KEY, k TEXT UNIQUE, parent_k TEXT REFERENCES tree (k));
 }
 
+# A composite key whose second child column has an affinity that cannot take
+# part in an index seek, with an index on the child key.
+setup mixed_affinity_key {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p_mixed (x INTEGER, y INTEGER, UNIQUE (x, y));
+    CREATE TABLE c_mixed (x INTEGER, y TEXT, FOREIGN KEY (x, y) REFERENCES p_mixed (x, y));
+    CREATE INDEX c_mixed_xy ON c_mixed (x, y);
+}
+
 @setup schema
 snapshot insert-child-of-rowid-parent {
     INSERT INTO c_rowid VALUES (1, 1);
@@ -92,6 +101,13 @@ snapshot insert-strict-child {
 @setup schema
 snapshot delete-strict-parent-with-indexed-child {
     DELETE FROM p_strict WHERE k = 'a';
+}
+
+# As in SQLite, the search of child rows seeks the index on its first column,
+# and compares the second column, which has TEXT affinity, in the loop.
+@setup mixed_affinity_key
+snapshot delete-composite-parent-with-mixed-affinity-child {
+    DELETE FROM p_mixed WHERE x = 1;
 }
 
 @setup schema

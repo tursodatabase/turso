@@ -1,0 +1,94 @@
+@database :memory:
+
+# Each query names the alias v of a subquery more than once, and that subquery
+# has a correlated subquery in it. Each place that names v runs a copy of the
+# subquery. The results are SQLite's.
+
+setup two_tables {
+    CREATE TABLE a(x INT);
+    CREATE TABLE b(x INT);
+    INSERT INTO a VALUES (22), (11);
+    INSERT INTO b VALUES (22), (11);
+}
+
+@setup two_tables
+test alias-in-where-and-order-by-of-subquery-with-exists {
+    SELECT (SELECT m.x FROM a m WHERE m.x = n.x AND EXISTS (SELECT 1 FROM b c WHERE c.x = m.x)) AS v
+    FROM a n WHERE v > 0 ORDER BY v;
+}
+expect {
+    11
+    22
+}
+
+@setup two_tables
+test alias-in-order-by-expression-of-subquery-with-exists {
+    SELECT (SELECT m.x FROM a m WHERE m.x = n.x AND EXISTS (SELECT 1 FROM b c WHERE c.x = m.x)) AS v
+    FROM a n ORDER BY v + v;
+}
+expect {
+    11
+    22
+}
+
+@setup two_tables
+test alias-named-three-times-of-subquery-with-exists {
+    SELECT (SELECT sum(m.x) FROM a m WHERE m.x = n.x AND EXISTS (SELECT 1 FROM b c WHERE c.x = m.x)) AS v
+    FROM a n WHERE v > 0 AND v < 100 AND v <> 5 ORDER BY v;
+}
+expect {
+    11
+    22
+}
+
+@setup two_tables
+test alias-in-group-by-of-subquery-with-exists {
+    SELECT (SELECT m.x FROM a m WHERE m.x = n.x AND EXISTS (SELECT 1 FROM b c WHERE c.x = m.x)) AS v, count(*)
+    FROM a n WHERE v > 0 GROUP BY v HAVING v > 1 ORDER BY v;
+}
+expect {
+    11|1
+    22|1
+}
+
+@setup two_tables
+test alias-named-twice-of-subquery-with-in {
+    SELECT (SELECT m.x FROM a m WHERE m.x = n.x AND m.x IN (SELECT c.x FROM b c WHERE c.x = m.x)) AS v
+    FROM a n WHERE v > 0 ORDER BY v;
+}
+expect {
+    11
+    22
+}
+
+@setup two_tables
+test alias-named-twice-of-subquery-with-scalar-subquery {
+    SELECT (SELECT m.x + (SELECT c.x FROM b c WHERE c.x = m.x) FROM a m WHERE m.x = n.x) AS v
+    FROM a n WHERE v > 0 ORDER BY v;
+}
+expect {
+    22
+    44
+}
+
+@setup two_tables
+test alias-named-twice-of-subquery-with-three-levels {
+    SELECT (SELECT m.x FROM a m WHERE m.x = n.x AND EXISTS (
+        SELECT 1 FROM b c WHERE c.x = m.x AND c.x = (
+            SELECT d.x FROM a d WHERE d.x = c.x AND EXISTS (SELECT 1 FROM b e WHERE e.x = d.x)))) AS v
+    FROM a n WHERE v > 0 ORDER BY v;
+}
+expect {
+    11
+    22
+}
+
+@setup two_tables
+test alias-named-twice-of-subquery-with-exists-in-from {
+    SELECT (SELECT q.x FROM (SELECT m.x FROM a m WHERE EXISTS (SELECT 1 FROM b c WHERE c.x = m.x) LIMIT 5) q WHERE q.x = n.x) AS v
+    FROM a n WHERE v > 0 ORDER BY v;
+}
+expect {
+    11
+    22
+}

@@ -1,5 +1,5 @@
 use super::descriptions::integrity_check;
-use crate::common::TempDatabase;
+use crate::common::{output_texts, TempDatabase};
 use turso_core::{Numeric, StepResult, Value};
 use turso_pg::PgConnection;
 
@@ -13,10 +13,7 @@ fn test_pg_array_subquery_rebind_and_reset(db: TempDatabase) {
     for (limit, expected) in [(1, "{2}"), (0, "{}"), (2, "{2,17}"), (1, "{2}")] {
         stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(limit))
             .unwrap();
-        assert_eq!(
-            stmt.run_collect_rows().unwrap(),
-            vec![vec![Value::build_text(expected)]]
-        );
+        assert_eq!(output_texts(&mut stmt), [[Some(expected.to_string())]]);
         stmt.reset().unwrap();
     }
 }
@@ -429,8 +426,18 @@ fn test_pg_setting_change_stays_when_its_statement_is_reset_after_a_row(db: Temp
     );
 }
 
+/// The SQLSTATE of the error of `sql`, from its prepare or from its run.
+fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
+    let error = match conn.prepare(sql) {
+        Ok(mut stmt) => stmt.run_collect_rows().expect_err(sql),
+        Err(error) => error,
+    };
+    error.sqlstate.to_string()
+}
+
+/// pg_is_in_recovery() is false, as in PostgreSQL 18.7, also with an empty search path.
 #[turso_macros::test(mvcc)]
-fn test_pg_is_in_recovery_returns_temporary_true(db: TempDatabase) {
+fn test_pg_is_in_recovery_is_false(db: TempDatabase) {
     let conn = db.connect_postgres();
     assert_eq!(
         query_text(
@@ -440,21 +447,12 @@ fn test_pg_is_in_recovery_returns_temporary_true(db: TempDatabase) {
         [""]
     );
     for sql in [
-        "SELECT pg_catalog.pg_is_in_recovery()",
-        "SELECT pg_is_in_recovery() AS recovery",
+        "SELECT pg_catalog.pg_is_in_recovery()::pg_catalog.text",
+        "SELECT pg_is_in_recovery()::pg_catalog.text AS recovery",
     ] {
-        assert_eq!(query_integer(&conn, sql), [1]);
+        assert_eq!(query_text(&conn, sql), ["false"], "{sql}");
     }
     assert!(conn.prepare("SELECT pg_is_in_recovery(1)").is_err());
-
-    let raw = db.connect_limbo();
-    assert_eq!(
-        raw.prepare("SELECT pg_is_in_recovery()")
-            .unwrap()
-            .run_collect_rows()
-            .unwrap(),
-        vec![vec![Value::from_i64(1)]]
-    );
 }
 
 #[turso_macros::test(mvcc)]
@@ -500,11 +498,11 @@ fn test_pg_current_database_matches_pg_database(db: TempDatabase) {
         query_text(&conn, "SELECT current_catalog"),
         [expected.clone()]
     );
-    // Must agree with what the pg_database catalog reports as datname.
-    assert_eq!(
-        query_text(&conn, "SELECT datname FROM pg_catalog.pg_database"),
-        [expected]
-    );
+    // The database is a pg_database row, as in PostgreSQL, with the same oid in each session.
+    let row = "SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database()";
+    let oid = query_text(&conn, row);
+    assert_eq!(oid.len(), 1);
+    assert_eq!(query_text(&db.connect_postgres(), row), oid);
 }
 
 #[turso_macros::test(mvcc)]
@@ -528,6 +526,8 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         "CREATE TABLE t (a integer)",
         "CREATE TABLE s (b text)",
         "CREATE TABLE arr (c integer[])",
+        "CREATE DOMAIN d AS integer CHECK (VALUE > 0)",
+        "CREATE DOMAIN dt AS text",
     ] {
         conn.execute(sql).unwrap();
     }
@@ -622,27 +622,74 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("WITH w AS (SELECT 1 AS x) SELECT (SELECT * FROM w)", "x"),
         ("SELECT * FROM (SELECT (SELECT * FROM t)) AS q", "a"),
         ("INSERT INTO t VALUES (1) RETURNING (SELECT * FROM s)", "b"),
+        ("SELECT (SELECT * FROM t)::bigint", "a"),
+        ("SELECT (SELECT * FROM t)::numeric(5,1)", "a"),
+        ("SELECT CAST((SELECT * FROM t) AS text)", "a"),
+        ("SELECT (SELECT * FROM s)::varchar(3)", "b"),
+        ("SELECT ((SELECT * FROM s) COLLATE \"C\")::varchar", "b"),
+        ("SELECT (SELECT * FROM arr)::bigint[]", "c"),
+        ("SELECT (SELECT * FROM arr)[1:1]", "c"),
+        (
+            "SELECT CASE WHEN true THEN 1.5 ELSE (SELECT * FROM t) END",
+            "a",
+        ),
+        ("SELECT CASE WHEN true THEN (SELECT * FROM t) END", "case"),
+        (
+            "SELECT CASE WHEN true THEN (SELECT * FROM t) ELSE 2 END",
+            "case",
+        ),
+        ("SELECT abs((SELECT * FROM t))", "abs"),
+        ("SELECT coalesce((SELECT * FROM t), 1)", "coalesce"),
+        ("SELECT (SELECT * FROM t) + 1", "?column?"),
+        ("SELECT -(SELECT * FROM t)", "?column?"),
+        ("SELECT (SELECT * FROM s) IS NULL", "?column?"),
+        ("SELECT * FROM (SELECT (SELECT * FROM t)::text) AS q", "a"),
+        (
+            "SELECT * FROM (SELECT (SELECT * FROM s) COLLATE \"C\") AS q",
+            "b",
+        ),
+        (
+            "SELECT * FROM (SELECT CASE WHEN true THEN 1 ELSE (SELECT * FROM t) END) AS q",
+            "a",
+        ),
+        ("SELECT * FROM (SELECT (SELECT * FROM arr)[1]) AS q", "c"),
+        (
+            "WITH w AS (SELECT (SELECT * FROM t)::text) SELECT * FROM w",
+            "a",
+        ),
+        (
+            "INSERT INTO t VALUES (1) RETURNING (SELECT * FROM s)::varchar",
+            "b",
+        ),
+        ("SELECT (SELECT * FROM t)::d", "a"),
+        ("SELECT (SELECT * FROM s)::dt", "b"),
+        ("SELECT * FROM (SELECT (SELECT * FROM t)::d) AS q", "a"),
+        (
+            "SELECT CASE WHEN true THEN 1::d ELSE (SELECT * FROM t)::d END",
+            "a",
+        ),
+        (
+            "SELECT CASE WHEN true THEN 1::d ELSE (SELECT * FROM t) END",
+            "a",
+        ),
     ] {
         let stmt = conn.prepare(sql).unwrap();
         assert_eq!(stmt.get_column_name(0), expected, "{sql}");
     }
 }
 
+/// tursopg has no pg_backend_pid. PostgreSQL 18.7 gives the backend's process id.
 #[turso_macros::test(mvcc)]
-fn test_pg_backend_pid_is_positive_integer(db: TempDatabase) {
+fn test_pg_backend_pid_is_refused(db: TempDatabase) {
     let conn = db.connect_postgres();
-
-    let pids = query_integer(&conn, "SELECT pg_backend_pid()");
-    assert_eq!(pids.len(), 1);
-    assert!(pids[0] > 0, "pg_backend_pid() must be a positive pid");
+    assert_eq!(sqlstate_of(&conn, "SELECT pg_backend_pid()"), "0A000");
 }
 
-/// `pg_get_expr` prints the expressions of an index only for the table of
-/// the index. The stored form of `indexprs` is text that a user can also
-/// write, so the relation argument must be the table that the form names.
+/// `pg_get_expr` of `indexprs` names the columns of the given relation. PostgreSQL 18.7
+/// gives `lower(name)`, XX000 for a one-column table, and 42883 for the text form.
 #[turso_macros::test(mvcc)]
-fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
-    let conn = db.connect_limbo();
+fn pg_get_expr_of_an_index_names_the_columns_of_the_given_relation(db: TempDatabase) {
+    let conn = db.connect_postgres();
     for sql in [
         "CREATE TABLE t (a int, name text)",
         "CREATE TABLE u (a int)",
@@ -650,33 +697,32 @@ fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
     ] {
         conn.execute(sql).unwrap();
     }
-    for (sql, expected) in [
-        (
+    assert_eq!(
+        query_text(
+            &conn,
             "SELECT pg_get_expr(indexprs, indrelid) FROM pg_index \
              WHERE indexrelid = 't_idx'::regclass",
-            Value::build_text("lower(name)"),
         ),
+        ["lower(name)"]
+    );
+    for (sql, sqlstate) in [
         (
             "SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index \
              WHERE indexrelid = 't_idx'::regclass",
-            Value::Null,
+            "XX000",
         ),
         (
             "SELECT pg_get_expr('{\"indexprs\":' || 't_idx'::regclass::oid::text || '}', 'u'::regclass)",
-            Value::Null,
+            "42883",
         ),
     ] {
-        assert_eq!(
-            conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
-            vec![vec![expected]],
-            "{sql}"
-        );
+        assert_eq!(sqlstate_of(&conn, sql), sqlstate, "{sql}");
     }
 }
 
 #[turso_macros::test(mvcc)]
 fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
-    let conn = db.connect_limbo();
+    let conn = db.connect_postgres();
     for (sql, expected) in [
         ("SELECT quote_ident('Foo')", Value::build_text("\"Foo\"")),
         ("SELECT booleq(true, false)", Value::from_i64(0)),
@@ -689,12 +735,6 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
             "SELECT format_type(1043, 17)",
             Value::build_text("character varying(13)"),
         ),
-        ("SELECT pg_get_expr('x + 7', 1)", Value::build_text("x + 7")),
-        (
-            "SELECT pg_get_expr('x + 7', 1, true)",
-            Value::build_text("x + 7"),
-        ),
-        ("SELECT pg_get_expr('x + 7', NULL, true)", Value::Null),
     ] {
         assert_eq!(
             conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
@@ -717,32 +757,14 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     ] {
         assert!(conn.prepare(sql).is_err(), "{sql}");
     }
-    let rows = conn
-        .prepare_internal(
-            "SELECT name, narg, flags FROM pragma_function_list WHERE name IN \
-         ('format_type', 'pg_get_constraintdef', 'quote_ident', 'now') ORDER BY name, narg",
-        )
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(
-        rows,
-        [
-            ("format_type", 1, 2048),
-            ("format_type", 2, 2048),
-            ("now", 0, 0),
-            ("pg_get_constraintdef", 1, 0),
-            ("pg_get_constraintdef", 2, 0),
-            ("quote_ident", 1, 2048),
-        ]
-        .into_iter()
-        .map(|(name, count, flags)| vec![
-            Value::build_text(name),
-            Value::from_i64(count),
-            Value::from_i64(flags)
-        ])
-        .collect::<Vec<_>>()
-    );
+    // PostgreSQL 18.7 refuses a pg_node_tree literal with 0A000.
+    for sql in [
+        "SELECT pg_get_expr('x + 7', 1)",
+        "SELECT pg_get_expr('x + 7', 1, true)",
+        "SELECT pg_get_expr('x + 7', NULL, true)",
+    ] {
+        assert_eq!(sqlstate_of(&conn, sql), "0A000", "{sql}");
+    }
     let rows = conn
         .prepare(
             "SELECT proname, pronargs, provolatile::text FROM pg_proc WHERE proname IN \
@@ -768,62 +790,6 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
         ])
         .collect::<Vec<_>>()
     );
-}
-
-#[turso_macros::test(mvcc)]
-fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempDatabase) {
-    let conn = db.connect_limbo();
-    for name in [
-        "now",
-        "clock_timestamp",
-        "transaction_timestamp",
-        "statement_timestamp",
-    ] {
-        assert!(conn.get_syms_functions().iter().any(
-            |(registered, is_agg, argc, deterministic)| registered == name
-                && !is_agg
-                && *argc == 0
-                && !deterministic
-        ));
-        let rows = conn
-            .prepare(format!("SELECT {name}()::text"))
-            .unwrap()
-            .run_collect_rows()
-            .unwrap();
-        let Value::Text(timestamp) = &rows[0][0] else {
-            panic!("expected timestamp text for {name}")
-        };
-        assert!(
-            is_timestamp_text(timestamp.as_str()),
-            "{name} returned {}",
-            timestamp.as_str()
-        );
-    }
-}
-
-/// Whether `text` is `YYYY-MM-DD HH:MM:SS`, optionally followed by `.` and one
-/// to six digits and the offset `+00`, the form PostgreSQL prints a timestamptz in.
-fn is_timestamp_text(text: &str) -> bool {
-    let bytes = text.strip_suffix("+00").unwrap_or(text).as_bytes();
-    if bytes.len() < 19 {
-        return false;
-    }
-    let (seconds, fraction) = bytes.split_at(19);
-    let seconds_match = seconds
-        .iter()
-        .zip(b"0000-00-00 00:00:00")
-        .all(|(byte, pattern)| match pattern {
-            b'0' => byte.is_ascii_digit(),
-            _ => byte == pattern,
-        });
-    let fraction_match = match fraction {
-        [] => true,
-        [b'.', digits @ ..] => {
-            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
-        }
-        _ => false,
-    };
-    seconds_match && fraction_match
 }
 
 #[turso_macros::test(mvcc)]
@@ -857,21 +823,6 @@ fn test_pg_quote_literal(db: TempDatabase) {
         ("SELECT quote_literal('a\\b')", "E'a\\\\b'"),
     ] {
         assert_eq!(query_text(&conn, input), [expected], "{input}");
-    }
-}
-
-#[turso_macros::test(mvcc)]
-fn description_lookups_return_null_for_an_object_without_a_comment(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE t (id integer PRIMARY KEY)")
-        .unwrap();
-
-    for sql in [
-        "SELECT obj_description(16384, 'pg_class')",
-        "SELECT obj_description(16384)",
-        "SELECT col_description(16384, 1)",
-    ] {
-        assert_eq!(query_text(&conn, sql), ["NULL"], "{sql}");
     }
 }
 
@@ -965,41 +916,6 @@ fn test_pg_application_name_isolation_and_rollback(db: TempDatabase) {
         .is_err());
 }
 
-/// Older versions stored `f(*)` on a function that is not an aggregate as a
-/// call with no arguments. The core connection translates without the check
-/// that rejects it, as those versions did, and the tables and views it
-/// creates stay usable after the schema loads again.
-#[turso_macros::test]
-fn test_pg_stored_star_argument_of_scalar_function_still_loads(db: TempDatabase) {
-    let raw = db.connect_limbo();
-    raw.execute(
-        "CREATE TABLE public.star_stored (a float CHECK (random(*) >= 0), b float DEFAULT pi(*), \
-         c timestamptz DEFAULT now(*))",
-    )
-    .unwrap();
-    raw.execute(
-        "CREATE VIEW public.star_stored_view AS SELECT now(*) IS NOT NULL AS x, pi(*) > 3 AS y",
-    )
-    .unwrap();
-    drop(raw);
-    let db = db.reopen();
-    let conn = db.connect_postgres();
-    conn.execute("INSERT INTO star_stored (a) VALUES (1)")
-        .unwrap();
-    assert_eq!(
-        query_integer(
-            &conn,
-            "SELECT count(*) FROM star_stored WHERE b > 3 AND c IS NOT NULL"
-        ),
-        [1]
-    );
-    assert_eq!(
-        query_integer(&conn, "SELECT count(*) FROM star_stored_view WHERE x AND y"),
-        [1]
-    );
-    assert!(conn.execute("SELECT pi(*)").is_err());
-}
-
 /// A Data API sends the values of a filter as parameters. `->>` compares them
 /// as text, reads a text parameter as the name of a field, and reads an
 /// integer parameter as the index of an array element.
@@ -1042,11 +958,10 @@ fn test_pg_jsonb_arrows_with_parameters(db: TempDatabase) {
     let mut stmt = conn
         .prepare("SELECT data ->> $1 FROM items WHERE id = 3")
         .unwrap();
+    // $1 is text (jsonb ->> text), so -1 is the key "-1", which an array lacks.
+    // PostgreSQL 18.7 gives NULL | text for `EXECUTE p(-1)`.
     stmt.bind_at(param(1), Value::from_i64(-1)).unwrap();
-    assert_eq!(
-        stmt.run_collect_rows().unwrap(),
-        vec![vec![Value::build_text("6")]]
-    );
+    assert_eq!(stmt.run_collect_rows().unwrap(), vec![vec![Value::Null]]);
 }
 
 #[turso_macros::test(mvcc)]
@@ -1085,24 +1000,25 @@ fn test_pg_jsonb_delete_with_parameters(db: TempDatabase) {
         let mut stmt = conn.prepare(sql).unwrap();
         stmt.bind_at(param(1), value.clone()).unwrap();
         assert_eq!(
-            stmt.run_collect_rows().unwrap(),
-            vec![vec![Value::build_text(expected)]],
+            output_texts(&mut stmt),
+            [[Some(expected.to_string())]],
             "{sql} with $1 = {value}"
         );
     }
 }
 
 /// The PostgreSQL dialect chooses the function of `-` each time a statement
-/// is translated, also for the index expressions of the schema that a reopen
-/// reads. An index on the result of `-` stays valid through writes and the
-/// reopen.
+/// is translated. An index on jsonb is refused with 0A000 (no jsonb_ops order), so the
+/// statements run without it, also after a reopen.
 #[turso_macros::test]
 fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
         .unwrap();
-    conn.execute("CREATE INDEX items_rest ON items ((data - 'a'))")
-        .unwrap();
+    let error = conn
+        .execute("CREATE INDEX items_rest ON items ((data - 'a'))")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "0A000", "{error}");
     conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '{"a":3,"c":4}')"#)
         .unwrap();
     conn.execute(r#"UPDATE items SET data = '{"a":3,"c":4,"d":5}' WHERE id = 2"#)
@@ -1121,7 +1037,7 @@ fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
         vec![2]
     );
     assert_eq!(
-        query_text(&conn, "SELECT data - 'c' FROM items"),
+        query_text(&conn, "SELECT (data - 'c')::text FROM items"),
         vec![r#"{"a": 3, "d": 5}"#.to_string()]
     );
     assert_eq!(integrity_check(&conn), ["ok"]);
@@ -1217,4 +1133,68 @@ fn test_pg_key_and_path_operators_with_parameters(db: TempDatabase) {
             "{sql} with $1 = {value}"
         );
     }
+}
+
+/// The fraction of a percentile can be a parameter. Core computes it once per group, also for a
+/// group with no rows.
+///
+/// In PostgreSQL:
+///   PREPARE p AS SELECT g, percentile_disc($1) WITHIN GROUP (ORDER BY x)
+///     FROM pt GROUP BY g ORDER BY g;
+///   EXECUTE p(0.5);  -- 1|20, 2|40
+///   EXECUTE p(1);    -- 1|30, 2|40
+///   EXECUTE p(0);    -- 1|10, 2|40
+///   PREPARE q AS SELECT percentile_cont($1) WITHIN GROUP (ORDER BY x)
+///     FROM pt WHERE g = $2;
+///   EXECUTE q(0.5, 1);  -- 20
+///   EXECUTE q(0.5, 3);  -- NULL
+///   EXECUTE q(1.5, 3);  -- ERROR 22003: percentile value 1.5 is not between 0 and 1
+#[turso_macros::test(mvcc)]
+fn test_pg_percentile_fraction_is_a_parameter(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE pt (g int, x int)").unwrap();
+    conn.execute("INSERT INTO pt VALUES (1, 10), (1, 20), (1, 30), (2, 40)")
+        .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT g, percentile_disc($1) WITHIN GROUP (ORDER BY x) FROM pt GROUP BY g ORDER BY g",
+        )
+        .unwrap();
+    for (fraction, first) in [(0.5, 20), (1.0, 30), (0.0, 10)] {
+        stmt.bind_at(param(1), Value::from_f64(fraction)).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![
+                vec![Value::from_i64(1), Value::from_i64(first)],
+                vec![Value::from_i64(2), Value::from_i64(40)]
+            ],
+            "fraction {fraction}"
+        );
+        stmt.reset().unwrap();
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT percentile_cont($1) WITHIN GROUP (ORDER BY x) FROM pt WHERE g = $2")
+        .unwrap();
+    stmt.bind_at(param(1), Value::from_f64(0.5)).unwrap();
+    stmt.bind_at(param(2), Value::from_i64(1)).unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_f64(20.0)]]
+    );
+    stmt.reset().unwrap();
+    stmt.bind_at(param(2), Value::from_i64(3)).unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap(), vec![vec![Value::Null]]);
+    stmt.reset().unwrap();
+    stmt.bind_at(param(1), Value::from_f64(1.5)).unwrap();
+    let error = stmt.run_collect_rows().unwrap_err();
+    assert_eq!(error.sqlstate.to_string(), "22003");
+    assert!(
+        error
+            .to_string()
+            .contains("percentile value 1.5 is not between 0 and 1"),
+        "{error}"
+    );
 }

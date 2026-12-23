@@ -32,13 +32,17 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::translator::{
-    is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
-    PG_PROC_OID,
-};
+use turso_pg_parser::translator::{is_catalog_table_name, PgCommentObject, PgCommentOnStmt};
 
+/// The oids of the catalog tables whose objects can have a comment, such as pg_class.
+const PG_CLASS_OID: i64 = <turso_pg_catalog::PgClass as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_NAMESPACE_OID: i64 =
+    <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_PROC_OID: i64 = <turso_pg_catalog::PgProc as turso_pg_catalog::CatalogTable>::OID as i64;
+
+use crate::attributes::AttrNumber;
 use crate::catalog_table::Catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::catalog_writer::CatalogWriter;
 use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
 use crate::namespace::acl::check_schema_usage;
@@ -175,7 +179,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             Ok(DescribedObject {
                 objoid: class.oid,
                 classoid: PG_CLASS_OID,
-                objsubid: position as i64 + 1,
+                objsubid: class.columns.number(position).stored(),
             })
         }
         PgCommentObject::Schema(name) => {
@@ -204,7 +208,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
         PgCommentObject::Function(target) => {
             crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
             let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
-                .ok_or_else(|| crate::sql_functions::undefined_function(conn, target))?;
+                .ok_or_else(|| crate::sql_functions::undefined_function(conn, &schema, target))?;
             crate::sql_functions::check_owner(conn, &schema, &function)?;
             Ok(DescribedObject {
                 objoid: function.oid,
@@ -355,9 +359,8 @@ pub(crate) enum Dropped {
     Relation,
     /// A function: its comment goes.
     Function,
-    /// The column with this number. Its comment goes, and the comments of
-    /// the columns after it move to the numbers those columns now have.
-    Column(i64),
+    /// The column with this number: its comment goes.
+    Column(AttrNumber),
 }
 
 /// Deletes the comments that go with what the running statement drops from
@@ -393,48 +396,18 @@ pub(crate) fn emit_delete_comments(
                 collation: CollationSeq::for_internal_values(),
             });
         }
-        let Dropped::Column(number) = dropped else {
-            writer.delete(program, row);
-            return;
-        };
-        let objsubid_reg = row.column(OBJSUBID_COLUMN);
-        let number_reg = program.alloc_register();
-        program.emit_int(number, number_reg);
-        program.emit_insn(Insn::Lt {
-            lhs: objsubid_reg,
-            rhs: number_reg,
-            target_pc: next,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        let later_column = program.allocate_label();
-        program.emit_insn(Insn::Gt {
-            lhs: objsubid_reg,
-            rhs: number_reg,
-            target_pc: later_column,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
+        if let Dropped::Column(number) = dropped {
+            let number_reg = program.alloc_register();
+            program.emit_int(number.stored(), number_reg);
+            program.emit_insn(Insn::Ne {
+                lhs: row.column(OBJSUBID_COLUMN),
+                rhs: number_reg,
+                target_pc: next,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: CollationSeq::for_internal_values(),
+            });
+        }
         writer.delete(program, row);
-        program.emit_insn(Insn::Goto { target_pc: next });
-
-        // A later column gets the number before its own. The new key can
-        // be equal to the key of a row that the loop has not reached. That
-        // row gets a new key too, or is deleted, before the statement ends,
-        // so the new key is added without a check for a duplicate.
-        program.preassign_label_to_next_insn(later_column);
-        writer.update(
-            program,
-            row,
-            &[OBJSUBID_COLUMN],
-            Duplicates::Allow,
-            |program| {
-                program.emit_insn(Insn::AddImm {
-                    register: objsubid_reg,
-                    value: -1,
-                });
-            },
-        );
     });
     Ok(())
 }
