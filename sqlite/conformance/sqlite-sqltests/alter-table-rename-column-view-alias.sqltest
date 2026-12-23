@@ -899,3 +899,34 @@ expect {
     7
     8
 }
+
+# The table of an INSERT, UPDATE or DELETE of a TEMP trigger is a TEMP table
+# when one has its name, as in SQLite. A rename of the column of the table of
+# main then keeps the references to the column of the TEMP table, as in SQLite
+# 3.52 and later. SQLite 3.51 and older rename the column names of SET and
+# INSERT, and the trigger then fails.
+@skip-if sqlite "SQLite before 3.52 renames the column names of SET and INSERT of a TEMP table; the CI runner binary is older"
+test rename-column-of-a-table-of-main-keeps-temp-trigger-statements-on-a-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a UNIQUE, b);
+    INSERT INTO temp.t VALUES (1, 0);
+    CREATE TEMP TABLE go(g);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON go BEGIN
+        UPDATE t SET b = 9 WHERE a = 1;
+        UPDATE t SET a = a + 100 WHERE new.g = 2;
+        INSERT INTO t(a, b) VALUES (new.g * 10, 0);
+        INSERT INTO t VALUES (10, 4) ON CONFLICT(a) DO UPDATE SET b = excluded.b + a WHERE a = 10;
+        DELETE FROM t WHERE a = 30;
+    END;
+    ALTER TABLE main.t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    INSERT INTO go VALUES (2);
+    INSERT INTO go VALUES (3);
+    SELECT * FROM temp.t ORDER BY a;
+}
+expect {
+    10|14
+    20|0
+    101|9
+    110|14
+}
