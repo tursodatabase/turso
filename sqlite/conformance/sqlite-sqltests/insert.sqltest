@@ -2350,3 +2350,50 @@ test insert-or-ignore-strict-generated-column-skips-null-primary-key {
 expect {
     0
 }
+
+# The INSERT puts each new entry at the place that the uniqueness check of the index found. The long
+# keys make a tree with several levels, and a key with a NULL has no uniqueness check.
+@cross-check-integrity
+test insert-select-into-unique-indexes-in-random-key-order {
+    CREATE TABLE s(a, b, c);
+    INSERT INTO s
+    SELECT nullif((value * 31) % 997, 5), nullif((value * 7919) % 10007, 7),
+        CASE WHEN value % 3 THEN ((value * 7919) % 10007) || replace(hex(zeroblob(value % 17 * 20)), '0', 'q') END
+    FROM generate_series(1, 1500);
+    CREATE TABLE t(a, b, c, UNIQUE(a, b), UNIQUE(c), UNIQUE(b, c));
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t SELECT * FROM s;
+    INSERT OR IGNORE INTO t SELECT a, b + 1, c || 'x' FROM s;
+    INSERT OR IGNORE INTO t SELECT * FROM s;
+    SELECT count(*), count(a), count(b), count(c) FROM t;
+    SELECT count(DISTINCT c), min(c), max(c) FROM t INDEXED BY sqlite_autoindex_t_2 WHERE length(c) < 8;
+    PRAGMA integrity_check;
+}
+expect {
+    3000|2998|3000|2000
+    118|1154|9852x
+    ok
+}
+
+# The BEFORE trigger deletes rows and inserts rows of the same table before the uniqueness checks of
+# each row, and the AFTER trigger changes keys after the row is written.
+@cross-check-integrity
+test insert-into-unique-indexes-with-triggers-that-write-the-table {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, b INTEGER UNIQUE, c TEXT UNIQUE);
+    CREATE TRIGGER t_bi BEFORE INSERT ON t WHEN new.b < 10007 BEGIN
+        DELETE FROM t WHERE b = new.b - 5;
+        INSERT OR IGNORE INTO t(b, c) VALUES (new.b + 20000, 'before' || new.b);
+    END;
+    CREATE TRIGGER t_ai AFTER INSERT ON t WHEN new.b % 3 = 0 AND new.b < 10007 BEGIN
+        UPDATE t SET c = c || 'u' WHERE b = new.b;
+        DELETE FROM t WHERE b = new.b + 20001;
+    END;
+    INSERT OR IGNORE INTO t(b, c)
+    SELECT (value * 7919) % 10007, 'c' || ((value * 31) % 3001) FROM generate_series(1, 600);
+    SELECT count(*), sum(b), sum(length(c)), max(id) FROM t;
+    PRAGMA integrity_check;
+}
+expect {
+    1200|18018094|8896|1200
+    ok
+}
