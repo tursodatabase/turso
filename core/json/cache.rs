@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell, UnsafeCell};
+use std::cell::RefCell;
 
 use crate::alloc::{TryClone, TryReserveError};
 use crate::sync::Arc;
@@ -189,8 +189,9 @@ fn copy_key(stored: &mut Value, key: ValueRef) -> std::result::Result<(), TryRes
 /// small.
 #[derive(Debug)]
 pub struct JsonCacheCell {
-    inner: UnsafeCell<Option<Box<JsonCache>>>,
-    accessed: Cell<bool>,
+    /// Borrowed while a caller converts or reads a document, so a second
+    /// access from inside that caller panics.
+    documents: RefCell<Option<Box<JsonCache>>>,
     paths: RefCell<Option<Box<PathCache>>>,
 }
 
@@ -236,16 +237,6 @@ impl<'a> std::ops::Deref for CachedJsonPath<'a> {
     }
 }
 
-struct JsonCacheAccessGuard<'a> {
-    accessed: &'a Cell<bool>,
-}
-
-impl Drop for JsonCacheAccessGuard<'_> {
-    fn drop(&mut self) {
-        self.accessed.set(false);
-    }
-}
-
 #[expect(
     clippy::new_without_default,
     reason = "callers should construct the cache explicitly"
@@ -253,8 +244,7 @@ impl Drop for JsonCacheAccessGuard<'_> {
 impl JsonCacheCell {
     pub fn new() -> Self {
         Self {
-            inner: UnsafeCell::new(None),
-            accessed: Cell::new(false),
+            documents: RefCell::new(None),
             paths: RefCell::new(None),
         }
     }
@@ -301,35 +291,19 @@ impl JsonCacheCell {
     /// argument through the cache fills it, so after the first call the cache
     /// holds documents until the statement resets.
     pub(super) fn has_documents(&self) -> bool {
-        let _guard = self.access_guard();
-        // SAFETY: the access guard makes a second access to the cache panic
-        // while this reference lives.
-        unsafe { (*self.inner.get()).as_ref() }.is_some_and(|cache| cache.used > 0)
-    }
-
-    fn access_guard(&self) -> JsonCacheAccessGuard<'_> {
-        assert!(!self.accessed.replace(true));
-        JsonCacheAccessGuard {
-            accessed: &self.accessed,
-        }
+        self.documents
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.used > 0)
     }
 
     #[cfg(test)]
     fn lookup(&self, key: impl AsValueRef) -> Option<Jsonb> {
-        let _guard = self.access_guard();
-
-        unsafe {
-            let cache_ptr = self.inner.get();
-            if (*cache_ptr).is_none() {
-                *cache_ptr = Some(Box::new(JsonCache::new()));
-            }
-
-            if let Some(cache) = &mut (*cache_ptr) {
-                cache.lookup(key).expect(crate::alloc::ALLOC_ERR_MSG)
-            } else {
-                None
-            }
-        }
+        self.documents
+            .borrow_mut()
+            .get_or_insert_with(|| Box::new(JsonCache::new()))
+            .lookup(key)
+            .expect(crate::alloc::ALLOC_ERR_MSG)
     }
 
     /// Calls `read` with the document for `key`: the document in the cache, or
@@ -345,11 +319,8 @@ impl JsonCacheCell {
         read: impl FnOnce(&Jsonb) -> crate::Result<R>,
     ) -> crate::Result<R> {
         let key = key.as_value_ref();
-        let _guard = self.access_guard();
-        // SAFETY: the access guard makes a second access to the cache panic
-        // while this reference lives, also from `convert` or `read`.
-        let cache =
-            unsafe { (*self.inner.get()).get_or_insert_with(|| Box::new(JsonCache::new())) };
+        let mut documents = self.documents.borrow_mut();
+        let cache = documents.get_or_insert_with(|| Box::new(JsonCache::new()));
         let id = match cache.find(key) {
             Some(id) => id,
             None => cache.insert_with(key, convert)?,
@@ -370,11 +341,8 @@ impl JsonCacheCell {
         value: impl FnOnce(ValueRef) -> crate::Result<Jsonb>,
     ) -> crate::Result<Jsonb> {
         let key = key.as_value_ref();
-        let _guard = self.access_guard();
-        // SAFETY: the access guard makes a second access to the cache panic
-        // while this reference lives, also from `value`.
-        let cache =
-            unsafe { (*self.inner.get()).get_or_insert_with(|| Box::new(JsonCache::new())) };
+        let mut documents = self.documents.borrow_mut();
+        let cache = documents.get_or_insert_with(|| Box::new(JsonCache::new()));
         if let Some(id) = cache.find(key) {
             return Ok(cache.entry(id).try_clone()?);
         }
@@ -384,16 +352,8 @@ impl JsonCacheCell {
     }
 
     pub fn clear(&mut self) {
-        let _guard = self.access_guard();
-        unsafe {
-            let cache_ptr = self.inner.get();
-            if (*cache_ptr).is_none() {
-                return;
-            }
-
-            if let Some(cache) = &mut (*cache_ptr) {
-                cache.clear()
-            }
+        if let Some(cache) = self.documents.get_mut() {
+            cache.clear();
         }
     }
 }
@@ -402,6 +362,7 @@ impl JsonCacheCell {
 mod tests {
     use super::*;
     use crate::json::{curry_convert_dbtype_into_jsonb, Conv};
+    use std::cell::Cell;
     use std::str::FromStr;
 
     // Helper function to create test Value and Jsonb from JSON string
@@ -690,14 +651,7 @@ mod tests {
     fn test_json_cache_cell_new() {
         let cache_cell = JsonCacheCell::new();
 
-        // Access flag should be false initially
-        assert!(!cache_cell.accessed.get());
-
-        // Inner cache should be None initially
-        unsafe {
-            let inner = &*cache_cell.inner.get();
-            assert!(inner.is_none());
-        }
+        assert!(cache_cell.documents.borrow().is_none());
     }
 
     #[test]
@@ -710,13 +664,7 @@ mod tests {
         assert!(result.is_none());
 
         // Cache should be initialized after first lookup
-        unsafe {
-            let inner = &*cache_cell.inner.get();
-            assert!(inner.is_some());
-        }
-
-        // Access flag should be reset to false
-        assert!(!cache_cell.accessed.get());
+        assert!(cache_cell.documents.borrow().is_some());
 
         // Insert the value using get_or_insert_with
         let insert_result = cache_cell.get_or_insert_with(&key, |k| {
@@ -727,9 +675,6 @@ mod tests {
 
         assert!(insert_result.is_ok());
         assert_eq!(insert_result.unwrap(), value);
-
-        // Access flag should be reset to false
-        assert!(!cache_cell.accessed.get());
 
         // Lookup should now return the value
         let lookup_result = cache_cell.lookup(&key);
@@ -792,7 +737,6 @@ mod tests {
             .unwrap();
         assert!(!converted.get());
         assert_eq!(text, "{\"test\":\"value\"}");
-        assert!(!cache_cell.accessed.get());
     }
 
     #[test]
@@ -805,7 +749,6 @@ mod tests {
             |_| Ok(()),
         );
         assert!(result.is_err());
-        assert!(!cache_cell.accessed.get());
         assert!(cache_cell.lookup(&key).is_none());
     }
 
@@ -887,19 +830,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "already borrowed")]
     fn test_json_cache_cell_double_access() {
         let cache_cell = JsonCacheCell::new();
         let (key, _) = create_test_pair("{\"test\": \"value\"}");
 
-        // Access the cache
-
-        // Set accessed flag to true manually
-        cache_cell.accessed.set(true);
-
-        // This should panic due to double access
-
-        let _ = cache_cell.lookup(&key);
+        let _ = cache_cell.get_or_insert_with(&key, |key| {
+            cache_cell.lookup(key);
+            unreachable!("the cache is already in use")
+        });
     }
 
     #[test]
@@ -915,9 +854,6 @@ mod tests {
 
         // Should propagate the error
         assert!(error_result.is_err());
-
-        // Access flag should be reset to false
-        assert!(!cache_cell.accessed.get());
 
         // The entry should not be cached
         let lookup_result = cache_cell.lookup(&key);
