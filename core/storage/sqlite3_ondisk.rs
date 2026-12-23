@@ -58,7 +58,6 @@ use super::pager::PageRef;
 pub use super::pager::{PageContent, PageInner};
 use super::wal::{OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime};
 use crate::error::LimboError;
-use crate::fast_lock::SpinLock;
 use crate::io::{start_in_group, Buffer, Completion, CompletionGroup, FileSyncType, ReadComplete};
 use crate::numeric::Numeric;
 use crate::storage::btree::{payload_overflow_threshold_max, payload_overflow_threshold_min};
@@ -71,6 +70,7 @@ use crate::storage::pager::Pager;
 use crate::storage::wal::READMARK_NOT_USED;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Arc;
+use crate::sync::Mutex;
 use crate::sync::RwLock;
 use crate::types::{SerialType, SerialTypeKind, TextRef, TextSubtype, ValueRef};
 use crate::{bail_corrupt_error, CompletionError, File, IOContext, Result, WalFileShared};
@@ -1546,7 +1546,7 @@ impl BuildSharedWal {
     pub fn begin(file: &Arc<dyn File>) -> Result<Self> {
         let size = file.size()?;
 
-        let header = Arc::new(SpinLock::new(WalHeader::default()));
+        let header = Arc::new(Mutex::new(WalHeader::default()));
         let read_locks = std::array::from_fn(|_| TursoRwLock::new());
         for (i, l) in read_locks.iter().enumerate() {
             l.write();
@@ -1568,7 +1568,7 @@ impl BuildSharedWal {
                 initialized: AtomicBool::new(false),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                frame_cache: Arc::new(Mutex::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
                 file: Some(file.clone()),
                 read_locks,
@@ -1576,10 +1576,10 @@ impl BuildSharedWal {
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
                 epoch: AtomicU32::new(0),
-                overflow_fallback_coverage: Arc::new(SpinLock::new(
+                overflow_fallback_coverage: Arc::new(Mutex::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                checkpoint_frame_cap: SpinLock::new(None),
+                checkpoint_frame_cap: Mutex::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -1699,7 +1699,7 @@ pub fn build_shared_wal(
 struct StreamingWalReader {
     file: Arc<dyn File>,
     wal_shared: Arc<RwLock<WalFileShared>>,
-    header: Arc<SpinLock<WalHeader>>,
+    header: Arc<Mutex<WalHeader>>,
     file_size: u64,
     state: RwLock<StreamingState>,
     off_atomic: AtomicU64,
@@ -1727,7 +1727,7 @@ impl StreamingWalReader {
     fn new(
         file: Arc<dyn File>,
         wal_shared: Arc<RwLock<WalFileShared>>,
-        header: Arc<SpinLock<WalHeader>>,
+        header: Arc<Mutex<WalHeader>>,
         file_size: u64,
     ) -> Self {
         Self {
