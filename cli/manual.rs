@@ -15,7 +15,7 @@ use termimad::{
 static MANUAL_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/manuals");
 
 /// Get a random feature to highlight from available manuals
-pub fn get_random_feature_hint() -> Option<String> {
+pub(crate) fn get_random_feature_hint() -> Option<String> {
     let features: Vec<(&str, String)> = MANUAL_DIR
         .files()
         .filter_map(|file| {
@@ -127,7 +127,7 @@ fn find_closest_manual_page<'a>(
         .map(|(name, _)| name)
 }
 
-pub fn display_manual(page: Option<&str>, writer: &mut dyn Write) -> anyhow::Result<()> {
+pub(crate) fn display_manual(page: Option<&str>, writer: &mut dyn Write) -> anyhow::Result<()> {
     let page_name = page.unwrap_or("index");
     let file_name = format!("{page_name}.md");
 

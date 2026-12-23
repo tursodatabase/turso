@@ -21,12 +21,12 @@ pub struct DatabaseReplayGenerator {
 /// SQL and ancillary info required to replay a change type (insert, update, delete) on a given table.
 #[derive(Debug)]
 pub struct ReplayInfo {
-    pub change_type: DatabaseChangeType,
+    pub(crate) change_type: DatabaseChangeType,
     pub query: String,
-    pub pk_column_indices: Option<Vec<usize>>,
-    pub rowid_alias_pk_column_index: Option<usize>,
-    pub column_names: Vec<String>,
-    pub is_ddl_replay: bool,
+    pk_column_indices: Option<Vec<usize>>,
+    rowid_alias_pk_column_index: Option<usize>,
+    column_names: Vec<String>,
+    pub(crate) is_ddl_replay: bool,
 }
 
 const SQLITE_SCHEMA_TABLE: &str = "sqlite_schema";
@@ -81,7 +81,7 @@ impl DatabaseReplayGenerator {
     pub fn new(conn: Arc<turso_core::Connection>, opts: DatabaseReplaySessionOpts) -> Self {
         Self { conn, opts }
     }
-    pub fn create_mutation(
+    pub(crate) fn create_mutation(
         &self,
         info: &ReplayInfo,
         change: &DatabaseTapeRowChange,
@@ -166,7 +166,7 @@ impl DatabaseReplayGenerator {
     /// it had *before* the change, so an update that moves a key still finds its
     /// row. Binding the after image there makes a key-changing UPDATE match zero
     /// rows — silently, since affecting no rows is not an error.
-    pub fn replay_values(
+    pub(crate) fn replay_values(
         &self,
         info: &ReplayInfo,
         change: DatabaseChangeType,
@@ -243,7 +243,7 @@ impl DatabaseReplayGenerator {
         }
     }
 
-    pub fn replay_delete_values(
+    pub(crate) fn replay_delete_values(
         &self,
         info: &ReplayInfo,
         id: i64,
@@ -338,7 +338,7 @@ impl DatabaseReplayGenerator {
         ))
     }
 
-    pub async fn replay_info<Ctx>(
+    pub(crate) async fn replay_info<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         change: &DatabaseTapeRowChange,
@@ -667,7 +667,7 @@ impl DatabaseReplayGenerator {
         })
     }
 
-    pub async fn rename_and_drop_local_columns_to_match_remote<Ctx>(
+    pub(crate) async fn rename_and_drop_local_columns_to_match_remote<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         create_table: &str,
@@ -727,7 +727,7 @@ impl DatabaseReplayGenerator {
     /// columns to its definitions, if core can. Use it only for a CREATE TABLE
     /// from the remote: a local CREATE TABLE must not change the columns of a
     /// table that the remote has.
-    pub async fn execute_ddl_idempotent<Ctx>(
+    pub(crate) async fn execute_ddl_idempotent<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         ddl: &str,
@@ -993,10 +993,10 @@ impl DatabaseReplayGenerator {
     fn execute_ddl_if_core_accepts(&self, ddl: &str) -> Result<()> {
         let mut statement = match self.conn.prepare(ddl) {
             Ok(statement) => statement,
-            Err(
-                error @ (turso_core::LimboError::ParseError(_)
-                | turso_core::LimboError::LexerError(_)),
-            ) => {
+            Err(error)
+                if error.is_parse_error()
+                    || matches!(error, turso_core::LimboError::LexerError(_)) =>
+            {
                 tracing::warn!("skip DDL `{ddl}` that core refuses: {error}");
                 return Ok(());
             }

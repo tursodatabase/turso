@@ -659,3 +659,17 @@ expect {
     f|t
     0
 }
+
+# A join of two tables with the same name in two schemas, where the joined
+# table (auth.k) has an index.
+test join-of-two-tables-with-the-same-name-in-two-schemas {
+    CREATE SCHEMA auth;
+    CREATE SCHEMA billing;
+    CREATE TABLE auth.k (a integer, l numeric UNIQUE);
+    CREATE TABLE billing.k (x numeric);
+    INSERT INTO billing.k VALUES (1);
+    SELECT count(*) FROM billing.k c LEFT JOIN auth.k p ON c.x = p.l;
+}
+expect {
+    1
+}

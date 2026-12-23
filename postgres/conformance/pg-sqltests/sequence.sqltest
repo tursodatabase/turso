@@ -211,6 +211,96 @@ expect {
     0
 }
 
+test drop-tables-together-with-the-owner-of-the-sequence-first {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int DEFAULT nextval('zz_together_owner_id_seq'));
+    DROP TABLE zz_together_owner, zz_together_user;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-tables-together-with-the-user-of-the-sequence-first {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int DEFAULT nextval('zz_together_owner_id_seq'));
+    DROP TABLE zz_together_user, zz_together_owner;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-table-refuses-when-a-default-of-a-table-that-stays-uses-its-sequence {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int DEFAULT nextval('zz_together_owner_id_seq'));
+    CREATE TABLE zz_together_other (id int);
+    DROP TABLE zz_together_owner, zz_together_other;
+}
+@sqlstate 2BP01
+expect error {cannot drop desired object\(s\) because other objects depend on them}
+
+test drop-table-refuses-when-a-table-of-the-same-name-in-another-schema-stays {
+    CREATE SCHEMA zz_s1;
+    CREATE SCHEMA zz_s2;
+    CREATE TABLE zz_s1.owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_s1.usr (n int DEFAULT nextval('zz_s1.owner_id_seq'));
+    CREATE TABLE zz_s2.usr (n int);
+    DROP TABLE zz_s1.owner, zz_s2.usr;
+}
+@sqlstate 2BP01
+expect error {cannot drop desired object\(s\) because other objects depend on them}
+
+test drop-tables-together-when-a-check-constraint-uses-the-sequence-of-the-other {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int CHECK (n < nextval('zz_together_owner_id_seq')));
+    DROP TABLE zz_together_owner, zz_together_user;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-tables-together-when-a-policy-uses-the-sequence-of-the-other {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int);
+    CREATE POLICY zz_together_policy ON zz_together_user USING (nextval('zz_together_owner_id_seq') > 0);
+    DROP TABLE zz_together_owner, zz_together_user;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-table-refuses-the-first-table-of-a-sequence-cycle {
+    CREATE TABLE zz_cycle_a (id serial PRIMARY KEY);
+    CREATE TABLE zz_cycle_b (id serial PRIMARY KEY, n int DEFAULT nextval('zz_cycle_a_id_seq'));
+    ALTER TABLE zz_cycle_a ADD COLUMN n int DEFAULT nextval('zz_cycle_b_id_seq');
+    DROP TABLE zz_cycle_a;
+}
+@sqlstate 2BP01
+expect error {cannot drop table zz_cycle_a because other objects depend on it}
+
+test drop-table-refuses-the-second-table-of-a-sequence-cycle {
+    CREATE TABLE zz_cycle_a (id serial PRIMARY KEY);
+    CREATE TABLE zz_cycle_b (id serial PRIMARY KEY, n int DEFAULT nextval('zz_cycle_a_id_seq'));
+    ALTER TABLE zz_cycle_a ADD COLUMN n int DEFAULT nextval('zz_cycle_b_id_seq');
+    DROP TABLE zz_cycle_b;
+}
+@sqlstate 2BP01
+expect error {cannot drop table zz_cycle_b because other objects depend on it}
+
+test drop-tables-together-in-a-sequence-cycle {
+    CREATE TABLE zz_cycle_a (id serial PRIMARY KEY);
+    CREATE TABLE zz_cycle_b (id serial PRIMARY KEY, n int DEFAULT nextval('zz_cycle_a_id_seq'));
+    ALTER TABLE zz_cycle_a ADD COLUMN n int DEFAULT nextval('zz_cycle_b_id_seq');
+    DROP TABLE zz_cycle_a, zz_cycle_b;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_cycle%';
+}
+expect {
+    0
+}
+
 test drop-column-refuses-when-another-default-uses-its-sequence {
     DROP TABLE IF EXISTS zz_depcol_user;
     DROP TABLE IF EXISTS zz_depcol_owner;
@@ -231,6 +321,34 @@ test drop-column-refuses-when-a-column-of-the-same-table-uses-its-sequence {
 @sqlstate 2BP01
 expect error {
     cannot drop column id of table zz_depsame because other objects depend on it
+}
+
+test default-names-the-sequence-of-a-serial-column-of-the-same-statement-with-a-cast {
+    CREATE TABLE zz_same_cast (id serial, copy bigint DEFAULT nextval('zz_same_cast_id_seq'::regclass));
+    INSERT INTO zz_same_cast DEFAULT VALUES;
+    SELECT id, copy FROM zz_same_cast;
+}
+expect {
+    1|2
+}
+
+test default-names-the-sequence-of-a-serial-column-of-the-same-statement-in-another-schema {
+    CREATE SCHEMA zz_same_schema;
+    CREATE TABLE zz_same_schema.t (id serial, copy bigint DEFAULT nextval('zz_same_schema.t_id_seq'));
+    INSERT INTO zz_same_schema.t DEFAULT VALUES;
+    SELECT id, copy FROM zz_same_schema.t;
+}
+expect {
+    1|2
+}
+
+test default-without-a-schema-does-not-find-the-new-sequence-outside-the-search-path {
+    CREATE SCHEMA zz_same_hidden;
+    CREATE TABLE zz_same_hidden.t (id serial, copy bigint DEFAULT nextval('t_id_seq'));
+}
+@sqlstate 42P01
+expect error {
+    relation "t_id_seq" does not exist
 }
 
 test drop-sequence-refuses-when-a-default-uses-it {
@@ -561,6 +679,17 @@ expect error {
     schema "zz_no_such_schema" does not exist
 }
 
+test create-sequence-as-a-domain-of-another-schema-is-rejected {
+    CREATE SCHEMA zz_seq_as_domain_schema;
+    CREATE DOMAIN zz_seq_as_domain_schema.int4 AS int;
+    CREATE SEQUENCE zz_seq_as_domain AS zz_seq_as_domain_schema.int4;
+}
+@sqlstate 22023
+expect error {
+    sequence type must be smallint, integer, or bigint
+}
+
+@compat-gap "syntax:create-sequence"
 test create-sequence-as-a-quoted-type-with-capitals-does-not-exist {
     DROP SEQUENCE IF EXISTS zz_seq_as_quoted;
     CREATE SEQUENCE zz_seq_as_quoted AS "INT4";
@@ -568,6 +697,10 @@ test create-sequence-as-a-quoted-type-with-capitals-does-not-exist {
 @sqlstate 42704
 expect error {
     type "INT4" does not exist
+}
+@sqlstate 22023
+expect @tursopg error {
+    sequence type must be smallint, integer, or bigint
 }
 
 test create-sequence-reports-a-repeated-option-before-a-bad-cache {
@@ -597,6 +730,7 @@ expect error {
     conflicting or redundant options
 }
 
+@compat-gap "syntax:sequence-relation"
 test sequence-is-a-relation-with-start-state {
     CREATE SEQUENCE rel_fresh;
     SELECT last_value, log_cnt, is_called FROM rel_fresh;
@@ -604,7 +738,10 @@ test sequence-is-a-relation-with-start-state {
 expect {
     1|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-follows-nextval {
     CREATE SEQUENCE rel_next START 10 INCREMENT 5;
     SELECT nextval('rel_next'), nextval('rel_next');
@@ -614,7 +751,10 @@ expect {
     10|15
     15|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-follows-setval {
     CREATE SEQUENCE rel_set;
     SELECT setval('rel_set', 40, false);
@@ -628,7 +768,10 @@ expect {
     50
     50|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-descending {
     CREATE SEQUENCE rel_down INCREMENT -3 MINVALUE -100 MAXVALUE 100 START 100;
     SELECT nextval('rel_down'), nextval('rel_down');
@@ -638,7 +781,10 @@ expect {
     100|97
     97|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test serial-column-sequence-is-a-relation {
     CREATE TABLE rel_serial (id bigserial PRIMARY KEY, title text);
     INSERT INTO rel_serial (title) VALUES ('a'), ('b');
@@ -647,7 +793,10 @@ test serial-column-sequence-is-a-relation {
 expect {
     2|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-in-schema-and-with-alias {
     CREATE SCHEMA rel_ns;
     CREATE SEQUENCE rel_ns.s START 7;
@@ -656,7 +805,10 @@ test sequence-relation-in-schema-and-with-alias {
 expect {
     7|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-star {
     CREATE SEQUENCE rel_star START 3;
     SELECT * FROM rel_star;
@@ -664,6 +816,8 @@ test sequence-relation-star {
 expect {
     3|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test serial-default-prints-the-sequence-as-regclass {
     CREATE TABLE def_serial (id bigserial PRIMARY KEY);
@@ -743,6 +897,7 @@ expect {
     nextval('"Dep_Mixed"'::regclass)|Dep_Mixed|n
 }
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-found-in-a-later-search-path-schema {
     CREATE SCHEMA rel_sp_a;
     CREATE SCHEMA rel_sp_b;
@@ -753,7 +908,10 @@ test sequence-relation-found-in-a-later-search-path-schema {
 expect {
     9|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
     CREATE SCHEMA rel_hide_a;
     CREATE SCHEMA rel_hide_b;
@@ -766,7 +924,10 @@ test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
 expect {
     7|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-shows-nextval-calls-made-in-the-transaction {
     CREATE SEQUENCE rel_tx_seq;
     BEGIN;
@@ -784,6 +945,8 @@ expect {
     2
     2|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test default-calling-currval-prints-and-depends-on-the-sequence {
     CREATE SEQUENCE dep_cur_seq;
@@ -872,6 +1035,7 @@ expect error {
     cannot lock rows in sequence "wf_delete_seq"
 }
 
+@compat-gap "syntax:sequence-relation"
 test update-can-set-a-value-from-a-subquery-on-a-sequence {
     CREATE SEQUENCE wf_set_seq START 4;
     CREATE TABLE wf_set (a bigint);
@@ -882,3 +1046,5 @@ test update-can-set-a-value-from-a-subquery-on-a-sequence {
 expect {
     4
 }
+@sqlstate 0A000
+expect @tursopg error {}

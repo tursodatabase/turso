@@ -229,7 +229,7 @@ fn check_column_writable(
             table.name.key()
         )));
     }
-    let col_name = col.name.as_deref().unwrap_or("");
+    let col_name = col.name.as_str();
     let indexed = schema
         .get_indices(NamespaceId::ROOT, table.name.as_str())
         .any(|index| {
@@ -415,10 +415,13 @@ fn check_blob_privileges(
     if read_write {
         return Err(denied(Action::Write));
     }
-    if conn
-        .dialect()
-        .role_has_privilege(schema, NamespaceId::ROOT, table, role, Privilege::Select)
-    {
+    if conn.dialect().role_has_relation_privilege(
+        schema,
+        NamespaceId::ROOT,
+        table,
+        role,
+        Privilege::Select,
+    ) {
         return Ok(());
     }
     Err(denied(Action::Read))
@@ -568,7 +571,7 @@ fn build_blob_program(
     b.preassign_label_to_next_insn(l_done);
     b.emit_insn(Insn::Goto { target_pc: l_end });
     b.preassign_label_to_next_insn(l_notfound);
-    b.emit_halt_err(1, format!("no such rowid: {rowid}"));
+    b.emit_halt_err(1, compact_str::format_compact!("no such rowid: {rowid}"));
     b.preassign_label_to_next_insn(l_end);
 
     conn.with_schema_mut(|schema| b.epilogue(schema))?;

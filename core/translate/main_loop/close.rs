@@ -6,12 +6,13 @@ use crate::translate::main_loop::open::{
     emit_right_join_key, emit_row_filter, emit_table_read_start, TableReadCursors,
 };
 use crate::translate::subquery::emit_non_from_clause_subquery;
+use compact_str::CompactString;
 
 /// Represents final step of Loop emission
-pub struct CloseLoop;
+pub(crate) struct CloseLoop;
 
 impl CloseLoop {
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         tables: &TableReferences,
@@ -565,7 +566,7 @@ fn emit_unmatched_right_rows(
 ///
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this. A hash join advances its reads in [HashProbeCloseEmitter] instead.
-pub(super) fn emit_table_read_advance(
+fn emit_table_read_advance(
     program: &mut ProgramBuilder,
     t_ctx: &TranslateCtx,
     table: &JoinedTable,
@@ -706,6 +707,11 @@ pub(super) fn emit_table_read_advance(
                             is_index: false,
                         });
                     }
+                    // A seek key with an IN column seeks again for the next
+                    // IN value.
+                    if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
+                        emit_in_seek_end(program, None, loop_start, meta);
+                    }
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
@@ -801,6 +807,22 @@ fn assign_new_subquery_output(
                 QueryDestination::ExistsSubqueryResult { result_reg },
             )
         }
+        SubqueryType::Array { .. } => {
+            let Some(QueryDestination::ArraySubqueryResult { aggregate, .. }) =
+                plan.select_query_destination()
+            else {
+                panic!("an ARRAY subquery must build its array");
+            };
+            let aggregate = aggregate.clone();
+            let result_reg = program.alloc_register();
+            (
+                SubqueryType::Array { result_reg },
+                QueryDestination::ArraySubqueryResult {
+                    result_reg,
+                    aggregate,
+                },
+            )
+        }
         SubqueryType::RowValue {
             num_regs,
             row_count_reg,
@@ -822,7 +844,12 @@ fn assign_new_subquery_output(
                 },
             )
         }
-        SubqueryType::In { affinity_str, .. } => {
+        SubqueryType::In {
+            affinity_str,
+            tests,
+            scan,
+            ..
+        } => {
             let (index, destination_affinity, is_delete) = match plan
                 .select_query_destination()
                 .expect("a subquery must have a query destination")
@@ -840,6 +867,8 @@ fn assign_new_subquery_output(
                 SubqueryType::In {
                     cursor_id,
                     affinity_str: affinity_str.clone(),
+                    tests: tests.clone(),
+                    scan: *scan,
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,
@@ -850,9 +879,8 @@ fn assign_new_subquery_output(
             )
         }
     };
-    *plan
-        .select_query_destination_mut()
-        .expect("a subquery must have a query destination") = destination;
+    // A compound subquery has one destination for each SELECT. Change all of them.
+    crate::translate::compound_select::set_select_plan_destination(plan, &destination);
     subquery.query_type = query_type.clone();
     query_type
 }
@@ -899,10 +927,14 @@ fn replace_subquery_output(
     fn replace_in_seek(
         seek: &mut SeekDef,
         subquery_id: TableInternalId,
+        old_query_type: &SubqueryType,
         new_query_type: &SubqueryType,
     ) -> Result<bool> {
         let mut found = false;
         for key in &mut seek.prefix {
+            if let Some(source) = &mut key.in_values {
+                found |= replace_in_source(source, subquery_id, old_query_type, new_query_type)?;
+            }
             for expr in [
                 key.eq.as_mut().map(|value| &mut value.1),
                 key.lower_bound.as_mut().map(|value| &mut value.1),
@@ -973,7 +1005,8 @@ fn replace_subquery_output(
             operation_uses_subquery |= replace_in_expr(cmp_expr, subquery_id, new_query_type)?;
         }
         Operation::Search(Search::Seek { seek_def, .. }) => {
-            operation_uses_subquery |= replace_in_seek(seek_def, subquery_id, new_query_type)?;
+            operation_uses_subquery |=
+                replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?;
         }
         Operation::Search(Search::InSeek { source, .. }) => {
             operation_uses_subquery |=
@@ -983,7 +1016,7 @@ fn replace_subquery_output(
             for branch in &mut scan.branches {
                 operation_uses_subquery |= match &mut branch.access {
                     MultiIndexBranchAccess::Seek { seek_def } => {
-                        replace_in_seek(seek_def, subquery_id, new_query_type)?
+                        replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?
                     }
                     MultiIndexBranchAccess::InSeek { source } => {
                         replace_in_source(source, subquery_id, old_query_type, new_query_type)?
@@ -1139,7 +1172,7 @@ pub(super) fn emit_autoindex(
                 }
             }
         }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg);
     }
     if table_has_rowid {
         program.emit_insn(Insn::RowId {
@@ -1152,8 +1185,8 @@ pub(super) fn emit_autoindex(
         start_reg: to_u32(ephemeral_cols_start_reg),
         count: to_u32(num_regs_to_reserve),
         dest_reg: to_u32(record_reg),
-        index_name: Some(index.name.as_str().to_string()),
-        affinity_str: affinity_str.map(|s| (**s).clone()),
+        index_name: Some(index.name.as_str().into()),
+        affinity_str: affinity_str.map(|s| CompactString::from(s.as_str())),
     });
     // Skip bloom filter for non-binary collations since it uses binary hashing.
     // Also skip it when any seek key component comes from a NULL-matching `IS`:

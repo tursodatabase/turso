@@ -19,7 +19,6 @@ use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
 
 use crate::ast;
-use crate::bail_parse_error;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
 use crate::schema::{
     BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
@@ -38,14 +37,16 @@ use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
 };
+use crate::vdbe::BranchOffset;
 use crate::Connection;
 use crate::Result;
+use crate::{bail_error, bail_parse_error, LimboError};
 
-pub fn sequence_backing_table_name(seq_name: &str) -> String {
+pub(crate) fn sequence_backing_table_name(seq_name: &str) -> String {
     String::from(SEQ_BACKING_TABLE_PREFIX) + seq_name
 }
 
-pub fn sequence_backing_table_sql(seq_name: &str) -> String {
+pub(super) fn sequence_backing_table_sql(seq_name: &str) -> String {
     let escaped_table_name = sequence_backing_table_name(seq_name).replace('"', "\"\"");
     // INTEGER PRIMARY KEY makes `value` the rowid alias: nextval inserts are
     // keyed by the sequence value itself (no synthetic rowid) and the inline
@@ -68,7 +69,7 @@ pub fn sequence_backing_table_sql(seq_name: &str) -> String {
 /// initial row + ParseSchema). It is an engine table, so its sqlite_schema
 /// row is written here. The sqlite_schema cursor must already be open for
 /// writing.
-pub fn emit_sequence_backing_table(
+pub(super) fn emit_sequence_backing_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -126,12 +127,10 @@ fn emit_sequence_initial_row(
     let sql = sequence_backing_table_sql(seq_name);
 
     // Open the newly-created table by its root page register and insert the initial row.
-    let seq_btree = Arc::new(BTreeTable::from_stored_sql(
-        resolver.catalog.dialect.as_ref(),
-        &sql,
-        0,
-        false,
-    )?);
+    // This is a SQLite table, so the dialect reads its SQL with engine types.
+    let seq_btree = Arc::new(resolver.with_schema(database_id, |schema| {
+        resolver.catalog.dialect.parse_table_sql(schema, &sql, 0)
+    })?);
     let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,
@@ -148,25 +147,8 @@ fn emit_sequence_initial_row(
         dest: base_reg + 1,
         value: 0, // is_called = false
     });
-    emit_sequence_descriptor_literals(program, seq, base_reg + 2);
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(base_reg),
-        count: 7,
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    // value is INTEGER PRIMARY KEY (= rowid alias), so use start value as key.
-    program.emit_insn(Insn::Insert {
-        cursor: seq_cursor_id,
-        key_reg: base_reg, // base_reg holds the start value
-        record_reg,
-        flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: seq_name.to_string(),
-    });
+    // base_reg holds the start value, which is the key.
+    emit_backing_table_row_insert(program, seq_cursor_id, seq, base_reg, base_reg, seq_name);
 
     program.emit_insn(Insn::Close {
         cursor_id: seq_cursor_id,
@@ -240,7 +222,7 @@ fn emit_seek_state_row(
 /// The seq descriptor's `start/inc/min/max/cycle` are baked into the
 /// bytecode as `Insn::Integer` literals — they are immutable schema and
 /// reading them back from the row would be wasteful.
-pub fn emit_disk_read_nextval(
+pub(crate) fn emit_disk_read_nextval(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -248,36 +230,9 @@ pub fn emit_disk_read_nextval(
     seq: &Sequence,
     target_register: usize,
 ) -> Result<()> {
+    let write = BackingTableWrite::begin(program, resolver, namespace, seq_name)?;
+    let cursor_id = write.cursor_id;
     let database_id = namespace.database_id;
-    let mangled_seq_name = resolver.mangle_name(namespace, seq_name);
-    let (root_page, cursor_id) = open_backing_table_cursor(program, resolver, namespace, seq_name)?;
-
-    // Inner-tx wrap state, shared by Begin/Commit. See
-    // Insn::SequenceBeginInnerTx doc for the path-kind / saved-outer
-    // semantics. Conflict-driven retries loop back to retry_top_label
-    // unconditionally; the retry budget lives inside
-    // `op_sequence_commit_inner_tx` (via `ProgramState::
-    // sequence_inner_retry_count`) so a degenerate conflict pattern
-    // surfaces as `LimboError::Busy` rather than a misclassified halt.
-    let path_kind_reg = program.alloc_register();
-    let saved_outer_reg = program.alloc_register();
-    let status_reg = program.alloc_register();
-
-    let retry_top_label = program.allocate_label();
-    program.preassign_label_to_next_insn(retry_top_label);
-
-    program.emit_insn(Insn::SequenceBeginInnerTx {
-        db: database_id,
-        path_kind_reg,
-        saved_outer_reg,
-        read_only: false,
-    });
-
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id,
-        root_page: RegisterOrLiteral::Literal(root_page),
-        db: database_id,
-    });
 
     let col_base = program.alloc_registers(7);
     let was_empty_reg = program.alloc_register();
@@ -322,74 +277,8 @@ pub fn emit_disk_read_nextval(
         dest: col_base + 1,
         value: 1,
     });
-    emit_sequence_descriptor_literals(program, seq, col_base + 2);
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(col_base),
-        count: 7,
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: cursor_id,
-        key_reg: target_register,
-        record_reg,
-        flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: seq_name.to_string(),
-    });
-
-    // Inline backing-table compaction has two distinct cases:
-    //
-    //   * CYCLE: load-bearing for wrap-correctness. After a wrap the
-    //     new value re-enters a range whose rows the backing table
-    //     still holds, so Last/Rewind can pick up the *old* row
-    //     rather than the wrapped one. Compaction must run on every
-    //     nextval regardless of path. The contention this creates
-    //     under MVCC concurrent is fundamental to CYCLE semantics
-    //     (every wrap is a logical "advance the shared pointer" that
-    //     PG also serializes); the inner-tx retry budget absorbs it.
-    //
-    //   * Non-CYCLE: bookkeeping only. Every nextval produces a *new*
-    //     value, and `value INTEGER PRIMARY KEY` guarantees the row
-    //     lands on a distinct B-tree key. The watermark is
-    //     recoverable from Last/Rewind regardless of how many
-    //     historical rows sit in the table. We therefore gate the
-    //     compaction loop on `path_kind_reg`:
-    //
-    //       - SKIPPED path (0) — WAL single-writer OR MVCC exclusive
-    //         outer tx. No concurrent allocator can race the prior-
-    //         watermark row, so the original WW-on-shared-row
-    //         argument doesn't apply. Compact inline so the backing
-    //         table stays at one row per sequence instead of
-    //         accumulating one row per nextval forever. Especially
-    //         important in WAL/rollback mode, where there is no
-    //         checkpoint-time `SeqCompactDriver` and a long-running
-    //         workload would otherwise bloat the DB without bound.
-    //
-    //       - WRAPPED path (1) — MVCC autocommit or BEGIN CONCURRENT.
-    //         Skip compaction; deleting the shared prior-watermark
-    //         row would produce avoidable WW conflicts on the hot
-    //         path. The MVCC checkpoint's `SeqCompactDriver`
-    //         reclaims the rows asynchronously.
-    //
-    // The "MVCC concurrent stays conflict-free" half of this contract
-    // is enforced by `test_nextval_no_inner_tx_retry_on_concurrent_mvcc`.
-    if seq.cycle {
-        emit_backing_table_compaction(program, cursor_id, seq_name, target_register);
-    } else {
-        let skip_compact_label = program.allocate_label();
-        // If path_kind_reg is truthy (== SEQ_PATH_WRAPPED), jump past
-        // the compaction loop; fall through and compact otherwise.
-        program.emit_insn(Insn::If {
-            reg: path_kind_reg,
-            target_pc: skip_compact_label,
-            jump_if_null: false,
-        });
-        emit_backing_table_compaction(program, cursor_id, seq_name, target_register);
-        program.preassign_label_to_next_insn(skip_compact_label);
-    }
+    emit_backing_table_row_insert(program, cursor_id, seq, col_base, target_register, seq_name);
+    write.emit_compaction(program, seq, seq_name, target_register);
 
     program.emit_insn(Insn::Close { cursor_id });
 
@@ -404,9 +293,9 @@ pub fn emit_disk_read_nextval(
         program,
         resolver,
         database_id,
-        &mangled_seq_name,
+        &write.mangled_seq_name,
         target_register,
-    )?;
+    );
 
     // Register the active allocation against the outer tx *before* the inner
     // tx commits and makes this value observable to other connections. This
@@ -418,32 +307,10 @@ pub fn emit_disk_read_nextval(
         namespace: namespace.id,
         seq_name: seq_name.to_string(),
         value_reg: target_register,
-        saved_outer_reg,
+        saved_outer_reg: write.saved_outer_reg,
     });
 
-    program.emit_insn(Insn::SequenceCommitInnerTx {
-        db: database_id,
-        path_kind_reg,
-        saved_outer_reg,
-        status_reg,
-        read_only: false,
-    });
-
-    // status_reg: 0 = Ok, 1 = ConflictRetry. If conflict, loop back to
-    // retry_top unconditionally — `op_sequence_commit_inner_tx` returns
-    // `LimboError::Busy` directly when its internal retry counter is
-    // exhausted, so the translator no longer needs a per-program
-    // counter register or a trailing Halt.
-    let after_retry_label = program.allocate_label();
-    program.emit_insn(Insn::IfNot {
-        reg: status_reg,
-        target_pc: after_retry_label,
-        jump_if_null: false,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: retry_top_label,
-    });
-    program.preassign_label_to_next_insn(after_retry_label);
+    write.commit(program);
 
     program.emit_insn(Insn::SequenceTrackAllocation {
         db: database_id,
@@ -467,7 +334,7 @@ pub fn emit_disk_read_nextval(
 /// in a transaction of its own when the connection has one that may not see
 /// the last `nextval`, as `nextval` does, because sequence state does not
 /// follow the snapshot of the transaction that reads it.
-pub fn emit_sequence_state_read(
+pub(super) fn emit_sequence_state_read(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -534,7 +401,7 @@ pub fn emit_sequence_state_read(
 /// `value` when is_called is 0 (not handed out yet) and the id after `value`
 /// when is_called is 1. If the explicit rowid is the next id or later, this
 /// writes a row `(rowid, is_called = 1)`; otherwise it does nothing.
-pub fn emit_disk_advance_past(
+pub(super) fn emit_disk_advance_past(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -542,33 +409,9 @@ pub fn emit_disk_advance_past(
     seq: &Sequence,
     value_reg: usize,
 ) -> Result<()> {
+    let write = BackingTableWrite::begin(program, resolver, namespace, seq_name)?;
+    let cursor_id = write.cursor_id;
     let database_id = namespace.database_id;
-    let mangled_seq_name = resolver.mangle_name(namespace, seq_name);
-    let (root_page, cursor_id) = open_backing_table_cursor(program, resolver, namespace, seq_name)?;
-
-    // Retry budget for conflict-driven loops lives in
-    // `op_sequence_commit_inner_tx` (see `ProgramState::
-    // sequence_inner_retry_count`) so a Busy bail surfaces as
-    // `LimboError::Busy` rather than a misclassified halt.
-    let path_kind_reg = program.alloc_register();
-    let saved_outer_reg = program.alloc_register();
-    let status_reg = program.alloc_register();
-
-    let retry_top_label = program.allocate_label();
-    program.preassign_label_to_next_insn(retry_top_label);
-
-    program.emit_insn(Insn::SequenceBeginInnerTx {
-        db: database_id,
-        path_kind_reg,
-        saved_outer_reg,
-        read_only: false,
-    });
-
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id,
-        root_page: RegisterOrLiteral::Literal(root_page),
-        db: database_id,
-    });
 
     let done_seek_label = program.allocate_label();
     let do_advance_label = program.allocate_label();
@@ -642,51 +485,20 @@ pub fn emit_disk_advance_past(
         dest: col_base + 1,
         value: 1,
     });
-    emit_sequence_descriptor_literals(program, seq, col_base + 2);
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(col_base),
-        count: 7,
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: cursor_id,
-        key_reg: value_reg,
-        record_reg,
-        flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: seq_name.to_string(),
-    });
+    emit_backing_table_row_insert(program, cursor_id, seq, col_base, value_reg, seq_name);
     program.emit_insn(Insn::SetSequenceCurrval {
         db: database_id,
         namespace: namespace.id,
         seq_name: seq_name.to_string(),
         value_reg,
     });
-    // Inline compaction is gated the same way as the nextval path —
-    // see the long comment in `emit_disk_read_nextval` for the
-    // SKIPPED-vs-WRAPPED contract. `advance_past` is only emitted for
-    // AUTOINCREMENT (its call sites are gated on `mv_store_for_db`),
-    // and AUTOINCREMENT sequences are never CYCLE, so the CYCLE arm
-    // here is unreachable today. The non-CYCLE arm fires in the
-    // narrow case of an explicit-rowid INSERT inside `BEGIN ... COMMIT`
-    // (MVCC exclusive → SKIPPED path) and is otherwise skipped on the
-    // WRAPPED path. Keeping symmetry with the nextval gate avoids a
-    // bookkeeping divergence between the two emit paths.
-    if seq.cycle {
-        emit_backing_table_compaction(program, cursor_id, seq_name, value_reg);
-    } else {
-        let skip_compact_label = program.allocate_label();
-        program.emit_insn(Insn::If {
-            reg: path_kind_reg,
-            target_pc: skip_compact_label,
-            jump_if_null: false,
-        });
-        emit_backing_table_compaction(program, cursor_id, seq_name, value_reg);
-        program.preassign_label_to_next_insn(skip_compact_label);
-    }
+    // `advance_past` is only emitted for AUTOINCREMENT (its call sites are
+    // gated on `mv_store_for_db`), and AUTOINCREMENT sequences are never
+    // CYCLE, so the CYCLE arm of the compaction is unreachable today. The
+    // non-CYCLE arm fires in the narrow case of an explicit-rowid INSERT
+    // inside `BEGIN ... COMMIT` (MVCC exclusive → SKIPPED path) and is
+    // otherwise skipped on the WRAPPED path.
+    write.emit_compaction(program, seq, seq_name, value_reg);
 
     // Mirror the watermark into `sqlite_sequence` ONLY when the
     // advance branch actually fired. If `value_reg` does not advance the
@@ -701,32 +513,240 @@ pub fn emit_disk_advance_past(
         program,
         resolver,
         database_id,
-        &mangled_seq_name,
+        &write.mangled_seq_name,
         value_reg,
-    )?;
+    );
 
     program.preassign_label_to_next_insn(done_seek_label);
     program.emit_insn(Insn::Close { cursor_id });
 
-    program.emit_insn(Insn::SequenceCommitInnerTx {
-        db: database_id,
-        path_kind_reg,
-        saved_outer_reg,
-        status_reg,
-        read_only: false,
-    });
+    write.commit(program);
 
-    let after_retry_label = program.allocate_label();
-    program.emit_insn(Insn::IfNot {
-        reg: status_reg,
-        target_pc: after_retry_label,
-        jump_if_null: false,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: retry_top_label,
-    });
-    program.preassign_label_to_next_insn(after_retry_label);
+    Ok(())
+}
 
+/// A write to the backing table of a sequence in an autonomous inner
+/// transaction, which nextval and advance_past emit. See
+/// `Insn::SequenceBeginInnerTx` for the path kind and the saved outer
+/// transaction.
+struct BackingTableWrite {
+    database_id: usize,
+    /// The name of the sequence with its namespace, which names the backing
+    /// table and, for an AUTOINCREMENT sequence, the table.
+    mangled_seq_name: String,
+    /// The write cursor on the backing table.
+    cursor_id: usize,
+    path_kind_reg: usize,
+    saved_outer_reg: usize,
+    status_reg: usize,
+    /// The start of the inner transaction, where a conflict starts it again.
+    retry_top_label: BranchOffset,
+}
+
+impl BackingTableWrite {
+    /// Emits the start of the inner transaction and opens the backing table
+    /// of sequence `seq_name` of `namespace` for writing.
+    fn begin(
+        program: &mut ProgramBuilder,
+        resolver: &Resolver,
+        namespace: NamespaceRef,
+        seq_name: &str,
+    ) -> Result<Self> {
+        let database_id = namespace.database_id;
+        let mangled_seq_name = resolver.mangle_name(namespace, seq_name);
+        let (root_page, cursor_id) =
+            open_backing_table_cursor(program, resolver, namespace, seq_name)?;
+
+        // Conflict-driven retries loop back to retry_top_label
+        // unconditionally; the retry budget lives inside
+        // `op_sequence_commit_inner_tx` (via `ProgramState::
+        // sequence_inner_retry_count`) so a degenerate conflict pattern
+        // surfaces as `LimboError::Busy` rather than a misclassified halt.
+        let path_kind_reg = program.alloc_register();
+        let saved_outer_reg = program.alloc_register();
+        let status_reg = program.alloc_register();
+
+        let retry_top_label = program.allocate_label();
+        program.preassign_label_to_next_insn(retry_top_label);
+
+        program.emit_insn(Insn::SequenceBeginInnerTx {
+            db: database_id,
+            path_kind_reg,
+            saved_outer_reg,
+            read_only: false,
+        });
+
+        program.emit_insn(Insn::OpenWrite {
+            cursor_id,
+            root_page: RegisterOrLiteral::Literal(root_page),
+            db: database_id,
+        });
+
+        Ok(Self {
+            database_id,
+            mangled_seq_name,
+            cursor_id,
+            path_kind_reg,
+            saved_outer_reg,
+            status_reg,
+            retry_top_label,
+        })
+    }
+
+    /// Emits the compaction of the backing table after the insert of the
+    /// watermark row whose value is in `keep_value_reg`.
+    fn emit_compaction(
+        &self,
+        program: &mut ProgramBuilder,
+        seq: &Sequence,
+        seq_name: &str,
+        keep_value_reg: usize,
+    ) {
+        // Inline backing-table compaction has two distinct cases:
+        //
+        //   * CYCLE: load-bearing for wrap-correctness. After a wrap the
+        //     new value re-enters a range whose rows the backing table
+        //     still holds, so Last/Rewind can pick up the *old* row
+        //     rather than the wrapped one. Compaction must run on every
+        //     nextval regardless of path. The contention this creates
+        //     under MVCC concurrent is fundamental to CYCLE semantics
+        //     (every wrap is a logical "advance the shared pointer" that
+        //     PG also serializes); the inner-tx retry budget absorbs it.
+        //
+        //   * Non-CYCLE: bookkeeping only. Every nextval produces a *new*
+        //     value, and `value INTEGER PRIMARY KEY` guarantees the row
+        //     lands on a distinct B-tree key. The watermark is
+        //     recoverable from Last/Rewind regardless of how many
+        //     historical rows sit in the table. We therefore gate the
+        //     compaction loop on `path_kind_reg`:
+        //
+        //       - SKIPPED path (0) — WAL single-writer OR MVCC exclusive
+        //         outer tx. No concurrent allocator can race the prior-
+        //         watermark row, so the original WW-on-shared-row
+        //         argument doesn't apply. Compact inline so the backing
+        //         table stays at one row per sequence instead of
+        //         accumulating one row per nextval forever. Especially
+        //         important in WAL/rollback mode, where there is no
+        //         checkpoint-time `SeqCompactDriver` and a long-running
+        //         workload would otherwise bloat the DB without bound.
+        //
+        //       - WRAPPED path (1) — MVCC autocommit or BEGIN CONCURRENT.
+        //         Skip compaction; deleting the shared prior-watermark
+        //         row would produce avoidable WW conflicts on the hot
+        //         path. The MVCC checkpoint's `SeqCompactDriver`
+        //         reclaims the rows asynchronously.
+        //
+        // The "MVCC concurrent stays conflict-free" half of this contract
+        // is enforced by `test_nextval_no_inner_tx_retry_on_concurrent_mvcc`.
+        if seq.cycle {
+            emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
+        } else {
+            let skip_compact_label = program.allocate_label();
+            // If path_kind_reg is truthy (== SEQ_PATH_WRAPPED), jump past
+            // the compaction loop; fall through and compact otherwise.
+            program.emit_insn(Insn::If {
+                reg: self.path_kind_reg,
+                target_pc: skip_compact_label,
+                jump_if_null: false,
+            });
+            emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
+            program.preassign_label_to_next_insn(skip_compact_label);
+        }
+    }
+
+    /// Emits the commit of the inner transaction, and the jump back to its
+    /// start when the commit reports a conflict.
+    fn commit(self, program: &mut ProgramBuilder) {
+        program.emit_insn(Insn::SequenceCommitInnerTx {
+            db: self.database_id,
+            path_kind_reg: self.path_kind_reg,
+            saved_outer_reg: self.saved_outer_reg,
+            status_reg: self.status_reg,
+            read_only: false,
+        });
+
+        // status_reg: 0 = Ok, 1 = ConflictRetry. If conflict, loop back to
+        // retry_top unconditionally — `op_sequence_commit_inner_tx` returns
+        // `LimboError::Busy` directly when its internal retry counter is
+        // exhausted, so the translator needs no per-program counter
+        // register or trailing Halt.
+        let after_retry_label = program.allocate_label();
+        program.emit_insn(Insn::IfNot {
+            reg: self.status_reg,
+            target_pc: after_retry_label,
+            jump_if_null: false,
+        });
+        program.emit_insn(Insn::Goto {
+            target_pc: self.retry_top_label,
+        });
+        program.preassign_label_to_next_insn(after_retry_label);
+    }
+}
+
+/// Emits a setval of sequence `seq_name` in an autonomous inner transaction, like nextval, so that
+/// a rollback does not undo it. The caller checks the value first.
+/// - `is_called_reg`: the is_called flag. None means 1.
+pub(super) fn emit_autonomous_setval(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    seq_name: &str,
+    seq: &Sequence,
+    value_reg: usize,
+    is_called_reg: Option<usize>,
+) -> Result<()> {
+    let write = BackingTableWrite::begin(program, resolver, namespace, seq_name)?;
+    let cursor_id = write.cursor_id;
+
+    // The new state row replaces every row of the backing table.
+    let empty_label = program.allocate_label();
+    let loop_label = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: empty_label,
+    });
+    program.preassign_label_to_next_insn(loop_label);
+    program.emit_insn(Insn::Delete {
+        cursor_id,
+        table_name: seq_name.into(),
+        // Sequence storage is internal bookkeeping, not a SQL row change.
+        is_part_of_update: true,
+    });
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: loop_label,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(empty_label);
+
+    let col_base = program.alloc_registers(7);
+    program.emit_insn(Insn::Copy {
+        src_reg: value_reg,
+        dst_reg: col_base,
+        extra_amount: 0,
+    });
+    match is_called_reg {
+        Some(is_called_reg) => program.emit_insn(Insn::Copy {
+            src_reg: is_called_reg,
+            dst_reg: col_base + 1,
+            extra_amount: 0,
+        }),
+        None => program.emit_insn(Insn::Integer {
+            dest: col_base + 1,
+            value: 1,
+        }),
+    }
+    emit_backing_table_row_insert(program, cursor_id, seq, col_base, value_reg, seq_name);
+    program.emit_insn(Insn::Close { cursor_id });
+    emit_autoincrement_sqlite_sequence_sync(
+        program,
+        resolver,
+        namespace.database_id,
+        &write.mangled_seq_name,
+        value_reg,
+    );
+    write.commit(program);
     Ok(())
 }
 
@@ -741,7 +761,7 @@ pub fn emit_disk_advance_past(
 /// here (in bytecode emitted at prepare time) preserves the vdbe async
 /// contract — every page read is a normal `StepResult::IO` yield, not
 /// a synchronous `pager.io.step()` drive.
-pub(crate) fn emit_backing_table_compaction(
+fn emit_backing_table_compaction(
     program: &mut ProgramBuilder,
     cursor_id: usize,
     seq_name: &str,
@@ -766,7 +786,7 @@ pub(crate) fn emit_backing_table_compaction(
     });
     program.emit_insn(Insn::Delete {
         cursor_id,
-        table_name: seq_name.to_string(),
+        table_name: seq_name.into(),
         // Sequence compaction is internal bookkeeping, not a SQL row change.
         is_part_of_update: true,
     });
@@ -780,11 +800,12 @@ pub(crate) fn emit_backing_table_compaction(
     program.preassign_label_to_next_insn(skip_label);
 }
 
-/// Emit bytecode that mirrors a sequence watermark into the
-/// `sqlite_sequence` row keyed by `autoinc_table_name`. Used by
-/// nextval / advance_past / setval for `_autoincrement_*` sequences,
-/// so that SQLite-compatibility readers of `sqlite_sequence` always
-/// see the current high-water mark without waiting for a checkpoint.
+/// If `seq_name` names an AUTOINCREMENT-backing sequence (its name begins
+/// with `__turso_internal_autoincrement_`), emit bytecode that mirrors the
+/// watermark in `value_reg` into the `sqlite_sequence` row of the underlying
+/// table, so that SQLite-compatibility readers of `sqlite_sequence` always
+/// see the current high-water mark without waiting for a checkpoint. Used by
+/// nextval / advance_past / setval. No-op for user-defined sequences.
 ///
 /// Under MVCC the caller's autonomous inner tx wraps this write
 /// together with the backing-table insert; two concurrent
@@ -794,33 +815,39 @@ pub(crate) fn emit_backing_table_compaction(
 /// single-writer AUTOINCREMENT semantics and is the price of moving
 /// the sync out of the (vdbe-violating) commit-time helper.
 ///
-/// Returns `Ok(false)` and emits nothing if the `sqlite_sequence`
-/// table does not exist in this database — the schema-bootstrap path
-/// in `translate/schema/mod.rs` creates it lazily on first need; until
-/// then no AUTOINCREMENT activity is possible so there is nothing to
-/// sync.
-pub(crate) fn emit_sqlite_sequence_sync(
+/// Emits nothing if the `sqlite_sequence` table does not exist in this
+/// database — the schema-bootstrap path in `translate/schema/mod.rs`
+/// creates it lazily on first need; until then no AUTOINCREMENT activity
+/// is possible so there is nothing to sync.
+pub(super) fn emit_autoincrement_sqlite_sequence_sync(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
-    autoinc_table_name: &str,
-    normalized_table_name: &str,
+    seq_name: &str,
     value_reg: usize,
-) -> Result<bool> {
+) {
+    let Some(table_name) = seq_name.strip_prefix(AUTOINCREMENT_SEQ_PREFIX) else {
+        return;
+    };
+    // The row of sqlite_sequence has the table name as the CREATE TABLE
+    // statement wrote it, as in SQLite. The name of the sequence has the
+    // normalized name.
+    let written_table_name = resolver
+        .with_schema(database_id, |s| s.written_table_row_name(table_name))
+        .unwrap_or_else(|| table_name.to_string());
     let Some(sseq_table) = resolver.with_schema(database_id, |s| {
         s.get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
     }) else {
-        return Ok(false);
+        return;
     };
     emit_sqlite_sequence_row_write_of_table(
         program,
         sseq_table,
         database_id,
-        autoinc_table_name,
-        normalized_table_name,
+        &written_table_name,
+        table_name,
         value_reg,
     );
-    Ok(true)
 }
 
 /// Emits the bytecode that scans the `sqlite_sequence` cursor
@@ -984,7 +1011,7 @@ fn emit_sqlite_sequence_row_write_of_table(
     program.preassign_label_to_next_insn(delete_label);
     program.emit_insn(Insn::Delete {
         cursor_id: sseq_cursor,
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
         // sqlite_sequence maintenance is excluded from changes().
         is_part_of_update: true,
     });
@@ -1028,81 +1055,64 @@ fn emit_sqlite_sequence_row_write_of_table(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
     });
     program.emit_insn(Insn::Close {
         cursor_id: sseq_cursor,
     });
 }
 
-/// If `seq` is an AUTOINCREMENT-backing sequence (its name begins with
-/// `__turso_internal_autoincrement_`), emit `sqlite_sequence` sync
-/// bytecode for the underlying table. No-op for user-defined
-/// sequences. Centralizes the "is this an AUTOINCREMENT seq?" check
-/// so the three call sites (nextval / advance_past / setval) stay
-/// uniform.
-pub(crate) fn emit_autoincrement_sqlite_sequence_sync(
+/// Emits the insert of a row `(value, is_called, start, inc, min, max,
+/// cycle)` of the backing table of `seq` through `cursor_id`, with the key in
+/// `key_reg`. `col_base` is the first of seven registers; the caller has put
+/// `value` and `is_called` in the first two. This fills the other five with
+/// the descriptor of `seq` as `Insn::Integer` literals, which never change
+/// for a sequence. The insert counts neither for `changes()` nor for
+/// `last_insert_rowid()`.
+pub(super) fn emit_backing_table_row_insert(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
-    seq_name: &str,
-    value_reg: usize,
-) -> Result<()> {
-    let Some(table_name) = seq_name.strip_prefix(AUTOINCREMENT_SEQ_PREFIX) else {
-        return Ok(());
-    };
-    // The row of sqlite_sequence has the table name as the CREATE TABLE
-    // statement wrote it, as in SQLite. The name of the sequence has the
-    // normalized name.
-    let written_table_name = resolver
-        .with_schema(database_id, |s| s.written_table_row_name(table_name))
-        .unwrap_or_else(|| table_name.to_string());
-    emit_sqlite_sequence_sync(
-        program,
-        resolver,
-        database_id,
-        &written_table_name,
-        table_name,
-        value_reg,
-    )?;
-    Ok(())
-}
-
-/// Emit five `Insn::Integer` literals — start, increment, min, max, cycle —
-/// to populate the immutable suffix of a backing-table row. Shared between
-/// `emit_sequence_initial_row`, `emit_disk_read_nextval`,
-/// `emit_disk_advance_past`, and the setval emitter in
-/// `translate/expr/functions.rs`.
-pub(crate) fn emit_sequence_descriptor_literals(
-    program: &mut ProgramBuilder,
+    cursor_id: usize,
     seq: &Sequence,
-    dest_base: usize,
+    col_base: usize,
+    key_reg: usize,
+    table_name: &str,
 ) {
-    program.emit_insn(Insn::Integer {
-        dest: dest_base,
-        value: seq.start_value,
+    for (offset, value) in [
+        seq.start_value,
+        seq.increment_by,
+        seq.min_value,
+        seq.max_value,
+        i64::from(seq.cycle),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        program.emit_insn(Insn::Integer {
+            dest: col_base + 2 + offset,
+            value,
+        });
+    }
+
+    let record_reg = program.alloc_register();
+    program.emit_insn(Insn::MakeRecord {
+        start_reg: to_u32(col_base),
+        count: 7,
+        dest_reg: to_u32(record_reg),
+        index_name: None,
+        affinity_str: None,
     });
-    program.emit_insn(Insn::Integer {
-        dest: dest_base + 1,
-        value: seq.increment_by,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: dest_base + 2,
-        value: seq.min_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: dest_base + 3,
-        value: seq.max_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: dest_base + 4,
-        value: if seq.cycle { 1 } else { 0 },
+    program.emit_insn(Insn::Insert {
+        cursor: cursor_id,
+        key_reg,
+        record_reg,
+        flag: InsertFlags::new().require_seek().skip_all_change_counts(),
+        table_name: table_name.into(),
     });
 }
 
 /// Translate CREATE SEQUENCE into bytecode that persists the definition in sqlite_schema.
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_sequence(
+pub(super) fn translate_create_sequence(
     seq_name: &ast::QualifiedName,
     if_not_exists: bool,
     start: &Option<i64>,
@@ -1145,14 +1155,15 @@ pub fn translate_create_sequence(
     // like that would be read as a sequence of another namespace. The other
     // reserved prefixes are for tables: a sequence's backing table has a
     // prefix of its own, so they cannot collide.
-    if resolver.catalog.dialect.supports_namespaces()
+    if resolver.facts().schema.supports_namespaces
         && normalized_name.starts_with(MANGLED_NAME_PREFIX)
         && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            seq_name.name.as_str()
-        );
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: seq_name.name.as_str(),
+            },
+        ));
     }
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_name, if_not_exists)? {
@@ -1166,7 +1177,11 @@ pub fn translate_create_sequence(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" already exists", normalized_name);
+        bail_error!(
+            DuplicateTable,
+            "sequence \"{}\" already exists",
+            normalized_name
+        );
     }
 
     // Validate parameters early (gives immediate error instead of deferred)
@@ -1236,7 +1251,7 @@ pub fn translate_create_sequence(
 /// Returns `Ok(true)` when the sequence existed and cleanup bytecode was
 /// emitted; `Ok(false)` when the sequence (or its backing table) is absent,
 /// so the caller can decide whether that's a no-op or an error.
-pub(crate) fn emit_drop_sequence_cleanup(
+pub(super) fn emit_drop_sequence_cleanup(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -1300,7 +1315,7 @@ fn emit_destroy_sequence(
 }
 
 /// Translate DROP SEQUENCE into bytecode that removes the definition from sqlite_schema.
-pub fn translate_drop_sequence(
+pub(super) fn translate_drop_sequence(
     seq_name: &ast::QualifiedName,
     if_exists: bool,
     resolver: &Resolver,
@@ -1312,30 +1327,22 @@ pub fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     };
-    if let Some(usage) = schema::find_object_using_sequence(
-        resolver,
+    let dropped = crate::dialect::DroppedRelation::Sequence(&normalized_name);
+    let sequences = std::slice::from_ref(&normalized_name);
+    connection.dialect().checks().check_drop_of_used_relation(
         connection,
         namespace,
-        std::slice::from_ref(&normalized_name),
-        schema::DroppedWithSequences::Nothing,
-    )? {
-        return Err(crate::LimboError::dependent_objects(
-            format!(
-                "sequence {}",
-                resolver.with_schema(namespace.database_id, |schema| {
-                    connection.dialect().relation_name_in_messages(
-                        connection,
-                        schema,
-                        namespace.id,
-                        &normalized_name,
-                    )
-                })
-            ),
-            vec![usage],
-        ));
-    }
+        dropped,
+        &|| {
+            schema::refuse_drop_of_used_sequences(
+                resolver, connection, namespace, sequences, dropped,
+            )
+        },
+    )?;
     let database_id = namespace.database_id;
     let schema_cookie = program.begin_write_on_database(database_id, resolver)?;
 
@@ -1344,7 +1351,9 @@ pub fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     }
 
     // Bump schema version so other connections detect the change
@@ -1361,7 +1370,7 @@ pub fn translate_drop_sequence(
 /// Emits the removal of sequence `seq_name` of `namespace` from the schema
 /// and from the dialect's catalog. Returns false, emitting nothing,
 /// when the sequence does not exist.
-pub(crate) fn emit_drop_sequence(
+pub(super) fn emit_drop_sequence(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -1386,7 +1395,7 @@ pub(crate) fn emit_drop_sequence(
 
 /// Gives the sequence that the call `expr` of a sequence function names the
 /// namespace that it resolves to now. Returns whether the argument changed.
-pub(crate) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {
+pub(super) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return false;
     };
@@ -1408,22 +1417,21 @@ pub(crate) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> b
 /// the first of the search path that has a sequence of the name. None when
 /// no namespace has the sequence; an error when the qualifier names no
 /// namespace.
-pub(crate) fn sequence_namespace(
+pub(super) fn sequence_namespace(
     seq_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<Option<NamespaceRef>> {
-    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let namespace = if seq_name.namespace.is_some() {
         resolver.resolve_namespace(seq_name)?
     } else {
-        match resolver.find_existing_sequence(&normalized_name) {
+        match resolver.find_existing_sequence(seq_name.name.as_str()) {
             Some(namespace) => namespace,
             None => return Ok(None),
         }
     };
     let exists = resolver.with_schema(namespace.database_id, |schema| {
         schema
-            .get_sequence(namespace.id, &normalized_name)
+            .get_sequence(namespace.id, seq_name.name.as_str())
             .is_some()
     });
     Ok(exists.then_some(namespace))
@@ -1434,7 +1442,7 @@ pub(crate) fn sequence_namespace(
 /// own schema state, as PostgreSQL does for a `serial` column's sequence.
 /// The table must be in the sequence's namespace, have the column, and have
 /// the sequence's owner.
-pub fn translate_alter_sequence_owned_by(
+pub(super) fn translate_alter_sequence_owned_by(
     seq_name: &ast::QualifiedName,
     owner: Option<&(ast::QualifiedName, ast::Name)>,
     resolver: &Resolver,
@@ -1443,7 +1451,9 @@ pub fn translate_alter_sequence_owned_by(
 ) -> Result<()> {
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
-        bail_parse_error!("sequence \"{normalized_name}\" does not exist");
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
         bail_parse_error!("cannot change ownership of identity sequence");
@@ -1461,7 +1471,10 @@ pub fn translate_alter_sequence_owned_by(
                 })
             });
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
-                bail_parse_error!("relation \"{normalized_table}\" does not exist");
+                bail_error!(
+                    UndefinedTable,
+                    "relation \"{normalized_table}\" does not exist"
+                );
             };
             if table_namespace.database_id != namespace.database_id
                 || table_namespace.id != namespace.id
@@ -1470,9 +1483,10 @@ pub fn translate_alter_sequence_owned_by(
             }
             let Some(column_name) = table
                 .get_column(column.as_str())
-                .and_then(|(_, column)| column.name.clone())
+                .map(|(_, column)| column.name.clone())
             else {
-                bail_parse_error!(
+                bail_error!(
+                    UndefinedColumn,
                     "column \"{}\" of relation \"{normalized_table}\" does not exist",
                     column.as_str()
                 );
@@ -1525,17 +1539,15 @@ fn is_identity_sequence(resolver: &Resolver, namespace: NamespaceRef, sequence: 
             .any(|table| {
                 table.columns().iter().any(|column| {
                     column.identity.is_some()
-                        && column.name.as_deref().is_some_and(|column_name| {
-                            dialect
-                                .owned_sequences(
-                                    schema,
-                                    namespace.id,
-                                    &table.name.key(),
-                                    Some(column_name),
-                                )
-                                .iter()
-                                .any(|owned| owned == sequence)
-                        })
+                        && dialect
+                            .owned_sequences(
+                                schema,
+                                namespace.id,
+                                &table.name.key(),
+                                Some(column.name.as_str()),
+                            )
+                            .iter()
+                            .any(|owned| owned == sequence)
                 })
             })
     })
@@ -1544,7 +1556,7 @@ fn is_identity_sequence(resolver: &Resolver, namespace: NamespaceRef, sequence: 
 /// The namespace and bare name of the sequence `name` names: `schema.name`,
 /// the mangled name of a sequence of a namespace, or a bare name found on
 /// the search path. None when the schema or the sequence does not exist.
-pub(crate) fn resolve_sequence_name(
+pub(super) fn resolve_sequence_name(
     name: &str,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
@@ -1569,28 +1581,22 @@ pub(crate) fn resolve_sequence_name(
 }
 
 /// The namespace and bare name of the sequence that `expr` calls `nextval`,
-/// `currval` or `setval` on, when that sequence exists.
-pub(crate) fn sequence_called_by(
+/// `currval` or `setval` on, such as `nextval('s')`, when it exists.
+pub(super) fn sequence_called_by(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
-    // FIXME(pg-catalog): the typer doesn't type function calls yet, so this
-    // never sees a typed nextval, currval or setval. When it does, it must
-    // leave them untyped or this must match their pg_proc ids, or the
-    // dependency on the sequence is lost.
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };
-    if !is_sequence_function(name.as_str()) {
-        return None;
-    }
     let ast::Expr::Literal(ast::Literal::String(text)) = args.first()?.as_ref() else {
         return None;
     };
-    resolve_sequence_name(&crate::util::dequote(text), resolver)
+    is_sequence_function(name.as_str())
+        .then(|| resolve_sequence_name(&crate::util::dequote(text), resolver))?
 }
 
-pub(crate) fn is_sequence_function(name: &str) -> bool {
+pub(super) fn is_sequence_function(name: &str) -> bool {
     name.eq_ignore_ascii_case("nextval")
         || name.eq_ignore_ascii_case("currval")
         || name.eq_ignore_ascii_case("setval")

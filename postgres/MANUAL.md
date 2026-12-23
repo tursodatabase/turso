@@ -171,41 +171,28 @@ is cheaper on large tables.
 
 `pg_policy` lists the policies, with oids that stay the same for as long as
 the policy exists. Its `polqual` and `polwithcheck` columns hold the
-conditions as the text that `pg_get_expr(polqual, polrelid)` returns, printed
-as PostgreSQL prints them, with every operator in parentheses and casts such
-as `'x'::text` and `(1)::numeric`, rather than PostgreSQL's internal form.
-Conditions are printed this way when they use columns of type `boolean`,
-`smallint`, `integer`, `bigint`, `numeric(p, s)`, `text` or `varchar`,
-constants, comparisons, arithmetic, `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
-`IN` with a list of constants, `BETWEEN`, `LIKE`, role keywords such as
-`current_user`, `lower`, `upper`, `length`, `abs`, `COALESCE`,
-`(SELECT ...)` without `FROM`, and calls of functions made with
-`CREATE FUNCTION`. Such a call is printed with the schema of the function
-when the search path does not find the function without it, as in
-PostgreSQL, and only when each argument has the type of its parameter. Other
-conditions, such as ones with other
-functions, casts or `CASE`, are shown as `CREATE POLICY` wrote them, which
-PostgreSQL reads back but prints differently. `pg_policies` shows the same
+conditions in a form that only tursopg reads, and
+`pg_get_expr(polqual, polrelid)` prints them as PostgreSQL prints them, with
+every operator in parentheses and casts such as `'x'::text` and
+`(1)::numeric`. A call of a function made with `CREATE FUNCTION` is printed
+with the schema of the function when the search path does not find the
+function without it, as in PostgreSQL. A condition that tursopg cannot print
+fails with `0A000` when it is read. `pg_policies` shows the same
 policies by schema, table and role names, with their conditions printed the
 same way.
 
 `pg_get_expr(conbin, conrelid)` prints the `CHECK` constraints in
 `pg_constraint` the same way: `CHECK (owner LIKE 'a%')` is shown as
 `(owner ~~ 'a%'::text)`, and `pg_get_constraintdef` shows it as
-`CHECK ((owner ~~ 'a%'::text))`. `pg_get_constraintdef(oid, true)` prints the
-same text, without removing parentheses as PostgreSQL's pretty printing
-does. A `CHECK` condition with a form outside that list
-is shown as the engine stores it, which PostgreSQL may not read back: `LIKE`
-with a pattern that is not a constant, for example, is shown with the
-engine's own functions and operators.
+`CHECK ((owner ~~ 'a%'::text))`. `pg_get_constraintdef(oid, true)` removes
+parentheses as PostgreSQL's pretty printing does.
 
 `pg_get_expr(adbin, adrelid)` prints the column defaults and the expressions
 of generated columns in `pg_attrdef` the same way too. As in PostgreSQL, the
 cast of the whole default to the column's type is not printed, so
 `DEFAULT 7` in a `bigint` column is shown as `7`, and a quoted constant
-takes the type of its `text` or `varchar` column: `DEFAULT 'x'` is shown as
-`'x'::text`. A quoted constant in a column of another type, such as
-`DEFAULT '2020-01-01'` in a `date` column, is shown as the engine stores it.
+takes the type of its column: `DEFAULT 'x'` is shown as `'x'::text`, and
+`DEFAULT '2020-01-01'` in a `date` column as `'2020-01-01'::date`.
 
 Materialized views store the rows of their query when they are refreshed, so
 a role that reads a materialized view built on a table with row-level
@@ -286,10 +273,6 @@ SQLSTATE `0A000`:
   for each call, and tursopg can only put a body where the call is.
 - An aggregate or window function in the body, such as `sum(x)`,
   `stddev(x)` or `mode() WITHIN GROUP (ORDER BY x)`.
-- An argument other than a literal or a parameter, such as `count(*)` or a
-  column, for a parameter that the body does not read. The call fails. A
-  number, `true`, `false`, `NULL` and a string are literals. A literal with
-  a type, such as `date '2020-01-01'`, and a cast are not.
 - A function that calls itself, directly or through other functions. A
   call of it fails. `CREATE FUNCTION` fails for a new function whose body
   calls the function, because the function does not exist when tursopg
@@ -309,29 +292,22 @@ SQLSTATE `0A000`:
 - An uppercase letter or a dot in the name of the function or of its
   schema.
 - A function in the schema `pg_catalog` or `information_schema`.
-- A function with the name and number of parameters of a function that
-  tursopg or PostgreSQL has built in, such as `hex(x)`, `abs(a, b)` or
-  `left(a, b)`, in any schema. PostgreSQL creates the function, and a call
-  chooses between the two functions by the types of the arguments.
-- A call of a function in an index expression, in the `WHERE` clause of a
-  partial index, in a generated column, or in the `CHECK` or `DEFAULT` of a
-  domain.
-- `RETURNS SETOF`, `RETURNS TABLE`, `RETURNS void`, and `OUT`, `INOUT`,
-  `VARIADIC` and polymorphic (`anyelement`) parameters, and defaults for
-  parameters.
-- Parameters and results of array types or written with `%TYPE`, and of
-  types that you define, such as an enum or a domain.
+- A call of a function in a generated column, or in the `CHECK` or `DEFAULT`
+  of a domain.
+- `CREATE OR REPLACE FUNCTION` of a function that an index uses, in an
+  index expression or in the `WHERE` of a partial index, directly or
+  through the body of another function. PostgreSQL keeps the keys that the
+  index has for the rows. tursopg computes the key of a row again with the
+  new body when it deletes the row, and does not find the old key. A new
+  function, and a function that no index uses, can get a new body.
+- `RETURNS SETOF`, `RETURNS TABLE`, `RETURNS void`, and `OUT`, `INOUT` and
+  `VARIADIC` parameters, and defaults for parameters.
+- Parameters and results written with `%TYPE`.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM`, `WINDOW`, and `STRICT`
   on a function with parameters.
 - Two functions of one schema with the same name and the same number of
   parameters. Functions with different numbers of parameters can share a
   name.
-- A call without a schema of a function that two schemas of the search
-  path define with the same name and number of parameters, but with
-  different parameter types. PostgreSQL chooses the function by the types
-  of the arguments. tursopg takes the first schema that has the function,
-  which is the same function only when the parameter types are the same.
-  Write the schema in the call.
 - A call whose argument can give a different value each time it is
   computed, such as `random()`, for a parameter that the body reads more
   than once. PostgreSQL computes the argument once. A function that
@@ -349,19 +325,48 @@ SQLSTATE `42809`, as in PostgreSQL, because the function is not an
 aggregate or window function.
 
 The body is checked when the function is created: a function, table or
-column that it names has to exist. The value that the body selects is cast
-to the return type, also where PostgreSQL would report that the types do
-not match. A length or scale in the return type or in the type of a
+column that it names has to exist. This is also so when
+`check_function_bodies` is off, where PostgreSQL does not check the body.
+The value that the body selects is converted
+to the return type as an assignment is, and a body whose type has no
+assignment cast to the return type fails with `42P13`, as in PostgreSQL. A
+length or scale in the return type or in the type of a
 parameter, as in `varchar(2)` or `numeric(5,1)`, has no effect, as in
 PostgreSQL.
 
-An argument is cast to the type of its parameter, also where PostgreSQL
-finds no function for the types of the arguments: `add_one(1.5)` for
-`add_one(x int)` rounds the argument, and PostgreSQL reports `42883`.
+A call chooses its function by the types of the arguments, among the
+functions of the name in the schemas of the search path, as in PostgreSQL:
+`add_one(1.5)` for `add_one(x int)` fails with `42883`. Parameters and
+results can have array, enum, domain and polymorphic types, such as
+`anyelement`.
 
 A default, a `CHECK` constraint or a view that calls a function without a
 schema keeps the function that the name finds when it is created, as in
-PostgreSQL. A later change of the search path does not change it.
+PostgreSQL. A later change of the search path does not change it. A
+`CREATE TABLE` or `ALTER TABLE` statement whose defaults and `CHECK`
+constraints call functions of two schemas by one name without a schema, such
+as `abs(1, 2)` of `public` and `abs(v)` of `pg_catalog`, fails with `0A000`.
+Write the schema in one of the calls.
+
+The body of a function that a default or a `CHECK` constraint calls must
+name each function and each sequence of a user with its schema, as in
+`nextval('public.s')`. A stored default or constraint is read with no
+search path of a session, where PostgreSQL reads the body with the search
+path of the session that calls the function. A `CREATE TABLE`, `ALTER
+TABLE`, `CREATE FUNCTION`, `CREATE OR REPLACE FUNCTION` or `DROP FUNCTION`
+statement after which a stored default or constraint cannot be read fails
+with `0A000` and changes nothing.
+
+tursopg stores the expressions of an index, a generated column, a default,
+a `CHECK` constraint and a policy as text. It finds the functions that the
+text names again each time it loads the schema. PostgreSQL stores each
+expression with the oid of each function that it calls. The two give the
+same function, because tursopg refuses a second function with the name and
+the number of parameters of a function of the same schema or of a built-in
+function (see the list above). As in PostgreSQL, an index keeps the keys that
+it has when `CREATE OR REPLACE FUNCTION` changes the body of a function that
+its expression calls. `REINDEX` is not supported: drop the index and create
+it again after such a change.
 
 A function is created in the schema that its name gives, or else in the
 first schema of the search path. A call without a schema finds a built-in
@@ -511,8 +516,7 @@ The statement fails, and drops none of its roles, when a role:
 - is the current role or the role the session logged in as (SQLSTATE 55006);
 - is `postgres` or one of PostgreSQL's predefined roles, such as
   `pg_database_owner` or `pg_monitor`, which the database needs (SQLSTATE
-  2BP01). This is so even with `IF EXISTS`, though Turso has no role but
-  `pg_database_owner` of these;
+  2BP01). This is so even with `IF EXISTS`;
 - owns a table, view, materialized view or sequence, has privileges on one
   or on a schema, or is a role of a row-level security policy (SQLSTATE
   2BP01). A policy
@@ -569,10 +573,12 @@ a table or materialized view only when it owns it or `SELECT` on it
 was granted to it or to `PUBLIC`, and an owner that revoked `SELECT` from
 itself with `REVOKE` no longer reads it; otherwise reading it, directly or through
 a join, subquery or CTE, fails with `permission denied for table` (SQLSTATE
-42501). The engine's own tables, which have no row in `pg_class`, can only be read and
-written by a superuser: the `__turso_internal_*` tables, which hold catalogs
-such as the roles and the privileges of each table, and the counter that
-gives the oids.
+42501). No statement can name the engine's own tables, which have no row in
+`pg_class`: the `__turso_internal_*` tables, which hold catalogs such as the
+roles and the privileges of each table, the schema table `sqlite_schema`, and
+the counter that gives the oids. A statement that names one fails for every
+role with `relation "..." does not exist` (SQLSTATE 42P01), as PostgreSQL
+answers for a relation that it does not have.
 Roles read the catalogs through `pg_class`, `pg_roles` and the other
 `pg_catalog` views. Every role reads `pg_description`, and no statement of a
 user writes it. `COMMENT ON` writes it for the owner of the object.
@@ -647,13 +653,69 @@ under `CREATE POLICY`. As in PostgreSQL, row-level security
 does not apply to `TRUNCATE`, which removes every row. A constraint error
 shows the values of the row or key (`Failing row contains ...`, `Key ...
 already exists`) only to a role with `SELECT` on the table; PostgreSQL also
-shows the values that the statement itself gave. Column
-privileges, `WITH GRANT OPTION`, `GRANTED BY`, and `GRANT` on other kinds of
+shows the values that the statement itself gave.
+`WITH GRANT OPTION`, `GRANTED BY`, and `GRANT` on other kinds of
 objects fail as not supported (SQLSTATE 0A000), so that a script never
 believes it changed what a role may do when it did not. `REVOKE` takes
 privileges away again. A role also has the privileges of the roles it
 inherits from (see `GRANT` of roles), and a role with the owner's privileges
 grants as the owner.
+
+As in PostgreSQL, a statement checks the privileges on the tables it reads
+and writes each time it starts to run, not when it is prepared. So a
+statement that also has another error, such as a column that does not exist,
+reports that error and not the missing privilege, and a role without the
+privileges can `PREPARE` the statement, and `EXECUTE` fails. When a role lacks
+privileges on several tables, the error names the table that the statement
+writes first, then the tables of a query before the tables of the queries
+inside it. PostgreSQL orders the tables of subqueries in `WHERE` and in the
+select list by rules of its planner, so for those the error can name another
+of the tables. An error that PostgreSQL finds before it runs the statement
+and tursopg finds only while it runs it, such as a text value that is not a
+number or a division of constants by zero, comes after the missing privilege
+and not before it.
+
+`GRANT SELECT (id, title) ON posts TO role` gives a privilege on single
+columns of a table. The privileges that a column can have are `SELECT`,
+`INSERT`, `UPDATE` and `REFERENCES`; another one fails with `invalid
+privilege type ... for column` (SQLSTATE 0LP01). The privileges of a column
+are stored in a list of the column, which `pg_attribute.attacl` shows, and
+`information_schema.column_privileges` lists them together with the
+privileges on the table. As in PostgreSQL, a statement may use a column when
+its role has the privilege on the table or on that column:
+
+- `SELECT`, `COPY`, `WHERE` and `RETURNING` need `SELECT` on each column
+  that they read. `SELECT *` fails when one column is not allowed. A
+  statement that reads no column, such as `SELECT count(*) FROM posts`, needs
+  `SELECT` on one column.
+- `INSERT` and `UPDATE` need the privilege on each column that they give a
+  value to, also when the value is `DEFAULT`. `INSERT ... DEFAULT VALUES`
+  needs `INSERT` on one column.
+- `ON CONFLICT` needs `SELECT` on each column that its conflict target names
+  and that `DO UPDATE` reads, from the row that conflicts or from `excluded`,
+  and `UPDATE` on each column that `DO UPDATE` sets.
+- A foreign key needs `REFERENCES` on each column that it refers to.
+- `DELETE` and `TRUNCATE` have no privilege on columns.
+
+A statement that the role may not run fails with `permission denied for
+table` (SQLSTATE 42501). A `REVOKE` on the table takes the same privileges
+away from each column too, and `ALTER TABLE ... RENAME COLUMN` and `DROP
+COLUMN` keep the lists in step. A role that the list of a column names
+cannot be dropped. A policy of row-level security may read a column that the
+role may not. A statement checks the privileges on columns each time it starts
+to run, like the privileges on tables.
+
+`GRANT` or `REVOKE` of a privilege on a column of a sequence, which
+PostgreSQL runs, fails as not supported (SQLSTATE 0A000). When a write breaks
+a constraint, the error shows the values of the row or the key only to a role
+with `SELECT` on the table. PostgreSQL also shows the values of the columns
+that the role has `SELECT` on.
+
+tursopg lets a statement name the rowid of a table, as `rowid`, which
+PostgreSQL does not have. No privilege on a column covers the rowid. A
+statement that reads the rowid needs `SELECT` on the table. A statement that
+gives the rowid a value needs `INSERT` or `UPDATE` on the table, or on the
+integer primary key column when the table has one.
 
 `GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
 stored in the schema's access control list, which `pg_namespace.nspacl`
@@ -766,8 +828,10 @@ As with `GRANT`, the table's owner may revoke, and a superuser revokes as
 the owner, so only the entries that the owner gave change. Any other role
 gets `permission denied for table` (SQLSTATE 42501), unless the list gives
 it a privilege on the table, when the statement succeeds and changes
-nothing, as in PostgreSQL, which warns. `REVOKE GRANT OPTION FOR`, `GRANTED
-BY`, column privileges and `REVOKE` on other kinds of objects fail as not
+nothing, as in PostgreSQL, which warns. `REVOKE SELECT (id) ON posts FROM
+role` takes a privilege on single columns away, as described under `GRANT`.
+`REVOKE GRANT OPTION FOR`, `GRANTED
+BY` and `REVOKE` on other kinds of objects fail as not
 supported (SQLSTATE 0A000). So does
 `REVOKE` on a catalog view such as `pg_catalog.pg_roles` or
 `information_schema.schemata`, and `ON ALL TABLES IN SCHEMA` `pg_catalog` or
@@ -816,13 +880,22 @@ where role_specification can be:
 - Being a member of the `postgres` role gives its privileges, but does not
   make a role a superuser.
 
+A member of `pg_read_all_data` has `SELECT` on every relation and `USAGE`
+on every schema. A member of `pg_write_all_data` has `INSERT`, `UPDATE` and
+`DELETE` on every relation and `USAGE` on every schema. Row-level security
+still applies to them.
+
 `pg_auth_members` shows the memberships, with `postgres` as the grantor.
 Memberships are stored in the database file and survive reopening it.
 
 **Parameters:**
 
 - `role_name`: An existing role. `pg_database_owner` cannot have members
-  (SQLSTATE 0A000).
+  (SQLSTATE 0A000). Of PostgreSQL's other predefined roles, only
+  `pg_read_all_data` and `pg_write_all_data` can be granted. A grant of
+  another one, such as `pg_monitor`, fails with SQLSTATE 0A000, because
+  Turso cannot give a member what the role gives in PostgreSQL. A `REVOKE`
+  of it is accepted.
 - `role_specification`: An existing role, or `CURRENT_ROLE`/`CURRENT_USER`
   for the role the session runs as now, or `SESSION_USER` for the role the
   session logged in as. `pg_database_owner` cannot be a member of a role

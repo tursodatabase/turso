@@ -1,15 +1,15 @@
 use crate::alloc::{
-    ConcurrentAllocator, TryReserveError, TursoAllocator, TursoIteratorExt, TursoVecExt, Vec,
-    ALLOC_ERR_MSG,
+    ConcurrentAllocator, TryReserveError, TursoAllocator, TursoIteratorExt, TursoTryNewExt,
+    TursoVecExt, Vec, ALLOC_ERR_MSG,
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
-    RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    DeleteRowStateMachine, DialectStateRows, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey,
+    RowVersion, RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::sqlite_schema_row::{
-    types_table_root_page, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
+    state_table_root_pages, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -318,7 +318,9 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     checkpoint_lock: Arc<TursoRwLock>,
     /// All committed versions to write to the B-tree, with the `RowID` of their chain.
     /// In the case of CREATE TABLE / DROP TABLE ops, contains a [SpecialWrite] to create/destroy the B-tree.
-    write_set: Vec<(RowID, RowVersion, Option<SpecialWrite>)>,
+    /// The [SpecialWrite] is boxed: few versions have one, and the list has an entry for
+    /// each version that the checkpoint writes.
+    write_set: Vec<(RowID, RowVersion, Option<Box<SpecialWrite>>)>,
     /// State machine for writing rows to the B-tree
     write_row_state_machine: Option<StateMachine<WriteRowStateMachine>>,
     /// State machine for deleting rows from the B-tree
@@ -395,13 +397,19 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     /// Positive roots whose btrees were destroyed in this checkpoint's pager write.
     /// Only these may be removed from `dropped_root_pages` at publish.
     freed_root_pages: HashSet<i64>,
-    /// Table rowids whose pager write or delete finished this checkpoint.
-    /// GC stamps only these, after pager commit. Stamping a skip-write makes
-    /// scans fall through to a B-tree that never got the row.
-    written_table_rowids: HashSet<(MVTableId, i64)>,
-    /// `index_write_set` slots whose pager write or delete finished. Slots, not
-    /// keys: `SortableIndexKey` is not `Hash`.
-    written_index_slots: HashSet<usize>,
+    /// For each entry of `write_set`, whether it is a table row whose pager write
+    /// or delete finished this checkpoint. GC stamps only these rows, after pager
+    /// commit. Stamping a skip-write makes scans fall through to a B-tree that
+    /// never got the row. The write set is sorted by row, so all the entries of a
+    /// row are next to each other, and a row is written when one of its entries is.
+    /// One flag for each entry takes a byte, where a set of rowids took 17 bytes
+    /// or more for each row.
+    written_table_rows: crate::alloc::Vec<bool>,
+    /// For each entry of `index_write_set`, whether its pager write or delete
+    /// finished this checkpoint. GC stamps only these index rows, for the reason
+    /// that `written_table_rows` gives. One flag for each entry takes a byte,
+    /// where a set of positions took 9 bytes or more for each entry.
+    written_index_rows: crate::alloc::Vec<bool>,
     /// Table rows that need no pager write because the B-tree already matches them after
     /// this checkpoint: rows of tables destroyed by it, and rows deleted before they were
     /// ever written. GC stamps them like written rows, otherwise it never reclaims them.
@@ -1003,8 +1011,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             staged_roots: crate::alloc::vec![],
             ended_created_roots: HashSet::default(),
             freed_root_pages: HashSet::default(),
-            written_table_rowids: HashSet::default(),
-            written_index_slots: HashSet::default(),
+            written_table_rows: crate::alloc::vec![],
+            written_index_rows: crate::alloc::vec![],
             unwritten_table_rows: crate::alloc::vec![],
             unwritten_index_rows: crate::alloc::vec![],
         }
@@ -1234,14 +1242,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// A stable sort of the entries allocates scratch space for a copy of all of them, which
     /// was the largest allocation of a checkpoint. This sorts the positions of the entries,
     /// and then moves each entry to its place along the cycles of the permutation.
+    ///
+    /// The positions are all different, thus an unstable sort that compares equal entries by
+    /// position gives the order of a stable sort. Unlike a stable sort, it needs no scratch
+    /// space.
     #[turso_macros::spec(ensures: |out| out.is_err()
         || write_set.is_sorted_by(|a, b| Self::write_set_order(a) <= Self::write_set_order(b)))]
     fn sort_write_set(
-        write_set: &mut [(RowID, RowVersion, Option<SpecialWrite>)],
+        write_set: &mut [(RowID, RowVersion, Option<Box<SpecialWrite>>)],
     ) -> std::result::Result<(), TryReserveError> {
         let mut order: Vec<usize> = (0..write_set.len()).try_collect()?;
-        order.sort_by(|&a, &b| {
-            Self::write_set_order(&write_set[a]).cmp(&Self::write_set_order(&write_set[b]))
+        order.sort_unstable_by(|&a, &b| {
+            Self::write_set_order(&write_set[a])
+                .cmp(&Self::write_set_order(&write_set[b]))
+                .then(a.cmp(&b))
         });
         // `order[i]` is the position of the entry that goes to position `i`. Each step of a
         // cycle moves one entry to its place, and marks the place as done.
@@ -1261,7 +1275,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// The sort key of an entry of the write set: the table id, descending, and then the row
     /// id.
     fn write_set_order(
-        (row_id, _, _): &(RowID, RowVersion, Option<SpecialWrite>),
+        (row_id, _, _): &(RowID, RowVersion, Option<Box<SpecialWrite>>),
     ) -> (std::cmp::Reverse<MVTableId>, &RowKey) {
         (std::cmp::Reverse(row_id.table_id), &row_id.row_id)
     }
@@ -1458,6 +1472,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             if should_write_to_btree {
                 tracing::trace!("adding to write_set {:?}", (key, &version, &special_write));
                 with_mvcc_checkpoint_allocation_site!(CheckpointWriteSet, {
+                    let special_write = special_write
+                        .map(<Box<SpecialWrite> as TursoTryNewExt<_>>::try_new)
+                        .transpose()?;
                     self.write_set
                         .try_push((key.clone(), version, special_write))?;
                 });
@@ -1830,7 +1847,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn get_current_row_version(
         &self,
         write_set_index: usize,
-    ) -> Option<&(RowID, RowVersion, Option<SpecialWrite>)> {
+    ) -> Option<&(RowID, RowVersion, Option<Box<SpecialWrite>>)> {
         self.write_set.get(write_set_index)
     }
 
@@ -1838,7 +1855,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn get_current_row_version_mut(
         &mut self,
         write_set_index: usize,
-    ) -> Option<&mut (RowID, RowVersion, Option<SpecialWrite>)> {
+    ) -> Option<&mut (RowID, RowVersion, Option<Box<SpecialWrite>>)> {
         self.write_set.get_mut(write_set_index)
     }
 
@@ -2192,6 +2209,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
     /// Passive auto-checkpoint publish: clock-ordered apply (no RW lock). Caller must have
     /// already acquired the publish drain bit via `try_begin_passive_publish_window`.
+    #[spec(requires: self.mvstore.checkpoint_publish_in_progress.load(Ordering::Acquire))]
     fn apply_passive_publish_window_ordered(&mut self, materialized_at: WalPos) -> Result<()> {
         let mut publish_err = None;
         // SAFETY: `apply_checkpoint_publish_window` mutates only this state machine and the
@@ -2267,7 +2285,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 }
                 let row_id = &self.write_set[current].0;
                 let written = match row_id.row_id {
-                    RowKey::Int(n) => self.written_table_rowids.contains(&(row_id.table_id, n)),
+                    RowKey::Int(_) => self.write_set[current..]
+                        .iter()
+                        .zip(&self.written_table_rows[current..])
+                        .take_while(|((entry_row_id, _, _), _)| entry_row_id == row_id)
+                        .any(|(_, written)| *written),
                     RowKey::Record(_) => false,
                 };
                 (row_id, written)
@@ -2354,7 +2376,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     (
                         row_id.table_id,
                         sortable_key,
-                        self.written_index_slots.contains(&current),
+                        self.written_index_rows[current],
                     )
                 } else {
                     let (index_id, sortable_key) =
@@ -2406,16 +2428,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     fn record_written_table_row(&mut self, write_set_index: usize) {
-        let Some(row_id) = self
-            .get_current_row_version(write_set_index)
-            .map(|(row_id, _, _)| row_id.clone())
-        else {
+        let Some((row_id, _, _)) = self.get_current_row_version(write_set_index) else {
             return;
         };
-        let RowKey::Int(n) = row_id.row_id else {
+        if !matches!(row_id.row_id, RowKey::Int(_)) {
             return;
-        };
-        self.written_table_rowids.insert((row_id.table_id, n));
+        }
+        // BeginPagerTxn made a flag for each entry of the write set.
+        self.written_table_rows[write_set_index] = true;
     }
 
     /// Stages synthetic `persistent_tx_ts_max` row into the checkpoint write set
@@ -2687,11 +2707,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 // sets, so free the room that they do not use.
                 self.write_set.shrink_to_fit();
                 self.index_write_set.shrink_to_fit();
-                // Each table row that the next states write or delete adds its rowid to this
-                // set, so the set gets the room for all of them now. A set that grows keeps its
-                // old and its new table at each growth, while the write set is also live.
-                self.written_table_rowids
-                    .try_reserve(self.write_set.len())?;
+                // Each table row and index row that the next states write or delete sets
+                // its flag.
+                self.written_table_rows = crate::alloc::try_vec![false; self.write_set.len()]?;
+                self.written_index_rows =
+                    crate::alloc::try_vec![false; self.index_write_set.len()]?;
                 self.state = CheckpointState::WriteRow {
                     write_set_index: 0,
                     requires_seek: true,
@@ -2741,7 +2761,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     (
                         row_version.column_count(row_id),
                         row_id.table_id,
-                        *special_write,
+                        special_write.as_deref().copied(),
                         drop_ts,
                     )
                 };
@@ -3203,7 +3223,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 match write_row_state_machine.step(&())? {
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),
                     IOResult::Done(_) => {
-                        self.written_index_slots.insert(index_write_set_index);
+                        self.written_index_rows[index_write_set_index] = true;
                         self.state = CheckpointState::WriteIndexRow {
                             index_write_set_index: index_write_set_index + 1,
                             requires_seek: true,
@@ -3227,7 +3247,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 match delete_row_state_machine.step(&())? {
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),
                     IOResult::Done(_) => {
-                        self.written_index_slots.insert(index_write_set_index);
+                        self.written_index_rows[index_write_set_index] = true;
                         self.state = CheckpointState::WriteIndexRow {
                             index_write_set_index: index_write_set_index + 1,
                             requires_seek: true,
@@ -3873,26 +3893,35 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
 /// checkpoint: scans the on-disk `sqlite_schema` B-tree (root page 1) and overlays the
 /// MVCC delta visible at `snapshot_ts`, matching exactly the rows the checkpoint
 /// collects. The live schema would include post-snapshot objects and mis-map index ids.
-/// It then reads the types table the same way, because indexes take their columns'
-/// type orders from the CREATE TYPE statements stored there.
+/// It then reads the dialect's state tables ([crate::dialect::SchemaFacts::state_tables])
+/// the same way, because indexes take their columns' types, such as a domain or an enum,
+/// from the dialect state. The connection that runs the checkpoint can have older types.
 enum BuildLocalSchemaViewState {
     Rewind,
     ReadRowid,
     ReadRecord { rowid: i64 },
     Advance,
     MergeMvccDelta,
-    StartTypesScan,
+    StartNextScan,
     Done,
 }
 
-pub struct BuildLocalSchemaViewStateMachine<
+/// A state table that the checkpoint reads after `sqlite_schema`.
+struct StateTableScan {
+    table: &'static str,
+    table_id: MVTableId,
+    /// The root page of its B-tree. None when no checkpoint has written the table yet.
+    btree_root_page: Option<i64>,
+}
+
+struct BuildLocalSchemaViewStateMachine<
     Clock: LogicalClock,
     A: ConcurrentAllocator = TursoAllocator,
 > {
     pager: Arc<Pager>,
     /// Cursor over the B-tree of the table being scanned.
     cursor: BTreeCursor,
-    /// The table being scanned: sqlite_schema, then the types table.
+    /// The table being scanned: sqlite_schema, then each state table.
     table_id: MVTableId,
     mvstore: Arc<MvStore<Clock, A>>,
     connection: Arc<Connection>,
@@ -3902,6 +3931,12 @@ pub struct BuildLocalSchemaViewStateMachine<
     rows: HashMap<i64, ImmutableRecordRef<'static>>,
     /// The sqlite_schema rows, once that scan is done.
     schema_rows: Option<HashMap<i64, ImmutableRecordRef<'static>>>,
+    /// The state tables still to scan, the next one last.
+    state_scans: std::vec::Vec<StateTableScan>,
+    /// The state table being scanned.
+    state_table: Option<&'static str>,
+    /// All rows of the state tables at `snapshot_ts`.
+    state_rows: std::vec::Vec<crate::dialect::SchemaStateRow>,
     finalized: bool,
 }
 
@@ -3927,8 +3962,43 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
             state: BuildLocalSchemaViewState::Rewind,
             rows: HashMap::default(),
             schema_rows: None,
+            state_scans: std::vec::Vec::new(),
+            state_table: None,
+            state_rows: std::vec::Vec::new(),
             finalized: false,
         }
+    }
+
+    /// The state tables in the snapshot's `sqlite_schema` rows, in the order of
+    /// [crate::dialect::SchemaFacts::state_tables], the first one last.
+    fn state_table_scans(
+        &self,
+        schema_rows: &HashMap<i64, ImmutableRecordRef<'static>>,
+    ) -> Result<std::vec::Vec<StateTableScan>> {
+        let state_tables = self.connection.dialect().facts().schema.state_tables;
+        let mut scans = std::vec::Vec::new();
+        let records = schema_rows.values().map(|record| record.get_payload());
+        for (table, root_page) in state_table_root_pages(state_tables, records)? {
+            let table_id = self
+                .mvstore
+                .try_get_table_id_from_root_page_at(root_page, self.snapshot_ts)
+                .expect("a state table in the snapshot's sqlite_schema must have a table id");
+            let btree_root_page = self.mvstore.resolve_root_page(root_page);
+            scans.push(StateTableScan {
+                table,
+                table_id,
+                btree_root_page: (btree_root_page > 0).then_some(btree_root_page),
+            });
+        }
+        scans.sort_by_key(|scan| {
+            std::cmp::Reverse(
+                state_tables
+                    .iter()
+                    .position(|table| *table == scan.table)
+                    .expect("the scan is of a state table"),
+            )
+        });
+        Ok(scans)
     }
 
     /// Overlay the in-memory MVCC versions of the scanned table onto the rows read
@@ -4038,38 +4108,45 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
             },
             BuildLocalSchemaViewState::MergeMvccDelta => {
                 self.merge_mvcc_delta();
-                self.state = if self.schema_rows.is_none() {
-                    BuildLocalSchemaViewState::StartTypesScan
-                } else {
-                    BuildLocalSchemaViewState::Done
-                };
+                let rows = std::mem::take(&mut self.rows);
+                match self.state_table {
+                    None => {
+                        self.state_scans = self.state_table_scans(&rows)?;
+                        self.schema_rows = Some(rows);
+                    }
+                    Some(table) => {
+                        let mut rows: std::vec::Vec<_> = rows.into_iter().collect();
+                        rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+                        for (rowid, record) in rows {
+                            self.state_rows.push(crate::dialect::SchemaStateRow {
+                                table,
+                                rowid,
+                                // The dialect API takes a std Vec and the record gives a Vec
+                                // of core's allocator. On stable they are the same type.
+                                values: Some(record.get_values_owned()?.into_iter().collect()),
+                            });
+                        }
+                    }
+                }
+                self.state = BuildLocalSchemaViewState::StartNextScan;
                 Ok(TransitionResult::Continue)
             }
-            BuildLocalSchemaViewState::StartTypesScan => {
-                let schema_rows = std::mem::take(&mut self.rows);
-                let types_table_root_page = if self.connection.experimental_custom_types_enabled() {
-                    types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                } else {
-                    None
-                };
-                self.schema_rows = Some(schema_rows);
-                let Some(root_page) = types_table_root_page else {
+            BuildLocalSchemaViewState::StartNextScan => {
+                let Some(scan) = self.state_scans.pop() else {
                     self.state = BuildLocalSchemaViewState::Done;
                     return Ok(TransitionResult::Continue);
                 };
-                self.table_id = self
-                    .mvstore
-                    .try_get_table_id_from_root_page_at(root_page, self.snapshot_ts)
-                    .expect("types table in the snapshot's sqlite_schema must have a table id");
-                // A types table that no checkpoint has written yet has no B-tree.
-                let btree_root_page = self.mvstore.resolve_root_page(root_page);
-                if btree_root_page > 0 {
-                    // The types table has two columns: name and sql.
-                    self.cursor = BTreeCursor::new_table(self.pager.clone(), btree_root_page, 2);
-                    self.state = BuildLocalSchemaViewState::Rewind;
-                } else {
-                    self.state = BuildLocalSchemaViewState::MergeMvccDelta;
-                }
+                self.state_table = Some(scan.table);
+                self.table_id = scan.table_id;
+                // A state table that no checkpoint has written yet has no B-tree.
+                self.state = match scan.btree_root_page {
+                    Some(root_page) => {
+                        // BTreeCursor does not use the column count.
+                        self.cursor = BTreeCursor::new_table(self.pager.clone(), root_page, 0);
+                        BuildLocalSchemaViewState::Rewind
+                    }
+                    None => BuildLocalSchemaViewState::MergeMvccDelta,
+                };
                 Ok(TransitionResult::Continue)
             }
             BuildLocalSchemaViewState::Done => {
@@ -4077,14 +4154,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                 let schema_rows = self
                     .schema_rows
                     .as_ref()
-                    .expect("sqlite_schema is scanned before the types table");
-                // The scan after sqlite_schema, if any, was of the types table.
-                let mut type_rows: std::vec::Vec<_> = self.rows.iter().collect();
-                type_rows.sort_unstable_by_key(|(rowid, _)| **rowid);
-                let type_sqls = type_rows
-                    .into_iter()
-                    .map(|(_, record)| Schema::type_sql_from_record(record))
-                    .collect::<Result<std::vec::Vec<_>>>()?;
+                    .expect("sqlite_schema is scanned before the state tables");
                 let tvfs = MvStore::<Clock, A>::capture_table_valued_functions(
                     &self.connection.schema.read(),
                 );
@@ -4103,7 +4173,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                     schema_rows
                         .iter()
                         .map(|(rowid, record)| (*rowid, record.get_payload())),
-                    &type_sqls,
+                    DialectStateRows::All(&self.state_rows),
                     schema_cookie,
                     &tvfs,
                 )?;
@@ -4186,7 +4256,7 @@ mod tests {
             (-1, 2),
             (-3, 1),
         ];
-        let mut write_set: std::vec::Vec<(RowID, RowVersion, Option<SpecialWrite>)> = keys
+        let mut write_set: std::vec::Vec<(RowID, RowVersion, Option<Box<SpecialWrite>>)> = keys
             .iter()
             .enumerate()
             .map(|(id, &(table_id, row_id))| {
@@ -4215,7 +4285,7 @@ mod tests {
         CheckpointStateMachine::<crate::mvcc::clock::MvccClock>::sort_write_set(&mut write_set)
             .unwrap();
 
-        let version_ids = |set: &[(RowID, RowVersion, Option<SpecialWrite>)]| {
+        let version_ids = |set: &[(RowID, RowVersion, Option<Box<SpecialWrite>>)]| {
             set.iter()
                 .map(|(_, version, _)| version.id)
                 .collect::<std::vec::Vec<_>>()

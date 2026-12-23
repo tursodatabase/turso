@@ -30,7 +30,7 @@ mod allocation_fault;
 pub mod chaotic_btree;
 pub mod chaotic_elle;
 pub mod elle;
-pub mod error_handling;
+mod error_handling;
 pub mod fts;
 mod io;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
@@ -38,7 +38,7 @@ pub mod multiprocess;
 pub mod operations;
 pub mod properties;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
-pub mod protocol;
+mod protocol;
 pub mod swarm;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
 pub mod worker;
@@ -124,7 +124,7 @@ impl<T> SamplesContainer<T> {
     }
 
     /// Add a sample. Uses reservoir sampling to maintain bounded memory.
-    pub fn add(&mut self, value: T, rng: &mut ChaCha8Rng) {
+    fn add(&mut self, value: T, rng: &mut ChaCha8Rng) {
         self.total_added += 1;
         if self.samples.len() < self.capacity {
             self.samples.push(value);
@@ -138,7 +138,7 @@ impl<T> SamplesContainer<T> {
     }
 
     /// Pick a random sample, if any exist.
-    pub fn pick(&self, rng: &mut ChaCha8Rng) -> Option<&T> {
+    fn pick(&self, rng: &mut ChaCha8Rng) -> Option<&T> {
         if self.samples.is_empty() {
             None
         } else {
@@ -182,23 +182,23 @@ impl<K: Ord + Clone, V: Clone> MergableMap<K, V> {
     }
 
     /// Insert a value. Removes any existing tombstone.
-    pub fn insert(&mut self, key: K, value: V) {
+    fn insert(&mut self, key: K, value: V) {
         self.data.insert(key, Some(value));
     }
 
     /// Remove a key by inserting a tombstone.
-    pub fn remove(&mut self, key: &K) {
+    fn remove(&mut self, key: &K) {
         self.data.insert(key.clone(), None);
     }
 
     /// Check if a key exists (not tombstoned).
-    pub fn contains_key(&self, key: &K) -> bool {
+    fn contains_key(&self, key: &K) -> bool {
         self.data.get(key).is_some_and(|v| v.is_some())
     }
 
     /// Pick a random key-value pair within the given bounds.
     /// Returns None if no live entries exist in the range.
-    pub fn pick_range(
+    fn pick_range(
         &self,
         lower: Bound<&K>,
         upper: Bound<&K>,
@@ -219,7 +219,7 @@ impl<K: Ord + Clone, V: Clone> MergableMap<K, V> {
     }
 
     /// Pick a random key-value pair from the entire map.
-    pub fn pick(&self, rng: &mut ChaCha8Rng) -> Option<(&K, &V)> {
+    fn pick(&self, rng: &mut ChaCha8Rng) -> Option<(&K, &V)> {
         self.pick_range(Bound::Unbounded, Bound::Unbounded, rng)
     }
 
@@ -233,17 +233,17 @@ impl<K: Ord + Clone, V: Clone> MergableMap<K, V> {
     }
 
     /// Get the number of live (non-tombstoned) entries.
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.data.values().filter(|v| v.is_some()).count()
     }
 
     /// Check if the map has no live entries.
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Iterate over live entries.
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.data
             .iter()
             .filter_map(|(k, v)| v.as_ref().map(|val| (k, val)))
@@ -325,13 +325,13 @@ pub struct WhopperOpts {
 #[derive(Debug, Clone)]
 pub struct SchemaBias {
     /// Probability that a generated table uses a non-integer PRIMARY KEY
-    pub non_rowid_pk_prob: f64,
+    non_rowid_pk_prob: f64,
     /// Probability that a column is UNIQUE (autoindex)
-    pub unique_col_prob: f64,
-    pub num_tables_range: std::ops::RangeInclusive<u32>,
-    pub num_columns_range: std::ops::RangeInclusive<u32>,
+    unique_col_prob: f64,
+    num_tables_range: std::ops::RangeInclusive<u32>,
+    num_columns_range: std::ops::RangeInclusive<u32>,
     /// Initial rows per table. Rows are guaranteed unique, so that INSERTs won't fail.
-    pub initial_rows_per_table: u32,
+    initial_rows_per_table: u32,
 }
 
 impl Default for SchemaBias {
@@ -533,16 +533,16 @@ impl WhopperOpts {
 #[derive(Debug, Clone)]
 pub struct SequenceParams {
     pub start: i64,
-    pub increment: i64,
-    pub min_value: i64,
-    pub max_value: i64,
-    pub cycle: bool,
+    increment: i64,
+    min_value: i64,
+    max_value: i64,
+    cycle: bool,
 }
 
 /// Persisted user sequence state reconstructed after a simulator restart.
 #[derive(Debug, Clone)]
 pub struct PersistedSequenceState {
-    pub params: SequenceParams,
+    params: SequenceParams,
     pub watermark: i64,
 }
 
@@ -585,7 +585,7 @@ pub enum StepResult {
     WalSizeLimitExceeded,
 }
 
-pub struct SimulatorFiber {
+struct SimulatorFiber {
     connection: Arc<Connection>,
     yield_injector: Arc<SimulatorYieldInjector>,
     state: FiberState,
@@ -608,23 +608,23 @@ pub struct SimulatorFiber {
 #[derive(Debug, Clone)]
 pub struct SimulatorState {
     /// Schema tables
-    pub tables: MergableMap<String, Table>,
+    tables: MergableMap<String, Table>,
     /// Active indexes: index_name -> table_name
-    pub indexes: MergableMap<String, String>,
+    indexes: MergableMap<String, String>,
     /// Simple key-value tables for SimpleSelectWorkload/SimpleInsertWorkload
-    pub simple_tables: MergableMap<String, ()>,
+    simple_tables: MergableMap<String, ()>,
     /// Sample of inserted keys per table for use in selects
-    pub simple_tables_keys: HashMap<String, SamplesContainer<String>>,
+    simple_tables_keys: HashMap<String, SamplesContainer<String>>,
     /// Elle tables for consistency checking
-    pub elle_tables: MergableMap<String, ()>,
+    elle_tables: MergableMap<String, ()>,
     /// Created sequences: seq_name -> parameters
-    pub sequences: MergableMap<String, SequenceParams>,
+    sequences: MergableMap<String, SequenceParams>,
     /// Tables with sequence-backed DEFAULT columns: table_name -> seq_name
-    pub seq_default_tables: MergableMap<String, String>,
+    seq_default_tables: MergableMap<String, String>,
     /// Counter for generating unique execution IDs
     pub execution_id: u64,
     /// Counter for generating unique transaction IDs
-    pub txn_id: u64,
+    txn_id: u64,
 }
 
 impl SimulatorState {
@@ -649,14 +649,14 @@ impl SimulatorState {
             txn_id: 0,
         }
     }
-    pub fn tables_vec(&self) -> Vec<Table> {
+    fn tables_vec(&self) -> Vec<Table> {
         self.tables.iter().map(|(_, t)| t.clone()).collect()
     }
-    pub fn gen_execution_id(&mut self) -> u64 {
+    fn gen_execution_id(&mut self) -> u64 {
         self.execution_id += 1;
         self.execution_id
     }
-    pub fn gen_txn_id(&mut self) -> u64 {
+    fn gen_txn_id(&mut self) -> u64 {
         self.txn_id += 1;
         self.txn_id
     }
@@ -684,8 +684,8 @@ pub struct Whopper {
     pub rng: ChaCha8Rng,
     pub current_step: usize,
     pub max_steps: usize,
-    pub max_drain_steps: usize,
-    pub seed: u64,
+    max_drain_steps: usize,
+    seed: u64,
     pub stats: Stats,
     /// Chaotic workload profiles: (probability, name, profile).
     chaotic_profiles: Vec<(f64, &'static str, Box<dyn ChaoticWorkloadProfile>)>,
@@ -1767,7 +1767,7 @@ impl Whopper {
     }
 }
 
-pub fn create_initial_indexes(rng: &mut ChaCha8Rng, tables: &[Table]) -> Vec<CreateIndex> {
+fn create_initial_indexes(rng: &mut ChaCha8Rng, tables: &[Table]) -> Vec<CreateIndex> {
     let mut indexes = Vec::new();
 
     // Create 0-3 indexes per table
@@ -1840,7 +1840,7 @@ fn seed_insert_sql(table: &Table, row_idx: u32) -> String {
     sql
 }
 
-pub fn create_initial_schema(rng: &mut ChaCha8Rng, bias: &SchemaBias) -> Vec<Create> {
+fn create_initial_schema(rng: &mut ChaCha8Rng, bias: &SchemaBias) -> Vec<Create> {
     let mut schema = Vec::new();
 
     let num_tables = rng.random_range(bias.num_tables_range.clone());
@@ -1935,7 +1935,7 @@ pub fn create_initial_schema(rng: &mut ChaCha8Rng, bias: &SchemaBias) -> Vec<Cre
 /// Workloads that target it look it up by this constant; the property
 /// tracker monitors only this name when it cross-checks against
 /// `sqlite_sequence.seq`.
-pub const AUTOINC_TABLE_NAME: &str = "t_autoinc";
+const AUTOINC_TABLE_NAME: &str = "t_autoinc";
 
 fn random_encryption_config(rng: &mut ChaCha8Rng) -> EncryptionOpts {
     let cipher_modes = [

@@ -607,6 +607,58 @@ expect {
     1
 }
 
+test txn-lock-of-a-missing-table-errors {
+    BEGIN;
+    LOCK TABLE nope IN ACCESS SHARE MODE;
+}
+@sqlstate 42P01
+expect error {}
+
+test txn-lock-outside-a-transaction-block-errors {
+    CREATE TABLE lt (a int);
+    LOCK TABLE lt IN ACCESS SHARE MODE;
+}
+@sqlstate 25P01
+expect error {
+    LOCK TABLE can only be used in transaction blocks
+}
+
+# PostgreSQL checks the transaction block before it looks the table up.
+test txn-lock-of-a-missing-table-outside-a-transaction-block-errors {
+    LOCK TABLE nope IN ACCESS SHARE MODE;
+}
+@sqlstate 25P01
+expect error {
+    LOCK TABLE can only be used in transaction blocks
+}
+
+# LockTableAclCheck lets a role take ACCESS SHARE with UPDATE alone.
+test txn-lock-by-a-role-with-update-only {
+    CREATE TABLE lk (a int);
+    CREATE ROLE lk_updater;
+    GRANT UPDATE ON lk TO lk_updater;
+    SET ROLE lk_updater;
+    BEGIN;
+    LOCK TABLE lk IN ACCESS SHARE MODE;
+    SELECT 'locked';
+    COMMIT;
+}
+expect {
+    locked
+}
+
+test txn-lock-by-a-role-without-privileges-errors {
+    CREATE TABLE lk (a int);
+    CREATE ROLE lk_none;
+    SET ROLE lk_none;
+    BEGIN;
+    LOCK TABLE lk IN ACCESS SHARE MODE;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table lk
+}
+
 @setup counter
 test txn-lock-table-does-not-count-as-first-query {
     BEGIN READ ONLY;

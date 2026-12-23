@@ -17,7 +17,7 @@ pub(crate) type TextRows = Vec<Vec<Option<String>>>;
 /// differ, or `None` when they match. The foreign keys of a table are
 /// compared as a set: the engines may number them differently, and the
 /// numbers are not part of a foreign key.
-pub fn foreign_key_mismatch(turso: &Schema, sqlite: &Schema) -> Option<String> {
+pub(crate) fn foreign_key_mismatch(turso: &Schema, sqlite: &Schema) -> Option<String> {
     for turso_table in &turso.tables {
         let Some(sqlite_table) =
             sqlite.table_in_database(&turso_table.name, turso_table.database.as_deref())
@@ -42,7 +42,7 @@ pub fn foreign_key_mismatch(turso: &Schema, sqlite: &Schema) -> Option<String> {
 /// table. Reading them costs several pragmas per table, and only foreign
 /// key mode uses them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Keys {
+pub(crate) enum Keys {
     Read,
     Skip,
 }
@@ -193,7 +193,7 @@ impl SchemaIntrospector {
     }
 
     /// Introspect schema from a Turso connection, including attached databases.
-    pub fn from_turso_with_attached(
+    pub(crate) fn from_turso_with_attached(
         conn: &Arc<turso_core::Connection>,
         keys: Keys,
     ) -> Result<Schema> {
@@ -212,7 +212,10 @@ impl SchemaIntrospector {
     }
 
     /// Introspect schema from a SQLite connection, including attached databases.
-    pub fn from_sqlite_with_attached(conn: &rusqlite::Connection, keys: Keys) -> Result<Schema> {
+    pub(crate) fn from_sqlite_with_attached(
+        conn: &rusqlite::Connection,
+        keys: Keys,
+    ) -> Result<Schema> {
         let mut builder = SchemaBuilder::new();
         builder = Self::populate_sqlite_schema(conn, builder, None, keys)?;
         builder = Self::populate_sqlite_schema(conn, builder, Some("temp"), keys)?;
@@ -810,17 +813,6 @@ impl SchemaIntrospector {
     fn parse_type(type_str: &str) -> DataType {
         // SQLite type affinity rules (simplified)
         let upper = type_str.to_uppercase();
-        // Check for array types first (e.g., "INTEGER[]", "TEXT[]", "REAL[]")
-        if upper.ends_with("[]") {
-            let base = upper.trim_end_matches("[]").trim();
-            return if base.contains("INT") {
-                DataType::IntegerArray
-            } else if base.contains("REAL") || base.contains("FLOA") || base.contains("DOUB") {
-                DataType::RealArray
-            } else {
-                DataType::TextArray
-            };
-        }
         // The affinity rules of SQLite, in the order SQLite applies them.
         // ANY is the untyped column type of a STRICT table.
         if upper.contains("INT") {

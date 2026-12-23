@@ -369,10 +369,10 @@ expect {
 }
 
 test drop-role-removes-the-memberships-in-it {
-    CREATE ROLE dr_group;
+    CREATE ROLE dr_parent_group;
     CREATE ROLE dr_group_member;
-    GRANT dr_group TO dr_group_member;
-    DROP ROLE dr_group;
+    GRANT dr_parent_group TO dr_group_member;
+    DROP ROLE dr_parent_group;
     SELECT count(*)
     FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member
     WHERE m.rolname = 'dr_group_member';

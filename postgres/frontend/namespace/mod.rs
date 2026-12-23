@@ -24,16 +24,15 @@ pub(crate) mod acl;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    CmdContext, CreateSchema, DropSchema, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder,
-    Result, Row, SchemaLoad, Value,
+    CatalogApply, CmdContext, CreateSchema, DropSchema, Insn, LimboError, LoadQuery, LoadStep,
+    Numeric, ProgramBuilder, Result, Row, SchemaLoad, Value,
 };
 use turso_pg_catalog::{CatalogTable, PgInitPrivs, PgNamespace};
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog::PostgresDialect;
 use crate::catalog_table::{catalog, TOMBSTONE_TABLE_NAME};
 use crate::catalog_writer::CatalogWriter;
-use crate::error::sqlstate_error;
+use crate::schema_state::{change_schema_state_and_namespaces, emit_catalog_apply};
 
 use acl::{emit_forget, replaces_builtin_row};
 
@@ -43,15 +42,23 @@ pub(crate) const PUBLIC_NAMESPACE_OID: i64 = turso_pg_catalog::PG_PUBLIC_NAMESPA
 /// The namespace of the schema `public`.
 pub(crate) const PUBLIC_NAMESPACE: NamespaceId = NamespaceId::new(PUBLIC_NAMESPACE_OID as u32);
 
-const NAME_COLUMN: usize = 1;
+pub(crate) const NAME_COLUMN: usize = 1;
 const OWNER_COLUMN: usize = 2;
 
 /// The oid of the schema of `namespace`.
 pub(crate) fn namespace_oid(namespace: NamespaceId) -> i64 {
     if namespace.is_root() {
-        return i64::from(crate::procs::PG_CATALOG);
+        return i64::from(turso_pg_catalog::PG_CATALOG_NAMESPACE);
     }
     i64::from(namespace.as_u32())
+}
+
+/// The namespace of schema `oid`. The inverse of [namespace_oid].
+pub(crate) fn namespace_of_oid(oid: u32) -> NamespaceId {
+    if oid == turso_pg_catalog::PG_CATALOG_NAMESPACE {
+        return NamespaceId::ROOT;
+    }
+    NamespaceId::new(oid)
 }
 
 /// The query that reads the `(id, name)` of each schema that a statement
@@ -98,7 +105,7 @@ impl LoadStep for NamespaceRows {
             return Ok(Some(LoadQuery::engine_metadata_read(query)));
         }
         load.schema_mut()?
-            .load_namespace_names(&PostgresDialect::default(), &[], &[])?;
+            .load_namespace_names(&PostgresDialect, &[], &[])?;
         Ok(None)
     }
 
@@ -120,11 +127,8 @@ impl LoadStep for NamespaceRows {
     }
 
     fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
-        load.schema_mut()?.load_namespace_names(
-            &PostgresDialect::default(),
-            &self.dropped,
-            &self.rows,
-        )
+        load.schema_mut()?
+            .load_namespace_names(&PostgresDialect, &self.dropped, &self.rows)
     }
 }
 
@@ -135,7 +139,7 @@ pub(crate) fn emit_create_schema(
     ctx: &CmdContext<'_>,
     schema: &CreateSchema<'_>,
 ) -> Result<()> {
-    let writer = open_writer(program, ctx.schema)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgNamespace>())?;
     let row = writer.alloc_row_with_oid(program, ctx)?;
     program.emit_insn(Insn::String8 {
         value: schema.name.to_string(),
@@ -149,7 +153,35 @@ pub(crate) fn emit_create_schema(
         dst_reg: schema.id_reg,
         extra_amount: 0,
     });
+    emit_catalog_apply(
+        program,
+        NamespaceCreated {
+            name: schema.name.to_string(),
+        },
+        vec![row.rowid],
+    );
     Ok(())
+}
+
+/// A schema that CREATE SCHEMA inserted. The instruction's value is its oid. The typer must
+/// find the new schema by name.
+#[derive(Debug)]
+struct NamespaceCreated {
+    name: String,
+}
+
+impl CatalogApply for NamespaceCreated {
+    fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()> {
+        let [Value::Numeric(Numeric::Integer(oid))] = values else {
+            return Err(LimboError::InternalError(format!(
+                "CREATE SCHEMA read back {values:?} where the oid of the schema was written"
+            )));
+        };
+        let id = NamespaceId::new(u32::try_from(*oid).map_err(|_| {
+            LimboError::InternalError(format!("the oid {oid} of a new schema is not an oid"))
+        })?);
+        change_schema_state_and_namespaces(schema, Some((id, Some(&self.name))), |_| Ok(()))
+    }
 }
 
 /// Emits the deletion of the row of the schema that the statement drops.
@@ -191,7 +223,7 @@ fn emit_delete_row(
     oid: i64,
     name: &str,
 ) -> Result<()> {
-    let writer = open_writer(program, ctx.schema)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgNamespace>())?;
     let oid_reg = program.alloc_register();
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(
@@ -201,17 +233,4 @@ fn emit_delete_row(
     );
     writer.delete(program, &row);
     Ok(())
-}
-
-/// Opens the stored table of `pg_namespace` for writing. A database has no
-/// such table when the open functions of the frontend did not create it, as
-/// in a read-only open of a database without it.
-pub(crate) fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
-    CatalogWriter::open(program, schema, catalog::<PgNamespace>())?.ok_or_else(|| {
-        sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-            format!("the database has no {} table", PgNamespace::NAME),
-            None,
-        )
-    })
 }

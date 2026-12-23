@@ -8,6 +8,7 @@ use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
 use crate::security::roles::{RoleId, SessionRole};
+use crate::statement::StatementOrigin;
 use crate::types::IOResultOr;
 use crate::util::IOExt;
 #[cfg(feature = "io_memory_yield")]
@@ -76,10 +77,10 @@ pub struct DatabaseOpts {
     /// Open the database in MVCC mode. A database that is not in MVCC mode
     /// yet has its journal mode switched during open; read-only opens cannot
     /// write the conversion and keep the current mode.
-    pub enable_mvcc: bool,
-    pub enable_experimental_mvcc_passive_checkpoint: bool,
-    pub unsafe_testing: bool,
-    pub(crate) enable_load_extension: bool,
+    enable_mvcc: bool,
+    enable_experimental_mvcc_passive_checkpoint: bool,
+    pub(crate) unsafe_testing: bool,
+    enable_load_extension: bool,
 }
 
 impl DatabaseOpts {
@@ -202,7 +203,7 @@ impl EncryptionOpts {
 
     /// Parses the cipher name and the hex key, and checks that the key has the size that the
     /// cipher needs. It does not check the key against a database.
-    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
+    fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
         let cipher = CipherMode::try_from(self.cipher.as_str())?;
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
         cipher.check_key_size(&key)?;
@@ -415,7 +416,7 @@ pub enum OpenDbAsyncPhase {
 }
 
 /// Result of [`Database::read_db_header_buf`].
-pub(crate) enum DbHeaderRead {
+enum DbHeaderRead {
     /// The full 512-byte header was read.
     Full(Arc<Buffer>),
     /// The file is shorter than the header. Only the first `len` bytes of
@@ -470,7 +471,9 @@ pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
-    ReadPage1 { pager: Box<Pager> },
+    /// The pager is in the `Arc` that the callers keep, so that it is not
+    /// moved to a new allocation when the initialization ends.
+    ReadPage1 { pager: Arc<Pager> },
 }
 
 impl Default for InitState {
@@ -532,20 +535,20 @@ enum HeaderValidationState {
     Start {
         init: InitState,
     },
-    /// Pager created; (re-entrant) header reads + validation. Holds the owned
-    /// `Pager` because `set_wal` needs `&mut Pager`; it is `Arc`-wrapped only
-    /// once validation completes. `is_readonly`/`log_exists` are captured in
-    /// `Start` (before the autovacuum check may force ReadOnly) so re-entry
-    /// observes the original values.
+    /// Pager created; (re-entrant) header reads + validation. The open holds
+    /// the only reference to the pager until validation completes, so
+    /// `set_wal` gets `&mut Pager` with `Arc::get_mut`. `is_readonly`/`log_exists`
+    /// are captured in `Start` (before the autovacuum check may force ReadOnly)
+    /// so re-entry observes the original values.
     Validate {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         is_readonly: bool,
         log_exists: bool,
     },
     /// A modified header (e.g. Legacy→WAL conversion) must be written to disk
     /// before the WAL is attached. `completion` is the in-flight write.
     WriteHeader {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         page: PageRef,
         open_mv_store: bool,
         completion: Option<Completion>,
@@ -554,7 +557,7 @@ enum HeaderValidationState {
     /// `OpenSharedWal` recovery scan; on host builds the WAL is produced
     /// synchronously (native, where `io.step` pumps).
     OpenWal {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         open_mv_store: bool,
         driver: Option<storage::wal::OpenSharedWal>,
         /// Set once the WAL of an empty database file has been thrown away
@@ -823,9 +826,6 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
-    /// The ranks of the enum types of this database, shared by all of its
-    /// schemas.
-    pub(crate) enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -943,7 +943,7 @@ const CUSTOM_TYPES_REMOVED: &str =
 
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
-    pub fn is_in_memory_db(&self) -> bool {
+    pub(crate) fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
     }
 
@@ -961,7 +961,7 @@ impl Database {
     ) -> Result<Self> {
         let opts = options.db_opts;
         let dialect = options.dialect.clone();
-        if opts.enable_custom_types && !dialect.requires_custom_types() {
+        if opts.enable_custom_types {
             return Err(LimboError::InvalidArgument(
                 CUSTOM_TYPES_REMOVED.to_string(),
             ));
@@ -1000,20 +1000,16 @@ impl Database {
             None
         };
 
-        let enable_custom_types = opts.enable_custom_types || dialect.requires_custom_types();
-
-        let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
             allocators: options.allocators.clone(),
             path,
             wal_path,
             schema: Arc::new(Mutex::new(Arc::new({
-                let mut schema = dialect.new_schema(enable_custom_types)?;
-                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                let mut schema = dialect.new_schema()?;
+                schema.set_dialect(Arc::clone(&dialect));
                 schema
             }))),
-            enum_ranks,
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -1841,7 +1837,6 @@ impl Database {
                         pager,
                         &syms,
                         &dialect,
-                        conn.experimental_custom_types_enabled(),
                     );
 
                     match result {
@@ -1884,8 +1879,10 @@ impl Database {
                                 .conn
                                 .as_ref()
                                 .expect("conn must be initialized in Init phase");
-                            state.mvcc_convert_stmt =
-                                Some(conn.prepare_ast_stmt(journal_mode_mvcc_pragma())?);
+                            state.mvcc_convert_stmt = Some(conn.prepare_ast_stmt_with_origin(
+                                journal_mode_mvcc_pragma(),
+                                StatementOrigin::EngineSchemaWrite,
+                            )?);
                         }
                         let stmt = state.mvcc_convert_stmt.as_mut().expect("created above");
                         return_if_io!(stmt.run_ignore_rows_nonblock());
@@ -1982,7 +1979,7 @@ impl Database {
         &self,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<Arc<dyn PageCodec>>,
-    ) -> Result<Pager> {
+    ) -> Result<Arc<Pager>> {
         let mut st = InitState::default();
         let result = self
             .io
@@ -2002,7 +1999,7 @@ impl Database {
         st: &mut InitState,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<&Arc<dyn PageCodec>>,
-    ) -> IOResultOr<Pager> {
+    ) -> IOResultOr<Arc<Pager>> {
         loop {
             match st {
                 InitState::AuthenticateHeader(header_st) => {
@@ -2035,7 +2032,7 @@ impl Database {
                     }
 
                     *st = InitState::ReadPage1 {
-                        pager: Box::new(pager),
+                        pager: Arc::new(pager),
                     };
                 }
                 InitState::ReadPage1 { pager } => {
@@ -2111,7 +2108,7 @@ impl Database {
                     let InitState::ReadPage1 { pager, .. } = std::mem::take(st) else {
                         unreachable!("state is ReadPage1");
                     };
-                    return Ok(IOResult::Done(*pager));
+                    return Ok(IOResult::Done(pager));
                 }
             }
         }
@@ -2145,7 +2142,7 @@ impl Database {
                     let is_readonly = self.open_flags.contains(OpenFlags::ReadOnly);
                     turso_assert!(pager.wal.is_none(), "Pager should have no WAL yet");
                     *st = HeaderValidationState::Validate {
-                        pager: Box::new(pager),
+                        pager,
                         is_readonly,
                         log_exists,
                     };
@@ -2486,7 +2483,9 @@ impl Database {
                         self.shared_wal.read().last_checksum_and_max_frame();
                     let wal =
                         self.build_wal(last_checksum_and_max_frame, pager.buffer_pool.clone())?;
-                    pager.set_wal(wal);
+                    Arc::get_mut(&mut pager)
+                        .expect("the open holds the only reference to its pager")
+                        .set_wal(wal);
 
                     // Clear page cache after attaching WAL since pages may have been cached
                     // from disk reads before WAL was attached. The WAL may contain newer
@@ -2509,13 +2508,13 @@ impl Database {
                         self.mv_store.store(Some(mv_store));
                     }
 
-                    return Ok(IOResult::Done(Arc::new(*pager)));
+                    return Ok(IOResult::Done(pager));
                 }
             }
         }
     }
 
-    pub fn get_database_canonical_path(&self) -> String {
+    pub(crate) fn get_database_canonical_path(&self) -> String {
         if self.is_in_memory_db() {
             // For in-memory databases, SQLite shows empty string
             String::new()
@@ -2685,7 +2684,8 @@ impl Database {
                         })
                 },
             );
-            let completion = file.pread(offset, Completion::new_read(buffer.clone(), complete))?;
+            let completion =
+                file.pread(offset, Completion::new_read_boxed(buffer.clone(), complete))?;
             self.io.wait_for_completion(completion)?;
         }
         Ok(())
@@ -2829,7 +2829,7 @@ impl Database {
                         opts,
                         ConnectionContext::default(),
                         false,
-                        Some(Arc::new(pager)),
+                        Some(pager),
                         StatsRefresh::Deferred,
                     )?;
                     state.conn = Some(conn.clone());
@@ -2884,7 +2884,7 @@ impl Database {
         } else {
             // Pass encryption key to _init so it can set up encryption context
             // before reading page 1. This is required for reopening encrypted databases.
-            Arc::new(self._init(encryption_key.as_ref(), page_codec.clone())?)
+            self._init(encryption_key.as_ref(), page_codec.clone())?
         };
         turso_assert!(
             pager.is_authenticated(),
@@ -3290,7 +3290,7 @@ impl Database {
     }
 
     #[cfg(host_shared_wal)]
-    pub(crate) fn open_shared_wal_coordination_for_open(
+    fn open_shared_wal_coordination_for_open(
         &self,
     ) -> Result<Option<Arc<MappedSharedWalCoordination>>> {
         self.open_shared_wal_coordination_inner()
@@ -3881,13 +3881,9 @@ impl Database {
         f(schema)
     }
 
-    /// An empty schema for this database, which shares the ranks of its enum
-    /// types with the others.
     pub(crate) fn new_schema(&self) -> Result<Schema> {
-        let mut schema = self
-            .dialect
-            .new_schema(self.experimental_custom_types_enabled())?;
-        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        let mut schema = self.dialect.new_schema()?;
+        schema.set_dialect(Arc::clone(&self.dialect));
         Ok(schema)
     }
 
@@ -3944,7 +3940,7 @@ impl Database {
         self.dialect.as_ref()
     }
 
-    pub fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
+    pub(crate) fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
         let name = table.name.clone();
         self.with_schema_mut(|schema| schema.add_virtual_table(NamespaceId::ROOT, table))?;
         Ok(name)
@@ -3978,43 +3974,39 @@ impl Database {
         self.mv_store.load()
     }
 
-    pub fn experimental_views_enabled(&self) -> bool {
+    pub(crate) fn experimental_views_enabled(&self) -> bool {
         self.opts.enable_views
     }
 
-    pub fn experimental_index_method_enabled(&self) -> bool {
+    pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.opts.enable_index_method
     }
 
-    pub fn experimental_custom_types_enabled(&self) -> bool {
-        self.opts.enable_custom_types || self.dialect.requires_custom_types()
-    }
-
-    pub fn experimental_encryption_enabled(&self) -> bool {
+    pub(crate) fn experimental_encryption_enabled(&self) -> bool {
         self.opts.enable_encryption
     }
 
-    pub fn experimental_autovacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_autovacuum_enabled(&self) -> bool {
         self.opts.enable_autovacuum
     }
 
-    pub fn experimental_vacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_vacuum_enabled(&self) -> bool {
         self.opts.enable_vacuum
     }
 
-    pub fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
+    pub(crate) fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
         self.opts.enable_experimental_mvcc_passive_checkpoint
     }
 
-    pub fn experimental_attach_enabled(&self) -> bool {
+    pub(crate) fn experimental_attach_enabled(&self) -> bool {
         self.opts.enable_attach
     }
 
-    pub fn experimental_multiprocess_wal_enabled(&self) -> bool {
+    pub(crate) fn experimental_multiprocess_wal_enabled(&self) -> bool {
         self.opts.enable_multiprocess_wal
     }
 
-    pub fn experimental_without_rowid_enabled(&self) -> bool {
+    pub(crate) fn experimental_without_rowid_enabled(&self) -> bool {
         self.opts.enable_without_rowid
     }
 
@@ -4084,7 +4076,9 @@ impl DatabaseCatalog {
     pub(crate) fn new() -> Self {
         Self {
             index_to_data: HashMap::default(),
-            allocated: vec![3], // 0 | 1, as those are reserved for main and temp
+            // Most connections attach no database, so the first attach makes
+            // the bitmap.
+            allocated: Vec::new(),
         }
     }
 
@@ -4127,6 +4121,9 @@ impl DatabaseCatalog {
     }
 
     fn allocate_index(&mut self) -> usize {
+        if self.allocated.is_empty() {
+            self.allocated.push(3); // 0 | 1, as those are reserved for main and temp
+        }
         for word_idx in 0..self.allocated.len() {
             let word = self.allocated[word_idx];
 
@@ -4225,7 +4222,7 @@ mod database_tests {
                     .new_connection(
                         crate::security::roles::RoleId::SUPERUSER,
                         false,
-                        Arc::new(pager),
+                        pager,
                         key,
                         0,
                         super::ConnectionContext::default()

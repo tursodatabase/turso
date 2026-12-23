@@ -30,13 +30,13 @@ type TypedKey = Vec<(String, DataType)>;
 /// A table that is gone but that foreign keys still reference, with what
 /// those foreign keys need of it when it is created again.
 pub(super) struct DroppedParent {
-    pub name: String,
+    pub(super) name: String,
     /// The keys that the foreign keys name, each as column names and types.
-    pub keys: Vec<TypedKey>,
+    keys: Vec<TypedKey>,
     /// The types of the child columns of the first foreign key that names
     /// no parent columns and so references the primary key. Empty when no
     /// foreign key does so.
-    pub primary_key: Vec<DataType>,
+    primary_key: Vec<DataType>,
 }
 
 /// With `ForeignKeyConfig::recreate_parent_probability`, or always with
@@ -230,15 +230,15 @@ pub(super) fn is_constrained_column(schema: &Schema, table: &Table, column: &str
 pub(super) struct NewTable<'a> {
     /// The database or schema of the table, with the convention of
     /// `Table::database`.
-    pub database: Option<&'a str>,
-    pub name: &'a str,
-    pub columns: Vec<ColumnDefStmt>,
-    pub col_names: HashSet<String>,
-    pub constraints: Vec<TableConstraint>,
+    pub(super) database: Option<&'a str>,
+    pub(super) name: &'a str,
+    pub(super) columns: Vec<ColumnDefStmt>,
+    pub(super) col_names: HashSet<String>,
+    pub(super) constraints: Vec<TableConstraint>,
     /// The deferral mode of the table's first foreign key, which its other
     /// foreign keys follow while the policy avoids
     /// [`KnownGap::FailedStatementKeepsDeferredViolations`] (#13043).
-    pub deferral: Option<bool>,
+    pub(super) deferral: Option<bool>,
 }
 
 impl NewTable<'_> {
@@ -252,26 +252,26 @@ impl NewTable<'_> {
 pub(super) struct ParentKey {
     /// The parent's database or schema, with the convention of
     /// `Table::database`.
-    pub database: Option<String>,
-    pub table: String,
+    pub(super) database: Option<String>,
+    pub(super) table: String,
     /// The key columns with their types, in key order.
-    pub columns: TypedKey,
+    pub(super) columns: TypedKey,
     /// Whether the key is the parent's primary key, so that the reference
     /// may omit the parent column list.
-    pub is_primary_key: bool,
+    pub(super) is_primary_key: bool,
 }
 
 /// How `declare_foreign_key` declares a foreign key. `None` omits an
 /// action, which means NO ACTION.
 pub(super) struct FkOptions {
-    pub on_delete: Option<FkAction>,
-    pub on_update: Option<FkAction>,
+    pub(super) on_delete: Option<FkAction>,
+    on_update: Option<FkAction>,
     /// `DEFERRABLE INITIALLY DEFERRED`. Only the SQLite dialect sets it.
-    pub deferred: bool,
+    pub(super) deferred: bool,
     /// Give every child column that can have one another type than its
     /// parent column (see `FkShape::CrossType`), instead of drawing the type
     /// with `cross_type_probability`.
-    pub cross_type: bool,
+    pub(super) cross_type: bool,
 }
 
 impl FkOptions {
@@ -363,16 +363,10 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
                 Dialect::Sqlite => None,
                 Dialect::Postgres => {
                     let drawn = choose_pg_type_name(ctx, data_type, policy);
-                    let (parent_type_name, self_reference) =
+                    let parent_type_name =
                         parent_type_name(ctx, policy, parent, parent_column, table);
-                    foreign_key_child_type_name(
-                        ctx,
-                        policy,
-                        data_type,
-                        drawn,
-                        parent_type_name,
-                        self_reference,
-                    )
+
+                    foreign_key_child_type_name(ctx, policy, data_type, drawn, parent_type_name)
                 }
             };
             (data_type, type_name)
@@ -538,35 +532,31 @@ fn choose_deferral(
 }
 
 /// The declared type name of `column` of the parent key `parent`, as one of
-/// the names that the dialect writes, and whether the parent is the new
-/// table `table` itself.
+/// the names that the dialect writes.
 fn parent_type_name(
     ctx: &Context,
     policy: &Policy,
     parent: &ParentKey,
     column: &str,
     table: &NewTable,
-) -> (Option<&'static str>, bool) {
+) -> Option<&'static str> {
     if table.owns(parent) {
-        let type_name = table
+        return table
             .columns
             .iter()
             .find(|c| c.name == column)
             .and_then(|c| c.type_name);
-        return (type_name, true);
     }
+
     let parent_table = table_literal_key(policy, parent.database.as_deref(), &parent.table);
-    let type_name = ctx
-        .column_type_name(&parent_table, column)
-        .and_then(known_pg_type_name);
-    (type_name, false)
+
+    ctx.column_type_name(&parent_table, column)
+        .and_then(known_pg_type_name)
 }
 
 /// Every key that a new foreign key of `table` can reference: the keys of
 /// the existing tables the dialect allows as parents, and the keys of the
 /// new table itself. While the policy avoids
-/// [`KnownGap::TursopgConfusesSameNameTablesInJoin`], a table of another
-/// schema with the new table's name is not a parent, and while it avoids
 /// [`KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite`], a key
 /// that lists a column twice is not a parent key.
 pub(super) fn parent_key_candidates<C: Capabilities>(
@@ -577,7 +567,6 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
     let schema = generator.schema();
     let policy = generator.policy();
     let target_db = table.database;
-    let same_name_gap = KnownGap::TursopgConfusesSameNameTablesInJoin;
     let repeated_column_gap = KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite;
     let mut candidates = Vec::new();
     for parent in &schema.tables {
@@ -593,13 +582,6 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
         if !allowed {
             continue;
         }
-        if parent.name == table.name
-            && parent.database.as_deref() != target_db
-            && policy.avoids(same_name_gap)
-        {
-            ctx.record_avoided_gap(same_name_gap);
-            continue;
-        }
         let primary_key = parent.primary_key_columns();
         for key in schema.candidate_keys(parent) {
             let repeats_column = key.iter().enumerate().any(|(i, c)| key[..i].contains(c));
@@ -613,7 +595,7 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
                     parent
                         .columns
                         .iter()
-                        .find(|c| &c.name == name && !c.data_type.is_array())
+                        .find(|c| &c.name == name)
                         .map(|c| (name.clone(), c.data_type))
                 })
                 .collect();
@@ -632,7 +614,7 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
         table
             .columns
             .iter()
-            .find(|c| &c.name == name && c.generated.is_none() && !c.data_type.is_array())
+            .find(|c| &c.name == name && c.generated.is_none())
             .map(|c| (name.clone(), c.data_type))
     };
     let mut own_keys: Vec<(Vec<String>, bool)> = table
@@ -805,14 +787,9 @@ fn sqlite_cross_type(ctx: &mut Context, parent_type: DataType) -> DataType {
             .choose(&[DataType::Text, DataType::Real])
             .unwrap_or(&DataType::Text),
         DataType::Text | DataType::Real => DataType::Integer,
-        DataType::Blob
-        | DataType::Null
-        | DataType::Numeric
-        | DataType::Any
-        | DataType::Boolean
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => parent_type,
+        DataType::Blob | DataType::Null | DataType::Numeric | DataType::Any | DataType::Boolean => {
+            parent_type
+        }
     }
 }
 
@@ -848,8 +825,7 @@ fn cross_child_type<C: Capabilities>(
         Dialect::Postgres => {
             let parent_declared =
                 parent_declared_type(generator.schema(), table, parent, parent_column);
-            let (parent_name, self_reference) =
-                parent_type_name(ctx, policy, parent, parent_column, table);
+            let parent_name = parent_type_name(ctx, policy, parent, parent_column, table);
             let others: Vec<&'static str> = pg_type_names(parent_type)
                 .filter(|name| Some(pg_format_type(name)) != parent_declared)
                 .filter(|name| child_type_holds_parent(policy, Some(name), parent_name))
@@ -858,14 +834,9 @@ fn cross_child_type<C: Capabilities>(
                 Some(name) => Some(*name),
                 None => choose_pg_type_name(ctx, parent_type, policy),
             };
-            let type_name = foreign_key_child_type_name(
-                ctx,
-                policy,
-                parent_type,
-                drawn,
-                parent_name,
-                self_reference,
-            );
+            let type_name =
+                foreign_key_child_type_name(ctx, policy, parent_type, drawn, parent_name);
+
             (parent_type, type_name)
         }
     }
@@ -1004,12 +975,9 @@ fn generate_key_literal(ctx: &mut Context, data_type: DataType, policy: &Policy)
         }
         DataType::Real => Literal::Real(ctx.gen_i64_range(1, max) as f64),
         DataType::Text => Literal::Text(ctx.gen_i64_range(1, max).to_string()),
-        DataType::Blob
-        | DataType::Null
-        | DataType::Boolean
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => generate_literal(ctx, data_type, policy),
+        DataType::Blob | DataType::Null | DataType::Boolean => {
+            generate_literal(ctx, data_type, policy)
+        }
     }
 }
 
@@ -1078,12 +1046,7 @@ fn number_like_forms(number: i64, data_type: DataType) -> Vec<Literal> {
             ]
         }
         DataType::Text => vec![Literal::Integer(number)],
-        DataType::Blob
-        | DataType::Null
-        | DataType::Boolean
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => Vec::new(),
+        DataType::Blob | DataType::Null | DataType::Boolean => Vec::new(),
     }
 }
 

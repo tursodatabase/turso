@@ -1,0 +1,109 @@
+# pg_index of an index with an expression key. indkey has 0 for the
+# expression, indcollation the collation of the result of the expression,
+# indclass the default btree operator class of its type, and indoption its
+# sort order. PostgreSQL 18.7 gave the answers.
+
+@database :memory:
+
+test index-expression-key-of-int {
+    CREATE TABLE t(m int, n text);
+    CREATE INDEX i ON t((m + 1));
+    SELECT indkey, indcollation, indclass, indoption FROM pg_index WHERE indexrelid = 'i'::regclass;
+}
+expect {
+    0|0|1978|0
+}
+
+test index-expression-key-of-text-and-a-column {
+    CREATE TABLE t(m int, n text);
+    CREATE INDEX j ON t(lower(n), m);
+    SELECT indkey, indcollation, indclass, indoption FROM pg_index WHERE indexrelid = 'j'::regclass;
+}
+expect {
+    0 1|100 0|3126 1978|0 0
+}
+
+test index-expression-key-sort-order {
+    CREATE TABLE t(m int, n text);
+    CREATE INDEX o ON t((m + 1) DESC, (m + 2) NULLS FIRST, lower(n) DESC NULLS LAST);
+    SELECT indkey, indcollation, indclass, indoption FROM pg_index WHERE indexrelid = 'o'::regclass;
+}
+expect {
+    0 0 0|0 0 100|1978 1978 3126|3 2 1
+}
+
+test index-expression-key-between-columns-of-a-partial-index {
+    CREATE TABLE t(m int, n text);
+    CREATE INDEX p ON t(m, (m * 2), n) WHERE m > 0;
+    SELECT indkey, indcollation, indclass, indoption, pg_get_expr(indpred, indrelid) FROM pg_index WHERE indexrelid = 'p'::regclass;
+}
+expect {
+    1 0 2|0 0 100|1978 1978 3126|0 0 0|(m > 0)
+}
+
+test index-expression-key-of-a-unique-index {
+    CREATE TABLE t(m int, n text);
+    CREATE UNIQUE INDEX q ON t((m + 3));
+    SELECT indisunique, indkey, indcollation, indclass, indoption FROM pg_index WHERE indexrelid = 'q'::regclass;
+}
+expect {
+    t|0|0|1978|0
+}
+
+# A domain over text gives text to ||, and an enum column in parentheses is
+# a column key.
+test index-expression-key-of-a-domain-and-an-enum {
+    CREATE DOMAIN d AS text;
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t(x e, y d);
+    CREATE INDEX r ON t((x));
+    CREATE INDEX s ON t((y));
+    CREATE INDEX u ON t((y || ''));
+    SELECT indexrelid::regclass, indkey, indcollation, indclass, indoption FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1;
+}
+expect {
+    r|1|0|10069|0
+    s|2|100|3126|0
+    u|0|100|3126|0
+}
+
+test index-expression-key-of-bool-and-case {
+    CREATE TABLE t(m int, n text);
+    CREATE INDEX z4 ON t((m IS NULL));
+    CREATE INDEX z5 ON t((m > 0 AND n = 'x'));
+    CREATE INDEX z6 ON t((CASE WHEN m > 0 THEN n END));
+    SELECT indexrelid::regclass, indkey, indcollation, indclass FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1;
+}
+expect {
+    z4|0|0|10003
+    z5|0|0|10003
+    z6|0|100|3126
+}
+
+@compat-gap "syntax:create-index"
+test index-expression-key-with-collate {
+    CREATE TABLE t(m int, n text);
+    CREATE INDEX k ON t((lower(n)) COLLATE "C");
+    SELECT indkey, indcollation, indclass FROM pg_index WHERE indexrelid = 'k'::regclass;
+}
+expect {
+    0|950|3126
+}
+@sqlstate 0A000
+expect @tursopg error {
+    COLLATE in an index key
+}
+
+@compat-gap "syntax:create-index"
+test index-expression-key-with-operator-class {
+    CREATE TABLE t(m int, n text);
+    CREATE INDEX l ON t((lower(n)) text_pattern_ops);
+    SELECT indkey, indcollation, indclass FROM pg_index WHERE indexrelid = 'l'::regclass;
+}
+expect {
+    0|100|4217
+}
+@sqlstate 0A000
+expect @tursopg error {
+    operator class in CREATE INDEX
+}

@@ -41,3 +41,18 @@ COPY reads changes visible to the current transaction and does not commit that
 transaction. Views, query sources such as `COPY (SELECT ...)`, file or program
 destinations, CSV, binary format, and custom output options are not supported.
 COPY TO STDOUT is not supported through the extended query protocol.
+
+## COPY FROM a file
+
+```sql
+COPY [schema.]table_name [(column_name, ...)] FROM 'file_name'
+    [WITH (DELIMITER 'c', NULL 'text', HEADER)];
+```
+
+The server reads the file in PostgreSQL COPY text format and inserts each row.
+The table and its columns are checked before the file is read. COPY FROM can run
+inside an open transaction. If a row fails, no row of the file is inserted.
+A row with too few or too many fields fails with SQLSTATE 22P04.
+
+COPY of a materialized view or of a catalog table is not supported, in both
+directions.

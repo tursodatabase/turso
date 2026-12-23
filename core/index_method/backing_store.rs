@@ -17,13 +17,13 @@ use crate::{
 impl IndexMethodContext {
     /// Find the backing store that is `index`. Returns `None` if the index
     /// is not in the schema yet.
-    pub fn backing_store(&self, index: &BackingIndex) -> Result<Option<BackingStore>> {
+    pub(super) fn backing_store(&self, index: &BackingIndex) -> Result<Option<BackingStore>> {
         BackingStore::lookup(&self.connection()?, self.database().id, index)
     }
 
     /// Create the tables of `schema`, then its indexes, in order. An object
     /// that already exists is skipped.
-    pub fn create_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
+    pub(super) fn create_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
         let connection = self.connection()?;
         let database_id = self.database().id;
         let db_prefix = database_prefix(&connection, database_id);
@@ -43,7 +43,7 @@ impl IndexMethodContext {
 
     /// Drop the indexes of `schema`, then its tables, in order. Dropping a
     /// table also drops the indexes on it.
-    pub fn drop_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
+    pub(super) fn drop_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
         let connection = self.connection()?;
         let database_id = self.database().id;
         let db_prefix = database_prefix(&connection, database_id);
@@ -75,7 +75,7 @@ fn database_prefix(connection: &Connection, database_id: usize) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct BackingSchema {
     pub tables: Vec<BackingTable>,
-    pub indexes: Vec<BackingIndex>,
+    pub(crate) indexes: Vec<BackingIndex>,
 }
 
 impl BackingSchema {
@@ -101,7 +101,7 @@ impl BackingTable {
     }
 
     /// The name of the table in the schema.
-    pub fn table_name(&self) -> String {
+    pub(super) fn table_name(&self) -> String {
         format!("{TURSO_INTERNAL_PREFIX}{}", self.name)
     }
 
@@ -148,12 +148,17 @@ pub struct BackingIndex {
     pub table: String,
     pub name: String,
     pub columns: Vec<String>,
-    pub keys: Vec<KeyInfo>,
+    keys: Vec<KeyInfo>,
 }
 
 impl BackingIndex {
     /// An index on a table that core created for the method.
-    pub fn on_backing_table(
+    // Only the FTS index method calls this function.
+    #[cfg_attr(
+        not(all(feature = "fts", not(target_family = "wasm"))),
+        expect(dead_code)
+    )]
+    pub(super) fn on_backing_table(
         table: &BackingTable,
         name: impl Into<String>,
         columns: Vec<String>,
@@ -168,7 +173,7 @@ impl BackingIndex {
     }
 
     /// An index on any existing table.
-    pub fn on_table(
+    pub(super) fn on_table(
         table: impl Into<String>,
         name: impl Into<String>,
         columns: Vec<String>,
@@ -217,7 +222,7 @@ impl BackingIndex {
 #[derive(Debug, Clone)]
 pub struct BackingColumn {
     pub name: String,
-    pub column_type: Type,
+    column_type: Type,
 }
 
 impl BackingColumn {
@@ -264,7 +269,7 @@ impl std::fmt::Debug for BackingStore {
 }
 
 impl BackingStore {
-    pub(crate) fn lookup(
+    pub(super) fn lookup(
         connection: &Arc<Connection>,
         database_id: usize,
         index: &BackingIndex,
@@ -320,17 +325,19 @@ impl BackingStore {
 
     /// Open a cursor over the rows of the store. Under MVCC, the cursor
     /// reads the snapshot of the transaction and writes versioned rows.
-    pub fn open_cursor(&self) -> Result<Box<dyn CursorTrait>> {
+    pub(super) fn open_cursor(&self) -> Result<Box<dyn CursorTrait>> {
         let connection = self.connection()?;
         let pager = connection.get_pager_from_database_index(&self.database_id)?;
-        let mut cursor = BTreeCursor::new(
+        // The pool of the pager can have the allocation of a closed cursor, so
+        // that each statement that reads the store does not allocate one.
+        let cursor = BTreeCursor::new_boxed_with_index_info(
             pager,
             btree_root_page(&connection, self.database_id, self.root_page),
             self.index_info.num_cols,
+            Some(Arc::clone(&self.index_info)),
         );
-        cursor.index_info = Some(Arc::clone(&self.index_info));
         let Some(binding) = &self.mvcc else {
-            return Ok(Box::new(cursor));
+            return Ok(cursor);
         };
         Ok(Box::new(MvCursor::new(
             Arc::clone(&binding.mv_store),
@@ -338,11 +345,16 @@ impl BackingStore {
             binding.tx_id,
             self.root_page,
             MvccCursorType::Index(Arc::clone(&self.index_info)),
-            Box::new(cursor),
+            cursor,
         )?))
     }
 
-    pub fn root_page(&self) -> i64 {
+    // Only the FTS index method calls this function.
+    #[cfg_attr(
+        not(all(feature = "fts", not(target_family = "wasm"))),
+        expect(dead_code)
+    )]
+    pub(super) fn root_page(&self) -> i64 {
         self.root_page
     }
 
@@ -361,13 +373,16 @@ impl BackingStore {
 /// it returns `Done`. It gives its I/O to the caller instead of running the
 /// I/O inside the opcode.
 pub struct BackingStoreOp {
-    ddl: Option<NestedDdl>,
+    /// The DDL is boxed, because it holds a statement inline and most ops
+    /// have no DDL. Each write to an FTS index makes an op, and the op of a
+    /// store that exists has nothing to run.
+    ddl: Option<Box<NestedDdl>>,
 }
 
 impl BackingStoreOp {
     fn new(connection: &Arc<Connection>, statements: Vec<String>) -> Self {
         Self {
-            ddl: (!statements.is_empty()).then(|| NestedDdl::new(connection, statements)),
+            ddl: (!statements.is_empty()).then(|| Box::new(NestedDdl::new(connection, statements))),
         }
     }
 

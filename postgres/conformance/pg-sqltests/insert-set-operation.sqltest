@@ -1,0 +1,166 @@
+# An INSERT whose source is a set operation. The set operation gets its column
+# types first, as in a SELECT of its own. Then each column is cast to the type
+# of its target column, as in INSERT ... SELECT.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE u (a int, b int);
+    CREATE TABLE t (d date);
+}
+
+@setup tables
+test union-all {
+    INSERT INTO u SELECT 1, 1 UNION ALL SELECT 2, 1;
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1|1
+    2|1
+}
+
+# UNION compares the numeric values 1.4 and 1.2, which differ. The cast to int4
+# comes after the UNION, so both rows are inserted.
+@setup tables
+test union-removes-duplicates-before-the-cast {
+    INSERT INTO u SELECT 1.4, 1 UNION SELECT 1.2, 1;
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1|1
+    1|1
+}
+
+@setup tables
+test intersect {
+    INSERT INTO u SELECT 1, 1 INTERSECT SELECT 1, 1;
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1|1
+}
+
+@setup tables
+test except {
+    INSERT INTO u SELECT 2, 2 EXCEPT SELECT 3, 3;
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    2|2
+}
+
+@setup tables
+test values-arm {
+    INSERT INTO u VALUES (1, 1) UNION ALL SELECT 2, 2;
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1|1
+    2|2
+}
+
+@setup tables
+test column-list {
+    INSERT INTO u (b) SELECT 1 UNION ALL SELECT 2;
+    SELECT a IS NULL, b FROM u ORDER BY b;
+}
+expect {
+    t|1
+    t|2
+}
+
+# The INSERT of fewer values than the table has columns fails for every
+# source, not only for a set operation.
+@compat-gap "syntax:insert-value-count"
+test fewer-columns-than-the-table {
+    CREATE TABLE w (a int, b int, c text DEFAULT 'x');
+    INSERT INTO w SELECT 1 UNION ALL SELECT 2;
+    SELECT a, b IS NULL, c FROM w ORDER BY a;
+}
+expect {
+    1|t|x
+    2|t|x
+}
+@sqlstate 42601
+expect @tursopg error {
+    table w has 3 columns but 1 values were supplied
+}
+
+@setup tables
+test text-column-into-an-int4-column-is-refused {
+    INSERT INTO u SELECT 'x'::text, 1 UNION ALL SELECT 'y', 2;
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+# The set operation gives two string constants the type text. Text has no
+# assignment cast to date.
+@setup tables
+test string-constants-into-a-date-column-are-refused {
+    INSERT INTO t (d) SELECT '2026-01-01' UNION ALL SELECT '2026-01-02';
+}
+@sqlstate 42804
+expect error {
+    column "d" is of type date but expression is of type text
+}
+
+@setup tables
+test string-constant-next-to-a-date-arm {
+    INSERT INTO t (d) SELECT '2026-01-01'::date UNION ALL SELECT '2026-01-02';
+    SELECT * FROM t ORDER BY d;
+}
+expect {
+    2026-01-01
+    2026-01-02
+}
+
+@setup tables
+test string-constant-next-to-an-int4-arm-is-refused {
+    INSERT INTO u (a) SELECT 1 UNION ALL SELECT 'a';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "a"
+}
+
+@setup tables
+test order-by-and-limit {
+    INSERT INTO u SELECT 3, 1 UNION ALL SELECT 1, 1 UNION ALL SELECT 2, 1 ORDER BY 1 LIMIT 2;
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1|1
+    2|1
+}
+
+@setup tables
+test returning {
+    INSERT INTO u SELECT 1.6, 1 UNION ALL SELECT 2, 2 RETURNING a, b;
+}
+expect {
+    2|1
+    2|2
+}
+
+test on-conflict {
+    CREATE TABLE k (a int PRIMARY KEY, b int);
+    INSERT INTO k VALUES (1, 0);
+    INSERT INTO k SELECT 1, 5 UNION ALL SELECT 2, 6 ON CONFLICT (a) DO UPDATE SET b = excluded.b + 100;
+    SELECT * FROM k ORDER BY a;
+}
+expect {
+    1|105
+    2|6
+}
+
+@setup tables
+test with-query-of-the-insert {
+    WITH c (x) AS (SELECT 7) INSERT INTO u SELECT x, x FROM c UNION ALL SELECT 8, 8;
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    7|7
+    8|8
+}

@@ -159,7 +159,6 @@ keywords! {
     b"TO" => TokenType::TK_TO,
     b"TRANSACTION" => TokenType::TK_TRANSACTION,
     b"TRIGGER" => TokenType::TK_TRIGGER,
-    b"TYPE" => TokenType::TK_TYPE,
     b"UNBOUNDED" => TokenType::TK_UNBOUNDED,
     b"UNION" => TokenType::TK_UNION,
     b"UNIQUE" => TokenType::TK_UNIQUE,
@@ -178,12 +177,12 @@ keywords! {
 }
 
 #[inline(always)]
-pub const fn is_identifier_start(b: u8) -> bool {
+const fn is_identifier_start(b: u8) -> bool {
     b.is_ascii_uppercase() || b == b'_' || b.is_ascii_lowercase() || b > b'\x7F'
 }
 
 #[inline(always)]
-pub const fn is_identifier_continue(b: u8) -> bool {
+pub(crate) const fn is_identifier_continue(b: u8) -> bool {
     IDENTIFIER_CONTINUE[b as usize]
 }
 
@@ -216,7 +215,7 @@ impl<'a> Token<'a> {
         Token { value, token_type }
     }
     #[inline]
-    pub fn to_utf8(&self) -> String {
+    pub(crate) fn to_utf8(&self) -> String {
         String::from_utf8_lossy(self.as_bytes()).to_string()
     }
     /// # Safety
@@ -261,22 +260,13 @@ impl<'a> Iterator for Lexer<'a> {
                 b'!' => Some(self.mark(|l| l.eat_ne())),
                 b'|' => Some(Ok(self.eat_concat_or_bitor())),
                 b',' => Some(Ok(self.eat_one_token(TokenType::TK_COMMA))),
-                b'&' => Some(Ok(self.eat_overlap_or_bitand())),
+                b'&' => Some(Ok(self.eat_one_token(TokenType::TK_BITAND))),
                 b'~' => Some(Ok(self.eat_one_token(TokenType::TK_BITNOT))),
                 b'\'' | b'"' | b'`' => Some(self.mark(|l| l.eat_lit_or_id())),
                 b'.' => Some(self.mark(|l| l.eat_dot_or_frac(false))),
                 b'0'..=b'9' => Some(self.mark(|l| l.eat_number())),
-                b'[' => Some(Ok(self.eat_one_token(TokenType::TK_LBRACKET))),
-                b']' => Some(Ok(self.eat_one_token(TokenType::TK_RBRACKET))),
-                b'@' => {
-                    // @> is array contains operator; bare @ starts a variable
-                    if self.input.get(self.offset + 1) == Some(&b'>') {
-                        Some(Ok(self.eat_array_contains()))
-                    } else {
-                        Some(self.mark(|l| l.eat_var()))
-                    }
-                }
-                b'?' | b'$' => Some(self.mark(|l| l.eat_var())),
+                b'[' => Some(self.mark(|l| l.eat_bracket_id())),
+                b'?' | b'$' | b'@' | b':' => Some(self.mark(|l| l.eat_var())),
                 b'#' => {
                     let start = self.offset;
                     self.eat(); // consume '#'
@@ -285,22 +275,6 @@ impl<'a> Iterator for Lexer<'a> {
                         &self.input[start..self.offset],
                         TokenType::TK_ILLEGAL,
                     )))
-                }
-                b':' => {
-                    // `:name` is a named parameter, and so is `:::name` (the
-                    // name may start with a "::" pair, as in SQLite). Any other
-                    // `:` — before a digit, a space, `]`, a lone `:` — is a
-                    // standalone colon, which the slice syntax `a[1:2]` needs.
-                    // SQLite has no slices and reads `:2` as a parameter; that
-                    // is the one place we deviate from its tokenizer.
-                    match (
-                        self.input.get(self.offset + 1),
-                        self.input.get(self.offset + 2),
-                    ) {
-                        (Some(&b), _) if is_identifier_start(b) => Some(self.mark(|l| l.eat_var())),
-                        (Some(&b':'), Some(&b':')) => Some(self.mark(|l| l.eat_var())),
-                        _ => Some(Ok(self.eat_one_token(TokenType::TK_COLON))),
-                    }
                 }
                 b if is_identifier_start(b) => Some(self.mark(|l| l.eat_blob_or_id())),
                 _ => Some(self.eat_unrecognized()),
@@ -324,7 +298,7 @@ impl<'a> Lexer<'a> {
     }
 
     #[inline]
-    pub fn mark<F, R>(&mut self, exc: F) -> Result<R>
+    fn mark<F, R>(&mut self, exc: F) -> Result<R>
     where
         F: FnOnce(&mut Self) -> Result<R>,
     {
@@ -338,7 +312,7 @@ impl<'a> Lexer<'a> {
 
     /// Returns the current offset in the input without consuming.
     #[inline(always)]
-    pub const fn peek(&self) -> Option<u8> {
+    const fn peek(&self) -> Option<u8> {
         if self.offset < self.input.len() {
             Some(self.input[self.offset])
         } else {
@@ -644,28 +618,6 @@ impl<'a> Lexer<'a> {
         Token::new(&self.input[start..self.offset], TokenType::TK_BITOR)
     }
 
-    /// Tokenize `&&` (array overlap) or single `&` (bitwise AND).
-    fn eat_overlap_or_bitand(&mut self) -> Token<'a> {
-        let start = self.offset;
-        self.eat_and_assert(|b| b == b'&');
-        if self.peek() == Some(b'&') {
-            self.eat_and_assert(|b| b == b'&');
-            return Token::new(&self.input[start..self.offset], TokenType::TK_ARRAY_OVERLAP);
-        }
-        Token::new(&self.input[start..self.offset], TokenType::TK_BITAND)
-    }
-
-    /// Tokenize `@>` (array contains).
-    fn eat_array_contains(&mut self) -> Token<'a> {
-        let start = self.offset;
-        self.eat_and_assert(|b| b == b'@');
-        self.eat_and_assert(|b| b == b'>');
-        Token::new(
-            &self.input[start..self.offset],
-            TokenType::TK_ARRAY_CONTAINS,
-        )
-    }
-
     fn eat_lit_or_id(&mut self) -> Result<Token<'a>> {
         let start = self.offset;
         let quote = self.eat().unwrap();
@@ -698,6 +650,26 @@ impl<'a> Lexer<'a> {
         }
 
         Ok(Token::new(&self.input[start..self.offset], tt))
+    }
+
+    /// A name in brackets, as in `[my col]`. Like SQLite, the name ends at the
+    /// first `]`, and it has no escape for `]`.
+    fn eat_bracket_id(&mut self) -> Result<Token<'a>> {
+        let start = self.offset;
+        self.eat_and_assert(|b| b == b'[');
+        if !self.eat_past(b']') {
+            cold();
+            let token_text = String::from_utf8_lossy(&self.input[start..self.offset]).to_string();
+            return Err(Error::UnterminatedBracket {
+                span: (start, self.offset - start).into(),
+                token_text,
+                offset: start,
+            });
+        }
+        Ok(Token::new(
+            &self.input[start..self.offset],
+            TokenType::TK_ID,
+        ))
     }
 
     fn eat_dot_or_frac(&mut self, has_digit_prefix: bool) -> Result<Token<'a>> {
@@ -1116,8 +1088,12 @@ mod tests {
                 b"0x1A3F_5678e9".as_slice(),
                 Token::new(b"0x1A3F_5678e9", TokenType::TK_INTEGER),
             ),
-            (b"[".as_slice(), Token::new(b"[", TokenType::TK_LBRACKET)),
-            (b"]".as_slice(), Token::new(b"]", TokenType::TK_RBRACKET)),
+            (b"[a b]".as_slice(), Token::new(b"[a b]", TokenType::TK_ID)),
+            (b"[]".as_slice(), Token::new(b"[]", TokenType::TK_ID)),
+            (
+                b"[a\"b]".as_slice(),
+                Token::new(b"[a\"b]", TokenType::TK_ID),
+            ),
             (
                 b"?123".as_slice(),
                 Token::new(b"?123", TokenType::TK_VARIABLE),
@@ -1263,7 +1239,7 @@ mod tests {
         use turso_ast::keyword::{is_quotable_keyword, QUOTED_KEYWORDS};
 
         for (spelling, token) in KEYWORDS {
-            let quoted = !matches!(token, TokenType::TK_TYPE | TokenType::TK_LATERAL);
+            let quoted = !matches!(token, TokenType::TK_LATERAL);
             assert_eq!(
                 is_quotable_keyword(spelling),
                 quoted,
@@ -1275,7 +1251,7 @@ mod tests {
             assert!(
                 !matches!(
                     keyword_or_id_token(keyword),
-                    TokenType::TK_ID | TokenType::TK_TYPE | TokenType::TK_LATERAL
+                    TokenType::TK_ID | TokenType::TK_LATERAL
                 ),
                 "{}",
                 String::from_utf8_lossy(keyword)
@@ -1500,92 +1476,18 @@ mod tests {
                     Token::new(b"email", TokenType::TK_ID),
                 ],
             ),
-            // Slices keep their standalone colons: a `:` is only a
-            // parameter when an identifier byte or a "::" pair follows it.
+            // As in SQLite, a `:` starts a parameter, even before a digit.
             (
-                b"a[1:2]".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
-                    Token::new(b"1", TokenType::TK_INTEGER),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b"2", TokenType::TK_INTEGER),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
-                ],
+                b":2".as_slice(),
+                vec![Token::new(b":2", TokenType::TK_VARIABLE)],
             ),
+            // Like SQLite, the name is greedy: "::" after a name is a part of it.
             (
-                b"a[:2]".as_slice(),
+                b"($lo::hi)".as_slice(),
                 vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b"2", TokenType::TK_INTEGER),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
-                ],
-            ),
-            (
-                b"a[1:]".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
-                    Token::new(b"1", TokenType::TK_INTEGER),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
-                ],
-            ),
-            (
-                b"a[:]".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
-                ],
-            ),
-            // `1::hi` is the slice colon followed by the parameter `:hi`:
-            // the first colon has no identifier byte or "::" pair after it.
-            (
-                b"a[1::hi]".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
-                    Token::new(b"1", TokenType::TK_INTEGER),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b":hi", TokenType::TK_VARIABLE),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
-                ],
-            ),
-            // A bare "::" between identifiers is two colons; only ":::name"
-            // is a parameter.
-            (
-                b"a::b".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b":b", TokenType::TK_VARIABLE),
-                ],
-            ),
-            // Like SQLite, the name is greedy: an unspaced slice whose lower
-            // bound is a parameter is one name. Write `a[$lo : :hi]` or
-            // `a[$lo:$hi]` for a slice.
-            (
-                b"a[$lo::hi]".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
+                    Token::new(b"(", TokenType::TK_LP),
                     Token::new(b"$lo::hi", TokenType::TK_VARIABLE),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
-                ],
-            ),
-            (
-                b"a[$lo:$hi]".as_slice(),
-                vec![
-                    Token::new(b"a", TokenType::TK_ID),
-                    Token::new(b"[", TokenType::TK_LBRACKET),
-                    Token::new(b"$lo", TokenType::TK_VARIABLE),
-                    Token::new(b":", TokenType::TK_COLON),
-                    Token::new(b"$hi", TokenType::TK_VARIABLE),
-                    Token::new(b"]", TokenType::TK_RBRACKET),
+                    Token::new(b")", TokenType::TK_RP),
                 ],
             ),
             (

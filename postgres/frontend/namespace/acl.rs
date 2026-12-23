@@ -30,15 +30,18 @@ use turso_core::{
 };
 use turso_pg_catalog::{CatalogTable, PgNamespace};
 
-use super::{namespace_oid, open_writer, NAME_COLUMN, OWNER_COLUMN};
+use super::{namespace_oid, NAME_COLUMN, OWNER_COLUMN};
 use crate::acl::{Acl, Privileges};
 use crate::catalog::{builtin_schemas, PG_DATABASE_OWNER_OID, SUPERUSER_OID};
 use crate::catalog::{role_id_from_oid, role_name_by_oid, role_oid_by_name};
 use crate::catalog_table::catalog;
-use crate::catalog_writer::Duplicates;
+use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
+use crate::roles::predefined::privileges_on_all_schemas;
 use crate::roles::{schema_roles, RoleCatalog};
-use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+use crate::schema_state::{
+    change_schema_state, change_schema_state_and_namespaces, emit_catalog_apply, schema_state,
+};
 use crate::session::undefined_schema;
 
 const ACL_COLUMN: usize = 3;
@@ -94,6 +97,24 @@ impl NamespaceAcls {
         }
         Ok(Self { stored })
     }
+}
+
+/// The schema `name` of the main database, which the current role must have USAGE on.
+/// With `missing_ok`, None when it does not exist.
+pub(crate) fn lookup_explicit_namespace(
+    conn: &Connection,
+    name: &str,
+    missing_ok: bool,
+) -> turso_core::Result<Option<NamespaceId>> {
+    let namespace = match conn.qualifier(name) {
+        Some(qualifier) if !qualifier.is_database() && qualifier.database_id() == MAIN_DB_ID => {
+            qualifier.target.id
+        }
+        _ if missing_ok => return Ok(None),
+        _ => return Err(crate::session::undefined_schema(name)),
+    };
+    check_schema_usage(conn, name)?;
+    Ok(Some(namespace))
 }
 
 /// Fails with `permission denied for schema` when the current role of
@@ -208,7 +229,7 @@ impl SchemaPrivilegeQuery {
                 "create with grant option" => (Privileges::CREATE, true),
                 _ => {
                     return Err(sqlstate_error(
-                        turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                        turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                         format!("unrecognized privilege type: \"{chunk}\""),
                         None,
                     ))
@@ -253,7 +274,11 @@ pub(crate) fn role_has_schema_privileges(
         // entries and those of PUBLIC count.
         None => (vec![role], role == owner),
     };
-    let has_privilege = query
+    let has_privilege = role_id.is_some_and(|role| {
+        query
+            .privileges
+            .intersects(privileges_on_all_schemas(roles, role))
+    }) || query
         .privileges
         .iter()
         .any(|privilege| acl.grants(&acl_roles, privilege));
@@ -263,20 +288,35 @@ pub(crate) fn role_has_schema_privileges(
 /// Whether `role` has `privilege`, USAGE or CREATE, on `namespace`, as
 /// PostgreSQL's `object_aclcheck` decides: a superuser has every privilege,
 /// and any other role has those that the list gives it, PUBLIC, or a role
-/// whose privileges it inherits. The owner has no privilege that the list
-/// does not give it.
+/// whose privileges it inherits, and USAGE through `pg_read_all_data` or
+/// `pg_write_all_data`. The owner has no privilege that the list does not
+/// give it.
 pub(crate) fn role_has_namespace_privilege(
     schema: &Schema,
     namespace: NamespaceId,
     role: RoleId,
     privilege: ast::Privilege,
 ) -> bool {
-    let roles = schema_roles(schema);
+    let acls = schema_state(schema).map(|state| &*state.namespace_acls);
+    role_has_privilege_in(schema_roles(schema), acls, namespace, role, privilege)
+}
+
+/// [role_has_namespace_privilege] over `roles` and `acls`. None when the database stores none.
+pub(crate) fn role_has_privilege_in(
+    roles: &RoleCatalog,
+    acls: Option<&NamespaceAcls>,
+    namespace: NamespaceId,
+    role: RoleId,
+    privilege: ast::Privilege,
+) -> bool {
     if roles.is_superuser(role) {
         return true;
     }
     let wanted = Privileges::named_of(Privileges::SCHEMA, &[privilege]);
-    let (_, acl) = owner_and_acl(schema, namespace);
+    if !wanted.is_empty() && privileges_on_all_schemas(roles, role).contains(wanted) {
+        return true;
+    }
+    let (_, acl) = owner_and_acl_in(acls, namespace);
     !wanted.is_empty() && acl.grants(&acl_roles_of(roles, role), wanted)
 }
 
@@ -303,15 +343,21 @@ pub(crate) fn emit_grant_schemas(
             .ok_or_else(|| LimboError::InternalError(format!("schema {namespace:?} has no name")))?
             .to_string();
         let (owner, before) = owner_and_acl(schema, namespace);
-        if !has_privileges_of_owner(roles, current, owner) {
-            if before.gives_anything_to(&acl_roles_of(roles, current)) {
-                continue;
-            }
+        let is_owner = has_privileges_of_owner(roles, current, owner);
+        // The privileges that a predefined role gives on every schema
+        // count, as in PostgreSQL's `pg_namespace_aclmask`.
+        if !is_owner
+            && !before.gives_anything_to(&acl_roles_of(roles, current))
+            && privileges_on_all_schemas(roles, current).is_empty()
+        {
             return Err(LimboError::PermissionDenied(Box::new(
                 PermissionDenied::privilege(Action::Read, Object::Schema(name)),
             )));
         }
+        // A role without the privileges of the owner changes nothing, but
+        // the list is stored when the schema has none yet, as in PostgreSQL.
         let mut acl = before.clone();
+        let grantees: &[i64] = if is_owner { grantees } else { &[] };
         for &grantee in grantees {
             if revoke {
                 acl.revoke(grantee, named, owner);
@@ -344,7 +390,15 @@ pub(crate) fn emit_grant_schemas(
 /// stored list, else the built-in one, else the default list, in which only
 /// the owner has privileges.
 fn owner_and_acl(schema: &Schema, namespace: NamespaceId) -> (i64, Acl) {
-    let stored = schema_state(schema).and_then(|state| state.namespace_acls.stored.get(&namespace));
+    owner_and_acl_in(
+        schema_state(schema).map(|state| &*state.namespace_acls),
+        namespace,
+    )
+}
+
+/// [owner_and_acl] from `acls`.
+fn owner_and_acl_in(acls: Option<&NamespaceAcls>, namespace: NamespaceId) -> (i64, Acl) {
+    let stored = acls.and_then(|acls| acls.stored.get(&namespace));
     let (owner, acl) = match stored {
         Some(stored) => (stored.owner, stored.acl.clone()),
         None => builtin_owner_and_acl(namespace),
@@ -361,7 +415,7 @@ fn builtin_owner_and_acl(namespace: NamespaceId) -> (i64, Option<Acl>) {
         return (SUPERUSER_OID, None);
     };
     let acl = row.nspacl.map(|items| {
-        let text = turso_core::text_array_literal(items.iter().copied());
+        let text = crate::catalog_array::text_array_literal(items.iter().copied());
         Acl::parse_display(&text, &builtin_role_oid).unwrap_or_else(|| {
             panic!(
                 "the built-in row of {} has a list {text:?} that does not parse",
@@ -412,7 +466,7 @@ fn emit_set_acl(
     owner: i64,
     acl: &str,
 ) -> turso_core::Result<()> {
-    let writer = open_writer(program, ctx.schema)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgNamespace>())?;
     let oid = namespace_oid(namespace);
     let has_stored_row = schema_state(ctx.schema)
         .is_some_and(|state| state.namespace_acls.stored.contains_key(&namespace));
@@ -439,18 +493,12 @@ fn emit_set_acl(
         oid_reg,
         format!("{} has no row for schema {name}", PgNamespace::NAME),
     );
-    writer.update(
-        program,
-        &row,
-        &[ACL_COLUMN],
-        Duplicates::Refuse,
-        |program| {
-            program.emit_insn(Insn::String8 {
-                value: acl.to_string(),
-                dest: row.column(ACL_COLUMN),
-            });
-        },
-    );
+    writer.update(program, &row, &[ACL_COLUMN], |program| {
+        program.emit_insn(Insn::String8 {
+            value: acl.to_string(),
+            dest: row.column(ACL_COLUMN),
+        });
+    });
     Ok(())
 }
 
@@ -497,7 +545,7 @@ pub(crate) fn schemas_naming_role(schema: &Schema, oid: i64) -> Vec<(i64, String
 
 /// Whether DROP SCHEMA of the built-in schema `namespace` deletes a stored
 /// row that replaced its built-in row, which has a tombstone already.
-pub(crate) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> bool {
+pub(super) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> bool {
     builtin_row(namespace).is_some()
         && schema_state(schema)
             .is_some_and(|state| state.namespace_acls.stored.contains_key(&namespace))
@@ -505,7 +553,7 @@ pub(crate) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> b
 
 /// Emits the instruction that forgets the privileges of `namespace`, which
 /// the statement drops.
-pub(crate) fn emit_forget(program: &mut ProgramBuilder, namespace: NamespaceId) {
+pub(super) fn emit_forget(program: &mut ProgramBuilder, namespace: NamespaceId) {
     emit_catalog_apply(program, NamespaceAclDropped { namespace }, vec![]);
 }
 
@@ -517,7 +565,7 @@ struct NamespaceAclDropped {
 
 impl turso_core::CatalogApply for NamespaceAclDropped {
     fn apply(&self, schema: &mut Schema, _values: &[Value]) -> turso_core::Result<()> {
-        change_schema_state(schema, |state| {
+        change_schema_state_and_namespaces(schema, Some((self.namespace, None)), |state| {
             Arc::make_mut(&mut state.namespace_acls)
                 .stored
                 .remove(&self.namespace);
@@ -531,4 +579,27 @@ fn builtin_row(namespace: NamespaceId) -> Option<&'static PgNamespace> {
     u32::try_from(namespace_oid(namespace))
         .ok()
         .and_then(PgNamespace::by_oid)
+}
+
+/// Whose USAGE on a schema a qualified name lookup needs.
+#[derive(Debug, Clone)]
+pub(crate) enum UsageCheck {
+    /// Nobody: a lookup outside any statement or connection.
+    Nobody,
+    /// The statement's role, read at each lookup, because it can change while the statement
+    /// compiles.
+    Statement(turso_core::UsageRole),
+    /// A connection's current role, for a lookup while a statement runs.
+    Role(RoleId),
+}
+
+impl UsageCheck {
+    /// The role whose USAGE a lookup needs now, or None.
+    pub(crate) fn role(&self) -> Option<RoleId> {
+        match self {
+            UsageCheck::Nobody => None,
+            UsageCheck::Statement(usage_role) => usage_role.get(),
+            UsageCheck::Role(role) => Some(*role),
+        }
+    }
 }

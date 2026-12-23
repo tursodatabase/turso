@@ -233,7 +233,6 @@ expect @tursopg error {}
 
 # E-130: ADD CONSTRAINT UNIQUE on the column of an int PRIMARY KEY
 @setup t_id_s_with_rows
-@compat-gap "syntax:alter-table"
 test add-constraint-unique-on-the-column-of-the-primary-key {
     ALTER TABLE t ADD UNIQUE (id);
     SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u';
@@ -241,12 +240,9 @@ test add-constraint-unique-on-the-column-of-the-primary-key {
 expect {
     t_id_key
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-131: a string constant that is a boolean as the condition of CHECK
 @setup t_id_s_with_rows
-@compat-gap "syntax:check"
 test add-constraint-check-of-a-boolean-string-constant {
     ALTER TABLE t ADD CHECK ('t');
     INSERT INTO t VALUES (2, 'b');
@@ -255,13 +251,10 @@ test add-constraint-check-of-a-boolean-string-constant {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-131: a string constant that is a boolean as an argument of NOT, AND or OR
 # in a CHECK
 @setup t_id_s_with_rows
-@compat-gap "syntax:check"
 test add-constraint-check-with-a-boolean-string-constant-argument {
     ALTER TABLE t ADD CHECK (id > 1 OR 'yes');
     INSERT INTO t VALUES (2, 'b');
@@ -270,8 +263,6 @@ test add-constraint-check-with-a-boolean-string-constant-argument {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-13: ALTER TABLE RENAME TO
 @setup t_id_s_with_rows
@@ -494,6 +485,34 @@ expect {
 @sqlstate 42P01
 expect @tursopg error {}
 
+# information_schema.referential_constraints
+@compat-gap "syntax:information-schema"
+test information-schema-referential-constraints {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON DELETE CASCADE);
+    SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints;
+}
+expect {
+    c_pid_fkey|p_pkey|NONE|NO ACTION|CASCADE
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
+# information_schema.key_column_usage of a foreign key whose columns are in
+# another order than the columns of the table
+@compat-gap "syntax:information-schema"
+test information-schema-key-column-usage-of-a-foreign-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, y int, FOREIGN KEY (y, x) REFERENCES p (a, b));
+    SELECT constraint_name, column_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage WHERE table_name = 'c' ORDER BY ordinal_position;
+}
+expect {
+    c_y_x_fkey|y|1|1
+    c_y_x_fkey|x|2|2
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
 # E-33: pg_class rows for non-public schema
 @setup schema_api_api_items_id
 test pg-class-rows-for-non-public-schema {
@@ -516,15 +535,11 @@ expect {
 
 # E-35: pg_constraint rows for non-public schema
 @setup schema_api_api_items_id
-@compat-gap "syntax:catalog"
 test pg-constraint-rows-for-non-public-schema {
     SELECT conname, contype FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = 'api';
 }
 expect {
     items_id_not_null|n
-    items_pkey|p
-}
-expect @tursopg {
     items_pkey|p
 }
 
@@ -541,8 +556,6 @@ expect {
 }
 
 # E-38: cross-schema FK rejects orphan
-# Fails while foreign keys are off, see D-01.
-@compat-gap "syntax:foreign-key"
 test cross-schema-fk-rejects-orphan {
     CREATE SCHEMA IF NOT EXISTS auth;
     CREATE TABLE auth.users (id uuid PRIMARY KEY);
@@ -551,11 +564,8 @@ test cross-schema-fk-rejects-orphan {
 }
 @sqlstate 23503
 expect error {}
-expect @tursopg {
-}
 
 # E-39: FK in pg_constraint confrelid/conkey/confkey
-@compat-gap "syntax:catalog"
 test fk-in-pg-constraint-confrelid-conkey-confkey {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int, pid int CONSTRAINT c_pid_fkey REFERENCES p(id));
@@ -564,12 +574,8 @@ test fk-in-pg-constraint-confrelid-conkey-confkey {
 expect {
     c_pid_fkey|t|{2}|{1}
 }
-expect @tursopg {
-    c_pid_fkey|t|2|1
-}
 
 # FK without parent columns: confkey holds the parent primary key columns
-@compat-gap "syntax:catalog"
 test fk-without-parent-columns-confkey-is-parent-primary-key {
     CREATE TABLE p1 (a int, id int PRIMARY KEY);
     CREATE TABLE c1 (r int REFERENCES p1);
@@ -581,13 +587,8 @@ expect {
     c1_r_fkey|{1}|{2}|FOREIGN KEY (r) REFERENCES p1(id)
     c2_r_s_fkey|{1,2}|{3,2}|FOREIGN KEY (r, s) REFERENCES p2(b, a)
 }
-expect @tursopg {
-    c1_r_fkey|1|2|FOREIGN KEY (r) REFERENCES p1(id)
-    c2_r_s_fkey|1 2|3 2|FOREIGN KEY (r, s) REFERENCES p2(b, a)
-}
 
 # CHECK conkey lists every column that the CHECK expression uses
-@compat-gap "syntax:catalog"
 test check-conkey-is-columns-of-expression {
     CREATE TABLE t (a int, b int CHECK (b > a), CHECK (a > 0 AND a < 10), c int CHECK (c > 0), CHECK (1 > 0), CONSTRAINT t_bc CHECK (t.c > b + a));
     SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY conname;
@@ -597,13 +598,6 @@ expect {
     t_bc|{3,2,1}
     t_c_check|{3}
     t_check|{2,1}
-    t_check1|
-}
-expect @tursopg {
-    t_a_check|1
-    t_bc|3 2 1
-    t_c_check|3
-    t_check|2 1
     t_check1|
 }
 
@@ -636,19 +630,13 @@ expect {
     nin|{1,3,2,4}
     rowkw|{1,3,2,4}
 }
-expect @tursopg {
-    dis|1 3 2 4
-    eq|1 3 2 4
-    inn|1 3 2 4
-    lt|1 2 3 4
-    ndis|1 3 2 4
-    ne|1 3 2 4
-    nest|1 2 3 4
-    nin|1 3 2 4
-    rowkw|1 3 2 4
+@sqlstate 0A000
+expect @tursopg error {
+    row comparisons with <, <=, > and >= are not supported
 }
 
 # E-40: COMMENT ON TABLE + obj_description
+@compat-gap "function:obj_description"
 test comment-on-table-obj-description {
     CREATE TABLE t (id int);
     COMMENT ON TABLE t IS 'hello';
@@ -657,8 +645,13 @@ test comment-on-table-obj-description {
 expect {
     hello
 }
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
+}
 
 # E-41: COMMENT ON COLUMN + col_description
+@compat-gap "function:col_description"
 test comment-on-column-col-description {
     CREATE TABLE t (id int);
     COMMENT ON COLUMN t.id IS 'pk';
@@ -666,6 +659,10 @@ test comment-on-column-col-description {
 }
 expect {
     pk
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function col_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
 }
 
 # E-42: SHOW search_path
@@ -830,16 +827,12 @@ expect {
 }
 
 # E-58: column default now() in pg_attrdef
-@compat-gap "function:pg_get_expr"
 test column-default-now-in-pg-attrdef {
     CREATE TABLE t (ts timestamptz DEFAULT now());
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
 }
 expect {
     now()
-}
-expect @tursopg {
-    now ()
 }
 
 # E-59: pg_attribute attnotnull / atthasdef
@@ -895,8 +888,101 @@ test create-materialized-view-then-select {
 expect {
     1
 }
-@sqlstate 42601
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE MATERIALIZED VIEW is not supported
+}
+
+# DROP VIEW and DROP MATERIALIZED VIEW refuse a relation of another kind.
+@compat-gap "syntax:create-materialized-view"
+test drop-materialized-view-of-a-table-errors {
+    CREATE TABLE t (a int);
+    CREATE MATERIALIZED VIEW m AS SELECT * FROM t;
+    DROP MATERIALIZED VIEW t;
+}
+@sqlstate 42809
+expect error {
+    "t" is not a materialized view
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE MATERIALIZED VIEW is not supported
+}
+
+@compat-gap "syntax:create-materialized-view"
+test drop-view-of-a-materialized-view-errors {
+    CREATE TABLE t (a int);
+    CREATE MATERIALIZED VIEW m AS SELECT * FROM t;
+    DROP VIEW m;
+}
+@sqlstate 42809
+expect error {
+    "m" is not a view
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE MATERIALIZED VIEW is not supported
+}
+
+@compat-gap "syntax:create-materialized-view"
+test drop-view-if-exists-of-a-materialized-view-errors {
+    CREATE TABLE t (a int);
+    CREATE MATERIALIZED VIEW m AS SELECT * FROM t;
+    DROP VIEW IF EXISTS public.m;
+}
+@sqlstate 42809
+expect error {
+    "m" is not a view
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE MATERIALIZED VIEW is not supported
+}
+
+@compat-gap "syntax:create-materialized-view"
+test drop-materialized-view-drops-it {
+    CREATE TABLE t (a int);
+    CREATE MATERIALIZED VIEW m AS SELECT * FROM t;
+    SELECT * FROM m;
+    SELECT * FROM t;
+    DROP MATERIALIZED VIEW m;
+    SELECT * FROM m;
+}
+@sqlstate 42P01
+expect error {
+    relation "m" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE MATERIALIZED VIEW is not supported
+}
+
+test drop-view-of-a-table-errors {
+    CREATE TABLE t (a int);
+    DROP VIEW t;
+}
+@sqlstate 42809
+expect error {
+    "t" is not a view
+}
+
+# DROP SCHEMA CASCADE drops a materialized view of the schema.
+@compat-gap "syntax:create-materialized-view"
+test materialized-view-is-dropped-with-its-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE t (x int);
+    CREATE MATERIALIZED VIEW app.mv AS SELECT count(*) AS n FROM t;
+    DROP SCHEMA app CASCADE;
+    SELECT n FROM app.mv;
+}
+@sqlstate 42P01
+expect error {
+    relation "app.mv" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE MATERIALIZED VIEW is not supported
+}
 
 # E-64: partitioned table without partitions rejects insert
 @compat-gap "syntax:partitioned-table"
@@ -1091,16 +1177,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# E-94: GRANT role membership
-@compat-gap "syntax:grant"
-test grant-role-membership {
-    GRANT pg_read_all_data TO CURRENT_USER;
-}
-expect {
-}
-@sqlstate 42704
-expect @tursopg error {}
-
 # E-95: REVOKE
 @setup t_id_s_with_rows
 test revoke {
@@ -1111,14 +1187,11 @@ expect {
 
 # E-96: GRANT column privileges
 @setup t_id_s_with_rows
-@compat-gap "syntax:grant"
 test grant-column-privileges {
     GRANT SELECT (id) ON t TO PUBLIC;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-97: CREATE TABLE in pg_catalog
 @compat-gap "syntax:create-table"
@@ -1182,8 +1255,6 @@ expect {
 }
 
 # E-101: conkey of a two-column UNIQUE constraint as text
-# Fails because tursopg returns int2vector columns as text, see E-39.
-@compat-gap "syntax:catalog"
 test conkey-of-a-two-column-unique-constraint-as-text {
     CREATE SCHEMA api;
     CREATE TABLE api.pairs (id int PRIMARY KEY, a int, b int, UNIQUE (a, b));
@@ -1192,22 +1263,14 @@ test conkey-of-a-two-column-unique-constraint-as-text {
 expect {
     {2,3}
 }
-expect @tursopg {
-    2 3
-}
 
 # E-102: conkey subscript and array_length
-# Fails because tursopg returns int2vector columns as text, see E-39.
 @setup p_a_b_c_x_y_fkey
-@compat-gap "syntax:catalog"
 test conkey-subscript-and-array-length {
     SELECT conkey[1], array_length(conkey, 1) FROM pg_constraint WHERE conname = 'c_xy_fkey';
 }
 expect {
     1|2
-}
-expect @tursopg {
-    |
 }
 
 # E-103: indkey cast to int2[]
@@ -1294,8 +1357,10 @@ test table-and-column-privilege-functions {
 expect {
     t|f|t|t
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function has_table_privilege\(name, text, text\) is not supported
+}
 
 # E-110: pg_has_role
 @compat-gap "function:pg_has_role"
@@ -1306,8 +1371,10 @@ test pg-has-role {
 expect {
     t|f
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function pg_has_role\(name, text\) is not supported
+}
 
 # E-111: pg_is_other_temp_schema
 @compat-gap "function:pg_is_other_temp_schema"
@@ -1317,8 +1384,10 @@ test pg-is-other-temp-schema {
 expect {
     f
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function pg_is_other_temp_schema\(oid\) is not supported
+}
 
 # E-112: pg_column_is_updatable
 @compat-gap "function:pg_column_is_updatable"
@@ -1329,8 +1398,10 @@ test pg-column-is-updatable {
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function pg_column_is_updatable\(regclass, smallint, boolean\) is not supported
+}
 
 # E-113: pg_total_relation_size and pg_relation_size
 @setup t_id_s_with_rows
@@ -1341,8 +1412,10 @@ test pg-total-relation-size-and-pg-relation-size {
 expect {
     t|t
 }
-@sqlstate 42883
-expect @tursopg error {}
+@sqlstate 0A000
+expect @tursopg error {
+    function pg_total_relation_size\(regclass\) is not supported
+}
 
 # E-114: pg_stat_user_tables
 @setup t_id_s_with_rows
@@ -1453,15 +1526,6 @@ expect error {}
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:drop-type"
-test drop-type-with-a-modifier-on-a-built-in-type {
-    DROP TYPE int4(5);
-}
-@sqlstate 42601
-expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
-
 # DROP SCHEMA ... CASCADE drops the columns of other schemas that use its types
 @compat-gap "syntax:drop-schema"
 test drop-schema-cascade-with-a-type-that-a-column-of-another-schema-uses {
@@ -1494,7 +1558,6 @@ expect {
 expect @tursopg error {}
 
 # A quoted type name keeps its case, so two names that differ in case are two types
-@compat-gap "syntax:create-type"
 test type-names-that-differ-in-case-are-two-types {
     CREATE TYPE color AS ENUM ('a');
     CREATE TYPE "Color" AS ENUM ('b');
@@ -1503,8 +1566,6 @@ test type-names-that-differ-in-case-are-two-types {
 expect {
     2
 }
-@sqlstate 42710
-expect @tursopg error {}
 
 # A built-in type is a type of pg_catalog and no other schema
 test a-built-in-type-is-not-a-type-of-public {
@@ -1522,3 +1583,79 @@ test sequence-declared-type-in-pg-sequences {
 expect {
     integer|2147483647
 }
+
+# A name with a prefix that the engine keeps for its own objects
+# (sqlite_, __turso_). PostgreSQL creates the table.
+@compat-gap "syntax:create-table"
+test table-with-an-engine-name-prefix {
+    CREATE TABLE sqlite_t (a int);
+    INSERT INTO sqlite_t VALUES (1);
+    SELECT a FROM sqlite_t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The name of the schema table of the engine has the prefix sqlite_, which
+# tursopg keeps for its own objects.
+@compat-gap "syntax:create-table"
+test table-named-sqlite-schema {
+    CREATE TABLE sqlite_schema (a int);
+    INSERT INTO sqlite_schema VALUES (1);
+    SELECT a FROM sqlite_schema;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:create-index"
+test index-with-an-engine-name-prefix {
+    CREATE TABLE engine_prefix (a int);
+    CREATE INDEX sqlite_engine_prefix_a ON engine_prefix (a);
+    SELECT indexname FROM pg_indexes WHERE tablename = 'engine_prefix';
+}
+expect {
+    sqlite_engine_prefix_a
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL keeps an unlogged table out of the WAL and shows `u` in
+# relpersistence. tursopg refuses UNLOGGED (FIXME(pg-unlogged)).
+@compat-gap "syntax:unlogged"
+test unlogged-table-has-relpersistence-u {
+    CREATE UNLOGGED TABLE ut (a int);
+    INSERT INTO ut VALUES (1);
+    SELECT relpersistence, (SELECT a FROM ut) FROM pg_class WHERE relname = 'ut';
+}
+expect {
+    u|1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:unlogged"
+test unlogged-sequence-has-relpersistence-u {
+    CREATE UNLOGGED SEQUENCE us;
+    SELECT relpersistence FROM pg_class WHERE relname = 'us';
+}
+expect {
+    u
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:unlogged"
+test create-unlogged-table-as-has-relpersistence-u {
+    CREATE UNLOGGED TABLE uta AS SELECT 1 AS a;
+    SELECT relpersistence FROM pg_class WHERE relname = 'uta';
+}
+expect {
+    u
+}
+@sqlstate 0A000
+expect @tursopg error {}

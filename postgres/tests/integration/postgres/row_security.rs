@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::cross_schema_foreign_keys::switch_to_mvcc_journal_mode;
 use crate::common::TempDatabase;
 use parking_lot::RwLock;
 use turso_core::Value;
@@ -95,6 +96,200 @@ fn policies_are_visible_to_another_connection_and_kept_after_reopening() {
     alice.execute("SET ROLE alice").unwrap();
     assert_eq!(rows(&alice, "SELECT id FROM documents"), vec![vec!["1"]]);
     assert_eq!(rows(&alice, listed_policies), policies);
+}
+
+/// The stored text of this condition parses to a tree that is not the tree
+/// that `CREATE POLICY` compiled. The session must use the tree that a
+/// reopen reads.
+#[test]
+fn a_policy_limits_the_same_rows_before_and_after_reopening() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE numbers (n bigint)").unwrap();
+    conn.execute("INSERT INTO numbers VALUES (-9223372036854775808), (1)")
+        .unwrap();
+    conn.execute("GRANT SELECT ON numbers TO alice").unwrap();
+    conn.execute("ALTER TABLE numbers ENABLE ROW LEVEL SECURITY")
+        .unwrap();
+    conn.execute("CREATE POLICY smallest ON numbers USING (n = -9223372036854775808)")
+        .unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    let visible = rows(&conn, "SELECT n FROM numbers");
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("SET ROLE alice").unwrap();
+    assert_eq!(rows(&conn, "SELECT n FROM numbers"), visible);
+}
+
+/// Policy conditions that the SQLite parser reads differently (an operator, a role keyword,
+/// a cast, `greatest`) apply in the session and after a reopen, in both journal modes.
+#[test]
+fn policy_conditions_in_postgres_syntax_apply_after_reopening() {
+    for mvcc in [false, true] {
+        for (condition, visible) in [
+            ("id + 1 > 2", vec![vec!["2"], vec!["3"]]),
+            ("owner = current_user", vec![vec!["1"], vec!["2"]]),
+            ("id::text = '2'", vec![vec!["2"]]),
+            ("greatest(id, 2) > 2", vec![vec!["3"]]),
+            ("owner || 'x' = 'bobx'", vec![vec!["3"]]),
+        ] {
+            let db = TempDatabase::builder().build();
+            let conn = connect(&db, mvcc);
+            conn.execute("CREATE ROLE alice").unwrap();
+            conn.execute("CREATE TABLE docs (id int, owner text)")
+                .unwrap();
+            conn.execute("INSERT INTO docs VALUES (1, 'alice'), (2, 'alice'), (3, 'bob')")
+                .unwrap();
+            conn.execute("GRANT SELECT, INSERT ON docs TO alice")
+                .unwrap();
+            conn.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
+                .unwrap();
+            conn.execute(format!(
+                "CREATE POLICY p ON docs USING ({condition}) WITH CHECK ({condition})"
+            ))
+            .unwrap();
+            conn.execute("SET ROLE alice").unwrap();
+            assert_eq!(
+                rows(&conn, "SELECT id FROM docs ORDER BY id"),
+                visible,
+                "mvcc {mvcc}: {condition}"
+            );
+            conn.close().unwrap();
+            drop(conn);
+
+            let db = db.reopen();
+            let conn = connect(&db, mvcc);
+            conn.execute("SET ROLE alice").unwrap();
+            assert_eq!(
+                rows(&conn, "SELECT id FROM docs ORDER BY id"),
+                visible,
+                "mvcc {mvcc}, after the reopen: {condition}"
+            );
+            // The row (0, 'carol') passes no condition of the list.
+            let error = conn
+                .execute("INSERT INTO docs VALUES (0, 'carol')")
+                .unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                (
+                    "42501",
+                    "new row violates row-level security policy for table \"docs\""
+                ),
+                "mvcc {mvcc}: {condition}"
+            );
+        }
+    }
+}
+
+/// Supabase's recommended form: `auth.uid()` in a subquery, so it runs once per statement.
+/// `auth.uid` is defined as in `conformance/pg-sqltests/auth.sqltest`.
+#[test]
+fn policy_that_calls_auth_uid_in_a_subquery_applies_after_reopening() {
+    const MINE: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    const THEIRS: &str = "11111111-1111-1111-1111-111111111111";
+    for mvcc in [false, true] {
+        let db = TempDatabase::builder().build();
+        let conn = connect(&db, mvcc);
+        for sql in [
+            "CREATE SCHEMA auth",
+            "GRANT USAGE ON SCHEMA auth TO public",
+            "CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+               select coalesce(
+                 nullif(current_setting('request.jwt.claim.sub', true), ''),
+                 (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')
+               )::uuid
+             $$",
+            "CREATE ROLE authenticated",
+            "CREATE TABLE todos (id int, user_id uuid, task text)",
+            "ALTER TABLE todos ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY own ON todos USING (user_id = (SELECT auth.uid())) \
+             WITH CHECK (user_id = (SELECT auth.uid()))",
+            "GRANT SELECT, INSERT ON todos TO authenticated",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.execute(format!(
+            "INSERT INTO todos VALUES (1, '{MINE}', 'mine'), (2, '{THEIRS}', 'theirs')"
+        ))
+        .unwrap();
+        let check = |conn: &PgConnection, when: &str| {
+            conn.execute("SET ROLE authenticated").unwrap();
+            conn.execute(format!(
+                "SELECT set_config('request.jwt.claim.sub', '{MINE}', false)"
+            ))
+            .unwrap();
+            assert_eq!(
+                rows(conn, "SELECT task FROM todos"),
+                vec![vec!["mine"]],
+                "mvcc {mvcc}, {when}"
+            );
+            let error = conn
+                .execute(format!(
+                    "INSERT INTO todos VALUES (3, '{THEIRS}', 'theirs')"
+                ))
+                .unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                (
+                    "42501",
+                    "new row violates row-level security policy for table \"todos\""
+                ),
+                "mvcc {mvcc}, {when}"
+            );
+            conn.execute(format!("INSERT INTO todos VALUES (3, '{MINE}', 'more')"))
+                .unwrap();
+            conn.execute("RESET ROLE").unwrap();
+            conn.execute("DELETE FROM todos WHERE id = 3").unwrap();
+        };
+        check(&conn, "in the session of CREATE POLICY");
+        conn.close().unwrap();
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = connect(&db, mvcc);
+        check(&conn, "after the reopen");
+    }
+}
+
+/// The stored condition names the schema of the function that CREATE POLICY found, so
+/// another search path later does not change the function.
+#[test]
+fn policy_keeps_the_function_that_create_policy_found_after_reopening() {
+    for mvcc in [false, true] {
+        let db = TempDatabase::builder().build();
+        let conn = connect(&db, mvcc);
+        for sql in [
+            "CREATE ROLE alice",
+            "CREATE SCHEMA other",
+            "GRANT USAGE ON SCHEMA other TO alice",
+            "CREATE FUNCTION public.limit_of() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE FUNCTION other.limit_of() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$",
+            "CREATE TABLE numbers (n int)",
+            "INSERT INTO numbers VALUES (1), (2)",
+            "GRANT SELECT ON numbers TO alice",
+            "ALTER TABLE numbers ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON numbers USING (n = limit_of())",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.close().unwrap();
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = connect(&db, mvcc);
+        conn.execute("SET search_path TO other, public").unwrap();
+        assert_eq!(rows(&conn, "SELECT limit_of()"), vec![vec!["2"]]);
+        conn.execute("SET ROLE alice").unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT n FROM numbers"),
+            vec![vec!["1"]],
+            "mvcc {mvcc}"
+        );
+    }
 }
 
 #[test]
@@ -365,16 +560,60 @@ fn role_cannot_read_a_superuser_only_virtual_table() {
             .register_internal_vtab(PageReader { superuser_only })
             .unwrap();
     }
-    assert!(rows(&conn, "SELECT * FROM raw_page_reader").is_empty());
+    // The column has no PostgreSQL type, so these statements read no column.
+    assert_eq!(
+        rows(&conn, "SELECT count(*) FROM raw_page_reader"),
+        vec![vec!["0"]]
+    );
 
     conn.execute("SET ROLE alice").unwrap();
 
-    let error = conn.execute("SELECT * FROM raw_page_reader").unwrap_err();
+    let error = conn
+        .execute("SELECT count(*) FROM raw_page_reader")
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "permission denied for table raw_page_reader"
     );
-    assert!(rows(&conn, "SELECT * FROM page_reader").is_empty());
+    assert_eq!(
+        rows(&conn, "SELECT count(*) FROM page_reader"),
+        vec![vec!["0"]]
+    );
+}
+
+/// A star or JOIN USING column with a non-PostgreSQL type fails as its name would.
+#[test]
+fn column_without_a_postgres_type_is_refused_without_its_name() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.inner()
+        .register_internal_vtab(PageReader {
+            superuser_only: false,
+        })
+        .unwrap();
+
+    for sql in [
+        "SELECT data FROM page_reader",
+        "SELECT * FROM page_reader",
+        "SELECT page_reader.* FROM page_reader",
+        "TABLE page_reader",
+        "SELECT * FROM (SELECT * FROM page_reader) s",
+        "SELECT 1 UNION SELECT * FROM page_reader",
+        "SELECT 1 FROM page_reader a JOIN page_reader b USING (data)",
+        "SELECT 1 FROM page_reader a NATURAL FULL JOIN page_reader b",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "column \"data\" of \"page_reader\" has a type that this dialect does not have",
+            "{sql}"
+        );
+    }
+    // A statement that reads no column of the table works.
+    assert_eq!(
+        rows(&conn, "SELECT count(*) FROM page_reader"),
+        vec![vec!["0"]]
+    );
 }
 
 /// A database with role alice and table documents, which has row-level
@@ -390,6 +629,14 @@ fn connect_with_documents(db: &TempDatabase) -> PgConnection {
         .unwrap();
     conn.execute("GRANT SELECT ON documents TO alice").unwrap();
     conn
+}
+
+/// A connection to `db`, in MVCC mode when `mvcc` is set.
+fn connect(db: &TempDatabase, mvcc: bool) -> PgConnection {
+    if mvcc {
+        switch_to_mvcc_journal_mode(db);
+    }
+    db.connect_postgres()
 }
 
 fn rows(conn: &PgConnection, sql: &str) -> Vec<Vec<String>> {

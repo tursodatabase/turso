@@ -1,0 +1,21 @@
+@database :memory:
+
+# In `a.b.c`, `a` is a database, `b` a table and `c` a column. When `a` is a
+# table and `b` one of its columns, the name is not a column.
+
+test table-column-field-is-no-such-column {
+    CREATE TABLE t(a);
+    SELECT t.a.b FROM t;
+}
+expect error {
+    no such column: t.a.b
+}
+
+test database-table-column-is-a-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    SELECT main.t.a FROM t;
+}
+expect {
+    1
+}

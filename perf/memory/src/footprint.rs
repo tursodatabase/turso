@@ -1,15 +1,20 @@
-//! Workloads that keep many databases, connections or prepared statements
-//! open at the same time. The peak memory of such a workload grows with the
-//! memory that one database, connection or statement keeps, so the CodSpeed
-//! benchmarks in `codspeed/benches/footprint.rs` show changes of that memory.
+//! Workloads that keep many databases, connections, prepared statements,
+//! sorted rows or joined rows in memory at the same time. The peak memory of
+//! such a workload grows with the memory that one database, connection,
+//! statement, sorted row or joined row keeps, so the CodSpeed benchmarks in
+//! `codspeed/benches/footprint.rs` show changes of that memory.
 
 use anyhow::Result;
-use turso::Database;
+use turso::{Connection, Database};
 
 use crate::workload::clean_db_files;
 
 /// Rows in the table of the fixture. The statements read them.
 const ROWS: usize = 100;
+
+/// Page cache size of [FootprintFixture::sort_rows_spilled], the smallest
+/// that a connection accepts.
+const SPILL_CACHE_PAGES: i64 = 200;
 
 /// A WAL database with one table of [ROWS] rows.
 pub struct FootprintFixture {
@@ -23,10 +28,28 @@ impl FootprintFixture {
     /// Creates the database at `path`. A database file that is already there
     /// is removed first.
     pub async fn create(path: &str) -> Result<Self> {
+        Self::with_rows(path, ROWS).await
+    }
+
+    /// Creates the database at `path`, with `rows` rows in its table. A
+    /// database file that is already there is removed first.
+    pub async fn with_rows(path: &str, rows: usize) -> Result<Self> {
         Ok(Self {
-            db: Some(create_database(path).await?),
+            db: Some(create_database(path, rows).await?),
             path: path.to_string(),
         })
+    }
+
+    /// As [Self::with_rows], with a second table `u` that has the `id` and the
+    /// `value` of each row of `t`, for [Self::join_rows].
+    pub async fn with_join_tables(path: &str, rows: usize) -> Result<Self> {
+        let fixture = Self::with_rows(path, rows).await?;
+        let conn = fixture.db().connect()?;
+        conn.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, value REAL)", ())
+            .await?;
+        conn.execute("INSERT INTO u SELECT id, value FROM t", ())
+            .await?;
+        Ok(fixture)
     }
 
     /// Opens `count` connections and reads the table with each of them, so
@@ -37,11 +60,7 @@ impl FootprintFixture {
         let mut rows_read = 0;
         for _ in 0..count {
             let conn = self.db().connect()?;
-            let mut rows = conn.query("SELECT count(*) FROM t", ()).await?;
-            while rows.next().await?.is_some() {
-                rows_read += 1;
-            }
-            drop(rows);
+            rows_read += read_rows(&conn, "SELECT count(*) FROM t").await?;
             connections.push(conn);
         }
         Ok(rows_read)
@@ -62,6 +81,40 @@ impl FootprintFixture {
             statements.push(conn.prepare(&sql).await?);
         }
         Ok(statements.len())
+    }
+
+    /// Reads all the rows of the table in the order of a column that has no
+    /// index. The sorter keeps all the rows until the sort ends. Returns the
+    /// number of rows read.
+    pub async fn sort_rows(&self) -> Result<usize> {
+        let conn = self.db().connect()?;
+        Self::read_sorted_rows(&conn).await
+    }
+
+    /// As [Self::sort_rows], with a page cache of [SPILL_CACHE_PAGES] pages.
+    /// When the rows in the sorter reach the size of the page cache, the
+    /// sorter writes them to a file as one sorted run. At the end it merges
+    /// the runs.
+    pub async fn sort_rows_spilled(&self) -> Result<usize> {
+        let conn = self.db().connect()?;
+        conn.pragma_update("cache_size", SPILL_CACHE_PAGES).await?;
+        Self::read_sorted_rows(&conn).await
+    }
+
+    async fn read_sorted_rows(conn: &Connection) -> Result<usize> {
+        read_rows(conn, "SELECT id, name, value FROM t ORDER BY name").await
+    }
+
+    /// Joins the tables `t` and `u` of [Self::with_join_tables] on a column
+    /// that has no index. The join keeps the rows of `u` in a hash table, and
+    /// probes it once for each row of `t`. Returns the number of rows read.
+    pub async fn join_rows(&self) -> Result<usize> {
+        let conn = self.db().connect()?;
+        read_rows(
+            &conn,
+            "SELECT t.name, u.id FROM t JOIN u ON t.value = u.value",
+        )
+        .await
     }
 
     fn db(&self) -> &Database {
@@ -92,7 +145,7 @@ impl DatabaseFiles {
             let path = format!("{prefix}-{i}.db");
             // The files are removed on drop, also when a later create fails.
             files.paths.push(path.clone());
-            create_database(&path).await?;
+            create_database(&path, ROWS).await?;
         }
         Ok(files)
     }
@@ -106,11 +159,7 @@ impl DatabaseFiles {
         for path in &self.paths {
             let db = turso::Builder::new_local(path).build().await?;
             let conn = db.connect()?;
-            let mut rows = conn.query("SELECT count(*) FROM t", ()).await?;
-            while rows.next().await?.is_some() {
-                rows_read += 1;
-            }
-            drop(rows);
+            rows_read += read_rows(&conn, "SELECT count(*) FROM t").await?;
             open.push((db, conn));
         }
         Ok(rows_read)
@@ -125,9 +174,9 @@ impl Drop for DatabaseFiles {
     }
 }
 
-/// Creates a WAL database at `path` with a table of [ROWS] rows, and returns
+/// Creates a WAL database at `path` with a table of `rows` rows, and returns
 /// it open. A database file that is already there is removed first.
-async fn create_database(path: &str) -> Result<Database> {
+async fn create_database(path: &str, rows: usize) -> Result<Database> {
     clean_db_files(path);
     let db = turso::Builder::new_local(path).build().await?;
     let conn = db.connect()?;
@@ -138,7 +187,7 @@ async fn create_database(path: &str) -> Result<Database> {
     )
     .await?;
     conn.execute("BEGIN", ()).await?;
-    for id in 0..ROWS {
+    for id in 0..rows {
         conn.execute(
             "INSERT INTO t VALUES (?, ?, ?)",
             (id as i64, format!("row-{id}"), id as f64 * 0.5),
@@ -147,4 +196,15 @@ async fn create_database(path: &str) -> Result<Database> {
     }
     conn.execute("COMMIT", ()).await?;
     Ok(db)
+}
+
+/// Runs the query `sql` on `conn` and reads all its rows. Returns the number
+/// of rows.
+async fn read_rows(conn: &Connection, sql: &str) -> Result<usize> {
+    let mut rows = conn.query(sql, ()).await?;
+    let mut count = 0;
+    while rows.next().await?.is_some() {
+        count += 1;
+    }
+    Ok(count)
 }

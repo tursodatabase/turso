@@ -1,0 +1,75 @@
+# The functions of an enum type (enum.c) read the labels of the enum from
+# pg_enum: the input and output functions, the comparisons, and the first
+# and last label. These tests use no column of the enum.
+
+@database :memory:
+
+setup moods {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+}
+
+@setup moods
+test enum-constants-compare-in-the-order-of-the-labels {
+    SELECT 'ok'::mood, 'ok'::mood::text, 'sad'::mood < 'happy'::mood, 'ok'::mood = 'ok', enum_first(NULL::mood), enum_last(NULL::mood);
+}
+expect {
+    ok|ok|t|t|sad|happy
+}
+
+@setup moods
+test enum-cast-from-text-reads-the-label {
+    SELECT 'happy'::text::mood, CAST('ok' AS mood) > 'sad';
+}
+expect {
+    happy|t
+}
+
+@setup moods
+test enum-input-of-no-label-fails {
+    SELECT 'nope'::mood;
+}
+expect error {
+    invalid input value for enum mood: "nope"
+}
+
+test enum-first-of-an-empty-enum-fails {
+    CREATE TYPE e0 AS ENUM ();
+    SELECT enum_first(NULL::e0);
+}
+expect error {
+    enum e0 contains no values
+}
+
+test drop-type-removes-the-rows-of-the-type {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    DROP TYPE mood;
+    SELECT count(*) FROM pg_type WHERE typname IN ('mood', '_mood');
+    SELECT count(*) FROM pg_enum WHERE enumlabel IN ('sad', 'ok');
+}
+expect {
+    0
+    0
+}
+
+test drop-type-of-a-built-in-type-fails {
+    DROP TYPE int4;
+}
+expect error {
+    cannot drop type integer because it is required by the database system
+}
+
+@setup moods
+test drop-type-of-the-array-type-fails {
+    DROP TYPE _mood;
+}
+expect error {
+    cannot drop type mood\[\] because type mood requires it
+}
+
+@setup moods
+test a-table-cannot-have-the-name-of-a-type {
+    CREATE TABLE mood (a int);
+}
+expect error {
+    type "mood" already exists
+}

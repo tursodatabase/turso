@@ -213,16 +213,11 @@ expect {
     2026-01-02 12:00:00
 }
 
-@compat-gap "type:interval"
 test interval-literal-with-field {
     SELECT timestamp '2026-01-01' + interval '1' day;
 }
 expect {
     2026-01-02 00:00:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a type modifier in a cast is not supported
 }
 
 test generated-column-timestamp-plus-interval {

@@ -8,9 +8,7 @@
 //! The other tests are in
 //! `conformance/pg-sqltests/alter-table-add-constraint.sqltest`.
 
-use super::cross_schema_foreign_keys::{
-    connect_with_foreign_keys, rows, switch_to_mvcc_journal_mode,
-};
+use super::cross_schema_foreign_keys::{rows, switch_to_mvcc_journal_mode};
 use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_pg::Connection;
@@ -519,10 +517,36 @@ fn check_cast_to_a_type_of_a_schema_when_prepared_again(db: TempDatabase, mvcc: 
     assert_eq!(error.sqlstate, "23514");
 }
 
-/// A connection that checks foreign keys, in MVCC mode if `mvcc` is true.
+/// A connection in MVCC mode if `mvcc` is true.
 fn connect(db: &TempDatabase, mvcc: bool) -> Connection {
     if mvcc {
         switch_to_mvcc_journal_mode(db);
     }
-    connect_with_foreign_keys(db)
+
+    db.connect_postgres()
+}
+
+#[turso_macros::test]
+fn chosen_names_of_foreign_keys_of_create_table_are_kept_after_reopen(db: TempDatabase) {
+    // GIVEN: two unnamed foreign keys on `x`, and a CHECK with the name that PostgreSQL would
+    // choose for the second key.
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE zp (a int PRIMARY KEY);
+         CREATE TABLE zc (x int REFERENCES zp, CONSTRAINT zc_x_fkey1 CHECK (x > 0),
+                          FOREIGN KEY (x) REFERENCES zp);",
+    )
+    .unwrap();
+    let query =
+        "SELECT conname FROM pg_constraint WHERE conrelid = 'zc'::regclass ORDER BY conname";
+    let names = rows(&conn, query);
+    drop(conn);
+
+    // WHEN: the test opens the database again.
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+
+    // THEN: the keys keep the names that PostgreSQL 18.7 chooses.
+    assert_eq!(names, "zc_x_fkey ; zc_x_fkey1 ; zc_x_fkey2");
+    assert_eq!(rows(&conn, query), names);
 }

@@ -128,7 +128,8 @@ fn resolve_index_pragma_namespace(
     }
 
     let has_index = |schema: &Schema, namespace: NamespaceId, name: &str| {
-        !matches!(find_index_by_name(schema, namespace, name), Ok(None))
+        let typer = resolver.catalog.typer_if_any();
+        !matches!(find_index_by_name(schema, namespace, name, typer), Ok(None))
     };
     let namespace = resolver.resolve_unqualified_existing(index_name, has_index)?;
     if resolver.with_schema(namespace.database_id, |schema| {
@@ -245,7 +246,7 @@ fn parse_pragma_name(name: &str) -> Option<PragmaName> {
     None
 }
 
-pub fn translate_pragma(
+pub(super) fn translate_pragma(
     resolver: &Resolver,
     name: &ast::QualifiedName,
     body: Option<ast::PragmaBody>,
@@ -869,7 +870,6 @@ fn query_pragma(
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
     let database_id = namespace.database_id;
-    let schema = resolver.schema();
     let register = program.alloc_register();
     match pragma {
         PragmaName::ApplicationId => {
@@ -1143,6 +1143,7 @@ fn query_pragma(
                         schema,
                         index_namespace.id,
                         &index_name,
+                        resolver.catalog.typer_if_any(),
                     )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             program.emit_int(seqno as i64, base_reg);
@@ -1185,6 +1186,7 @@ fn query_pragma(
                         schema,
                         index_namespace.id,
                         &index_name,
+                        resolver.catalog.typer_if_any(),
                     )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             let desc = matches!(col.order, ast::SortOrder::Desc);
@@ -1220,10 +1222,7 @@ fn query_pragma(
                             for (seqno, (pos, col)) in (index.columns.len()..).zip(other_columns) {
                                 program.emit_int(seqno as i64, base_reg);
                                 program.emit_int(pos as i64, base_reg + 1);
-                                program.emit_string8(
-                                    col.name.clone().unwrap_or_default(),
-                                    base_reg + 2,
-                                );
+                                program.emit_string8(col.name.clone(), base_reg + 2);
                                 program.emit_int(0, base_reg + 3);
                                 program.emit_string8("BINARY".to_string(), base_reg + 4);
                                 program.emit_int(0, base_reg + 5);
@@ -1265,7 +1264,10 @@ fn query_pragma(
                     if let Some(table) = schema.get_table(table_namespace.id, &table_name) {
                         let btree = table.btree();
                         let without_rowid_pk_index = match &btree {
-                            Some(bt) => without_rowid_primary_key_index(bt)?,
+                            Some(bt) => without_rowid_primary_key_index(
+                                bt,
+                                resolver.catalog.typer_if_any(),
+                            )?,
                             None => None,
                         };
 
@@ -1378,8 +1380,7 @@ fn query_pragma(
                             // name as the foreign key wrote it.
                             let from = table
                                 .get_column(child_column)
-                                .and_then(|(_, column)| column.name.as_deref())
-                                .unwrap_or(child_column);
+                                .map_or(child_column.as_str(), |(_, column)| column.name.as_str());
                             program.emit_string8(from.to_owned(), base_reg + 3);
                             // A foreign key that names no parent column refers to the
                             // primary key of the parent. SQLite reports NULL in "to" for it.
@@ -1891,67 +1892,12 @@ fn query_pragma(
             let base_reg = register;
             program.alloc_registers(5); // 6 total (1 already allocated)
 
-            // Built-in types: NULL parent, encode, coerce, default, operators
+            // One row for each built-in STRICT type, with NULL in the parent, encode,
+            // coerce, default and operators columns.
             for builtin in &["INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
                 program.emit_string8(builtin.to_string(), base_reg);
                 program.emit_null(base_reg + 1, Some(base_reg + 5));
                 program.emit_result_row(base_reg, 6);
-            }
-
-            // Custom types from the type registry are only shown when strict mode is enabled
-            // Custom types are always shown since strict mode is always enabled
-            {
-                // Skip aliases where key != canonical name
-                let mut type_names: Vec<_> = schema
-                    .type_registry()
-                    .iter()
-                    .filter(|(key, td)| **key == td.registry_key())
-                    .map(|(key, _)| key)
-                    .collect();
-                type_names.sort();
-                for type_name in type_names {
-                    let type_def = &schema.type_registry()[type_name];
-                    let display_name = if type_def.params().is_empty() {
-                        type_def.display_name().to_string()
-                    } else {
-                        let params: Vec<String> = type_def
-                            .params()
-                            .iter()
-                            .map(|p| match &p.ty {
-                                Some(ty) => format!("{} {}", p.name, ty),
-                                None => p.name.clone(),
-                            })
-                            .collect();
-                        format!("{}({})", type_def.display_name(), params.join(", "))
-                    };
-                    program.emit_string8(display_name, base_reg);
-                    program.emit_string8(type_def.base().to_string(), base_reg + 1);
-                    let clauses = [
-                        type_def.encode().map(ToString::to_string),
-                        type_def.coerce().map(ToString::to_string),
-                        type_def.default_expr().map(ToString::to_string),
-                    ];
-                    for (i, clause) in clauses.into_iter().enumerate() {
-                        match clause {
-                            Some(text) => program.emit_string8(text, base_reg + 2 + i),
-                            None => program.emit_null(base_reg + 2 + i, None),
-                        }
-                    }
-                    if type_def.operators().is_empty() {
-                        program.emit_null(base_reg + 5, None);
-                    } else {
-                        let ops: Vec<String> = type_def
-                            .operators()
-                            .iter()
-                            .map(|op| match &op.func_name {
-                                Some(f) => format!("'{}' {}", op.op, f),
-                                None => format!("'{}'", op.op),
-                            })
-                            .collect();
-                        program.emit_string8(ops.join(", "), base_reg + 5);
-                    }
-                    program.emit_result_row(base_reg, 6);
-                }
             }
 
             let pragma_meta = pragma_for(&pragma);
@@ -1967,20 +1913,22 @@ fn find_index_or_without_rowid_primary_key(
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = find_index_by_name(schema, namespace, name)? {
+    if let Some(index) = find_index_by_name(schema, namespace, name, typer)? {
         return Ok(Some(index));
     }
     let Some(table) = schema.get_btree_table(namespace, name) else {
         return Ok(None);
     };
-    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+    Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
 fn find_index_by_name(
     schema: &Schema,
     namespace: NamespaceId,
     index_name: &str,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Option<Arc<Index>>> {
     if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
@@ -1992,10 +1940,13 @@ fn find_index_by_name(
     else {
         return Ok(None);
     };
-    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+    Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
-fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> {
+fn without_rowid_primary_key_index(
+    table: &BTreeTable,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+) -> Result<Option<Index>> {
     if table.has_rowid {
         return Ok(None);
     }
@@ -2013,6 +1964,7 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
         primary_key.and_then(|us| us.conflict_clause),
         primary_key.map_or(&[], |us| us.columns.as_slice()),
         primary_key.and_then(|us| us.constraint_name.clone()),
+        typer,
     )?;
     Ok(Some(index))
 }
@@ -2034,7 +1986,7 @@ fn column_pk_index(
     column: &crate::schema::Column,
     primary_key_columns: &[(String, crate::ast::SortOrder)],
 ) -> Option<usize> {
-    let name = column.name.as_deref()?;
+    let name = column.name.as_str();
     primary_key_columns
         .iter()
         .position(|(pk_name, _)| name.eq_ignore_ascii_case(pk_name))
@@ -2084,7 +2036,7 @@ fn emit_columns_for_table_info(
         cid += 1;
 
         // name
-        program.emit_string8(column.name.clone().unwrap_or_default(), base_reg + 1);
+        program.emit_string8(column.name.clone(), base_reg + 1);
 
         // type
         program.emit_string8(column.declared_type(), base_reg + 2);

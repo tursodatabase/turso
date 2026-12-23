@@ -1,53 +1,64 @@
-//! Row-level security policies, PostgreSQL's `pg_policy` rows. The relation
-//! catalog stores the policies of a table in the `relpolicies` column of the
-//! table's row, so they follow the table when it is renamed and go away when
-//! it is dropped.
+//! Row-level security policies: the rows of `pg_policy`.
 //!
-//! The stored form is a JSON array with one object per policy, whose keys
-//! use `pg_policy`'s column names:
+//! `pg_policy` is a catalog of [`crate::catalog_table`]. `CREATE POLICY`
+//! inserts a row in its stored table with the next oid of the database,
+//! `DROP POLICY` deletes the row, and a statement that drops a table deletes
+//! the rows of its policies. The load of the schema state reads the rows and
+//! gives each table its policies.
 //!
-//! | key             | value                                                  |
-//! |-----------------|--------------------------------------------------------|
-//! | `oid`           | the policy's oid                                       |
-//! | `polname`       | policy name                                            |
-//! | `polcmd`        | `*` for ALL, `r` SELECT, `a` INSERT, `w` UPDATE, `d` DELETE |
-//! | `polpermissive` | `true` for `AS PERMISSIVE`, `false` for `AS RESTRICTIVE` |
-//! | `polroles`      | role ids, `-1` for `PUBLIC`                            |
-//! | `polqual`       | the `USING` condition as engine SQL, or null           |
-//! | `polwithcheck`  | the `WITH CHECK` condition as engine SQL, or null      |
-//! | `polqualsql`    | the `USING` condition as PostgreSQL SQL, or null       |
-//! | `polwithchecksql` | the `WITH CHECK` condition as PostgreSQL SQL, or null |
+//! Stored values are in the text form of the built-in rows. `polroles` is an
+//! `oid[]`, `{0}` for `PUBLIC`. `polcmd` is the command letter.
 //!
-//! `polqual` and `polwithcheck` are what the engine compiled `CREATE POLICY`
-//! into, written out as SQL and read back with the engine's parser.
-//! `polqualsql` and `polwithchecksql` are the conditions as `CREATE POLICY`
-//! wrote them, which the catalogs show when they cannot print the compiled
-//! form as PostgreSQL does.
+//! `polqual` and `polwithcheck` are of the type `pg_node_tree` in
+//! PostgreSQL: a form of the condition that only the server reads, and that
+//! `pg_get_expr` prints. Here the stored form is a JSON object with two
+//! keys:
 //!
-//! Policies take their oids from the same counter as relations, so an oid
-//! is never used twice in one database.
+//! | key   | value                                                        |
+//! |-------|--------------------------------------------------------------|
+//! | `rel` | the oid of the policy's table                                |
+//! | `sql` | the condition as PostgreSQL SQL, as `CREATE POLICY` wrote it |
+//!
+//! `sql` has unqualified columns, schema-qualified functions and types outside
+//! pg_catalog, and relation oids. Each statement that applies the policy types it.
+// FIXME(pg-catalog): PostgreSQL stores the typed expression tree, with oids. Here
+// the condition is text, and each statement binds it again.
 
 use serde::{Deserialize, Serialize};
 use turso_core::ast;
+use turso_core::schema::{Schema, Table};
 use turso_core::security::policy::RowPolicy;
 use turso_core::security::roles::RoleId;
-use turso_parser::parser::Parser;
+use turso_core::{CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
+use turso_pg_catalog::{CatalogTable, PgPolicy};
 
+use crate::catalog::{role_id_from_oid, role_oid};
+use crate::catalog_table::catalog;
+use crate::catalog_writer::CatalogWriter;
+use crate::classes::RelationClass;
+use crate::depends::{self, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid};
+use crate::ruleutils::PrintMode;
+
+const NAME_COLUMN: usize = 1;
+const TABLE_COLUMN: usize = 2;
+const COMMAND_COLUMN: usize = 3;
+const PERMISSIVE_COLUMN: usize = 4;
+const ROLES_COLUMN: usize = 5;
+const USING_COLUMN: usize = 6;
+const CHECK_COLUMN: usize = 7;
+
+/// The stored form of a policy condition.
 #[derive(Serialize, Deserialize)]
-struct StoredPolicy {
-    oid: i64,
-    polname: String,
-    polcmd: String,
-    polpermissive: bool,
-    polroles: Vec<i64>,
-    polqual: Option<String>,
-    polwithcheck: Option<String>,
-    polqualsql: Option<String>,
-    polwithchecksql: Option<String>,
+#[serde(deny_unknown_fields)]
+struct StoredCondition {
+    /// The oid of the table of the policy, which has the columns that the
+    /// condition names.
+    rel: i64,
+    sql: String,
 }
 
-/// The row-level security policies of a table, in the order they were
-/// created, with their oids.
+/// The row-level security policies of a table, in the order of their oids,
+/// which is the order in which they were created.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TablePolicies {
     policies: Vec<RowPolicy>,
@@ -80,109 +91,293 @@ impl TablePolicies {
         self.details.iter().zip(&self.policies)
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        self.policies.iter().any(|policy| policy.name == name)
+    /// The oid of the policy named `name`.
+    pub(crate) fn oid_of(&self, name: &str) -> Option<i64> {
+        self.iter()
+            .find(|(_, policy)| policy.name == name)
+            .map(|(details, _)| details.oid)
     }
 
-    /// The policies without the one named `name`.
-    pub(crate) fn without(&self, name: &str) -> Self {
-        let (details, policies) = self
-            .iter()
-            .filter(|(_, policy)| policy.name != name)
-            .map(|(details, policy)| (details.clone(), policy.clone()))
-            .unzip();
-        Self { policies, details }
+    /// Adds a policy after the other ones.
+    pub(crate) fn push(&mut self, details: PolicyDetails, policy: RowPolicy) {
+        self.details.push(details);
+        self.policies.push(policy);
     }
 
-    /// The stored form of the policies.
-    pub(crate) fn stored_text(&self) -> String {
-        let stored: Vec<StoredPolicy> = self
-            .iter()
-            .map(|(details, policy)| stored_policy(details, policy))
-            .collect();
-        serde_json::to_string(&stored).expect("a policy list serializes")
-    }
-
-    /// The stored form of the policies and `added` after them, with its
-    /// conditions as PostgreSQL SQL, split where the oid of `added` goes:
-    /// the statement that adds it only learns its oid when it runs.
-    pub(crate) fn stored_text_around_new_oid(
-        &self,
-        added: RowPolicy,
-        using_sql: Option<String>,
-        check_sql: Option<String>,
-    ) -> (String, String) {
-        // No other policy has oid 0, and a quote inside a JSON string is
-        // escaped, so the marker only matches where the added policy starts.
-        const MARKER: &str = r#"{"oid":0,"#;
-        let mut with_added = self.clone();
-        with_added.policies.push(added);
-        with_added.details.push(PolicyDetails {
-            oid: 0,
-            using_sql,
-            check_sql,
-        });
-        let text = with_added.stored_text();
-        let added_at = text.rfind(MARKER).expect("the added policy is stored last");
-        let oid_at = added_at + r#"{"oid":"#.len();
-        (
-            text[..oid_at].to_string(),
-            text[oid_at + "0".len()..].to_string(),
-        )
-    }
-}
-
-/// Reads the stored form, which [`TablePolicies::stored_text`] writes. None
-/// when it is not valid.
-pub(crate) fn parse(text: &str) -> Option<TablePolicies> {
-    let stored: Vec<StoredPolicy> = serde_json::from_str(text).ok()?;
-    let mut policies = TablePolicies::default();
-    for policy in stored {
-        let has_sql =
-            |condition: &Option<String>, sql: &Option<String>| condition.is_some() == sql.is_some();
-        if policy.oid <= 0
-            || !has_sql(&policy.polqual, &policy.polqualsql)
-            || !has_sql(&policy.polwithcheck, &policy.polwithchecksql)
-        {
-            return None;
+    /// Removes the policy named `name`.
+    pub(crate) fn remove(&mut self, name: &str) {
+        if let Some(position) = self.policies.iter().position(|policy| policy.name == name) {
+            self.policies.remove(position);
+            self.details.remove(position);
         }
-        policies.details.push(PolicyDetails {
-            oid: policy.oid,
-            using_sql: policy.polqualsql,
-            check_sql: policy.polwithchecksql,
-        });
-        policies.policies.push(RowPolicy {
-            name: policy.polname,
-            permissive: policy.polpermissive,
-            command: command_of_letter(&policy.polcmd)?,
-            roles: policy
-                .polroles
-                .into_iter()
-                .map(role_of_stored)
-                .collect::<Option<_>>()?,
-            using_expr: parse_optional_condition(policy.polqual.as_deref())?,
-            check_expr: parse_optional_condition(policy.polwithcheck.as_deref())?,
-        });
     }
-    Some(policies)
 }
 
-fn stored_policy(details: &PolicyDetails, policy: &RowPolicy) -> StoredPolicy {
-    StoredPolicy {
-        oid: details.oid,
-        polname: policy.name.clone(),
-        polcmd: command_letter(policy.command).to_string(),
-        polpermissive: policy.permissive,
-        polroles: policy.roles.iter().map(|role| role.get()).collect(),
-        polqual: policy.using_expr.as_ref().map(ToString::to_string),
-        polwithcheck: policy.check_expr.as_ref().map(ToString::to_string),
-        polqualsql: details.using_sql.clone(),
-        polwithchecksql: details.check_sql.clone(),
+/// The query that reads the rows of the stored table of `pg_policy` in the
+/// order of their oids, or None when the database has no such table.
+pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
+    schema
+        .has_table(turso_core::NamespaceId::ROOT, PgPolicy::NAME)
+        .then(|| {
+            format!(
+                "SELECT oid, polname, polrelid, polcmd, polpermissive, polroles, polqual, polwithcheck FROM {} ORDER BY oid",
+                PgPolicy::NAME
+            )
+        })
+}
+
+/// The oid of the table, the details and the policy of `row`, a row that
+/// [`schema_state_query`] read. Stored rows are input from disk, so an
+/// invalid row is corruption.
+pub(crate) fn policy_from_row(row: &[Value]) -> Result<(i64, PolicyDetails, RowPolicy)> {
+    let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgPolicy::NAME));
+    let [Value::Numeric(Numeric::Integer(oid)), Value::Text(name), Value::Numeric(Numeric::Integer(table_oid)), Value::Text(command), Value::Numeric(Numeric::Integer(permissive @ (0 | 1))), Value::Text(roles), using, check] =
+        row
+    else {
+        return Err(corrupt());
+    };
+    if *oid <= 0 {
+        return Err(corrupt());
     }
+    let condition = |value: &Value| match value {
+        Value::Null => Some((None, None)),
+        Value::Text(text) => {
+            let (rel, expr, sql) = parse_stored_condition(text.as_str())?;
+            (rel == *table_oid).then_some((Some(expr), Some(sql)))
+        }
+        _ => None,
+    };
+    let (using_expr, using_sql) = condition(using).ok_or_else(corrupt)?;
+    let (check_expr, check_sql) = condition(check).ok_or_else(corrupt)?;
+    let policy = RowPolicy {
+        name: name.as_str().to_string(),
+        permissive: *permissive == 1,
+        command: command_of_letter(command.as_str()).ok_or_else(corrupt)?,
+        roles: parse_roles(roles.as_str()).ok_or_else(corrupt)?,
+        using_expr,
+        check_expr,
+    };
+    let details = PolicyDetails {
+        oid: *oid,
+        using_sql,
+        check_sql,
+    };
+    Ok((*table_oid, details, policy))
+}
+
+/// Emits the insert of the row of `policy` on the table with the oid
+/// `table_oid`, and returns the register that holds the oid of the policy.
+/// Fails when a condition does not read back from its stored form, so that
+/// no statement leaves a database that cannot be opened.
+/// Each condition of `policy` becomes the condition that reads back from
+/// its stored form.
+pub(crate) fn emit_create_policy(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    table_oid: i64,
+    policy: &mut RowPolicy,
+    using_sql: Option<&str>,
+    check_sql: Option<&str>,
+) -> Result<usize> {
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgPolicy>())?;
+    let row = writer.alloc_row_with_oid(program, ctx)?;
+    program.emit_insn(Insn::String8 {
+        value: policy.name.clone(),
+        dest: row.column(NAME_COLUMN),
+    });
+    program.emit_int(table_oid, row.column(TABLE_COLUMN));
+    program.emit_insn(Insn::String8 {
+        value: command_letter(policy.command).to_string(),
+        dest: row.column(COMMAND_COLUMN),
+    });
+    program.emit_int(i64::from(policy.permissive), row.column(PERMISSIVE_COLUMN));
+    program.emit_insn(Insn::String8 {
+        value: stored_roles(&policy.roles),
+        dest: row.column(ROLES_COLUMN),
+    });
+    let conditions = [
+        (USING_COLUMN, &mut policy.using_expr, using_sql),
+        (CHECK_COLUMN, &mut policy.check_expr, check_sql),
+    ];
+    for (column, expr, sql) in conditions {
+        let (expr, sql) = match (expr, sql) {
+            (Some(expr), Some(sql)) => (expr, sql),
+            (None, None) => continue,
+            _ => unreachable!("a condition has its SQL text, and only a condition has one"),
+        };
+        let stored = stored_condition(table_oid, sql);
+        let Some((_, read_back, _)) = parse_stored_condition(&stored) else {
+            return Err(crate::error::not_supported(format!(
+                "storing the conditions of policy \"{}\"",
+                policy.name
+            )));
+        };
+        // Use the tree that a later schema load reads, with qualified names, so the
+        // policy does not change at a reopen.
+        *expr = read_back;
+        program.emit_insn(Insn::String8 {
+            value: stored,
+            dest: row.column(column),
+        });
+    }
+    writer.insert(program, &row);
+    Ok(row.rowid)
+}
+
+/// Emits the rows of pg_depend of the new policy `policy` of `table`, whose
+/// oid is in `oid_reg`, as CreatePolicy records them: the policy depends on
+/// its table, and on what each condition uses.
+pub(crate) fn emit_new_policy_dependencies(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    table: &Table,
+    class: &RelationClass,
+    policy: &RowPolicy,
+    oid_reg: usize,
+) -> Result<()> {
+    let address = ObjectAddress::policy(Oid::Register(oid_reg));
+    let table_oid = Oid::Value(class.oid);
+    let mut dependencies = vec![Dependency {
+        dependent: address,
+        referenced: ObjectAddress::relation(table_oid),
+        kind: DependencyKind::Auto,
+    }];
+    for condition in [&policy.using_expr, &policy.check_expr]
+        .into_iter()
+        .flatten()
+    {
+        let mut uses = ExpressionUses::default();
+        let analyze = |what: turso_core::AnalyzedExpression<'_>, expr: &ast::Expr| {
+            ctx.analyze_new_expression(class.relnamespace, what, expr)
+        };
+        for analyzed in crate::ruleutils::analyzed_policy_condition(&analyze, table, condition)? {
+            uses.extend(ExpressionUses::of(analyzed, &class.columns)?);
+        }
+        dependencies.extend(uses.dependencies(address, table_oid, DependencyKind::Normal));
+    }
+    depends::emit_dependencies(program, ctx.schema, dependencies)
+}
+
+/// Emits the deletion of the row of the policy with the oid `oid`.
+pub(crate) fn emit_drop_policy(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid: i64,
+) -> Result<()> {
+    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgPolicy>())?;
+    let oid_reg = program.alloc_register();
+    program.emit_int(oid, oid_reg);
+    let row = writer.seek_row(
+        program,
+        oid_reg,
+        format!("{} has no row for the policy {oid}", PgPolicy::NAME),
+    );
+    writer.delete(program, &row);
+    depends::emit_delete_dependencies_of(program, schema, i64::from(PgPolicy::OID), &[oid])
+}
+
+/// PostgreSQL's text of the condition that `stored` holds, the value of
+/// `polqual` or `polwithcheck` as pg_get_expr prints it. None when `stored` is
+/// not a stored condition. Fails with 0A000 when the printer cannot print it.
+pub(crate) fn stored_condition_text(
+    conn: &turso_core::Connection,
+    stored: &str,
+    mode: PrintMode,
+) -> Option<Result<String>> {
+    let (table_oid, _, sql) = parse_stored_condition(stored)?;
+    let schema = conn.current_schema();
+    let table = crate::classes::class_catalog(&schema)
+        .and_then(|classes| classes.get_by_oid(table_oid))
+        .and_then(|class| {
+            let table = schema.get_table(class.relnamespace, &class.relname)?;
+            Some((class.relnamespace, table))
+        });
+    Some(match table {
+        Some((namespace, table)) => condition_text(conn, namespace, &table, &sql, mode),
+        // FIXME(pg-ruleutils): the stored form names the table's columns, so a policy of a
+        // dropped table cannot be printed. PostgreSQL prints its node tree.
+        None => Err(crate::environment::unsupported(
+            "pg_get_expr of a condition of a policy of a dropped table is not supported",
+        )),
+    })
+}
+
+/// A policy condition as pg_get_expr prints it. `sql` is the stored text. It is
+/// printed as written, not in core's form, which has no IN subquery.
+pub(crate) fn condition_text(
+    conn: &turso_core::Connection,
+    namespace: turso_core::NamespaceId,
+    table: &turso_core::schema::Table,
+    sql: &str,
+    mode: PrintMode,
+) -> Result<String> {
+    let Ok(expr) = turso_pg_parser::translator::PostgreSQLTranslator::new()
+        .translate_function_body(&format!("SELECT {sql}"))
+    else {
+        unreachable!("the stored text of a condition reads back: {sql}");
+    };
+    crate::ruleutils::print_stored_expression(
+        conn,
+        namespace,
+        turso_core::AnalyzedExpression::Policy(table),
+        &expr,
+        mode,
+    )
+}
+
+/// The roles that a policy with the roles `roles` applies to, as
+/// PostgreSQL stores them: only [`RoleId::PUBLIC`] when it is one of them.
+pub(crate) fn policy_roles(roles: Vec<RoleId>) -> Vec<RoleId> {
+    if roles.contains(&RoleId::PUBLIC) {
+        vec![RoleId::PUBLIC]
+    } else {
+        roles
+    }
+}
+
+/// `pg_policy.polroles`: the role oids as an `oid[]` literal.
+fn stored_roles(roles: &[RoleId]) -> String {
+    let oids: Vec<String> = roles
+        .iter()
+        .map(|role| role_oid(*role).to_string())
+        .collect();
+    format!("{{{}}}", oids.join(","))
+}
+
+/// Reads what [`stored_roles`] wrote. None for any other form.
+fn parse_roles(text: &str) -> Option<Vec<RoleId>> {
+    text.strip_prefix('{')?
+        .strip_suffix('}')?
+        .split(',')
+        .map(|oid| {
+            let is_number = !oid.is_empty() && oid.bytes().all(|byte| byte.is_ascii_digit());
+            is_number.then_some(())?;
+            role_id_from_oid(oid.parse().ok()?)
+        })
+        .collect()
+}
+
+fn stored_condition(table_oid: i64, sql: &str) -> String {
+    serde_json::to_string(&StoredCondition {
+        rel: table_oid,
+        sql: sql.to_string(),
+    })
+    .expect("a condition serializes")
+}
+
+/// Reads back what [`stored_condition`] wrote: the oid of the table, the
+/// Reads what [`stored_condition`] wrote: table oid, untyped condition and its SQL.
+/// None when it is not valid.
+fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, String)> {
+    let stored: StoredCondition = serde_json::from_str(text).ok()?;
+    let expr = turso_pg_parser::translator::PostgreSQLTranslator::new()
+        .translate_policy_condition(&stored.sql)
+        .ok()?;
+    Some((stored.rel, expr, stored.sql))
 }
 
 /// `pg_policy.polcmd`.
-pub(crate) fn command_letter(command: ast::PolicyCommand) -> char {
+fn command_letter(command: ast::PolicyCommand) -> char {
     match command {
         ast::PolicyCommand::All => '*',
         ast::PolicyCommand::Select => 'r',
@@ -203,140 +398,86 @@ fn command_of_letter(letter: &str) -> Option<ast::PolicyCommand> {
     })
 }
 
-fn role_of_stored(id: i64) -> Option<RoleId> {
-    match id {
-        id if id == RoleId::PUBLIC.get() => Some(RoleId::PUBLIC),
-        id if id >= 0 => Some(RoleId::from_stored(id)),
-        _ => None,
-    }
-}
-
-/// Reads back a condition that may be missing. The outer None means it is
-/// not valid.
-fn parse_optional_condition(sql: Option<&str>) -> Option<Option<ast::Expr>> {
-    match sql {
-        None => Some(None),
-        Some(sql) => parse_condition(sql).map(Some),
-    }
-}
-
-/// Reads back a condition that [`stored_text`] wrote.
-pub(crate) fn parse_condition(sql: &str) -> Option<ast::Expr> {
-    let select_sql = format!("SELECT {sql}");
-    let mut parser = Parser::new(select_sql.as_bytes());
-    let Ok(Some(ast::Cmd::Stmt(ast::Stmt::Select(select)))) = parser.next_cmd() else {
-        return None;
-    };
-    if !matches!(parser.next_cmd(), Ok(None)) {
-        return None;
-    }
-    let ast::OneSelect::Select {
-        mut columns,
-        from: None,
-        where_clause: None,
-        group_by: None,
-        ..
-    } = select.body.select
-    else {
-        return None;
-    };
-    if columns.len() != 1 || !select.body.compounds.is_empty() {
-        return None;
-    }
-    match columns.remove(0) {
-        ast::ResultColumn::Expr(mut expr, None | Some(ast::As::ImplicitColumnName(_))) => {
-            crate::role_keywords::restore_in_expr(&mut expr).ok()?;
-            Some(*expr)
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn policy(using_sql: &str) -> RowPolicy {
-        RowPolicy {
-            name: "p".to_string(),
-            permissive: false,
-            command: ast::PolicyCommand::Update,
-            roles: vec![RoleId::PUBLIC, RoleId::SUPERUSER, RoleId::from_stored(3)],
-            using_expr: Some(parse_condition(using_sql).unwrap()),
-            check_expr: None,
-        }
+    fn row(roles: &str, using: Value) -> Vec<Value> {
+        vec![
+            Value::from_i64(16390),
+            Value::build_text("p"),
+            Value::from_i64(16384),
+            Value::build_text("w"),
+            Value::from_i64(0),
+            Value::build_text(roles.to_string()),
+            using,
+            Value::Null,
+        ]
     }
 
-    fn table_policies(using_sqls: &[&str]) -> TablePolicies {
-        let mut next_oid = 16384;
-        TablePolicies {
-            policies: using_sqls.iter().map(|sql| policy(sql)).collect(),
-            details: using_sqls
-                .iter()
-                .map(|sql| {
-                    next_oid += 1;
-                    details(next_oid, sql)
-                })
-                .collect(),
-        }
-    }
+    /// The condition has syntax that the SQLite parser reads differently.
+    #[test]
+    fn a_row_reads_back_as_the_policy_that_was_written() {
+        let sql = "x + 1 > 2 AND owner = CURRENT_USER AND x::text <> '{\"sql\":1}' AND GREATEST(x, 0) IN (1, 2)";
+        let roles = [RoleId::SUPERUSER, RoleId::from_stored(3)];
+        let stored = stored_condition(16384, sql);
+        let (_, expr, _) = parse_stored_condition(&stored).unwrap();
 
-    /// Details whose PostgreSQL text is `using_sql` quoted, which differs
-    /// from the engine SQL so the test tells the two apart.
-    fn details(oid: i64, using_sql: &str) -> PolicyDetails {
-        PolicyDetails {
-            oid,
-            using_sql: Some(format!("({using_sql})")),
-            check_sql: None,
-        }
+        let (table_oid, details, policy) =
+            policy_from_row(&row(&stored_roles(&roles), Value::build_text(stored))).unwrap();
+
+        assert_eq!(table_oid, 16384);
+        assert_eq!(details.oid, 16390);
+        assert_eq!(details.using_sql.as_deref(), Some(sql));
+        assert_eq!(details.check_sql, None);
+        assert_eq!(policy.name, "p");
+        assert!(!policy.permissive);
+        assert_eq!(policy.command, ast::PolicyCommand::Update);
+        assert_eq!(policy.roles, roles);
+        assert_eq!(policy.using_expr, Some(expr));
+        assert_eq!(policy.check_expr, None);
     }
 
     #[test]
-    fn policies_read_back_as_written() {
-        let policies = table_policies(&[
-            "\"owner\" = current_user()",
-            "\"true\" AND \"x\" > 1 OR \"x\" IN (1, 2)",
-        ]);
+    fn a_policy_that_names_public_applies_to_public_alone() {
+        let roles = policy_roles(vec![RoleId::from_stored(3), RoleId::PUBLIC]);
 
-        let read_back = parse(&policies.stored_text()).unwrap();
-
-        assert_eq!(read_back, policies);
+        assert_eq!(roles, [RoleId::PUBLIC]);
+        assert_eq!(stored_roles(&roles), "{0}");
+        assert_eq!(parse_roles("{0}").unwrap(), [RoleId::PUBLIC]);
     }
 
     #[test]
-    fn added_policy_reads_back_with_the_oid_put_between_the_parts() {
-        let policies = table_policies(&["\"x\" = '{\"oid\":0,'"]);
-        let added = policy("\"x\" = '{\"oid\":0,'");
-
-        let added_details = details(20000, "\"x\" = '{\"oid\":0,'");
-        let (before, after) = policies.stored_text_around_new_oid(
-            added.clone(),
-            added_details.using_sql.clone(),
-            added_details.check_sql.clone(),
-        );
-        let read_back = parse(&format!("{before}20000{after}")).unwrap();
-
-        let mut expected = policies;
-        expected.policies.push(added);
-        expected.details.push(added_details);
-        assert_eq!(read_back, expected);
-    }
-
-    #[test]
-    fn invalid_stored_policies_are_rejected() {
-        for text in [
-            "not json",
-            r#"[{"oid":1,"polname":"p","polcmd":"x","polpermissive":true,"polroles":[],"polqual":null,"polwithcheck":null}]"#,
-            r#"[{"oid":1,"polname":"p","polcmd":"r","polpermissive":true,"polroles":[-2],"polqual":null,"polwithcheck":null}]"#,
-            r#"[{"oid":1,"polname":"p","polcmd":"r","polpermissive":true,"polroles":[],"polqual":"1 +","polwithcheck":null,"polqualsql":"x"}]"#,
-            r#"[{"oid":1,"polname":"p","polcmd":"r","polpermissive":true,"polroles":[],"polqual":"1 FROM t","polwithcheck":null,"polqualsql":"x"}]"#,
-            r#"[{"oid":1,"polname":"p","polcmd":"r","polpermissive":true,"polroles":[],"polqual":"1; DELETE FROM t","polwithcheck":null,"polqualsql":"x"}]"#,
-            r#"[{"oid":0,"polname":"p","polcmd":"r","polpermissive":true,"polroles":[],"polqual":null,"polwithcheck":null}]"#,
-            r#"[{"polname":"p","polcmd":"r","polpermissive":true,"polroles":[],"polqual":null,"polwithcheck":null}]"#,
-            r#"[{"oid":1,"polname":"p","polcmd":"r","polpermissive":true,"polroles":[],"polqual":"1","polwithcheck":null}]"#,
-            r#"[{"oid":1,"polname":"p","polcmd":"r","polpermissive":true,"polroles":[],"polqual":null,"polwithcheck":null,"polwithchecksql":"1"}]"#,
+    fn an_invalid_row_is_corruption() {
+        let condition = |sql: &str| Value::build_text(format!(r#"{{"rel":16384,"sql":"{sql}"}}"#));
+        for invalid in [
+            row("0", Value::Null),
+            row("{-1}", Value::Null),
+            row("{x}", Value::Null),
+            row("{0}", Value::from_i64(1)),
+            row("{0}", Value::build_text("not json")),
+            row("{0}", Value::build_text(r#"{"sql":"1"}"#)),
+            row("{0}", Value::build_text(r#"{"rel":1,"sql":"x"}"#)),
+            // The older form: the condition as SQLite SQL, beside the PostgreSQL text.
+            row(
+                "{0}",
+                Value::build_text(r#"{"rel":16384,"expr":"1","sql":"1"}"#),
+            ),
+            row("{0}", condition("1 +")),
+            row("{0}", condition("1 FROM t")),
+            row("{0}", condition("1; DELETE FROM t")),
         ] {
-            assert!(parse(text).is_none(), "{text}");
+            assert!(
+                matches!(policy_from_row(&invalid), Err(LimboError::Corrupt(_))),
+                "{invalid:?}"
+            );
         }
+        assert!(policy_from_row(&row("{0}", condition("1"))).is_ok());
+        let mut bad_command = row("{0}", Value::Null);
+        bad_command[COMMAND_COLUMN] = Value::build_text("x");
+        let mut no_oid = row("{0}", Value::Null);
+        no_oid[0] = Value::from_i64(0);
+        assert!(policy_from_row(&bad_command).is_err());
+        assert!(policy_from_row(&no_oid).is_err());
     }
 }
