@@ -1334,6 +1334,92 @@ expect {
     3|A
 }
 
+# As in SQLite, a term with a subquery matches no result column:
+# sqlite3ExprCompare never matches such an expression. `x IN t` reads the
+# table t with a subquery, also in the FILTER of an aggregate call.
+test compound-order-by-term-with-a-subquery-in-a-filter-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(2),(1);
+    CREATE TABLE u(p);
+    SELECT max(a) FROM t UNION ALL SELECT 1 ORDER BY max(a) FILTER (WHERE a IN u);
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-in-a-table-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(2),(1);
+    CREATE TABLE u(p);
+    SELECT a FROM t UNION ALL SELECT 1 ORDER BY a IN u;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As in SQLite, a term can call an aggregate function. It matches a result
+# column that is the same call, and no other one.
+test compound-order-by-aggregate-term-matches-a-result-column {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, v);
+    INSERT INTO k VALUES(1, 'b'), (3, 'A');
+    SELECT count(*) FROM k UNION ALL SELECT 1 ORDER BY count(*);
+    SELECT max(id) FROM k UNION ALL SELECT 1 ORDER BY max(id);
+    SELECT max(id), v FROM k GROUP BY v UNION ALL SELECT 2, 'c' ORDER BY max(id) DESC;
+}
+expect {
+    1
+    2
+    1
+    3
+    3|A
+    2|c
+    1|b
+}
+
+test compound-order-by-other-aggregate-call-matches-no-column {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, v);
+    SELECT count(*) FROM k UNION ALL SELECT 1 ORDER BY count(v);
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds the same call for `count()` and `count(*)`, so each
+# matches the other.
+test compound-order-by-count-matches-count-star {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, v);
+    INSERT INTO k VALUES(1, 'b'), (3, 'A');
+    SELECT count(*) FROM k UNION ALL SELECT 0 ORDER BY count();
+    SELECT count() FROM k UNION ALL SELECT 9 ORDER BY count(*);
+}
+expect {
+    0
+    2
+    2
+    9
+}
+
+# As in SQLite's resolveOrderByTermToExprList, a term names only the tables of
+# its SELECT. In a subquery, a column of the enclosing query matches no result
+# column, also inside an aggregate call.
+test compound-order-by-aggregate-of-an-enclosing-query-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    SELECT (SELECT 1 UNION SELECT 2 ORDER BY max(t.a)) FROM t;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-column-of-an-enclosing-query-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    SELECT (SELECT t.a UNION SELECT 2 ORDER BY t.a) FROM t;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
 # The alias `a` names the second column, so `(a)` sorts by it and not by the
 # table column `a`, which the first column reads.
 @setup schema
