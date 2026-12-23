@@ -1,0 +1,630 @@
+# Functions that read another row. lag and lead look in the whole partition. first_value,
+# last_value and nth_value look in the frame.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE wv (g int, a int, b numeric, t text);
+    INSERT INTO wv VALUES (1, 1, 1.0, 'x'), (1, 2, 1.00, 'y'), (1, 2, 2.5, 'Y'), (1, 3, NULL, 'z'),
+                          (2, 5, 7, 'q'), (2, 5, 8, 'q'), (2, NULL, 9, NULL), (3, 9, 9, 'k');
+}
+
+@setup rows
+test window-lag-and-lead-read-the-row-before-and-after {
+    SELECT a, b, lag(a) OVER w, lead(a) OVER w, lag(t) OVER w, lead(b) OVER w FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1|1.0||2||1.00
+    2|1.00|1|2|x|2.5
+    2|2.5|2|3|y|
+    3||2|5|Y|7
+    5|7|3|5|z|8
+    5|8|5|9|q|9
+    9|9|5||q|9
+    |9|9||k|
+}
+
+@setup rows
+test window-lag-and-lead-stay-in-the-partition {
+    SELECT g, a, b, lag(a) OVER w, lead(a) OVER w FROM wv WINDOW w AS (PARTITION BY g ORDER BY a, b) ORDER BY g, a, b;
+}
+expect {
+    1|1|1.0||2
+    1|2|1.00|1|2
+    1|2|2.5|2|3
+    1|3||2|
+    2|5|7||5
+    2|5|8|5|
+    2||9|5|
+    3|9|9||
+}
+
+@setup rows
+test window-lag-and-lead-with-an-offset {
+    SELECT a, b, lag(a, 2) OVER w, lead(a, 3) OVER w, lag(a, 0) OVER w, lag(a, -1) OVER w, lead(a, -2) OVER w
+    FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1|1.0||3|1|2|
+    2|1.00||5|2|2|
+    2|2.5|1|5|2|3|1
+    3||2|9|3|5|2
+    5|7|2||5|5|2
+    5|8|3||5|9|3
+    9|9|5||9||5
+    |9|5||||5
+}
+
+@setup rows
+test window-lag-offset-of-each-row {
+    SELECT a, b, lag(b, a) OVER w, lead(b, g) OVER w FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1|1.0||1.00
+    2|1.00||2.5
+    2|2.5|1.0|
+    3||1.0|7
+    5|7||9
+    5|8|1.0|9
+    9|9||
+    |9||
+}
+
+@setup rows
+test window-lag-with-a-null-offset-is-null {
+    SELECT a, lag(a, NULL) OVER w, lead(a, NULL, 7) OVER w FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1||
+    2||
+    2||
+    3||
+    5||
+    5||
+    9||
+    ||
+}
+
+@setup rows
+test window-lag-and-lead-with-a-default {
+    SELECT a, b, lag(a, 1, -1) OVER w, lead(a, 2, g) OVER w, lag(t, 3, 'none') OVER w
+    FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1|1.0|-1|2|none
+    2|1.00|1|3|none
+    2|2.5|2|5|none
+    3||2|5|x
+    5|7|3|9|y
+    5|8|5||Y
+    9|9|5|3|z
+    |9|9|2|q
+}
+
+# The value and the default must have one type. int and numeric give numeric.
+@setup rows
+test window-lag-default-of-another-type {
+    SELECT a, lag(a, 1, 0.5) OVER w, pg_typeof(lag(a, 1, 0.5) OVER w), lead(b, 1, a) OVER w
+    FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1|0.5|numeric|1.00
+    2|1|numeric|2.5
+    2|2|numeric|
+    3|2|numeric|7
+    5|3|numeric|8
+    5|5|numeric|9
+    9|5|numeric|9
+    |9|numeric|
+}
+
+@setup rows
+test window-lag-default-that-does-not-fit-the-value {
+    SELECT lag(a, 1, 'x') OVER (ORDER BY a) FROM wv;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
+@setup rows
+test window-lag-offset-at-the-limits-of-int4 {
+    SELECT a, lag(a, -2147483648) OVER w, lag(a, 2147483647) OVER w, lead(a, -2147483648) OVER w, lead(a, 2147483647) OVER w
+    FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1||||
+    2||||
+    2||||
+    3||||
+    5||||
+    5||||
+    9||||
+    ||||
+}
+
+# lag and lead ignore the frame.
+@setup rows
+test window-lag-with-a-frame {
+    SELECT a, b, lag(a) OVER (ORDER BY a, b ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+           lead(a) OVER (ORDER BY a, b RANGE CURRENT ROW)
+    FROM wv ORDER BY a, b;
+}
+expect {
+    1|1.0||2
+    2|1.00|1|2
+    2|2.5|2|3
+    3||2|5
+    5|7|3|5
+    5|8|5|9
+    9|9|5|
+    |9|9|
+}
+
+@setup rows
+test window-lag-over-a-window-with-no-order {
+    SELECT count(*) FROM (SELECT lag(a) OVER () AS p, lead(a) OVER () AS n FROM wv) s WHERE p IS NULL OR n IS NULL;
+}
+expect {
+    3
+}
+
+# The default frame ends at the last row that ties with the current row.
+@setup rows
+test window-first-value-and-last-value-over-the-default-frame {
+    SELECT a, b, first_value(a) OVER w, last_value(a) OVER w, first_value(t) OVER (ORDER BY a DESC, b DESC)
+    FROM wv WINDOW w AS (ORDER BY a) ORDER BY a, b;
+}
+expect {
+    1|1.0|1|1|
+    2|1.00|1|2|
+    2|2.5|1|2|
+    3||1|3|
+    5|7|1|5|
+    5|8|1|5|
+    9|9|1|9|
+    |9|1||
+}
+
+@setup rows
+test window-first-value-and-last-value-in-partitions {
+    SELECT g, a, b, first_value(b) OVER w, last_value(b) OVER w, nth_value(b, 2) OVER w
+    FROM wv WINDOW w AS (PARTITION BY g ORDER BY a, b) ORDER BY g, a, b;
+}
+expect {
+    1|1|1.0|1.0|1.0|
+    1|2|1.00|1.0|1.00|1.00
+    1|2|2.5|1.0|2.5|1.00
+    1|3||1.0||1.00
+    2|5|7|7|7|
+    2|5|8|7|8|8
+    2||9|7|9|8
+    3|9|9|9|9|
+}
+
+@setup rows
+test window-last-value-over-the-whole-partition {
+    SELECT g, a, b, last_value(a) OVER w, nth_value(b, 3) OVER w, first_value(t) OVER w
+    FROM wv WINDOW w AS (PARTITION BY g ORDER BY a, b ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+    ORDER BY g, a, b;
+}
+expect {
+    1|1|1.0|3|2.5|x
+    1|2|1.00|3|2.5|x
+    1|2|2.5|3|2.5|x
+    1|3||3|2.5|x
+    2|5|7||9|q
+    2|5|8||9|q
+    2||9||9|q
+    3|9|9|9||k
+}
+
+@setup rows
+test window-value-functions-over-a-rows-frame {
+    SELECT a, b, first_value(b) OVER w, last_value(b) OVER w, nth_value(b, 3) OVER w
+    FROM wv WINDOW w AS (ORDER BY a, b ROWS UNBOUNDED PRECEDING) ORDER BY a, b;
+}
+expect {
+    1|1.0|1.0|1.0|
+    2|1.00|1.0|1.00|
+    2|2.5|1.0|2.5|2.5
+    3||1.0||2.5
+    5|7|1.0|7|2.5
+    5|8|1.0|8|2.5
+    9|9|1.0|9|2.5
+    |9|1.0|9|2.5
+}
+
+@setup rows
+test window-value-functions-over-a-groups-frame {
+    SELECT a, b, first_value(b) OVER w, last_value(a) OVER w, nth_value(a, 4) OVER w
+    FROM wv WINDOW w AS (ORDER BY a GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) ORDER BY a, b;
+}
+expect {
+    1|1.0|1.0|1|
+    2|1.00|1.0|2|
+    2|2.5|1.0|2|
+    3||1.0|3|3
+    5|7|1.0|5|3
+    5|8|1.0|5|3
+    9|9|1.0|9|3
+    |9|1.0||3
+}
+
+@setup rows
+test window-value-functions-over-a-window-with-no-order {
+    SELECT DISTINCT first_value(g) OVER (PARTITION BY g), last_value(g) OVER (PARTITION BY g), nth_value(g, 9) OVER () FROM wv ORDER BY 1;
+}
+expect {
+    1|1|
+    2|2|
+    3|3|
+}
+
+# The n of nth_value comes from the current row.
+@setup rows
+test window-nth-value-position-of-each-row {
+    SELECT a, b, nth_value(b, a) OVER w, nth_value(b, g) OVER w
+    FROM wv WINDOW w AS (ORDER BY a, b ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY a, b;
+}
+expect {
+    1|1.0|1.0|1.0
+    2|1.00|1.00|1.0
+    2|2.5|1.00|1.0
+    3||2.5|1.0
+    5|7|7|1.00
+    5|8|7|1.00
+    9|9||2.5
+    |9||1.00
+}
+
+@setup rows
+test window-nth-value-of-a-null-position-is-null {
+    SELECT a, nth_value(a, NULL) OVER (ORDER BY a, b) FROM wv ORDER BY a, b;
+}
+expect {
+    1|
+    2|
+    2|
+    3|
+    5|
+    5|
+    9|
+    |
+}
+
+@setup rows
+test window-nth-value-of-position-zero {
+    SELECT nth_value(a, 0) OVER (ORDER BY a) FROM wv;
+}
+@sqlstate 22016
+expect error {
+    argument of nth_value must be greater than zero
+}
+
+@setup rows
+test window-nth-value-of-a-negative-position {
+    SELECT nth_value(a, 1 - g) OVER (ORDER BY a) FROM wv;
+}
+@sqlstate 22016
+expect error {
+    argument of nth_value must be greater than zero
+}
+
+# One window with all three kinds: an aggregate, a function that reads the partition, and
+# functions that read the frame.
+@setup rows
+test window-value-functions-with-other-functions-over-one-window {
+    SELECT a, b, first_value(b) OVER w, sum(a) OVER w, rank() OVER w, lag(b) OVER w, last_value(b) OVER w
+    FROM wv WINDOW w AS (ORDER BY a, b) ORDER BY a, b;
+}
+expect {
+    1|1.0|1.0|1|1||1.0
+    2|1.00|1.0|3|2|1.0|1.00
+    2|2.5|1.0|5|3|1.00|2.5
+    3||1.0|8|4|2.5|
+    5|7|1.0|13|5||7
+    5|8|1.0|18|6|7|8
+    9|9|1.0|27|7|8|9
+    |9|1.0|27|8|9|9
+}
+
+@setup rows
+test window-value-functions-over-the-aggregates-of-groups {
+    SELECT g, sum(a), first_value(sum(a)) OVER (ORDER BY g), lag(count(*)) OVER (ORDER BY g), last_value(g) OVER (ORDER BY sum(a))
+    FROM wv GROUP BY g ORDER BY g;
+}
+expect {
+    1|8|8||1
+    2|10|8|4|2
+    3|9|8|3|3
+}
+
+@setup rows
+test window-value-function-result-types {
+    SELECT pg_typeof(lag(a) OVER ()), pg_typeof(lead(b, 1) OVER ()), pg_typeof(lag(t, 1, 'd') OVER ()),
+           pg_typeof(first_value(b) OVER ()), pg_typeof(last_value(t) OVER ()), pg_typeof(nth_value(g, 1) OVER ())
+    FROM wv LIMIT 1;
+}
+expect {
+    integer|numeric|text|numeric|text|integer
+}
+
+@setup rows
+test window-value-functions-over-no-rows {
+    SELECT lag(a) OVER (), first_value(a) OVER (), nth_value(a, 1) OVER () FROM wv WHERE a > 100;
+}
+expect {
+}
+
+@setup rows
+test window-value-function-in-an-expression {
+    SELECT a, b, a - lag(a, 1, 0) OVER (ORDER BY a, b), coalesce(first_value(b) OVER (ORDER BY a, b) + b, 0)
+    FROM wv ORDER BY a, b;
+}
+expect {
+    1|1.0|1|2.0
+    2|1.00|1|2.00
+    2|2.5|0|3.5
+    3||1|0
+    5|7|2|8.0
+    5|8|0|9.0
+    9|9|4|10.0
+    |9||10.0
+}
+
+@setup rows
+test window-lag-with-filter {
+    SELECT lag(a) FILTER (WHERE a > 1) OVER (ORDER BY a) FROM wv;
+}
+@sqlstate 0A000
+expect error {
+    FILTER is not implemented for non-aggregate window functions
+}
+
+@setup rows
+test window-first-value-without-over {
+    SELECT first_value(a) FROM wv;
+}
+@sqlstate 42809
+expect error {
+    window function first_value requires an OVER clause
+}
+
+@setup rows
+test window-value-function-with-a-frame-offset {
+    SELECT a, b, first_value(a) OVER (ORDER BY a, b ROWS 1 PRECEDING) FROM wv ORDER BY a, b;
+}
+expect {
+    1|1.0|1
+    2|1.00|1
+    2|2.5|2
+    3||2
+    5|7|3
+    5|8|5
+    9|9|5
+    |9|9
+}
+
+@setup rows
+test window-value-function-with-a-frame-that-starts-at-the-current-row {
+    SELECT a, b, last_value(a) OVER (ORDER BY a, b ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM wv ORDER BY a, b;
+}
+expect {
+    1|1.0|
+    2|1.00|
+    2|2.5|
+    3||
+    5|7|
+    5|8|
+    9|9|
+    |9|
+}
+
+@setup rows
+test window-value-function-with-exclude {
+    SELECT a, b, first_value(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM wv ORDER BY a, b;
+}
+expect {
+    1|1.0|2
+    2|1.00|1
+    2|2.5|1
+    3||1
+    5|7|1
+    5|8|1
+    9|9|1
+    |9|1
+}
+
+@setup rows
+test window-lag-with-a-frame-offset {
+    SELECT a, b, lag(a) OVER (ORDER BY a, b ROWS 1 PRECEDING) FROM wv ORDER BY a, b;
+}
+expect {
+    1|1.0|
+    2|1.00|1
+    2|2.5|2
+    3||2
+    5|7|3
+    5|8|5
+    9|9|5
+    |9|9
+}
+
+@setup rows
+test window-lag-with-a-negative-frame-offset {
+    SELECT lag(a) OVER (ORDER BY a, b ROWS -1 PRECEDING) FROM wv;
+}
+@sqlstate 22013
+expect error {
+    frame starting offset must not be negative
+}
+
+@setup rows
+test window-lead-with-a-null-frame-end-offset {
+    SELECT lead(a) OVER (ORDER BY a, b GROUPS BETWEEN CURRENT ROW AND NULL FOLLOWING) FROM wv;
+}
+@sqlstate 22004
+expect error {
+    frame ending offset must not be null
+}
+
+# lag ignores the frame, but a bad offset is still an error.
+@setup rows
+test window-lag-with-a-negative-range-offset {
+    SELECT a, lag(a) OVER (ORDER BY a RANGE -1 PRECEDING) FROM wv WHERE a = 1;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-lag-with-a-negative-range-offset-and-only-null-keys {
+    SELECT a, lag(a) OVER (ORDER BY a RANGE -1 PRECEDING) FROM wv WHERE a IS NULL;
+}
+expect {
+    |
+}
+
+@setup rows
+test window-lag-and-sum-share-a-range-window {
+    SELECT a, sum(a) OVER w, lag(a) OVER w FROM wv WHERE g = 1 AND b IS DISTINCT FROM 2.5
+    WINDOW w AS (ORDER BY a RANGE 1 PRECEDING);
+}
+expect {
+    1|1|
+    2|3|1
+    3|5|2
+}
+
+# We compute the argument of every row. PostgreSQL computes it only for the rows that lag
+# looks at, so it never divides by zero here.
+@setup rows
+test window-lag-with-an-argument-that-fails-for-the-last-row {
+    SELECT a, lag(6 / (a - 3)) OVER (ORDER BY a) FROM wv WHERE g = 1 AND b IS DISTINCT FROM 2.5;
+}
+expect {
+    1|
+    2|-3
+    3|-6
+}
+
+@setup rows
+test window-lag-with-a-negative-frame-offset-over-no-rows {
+    SELECT lag(a) OVER (ORDER BY a ROWS -1 PRECEDING) FROM wv WHERE false;
+}
+@sqlstate 22013
+expect error {
+    frame starting offset must not be negative
+}
+
+test window-value-functions-with-an-argument-that-fails-for-a-row-that-nobody-reads {
+    SELECT a, first_value(6 / (a - 3)) OVER (ORDER BY a), last_value(6 / (a - 1)) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING),
+           nth_value(6 / (a - 1), 2) OVER (ORDER BY a), lead(a, 1, 6 / (a - 1)) OVER (ORDER BY a)
+    FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|-3|6||2
+    2|-3|3|6|3
+    3|-3||6|3
+}
+
+test window-first-value-with-an-argument-that-fails-for-the-row-that-it-reads {
+    SELECT first_value(6 / (a - 1)) OVER (ORDER BY a) FROM (VALUES (1), (2), (3)) t(a);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test window-ntile-reads-its-argument-only-for-the-first-row {
+    SELECT a, ntile(4 / (3 - a)) OVER (ORDER BY a) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|1
+    2|1
+    3|2
+}
+
+# Each row reads the argument of the first row again, so each row gets a new random number.
+test window-first-value-with-a-volatile-argument {
+    SELECT count(DISTINCT x) FROM (SELECT first_value(random()) OVER () FROM (VALUES (1), (2), (3)) t(a)) q(x);
+}
+expect {
+    3
+}
+
+test window-value-functions-with-exclude {
+    SELECT a, first_value(a) OVER (ORDER BY a ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), last_value(a) OVER (ORDER BY a ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP), nth_value(id, 2) OVER (ORDER BY a ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE TIES),
+           last_value(id) OVER (ORDER BY a ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE TIES), first_value(id) OVER (ORDER BY a ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS)
+    FROM (VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 3), (6, 3)) t(id, a) ORDER BY id;
+}
+expect {
+    1|1|||1|1
+    1|1|||2|1
+    1|1|2|4|4|1
+    2|1|3|3|5|2
+    3|1|2|4|5|3
+    3|2|2|6|6|4
+}
+
+# Without ORDER BY all rows tie.
+test window-value-functions-with-exclude-and-no-order-by {
+    SELECT id, first_value(id) OVER (ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP), last_value(id) OVER (ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+    FROM (VALUES (1), (2), (3)) t(id);
+}
+expect {
+    1||1
+    2||2
+    3||3
+}
+
+test window-value-functions-and-aggregates-share-an-exclude-frame {
+    SELECT a, sum(a) OVER w, first_value(a) OVER w, nth_value(a, 3) OVER w, max(a) OVER w FROM (VALUES (1), (2), (2), (4)) t(a)
+    WINDOW w AS (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) ORDER BY a;
+}
+expect {
+    1|5|1|2|2
+    2|7|1|4|4
+    2|7|1|4|4
+    4|8|2|4|4
+}
+
+test window-value-functions-in-frames-that-move {
+    SELECT p, a, first_value(a) OVER (PARTITION BY p ORDER BY a RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING), last_value(a) OVER (PARTITION BY p ORDER BY a DESC GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING),
+           nth_value(a, 2) OVER (PARTITION BY p ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), first_value(a) OVER (PARTITION BY p ORDER BY a ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING)
+    FROM (VALUES (1, 1), (1, 2), (1, 4), (2, 5), (2, 7), (2, 7)) t(p, a) ORDER BY p, a;
+}
+expect {
+    1|1|||2|
+    1|2|1|1|4|
+    1|4|2|1||
+    2|5|||7|
+    2|7|5|5|7|
+    2|7|5|5||
+}
+
+test window-lag-over-an-aggregate-that-fails-for-the-last-group {
+    SELECT g, lag(6 / (max(a) - 3)) OVER (ORDER BY g) FROM (VALUES (1, 1), (2, 2), (3, 3)) t(g, a) GROUP BY g ORDER BY g;
+}
+expect {
+    1|
+    2|-3
+    3|-6
+}
+
+# We run a subquery for every row, also when nobody reads its result.
+@compat-gap "syntax:window-function"
+test window-lag-with-a-subquery-that-fails-for-the-last-row {
+    SELECT a, lag((SELECT 6 / (t.a - 3))) OVER (ORDER BY a) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|
+    2|-3
+    3|-6
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}

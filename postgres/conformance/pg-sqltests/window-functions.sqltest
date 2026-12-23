@@ -1,0 +1,577 @@
+# Functions that only need to know where the row is and which rows tie with it:
+# row_number, rank, dense_rank, percent_rank, cume_dist and ntile.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE wf (g int, a int, b numeric, t text);
+    INSERT INTO wf VALUES (1, 1, 1.0, 'x'), (1, 2, 1.00, 'y'), (1, 2, 2.5, 'Y'), (1, 3, NULL, 'z'),
+                          (2, 5, 7, 'q'), (2, 5, 8, 'q'), (2, NULL, 9, NULL), (3, 9, 9, 'k');
+}
+
+@setup rows
+test window-row-number-counts-the-rows-of-a-partition {
+    SELECT g, a, b, row_number() OVER (PARTITION BY g ORDER BY a NULLS FIRST, b) FROM wf ORDER BY g, 4;
+}
+expect {
+    1|1|1.0|1
+    1|2|1.00|2
+    1|2|2.5|3
+    1|3||4
+    2||9|1
+    2|5|7|2
+    2|5|8|3
+    3|9|9|1
+}
+
+@setup rows
+test window-rank-and-dense-rank-give-peers-one-rank {
+    SELECT g, a, rank() OVER (PARTITION BY g ORDER BY a), dense_rank() OVER (PARTITION BY g ORDER BY a)
+    FROM wf ORDER BY g, a, b;
+}
+expect {
+    1|1|1|1
+    1|2|2|2
+    1|2|2|2
+    1|3|4|3
+    2|5|1|1
+    2|5|1|1
+    2||3|2
+    3|9|1|1
+}
+
+@setup rows
+test window-percent-rank-and-cume-dist {
+    SELECT g, a, percent_rank() OVER (PARTITION BY g ORDER BY a), cume_dist() OVER (PARTITION BY g ORDER BY a)
+    FROM wf ORDER BY g, a, b;
+}
+expect {
+    1|1|0|0.25
+    1|2|0.3333333333333333|0.75
+    1|2|0.3333333333333333|0.75
+    1|3|1|1
+    2|5|0|0.6666666666666666
+    2|5|0|0.6666666666666666
+    2||1|1
+    3|9|0|1
+}
+
+# 1.0 and 1.00 are equal, so these rows tie.
+@setup rows
+test window-ranks-of-peers-with-equal-numeric-keys {
+    SELECT b, rank() OVER (ORDER BY b), dense_rank() OVER (ORDER BY b DESC NULLS LAST), cume_dist() OVER (ORDER BY b)
+    FROM wf ORDER BY b, a;
+}
+expect {
+    1.0|1|5|0.25
+    1.00|1|5|0.25
+    2.5|3|4|0.375
+    7|4|3|0.5
+    8|5|2|0.625
+    9|6|1|0.875
+    9|6|1|0.875
+    |8|6|1
+}
+
+@setup rows
+test window-ntile-gives-the-first-buckets-one-more-row {
+    SELECT a, b, ntile(3) OVER (ORDER BY a, b), ntile(100) OVER (ORDER BY a, b), ntile(1) OVER (ORDER BY a, b)
+    FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|1|1|1
+    2|1.00|1|2|1
+    2|2.5|1|3|1
+    3||2|4|1
+    5|7|2|5|1
+    5|8|2|6|1
+    9|9|3|7|1
+    |9|3|8|1
+}
+
+@setup rows
+test window-ntile-in-each-partition {
+    SELECT g, a, b, ntile(2) OVER (PARTITION BY g ORDER BY a, b) FROM wf ORDER BY g, a, b;
+}
+expect {
+    1|1|1.0|1
+    1|2|1.00|1
+    1|2|2.5|2
+    1|3||2
+    2|5|7|1
+    2|5|8|1
+    2||9|2
+    3|9|9|1
+}
+
+@setup rows
+test window-ntile-argument-of-zero {
+    SELECT ntile(0) OVER (ORDER BY a) FROM wf;
+}
+@sqlstate 22014
+expect error {
+    argument of ntile must be greater than zero
+}
+
+@setup rows
+test window-ntile-argument-below-zero {
+    SELECT ntile(-1) OVER () FROM wf;
+}
+@sqlstate 22014
+expect error {
+    argument of ntile must be greater than zero
+}
+
+@setup rows
+test window-ntile-of-null-is-null {
+    SELECT DISTINCT ntile(NULL) OVER (ORDER BY a) FROM wf;
+}
+expect {
+}
+
+# ntile uses its argument from the first row where that is not NULL.
+@setup rows
+test window-ntile-reads-its-argument-one-time {
+    SELECT a, b, ntile(a + 1) OVER (ORDER BY a, b),
+           ntile(CASE WHEN a = 1 THEN NULL ELSE 2 END) OVER (ORDER BY a, b)
+    FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|1|
+    2|1.00|1|1
+    2|2.5|1|1
+    3||1|1
+    5|7|2|1
+    5|8|2|2
+    9|9|2|2
+    |9|2|2
+}
+
+@setup rows
+test window-ntile-argument-of-another-type {
+    SELECT ntile(2::bigint) OVER () FROM wf;
+}
+@sqlstate 42883
+expect error {
+    function ntile\(bigint\) does not exist
+}
+
+@setup rows
+test window-ntile-argument-from-a-string-literal {
+    SELECT a, b, ntile('2') OVER (ORDER BY a, b) FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|1
+    2|1.00|1
+    2|2.5|1
+    3||1
+    5|7|2
+    5|8|2
+    9|9|2
+    |9|2
+}
+
+# With no ORDER BY, all rows tie.
+@setup rows
+test window-functions-over-a-window-with-no-order {
+    SELECT row_number() OVER (), rank() OVER (), dense_rank() OVER (), percent_rank() OVER (), cume_dist() OVER ()
+    FROM wf ORDER BY 1;
+}
+expect {
+    1|1|1|0|1
+    2|1|1|0|1
+    3|1|1|0|1
+    4|1|1|0|1
+    5|1|1|0|1
+    6|1|1|0|1
+    7|1|1|0|1
+    8|1|1|0|1
+}
+
+@setup rows
+test window-function-and-aggregate-over-one-named-window {
+    SELECT g, a, b, row_number() OVER w, rank() OVER w, sum(a) OVER w, count(*) OVER (PARTITION BY g)
+    FROM wf WINDOW w AS (PARTITION BY g ORDER BY a, b) ORDER BY g, 4;
+}
+expect {
+    1|1|1.0|1|1|1|4
+    1|2|1.00|2|2|3|4
+    1|2|2.5|3|3|5|4
+    1|3||4|4|8|4
+    2|5|7|1|1|5|3
+    2|5|8|2|2|10|3
+    2||9|3|3|10|3
+    3|9|9|1|1|9|1
+}
+
+# These functions ignore the frame.
+@setup rows
+test window-function-with-a-frame {
+    SELECT a, b,
+           row_number() OVER (ORDER BY a, b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW),
+           rank() OVER (ORDER BY a GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+           cume_dist() OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+    FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|1|1|0.125
+    2|1.00|2|2|0.375
+    2|2.5|3|2|0.375
+    3||4|4|0.5
+    5|7|5|5|0.75
+    5|8|6|5|0.75
+    9|9|7|7|0.875
+    |9|8|8|1
+}
+
+@setup rows
+test window-function-with-a-frame-offset {
+    SELECT a, b, row_number() OVER (ORDER BY a, b ROWS 1 PRECEDING) FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|1
+    2|1.00|2
+    2|2.5|3
+    3||4
+    5|7|5
+    5|8|6
+    9|9|7
+    |9|8
+}
+
+@setup rows
+test window-functions-that-ignore-a-frame-offset {
+    SELECT a, b, rank() OVER w, dense_rank() OVER w, ntile(2) OVER w, percent_rank() OVER w, cume_dist() OVER w, avg(a) OVER w
+    FROM wf WHERE g = 1 WINDOW w AS (ORDER BY a ROWS 1 PRECEDING) ORDER BY a, b LIMIT 1;
+}
+expect {
+    1|1.0|1|1|1|0|0.25|1.00000000000000000000
+}
+
+# The frame is ignored, so a negative or NULL offset is fine.
+@setup rows
+test window-function-with-a-negative-or-null-frame-offset {
+    SELECT a, rank() OVER (ORDER BY a ROWS -1 PRECEDING), row_number() OVER (ORDER BY a RANGE -1 PRECEDING), ntile(1) OVER (ORDER BY a ROWS NULL PRECEDING) FROM wf WHERE g = 3;
+}
+expect {
+    9|1|1|1
+}
+
+@setup rows
+test window-function-with-an-aggregate-that-needs-the-frame-offset {
+    SELECT rank() OVER w, sum(a) OVER w FROM wf WINDOW w AS (ORDER BY a ROWS -1 PRECEDING);
+}
+@sqlstate 22013
+expect error {
+    frame starting offset must not be negative
+}
+
+@setup rows
+test window-function-with-a-division-by-zero-in-the-frame-offset {
+    SELECT rank() OVER (ORDER BY a ROWS 1/0 PRECEDING) FROM wf WHERE g = 3;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# 1/0 above fails because it is a constant. This one is not a constant, so nobody computes
+# it.
+@setup rows
+test window-function-with-a-failing-offset-that-is-not-constant {
+    SELECT rank() OVER (ORDER BY a ROWS 1/(random()*0)::int PRECEDING) FROM wf WHERE g = 3;
+}
+expect {
+    1
+}
+
+@setup rows
+test window-function-with-a-constant-offset-that-is-null-or-negative {
+    SELECT rank() OVER (ORDER BY a ROWS 1 - 2 PRECEDING), ntile(1) OVER (ORDER BY a ROWS NULL::int + 1 PRECEDING)
+    FROM wf WHERE g = 3;
+}
+expect {
+    1|1
+}
+
+@setup rows
+test window-function-with-filter {
+    SELECT row_number() FILTER (WHERE a > 1) OVER (ORDER BY a) FROM wf;
+}
+@sqlstate 0A000
+expect error {
+    FILTER is not implemented for non-aggregate window functions
+}
+
+@setup rows
+test window-function-without-over {
+    SELECT row_number() FROM wf;
+}
+@sqlstate 42809
+expect error {
+    window function row_number requires an OVER clause
+}
+
+@setup rows
+test window-function-with-an-argument-it-does-not-take {
+    SELECT rank(a) OVER () FROM wf;
+}
+@sqlstate 42809
+expect error {
+    WITHIN GROUP is required for ordered-set aggregate rank
+}
+
+@setup rows
+test window-function-over-the-aggregates-of-groups {
+    SELECT g, count(*), rank() OVER (ORDER BY count(*) DESC), dense_rank() OVER (ORDER BY sum(a) DESC NULLS LAST),
+           row_number() OVER (ORDER BY g)
+    FROM wf GROUP BY g ORDER BY g;
+}
+expect {
+    1|4|1|3|1
+    2|3|2|1|2
+    3|1|3|2|3
+}
+
+@setup rows
+test window-function-result-filtered-by-the-outer-query {
+    SELECT g, a, b FROM (SELECT g, a, b, row_number() OVER (PARTITION BY g ORDER BY a DESC NULLS LAST, b DESC) rn FROM wf) s
+    WHERE rn = 1 ORDER BY g;
+}
+expect {
+    1|3|
+    2|5|8
+    3|9|9
+}
+
+@setup rows
+test window-function-orders-text-by-the-collation-of-the-key {
+    SELECT t, dense_rank() OVER (ORDER BY t COLLATE "C"), dense_rank() OVER (ORDER BY t COLLATE "C" DESC NULLS LAST)
+    FROM wf ORDER BY t COLLATE "C", a;
+}
+expect {
+    Y|1|6
+    k|2|5
+    q|3|4
+    q|3|4
+    x|4|3
+    y|5|2
+    z|6|1
+    |7|7
+}
+
+@setup rows
+test window-function-value-in-an-expression-and-in-order-by {
+    SELECT a, b, row_number() OVER (ORDER BY a, b) * 10 + rank() OVER (ORDER BY a)
+    FROM wf ORDER BY row_number() OVER (ORDER BY a, b) DESC LIMIT 3;
+}
+expect {
+    |9|88
+    9|9|77
+    5|8|65
+}
+
+@setup rows
+test window-function-in-the-order-by-of-a-window {
+    SELECT row_number() OVER (ORDER BY rank() OVER (ORDER BY a)) FROM wf;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-function-in-an-aggregate-argument {
+    SELECT sum(row_number() OVER ()) FROM wf;
+}
+@sqlstate 42803
+expect error {
+    aggregate function calls cannot contain window function calls
+}
+
+@setup rows
+test window-function-in-where {
+    SELECT a FROM wf WHERE rank() OVER (ORDER BY a) > 1;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in WHERE
+}
+
+@setup rows
+test window-functions-over-no-rows {
+    SELECT row_number() OVER (), percent_rank() OVER (ORDER BY a), cume_dist() OVER (ORDER BY a), ntile(0) OVER ()
+    FROM wf WHERE false;
+}
+expect {
+}
+
+@setup rows
+test window-function-result-types {
+    SELECT pg_typeof(row_number() OVER ()), pg_typeof(rank() OVER ()), pg_typeof(dense_rank() OVER ()),
+           pg_typeof(percent_rank() OVER ()), pg_typeof(cume_dist() OVER ()), pg_typeof(ntile(2) OVER ())
+    FROM wf LIMIT 1;
+}
+expect {
+    bigint|bigint|bigint|double precision|double precision|integer
+}
+
+@setup rows
+test window-functions-with-different-orders {
+    SELECT a, b, row_number() OVER (ORDER BY a, b), row_number() OVER (ORDER BY a DESC, b DESC),
+           rank() OVER (PARTITION BY g ORDER BY b DESC)
+    FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|1|8|3
+    2|1.00|2|7|3
+    2|2.5|3|6|2
+    3||4|5|1
+    5|7|5|4|3
+    5|8|6|3|2
+    9|9|7|2|1
+    |9|8|1|1
+}
+
+@setup rows
+test window-function-in-insert-select-and-a-cte {
+    INSERT INTO wf SELECT g + 10, a, b, t FROM (SELECT *, row_number() OVER (ORDER BY a, b) rn FROM wf) s WHERE rn <= 2;
+    WITH c AS (SELECT g, row_number() OVER (PARTITION BY g ORDER BY a, b) rn FROM wf)
+    SELECT g, max(rn) FROM c GROUP BY g ORDER BY g;
+}
+expect {
+    1|4
+    2|3
+    3|1
+    11|2
+}
+
+@setup rows
+test window-function-with-a-correlated-subquery-in-its-query {
+    SELECT a, b, (SELECT count(*) FROM wf x WHERE x.a < wf.a), rank() OVER (ORDER BY a) FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|0|1
+    2|1.00|1|2
+    2|2.5|1|2
+    3||3|4
+    5|7|4|5
+    5|8|4|5
+    9|9|6|7
+    |9|0|8
+}
+
+@setup rows
+test window-last-value-and-nth-value {
+    SELECT a, b, last_value(b) OVER (ORDER BY a, b), nth_value(a, 2) OVER (ORDER BY a, b) FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|1.0|
+    2|1.00|1.00|2
+    2|2.5|2.5|2
+    3|||2
+    5|7|7|2
+    5|8|8|2
+    9|9|9|2
+    |9|9|2
+}
+
+@setup rows
+test window-lead-with-an-offset {
+    SELECT a, b, lead(a, 2) OVER (ORDER BY a, b) FROM wf ORDER BY a, b;
+}
+expect {
+    1|1.0|2
+    2|1.00|3
+    2|2.5|5
+    3||5
+    5|7|9
+    5|8|
+    9|9|
+    |9|
+}
+
+# One partition with 20000 rows.
+test window-functions-over-a-large-partition {
+    WITH v AS (SELECT a, a / 10 AS k FROM generate_series(1, 20000) AS s(a)),
+    r AS (
+        SELECT row_number() OVER w AS n, rank() OVER w AS r, dense_rank() OVER w AS d,
+               ntile(7) OVER w AS b, lag(a, 5000) OVER (ORDER BY a) AS l,
+               first_value(a) OVER (ORDER BY a ROWS 3 PRECEDING) AS f,
+               sum(a) OVER (ORDER BY a ROWS 3 PRECEDING) AS s
+        FROM v WINDOW w AS (ORDER BY k)
+    )
+    SELECT count(*), max(n), sum(r), max(d), max(b), sum(l), sum(f), sum(s) FROM r;
+}
+expect {
+    20000|20000|199920009|2001|7|112507500|199950006|799920004
+}
+
+setup in-subquery {
+    CREATE TABLE wi (id int, x int);
+    INSERT INTO wi VALUES (1, 1), (2, 2), (3, 3);
+    CREATE TABLE wk (k int, x int);
+    INSERT INTO wk VALUES (2, 1), (2, 2), (9, 3);
+}
+
+@setup in-subquery
+test window-calls-on-the-left-side-of-a-subquery {
+    SELECT id, rank() OVER w IN (SELECT k FROM wk), rank() OVER w NOT IN (SELECT k FROM wk),
+           sum(id) OVER () = ANY (SELECT k + 4 FROM wk),
+           rank() OVER w IN (SELECT NULL::int UNION SELECT 1),
+           rank() OVER (ORDER BY id DESC) + sum(id) OVER () IN (SELECT 8 UNION SELECT k FROM wk)
+    FROM wi WINDOW w AS (ORDER BY id) ORDER BY id;
+}
+expect {
+    1|f|t|t|t|t
+    2|t|f|t||t
+    3|f|t|t||f
+}
+
+@setup in-subquery
+test window-call-on-the-left-side-of-a-subquery-in-order-by {
+    SELECT id FROM wi ORDER BY rank() OVER (ORDER BY id) IN (SELECT k FROM wk), id;
+}
+expect {
+    1
+    3
+    2
+}
+
+@setup in-subquery
+test window-call-of-a-group-on-the-left-side-of-a-subquery {
+    SELECT x, sum(count(*)) OVER () IN (SELECT 3) FROM wi GROUP BY x ORDER BY x;
+}
+expect {
+    1|t
+    2|t
+    3|t
+}
+
+@setup in-subquery
+@compat-gap "syntax:window-function"
+test window-call-on-the-left-side-of-a-correlated-subquery {
+    SELECT id, rank() OVER (ORDER BY id) IN (SELECT k FROM wk WHERE wk.x = wi.x) FROM wi ORDER BY id;
+}
+expect {
+    1|f
+    2|t
+    3|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a window function call on the left side of a correlated subquery is not supported
+}
+
+# obj_description is an SQL function that reads its argument in a subquery.
+@compat-gap "syntax:window-function"
+test window-function-as-an-argument-of-an-sql-function-with-a-subquery {
+    SELECT obj_description((rank() OVER ())::int::oid, 'pg_class');
+}
+expect {
+    
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads an argument with a window function call in a subquery of its body is not supported
+}

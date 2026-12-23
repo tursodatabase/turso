@@ -5866,23 +5866,313 @@ fn typer_chooses_aggregates() {
     );
 }
 
-/// The statement then fails, because the engine has no typed node for a window call yet.
+/// The typer picks the function and checks the window. Core binds the window.
 #[test]
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
     let check = |sql, hooks: &[&str], error| assert_typer_hooks(&dialect, &conn, sql, hooks, error);
     check(
         "SELECT rank() OVER (ORDER BY a) FROM t",
-        &["call rank() over"],
-        Some("does not type a window function call yet"),
+        &[
+            "call rank() over",
+            "type_node Column",
+            "finish SortOrGroup",
+            "window_definition",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
     );
+    // Core asks for the code of a window function while it binds the window.
+    check(
+        "SELECT nocode_window() OVER (ORDER BY a) FROM t",
+        &[
+            "call nocode_window() over",
+            "type_node Column",
+            "finish SortOrGroup",
+            "window_definition",
+        ],
+        Some("the test dialect has no implementation for window function 9133"),
+    );
+    // An aggregate with OVER is finished like a normal aggregate, after its window is bound.
     check(
         "SELECT sum(a) OVER () FROM t",
-        &["type_node Column", "call sum(integer) over"],
-        Some("does not type a window function call yet"),
+        &[
+            "type_node Column",
+            "call sum(integer) over",
+            "window_definition",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    // A named window is bound only once, also when a call builds on it. The typer gives the
+    // offset its type.
+    check(
+        "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (PARTITION BY b ORDER BY a)",
+        &[
+            "window_definition w",
+            "type_node Column",
+            "call sum(integer) over",
+            "type_node Column",
+            "finish SortOrGroup",
+            "type_node Column",
+            "finish SortOrGroup",
+            "window_definition copies w",
+            "type_node Literal",
+            "window_frame Rows 1",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
+    // The window does not exist, and the typer says so.
+    check(
+        "SELECT sum(a) OVER w FROM t",
+        &[
+            "type_node Column",
+            "call sum(integer) over",
+            "window_definition copies w",
+        ],
+        Some("the test dialect has no window w"),
+    );
+    // A window call is not allowed here. Core says so before it looks at the window.
+    check(
+        "SELECT a FROM t WHERE rank() OVER (ORDER BY a) = 1",
+        &["type_node Column", "call rank() over"],
+        Some("misuse of a window function"),
     );
 }
 
+/// Core asks an aggregate for its value after each frame. The state lives on until the partition
+/// ends. Each partition starts with a new one.
+#[test]
+fn typer_runs_aggregates_over_windows() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_aggregates_over_windows.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a), count(*) OVER () FROM t ORDER BY a",
+        &["1|1|3", "2|3|3", "3|6|3"],
+    );
+    for (name, calls) in [
+        ("sum.start", 1),
+        ("sum.step", 3),
+        ("sum.value", 3),
+        ("sum.finish", 0),
+        ("count_star.step", 3),
+        // No ORDER BY, so all rows tie and share one frame.
+        ("count_star.value", 1),
+    ] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    check(
+        "SELECT a, count(b) FILTER (WHERE a < 3) OVER (PARTITION BY a) FROM t ORDER BY a",
+        &["1|2", "1|2", "2|1", "2|1", "3|0"],
+    );
+    // FILTER drops all rows of one partition. It still gets a value, from a new state.
+    for (name, calls) in [("count.start", 3), ("count.step", 4), ("count.value", 3)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    // You can compute with the result of a call with OVER, and sort by it.
+    check(
+        "SELECT a, sum(a) OVER (PARTITION BY a) + 1 FROM t ORDER BY sum(a) OVER (PARTITION BY a) + 1, a",
+        &["1|3", "1|3", "3|4", "2|5", "2|5"],
+    );
+}
+
+/// Core adds all rows of a partition first. Then it asks for each row's value, in order. Each
+/// partition starts with a new state.
+#[test]
+fn typer_runs_window_functions() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_window_functions.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, rank() OVER (ORDER BY a) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|3", "2|3", "3|5"],
+    );
+    for (name, calls) in [("rank.start", 1), ("rank.value", 5)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    dialect.reset_calls();
+    // This function ignores the frame.
+    check(
+        "SELECT a, b, rank() OVER (PARTITION BY a ORDER BY b ROWS CURRENT ROW) FROM t ORDER BY a, b",
+        &["1|'z'|1", "1|'x'|2", "2|NULL|1", "2|'Y'|2", "3|NULL|1"],
+    );
+    for (name, calls) in [("rank.start", 3), ("rank.value", 5)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    // With no ORDER BY, all rows tie.
+    check("SELECT DISTINCT rank() OVER () FROM t", &["1"]);
+    // The function reads the current row's argument.
+    check(
+        "SELECT a, add_row_count(a) OVER (PARTITION BY b) FROM t ORDER BY a, 2",
+        &["1|2", "1|2", "2|3", "2|4", "3|5"],
+    );
+    check(
+        "SELECT add_row_count(a) OVER (ORDER BY a) FROM u ORDER BY a",
+        &["NULL", "4", "6"],
+    );
+    // A window function and an aggregate can share one window. You can also compute with the
+    // result.
+    check(
+        "SELECT a, rank() OVER w + 10, count(*) OVER w FROM t WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|11|2", "1|11|2", "2|13|4", "2|13|4", "3|15|5"],
+    );
+    // The function reads the argument of another row.
+    check(
+        "SELECT a, previous(a) OVER (ORDER BY a, b) FROM t ORDER BY a, b",
+        &["1|NULL", "1|1", "2|1", "2|2", "3|2"],
+    );
+    // No rows, so no partition and no calls.
+    dialect.reset_calls();
+    check("SELECT rank() OVER () FROM t WHERE a < 0", &[]);
+    assert_eq!(dialect.calls("rank.start"), 0);
+    // rank() ignores its frame. This dialect still wants each offset checked, once for the query.
+    dialect.reset_calls();
+    check(
+        "SELECT a, rank() OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM t \
+         ORDER BY a",
+        &["1|1", "1|1", "2|3", "2|3", "3|5"],
+    );
+    assert_eq!(dialect.calls("frame_offset"), 2);
+}
+
+/// A function that reads its frame gets the frame's rows, and the arguments of the current row.
+#[test]
+fn typer_runs_window_functions_that_read_the_frame() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_frame_window_functions.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The default frame ends at the last row that ties with the current row.
+    check(
+        "SELECT a, frame_value(a, 0) OVER w, frame_value(a, 2) OVER w FROM t \
+         WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|1|-2", "1|1|-2", "2|1|2", "2|1|2", "3|1|2"],
+    );
+    assert_eq!(dialect.calls("frame_value.value"), 10);
+    // This frame ends at the current row.
+    check(
+        "SELECT a, b, frame_value(a, 1) OVER (ORDER BY a, b ROWS UNBOUNDED PRECEDING) FROM t \
+         ORDER BY a, b",
+        &["1|'z'|-1", "1|'x'|1", "2|NULL|1", "2|'Y'|1", "3|NULL|1"],
+    );
+    // The position comes from the current row. The frame is the whole partition.
+    check(
+        "SELECT a, frame_value(a, a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND \
+         UNBOUNDED FOLLOWING) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|2", "2|2", "3|2"],
+    );
+    check(
+        "SELECT a, frame_value(a, 1) OVER (PARTITION BY a) FROM t ORDER BY a",
+        &["1|1", "1|1", "2|2", "2|2", "3|-1"],
+    );
+    // An aggregate and a function that reads the partition can share one window.
+    check(
+        "SELECT a, frame_value(a, 3) OVER w, count(*) OVER w, rank() OVER w FROM t \
+         WINDOW w AS (ORDER BY a) ORDER BY a",
+        &["1|-2|2|1", "1|-2|2|1", "2|2|4|3", "2|2|4|3", "3|2|5|5"],
+    );
+}
+
+/// Each offset is checked once, before the first row. For RANGE, the dialect says which rows are
+/// inside. When the first row of the frame moves, core computes the frame again for each row.
+#[test]
+fn typer_runs_window_frames_with_offsets() {
+    let (dialect, _db, conn) = typed_tables_db("typer_runs_window_frames_with_offsets.db");
+    conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
+        .unwrap();
+    dialect.reset_calls();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a, sum(a) OVER (PARTITION BY a ORDER BY a ROWS 1 PRECEDING) FROM t ORDER BY a, 2",
+        &["1|1", "1|2", "2|2", "2|4", "3|3"],
+    );
+    // One offset check for the query, and a new state for each row's frame.
+    for (name, calls) in [("frame_offset", 1), ("sum.start", 5), ("sum.step", 7)] {
+        assert_eq!(dialect.calls(name), calls, "{name}");
+    }
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t \
+         ORDER BY a",
+        &["1|4", "1|4", "2|5", "2|5", "3|3"],
+    );
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED \
+         FOLLOWING EXCLUDE CURRENT ROW) FROM t ORDER BY a",
+        &["1|8", "1|8", "2|7", "2|7", "3|6"],
+    );
+    // A function that reads its frame gets the right rows.
+    check(
+        "SELECT a, frame_value(a, 0) OVER w, frame_value(a, 1) OVER w FROM t \
+         WINDOW w AS (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) ORDER BY a, 2",
+        &["1|1|2", "1|2|2", "2|2|3", "2|3|-1", "3|0|0"],
+    );
+    check(
+        "SELECT a, frame_value(a, 0) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED \
+         FOLLOWING EXCLUDE GROUP) FROM t ORDER BY a",
+        &["1|2", "1|2", "2|3", "2|3", "3|0"],
+    );
+    // The dialect says which rows are inside the RANGE.
+    dialect.reset_calls();
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t \
+         ORDER BY a",
+        &["1|4", "1|4", "2|5", "2|5", "3|3"],
+    );
+    assert_eq!(dialect.calls("frame_offset"), 2);
+    assert!(dialect.calls("range_bound") > 0);
+    check(
+        "SELECT a, count(*) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING), \
+         count(*) OVER (ORDER BY a DESC RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM u \
+         ORDER BY a",
+        &["NULL|1|1", "1|2|1", "3|1|0"],
+    );
+    // A bad offset fails even when there are no rows. We pass -1 as a parameter, because the test
+    // dialect has no negative numbers.
+    for sql in [
+        "SELECT sum(a) OVER (ORDER BY a ROWS ? PRECEDING) FROM t",
+        "SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND ? FOLLOWING) FROM t WHERE a < 0",
+    ] {
+        let mut statement = conn.prepare(sql).unwrap();
+        statement
+            .bind_at(
+                std::num::NonZero::new(1).unwrap(),
+                Value::Numeric(Numeric::Integer(-1)),
+            )
+            .unwrap();
+        match statement.run_collect_rows() {
+            Err(LimboError::Dialect(error)) => {
+                assert_eq!(error.message, "wrong frame offset", "{sql}")
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let sql = "SELECT sum(a) OVER (ORDER BY a, b ROWS (SELECT 1) PRECEDING) FROM t ORDER BY a, b";
+    assert_eq!(typed_rows(&conn, sql), ["1", "2", "3", "4", "5"], "{sql}");
+    let sql = "SELECT sum(a) OVER (ORDER BY a ROWS a PRECEDING) FROM t";
+    let message = typed_error(&conn, sql).to_string();
+    assert!(
+        message.ends_with("an offset of a window frame that reads a column is not supported"),
+        "{sql}: {message}"
+    );
+}
+
+/// The typer gives each parameter a type.
 #[test]
 fn typer_types_parameters() {
     let (dialect, _db, conn) = typing_db("typer_types_parameters.db");

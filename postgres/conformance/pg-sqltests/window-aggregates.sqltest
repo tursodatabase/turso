@@ -1,0 +1,493 @@
+# Aggregate functions with an OVER clause.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE wa (a int, b int, x numeric);
+    INSERT INTO wa VALUES (1, 1, 1.0), (1, 2, 1.00), (2, 3, 2.5), (2, NULL, NULL);
+}
+
+@setup rows
+test window-aggregates-over-partitions-and-orders {
+    SELECT a, b, count(*) OVER (), count(b) OVER (PARTITION BY a), sum(b) OVER (ORDER BY b),
+           sum(x) OVER (PARTITION BY a ORDER BY b)
+    FROM wa ORDER BY a, b;
+}
+expect {
+    1|1|4|2|1|1.0
+    1|2|4|2|3|2.00
+    2|3|4|1|6|2.5
+    2||4|1|6|2.5
+}
+
+@setup rows
+test window-aggregates-over-named-windows {
+    SELECT a, sum(b) OVER w, avg(x) OVER w, max(b) OVER (w ORDER BY b)
+    FROM wa WINDOW w AS (PARTITION BY a) ORDER BY a, b;
+}
+expect {
+    1|3|1.00000000000000000000|1
+    1|3|1.00000000000000000000|2
+    2|3|2.5000000000000000|3
+    2|3|2.5000000000000000|3
+}
+
+@setup rows
+test window-aggregate-of-an-aggregate-of-a-group {
+    SELECT a, sum(sum(b)) OVER (ORDER BY a), count(*) FROM wa GROUP BY a ORDER BY a;
+}
+expect {
+    1|3|2
+    2|6|2
+}
+
+@setup rows
+test window-aggregate-with-filter {
+    SELECT b, count(*) FILTER (WHERE b > 1) OVER (ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    FROM wa ORDER BY b;
+}
+expect {
+    1|0
+    2|1
+    3|2
+    |2
+}
+
+# 1.0 and 1.00 are equal, so these rows tie.
+@setup rows
+test window-peers-are-the-rows-with-equal-keys {
+    SELECT b, count(*) OVER (ORDER BY x) FROM wa ORDER BY b;
+}
+expect {
+    1|2
+    2|2
+    3|3
+    |4
+}
+
+@setup rows
+test window-aggregates-that-collect-the-rows {
+    SELECT b, array_agg(b) OVER (ORDER BY b), string_agg(b::text, ',') OVER (ORDER BY b) FROM wa ORDER BY b;
+}
+expect {
+    1|{1}|1
+    2|{1,2}|1,2
+    3|{1,2,3}|1,2,3
+    |{1,2,3,NULL}|1,2,3
+}
+
+@setup rows
+test window-frame-in-groups-mode {
+    SELECT b, count(*) OVER (ORDER BY x GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM wa ORDER BY b;
+}
+expect {
+    1|2
+    2|2
+    3|3
+    |4
+}
+
+@setup rows
+test window-frame-of-the-whole-partition {
+    SELECT b, count(*) OVER (ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+           sum(b) OVER (PARTITION BY a ORDER BY b RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+    FROM wa ORDER BY b;
+}
+expect {
+    1|4|3
+    2|4|3
+    3|4|3
+    |4|3
+}
+
+@setup rows
+test window-call-written-two-times {
+    SELECT b, sum(b) OVER (ORDER BY b), sum(b) OVER (ORDER BY b) FROM wa ORDER BY b;
+}
+expect {
+    1|1|1
+    2|3|3
+    3|6|6
+    |6|6
+}
+
+@setup rows
+test window-call-in-an-expression-and-in-order-by {
+    SELECT b, 1 + sum(b) OVER (ORDER BY b DESC NULLS LAST) FROM wa
+    ORDER BY sum(b) OVER (ORDER BY b DESC NULLS LAST), b;
+}
+expect {
+    3|4
+    2|6
+    1|7
+    |7
+}
+
+@setup rows
+test window-aggregate-over-no-rows {
+    SELECT count(*) OVER () FROM wa WHERE false;
+}
+expect {
+}
+
+@setup rows
+test window-aggregate-in-subqueries {
+    SELECT (SELECT count(*) OVER () FROM wa LIMIT 1), EXISTS (SELECT sum(b) OVER () FROM wa);
+}
+expect {
+    4|t
+}
+
+@setup rows
+test window-aggregates-of-booleans-and-the-smallest-and-largest {
+    SELECT a, bool_and(b > 1) OVER (ORDER BY b), every(b > 0) OVER (), bit_or(b) OVER (ORDER BY b),
+           min(x) OVER (ORDER BY b), max(x) OVER (ORDER BY b)
+    FROM wa ORDER BY b;
+}
+expect {
+    1|f|t|1|1.0|1.0
+    1|f|t|3|1.00|1.00
+    2|f|t|3|1.00|2.5
+    2|f|t|3|1.00|2.5
+}
+
+@setup rows
+test window-aggregate-with-distinct-rows {
+    SELECT DISTINCT count(*) OVER (PARTITION BY a) FROM wa ORDER BY 1;
+}
+expect {
+    2
+}
+
+@setup rows
+test window-aggregates-that-build-json {
+    SELECT a, json_agg(b) OVER (ORDER BY b), jsonb_agg(b) OVER (PARTITION BY a ORDER BY b) FROM wa ORDER BY b;
+}
+expect {
+    1|[1]|[1]
+    1|[1, 2]|[1, 2]
+    2|[1, 2, 3]|[3]
+    2|[1, 2, 3, null]|[3, null]
+}
+
+@setup rows
+test window-aggregates-with-a-final-function {
+    SELECT a, stddev(b) OVER (ORDER BY b), variance(x) OVER (ORDER BY b), avg(b) OVER (ORDER BY b),
+           sum(b::float8) OVER (ORDER BY b), avg('1 day'::interval * b) OVER (ORDER BY b)
+    FROM wa ORDER BY b;
+}
+expect {
+    1|||1.00000000000000000000|1|1 day
+    1|0.70710678118654752440|0|1.5000000000000000|3|1 day 12:00:00
+    2|1.00000000000000000000|0.75000000000000000000|2.0000000000000000|6|2 days
+    2|1.00000000000000000000|0.75000000000000000000|2.0000000000000000|6|2 days
+}
+
+@setup rows
+test window-aggregate-over-text-keys-with-a-collation {
+    SELECT t, count(*) OVER (PARTITION BY lower(t) ORDER BY t COLLATE "C")
+    FROM (VALUES ('b'), ('B'), ('a')) AS v(t) ORDER BY t COLLATE "C";
+}
+expect {
+    B|1
+    a|1
+    b|2
+}
+
+@setup rows
+test window-call-in-an-argument-of-an-aggregate {
+    SELECT sum(count(*) OVER ()) FROM wa;
+}
+@sqlstate 42803
+expect error {
+    aggregate function calls cannot contain window function calls
+}
+
+@setup rows
+test window-call-in-the-filter-of-an-aggregate {
+    SELECT count(*) FILTER (WHERE count(*) OVER () = 1) FROM wa;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in FILTER
+}
+
+@setup rows
+test window-call-in-the-filter-of-a-window-call {
+    SELECT count(*) FILTER (WHERE count(*) OVER () = 1) OVER () FROM wa;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in FILTER
+}
+
+@setup rows
+test window-call-in-an-argument-of-a-window-call {
+    SELECT count(count(*) OVER ()) OVER () FROM wa;
+}
+@sqlstate 42P20
+expect error {
+    window function calls cannot be nested
+}
+
+@setup rows
+test window-call-in-the-order-by-of-a-window {
+    SELECT count(*) OVER (ORDER BY count(*) OVER ()) FROM wa;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-call-in-the-partition-by-of-a-window {
+    SELECT count(*) OVER (PARTITION BY count(*) OVER ()) FROM wa;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-call-in-a-frame-offset {
+    SELECT count(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND count(*) OVER () FOLLOWING) FROM wa;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-call-in-the-key-of-a-named-window {
+    SELECT count(*) OVER w FROM wa WINDOW w AS (ORDER BY count(*) OVER ());
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-call-over-a-window-in-its-own-order-by {
+    SELECT count(*) OVER w FROM wa WINDOW w AS (ORDER BY count(*) OVER w);
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-call-over-a-window-in-its-own-partition-by {
+    SELECT count(*) OVER w FROM wa WINDOW w AS (PARTITION BY rank() OVER w);
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-call-over-a-window-in-its-own-frame-offset {
+    SELECT count(*) OVER w FROM wa WINDOW w AS (ORDER BY a ROWS (count(*) OVER w) PRECEDING);
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-calls-over-two-windows-in-each-others-keys {
+    SELECT count(*) OVER w1 FROM wa WINDOW w1 AS (ORDER BY count(*) OVER w2), w2 AS (ORDER BY count(*) OVER w1);
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-call-in-a-filter-in-the-key-of-a-window {
+    SELECT count(*) OVER (ORDER BY count(*) FILTER (WHERE rank() OVER () > 0)) FROM wa;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in FILTER
+}
+
+@setup rows
+test window-order-by-of-a-type-with-no-order {
+    SELECT count(*) OVER (ORDER BY '{}'::json) FROM wa;
+}
+@sqlstate 42883
+expect error {
+    could not identify an ordering operator for type json
+}
+
+@setup rows
+test window-frame-that-starts-at-the-current-row {
+    SELECT b, sum(b) OVER (ORDER BY b ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM wa ORDER BY b;
+}
+expect {
+    1|6
+    2|5
+    3|3
+    |
+}
+
+@setup rows
+test window-frame-with-exclude {
+    SELECT b, sum(b) OVER (ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
+    FROM wa ORDER BY b;
+}
+expect {
+    1|
+    2|1
+    3|3
+    |6
+}
+
+# min and max of text use the column's collation.
+test window-min-and-max-of-text {
+    CREATE TABLE wt (a int, t text);
+    INSERT INTO wt VALUES (1, 'b'), (2, 'a'), (3, 'c'), (4, NULL), (5, 'd');
+    SELECT a, min(t) OVER (ORDER BY a), max(t) OVER (ORDER BY a ROWS 1 PRECEDING),
+           max(t COLLATE "C") OVER (ORDER BY a), min(t) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+           max(upper(t)) OVER (PARTITION BY a % 2 ORDER BY a)
+    FROM wt ORDER BY a;
+}
+expect {
+    1|b|b|b|a|B
+    2|a|b|b|a|A
+    3|a|c|c|a|C
+    4|a|c|c|c|A
+    5|a|d|d|d|D
+}
+
+@setup rows
+test aggregate-in-the-filter-of-a-call-with-over {
+    SELECT a, count(*) FILTER (WHERE sum(b) > 3) OVER () FROM wa GROUP BY a;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in FILTER
+}
+
+@setup rows
+test aggregate-in-the-filter-of-an-aggregate {
+    SELECT count(*) FILTER (WHERE sum(b) > 3) FROM wa;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in FILTER
+}
+
+@setup rows
+test aggregate-of-the-query-in-a-subquery-in-a-filter {
+    SELECT a, count(*) FILTER (WHERE (SELECT sum(wa.b) FROM wa x LIMIT 1) > 1) OVER () FROM wa GROUP BY a;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in FILTER
+}
+
+@setup rows
+test aggregate-of-the-outer-query-in-a-filter {
+    SELECT (SELECT count(*) FILTER (WHERE sum(wa.b) > 1) OVER () FROM wa x LIMIT 1) FROM wa;
+}
+expect {
+    4
+}
+
+@setup rows
+test aggregate-over-its-own-query-in-a-filter {
+    SELECT count(*) FILTER (WHERE (SELECT sum(x.b) FROM wa x) > 1) OVER () FROM wa LIMIT 1;
+}
+expect {
+    4
+}
+
+setup filtered {
+    CREATE TABLE wfi (a int, f int, s text);
+    INSERT INTO wfi VALUES (1, 0, 'x'), (2, 1, '2'), (3, 2, '3'), (NULL, 3, '4');
+}
+
+# Rows that FILTER drops must not compute the argument, or this divides by zero.
+@setup filtered
+test window-aggregate-with-an-argument-that-fails-for-a-filtered-row {
+    SELECT a, sum(6 / f) FILTER (WHERE f <> 0) OVER (ORDER BY a),
+           count(1 / f) FILTER (WHERE f <> 0) OVER (),
+           sum(s::int) FILTER (WHERE s <> 'x') OVER (ORDER BY f ROWS 1 PRECEDING),
+           sum(6 / (SELECT wfi.f)) FILTER (WHERE f <> 0) OVER ()
+    FROM wfi ORDER BY f;
+}
+expect {
+    1||3||11
+    2|6|3|2|11
+    3|9|3|5|11
+    |11|3|7|11
+}
+
+@setup filtered
+test window-aggregate-with-a-volatile-filter-and-an-argument-that-fails {
+    SELECT a, sum(6 / f) FILTER (WHERE f <> 0 AND random() >= 0) OVER () FROM wfi ORDER BY f;
+}
+expect {
+    1|11
+    2|11
+    3|11
+    |11
+}
+
+# We run a scalar subquery for every row, even when the CASE around it does not need it.
+@setup filtered
+@compat-gap "syntax:window-function"
+test window-aggregate-with-a-subquery-that-fails-for-a-filtered-row {
+    SELECT a, sum((SELECT 6 / wfi.f)) FILTER (WHERE f <> 0) OVER () FROM wfi ORDER BY f;
+}
+expect {
+    1|11
+    2|11
+    3|11
+    |11
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+# The frame never has the row with a = 1, so nobody divides by zero.
+test window-aggregate-with-an-argument-that-fails-for-a-row-outside-the-frame {
+    SELECT a, sum(6 / (a - 1)) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING),
+           count(*) FILTER (WHERE 6 / (a - 1) > 3) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)
+    FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|6|1
+    2|3|0
+    3||0
+}
+
+test window-aggregate-with-an-argument-that-fails-in-the-frame {
+    SELECT sum(6 / (a - 1)) OVER (ORDER BY a) FROM (VALUES (1), (2), (3)) t(a);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# The second call has no FILTER, so it reads the row that the first call drops.
+test window-aggregates-that-share-an-argument-and-not-a-filter {
+    SELECT a, sum(a * 2) FILTER (WHERE a <> 2) OVER (ORDER BY a), sum(a * 2) OVER (ORDER BY a), sum(a * 2 + 1) OVER (ORDER BY a)
+    FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|2|2|3
+    2|2|6|8
+    3|8|12|15
+}
+
+test window-aggregate-over-an-expression-of-an-aggregate-that-fails-for-a-filtered-group {
+    SELECT g, sum(6 / (max(a) - 1)) FILTER (WHERE g > 1) OVER () FROM (VALUES (1, 1), (2, 2), (2, 3), (3, 4)) t(g, a) GROUP BY g ORDER BY g;
+}
+expect {
+    1|5
+    2|5
+    3|5
+}
