@@ -1,4 +1,4 @@
-use crate::assertions::{AssertProgram, NULL};
+use crate::assertions::{AssertProgram, AssertQueryPlan, NULL};
 use crate::common::{
     self, compute_dbhash, limbo_exec_rows, maybe_setup_tracing, rusqlite_integrity_check, ExecRows,
 };
@@ -395,6 +395,43 @@ fn test_write_delete_with_index(tmp_db: TempDatabase) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// The UPDATE reads each row of the table, so it does not scan an index that has
+/// the columns of the SET clause.
+#[test]
+fn update_without_where_scans_the_table() {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    limbo_exec_rows(
+        &conn,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    limbo_exec_rows(&conn, "CREATE INDEX t_a ON t(a)");
+    for update in [
+        "UPDATE t SET a = a + 1",
+        "UPDATE t SET b = a",
+        "UPDATE t SET b = 1 WHERE 1 = 1",
+    ] {
+        assert_that!(limbo_exec_rows(
+            &conn,
+            &format!("EXPLAIN QUERY PLAN {update}")
+        ))
+        .described_as(update)
+        .scans_table("t")
+        .uses_no_index();
+    }
+    for update in [
+        "UPDATE t INDEXED BY t_a SET b = a",
+        "UPDATE t SET b = 1 WHERE a = 5",
+    ] {
+        assert_that!(limbo_exec_rows(
+            &conn,
+            &format!("EXPLAIN QUERY PLAN {update}")
+        ))
+        .described_as(update)
+        .uses_index("t_a");
+    }
 }
 
 #[turso_macros::test(init_sql = "CREATE TABLE test (x REAL PRIMARY KEY, y TEXT);")]

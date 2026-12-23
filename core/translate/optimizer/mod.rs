@@ -1820,13 +1820,27 @@ fn optimize_update_plan(
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
     transform_match_to_fts_match(&mut plan.where_clause, resolver, &target_tables)?;
-    let available_indexes = AvailableIndexes::for_table_references(resolver, &target_tables);
+    let mut available_indexes = AvailableIndexes::for_table_references(resolver, &target_tables);
     rewrite_or_terms(&mut plan.where_clause, &available_indexes)?;
     if let ConstantConditionEliminationResult::ImpossibleCondition =
         eliminate_constant_conditions(&mut plan.where_clause, false)?
     {
         plan.contains_constant_false_condition = true;
         return Ok(());
+    }
+
+    // Without a WHERE clause, the UPDATE reads and writes each row of the table.
+    // The scan of an index that has all the columns of the SET clause then only
+    // adds a seek into the table for each row, and a list of the rowids when the
+    // UPDATE changes that index. SQLite does not use such a scan for an UPDATE
+    // either (WHERE_ONEPASS_DESIRED in whereLoopAddBtree).
+    //
+    // With a WHERE clause, the planner can still scan an index. For a term such
+    // as `a IS NOT NULL` or `a LIKE 'x%'`, SQLite seeks in the index, and Turso
+    // does not have this seek. The scan of the index gives the same order of the
+    // rows, which decides which row OR IGNORE keeps. The scan of the table does not.
+    if plan.where_clause.is_empty() && plan.target_table.indexed.is_none() {
+        available_indexes = AvailableIndexes::default();
     }
 
     let mut order_by = vec![];
