@@ -495,7 +495,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| ANY_VALUE aggregate | ❌ Not supported | |
+| ANY_VALUE aggregate | ✅ Supported | |
 | DISTINCT ON | 🟡 Partial | Rejected: a volatile function such as `nextval()` or `random()` in the select list; in a query with aggregates, an expression that reads a column outside GROUP BY (PostgreSQL accepts a column that depends on a grouped primary key); an aggregate that appears only in a DISTINCT ON expression; an expression computed on an aggregate when there is no GROUP BY |
 | FETCH FIRST .. WITH TIES | ❌ Not supported | `FETCH FIRST n ROWS ONLY` works (lowered to LIMIT); WITH TIES rejected |
 | GROUPING SETS, CUBE and ROLLUP support | ❌ Not supported | Translation error |
