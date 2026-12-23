@@ -2850,6 +2850,9 @@ impl WriteSql for crate::Typed {
                 levels_up,
                 ..
             } => format!("agg{}_up{levels_up}", function.0),
+            Typed::WindowFunc {
+                function, window, ..
+            } => format!("win{}_over{window}", function.0),
             Typed::Op { operator, .. } => format!("op{}", operator.0),
             Typed::DistinctFrom { operator, .. } => format!("distinct{}", operator.0),
             Typed::NullIf { operator, .. } => format!("nullif{}", operator.0),

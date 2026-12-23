@@ -642,8 +642,10 @@ impl ParseState<'_> {
                 }
             }
         }
-        // FIXME(pg-typed-call): window and set-returning calls need a WindowFunc and a
-        // FuncExpr with funcretset. The typed tree has neither, so the tree has no type for them.
+        // Core makes the Aggregate or WindowFunc node, after it has checked that the call is
+        // allowed here.
+        // FIXME(pg-typed-call): `SELECT generate_series(1, 3)` returns many rows. PostgreSQL has
+        // a node for that (a FuncExpr with funcretset). We do not, so the call gets no type.
         let args: Vec<Box<Expr>> = fargs.into_iter().map(Box::new).collect();
         *node = if agg_star {
             assert!(args.is_empty(), "f(*) has no arguments");
@@ -1034,7 +1036,7 @@ impl ParseState<'_> {
                 )
                 .into());
             }
-            CallKind::Window
+            CallKind::Window { aggregate: winagg }
         };
 
         self.require_implementation(detail.funcid)?;

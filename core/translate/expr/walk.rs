@@ -563,12 +563,14 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         // The body can be any expression. Inlining replaces this node before the planner asks.
         ast::Typed::InlinableCall { .. } => true,
         // A call fails for some values when its function is not leakproof.
+        // A call with OVER is a call too: for example ntile(0) fails.
         ast::Typed::Func { .. }
         | ast::Typed::Op { .. }
         | ast::Typed::DistinctFrom { .. }
         | ast::Typed::NullIf { .. }
         | ast::Typed::ScalarArrayOp { .. }
         | ast::Typed::Aggregate { .. }
+        | ast::Typed::WindowFunc { .. }
         | ast::Typed::MinMax { .. } => typed
             .function()
             .is_some_and(|function| !typer.function_info(function).leakproof),
@@ -735,6 +737,7 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::DistinctFrom { function, .. }
         | ast::Typed::NullIf { function, .. }
         | ast::Typed::Aggregate { function, .. }
+        | ast::Typed::WindowFunc { function, .. }
         | ast::Typed::ScalarArrayOp { function, .. }
         | ast::Typed::MinMax {
             compare: function, ..

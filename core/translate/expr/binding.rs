@@ -1614,12 +1614,13 @@ fn check_argument_of_subquery(
 ) -> Result<()> {
     // Workaround for the missing SQL function executor: the body's subquery computes the argument
     // again for each row, with a copy of each subquery of the argument. That is the same value
-    // only when the argument is not volatile and reads no aggregate call. A subquery that computes
-    // the argument once does not help: core also runs a subquery in a CASE branch that is not
-    // taken, so `CASE WHEN false THEN f(nextval('s')) END` would call nextval.
+    // only when the argument is not volatile and has no aggregate or window call. A subquery that
+    // computes the argument once does not help: core also runs a subquery in a CASE branch that is
+    // not taken, so `CASE WHEN false THEN f(nextval('s')) END` would call nextval.
     // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
     let subqueries = scope.query.map(|query| query.subqueries.borrow());
     let mut reads_aggregate = false;
+    let mut calls_window = false;
     let mut volatile = expr_is_volatile(arg, resolver)?;
     walk_expr(arg, &mut |node: &Expr| -> Result<WalkControl> {
         match node {
@@ -1629,6 +1630,7 @@ fn check_argument_of_subquery(
             } => reads_aggregate = true,
             Expr::Typed(typed) => {
                 reads_aggregate |= matches!(**typed, ast::Typed::Aggregate { .. });
+                calls_window |= matches!(**typed, ast::Typed::WindowFunc { .. });
             }
             Expr::SubqueryResult {
                 subquery_id,
@@ -1650,6 +1652,8 @@ fn check_argument_of_subquery(
     })?;
     let why = if reads_aggregate {
         "an argument with an aggregate call"
+    } else if calls_window {
+        "an argument with a window function call"
     } else if volatile {
         "a volatile argument"
     } else {
@@ -1849,7 +1853,7 @@ fn bind_typed_call(
     }
     if let Some(kind) = scope.self_reference {
         let window = match chosen.kind {
-            crate::dialect::CallKind::Window => Some(true),
+            crate::dialect::CallKind::Window { .. } => Some(true),
             crate::dialect::CallKind::Aggregate => Some(false),
             crate::dialect::CallKind::Scalar | crate::dialect::CallKind::SetReturning => None,
         };
@@ -1904,7 +1908,7 @@ fn bind_typed_call(
         }
         // FIXME(pg-typer-hooks): a window call needs a typed node with a bound and typed window,
         // and windows must take a dialect function. Core links window calls by name.
-        crate::dialect::CallKind::Window => Err(crate::dialect::typer::typer_gap_error(
+        crate::dialect::CallKind::Window { .. } => Err(crate::dialect::typer::typer_gap_error(
             "a window function call",
         )),
         crate::dialect::CallKind::SetReturning => {

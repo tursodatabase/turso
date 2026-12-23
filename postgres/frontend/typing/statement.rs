@@ -678,6 +678,7 @@ impl crate::typing::typer::ParseState<'_> {
                 | Typed::BooleanTest { .. }
                 | Typed::RowNullTest { .. }
                 | Typed::Aggregate { .. }
+                | Typed::WindowFunc { .. }
                 | Typed::ArraySubLink { .. }
                 // The binder inlines such a call before this runs.
                 | Typed::InlinableCall { .. } => return Ok(true),

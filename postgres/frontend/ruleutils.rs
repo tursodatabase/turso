@@ -774,6 +774,10 @@ impl<'a> Printer<'a> {
             // FIXME(pg-ruleutils): get_agg_expr. Stored table expressions have no aggregates,
             // and pg_get_viewdef is not supported.
             Typed::Aggregate { .. } => Err(unprintable("an aggregate")),
+            // FIXME(pg-ruleutils): PostgreSQL prints window calls with get_windowfunc_expr. We
+            // never need to: a CHECK or DEFAULT cannot have one, and we do not support
+            // pg_get_viewdef.
+            Typed::WindowFunc { .. } => Err(unprintable("a window function call")),
             Typed::SubscriptingRef {
                 container,
                 upper,
@@ -892,6 +896,7 @@ impl<'a> Printer<'a> {
             | Typed::SqlValueFunction { .. }
             | Typed::NullIf { .. }
             | Typed::Aggregate { .. }
+            | Typed::WindowFunc { .. }
             | Typed::Func { .. }
             | Typed::Case { .. } => Ok(true),
             // A cast is simple when its argument is.
@@ -1557,6 +1562,7 @@ fn separates_its_parts(parent: &Expr) -> bool {
         | Typed::MinMax { .. }
         | Typed::NullIf { .. }
         | Typed::Aggregate { .. }
+        | Typed::WindowFunc { .. }
         | Typed::Case { .. } => true,
         _ => false,
     }

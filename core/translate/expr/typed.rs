@@ -701,6 +701,9 @@ pub(super) fn translate_typed_node(
                 extra_amount: 0,
             });
         }
+        ast::Typed::WindowFunc { .. } => unreachable!(
+            "the layer of the window of a window call keeps its value in a register, where the caller finds it"
+        ),
     }
     Ok(target_register)
 }

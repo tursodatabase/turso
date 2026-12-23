@@ -4102,7 +4102,13 @@ mod typing {
             // A call with OVER is a window call, even for an aggregate function.
             let chosen = |function, kind, result| CallResolution {
                 target: CallTarget::Function(function),
-                kind: if over { CallKind::Window } else { kind },
+                kind: if over {
+                    CallKind::Window {
+                        aggregate: kind == CallKind::Aggregate,
+                    }
+                } else {
+                    kind
+                },
                 result: plain(result),
                 input_collation: CollationId::NONE,
             };
@@ -4132,7 +4138,9 @@ mod typing {
                 }
                 // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
-                ("rank", []) => return Ok(chosen(RANK, CallKind::Window, INT)),
+                ("rank", []) => {
+                    return Ok(chosen(RANK, CallKind::Window { aggregate: false }, INT))
+                }
                 // Core keeps the call node and builds the scan of the function.
                 ("series", [INT | UNKNOWN]) => {
                     settle_argument(self, call, INT);
