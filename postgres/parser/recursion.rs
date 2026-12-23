@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::pg_query;
 use pg_query::protobuf::{CommonTableExpr, JoinType, SetOperation};
 use serde_json::Value;
 

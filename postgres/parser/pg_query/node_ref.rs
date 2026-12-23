@@ -1,4 +1,4 @@
-use crate::*;
+use super::*;
 
 #[derive(Debug, Copy, Clone)]
 pub enum NodeRef<'a> {
@@ -278,9 +278,9 @@ pub enum NodeRef<'a> {
 impl<'a> NodeRef<'a> {
     // TODO: `deparseStmt` in pg_query_deparse.c panics on unexpected nodes. instead, return a Rust error
     pub fn deparse(&self, options: DeparseOptions) -> Result<String> {
-        crate::deparse(
+        super::deparse(
             &protobuf::ParseResult {
-                version: crate::bindings::PG_VERSION_NUM as i32,
+                version: super::bindings::PG_VERSION_NUM as i32,
                 stmts: vec![protobuf::RawStmt { stmt: Some(Box::new(Node { node: Some(self.to_enum()) })), stmt_location: 0, stmt_len: 0 }],
             },
             options,

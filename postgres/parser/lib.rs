@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod cmdtag;
 pub mod copy;
@@ -6,6 +6,19 @@ mod create_function;
 pub mod datetime_unit;
 mod identifier_list;
 mod names;
+// A copy of the crate pg_query: see pg_query/VENDORED.md. The copy keeps the
+// upstream code. Thus rustfmt does not format it, and clippy allows the lints
+// that the upstream code breaks. The copy calls the C functions of
+// libpg_query, so it needs unsafe code.
+#[allow(unsafe_code)]
+#[allow(
+    clippy::clone_on_copy,
+    clippy::len_zero,
+    clippy::mem_replace_option_with_some,
+    clippy::redundant_field_names
+)]
+#[rustfmt::skip]
+pub mod pg_query;
 mod policy_condition;
 pub mod prepared;
 mod recursion;
@@ -23,6 +36,8 @@ pub mod type_stmt;
 pub use pg_query_error::PgQueryError;
 
 mod pg_query_error {
+    use crate::pg_query;
+
     /// An error of pg_query, such as SQL that PostgreSQL's grammar refuses.
     /// It is built only from a `pg_query::Error`, so an error of the
     /// translator cannot take this form and lose its SQLSTATE.

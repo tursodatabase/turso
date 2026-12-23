@@ -2,11 +2,11 @@ use std::ffi::{CStr, CString};
 
 use prost::Message;
 
-use crate::bindings::*;
-use crate::error::*;
-use crate::options::ParserOptions;
-use crate::protobuf;
-use crate::summary_result::SummaryResult;
+use super::bindings::*;
+use super::error::*;
+use super::options::ParserOptions;
+use super::protobuf;
+use super::summary_result::SummaryResult;
 
 /// Parses the given SQL statement and provides a summary of it.
 ///
@@ -24,6 +24,7 @@ use crate::summary_result::SummaryResult;
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// use pg_query::{Node, NodeEnum, NodeRef};
 ///
 /// let result = pg_query::summary("SELECT * FROM contacts", 0, -1);

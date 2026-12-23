@@ -4,6 +4,7 @@
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
 use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
+use crate::pg_query;
 use crate::policy_condition::written_condition;
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;

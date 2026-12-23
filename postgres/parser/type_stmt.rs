@@ -2,6 +2,7 @@
 //! the frontend reparses the source text when it writes the catalog rows.
 //! Example: `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 
+use crate::pg_query;
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
 use pg_query::NodeRef;
