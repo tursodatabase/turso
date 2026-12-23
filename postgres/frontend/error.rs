@@ -559,12 +559,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 fn parse_error_sqlstate(msg: &str) -> &'static str {
     if msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED {
         ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
-        || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
-        || (msg.starts_with("error in table ")
-            && msg.contains(" after drop column: no such column"))
-    {
-        ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST
     } else if msg.starts_with("cannot INSERT into generated column ")
         || msg.starts_with("cannot UPDATE generated column ")
         || is_identity_write_error(msg)
@@ -829,16 +823,8 @@ mod tests {
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
             (
-                "cannot change column \"c\" of table \"t\" because policy \"p\" uses it",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
-            (
-                "error in table t after drop column: no such column: a",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
             ),
             (
                 "cannot INSERT into generated column \"b\"",

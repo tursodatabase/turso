@@ -52,7 +52,7 @@ pub use funcs::{
     DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
     TableFuncRows,
 };
-pub use refusal::Refusal;
+pub use refusal::{DropOfColumnReason, Refusal};
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
     DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
