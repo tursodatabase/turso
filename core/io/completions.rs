@@ -233,7 +233,8 @@ impl CompletionGroup {
 /// aborted here; otherwise anything waiting on the group would wait forever.
 /// Aborting only marks `c` finished with [`CompletionError::Aborted`] and runs
 /// its callback; it does not stop an IO that did start.
-pub(crate) fn start_in_group(
+#[turso_macros::keep_visibility("turso-server uses this")]
+pub fn start_in_group(
     group: Option<&mut CompletionGroup>,
     c: Completion,
     start: impl FnOnce(Completion) -> crate::Result<Completion>,
