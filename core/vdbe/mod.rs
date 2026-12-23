@@ -3859,6 +3859,7 @@ impl Program {
                 } else {
                     connection.commit_temp_schema();
                 }
+                connection.finish_transaction_of_sequence_values(rollback);
             }
         }
         Ok(res)

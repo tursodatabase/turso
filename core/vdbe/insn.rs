@@ -1913,6 +1913,9 @@ pub enum Insn {
         namespace: NamespaceId,
         seq_name: String,
         value_reg: usize,
+        /// True when the value comes from a call of nextval(). Then the sequence also becomes
+        /// lastval()'s sequence ([crate::Connection::last_used_sequence_value]).
+        is_nextval: bool,
     },
     /// Publish sequence allocation metadata for sync watermarks after a
     /// successful sequence RMW commit.

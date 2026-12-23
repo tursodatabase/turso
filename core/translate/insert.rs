@@ -1754,6 +1754,7 @@ fn emit_rowid_generation(
             &seq_name,
             &seq,
             insertion.key_register(),
+            false,
         )?;
     } else if let Some(meta) = ctx.autoincrement_meta {
         if meta.trigger_inserts_into_table {

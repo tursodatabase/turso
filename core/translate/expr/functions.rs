@@ -299,6 +299,7 @@ pub(super) fn emit_sequence_function(
             normalized_name,
             seq_arc,
             target_register,
+            true,
         )?;
     } else if postgres_setval {
         program.emit_insn(Insn::Function {
@@ -331,6 +332,7 @@ pub(super) fn emit_sequence_function(
             namespace: namespace.id,
             seq_name: normalized_name.clone(),
             value_reg: start_reg + 1,
+            is_nextval: false,
         });
         if let Some(label) = after_currval {
             program.preassign_label_to_next_insn(label);
@@ -410,6 +412,7 @@ pub(super) fn emit_sequence_function(
             namespace: namespace.id,
             seq_name: normalized_name.clone(),
             value_reg: start_reg + 1,
+            is_nextval: false,
         });
         program.emit_insn(Insn::Close { cursor_id });
         // For AUTOINCREMENT-backing sequences, also mirror the new

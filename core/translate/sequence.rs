@@ -222,6 +222,10 @@ fn emit_seek_state_row(
 /// The seq descriptor's `start/inc/min/max/cycle` are baked into the
 /// bytecode as `Insn::Integer` literals — they are immutable schema and
 /// reading them back from the row would be wasteful.
+///
+/// `is_nextval_call` is true for a call of nextval(), which lastval() then returns. It is false
+/// when core takes the value for itself, such as the oid of a new table in
+/// `CREATE TABLE t (i int)`.
 pub(crate) fn emit_disk_read_nextval(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -229,6 +233,7 @@ pub(crate) fn emit_disk_read_nextval(
     seq_name: &str,
     seq: &Sequence,
     target_register: usize,
+    is_nextval_call: bool,
 ) -> Result<()> {
     let write = BackingTableWrite::begin(program, resolver, namespace, seq_name)?;
     let cursor_id = write.cursor_id;
@@ -324,6 +329,7 @@ pub(crate) fn emit_disk_read_nextval(
         namespace: namespace.id,
         seq_name: seq_name.to_string(),
         value_reg: target_register,
+        is_nextval: is_nextval_call,
     });
 
     Ok(())
@@ -491,6 +497,7 @@ pub(super) fn emit_disk_advance_past(
         namespace: namespace.id,
         seq_name: seq_name.to_string(),
         value_reg,
+        is_nextval: false,
     });
     // `advance_past` is only emitted for AUTOINCREMENT (its call sites are
     // gated on `mv_store_for_db`), and AUTOINCREMENT sequences are never
