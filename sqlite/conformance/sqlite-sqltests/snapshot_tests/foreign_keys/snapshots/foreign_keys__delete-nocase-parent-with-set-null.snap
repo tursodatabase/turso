@@ -60,9 +60,9 @@ addr  opcode             p1  p2  p3  p4                 p5  comment
   10    Next              1   4   0                      1
   11    OpenWrite         1   7   0                      0  root=7; iDb=0
   12    OpenWrite         2   8   0                      0  root=8; iDb=0
-  13    Rewind            0  51   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  13    Rewind            0  49   0                      0  Rewind table ephemeral(ephemeral_scratch)
   14    RowId             0   7   0                      0  r[7]=ephemeral(ephemeral_scratch).rowid
-  15    NotExists         1  50   7                      0
+  15    NotExists         1  48   7                      0
   16    Null              0   8   0                      0  r[8]=NULL
   17    Affinity          8   1   0                      0  r[8..9] = B
   18    Copy              8   9   0                      0  r[9]=r[8]
@@ -94,8 +94,6 @@ addr  opcode             p1  p2  p3  p4                 p5  comment
   44    IdxDelete         2  14   2                      1
   45    IdxInsert         2   6   9                      2  key=r[6]
   46    MakeRecord        8   1  16                      0  r[16]=mkrec(r[8..8])
-  47    NotExists         1  50   7                      0
-  48    Delete            1   0   0  c_nocase            0
-  49    Insert            1  16   7  c_nocase            3  intkey=r[7] data=r[16]
-  50  Next                0  14   0                      1
-  51  Halt                0   0   0  fk action           0
+  47    Insert            1  16   7  c_nocase            0  intkey=r[7] data=r[16]
+  48  Next                0  14   0                      1
+  49  Halt                0   0   0  fk action           0

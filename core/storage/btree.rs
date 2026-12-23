@@ -7327,6 +7327,10 @@ impl CursorTrait for BTreeCursor {
         // saveAllCursors at the head of sqlite3BtreeInsert (btree.c:9348).
         return_if_io!(self.drive_pending_peer_save(key.maybe_rowid()));
         return_if_io!(self.insert_into_page(key));
+        // The write read the old cell, which noted its payload position, and the
+        // new cell can be at another place on the page. SQLite sets
+        // pCur->info.nSize to 0 in sqlite3BtreeInsert for the same reason.
+        self.invalidate_record();
         self.invalidate_count_cache();
         if key.maybe_rowid().is_some() {
             self.set_has_record(true);
@@ -14948,6 +14952,35 @@ mod tests {
         run_until_done(|| cursor.next(), pager.deref()).unwrap();
         let after_next = run_until_done(|| cursor.rowid(), pager.deref()).unwrap();
         assert_eq!((after_prev, after_next), (Some(1), Some(3)));
+    }
+
+    /// An overwrite reads the old cell, so the cursor notes the position of its
+    /// payload. The new cell is at another place on the page, and a read after
+    /// the overwrite must find it there.
+    #[test]
+    fn record_after_overwrite_is_the_new_record() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        // The rows fill more than a third of the page. Otherwise, the overwrite
+        // starts a balance, which seeks to the row again.
+        let old_value = Value::Text(Text::new("x".repeat(50)));
+        for rowid in 1..=40 {
+            insert_record(&mut cursor, &pager, rowid, old_value.clone()).unwrap();
+        }
+        let new_value = Value::Text(Text::new("y".repeat(70)));
+        insert_record(&mut cursor, &pager, 20, new_value.clone()).unwrap();
+
+        let payload = run_until_done(
+            || {
+                Ok(cursor
+                    .record_payload()?
+                    .map(|payload| payload.map(<[u8]>::to_vec)))
+            },
+            pager.deref(),
+        )
+        .unwrap();
+        let expected = ImmutableRecord::from_registers(&[Register::Value(new_value)], 1).unwrap();
+        assert_eq!(payload.as_deref(), Some(expected.get_payload()));
     }
 
     #[test]

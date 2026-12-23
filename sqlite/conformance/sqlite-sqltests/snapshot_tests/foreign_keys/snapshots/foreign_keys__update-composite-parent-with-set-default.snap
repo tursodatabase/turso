@@ -14,7 +14,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode               p1  p2  p3  p4                  p5  comment
-   0  Init                  0  90   0                       0  Start at 90
+   0  Init                  0  88   0                       0  Start at 88
    1  OpenEphemeral         0   1   0                       0  cursor=0 is_table=true
    2  OpenRead              1  10   0  k(3,B,B)             0  index=sqlite_autoindex_p_pair_1, root=10, iDb=0
    3  Integer               1   2   0                       0  r[2]=1
@@ -26,9 +26,9 @@ addr  opcode               p1  p2  p3  p4                  p5  comment
    9    Next                1   5   0                       0
   10    OpenWrite           2   9   0                       0  root=9; iDb=0
   11    OpenWrite           3  10   0                       0  root=10; iDb=0
-  12    Rewind              0  89   0                       0  Rewind table ephemeral(ephemeral_scratch)
+  12    Rewind              0  87   0                       0  Rewind table ephemeral(ephemeral_scratch)
   13      RowId             0   5   0                       0  r[5]=ephemeral(ephemeral_scratch).rowid
-  14      NotExists         2  88   5                       0
+  14      NotExists         2  86   5                       0
   15      Column            2   0   6                       0  r[6]=p_pair.a
   16        Affinity        6   2   0                       0  r[6..8] = D, B
   17        ColumnRange     2   0   8  2                    0  r[8..9]=p_pair.a..b
@@ -90,23 +90,21 @@ addr  opcode               p1  p2  p3  p4                  p5  comment
   73        IdxDelete       3  22   3                       1
   74        IdxInsert       3   4  10                       2  key=r[4]
   75        MakeRecord      6   2  25                       0  r[25]=mkrec(r[6..7])
-  76        NotExists       2  88   5                       0
-  77        Delete          2   0   0  p_pair               0
-  78        Insert          2  25   5  p_pair               3  intkey=r[5] data=r[25]
-  79        Copy            8  26   0                       0  r[26]=r[8]
-  80        Copy            9  27   0                       0  r[27]=r[9]
-  81        Copy            6  28   0                       0  r[28]=r[6]
-  82        Copy            7  29   0                       0  r[29]=r[7]
-  83        Eq             26  28  85  Binary               0  if r[26]==r[28] goto 85
-  84        Goto            0  87   0                       0
-  85        Eq             27  29  88  Binary               0  if r[27]==r[29] goto 88
-  86        Goto            0  87   0                       0
-  87        Program        26  88   4  fk set default       0  subprogram=fk set default
-  88      Next              0  13   0                       1
-  89      Halt              0   0   0                       0
-  90      Transaction       0   2  12                       0  iDb=0 tx_mode=Write
-  91      String8           0   7   0  y                    0  r[7]='y'
-  92      Goto              0   1   0                       0
+  76        Insert          2  25   5  p_pair               0  intkey=r[5] data=r[25]
+  77        Copy            8  26   0                       0  r[26]=r[8]
+  78        Copy            9  27   0                       0  r[27]=r[9]
+  79        Copy            6  28   0                       0  r[28]=r[6]
+  80        Copy            7  29   0                       0  r[29]=r[7]
+  81        Eq             26  28  83  Binary               0  if r[26]==r[28] goto 83
+  82        Goto            0  85   0                       0
+  83        Eq             27  29  86  Binary               0  if r[27]==r[29] goto 86
+  84        Goto            0  85   0                       0
+  85        Program        26  86   4  fk set default       0  subprogram=fk set default
+  86      Next              0  13   0                       1
+  87      Halt              0   0   0                       0
+  88      Transaction       0   2  12                       0  iDb=0 tx_mode=Write
+  89      String8           0   7   0  y                    0  r[7]='y'
+  90      Goto              0   1   0                       0
    0      Init              0   1   0                       0  Start at 1
    1      OpenEphemeral     0   1   0                       0  cursor=0 is_table=true
    2      OpenRead          1  11   0  k(3,B,B)             0  table=c_pair, root=11, iDb=0
@@ -122,9 +120,9 @@ addr  opcode               p1  p2  p3  p4                  p5  comment
   12      Insert            0   8   1  ephemeral_scratch    6  intkey=r[1] data=r[8]
   13    Next                1   4   0                       1
   14    OpenWrite           1  11   0                       0  root=11; iDb=0
-  15    Rewind              0  50   0                       0  Rewind table ephemeral(ephemeral_scratch)
+  15    Rewind              0  48   0                       0  Rewind table ephemeral(ephemeral_scratch)
   16    RowId               0   9   0                       0  r[9]=ephemeral(ephemeral_scratch).rowid
-  17    NotExists           1  49   9                       0
+  17    NotExists           1  47   9                       0
   18    Integer             0  10   0                       0  r[10]=0
   19    String8             0  11   0                       0  r[11]=''
   20    Affinity           10   2   0                       0  r[10..12] = D, B
@@ -153,8 +151,6 @@ addr  opcode               p1  p2  p3  p4                  p5  comment
   43    Close               3   0   0                       0
   44    Goto                0  45   0                       0
   45    MakeRecord         10   2  18                       0  r[18]=mkrec(r[10..11])
-  46    NotExists           1  49   9                       0
-  47    Delete              1   0   0  c_pair               0
-  48    Insert              1  18   9  c_pair               3  intkey=r[9] data=r[18]
-  49  Next                  0  16   0                       1
-  50  Halt                  0   0   0  fk action            0
+  46    Insert              1  18   9  c_pair               0  intkey=r[9] data=r[18]
+  47  Next                  0  16   0                       1
+  48  Halt                  0   0   0  fk action            0
