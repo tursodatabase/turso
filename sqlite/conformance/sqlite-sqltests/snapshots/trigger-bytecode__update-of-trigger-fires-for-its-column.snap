@@ -48,7 +48,5 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
    6  Affinity        3   1   0                       0  r[3..4] = D
    7  MakeRecord      3   1   4                       0  r[4]=mkrec(r[3..3])
    8  Insert          0   4   2  log                  8  intkey=r[2] data=r[4]
-   9  Goto            0  10   0                       0
-  10  Goto            0  11   0                       0
-  11  ResetCount      0   0   0                       0
-  12  Halt            0   0   0  trigger              0
+   9  ResetCount      0   0   0                       0
+  10  Halt            0   0   0  trigger              0

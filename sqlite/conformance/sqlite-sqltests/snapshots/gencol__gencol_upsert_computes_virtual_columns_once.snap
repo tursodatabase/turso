@@ -15,7 +15,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4  p5  comment
-   0  Init            0  61   0       0  Start at 61
+   0  Init            0  60   0       0  Start at 60
    1  OpenEphemeral   0   1   0       0  cursor=0 is_table=true
    2  OpenWrite       1   2   0       0  root=2; iDb=0
    3  Integer         1   2   0       0  r[2]=1
@@ -69,13 +69,12 @@ addr  opcode         p1  p2  p3  p4  p5  comment
   51  NewRowid        0  35   0       0  r[35]=rowid
   52  Insert          0  34  35       4  intkey=r[35] data=r[34]
   53  Goto            0  54   0       0
-  54  Goto            0  55   0       0
-  55  FkCheck         0   0   0       0
-  56  Rewind          0  60   0       0  Rewind  ephemeral(t)
-  57    ColumnRange   0   0  36  2    0  r[36..37]=ephemeral(t).c..d
-  58    ResultRow    36   2   0       0  output=r[36..37]
-  59  Next            0  57   0       0
-  60  Halt            0   0   0       0
-  61  Transaction     0   2   1       0  iDb=0 tx_mode=Write
-  62  Integer         2  11   0       0  r[11]=2
-  63  Goto            0   1   0       0
+  54  FkCheck         0   0   0       0
+  55  Rewind          0  59   0       0  Rewind  ephemeral(t)
+  56    ColumnRange   0   0  36  2    0  r[36..37]=ephemeral(t).c..d
+  57    ResultRow    36   2   0       0  output=r[36..37]
+  58  Next            0  56   0       0
+  59  Halt            0   0   0       0
+  60  Transaction     0   2   1       0  iDb=0 tx_mode=Write
+  61  Integer         2  11   0       0  r[11]=2
+  62  Goto            0   1   0       0

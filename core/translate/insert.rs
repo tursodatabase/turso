@@ -128,8 +128,6 @@ pub(super) struct InsertLoopLabels {
     loop_start: BranchOffset,
     /// Label to jump to when a row is done processing (either inserted or upserted)
     pub(super) row_done: BranchOffset,
-    /// Jump here at the complete end of the statement
-    stmt_epilogue: BranchOffset,
     /// Jump here when the insert value SELECT source has been fully exhausted
     select_exhausted: Option<BranchOffset>,
 }
@@ -211,7 +209,6 @@ impl<'a> InsertEmitCtx<'a> {
         let loop_labels = InsertLoopLabels {
             loop_start: program.allocate_label(),
             row_done: program.allocate_label(),
-            stmt_epilogue: program.allocate_label(),
             select_exhausted: None,
         };
         let key_labels = InsertKeyLabels {
@@ -1226,10 +1223,10 @@ pub(super) fn compile_insert(
         program.preassign_label_to_next_insn(after_trigger_done);
     }
 
-    program.emit_insn(Insn::Goto {
-        target_pc: ctx.loop_labels.row_done,
-    });
     if !upsert_actions.is_empty() {
+        program.emit_insn(Insn::Goto {
+            target_pc: ctx.loop_labels.row_done,
+        });
         resolve_upserts(
             program,
             resolver,
@@ -1483,9 +1480,6 @@ fn emit_epilogue(
             program.emit_insn(Insn::Close {
                 cursor_id: temp_table_ctx.cursor_id,
             });
-            program.emit_insn(Insn::Goto {
-                target_pc: ctx.loop_labels.stmt_epilogue,
-            });
         } else {
             // For multiple rows which not require a temp table, loop back
             program.preassign_label_to_next_insn(ctx.loop_labels.row_done);
@@ -1494,19 +1488,12 @@ fn emit_epilogue(
             });
             if let Some(sel_eof) = ctx.loop_labels.select_exhausted {
                 program.preassign_label_to_next_insn(sel_eof);
-                program.emit_insn(Insn::Goto {
-                    target_pc: ctx.loop_labels.stmt_epilogue,
-                });
             }
         }
     } else {
         program.preassign_label_to_next_insn(ctx.loop_labels.row_done);
         // single-row falls through to epilogue
-        program.emit_insn(Insn::Goto {
-            target_pc: ctx.loop_labels.stmt_epilogue,
-        });
     }
-    program.preassign_label_to_next_insn(ctx.loop_labels.stmt_epilogue);
     if let Some(meta) = ctx.autoincrement_meta {
         emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
         program.emit_insn(Insn::Close {
