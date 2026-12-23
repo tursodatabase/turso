@@ -49,7 +49,7 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
   32  Copy            4  10   0                                  0  r[10]=r[4]
   33  Copy            2  11   0                                  0  r[11]=r[2]
   34  MakeRecord     10   2  12                                  0  r[12]=mkrec(r[10..11]); for sqlite_autoindex_tree_1
-  35  IdxInsert       0  12  10                                  2  key=r[12]
+  35  IdxInsert       0  12  10                                  6  key=r[12]
   36  Insert          1   6   2  tree                            8  intkey=r[2] data=r[6]
   37  Goto            0  38   0                                  0
   38  Goto            0  39   0                                  0

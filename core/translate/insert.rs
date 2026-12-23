@@ -1163,7 +1163,8 @@ pub(super) fn compile_insert(
         )?;
     }
 
-    emit_commit_phase(program, resolver, &insertion, &ctx)?;
+    let probes_hold = !on_replace && !has_upsert;
+    emit_commit_phase(program, resolver, &insertion, &ctx, probes_hold)?;
 
     // The rest of the INSERT uses an empty map. The AFTER triggers and the
     // UPSERT fill maps of their own, and they take this map as the spare map.
@@ -1644,11 +1645,17 @@ fn emit_partial_index_check(
 // We re-check partial-index predicates against the NEW image, produce packed records,
 // and insert into all applicable indexes, we do not re-probe uniqueness here, as preflight
 // already guaranteed non-conflict.
+//
+// `probes_hold` says that no code between the preflight and this point writes to an index.
+// A REPLACE deletes the conflicting rows from the indexes, and an UPSERT can jump out of the
+// preflight. Without them, each probe of a unique index leaves its cursor at the place of
+// the new entry, and the insert does not seek again, as with OPFLAG_USESEEKRESULT of SQLite.
 fn emit_commit_phase(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     insertion: &Insertion,
     ctx: &InsertEmitCtx,
+    probes_hold: bool,
 ) -> Result<()> {
     for (index, idx_cursor_id) in &ctx.idx_cursors {
         // Re-evaluate partial predicate on the would-be inserted image
@@ -1689,7 +1696,9 @@ fn emit_commit_phase(
             record_reg,
             unpacked_start: Some(idx_start_reg),
             unpacked_count: Some((num_cols + 1) as u32),
-            flags: IdxInsertFlags::new().nchange(true),
+            flags: IdxInsertFlags::new()
+                .nchange(true)
+                .use_seek(probes_hold && index.unique && commit_skip_label.is_none()),
         });
 
         if let Some(lbl) = commit_skip_label {
