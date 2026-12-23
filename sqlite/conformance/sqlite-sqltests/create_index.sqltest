@@ -356,3 +356,28 @@ expect {
     2,6,10,14
     ok
 }
+
+# SQLite gives the same number of pages. CREATE INDEX appends the sorted entries, and each page
+# must stay full when the next page starts.
+@skip-if mvcc "page_count not implemented for mvcc"
+test create-index-fills-its-pages {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, c TEXT);
+    INSERT INTO t
+    SELECT value, (value * 7919) % 10007, 'name ' || ((value * 31) % 5000) || ' of the row'
+    FROM generate_series(1, 5000);
+    PRAGMA page_count;
+    CREATE INDEX t_a ON t(a);
+    PRAGMA page_count;
+    CREATE INDEX t_c ON t(c, a);
+    PRAGMA page_count;
+    CREATE UNIQUE INDEX t_id ON t(id);
+    PRAGMA page_count;
+    PRAGMA integrity_check;
+}
+expect {
+    40
+    54
+    93
+    107
+    ok
+}
