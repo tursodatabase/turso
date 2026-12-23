@@ -2597,13 +2597,14 @@ impl Connection {
     }
 
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`
-    /// while an MVCC commit of this connection is in progress.
+    /// while a commit of this connection is in progress.
     pub fn close(&self) -> Result<()> {
         if self.is_closed() {
             return Ok(());
         }
-        // Rolling back a transaction whose commit has built its log record
-        // would remove its rows in memory while recovery still replays them.
+        // Rolling back a transaction whose commit has written its log record
+        // or its WAL frames would remove its rows in memory while recovery
+        // still replays them.
         if self.n_active_commits.load(Ordering::SeqCst) > 0 {
             return Err(LimboError::StatementsInProgress(
                 "cannot close a connection while a commit is in progress",
