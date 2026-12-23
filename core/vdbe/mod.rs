@@ -2345,14 +2345,6 @@ impl ProgramState {
         result
     }
 
-    /// Gets or creates a bloom filter for the given cursor ID.
-    fn get_or_create_bloom_filter(&mut self, cursor_id: usize) -> &mut BloomFilter {
-        self.bloom_filters
-            .get_or_insert_with(Box::default)
-            .entry(cursor_id)
-            .or_default()
-    }
-
     /// Gets an existing bloom filter for the given cursor ID.
     fn get_bloom_filter(&self, cursor_id: usize) -> Option<&BloomFilter> {
         self.bloom_filters.as_deref()?.get(&cursor_id)

@@ -19531,18 +19531,19 @@ pub(super) fn op_filter_add(
         insn
     );
 
+    let filter = state
+        .bloom_filters
+        .get_or_insert_with(Box::default)
+        .entry(*cursor_id)
+        .or_default();
     if *num_keys == 1 {
-        let reg: *const Register = &state.registers[*key_reg];
-        let value = unsafe { &*reg }.get_value();
-        let filter = state.get_or_create_bloom_filter(*cursor_id);
-        filter.insert_value(value);
+        filter.insert_value(state.registers[*key_reg].get_value());
     } else {
-        let values: Vec<Value> = (0..*num_keys)
-            .map(|i| state.registers[*key_reg + i].get_value().clone())
+        let values: Vec<&Value> = state.registers[*key_reg..*key_reg + *num_keys]
+            .iter()
+            .map(Register::get_value)
             .collect();
-        let filter = state.get_or_create_bloom_filter(*cursor_id);
-        let value_refs: Vec<&Value> = values.iter().collect();
-        filter.insert_values(&value_refs);
+        filter.insert_values(&values);
     }
 
     state.pc += 1;
