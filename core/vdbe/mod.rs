@@ -1870,6 +1870,18 @@ impl ProgramState {
         }
     }
 
+    /// Removes this statement from the connection's count of write statements.
+    pub(crate) fn stop_counting_as_writer(&mut self, connection: &Connection) {
+        if self.is_active_write {
+            let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
+            turso_assert!(
+                previous == 1,
+                "ending a writer with {previous} active writer(s)"
+            );
+            self.is_active_write = false;
+        }
+    }
+
     fn record_statement_change(&self) {
         bump_change_count(&self.n_change);
         bump_change_count(&self.n_total_change);
@@ -2201,14 +2213,7 @@ impl ProgramState {
         end_statement: EndStatement,
     ) -> Result<()> {
         let ends_write_statement = self.is_active_write;
-        if self.is_active_write {
-            let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
-            turso_assert!(
-                previous == 1,
-                "ending a writer with {previous} active writer(s)"
-            );
-            self.is_active_write = false;
-        }
+        self.stop_counting_as_writer(connection);
         // A write statement that keeps its changes must have applied them to
         // the materialized views first (see
         // `Program::maintain_views_for_kept_changes`). Everything left in the
