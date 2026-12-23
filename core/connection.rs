@@ -3839,6 +3839,22 @@ impl Connection {
         order
     }
 
+    /// [`Connection::search_order`], and the root namespace of main, which holds the dialect's
+    /// catalog, at the catalog's place: where a statement looks up a type, function, operator
+    /// or catalog table that is written without a schema.
+    pub fn search_order_with_catalog(&self) -> Vec<NamespaceRef> {
+        let usable = self.search_order();
+        let mut order = self.current_qualifiers().search_order_with_catalog(
+            self.search_path.read().as_deref(),
+            self.db.dialect().facts().schema.catalog_namespace_name,
+        );
+        order.retain(|target| {
+            *target == NamespaceRef::root_of(MAIN_DB_ID)
+                || usable.iter().any(|namespace| namespace.target == *target)
+        });
+        order.into_vec()
+    }
+
     pub fn session_role(&self) -> RoleId {
         self.session_role
     }

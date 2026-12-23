@@ -632,7 +632,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    row comparisons with <, <=, > and >= are not supported
+    function record_eq\(record, record\) is not supported
 }
 
 # E-40: COMMENT ON TABLE + obj_description

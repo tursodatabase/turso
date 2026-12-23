@@ -1180,6 +1180,9 @@ fn bind_and_type(
             // A result column alias, already replaced with a copy of the column's typed value:
             // `SELECT m IS NULL AS g FROM t ORDER BY g`.
             other if is_typed_node(other) => return Ok(()),
+            // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
+            // columns, and the typer types the row below.
+            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow { .. }) => {}
             other => {
                 let node: &'static str = (&*other).into();
                 return Err(crate::dialect::typer::typer_gap_error(&format!(
@@ -1381,7 +1384,9 @@ fn wrap_as_inlinable_call(
         ..*scope
     };
     let bound = resolver.catalog.as_caller_of_function_body(|| {
-        bind_and_type(binding, &mut body, &body_scope, resolver, typing)
+        typing.in_sql_body(function, || {
+            bind_and_type(binding, &mut body, &body_scope, resolver, typing)
+        })
     });
     binding.inlined_depth = depth;
     binding.inlined_functions.pop();
@@ -2708,7 +2713,6 @@ fn bind_id(
             crate::dialect::Refusal::MissingColumn {
                 table: None,
                 column: id.as_str(),
-                row_of_table: None,
             },
         ));
     };
@@ -2865,28 +2869,26 @@ fn bind_id(
         *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
         Ok(WalkControl::Continue)
     } else {
-        Err(resolver
-            .catalog
-            .dialect
-            .refusal_error(crate::dialect::Refusal::MissingColumn {
-                table: None,
-                column: id.as_str(),
-                row_of_table: names_a_table(referenced_tables, &normalized_id, excluded)
-                    .then_some(id.as_str()),
-            }))
+        let missing_column = crate::dialect::Refusal::MissingColumn {
+            table: None,
+            column: id.as_str(),
+        };
+        let dialect = &resolver.catalog.dialect;
+        if names_a_table(referenced_tables, &normalized_id, excluded) {
+            dialect.checks().check_whole_row_reference(missing_column)?;
+            if let Some(row) = whole_row(&normalized_id, referenced_tables, excluded, resolver)? {
+                *expr = row;
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
+        Err(dialect.refusal_error(missing_column))
     }
 }
 
 /// Whether `name` names a table of the query or of an enclosing query, except `excluded`.
 fn names_a_table(tables: &TableReferences, name: &str, excluded: &[TableInternalId]) -> bool {
-    tables
-        .joined_tables()
-        .iter()
-        .any(|table| table.identifier == name && !excluded.contains(&table.internal_id))
-        || tables
-            .outer_query_refs()
-            .iter()
-            .any(|table| table.identifier == name)
+    joined_tables_named(tables, name, excluded).next().is_some()
+        || outer_tables_named(tables, name).next().is_some()
 }
 
 /// Binds a name qualified by a table for [bind_node].
@@ -2909,7 +2911,6 @@ fn bind_qualified(
             crate::dialect::Refusal::MissingColumn {
                 table: Some(tbl.as_str()),
                 column: id.as_str(),
-                row_of_table: None,
             },
         ));
     };
@@ -2952,17 +2953,162 @@ fn bind_qualified(
             ))
         }
         QualifiedNameMatch::NoColumn => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::MissingColumn {
-                    table: Some(tbl.as_str()),
-                    column: id.as_str(),
-                    row_of_table: (id.as_str() == "*").then_some(tbl.as_str()),
-                },
-            ))
+            let missing_column = crate::dialect::Refusal::MissingColumn {
+                table: Some(tbl.as_str()),
+                column: id.as_str(),
+            };
+            let dialect = &resolver.catalog.dialect;
+            if id.as_str() != "*" {
+                return Err(dialect.refusal_error(missing_column));
+            }
+            dialect.checks().check_whole_row_reference(missing_column)?;
+            let row = whole_row(
+                &normalized_table_name,
+                referenced_tables,
+                scope.hidden_tables,
+                resolver,
+            )?;
+            let Some(row) = row else {
+                return Err(dialect.refusal_error(missing_column));
+            };
+            *expr = row;
+            return Ok(WalkControl::SkipChildren);
         }
         QualifiedNameMatch::NoTable => unreachable!("handled above"),
     }
     Ok(WalkControl::Continue)
+}
+
+/// The row of the table `name` of the query as one value ([ast::Unresolved::WholeRow]). The
+/// tables of the enclosing queries come after those of the query, and the nearest query comes
+/// first. None when no table has the name.
+fn whole_row(
+    name: &str,
+    tables: &mut TableReferences,
+    excluded: &[TableInternalId],
+    resolver: &Resolver<'_>,
+) -> Result<Option<Expr>> {
+    let (found, second) = {
+        let mut of_query = joined_tables_named(tables, name, excluded);
+        let mut of_enclosing_query = outer_tables_named(tables, name);
+        match of_query.next() {
+            Some(table) => (Some(table), of_query.next()),
+            None => (of_enclosing_query.next(), of_enclosing_query.next()),
+        }
+    };
+    if second.is_some() {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::AmbiguousTable { table: name }));
+    }
+    let Some((table_id, table, namespace)) = found else {
+        return Ok(None);
+    };
+    if table.parenthesized_join_columns().is_some() {
+        // FIXME(pg-composite): the engine reads a join in parentheses as one subquery, which has
+        // no row of `u` in `SELECT u FROM t LEFT JOIN (u JOIN v ON ..) ON ..`. PostgreSQL
+        // returns the row. The row of a subquery, and one row for each table of the join,
+        // replace this refusal.
+        return Err(LimboError::NotSupported(
+            "the row of a join in parentheses, or of a table in it, is not supported".to_string(),
+        ));
+    }
+    // Each field is the column of this table, also when JOIN USING merges the column with one of
+    // another table. Example: `t` of `t FULL JOIN u USING (a)` has `t.a`, not `a`.
+    let mut fields = Vec::new();
+    let mut read_columns = Vec::new();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.hidden() {
+            continue;
+        }
+        check_column_has_type(table_id, index, Some(tables))?;
+        fields.push(Expr::Column {
+            database: None,
+            table: table_id,
+            column: index,
+            is_rowid_alias: column.is_rowid_alias(),
+        });
+        read_columns.push(index);
+    }
+    let stored = stored_table(table, namespace);
+    let has_rowid = table.btree().is_some_and(|table| table.has_rowid);
+    for index in read_columns {
+        tables.mark_column_used(table_id, index);
+    }
+    // The code of the row reads the row id to see a row that an outer join left out. The read
+    // is a child of the node, so that each walk of the expression sees it.
+    let row_id = has_rowid.then(|| {
+        tables.mark_rowid_referenced(table_id);
+        Expr::RowId {
+            database: None,
+            table: table_id,
+        }
+    });
+    Ok(Some(Expr::Unresolved(Box::new(
+        ast::Unresolved::WholeRow {
+            table: table_id,
+            stored,
+            row_id,
+            fields,
+        },
+    ))))
+}
+
+/// The FROM items of the query, except `excluded`, that `name` names. A join in parentheses is
+/// one item, which the name of each of its tables names too.
+fn joined_tables_named<'t>(
+    tables: &'t TableReferences,
+    name: &'t str,
+    excluded: &'t [TableInternalId],
+) -> impl Iterator<Item = (TableInternalId, &'t Table, NamespaceRef)> {
+    tables
+        .joined_tables()
+        .iter()
+        .filter(move |table| {
+            !excluded.contains(&table.internal_id)
+                && has_name_in_query(&table.identifier, &table.table, name)
+        })
+        .map(|table| (table.internal_id, &table.table, table.namespace))
+}
+
+/// The FROM items that `name` names in the nearest enclosing query that has one, as
+/// [joined_tables_named] finds those of the query.
+fn outer_tables_named<'t>(
+    tables: &'t TableReferences,
+    name: &'t str,
+) -> impl Iterator<Item = (TableInternalId, &'t Table, NamespaceRef)> {
+    let named = tables
+        .outer_query_refs()
+        .iter()
+        .filter(move |table| has_name_in_query(&table.identifier, &table.table, name));
+    let nearest = named.clone().map(|table| table.scope_depth).min();
+    named
+        .filter(move |table| Some(table.scope_depth) == nearest)
+        .map(|table| (table.internal_id, &table.table, table.namespace))
+}
+
+/// Whether `name` names the FROM item `table` with the name `identifier`, or a table of a join
+/// in parentheses.
+fn has_name_in_query(identifier: &str, table: &Table, name: &str) -> bool {
+    identifier == name
+        || table.parenthesized_join_columns().is_some_and(|columns| {
+            columns
+                .iter()
+                .any(|column| column.source.matches_table(table.ident_rules(), None, name))
+        })
+}
+
+/// `table` of `namespace` as a table that a database stores, or None.
+fn stored_table(table: &Table, namespace: NamespaceRef) -> Option<ast::StoredTable> {
+    match table {
+        Table::BTree(btree) => Some(ast::StoredTable {
+            database: namespace.database_id,
+            namespace: namespace.id.as_u32(),
+            name: btree.name.as_str().to_string(),
+        }),
+        Table::Virtual(_) | Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => None,
+    }
 }
 
 /// Binds a name with two qualifiers for [bind_node].

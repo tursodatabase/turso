@@ -42,7 +42,7 @@ ONE_TEXT = {
     "expr", "cond", "limit", "query", "prepare", "sublink", "orderby", "groupby", "coltype",
     "catalog", "keymember", "hashfuncs", "fromfunc", "recunion", "ctas", "eqop", "opclass", "funcparam",
 }
-NOT_CASES = {"done", "typer", "typer_only", "typer_only_sublink", "sql_body", "strict_body"}
+NOT_CASES = {"done", "typer", "typer_only", "sql_body", "strict_body"}
 # The methods of T that run a case of another kind.
 SAME_KIND = {"expr_differs": "expr"}
 
@@ -156,6 +156,8 @@ SQL_VALUE = [
     "LocalTime", "LocalTime", "LocalTimestamp", "LocalTimestamp", "CurrentRole",
     "CurrentUser", "User", "SessionUser", "CurrentCatalog", "CurrentSchema",
 ]
+# CompareType of PostgreSQL: the meanings that a row comparison can have.
+ROW_COMPARE = {1: "Less", 2: "LessEqual", 4: "GreaterEqual", 5: "Greater"}
 BOOL_TEST = ["IsTrue", "IsNotTrue", "IsFalse", "IsNotFalse", "IsUnknown", "IsNotUnknown"]
 
 
@@ -171,6 +173,8 @@ class Renderer:
     def __init__(self):
         self.constants = []
         self.compare_types = []
+        # The subquery column whose `=` test `render` is in.
+        self.sublink_column = None
 
     def finish(self, dsn, text):
         for index, type_oid in enumerate(self.compare_types):
@@ -212,18 +216,26 @@ class Renderer:
             return f"(const {node['consttype']} {node['consttypmod']} {node['constcollid']} {value})"
         if tag == "PARAM" and node["paramkind"] == "2":
             # The value of the subquery's column. The port has no Param node: core reads the
-            # column. paramid is the column's number, and a case has one column.
-            assert node["paramid"] == "1", node["@"]
+            # column. paramid is the column's number, which the SUBLINK case sets.
+            assert node["paramid"] == str(self.sublink_column), node["@"]
             return f"(casetest {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
         if tag == "SUBLINK":
             # The port types only `x IN (subquery)`, an ANY sublink of `=`. The NOT of
             # NOT IN and the sublink itself are syntax, which core keeps.
             assert node["subLinkType"] == "2", node["@"]
             test = node["testexpr"]
-            assert test[""] == "OPEXPR", node["@"]
-            return (
-                f"(in_sublink {test['opno']} {test['inputcollid']}{self.render_list(test['args'])})"
-            )
+            # A row's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`.
+            row = test[""] == "BOOLEXPR"
+            tests = test["args"] if row else [test]
+            pairs = []
+            for column, op in enumerate(tests, start=1):
+                assert op[""] == "OPEXPR", node["@"]
+                self.sublink_column = column
+                pairs.append(f"{op['opno']} {op['inputcollid']}{self.render_list(op['args'])}")
+            if row:
+                assert test["boolop"] == "and", node["@"]
+                return "(in_sublink_row" + "".join(f" ({pair})" for pair in pairs) + ")"
+            return f"(in_sublink {pairs[0]})"
         if tag == "PARAM":
             return f"(param {node['paramid']} {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
         if tag == "FUNCEXPR":
@@ -287,6 +299,15 @@ class Renderer:
             )
         if tag == "ROWEXPR":
             return f"(row {node['row_typeid']} {node['row_format']}{self.render_list(node['args'] or [])})"
+        if tag == "ROWCOMPAREEXPR":
+            # Prints the operator and collation of each pair. The typed node holds comparison
+            # functions where PostgreSQL's tree lists btree families, so the test skips those.
+            strategy = ROW_COMPARE[int(node["cmptype"])]
+            return (
+                f"(rowcompare {strategy} (ops {' '.join(node['opnos'][1:])}) "
+                f"(colls {' '.join(node['inputcollids'][1:])}) (left{self.render_list(node['largs'])}) "
+                f"(right{self.render_list(node['rargs'])}))"
+            )
         if tag == "COALESCEEXPR":
             return f"(coalesce {node['coalescetype']} {node['coalescecollid']}{self.render_list(node['args'])})"
         if tag == "MINMAXEXPR":

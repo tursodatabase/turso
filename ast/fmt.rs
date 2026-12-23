@@ -2759,6 +2759,7 @@ impl WriteSql for crate::Unresolved {
                 comma(elements, s, context)?;
                 s.punct("]")
             }
+            Unresolved::WholeRow { table, .. } => s.text(&format!("{table}.*")),
             Unresolved::BitString(text) => {
                 let (prefix, digits) = text.split_at(text.len().min(1));
                 s.text(&format!("{}'{digits}'", prefix.to_uppercase()))
@@ -2863,6 +2864,7 @@ impl WriteSql for crate::Typed {
             Typed::Case { .. } => "case".to_string(),
             Typed::Array { ty, .. } => format!("array_t{}", ty.0),
             Typed::Row { .. } => "row".to_string(),
+            Typed::WholeRow { table, ty, .. } => format!("whole_row_{table}_t{}", ty.0),
             Typed::ArraySubLink { ty, .. } => format!("array_sublink_t{}", ty.0),
             // The call, as a printer shows the node.
             Typed::InlinableCall { call, body: _ } => return call.write_sql(s, context),
@@ -2886,6 +2888,7 @@ impl WriteSql for crate::Typed {
                 "row_is_not_null"
             })
             .to_string(),
+            Typed::RowCompare { strategy, .. } => format!("row_compare_{strategy:?}"),
         };
         s.text(&head)?;
         s.punct("(")?;

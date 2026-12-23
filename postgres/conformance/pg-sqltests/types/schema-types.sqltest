@@ -391,7 +391,6 @@ expect {
     b
 }
 
-@compat-gap "syntax:search-path"
 test a-type-of-public-is-found-first-when-pg-catalog-is-listed-last {
     SET search_path = public, pg_catalog;
     CREATE TYPE public.void AS ENUM ('a');
@@ -402,8 +401,6 @@ expect {
     a
     void
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # PostgreSQL searches pg_catalog at the place where the search path names
 # it. When the path names it first, a built-in type comes before a type of

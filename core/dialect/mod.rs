@@ -448,6 +448,11 @@ pub trait Dialect: Send + Sync + 'static {
         name: &str,
     ) -> Vec<Dependent>;
 
+    /// Whether `name` is a relation of the namespace that
+    /// [SchemaFacts::catalog_namespace_name] names. The engine's tables of the root namespace,
+    /// such as `json_each`, are not, and are found after the search path.
+    fn is_catalog_relation(&self, name: &str) -> bool;
+
     /// Where the dialect stores the objects of a database. SQLite stores them
     /// as rows of `sqlite_schema`, with [`SqliteCatalog`].
     fn catalog(&self) -> &dyn Catalog;

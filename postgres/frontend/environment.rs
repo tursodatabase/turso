@@ -72,6 +72,15 @@ impl PgEnvironment {
 }
 
 impl Environment for PgEnvironment {
+    fn searching(&self, path: &SearchPath) -> Arc<dyn Environment> {
+        Arc::new(Self::new(
+            &self.catalog,
+            path.clone(),
+            self.usage.clone(),
+            self.clock.clone(),
+        ))
+    }
+
     fn input(&self, input_function: Oid, text: &str, ioparam: Oid, typmod: i32) -> Result<Datum> {
         let call = |clock_shift: i64| {
             let session = ShiftedClock {

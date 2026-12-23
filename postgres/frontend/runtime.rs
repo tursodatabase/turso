@@ -10,18 +10,20 @@ use std::sync::{Arc, Mutex};
 use crate::functions::arrayfuncs::{
     accum_array_result_any, array_get_element, array_get_slice, construct_empty_array,
     construct_md_array, deconstruct_array, init_array_result_any, make_array_result_any,
-    ArrayBuildStateAny, ArrayType,
+    ArrayBuildStateAny, ArrayElement, ArrayType,
 };
 use crate::functions::arrayutils::MAXDIM;
 use crate::functions::error::{
     ereport, Report, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_DATATYPE_MISMATCH,
-    ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
-    ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
+    ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::lsyscache::{
-    format_type_be, get_type_input_info, get_type_io_param, TypeLookup, NAMEOID, OIDOID,
+    format_type_be, get_type_input_info, get_type_io_param, lookup_rowtype_tupdesc, TypeLookup,
+    NAMEOID, OIDOID, RECORDOID,
 };
-use crate::functions::session::{CatalogLookup, Session, SessionState};
+use crate::functions::rowtypes::{heap_form_tuple, HeapTupleHeader};
+use crate::functions::session::{Attribute, CatalogLookup, Session, SessionState};
 use crate::functions::{
     datum, Call, Internal, PgFunction, PgRowFunction, PgSetFunction, PortFn, ResultColumn, Site,
 };
@@ -131,7 +133,38 @@ impl SessionState for ConnectionSession<'_> {
 }
 
 #[turso_macros::delegate(to = *self.lookups())]
-impl CatalogLookup for ConnectionSession<'_> {}
+impl CatalogLookup for ConnectionSession<'_> {
+    // The columns of a table are in the schema of the engine, which the catalog of the lookups
+    // does not have.
+    fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>> {
+        self.connection
+            .with_schema(turso_core::MAIN_DB_ID, |schema| {
+                let table = crate::classes::class_catalog(schema)
+                    .and_then(|classes| classes.get_by_oid(i64::from(relid)))
+                    .and_then(|class| {
+                        let name = class.engine_name.as_deref()?;
+                        schema.get_btree_table(class.relnamespace, name)
+                    });
+                let Some(table) = table else {
+                    // FIXME(pg-composite): relation_open opens a view and a composite type too.
+                    // The schema of the engine has the typed columns of a table only. A catalog
+                    // that holds the pg_attribute rows of each relation replaces this refusal.
+                    return Err(ereport(
+                        ERRCODE_INTERNAL_ERROR,
+                        format!("could not open relation with OID {relid}"),
+                    ));
+                };
+                Ok(crate::attributes::table_attributes(&table)?
+                    .into_iter()
+                    .map(|attribute| Attribute {
+                        attname: attribute.name,
+                        atttypid: attribute.ty.ty.id.0,
+                        attisdropped: false,
+                    })
+                    .collect())
+            })
+    }
+}
 
 /// `time` as a `timestamptz`: microseconds since 2000-01-01 00:00:00 UTC.
 pub(crate) fn timestamptz_of(time: turso_core::WallClockInstant) -> i64 {
@@ -806,10 +839,15 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
             upper,
             lower,
         } => subscript_code(typer, container, element, upper, lower),
-        // FIXME(pg-rowtypes): PostgreSQL accepts `SELECT ROW(1, 'a')`. This frontend fails with
-        // 0A000, because `crate::functions` has no row type, so a row has no stored form.
-        NodeOp::Row { .. } => Err(unsupported("a ROW constructor is not supported")),
-        NodeOp::RowNullTest { .. } => Err(unsupported("IS NULL of a row value is not supported")),
+        // FIXME(pg-composite): ExecInitExprRec gives a row of the type `record` a type modifier
+        // of the registry of the backend (BlessTupleDesc), by which a function finds the types of
+        // its fields. A registry of the anonymous row types of a session replaces this refusal.
+        // Example: `SELECT ROW(1, 'a')`.
+        NodeOp::Row { ty } if ty.0 == RECORDOID => {
+            Err(unsupported("a ROW constructor is not supported"))
+        }
+        NodeOp::Row { ty } => Ok(Arc::new(RowConstructor { ty: ty.0 })),
+        NodeOp::RowNullTest { is_null } => Ok(Arc::new(RowNullTest { is_null })),
         NodeOp::SqlValue { function, ty } => {
             use ast::SqlValueFunction::*;
             match function {
@@ -1144,6 +1182,58 @@ impl DialectScalarFunc for SqlDateTime {
                 unreachable!("node_code gives the names of the session SessionName")
             }
         })
+    }
+}
+
+/// The implementation of a row of the composite type `ty`: ExecEvalRow of execExprInterp.c.
+#[derive(Debug)]
+struct RowConstructor {
+    /// The type of the row (RowExpr.row_typeid), which is not `record`.
+    ty: Oid,
+}
+
+impl DialectScalarFunc for RowConstructor {
+    fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        Ok(heap_form_tuple(
+            self.ty,
+            -1,
+            args.iter().map(Register::get_value),
+        ))
+    }
+}
+
+/// The implementation of `IS NULL` and `IS NOT NULL` of a row value: ExecEvalRowNullInt of
+/// execExprInterp.c.
+#[derive(Debug)]
+struct RowNullTest {
+    /// The test is `IS NULL`.
+    is_null: bool,
+}
+
+impl DialectScalarFunc for RowNullTest {
+    fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let value = args[0].get_value();
+        // NULL row variables are treated just as NULL scalar columns.
+        if matches!(value, Value::Null) {
+            return Ok(datum::bool(self.is_null));
+        }
+        let tuple = HeapTupleHeader::from_bytes(datum::get_bytea(value));
+        let session = ConnectionSession::of_call(context)?;
+        let tupdesc = lookup_rowtype_tupdesc(&session, tuple.type_id(), tuple.typmod())?;
+        let fields = tuple.fields();
+        for (att, attribute) in tupdesc.iter().enumerate() {
+            // Ignore dropped columns.
+            if attribute.attisdropped {
+                continue;
+            }
+            // heap_attisnull: an attribute after the last field is NULL.
+            let field_is_null = matches!(fields.get(att), None | Some(ArrayElement::Null));
+            // A null field disproves IS NOT NULL, and a non-null field disproves IS NULL.
+            if field_is_null != self.is_null {
+                return Ok(datum::bool(false));
+            }
+        }
+        Ok(datum::bool(true))
     }
 }
 

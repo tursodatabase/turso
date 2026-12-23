@@ -35,17 +35,32 @@ impl TyperState {
         collation: Option<&ast::Name>,
     ) -> Result<ValueType> {
         let (type_oid, typmod) = self.typename_type_id_and_mod(ty)?;
-        let typcollation = self.get_typcollation(type_oid);
-        let result = match collation {
-            Some(collation) => get_collation_oid(
-                &*self.catalog,
-                &*self.env,
-                &self.path,
-                QualifiedName::unqualified(collation.as_str()),
-            )?,
-            None => typcollation,
+        let declared = ValueType {
+            ty: dialect_type(type_oid, typmod),
+            collation: CollationId(self.get_typcollation(type_oid)),
         };
-        if oid_is_valid(result) && !oid_is_valid(typcollation) {
+        match collation {
+            Some(collation) => self.type_with_collation(declared, collation),
+            None => Ok(declared),
+        }
+    }
+
+    /// The type `ty` with the collation of the clause `COLLATE collation`, for a column or an
+    /// index key. Port of the part that `GetColumnDefCollation` and `ComputeIndexAttrs` share.
+    /// Example: `CREATE INDEX ON t (n COLLATE "C")` fails with 42804 for an int column.
+    pub(crate) fn type_with_collation(
+        &self,
+        ty: ValueType,
+        collation: &ast::Name,
+    ) -> Result<ValueType> {
+        let collation = get_collation_oid(
+            &*self.catalog,
+            &*self.env,
+            &self.path,
+            QualifiedName::unqualified(collation.as_str()),
+        )?;
+        let type_oid = ty.ty.id.0;
+        if !self.type_is_collatable(type_oid) {
             return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
@@ -56,8 +71,8 @@ impl TyperState {
             .into());
         }
         Ok(ValueType {
-            ty: dialect_type(type_oid, typmod),
-            collation: CollationId(result),
+            collation: CollationId(collation),
+            ..ty
         })
     }
 

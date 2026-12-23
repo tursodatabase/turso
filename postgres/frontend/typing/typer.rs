@@ -39,10 +39,12 @@ impl TyperState {
         Self { catalog, env, path }
     }
 
+    /// The typer with another search path, also for a constant such as `'t'::regclass`.
     pub(crate) fn searching(&self, path: SearchPath) -> Self {
         Self {
+            catalog: self.catalog.clone(),
+            env: self.env.searching(&path),
             path,
-            ..self.clone()
         }
     }
 
@@ -51,6 +53,7 @@ impl TyperState {
         StatementTyperState {
             typer: self.clone(),
             params: Params { types: Vec::new() },
+            callers: Vec::new(),
         }
     }
 }
@@ -81,9 +84,32 @@ pub(super) struct Params {
 pub(crate) struct StatementTyperState {
     pub(super) typer: TyperState,
     pub(super) params: Params,
+    /// The typers that the bodies of SQL functions being bound replaced, innermost last.
+    callers: Vec<TyperState>,
 }
 
 impl StatementTyperState {
+    /// [turso_core::dialect::StatementTyper::enter_sql_body]. PostgreSQL stores the body of a
+    /// built-in function as a query tree that initdb made with pg_catalog on the search path,
+    /// and its body text names each object outside pg_catalog with its schema. The body of a
+    /// user's function is looked up with the caller's search path.
+    pub(crate) fn enter_sql_body(&mut self, function: Oid) {
+        let typer = if function < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
+            self.typer.searching(SearchPath::new(&[]))
+        } else {
+            self.typer.clone()
+        };
+        self.callers.push(std::mem::replace(&mut self.typer, typer));
+    }
+
+    /// [turso_core::dialect::StatementTyper::leave_sql_body].
+    pub(crate) fn leave_sql_body(&mut self) {
+        self.typer = self
+            .callers
+            .pop()
+            .expect("each SQL body that is left was entered");
+    }
+
     /// Returns the [ParseState] that types one expression, which reads its columns from `cx`.
     pub(super) fn parse_state<'p>(&'p mut self, cx: &'p dyn ColumnTypes) -> ParseState<'p> {
         ParseState {

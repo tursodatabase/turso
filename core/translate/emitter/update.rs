@@ -1608,9 +1608,88 @@ fn emit_update_insns<'a>(
         columns_modified_by_triggers,
     );
 
-    // Non-REPLACE PK constraint check. Must run BEFORE the index preflight so that
-    // PK ABORT/FAIL/ROLLBACK fires before an index IGNORE can silently skip the row.
-    // SQLite checks PK constraints before index constraints in the UPDATE path.
+    // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads a column
+    // that the UPDATE changes, or the rowid when the UPDATE changes the rowid.
+    let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
+    if let Some(btree_table) = target_table.table.btree() {
+        if !connection.check_constraints_ignored() {
+            for check in &btree_table.check_constraints {
+                let mut reads_changed = false;
+                walk_expr(
+                    check.bound_expr(),
+                    &mut |e: &ast::Expr| -> Result<WalkControl> {
+                        reads_changed |= match e {
+                            ast::Expr::Column {
+                                column,
+                                is_rowid_alias,
+                                table: _table,
+                                database: _database,
+                            } => {
+                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
+                            }
+                            ast::Expr::RowId {
+                                table: _table,
+                                database: _database,
+                            } => updates_rowid,
+                            _ => false,
+                        };
+                        Ok(WalkControl::Continue)
+                    },
+                )?;
+                if reads_changed {
+                    relevant_checks.push(check.clone());
+                }
+            }
+        }
+    }
+    // SQLite checks the types of a STRICT row just before the first CHECK
+    // that runs, and when no CHECK runs, after the rowid conflict check.
+    let type_check_before_checks = !relevant_checks.is_empty();
+
+    // Evaluate STRICT type checks and CHECK constraints before any index mutations.
+    // This ensures that if a constraint fails, indexes remain consistent.
+    if let Some(btree_table) = target_table.table.btree() {
+        if btree_table.is_strict && type_check_before_checks {
+            emit_row_type_check(program, &btree_table, start);
+        }
+
+        // Rows that row-level security does not let the role write fail
+        // before the CHECK constraints, as in PostgreSQL. Most UPDATEs have
+        // no row checks, so the copy of the target table that the checks
+        // read is made only when there are checks.
+        if !row_checks.is_empty() {
+            crate::translate::row_security::emit_row_checks(
+                program,
+                &mut t_ctx.resolver,
+                row_checks,
+                &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
+                effective_rowid_reg,
+                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
+            )?;
+        }
+
+        if !relevant_checks.is_empty() {
+            let check_constraint_tables =
+                TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
+            emit_check_constraints(
+                program,
+                &relevant_checks,
+                &mut t_ctx.resolver,
+                &btree_table,
+                effective_rowid_reg,
+                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
+                connection,
+                or_conflict,
+                skip_row_label,
+                &check_constraint_tables,
+            )?;
+        }
+    }
+
+    // Non-REPLACE PK constraint check. It runs after the CHECK constraints and
+    // before the index preflight, in SQLite's order. So a CHECK error comes before
+    // a rowid conflict, and PK ABORT/FAIL/ROLLBACK fires before an index IGNORE can
+    // silently skip the row.
     if target_table.table.btree().is_some()
         && updates_rowid
         && !matches!(effective_rowid_alias_conflict, ResolveType::Replace)
@@ -1670,81 +1749,9 @@ fn emit_update_insns<'a>(
         }
     }
 
-    // Evaluate STRICT type checks and CHECK constraints before any index mutations.
-    // This ensures that if a constraint fails, indexes remain consistent.
     if let Some(btree_table) = target_table.table.btree() {
-        if btree_table.is_strict {
-            program.emit_insn(Insn::TypeCheck {
-                start_reg: start,
-                count: btree_table.columns().len(),
-                //TODO we should only type-check the generated columns whose dependencies were updated.
-                check_generated: true,
-                table_reference: Arc::clone(&btree_table),
-            });
-        }
-
-        // Rows that row-level security does not let the role write fail
-        // before the CHECK constraints, as in PostgreSQL. Most UPDATEs have
-        // no row checks, so the copy of the target table that the checks
-        // read is made only when there are checks.
-        if !row_checks.is_empty() {
-            crate::translate::row_security::emit_row_checks(
-                program,
-                &mut t_ctx.resolver,
-                row_checks,
-                &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
-                effective_rowid_reg,
-                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
-            )?;
-        }
-
-        if !btree_table.check_constraints.is_empty() {
-            // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
-            // a column that the UPDATE changes, or the rowid when the UPDATE
-            // changes the rowid.
-            let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
-            for check in &btree_table.check_constraints {
-                let mut reads_changed = false;
-                walk_expr(
-                    check.bound_expr(),
-                    &mut |e: &ast::Expr| -> Result<WalkControl> {
-                        reads_changed |= match e {
-                            ast::Expr::Column {
-                                column,
-                                is_rowid_alias,
-                                table: _table,
-                                database: _database,
-                            } => {
-                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
-                            }
-                            ast::Expr::RowId {
-                                table: _table,
-                                database: _database,
-                            } => updates_rowid,
-                            _ => false,
-                        };
-                        Ok(WalkControl::Continue)
-                    },
-                )?;
-                if reads_changed {
-                    relevant_checks.push(check.clone());
-                }
-            }
-
-            let check_constraint_tables =
-                TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
-            emit_check_constraints(
-                program,
-                &relevant_checks,
-                &mut t_ctx.resolver,
-                &btree_table,
-                effective_rowid_reg,
-                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
-                connection,
-                or_conflict,
-                skip_row_label,
-                &check_constraint_tables,
-            )?;
+        if btree_table.is_strict && !type_check_before_checks {
+            emit_row_type_check(program, &btree_table, start);
         }
     }
 
@@ -2024,7 +2031,7 @@ fn emit_update_insns<'a>(
                 .any(|s| !s.has_been_evaluated() && s.is_post_write_returning());
             if has_post_write_returning_subqueries {
                 let cache_state = seed_returning_row_image_in_cache(
-                    table_references,
+                    &target_table,
                     start,
                     effective_rowid_reg,
                     &mut t_ctx.resolver,
@@ -2060,6 +2067,7 @@ fn emit_update_insns<'a>(
                     emit_returning_results(
                         program,
                         table_references,
+                        &target_table,
                         returning_columns,
                         start,
                         effective_rowid_reg,
@@ -2123,6 +2131,19 @@ fn emit_update_insns<'a>(
 
     t_ctx.resolver.register_columns.clear();
     Ok(())
+}
+
+/// Checks the types of the row of a STRICT `table` in the registers that start
+/// at `start`, with its generated columns and with the DEFAULT values that OR
+/// REPLACE put in place of a NULL.
+fn emit_row_type_check(program: &mut ProgramBuilder, table: &Arc<BTreeTable>, start: usize) {
+    program.emit_insn(Insn::TypeCheck {
+        start_reg: start,
+        count: table.columns().len(),
+        //TODO we should only type-check the generated columns whose dependencies were updated.
+        check_generated: true,
+        table_reference: Arc::clone(table),
+    });
 }
 
 /// Emits the index updates and the foreign key checks of one row of an UPDATE,
@@ -2779,7 +2800,7 @@ fn emit_unique_conflict_halt(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     target_table: &JoinedTable,
-    index: &Index,
+    index: &Arc<Index>,
     idx_start_reg: usize,
     num_cols: usize,
     on_conflict: ResolveType,

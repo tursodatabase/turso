@@ -3358,7 +3358,7 @@ fn build_constraint_violation_error(
         violation.kind = info.kind;
         violation.table_name = Some(info.table_name.as_str().to_string());
         violation.constraint_name.clone_from(&info.constraint_name);
-        violation.index_name.clone_from(&info.index_name);
+        violation.index.clone_from(&info.index);
         violation.column_names = info
             .column_names
             .iter()
@@ -5635,6 +5635,33 @@ pub(super) fn op_program(
                                 saved_last_insert_rowid,
                                 saved_last_changes_value,
                             );
+                            if !is_trigger
+                                && state.kept_fk_restrict_comes_first()
+                                && err.is_raised_by_statement()
+                            {
+                                // FIXME(pg-triggers): PostgreSQL queues the
+                                // RESTRICT checks and the actions of the keys
+                                // as trigger events, and runs them in queue
+                                // order at the end of the statement. The
+                                // events of a cascaded update go to the end
+                                // of the queue. So a RESTRICT violation that
+                                // a program at this depth or a smaller depth
+                                // kept, for an earlier row, comes before the
+                                // failure of this action. A RESTRICT violation
+                                // that this action kept comes after it. For
+                                // the keys of the same row, PostgreSQL fires
+                                // the triggers in the order in which the
+                                // constraints were created, so a CASCADE key
+                                // that was created before a RESTRICT key fails
+                                // first. This code checks the RESTRICT key
+                                // first and reports its violation. A queue of
+                                // trigger events for each statement would
+                                // replace this.
+                                let fk_error = state.immediate_foreign_key_error().expect(
+                                    "a kept RESTRICT violation always gives a pending FK error",
+                                );
+                                return Err(fk_error.into());
+                            }
                             return Err(err.into());
                         }
                     }
@@ -17083,11 +17110,7 @@ pub(super) fn op_alter_column(
 
     let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
     // Use the connection's search order, as the statement did when it checked the column.
-    let search_order: Vec<_> = conn
-        .search_order()
-        .into_iter()
-        .map(|qualifier| qualifier.target)
-        .collect();
+    let search_order = conn.search_order_with_catalog();
     let (old_column_name, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
@@ -17920,6 +17943,12 @@ pub(super) fn op_fk_restrict(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(FkRestrict { constraint_info }, insn);
+    // The statement reports only the RESTRICT violation that PostgreSQL
+    // checks first, so do not build the error of one that comes later.
+    if state.kept_fk_restrict_comes_first() {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let error = build_constraint_violation_error(
         program,
         state,
@@ -17929,17 +17958,15 @@ pub(super) fn op_fk_restrict(
     );
     // FIXME(pg-triggers): a RESTRICT key that the dialect checks before
     // actions fires during row execution, while PostgreSQL checks every key
-    // at the end of the statement in its trigger queue. When no counted
-    // violation or pending action is open, fail immediately; otherwise record
-    // this RESTRICT violation so earlier actions and later repairs finish
-    // before statement end picks the earliest surviving violation. PostgreSQL
-    // also lets a later step of the statement remove the referencing row: it
-    // accepts `DELETE FROM t` when t references itself ON DELETE RESTRICT and
-    // the statement deletes the child row too, which fails here. A queue of
-    // trigger events for each statement would replace this.
-    if state.get_fk_immediate_violations_during_stmt() == 0 {
-        return Err(error.into());
-    }
+    // in its trigger queue at the end of the statement. So a unique or NOT
+    // NULL violation of a later row, or of the same row of ON CONFLICT DO
+    // UPDATE, comes first in PostgreSQL. Keep this RESTRICT violation, and
+    // let the end of the statement pick the earliest violation that is still
+    // open. PostgreSQL also lets a later step of the statement remove the
+    // referencing row: it accepts `DELETE FROM t` when t references itself ON
+    // DELETE RESTRICT and the statement deletes the child row too, which
+    // fails here. A queue of trigger events for each statement would replace
+    // this.
     state.record_fk_restrict(error);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

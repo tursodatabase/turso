@@ -71,7 +71,7 @@ mod rangetypes;
 mod regex;
 mod regexp;
 pub(crate) mod regproc;
-mod rowtypes;
+pub(crate) mod rowtypes;
 pub(crate) mod ruleutils;
 mod tid;
 pub(crate) mod timestamp;

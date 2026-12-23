@@ -135,6 +135,7 @@ pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
             | Typed::Case { ty, .. }
             | Typed::Array { ty, .. }
             | Typed::Row { ty, .. }
+            | Typed::WholeRow { ty, .. }
             | Typed::Coalesce { ty, .. }
             | Typed::MinMax { ty, .. }
             | Typed::ArraySubLink { ty, .. } => ty.0,
@@ -143,7 +144,8 @@ pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
             Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::BooleanTest { .. }
-            | Typed::RowNullTest { .. } => BOOLOID,
+            | Typed::RowNullTest { .. }
+            | Typed::RowCompare { .. } => BOOLOID,
         },
         _ => return Err(unrecognized(expr)),
     })
@@ -202,8 +204,10 @@ pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
             | Typed::ScalarArrayOp { .. }
             | Typed::CoerceViaIo { .. }
             | Typed::Row { .. }
+            | Typed::WholeRow { .. }
             | Typed::BooleanTest { .. }
-            | Typed::RowNullTest { .. } => -1,
+            | Typed::RowNullTest { .. }
+            | Typed::RowCompare { .. } => -1,
             Typed::CoerceToDomain { .. } => -1,
         },
         _ => -1,
@@ -275,8 +279,10 @@ pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
             Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::Row { .. }
+            | Typed::WholeRow { .. }
             | Typed::BooleanTest { .. }
-            | Typed::RowNullTest { .. } => INVALID_OID,
+            | Typed::RowNullTest { .. }
+            | Typed::RowCompare { .. } => INVALID_OID,
         },
         _ => return Err(unrecognized(expr)),
     })

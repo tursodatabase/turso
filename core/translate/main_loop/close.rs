@@ -5,7 +5,7 @@ use crate::translate::main_loop::hash::{
 use crate::translate::main_loop::open::{
     emit_right_join_key, emit_row_filter, emit_table_read_start, TableReadCursors,
 };
-use crate::translate::subquery::emit_non_from_clause_subquery;
+use crate::translate::subquery::{emit_non_from_clause_subquery, read_subquery_output};
 use compact_str::CompactString;
 
 /// Represents final step of Loop emission
@@ -911,11 +911,7 @@ fn replace_subquery_output(
             } = expr
             {
                 if *expr_subquery_id == subquery_id {
-                    turso_assert!(
-                        !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
-                        "a SELECT holds no row value split into its columns"
-                    );
-                    *query_type = new_query_type.clone();
+                    read_subquery_output(query_type, new_query_type);
                     found = true;
                 }
             }

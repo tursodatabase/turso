@@ -2791,7 +2791,6 @@ expect {
     "pg_class"|"integer"|"character varying"|"-"|"99999"|["pg_class"]|["integer","text"]
 }
 
-@compat-gap "syntax:whole-row"
 test to-json-of-regclass-regtype-and-bytea-columns-and-their-row {
     CREATE TABLE to_json_reg_columns (id int, c regclass, t regtype, b bytea);
     INSERT INTO to_json_reg_columns VALUES (1, 'to_json_reg_columns', 'int4', '\x00ff');
@@ -2801,10 +2800,7 @@ test to-json-of-regclass-regtype-and-bytea-columns-and-their-row {
 expect {
     "to_json_reg_columns"|"integer"|"\\\\x00ff"|{"id":1,"c":"to_json_reg_columns","t":"integer","b":"\\\\x00ff"}|{"b": "\\\\x00ff", "c": "to_json_reg_columns", "t": "integer", "id": 1}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-json-writes-int2vector-and-oidvector-as-arrays {
     CREATE TABLE to_json_vectors (id int, v int2vector, o oidvector);
     INSERT INTO to_json_vectors VALUES (1, '1 2', '3 4');
@@ -2815,8 +2811,6 @@ test to-json-writes-int2vector-and-oidvector-as-arrays {
 expect {
     [1,2,3]|["1", "2", "3"]|[1,2]|[1,2]|["3","4"]|{"id":1,"v":[1,2],"o":["3","4"]}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test to-jsonb-writes-the-jsonb-output-format {
     CREATE TABLE to_jsonb_documents (j json);
@@ -2882,7 +2876,6 @@ expect {
     {"b": 1,  "a":2}|{"b": 1,  "a":2}
 }
 
-@compat-gap "syntax:whole-row"
 test to-json-of-the-row-of-a-table {
     CREATE TABLE to_json_rows (id int, s text, n int, arr text[], j jsonb, ok boolean, "we""ird" text);
     INSERT INTO to_json_rows VALUES (2, 'Abd', NULL, '{c}', '{"b":2,"a":1}', false, 'x');
@@ -2892,10 +2885,7 @@ test to-json-of-the-row-of-a-table {
 expect {
     {"id":2,"s":"Abd","n":null,"arr":["c"],"j":{"a": 1, "b": 2},"ok":false,"we\\"ird":"x"}|{"id":2,"s":"Abd","n":null,"arr":["c"],"j":{"a": 1, "b": 2},"ok":false,"we\\"ird":"x"}|{"id":2,"s":"Abd","n":null,"arr":["c"],"j":{"a": 1, "b": 2},"ok":false,"we\\"ird":"x"}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-jsonb-of-the-row-of-a-table {
     CREATE TABLE to_jsonb_rows (id int, s text, aa int[]);
     INSERT INTO to_jsonb_rows VALUES (1, 'a', '{1,2}');
@@ -2904,8 +2894,6 @@ test to-jsonb-of-the-row-of-a-table {
 expect {
     {"s": "a", "aa": [1, 2], "id": 1}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:create-view"
 test to-json-of-the-row-of-a-table-in-a-view {
@@ -2922,7 +2910,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-json-of-the-row-of-a-table-with-numeric-and-inet-columns {
     CREATE TABLE to_json_numeric_rows (id int, n numeric(10,2), a inet, c cidr);
     INSERT INTO to_json_numeric_rows VALUES (1, 1.5, '10.0.0.1/24', '10.0.0.0/8');
@@ -2932,10 +2919,7 @@ test to-json-of-the-row-of-a-table-with-numeric-and-inet-columns {
 expect {
     {"id":1,"n":1.50,"a":"10.0.0.1/24","c":"10.0.0.0/8"}|{"id":1,"n":1.50,"a":"10.0.0.1/24","c":"10.0.0.0/8"}|{"a": "10.0.0.1/24", "c": "10.0.0.0/8", "n": 1.50, "id": 1}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-pretty-puts-a-line-feed-after-each-comma {
     CREATE TABLE row_to_json_pretty (id int, s text);
     INSERT INTO row_to_json_pretty VALUES (1, 'a');
@@ -2946,8 +2930,6 @@ test row-to-json-pretty-puts-a-line-feed-after-each-comma {
 expect {
     {"id":1,| "s":"a"}|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test to-json-of-a-name-that-is-a-column-and-a-table-is-the-column {
     SELECT to_json(s) FROM (SELECT 1 AS s) s;
@@ -2970,7 +2952,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-json-of-a-row-that-an-outer-join-leaves-out-is-null {
     CREATE TABLE to_json_outer (id int, v text);
     INSERT INTO to_json_outer VALUES (1, NULL);
@@ -2981,10 +2962,7 @@ test to-json-of-a-row-that-an-outer-join-leaves-out-is-null {
 expect {
     t|t|t|t|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-json-of-a-row-of-nulls-that-an-outer-join-finds {
     CREATE TABLE to_json_nulls (id int, v text);
     INSERT INTO to_json_nulls VALUES (NULL, NULL);
@@ -2993,10 +2971,7 @@ test to-json-of-a-row-of-nulls-that-an-outer-join-finds {
 expect {
     {"id":null,"v":null}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-jsonb-of-the-rows-of-on-conflict-do-update {
     CREATE TABLE to_jsonb_upsert (id int PRIMARY KEY, n int, j jsonb);
     INSERT INTO to_jsonb_upsert VALUES (1, 1, NULL);
@@ -3015,8 +2990,6 @@ expect {
     {"j": {"j": null, "n": 5, "id": 1}, "n": 1, "id": 1}
     {"j": null, "n": 7, "id": 1}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test row-to-json-of-a-number {
     SELECT row_to_json(1);
@@ -3109,7 +3082,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-a-row-takes-at-most-two-arguments {
     CREATE TABLE row_to_json_arguments (id int);
     INSERT INTO row_to_json_arguments VALUES (1);
@@ -3118,10 +3090,7 @@ test row-to-json-of-a-row-takes-at-most-two-arguments {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test to-jsonb-of-a-row-takes-one-argument {
     CREATE TABLE to_jsonb_arguments (id int);
     INSERT INTO to_jsonb_arguments VALUES (1);
@@ -3130,10 +3099,7 @@ test to-jsonb-of-a-row-takes-one-argument {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-a-row-and-a-number-finds-no-function {
     CREATE TABLE row_to_json_number (id int);
     INSERT INTO row_to_json_number VALUES (1);
@@ -3142,10 +3108,7 @@ test row-to-json-of-a-row-and-a-number-finds-no-function {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-two-rows-finds-no-function {
     CREATE TABLE row_to_json_rows (id int);
     INSERT INTO row_to_json_rows VALUES (1);
@@ -3154,10 +3117,7 @@ test row-to-json-of-two-rows-finds-no-function {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-of-a-row-and-a-text-finds-no-function {
     CREATE TABLE row_to_json_text (id int);
     INSERT INTO row_to_json_text VALUES (1);
@@ -3166,10 +3126,7 @@ test row-to-json-of-a-row-and-a-text-finds-no-function {
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:whole-row"
 test row-to-json-pretty-is-a-string-literal-or-a-condition {
     CREATE TABLE row_to_json_pretty (id int, b boolean);
     INSERT INTO row_to_json_pretty VALUES (1, false);
@@ -3180,10 +3137,7 @@ test row-to-json-pretty-is-a-string-literal-or-a-condition {
 expect {
     {"id":1,"b":false}|{"id":1,"b":false}|{"id":1,"b":false}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:row_to_json"
 test row-to-json-of-null-is-null {
     CREATE TABLE row_to_json_null (id int);
     INSERT INTO row_to_json_null VALUES (1);
@@ -3193,10 +3147,6 @@ test row-to-json-of-null-is-null {
 }
 expect {
     t|t|t|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_to_json\(record\) is not supported
 }
 
 test row-to-json-of-null-and-a-number-finds-no-function {
@@ -3255,37 +3205,28 @@ expect {
 }
 
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "syntax:whole-row"
 test row-to-json-to-json-row {
     SELECT row_to_json(t) FROM t WHERE id = 2;
 }
 expect {
     {"id":2,"s":"Abd","n":null,"arr":["c"],"ia":[3],"j":{"a": 2, "n": 2},"ok":false}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "syntax:whole-row"
 test to-json-t-of-table-alias {
     SELECT to_json(x.*) FROM t x WHERE id = 2;
 }
 expect {
     {"id":2,"s":"Abd","n":null,"arr":["c"],"ia":[3],"j":{"a": 2, "n": 2},"ok":false}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup t_b_n_ts_j_jb_arr_u_with_rows
-@compat-gap "syntax:whole-row"
 test row-to-json-of-whole-row {
     SELECT row_to_json(t) FROM t;
 }
 expect {
     {"b":true,"n":1.50,"ts":"2026-10-08T12:00:00+00:00","j":{"x": 1},"jb":{"y": 2},"arr":["a"],"u":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test table-function-argument-cannot-name-a-table-listed-after-it {
     CREATE TABLE json_each_later (j json);

@@ -1,0 +1,270 @@
+# An index key with a COLLATE clause. The key is in the order of that
+# collation, pg_index.indcollation has the collation, and pg_get_indexdef
+# prints the clause when the collation is not the one of the column or the
+# expression. The tests do not sort by the default collation, because each
+# server has its own.
+
+@database :memory:
+
+setup collated_table {
+    CREATE TABLE c(s text, c text COLLATE "C", v varchar COLLATE "C");
+    CREATE INDEX c_s ON c(s COLLATE "C");
+    CREATE INDEX c_c ON c(c);
+    CREATE INDEX c_v ON c(v);
+    CREATE INDEX c_lower ON c((lower(s)) COLLATE "C");
+    INSERT INTO c VALUES ('b', 'b', 'b'), ('B', 'B', 'B'), ('a', 'a', 'a'), (NULL, NULL, NULL), ('é', 'é', 'é');
+    CREATE TABLE d(s text);
+    INSERT INTO d VALUES ('a'), ('b'), ('x');
+}
+
+test column-key-with-collate-c {
+    CREATE TABLE t(s text);
+    CREATE INDEX a ON t(s COLLATE "C");
+    SELECT indkey, indcollation, indclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid = 'a'::regclass;
+}
+expect {
+    1|950|3126|CREATE INDEX a ON public.t USING btree (s COLLATE "C")
+}
+
+test column-key-collations-in-pg-index {
+    CREATE TABLE t(s text, n int, c text COLLATE "C");
+    CREATE INDEX b ON t((s COLLATE "C"));
+    CREATE INDEX d ON t(s COLLATE "POSIX" DESC);
+    CREATE INDEX e ON t(s COLLATE "default");
+    CREATE INDEX f ON t(c COLLATE "C");
+    CREATE INDEX h ON t(c COLLATE "default");
+    CREATE INDEX i ON t(n, s COLLATE ucs_basic);
+    CREATE INDEX k ON t(s COLLATE pg_catalog."C");
+    SELECT indexrelid::regclass, indkey, indcollation, indoption, pg_get_indexdef(indexrelid), pg_get_indexdef(indexrelid, 1, true) FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1;
+}
+expect {
+    b|1|950|0|CREATE INDEX b ON public.t USING btree (s COLLATE "C")|s
+    d|1|951|3|CREATE INDEX d ON public.t USING btree (s COLLATE "POSIX" DESC)|s
+    e|1|100|0|CREATE INDEX e ON public.t USING btree (s)|s
+    f|3|950|0|CREATE INDEX f ON public.t USING btree (c)|c
+    h|3|100|0|CREATE INDEX h ON public.t USING btree (c COLLATE "default")|c
+    i|2 1|0 962|0 0|CREATE INDEX i ON public.t USING btree (n, s COLLATE ucs_basic)|n
+    k|1|950|0|CREATE INDEX k ON public.t USING btree (s COLLATE "C")|s
+}
+
+test expression-key-with-collate {
+    CREATE TABLE t(s text);
+    CREATE INDEX c1 ON t((lower(s)) COLLATE "C");
+    CREATE INDEX c2 ON t((lower(s) COLLATE "C"));
+    CREATE INDEX c3 ON t((lower(s) COLLATE "C") COLLATE "POSIX");
+    SELECT indexrelid::regclass, indkey, indcollation, indclass, pg_get_expr(indexprs, indrelid), pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1;
+}
+expect {
+    c1|0|950|3126|lower(s)|CREATE INDEX c1 ON public.t USING btree (lower(s) COLLATE "C")
+    c2|0|950|3126|lower(s)|CREATE INDEX c2 ON public.t USING btree (lower(s) COLLATE "C")
+    c3|0|951|3126|lower(s)|CREATE INDEX c3 ON public.t USING btree (lower(s) COLLATE "POSIX")
+}
+
+test index-attributes-have-the-key-collation {
+    CREATE TABLE t(s text, c text COLLATE "C");
+    CREATE INDEX a ON t(s COLLATE "C");
+    CREATE INDEX h ON t(c COLLATE "default");
+    CREATE INDEX x ON t((lower(s)) COLLATE "POSIX");
+    SELECT attrelid::regclass, attname, attcollation FROM pg_attribute WHERE attrelid IN ('a'::regclass, 'h'::regclass, 'x'::regclass) ORDER BY 1;
+}
+expect {
+    a|s|950
+    h|c|100
+    x|lower|951
+}
+
+test order-by-key-with-collate-c {
+    CREATE TABLE t(s text);
+    INSERT INTO t VALUES ('b'), ('B'), ('a'), ('A'), ('_x'), ('é');
+    CREATE INDEX a ON t(s COLLATE "C");
+    INSERT INTO t VALUES ('Z'), ('z');
+    SELECT s FROM t ORDER BY s COLLATE "C";
+    SELECT s FROM t WHERE s COLLATE "C" > 'Z' ORDER BY s COLLATE "C" DESC;
+}
+expect {
+    A
+    B
+    Z
+    _x
+    a
+    b
+    z
+    é
+    é
+    z
+    b
+    a
+    _x
+}
+
+test unique-key-with-collate-c-refuses-a-duplicate {
+    CREATE TABLE t(s text);
+    CREATE UNIQUE INDEX u ON t(s COLLATE "C");
+    INSERT INTO t VALUES ('a'), ('A');
+    INSERT INTO t VALUES ('a');
+}
+expect error {
+    duplicate key value violates unique constraint "u"
+}
+
+test unique-key-with-collate-c-refuses-existing-duplicates {
+    CREATE TABLE t(s text);
+    INSERT INTO t VALUES ('a'), ('A'), ('a');
+    CREATE UNIQUE INDEX u ON t(s COLLATE "C");
+}
+expect error {
+    could not create unique index "u"
+}
+
+test collate-on-a-key-whose-type-has-no-collation {
+    CREATE TABLE t(n int);
+    CREATE INDEX a ON t(n COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type integer
+}
+
+# DefineIndex runs with only pg_catalog on the search path, so the type has its schema.
+test collate-on-a-key-of-a-domain {
+    CREATE DOMAIN di AS int;
+    CREATE TABLE t(n di);
+    CREATE INDEX a ON t(n COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type public.di
+}
+
+test collate-on-an-expression-key-of-a-domain {
+    CREATE DOMAIN di AS int;
+    CREATE TABLE t(n int);
+    CREATE INDEX a ON t((n::di) COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type public.di
+}
+
+test collate-that-does-not-exist {
+    CREATE TABLE t(s text);
+    CREATE INDEX a ON t(s COLLATE "nosuch");
+}
+@sqlstate 42704
+expect error {
+    collation "nosuch" for encoding "UTF8" does not exist
+}
+
+# tursopg has no locale data for en_US, so it cannot compare two keys. In
+# MVCC mode CREATE INDEX refuses the key; else the first comparison fails.
+@compat-gap "syntax:collate"
+test key-with-a-collation-of-a-locale {
+    CREATE TABLE t(s text);
+    INSERT INTO t VALUES ('b'), ('a');
+    CREATE INDEX a ON t(s COLLATE "en_US");
+    SELECT indcollation FROM pg_index WHERE indexrelid = 'a'::regclass;
+}
+expect {
+    12361
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does|collation "en_US" is not supported
+}
+
+# A query that writes the COLLATE of the key again uses the index.
+@setup collated_table
+@skip-if postgres "the plan text is the one of the engine"
+test collate-in-a-query-uses-the-index-of-that-collation {
+    CREATE TABLE e(s text);
+    CREATE INDEX e_lower ON e((lower(s)) COLLATE "C");
+    EXPLAIN SELECT s FROM e ORDER BY lower(s) COLLATE "C";
+    EXPLAIN SELECT s FROM e ORDER BY lower(s);
+    EXPLAIN SELECT s FROM c WHERE s COLLATE "C" = 'a';
+    EXPLAIN SELECT s FROM c WHERE s = 'a' COLLATE "C";
+    EXPLAIN SELECT s FROM c WHERE 'B' < s COLLATE "C";
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "C" = 'a';
+    EXPLAIN SELECT v FROM c WHERE v COLLATE "C" = 'a';
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "C" IN ('a', 'B');
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "C" IN (SELECT s COLLATE "C" FROM d);
+    EXPLAIN SELECT s FROM c WHERE lower(s) COLLATE "C" = 'a';
+    EXPLAIN SELECT s FROM c ORDER BY s COLLATE "C";
+    EXPLAIN SELECT c FROM c ORDER BY c COLLATE "C" DESC;
+}
+expect {
+    1|0|0|SCAN e USING INDEX e_lower
+    1|0|0|SCAN e USING INDEX e_lower
+    1|0|0|SEARCH c USING COVERING INDEX c_s (s=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_s (s=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_s (s>?)
+    1|0|0|SEARCH c USING COVERING INDEX c_c (c=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_v (v=?)
+    1|0|0|SEARCH c USING COVERING INDEX c_c (c=?)
+    1|0|0|LIST SUBQUERY 1
+    4|1|0|SCAN d
+    11|0|0|SEARCH c USING COVERING INDEX c_c (c=?)
+    1|0|0|SEARCH c USING INDEX c_lower (lower (s) COLLATE C=?)
+    1|0|0|SCAN c USING COVERING INDEX c_s
+    1|0|0|SCAN c USING COVERING INDEX c_c
+}
+
+# "en_US" has another order, so an index in the order of "C" does not serve it.
+@setup collated_table
+@skip-if postgres "the plan text is the one of the engine"
+test collate-in-a-query-does-not-use-the-index-of-another-collation {
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "en_US" = 'a';
+    EXPLAIN SELECT c FROM c WHERE c COLLATE "en_US" > 'a';
+    EXPLAIN SELECT c FROM c WHERE c > 'a' COLLATE "en_US";
+    EXPLAIN SELECT c FROM c ORDER BY c COLLATE "en_US";
+}
+expect {
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    1|0|0|SCAN c USING COVERING INDEX c_c
+    10|0|0|USE SORTER FOR ORDER BY
+}
+
+@setup collated_table
+test rows-of-queries-that-write-the-collation-again {
+    SELECT 1, s FROM c WHERE s COLLATE "C" = 'a';
+    SELECT 2, s FROM c WHERE 'B' < s COLLATE "C" ORDER BY s COLLATE "C";
+    SELECT 3, c FROM c WHERE c COLLATE "POSIX" = 'a';
+    SELECT 4, v FROM c WHERE v COLLATE "C" >= 'b' ORDER BY v COLLATE "C" DESC;
+    SELECT 5, c FROM c WHERE c COLLATE "C" IN ('a', 'B') ORDER BY c COLLATE "C";
+    SELECT 6, c FROM c WHERE c COLLATE "C" IN (SELECT s COLLATE "C" FROM d) ORDER BY c;
+    SELECT 7, s FROM c WHERE lower(s) COLLATE "C" = 'b' ORDER BY s COLLATE "C";
+    SELECT 8, c.c FROM d LEFT JOIN c ON c.c COLLATE "C" = d.s ORDER BY c.c;
+    SELECT 9, s FROM c ORDER BY lower(s) COLLATE "C", s COLLATE "C" DESC;
+    SELECT 10, c COLLATE "C", count(*) FROM c GROUP BY c COLLATE "C" ORDER BY c COLLATE "C";
+    SELECT 11, min(c COLLATE "C"), max(s COLLATE "C") FROM c;
+}
+expect {
+    1|a
+    2|a
+    2|b
+    2|é
+    3|a
+    4|é
+    4|b
+    5|B
+    5|a
+    6|a
+    6|b
+    7|B
+    7|b
+    8|a
+    8|b
+    8|
+    9|a
+    9|b
+    9|B
+    9|é
+    9|
+    10|B|1
+    10|a|1
+    10|b|1
+    10|é|1
+    10||1
+    11|B|é
+}
