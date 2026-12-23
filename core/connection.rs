@@ -323,6 +323,24 @@ impl Drop for ExplicitCheckpointGuard {
     }
 }
 
+/// One commit in progress on a connection, counted in
+/// [`Connection::n_active_mvcc_commits`] until it is dropped.
+pub(crate) struct ActiveCommit(Arc<Connection>);
+
+impl ActiveCommit {
+    pub(crate) fn new(connection: Arc<Connection>) -> Self {
+        connection.n_active_mvcc_commits.fetch_add(1, Ordering::SeqCst);
+        Self(connection)
+    }
+}
+
+impl Drop for ActiveCommit {
+    fn drop(&mut self) {
+        let previous = self.0.n_active_mvcc_commits.fetch_sub(1, Ordering::SeqCst);
+        turso_assert!(previous > 0, "n_active_mvcc_commits went below 0");
+    }
+}
+
 /// How much storage the main database uses, read by
 /// [`Connection::storage_stats`].
 ///
@@ -779,9 +797,9 @@ pub struct Connection {
     /// How many of `n_active_read_statements` free a b-tree
     /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
     pub(crate) n_active_destroy_statements: AtomicI32,
-    /// How many MVCC commit state machines of this connection exist, from
-    /// `CommitStateMachine::new` until they are dropped. While it is above 0,
-    /// only the statement stepping the commit may step (see `Statement::_step`).
+    /// How many [`ActiveCommit`]s of this connection exist. While it is above
+    /// 0, only the statement stepping the commit may step (see
+    /// `Statement::_step`).
     pub(crate) n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     statement_activity: Arc<Mutex<StatementActivity>>,
