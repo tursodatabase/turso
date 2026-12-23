@@ -637,7 +637,7 @@ struct InteriorPageBinarySearchState {
 
 struct LeafSearchOutcome {
     cell_index: i32,
-    has_record: Option<bool>,
+    has_record: bool,
     result: SeekResult,
 }
 
@@ -2183,175 +2183,61 @@ impl BTreeCursor {
     /// Specialized version of move_to() for table btrees.
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     fn tablebtree_move_to(&mut self, rowid: i64, seek_op: SeekOp) -> IOResultOr<()> {
+        // The left child of a cell has the rowids up to the rowid of the cell. Thus the search goes
+        // to the left child of the first cell that has at least this rowid.
+        let lowest_rowid = match seek_op {
+            SeekOp::GE { .. } | SeekOp::LE { .. } => rowid,
+            SeekOp::GT => rowid.saturating_add(1),
+            SeekOp::LT => rowid.saturating_sub(1),
+        };
         loop {
-            let (old_top_idx, is_leaf, cell_count) = {
-                let page = self.stack.top_ref();
-                let contents = page.get_contents();
-                (
-                    self.stack.current(),
-                    contents.is_leaf(),
-                    contents.cell_count(),
-                )
-            };
-
-            if is_leaf {
+            let contents = self.stack.top_ref().get_contents();
+            if contents.is_leaf() {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen: false };
                 return Ok(IOResult::Done(()));
             }
-
-            if matches!(
-                self.seek_state,
-                CursorSeekState::Start | CursorSeekState::MovingBetweenPages { .. }
-            ) {
-                let eq_seen = match &self.seek_state {
-                    CursorSeekState::MovingBetweenPages { eq_seen } => *eq_seen,
-                    _ => false,
-                };
-                let min_cell_idx = 0;
-                let max_cell_idx = cell_count as isize - 1;
-                let nearest_matching_cell = None;
-
-                self.seek_state = CursorSeekState::InteriorPageBinarySearch {
-                    state: InteriorPageBinarySearchState {
-                        min_cell_idx,
-                        max_cell_idx,
-                        nearest_matching_cell,
-                        eq_seen,
-                    },
-                };
-            }
-
-            let CursorSeekState::InteriorPageBinarySearch { state } = &self.seek_state else {
-                unreachable!("we must be in an interior binary search state");
-            };
-
-            let mut state = *state;
-
-            let control =
-                self.tablebtree_move_inner(rowid, seek_op, old_top_idx, cell_count, &mut state)?;
-            // Persist state if inner function didn't change seek_state to something else (e.g., MovingBetweenPages)
-            if matches!(
-                self.seek_state,
-                CursorSeekState::InteriorPageBinarySearch { .. }
-            ) {
-                self.seek_state = CursorSeekState::InteriorPageBinarySearch { state };
-            }
-            match control {
-                ControlFlow::Continue(_) => {}
-                ControlFlow::Break(result) => {
-                    return Ok(result);
+            let (mut start, mut end) = (0, contents.cell_count());
+            while start < end {
+                // As in SQLite, the lower one of two middle cells.
+                let middle = (start + end - 1) / 2;
+                if contents.cell_table_interior_read_rowid(middle)? < lowest_rowid {
+                    start = middle + 1;
+                } else {
+                    end = middle;
                 }
             }
+            return_if_io!(self.push_child_page(start, false));
         }
     }
 
-    fn tablebtree_move_inner(
-        &mut self,
-        rowid: i64,
-        seek_op: SeekOp,
-        old_top_idx: usize,
-        cell_count: usize,
-        state: &mut InteriorPageBinarySearchState,
-    ) -> Result<ControlFlow<IOResult<()>>> {
-        // The compares need no I/O, so narrow the range on this page in one
-        // go. The caller persists the state once afterwards, before the child
-        // page read below, which is the only step here that can yield.
-        {
-            let contents = self.stack.get_page_contents_at_level(old_top_idx).unwrap();
-            if matches!(seek_op, SeekOp::GE { .. } | SeekOp::LE { .. }) {
-                tablebtree_search_interior::<true>(contents, rowid, seek_op, state)?;
-            } else {
-                tablebtree_search_interior::<false>(contents, rowid, seek_op, state)?;
-            }
-
-            #[inline]
-            fn tablebtree_search_interior<const INCLUSIVE: bool>(
-                contents: &PageContent,
-                rowid: i64,
-                seek_op: SeekOp,
-                state: &mut InteriorPageBinarySearchState,
-            ) -> Result<()> {
-                let mut min = state.min_cell_idx;
-                let mut max = state.max_cell_idx;
-                while min <= max {
-                    let cur_cell_idx = (min + max) >> 1;
-                    let cell_rowid =
-                        contents.cell_table_interior_read_rowid(cur_cell_idx as usize)?;
-                    let is_on_left = if INCLUSIVE {
-                        cell_rowid >= rowid
-                    } else {
-                        match seek_op {
-                            SeekOp::GT => cell_rowid > rowid,
-                            SeekOp::GE { .. } | SeekOp::LE { .. } => cell_rowid >= rowid,
-                            SeekOp::LT => cell_rowid + 1 >= rowid,
-                        }
-                    };
-                    if is_on_left {
-                        state.nearest_matching_cell = Some(cur_cell_idx as usize);
-                        max = cur_cell_idx - 1;
-                    } else {
-                        min = cur_cell_idx + 1;
-                    }
-                }
-                state.min_cell_idx = min;
-                state.max_cell_idx = max;
-                Ok(())
-            }
-        }
-
-        if let Some(nearest_matching_cell) = state.nearest_matching_cell {
-            let left_child_page = self
-                .stack
-                .get_page_contents_at_level(old_top_idx)
-                .unwrap()
-                .cell_interior_read_left_child_page(nearest_matching_cell)?;
-            // On `IO(spill_c)` we keep `seek_state` at
-            // `InteriorPageBinarySearch` (the caller persists `state` to
-            // it after we return), so re-entry retries this same step
-            // with no double-push and no cell-index drift.
-            match self.read_page(left_child_page as i64)? {
-                IOResult::Done((mem_page, c)) => {
-                    self.stack.set_cell_index(nearest_matching_cell as i32);
-                    self.stack.push(mem_page)?;
-                    self.seek_state = CursorSeekState::MovingBetweenPages {
-                        eq_seen: state.eq_seen,
-                    };
-                    if let Some(c) = c {
-                        return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(c))));
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                IOResult::IO(IOCompletions(spill_c)) => {
-                    return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(spill_c))));
-                }
-            }
-        }
-        match self
-            .stack
-            .get_page_contents_at_level(old_top_idx)
-            .unwrap()
-            .rightmost_pointer()?
-        {
-            Some(right_most_pointer) => match self.read_page(right_most_pointer as i64)? {
-                IOResult::Done((mem_page, c)) => {
-                    self.stack.set_cell_index(cell_count as i32 + 1);
-                    self.stack.push(mem_page)?;
-                    self.seek_state = CursorSeekState::MovingBetweenPages {
-                        eq_seen: state.eq_seen,
-                    };
-                    if let Some(c) = c {
-                        return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(c))));
-                    }
-                    Ok(ControlFlow::Continue(()))
-                }
-                IOResult::IO(IOCompletions(spill_c)) => {
-                    Ok(ControlFlow::Break(IOResult::IO(IOCompletions(spill_c))))
-                }
-            },
-            None => {
-                unreachable!("we shall not go back up! The only way is down the slope");
-            }
-        }
+    /// Pushes the left child of the cell `cell_idx` of the interior page at the top of the stack,
+    /// or the rightmost child if the page has no such cell. The parent stays at this cell for both
+    /// seek directions (see `PageStack::node_states`).
+    ///
+    /// If the cache must spill a page before it can read the child, the cursor does not change.
+    /// The next call then searches the parent page again.
+    fn push_child_page(&mut self, cell_idx: usize, eq_seen: bool) -> IOResultOr<()> {
+        let contents = self.stack.top_ref().get_contents();
+        let cell_count = contents.cell_count();
+        let (child_page, parent_cell_idx) = if cell_idx < cell_count {
+            (
+                contents.cell_interior_read_left_child_page(cell_idx)?,
+                cell_idx,
+            )
+        } else {
+            let rightmost_child = contents
+                .rightmost_pointer()?
+                .expect("an interior page has a rightmost child");
+            (rightmost_child, cell_count + 1)
+        };
+        let (child, completion) = return_if_io!(self.read_page(child_page as i64));
+        self.stack.set_cell_index(parent_cell_idx as i32);
+        self.stack.push(child)?;
+        self.seek_state = CursorSeekState::MovingBetweenPages { eq_seen };
+        Ok(match completion {
+            Some(c) => IOResult::IO(IOCompletions(c)),
+            None => IOResult::Done(()),
+        })
     }
 
     /// Specialized version of move_to() for index btrees.
@@ -2681,11 +2567,7 @@ impl BTreeCursor {
                 }
             }
         } else {
-            matches!(
-                self.seek_state,
-                CursorSeekState::MovingBetweenPages { .. }
-                    | CursorSeekState::InteriorPageBinarySearch { .. }
-            )
+            matches!(self.seek_state, CursorSeekState::MovingBetweenPages { .. })
         };
         if search_tree {
             return_if_io!(self.move_to(SeekKey::TableRowId(rowid), seek_op));
@@ -2705,25 +2587,12 @@ impl BTreeCursor {
                 self.set_has_record(false);
                 return Ok(IOResult::Done(SeekResult::NotFound));
             }
-            self.start_table_leaf_search(cell_count, seek_op);
         }
 
-        let CursorSeekState::LeafPageBinarySearch { state } = &self.seek_state else {
-            unreachable!("we must be in a leaf binary search state");
-        };
-
-        let mut search = *state;
-        let outcome = Self::tablebtree_leaf_search(
-            rowid,
-            seek_op,
-            self.stack.top_ref().get_contents(),
-            &mut search,
-        )?;
-        self.seek_state = CursorSeekState::LeafPageBinarySearch { state: search };
+        let outcome =
+            Self::tablebtree_leaf_search(rowid, seek_op, self.stack.top_ref().get_contents())?;
         self.stack.set_cell_index(outcome.cell_index);
-        if let Some(has_record) = outcome.has_record {
-            self.has_record = has_record;
-        }
+        self.has_record = outcome.has_record;
         Ok(IOResult::Done(outcome.result))
     }
 
@@ -2741,7 +2610,7 @@ impl BTreeCursor {
         {
             return Ok(CurrentTableLeafSeek::SearchFromRoot);
         }
-        self.start_seek_on_current_table_leaf(rowid, seek_op)
+        self.start_seek_on_current_table_leaf(rowid)
     }
 
     /// The part of [Self::try_start_seek_on_current_table_leaf] after the
@@ -2751,195 +2620,86 @@ impl BTreeCursor {
     /// before it are inlined: a cursor that is not on a row fails them, and
     /// a call for each such seek costs more than the checks.
     #[inline(never)]
-    fn start_seek_on_current_table_leaf(
-        &mut self,
-        rowid: i64,
-        seek_op: SeekOp,
-    ) -> Result<CurrentTableLeafSeek> {
-        let (seek, cell_count) = {
-            let page = self.stack.top_ref();
-            turso_debug_assert!(page.is_loaded(), "the current table leaf must be loaded");
-            let contents = page.get_contents();
-            if !contents.is_table() || !contents.is_leaf() {
-                return Ok(CurrentTableLeafSeek::SearchFromRoot);
-            }
-            let cell_count = contents.cell_count();
-            if cell_count == 0 {
-                return Ok(CurrentTableLeafSeek::SearchFromRoot);
-            }
-            let last_rowid = contents.cell_table_leaf_read_rowid(cell_count - 1)?;
-            let seek = if rowid > last_rowid {
-                if self.ancestor_pages_have_more_children() {
-                    return Ok(CurrentTableLeafSeek::SearchFromRoot);
-                }
-                turso_debug_assert!(
-                    (0..cell_count).all(|i| contents
-                        .cell_table_leaf_read_rowid(i)
-                        .is_ok_and(|cell_rowid| cell_rowid < rowid)),
-                    "a rowid past the last cell must be past every cell"
-                );
-                CurrentTableLeafSeek::NotFoundAtEnd
-            } else if rowid >= contents.cell_table_leaf_read_rowid(0)? {
+    fn start_seek_on_current_table_leaf(&mut self, rowid: i64) -> Result<CurrentTableLeafSeek> {
+        let page = self.stack.top_ref();
+        turso_debug_assert!(page.is_loaded(), "the current table leaf must be loaded");
+        let contents = page.get_contents();
+        if !contents.is_table() || !contents.is_leaf() {
+            return Ok(CurrentTableLeafSeek::SearchFromRoot);
+        }
+        let cell_count = contents.cell_count();
+        if cell_count == 0 {
+            return Ok(CurrentTableLeafSeek::SearchFromRoot);
+        }
+        let last_rowid = contents.cell_table_leaf_read_rowid(cell_count - 1)?;
+        if rowid <= last_rowid {
+            return Ok(if rowid >= contents.cell_table_leaf_read_rowid(0)? {
                 CurrentTableLeafSeek::SearchCurrentLeaf
             } else {
-                return Ok(CurrentTableLeafSeek::SearchFromRoot);
-            };
-            (seek, cell_count)
-        };
-
-        match seek {
-            CurrentTableLeafSeek::SearchCurrentLeaf => {
-                self.start_table_leaf_search(cell_count, seek_op);
-                Ok(CurrentTableLeafSeek::SearchCurrentLeaf)
-            }
-            CurrentTableLeafSeek::NotFoundAtEnd => {
-                self.stack.set_cell_index(cell_count as i32);
-                self.has_record = false;
-                Ok(CurrentTableLeafSeek::NotFoundAtEnd)
-            }
-            CurrentTableLeafSeek::SearchFromRoot => unreachable!(),
+                CurrentTableLeafSeek::SearchFromRoot
+            });
         }
-    }
-
-    fn start_table_leaf_search(&mut self, cell_count: usize, seek_op: SeekOp) {
-        self.seek_state = CursorSeekState::LeafPageBinarySearch {
-            state: LeafPageBinarySearchState {
-                min_cell_idx: 0,
-                max_cell_idx: cell_count as isize - 1,
-                nearest_matching_cell: None,
-                eq_seen: false,
-                target_cell_when_not_found: match seek_op.iteration_direction() {
-                    IterationDirection::Forwards => cell_count as i32,
-                    IterationDirection::Backwards => -1,
-                },
-            },
-        };
+        if self.ancestor_pages_have_more_children() {
+            return Ok(CurrentTableLeafSeek::SearchFromRoot);
+        }
+        turso_debug_assert!(
+            (0..cell_count).all(|i| contents
+                .cell_table_leaf_read_rowid(i)
+                .is_ok_and(|cell_rowid| cell_rowid < rowid)),
+            "a rowid past the last cell must be past every cell"
+        );
+        self.stack.set_cell_index(cell_count as i32);
+        self.has_record = false;
+        Ok(CurrentTableLeafSeek::NotFoundAtEnd)
     }
 
     fn tablebtree_leaf_search(
         rowid: i64,
         seek_op: SeekOp,
         contents: &PageContent,
-        state: &mut LeafPageBinarySearchState,
     ) -> Result<LeafSearchOutcome> {
-        if matches!(seek_op, SeekOp::GE { eq_only: true }) {
-            return leaf_search::<true>(rowid, seek_op, contents, state);
+        let cell_count = contents.cell_count();
+        // The cells before `start` have lower rowids, and the cells from `end` have higher rowids.
+        let (mut start, mut end) = (0, cell_count);
+        let mut equal = false;
+        while start < end {
+            // As in SQLite, the lower one of two middle cells.
+            let middle = (start + end - 1) / 2;
+            match contents.cell_table_leaf_read_rowid(middle)?.cmp(&rowid) {
+                Ordering::Less => start = middle + 1,
+                Ordering::Greater => end = middle,
+                Ordering::Equal => {
+                    start = middle;
+                    equal = true;
+                    break;
+                }
+            }
+        }
+        let start = start as i32;
+        let cell_index = match seek_op {
+            SeekOp::GE { .. } => start,
+            SeekOp::GT => start + i32::from(equal),
+            SeekOp::LE { .. } => start - i32::from(!equal),
+            SeekOp::LT => start - 1,
+        };
+        let has_record = cell_index >= 0 && cell_index < cell_count as i32;
+        let result = if seek_op.eq_only() {
+            if equal {
+                SeekResult::Found
+            } else {
+                SeekResult::NotFound
+            }
+        } else if has_record {
+            SeekResult::Found
         } else {
-            return leaf_search::<false>(rowid, seek_op, contents, state);
-        }
-
-        #[inline]
-        fn leaf_search<const EXACT_FORWARD: bool>(
-            rowid: i64,
-            seek_op: SeekOp,
-            contents: &PageContent,
-            state: &mut LeafPageBinarySearchState,
-        ) -> Result<LeafSearchOutcome> {
-            let seek_op = if EXACT_FORWARD {
-                SeekOp::GE { eq_only: true }
-            } else {
-                seek_op
-            };
-            let iter_dir = seek_op.iteration_direction();
-            let mut min = state.min_cell_idx;
-            let mut max = state.max_cell_idx;
-            while min <= max {
-                // Both indices are nonnegative. This avoids signed division for the midpoint.
-                let cur_cell_idx = (min + max) >> 1;
-                let cell_rowid = contents.cell_table_leaf_read_rowid(cur_cell_idx as usize)?;
-
-                let cmp = cell_rowid.cmp(&rowid);
-
-                let found = if EXACT_FORWARD {
-                    cell_rowid == rowid
-                } else {
-                    match seek_op {
-                        SeekOp::GT => cmp.is_gt(),
-                        SeekOp::GE { eq_only: true } => cmp.is_eq(),
-                        SeekOp::GE { eq_only: false } => cmp.is_ge(),
-                        SeekOp::LE { eq_only: true } => cmp.is_eq(),
-                        SeekOp::LE { eq_only: false } => cmp.is_le(),
-                        SeekOp::LT => cmp.is_lt(),
-                    }
-                };
-
-                if found && seek_op.eq_only() {
-                    state.min_cell_idx = min;
-                    state.max_cell_idx = max;
-                    return Ok(LeafSearchOutcome {
-                        cell_index: cur_cell_idx as i32,
-                        has_record: Some(true),
-                        result: SeekResult::Found,
-                    });
-                }
-
-                if found {
-                    state.nearest_matching_cell = Some(cur_cell_idx as usize);
-                    match iter_dir {
-                        IterationDirection::Forwards => {
-                            max = cur_cell_idx - 1;
-                        }
-                        IterationDirection::Backwards => {
-                            min = cur_cell_idx + 1;
-                        }
-                    }
-                } else if cmp.is_gt() {
-                    if !EXACT_FORWARD && matches!(seek_op, SeekOp::GE { eq_only: true }) {
-                        state.target_cell_when_not_found =
-                            state.target_cell_when_not_found.min(cur_cell_idx as i32);
-                    }
-                    max = cur_cell_idx - 1;
-                } else if EXACT_FORWARD || cmp.is_lt() {
-                    if matches!(seek_op, SeekOp::LE { eq_only: true }) {
-                        state.target_cell_when_not_found =
-                            state.target_cell_when_not_found.max(cur_cell_idx as i32);
-                    }
-                    min = cur_cell_idx + 1;
-                } else {
-                    match iter_dir {
-                        IterationDirection::Forwards => {
-                            min = cur_cell_idx + 1;
-                        }
-                        IterationDirection::Backwards => {
-                            max = cur_cell_idx - 1;
-                        }
-                    }
-                }
-            }
-
-            state.min_cell_idx = min;
-            state.max_cell_idx = max;
-            if EXACT_FORWARD {
-                state.target_cell_when_not_found = min as i32;
-            }
-            let target_cell_when_not_found = state.target_cell_when_not_found;
-            if !EXACT_FORWARD {
-                if let Some(nearest_matching_cell) = state.nearest_matching_cell {
-                    return Ok(LeafSearchOutcome {
-                        cell_index: nearest_matching_cell as i32,
-                        has_record: Some(true),
-                        result: SeekResult::Found,
-                    });
-                }
-            }
             // A range seek may find its match on the next leaf.
-            Ok(if seek_op.eq_only() {
-                LeafSearchOutcome {
-                    cell_index: target_cell_when_not_found,
-                    has_record: Some(
-                        target_cell_when_not_found >= 0
-                            && target_cell_when_not_found < contents.cell_count() as i32,
-                    ),
-                    result: SeekResult::NotFound,
-                }
-            } else {
-                LeafSearchOutcome {
-                    cell_index: target_cell_when_not_found,
-                    has_record: None,
-                    result: SeekResult::TryAdvance,
-                }
-            })
-        }
+            SeekResult::TryAdvance
+        };
+        Ok(LeafSearchOutcome {
+            cell_index,
+            has_record,
+            result,
+        })
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -12012,10 +11772,6 @@ mod tests {
                 .try_start_seek_on_current_table_leaf(last_rowid, SeekOp::GE { eq_only: true })
                 .unwrap(),
             CurrentTableLeafSeek::SearchCurrentLeaf
-        ));
-        assert!(matches!(
-            cursor.seek_state,
-            CursorSeekState::LeafPageBinarySearch { .. }
         ));
         assert!(matches!(
             cursor
