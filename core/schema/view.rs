@@ -195,12 +195,13 @@ fn view_source_from_select_table(
             let mut source_table = from.select.as_ref().clone();
             match &mut source_table {
                 ast::SelectTable::Table(_, source_alias, _)
-                | ast::SelectTable::TableCall(_, _, source_alias, ..)
+                | ast::SelectTable::TableCall(_, _, source_alias)
                 | ast::SelectTable::Select {
                     alias: source_alias,
                     ..
                 }
                 | ast::SelectTable::Sub(_, source_alias) => source_alias.clone_from(alias),
+                ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             }
             view_source_from_select_table(namespace, &source_table, schema, ctes, tables)
         }
@@ -216,7 +217,8 @@ fn view_source_from_select_table(
                 join_info: None,
             })
         }
-        ast::SelectTable::TableCall(name, _, alias, _) => {
+        ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
+        ast::SelectTable::TableCall(name, _, alias) => {
             let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
             let table_alias = alias
                 .as_ref()

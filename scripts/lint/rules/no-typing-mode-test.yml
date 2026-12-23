@@ -32,7 +32,6 @@ ignores:
   - core/translate/schema/mod.rs
   - core/vtab.rs
   - core/translate/index.rs
-  - core/translate/expand.rs
 rule:
   matches: typing-mode-test
 ---
@@ -159,30 +158,3 @@ rule:
           has:
             field: name
             regex: ^(resolve_sorted_columns_with_catalog)$
----
-# Two places.
-# parse_named_table: a function in FROM. One syntax node
-# (SelectTable::TableCall) has two meanings: a table-valued function of
-# the engine, or a function that the typer chooses. It goes when the
-# PostgreSQL parser writes a node of its own.
-# parenthesized_join_output_columns: the row id column of a parenthesized
-# join. The row id has no type in a statement with a typer.
-# NameFacts::row_id_names does not say the same thing: a dialect that types
-# can have such names (the typing mock has them), and its name binding
-# refuses the name.
-id: no-typing-mode-test-from
-language: rust
-severity: error
-message: "This file may test whether the statement or the dialect has a typer only in parse_named_table and parenthesized_join_output_columns. See scripts/lint/rules/no-typing-mode-test.yml."
-files:
-  - core/translate/expand.rs
-rule:
-  all:
-    - matches: typing-mode-test
-    - not:
-        inside:
-          stopBy: end
-          kind: function_item
-          has:
-            field: name
-            regex: ^(parse_named_table|parenthesized_join_output_columns)$

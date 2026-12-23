@@ -2325,10 +2325,9 @@ fn bind_set_returning_call(
                 .to_string(),
         ));
     }
-    let Expr::FunctionCall { name, args, .. } = &mut *expr else {
+    let Expr::FunctionCall { args, .. } = &mut *expr else {
         unreachable!("the typer keeps the node of a call that returns a set");
     };
-    let name = name.as_str().to_string();
     // The scan takes the arguments out of the expression, so run stage 2 on each one
     // here, as for a call in FROM.
     for argument in args.iter_mut() {
@@ -2338,11 +2337,15 @@ fn bind_set_returning_call(
         simplify(argument, analyzed, resolver)?;
     }
     let mut scan = crate::translate::expand::function_scan_table(
-        std::mem::take(expr),
-        chosen,
-        &name,
-        None,
-        None,
+        ast::RowsFrom {
+            calls: vec![ast::RowsFromCall {
+                call: crate::translate::expand::set_returning_node(std::mem::take(expr), chosen),
+                definitions: Vec::new(),
+            }],
+            alias: None,
+            ordinality: false,
+            aliases: Vec::new(),
+        },
         crate::dialect::ExprClauseKind::Result,
         resolver,
         binder,
@@ -4054,8 +4057,10 @@ fn row_source(table: &Table, namespace: NamespaceRef) -> ast::RowSource {
             name: btree.name.as_str().to_string(),
         }),
         Table::Virtual(table) => match &table.vtab_type {
-            VirtualTableType::Function(scan) if scan.ordinality => ast::RowSource::Query,
-            VirtualTableType::Function(scan) => ast::RowSource::Function(scan.site.result.ty.id),
+            VirtualTableType::Function(scan) => match scan.calls.as_slice() {
+                [call] if !scan.ordinality => ast::RowSource::Function(call.site.result.ty.id),
+                _ => ast::RowSource::Query,
+            },
             VirtualTableType::Pragma(_)
             | VirtualTableType::External(_)
             | VirtualTableType::Internal(_) => ast::RowSource::Virtual(table.name.clone()),
@@ -4714,7 +4719,7 @@ fn bind_subquery(
             let table = if args.is_empty() {
                 ast::SelectTable::Table(*rhs, None, None)
             } else {
-                ast::SelectTable::TableCall(*rhs, args, None, None)
+                ast::SelectTable::TableCall(*rhs, args, None)
             };
             let select = ast::Select {
                 with: None,
@@ -5333,6 +5338,9 @@ pub(in crate::translate) fn lookup_unqualified_column(
 ) -> ColumnLookup {
     let Some(join_columns) = table.parenthesized_join_columns() else {
         return match table.get_column_by_name(column_name) {
+            Some((column_index, _)) if table.is_repeated_function_column(column_index) => {
+                ColumnLookup::Ambiguous
+            }
             Some((column_index, _)) => ColumnLookup::Found(column_index),
             None => ColumnLookup::Missing,
         };
@@ -5588,6 +5596,11 @@ fn match_qualified_name_in_table(
     }
     Ok(
         match resolve_qualified_on_ref(dialect, table, table_id, column_name)? {
+            Some(QualifiedMatch::Column { col_idx, .. })
+                if table.is_repeated_function_column(col_idx) =>
+            {
+                QualifiedTableMatch::Ambiguous
+            }
             Some(column) => QualifiedTableMatch::Found(column),
             None => QualifiedTableMatch::NoColumn,
         },

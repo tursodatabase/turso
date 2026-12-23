@@ -1328,32 +1328,13 @@ impl WriteSql for SelectTable {
                 }
                 Ok(())
             }
-            Self::TableCall(name, exprs, alias, columns) => {
+            Self::TableCall(name, exprs, alias) => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
                 comma(exprs, s, context)?;
                 s.punct(")")?;
-                let columns = columns.as_deref();
-                if columns.is_some_and(|columns| columns.ordinality) {
-                    s.keyword("WITH")?;
-                    s.keyword("ORDINALITY")?;
-                }
                 if let Some(alias) = alias {
                     alias.write_sql(s, context)?;
-                }
-                if let Some(columns) = columns {
-                    if !columns.aliases.is_empty() {
-                        s.punct("(")?;
-                        comma(&columns.aliases, s, context)?;
-                        s.punct(")")?;
-                    } else if !columns.definitions.is_empty() {
-                        if alias.is_none() {
-                            s.keyword("AS")?;
-                        }
-                        s.punct("(")?;
-                        comma(&columns.definitions, s, context)?;
-                        s.punct(")")?;
-                    }
                 }
                 Ok(())
             }
@@ -1383,7 +1364,41 @@ impl WriteSql for SelectTable {
                 }
                 Ok(())
             }
+            Self::RowsFrom(rows_from) => {
+                s.keyword("ROWS")?;
+                s.keyword("FROM")?;
+                s.punct("(")?;
+                comma(&rows_from.calls, s, context)?;
+                s.punct(")")?;
+                if rows_from.ordinality {
+                    s.keyword("WITH")?;
+                    s.keyword("ORDINALITY")?;
+                }
+                if let Some(alias) = &rows_from.alias {
+                    alias.write_sql(s, context)?;
+                }
+                if !rows_from.aliases.is_empty() {
+                    s.punct("(")?;
+                    comma(&rows_from.aliases, s, context)?;
+                    s.punct(")")?;
+                }
+                Ok(())
+            }
         }
+    }
+}
+
+impl_display_for_write_sql!(RowsFromCall);
+impl WriteSql for RowsFromCall {
+    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
+        self.call.write_sql(s, context)?;
+        if !self.definitions.is_empty() {
+            s.keyword("AS")?;
+            s.punct("(")?;
+            comma(&self.definitions, s, context)?;
+            s.punct(")")?;
+        }
+        Ok(())
     }
 }
 
