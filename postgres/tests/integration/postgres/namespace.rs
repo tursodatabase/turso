@@ -717,7 +717,7 @@ fn subscription_separates_namespaces(db: TempDatabase) {
     conn.execute("INSERT INTO public.t VALUES(1)").unwrap();
     conn.execute("INSERT INTO app.t VALUES(2)").unwrap();
     conn.execute("COMMIT").unwrap();
-    let keys = |n| ChangedKeys::Keys([vec![Value::from_i64(n)]].into());
+    let keys = |n| ChangedKeys::Keys([vec![turso_core::Value::from_i64(n)]].into());
     assert_eq!(
         all.try_recv(),
         Some(ChangeBatch::Tables(
