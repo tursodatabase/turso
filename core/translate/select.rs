@@ -2605,7 +2605,7 @@ fn resolve_compound_order_by_expr(
         // The term is only compared with the result columns, so the error
         // that the binder holds for a misused aggregate call is dropped.
         let held_error = std::cell::RefCell::new(None);
-        let term_scope = BindScope {
+        let mut term_scope = BindScope {
             completion: crate::translate::expr::FinishMode::Place(
                 crate::dialect::ExprClauseKind::SortOrGroup,
             ),
@@ -2619,6 +2619,16 @@ fn resolve_compound_order_by_expr(
             held_error: Some(&held_error),
             ..*root
         };
+        if !first_arm_name {
+            // As with NC_UEList in that function, a name that is no column of
+            // this SELECT names the alias of one of its result columns, and
+            // stands for the expression of that column. So `x+1` is `a+1` in
+            // `SELECT a AS x, a+1 FROM t`. The term is only compared with the
+            // result columns, so a subquery in the column is not copied.
+            term_scope.aliases = &plan.result_columns;
+            term_scope.aliases_before_columns = false;
+            term_scope.alias_is_result_column = true;
+        }
         if bind_and_rewrite_expr(
             &mut bound_expr,
             Some(&mut table_references),
