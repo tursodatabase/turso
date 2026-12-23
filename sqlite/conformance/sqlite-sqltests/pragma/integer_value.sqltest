@@ -109,3 +109,32 @@ expect {
     16
     0
 }
+
+# SQLite reads the text of the value, so a quoted number is a number, and a
+# word is 0.
+test pragma-integer-value-quoted {
+    PRAGMA user_version = '0x10';
+    PRAGMA user_version;
+    PRAGMA user_version = '-5';
+    PRAGMA user_version;
+    PRAGMA application_id = '7';
+    PRAGMA application_id;
+    PRAGMA busy_timeout = '250';
+    PRAGMA wal_autocheckpoint = '10';
+}
+expect {
+    16
+    -5
+    7
+    250
+    10
+}
+
+test pragma-integer-value-word-is-zero {
+    PRAGMA user_version = 5;
+    PRAGMA user_version = abc;
+    PRAGMA user_version;
+}
+expect {
+    0
+}

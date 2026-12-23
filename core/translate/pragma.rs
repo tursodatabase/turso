@@ -353,10 +353,7 @@ fn update_pragma(
     let database_id = namespace.database_id;
     match pragma {
         PragmaName::ApplicationId => {
-            let data = parse_signed_number(&value)?;
-            let Some(app_id_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let app_id_value = pragma_int_value(&value);
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
@@ -367,10 +364,7 @@ fn update_pragma(
             Ok(TransactionMode::Write)
         }
         PragmaName::BusyTimeout => {
-            let data = parse_signed_number(&value)?;
-            let Some(busy_timeout_ms) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let busy_timeout_ms = pragma_int_value(&value);
             let busy_timeout_ms = busy_timeout_ms.max(0);
             connection.set_busy_timeout(std::time::Duration::from_millis(busy_timeout_ms as u64));
             // Like SQLite, the setter also returns the new busy timeout.
@@ -386,10 +380,7 @@ fn update_pragma(
             )
         }
         PragmaName::CacheSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(cache_size) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("Invalid value for cache size pragma");
-            };
+            let cache_size = pragma_int_value(&value);
             update_cache_size(i64::from(cache_size), pager, connection)?;
             Ok(TransactionMode::None)
         }
@@ -463,10 +454,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::WalAutocheckpoint => {
-            let data = parse_signed_number(&value)?;
-            let Some(frames) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let frames = pragma_int_value(&value);
             let frames = u32::try_from(frames).unwrap_or(0);
             connection.set_wal_autocheckpoint(frames);
             query_pragma(
@@ -520,10 +508,7 @@ fn update_pragma(
             Ok(TransactionMode::Read)
         }
         PragmaName::UserVersion => {
-            let data = parse_signed_number(&value)?;
-            let Some(version_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let version_value = pragma_int_value(&value);
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
@@ -552,10 +537,7 @@ fn update_pragma(
             unreachable!();
         }
         PragmaName::PageSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(page_size) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("Invalid value for page size pragma");
-            };
+            let page_size = pragma_int_value(&value);
             // A negative size is invalid, so it reads as 0 like an out-of-range one.
             update_page_size(
                 connection,
@@ -1879,13 +1861,9 @@ fn parse_pragma_enabled(expr: &Expr) -> bool {
 }
 
 /// Reads the value of an integer pragma as sqlite3Atoi() of SQLite does: a
-/// value that is not an integer of 32 bits reads as 0. Returns `None` for a
-/// value that is not a number.
-fn pragma_int_value(expr: &Expr, data: &Value) -> Option<i32> {
-    match data {
-        Value::Numeric(_) => Some(pragma_int32(&pragma_value_text(expr)).unwrap_or(0)),
-        _ => None,
-    }
+/// value that is not an integer of 32 bits reads as 0, also a word.
+fn pragma_int_value(expr: &Expr) -> i32 {
+    pragma_int32(&pragma_value_text(expr)).unwrap_or(0)
 }
 
 /// The text of a pragma value as SQLite passes it to a pragma: a plus sign is

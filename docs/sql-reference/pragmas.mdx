@@ -97,6 +97,7 @@ PRAGMA application_id = 12345;
 ### user_version
 
 Returns or sets the user version number. This is a 32-bit integer available for application use.
+As in SQLite, an integer pragma such as this one also accepts a quoted value, and reads a value that is not a 32-bit integer, such as a word, as `0`.
 
 ```sql
 PRAGMA user_version;
