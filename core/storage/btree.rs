@@ -7387,7 +7387,13 @@ impl CursorTrait for BTreeCursor {
                 DeleteState::DeterminePostBalancingSeekKey => {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
-                    if !delete_may_need_balancing(page.get_contents(), cell_idx, usable_space)? {
+                    let may_need_balancing = delete_may_need_balancing(
+                        page.get_contents(),
+                        cell_idx,
+                        usable_space,
+                        !self.stack.has_parent(),
+                    )?;
+                    if !may_need_balancing {
                         self.state = CursorState::Delete(DeleteState::FindCell {
                             post_balancing_seek_key: None,
                         });
@@ -11346,17 +11352,24 @@ pub(super) fn payload_overflow_threshold_min(_page_type: PageType, usable_space:
 
 /// Same rule as `sqlite3BtreeDelete`: an interior delete may always need balancing, and a leaf
 /// delete needs it when the freed cell and its 2-byte cell pointer leave more than 2/3 of the page free.
+/// A leaf that is the root has no siblings, so it can become empty.
 fn delete_may_need_balancing(
     page: &PageContent,
     cell_idx: usize,
     usable_space: usize,
+    is_root: bool,
 ) -> Result<bool> {
-    if !page.is_leaf() || page.cell_count() == 1 || !page.overflow_cells.is_empty() {
+    if !page.is_leaf() || !page.overflow_cells.is_empty() {
         return Ok(true);
     }
+    if page.cell_count() == 1 {
+        return Ok(!is_root);
+    }
     let (_, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
+    // A root page also needs this calculation, because it finds a corrupt list of free blocks
+    // before the delete changes the page.
     let free_space_after_delete = compute_free_space(page, usable_space)? + cell_len + 2;
-    Ok(free_space_after_delete * 3 > usable_space * 2)
+    Ok(!is_root && free_space_after_delete * 3 > usable_space * 2)
 }
 
 /// Drop a cell from a page.
@@ -13126,7 +13139,8 @@ mod tests {
             while page_contents.cell_count() > 1 {
                 let cell_idx = rng.random_range(0..page_contents.cell_count());
                 let predicted =
-                    delete_may_need_balancing(page_contents, cell_idx, usable_space).unwrap();
+                    delete_may_need_balancing(page_contents, cell_idx, usable_space, false)
+                        .unwrap();
                 drop_cell(page_contents, cell_idx, usable_space).unwrap();
                 let free_space = compute_free_space(page_contents, usable_space).unwrap();
                 assert_eq!(predicted, free_space * 3 > usable_space * 2);
@@ -13136,7 +13150,8 @@ mod tests {
                     predicted_no_balancing += 1;
                 }
             }
-            assert!(delete_may_need_balancing(page_contents, 0, usable_space).unwrap());
+            assert!(delete_may_need_balancing(page_contents, 0, usable_space, false).unwrap());
+            assert!(!delete_may_need_balancing(page_contents, 0, usable_space, true).unwrap());
         }
 
         assert!(predicted_no_balancing > 0);
@@ -14943,9 +14958,8 @@ mod tests {
         out
     }
 
-    /// Inserts rows 1..=3 and deletes row 2. The delete underflows the root
-    /// leaf, so the cursor is re-seeked onto row 3 and told that its next
-    /// next() must stay there.
+    /// Inserts rows 1..=3 and deletes row 2. The cursor is then on row 3, and
+    /// its next next() must stay there.
     fn three_rows_with_middle_deleted() -> (Arc<Pager>, i64, BTreeCursor) {
         let (pager, root_page) = empty_btree();
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
@@ -14970,6 +14984,31 @@ mod tests {
         run_until_done(|| cursor.next(), pager.deref()).unwrap();
         let after_next = run_until_done(|| cursor.rowid(), pager.deref()).unwrap();
         assert_eq!((after_prev, after_next), (Some(1), Some(3)));
+    }
+
+    /// A delete from a page with a corrupt list of free blocks fails and does
+    /// not change the page. This page is the root, so the delete never needs a
+    /// balance.
+    #[test]
+    fn delete_from_root_leaf_with_corrupt_freeblock_list_fails() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        for rowid in 1..=3 {
+            insert_record(&mut cursor, &pager, rowid, Value::from_i64(rowid)).unwrap();
+        }
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        let page = cursor.stack.top();
+        // A free block cannot start before the cell content area.
+        page.get_contents().write_first_freeblock(14);
+        let bytes_before = page.get_contents().as_ptr().to_vec();
+
+        let error = run_until_done(|| cursor.delete(), pager.deref()).unwrap_err();
+        assert!(matches!(error, LimboError::Corrupt(_)), "{error}");
+        assert_eq!(page.get_contents().as_ptr().to_vec(), bytes_before);
     }
 
     #[test]
