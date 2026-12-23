@@ -9,7 +9,7 @@ use turso_macros::spec;
 
 use super::{
     pager::{IndexCells, PageRef},
-    sqlite3_ondisk::{IndexInteriorCell, IndexLeafCell, OverflowCell, MINIMUM_CELL_SIZE},
+    sqlite3_ondisk::{IndexInteriorCell, OverflowCell, MINIMUM_CELL_SIZE},
 };
 use crate::alloc::{TursoFromIterator, TursoSliceExt, TursoVecExt};
 #[cfg(any(test, injected_yields))]
@@ -2829,9 +2829,9 @@ impl BTreeCursor {
     }
 
     /// Does an insert in one step if it needs no I/O and no balance: it overwrites the cell with the
-    /// same rowid, or it puts a new cell into a leaf page that has room for it. A cell with overflow
-    /// pages is not possible. If one step is not sufficient, it returns false, and the B-tree has
-    /// no changes.
+    /// same rowid, or it puts a new cell into a leaf page that has room for it. An entry that the
+    /// index holds already needs no write. A cell with overflow pages is not possible. If one step is
+    /// not sufficient, it returns false, and the B-tree has no changes.
     #[spec(
         requires: !matches!(self.state, CursorState::None) || self.index_insert_slot_fits(bkey),
         ensures: |out| !matches!(out, Ok(true)) || self.index_insert_landed(bkey),
@@ -2852,11 +2852,10 @@ impl BTreeCursor {
             BTreeKey::TableRowId((rowid, Some(record))) => {
                 (Some(*rowid), record.get_payload(), limits.max_local_table)
             }
-            BTreeKey::NewIndexKey(record) => (None, record.get_payload(), limits.max_local_index),
-            BTreeKey::IndexKey(record) if is_last => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 (None, record.get_payload(), limits.max_local_index)
             }
-            BTreeKey::IndexKey(_) | BTreeKey::TableRowId((_, None)) => return Ok(false),
+            BTreeKey::TableRowId((_, None)) => return Ok(false),
         };
         if header.header_size != LEAF_PAGE_HEADER_SIZE_BYTES
             || !contents.overflow_cells.is_empty()
@@ -2881,6 +2880,10 @@ impl BTreeCursor {
                     header = contents.btree_free_space_fields();
                 }
             }
+        } else if !is_last && matches!(bkey, BTreeKey::IndexKey(_)) {
+            // The index often holds the same entry already, for example in a UNION.
+            let cells = contents.index_cells(limits)?;
+            return Ok(cells.payload_without_overflow(cell_idx) == Some(payload));
         }
 
         let usable_space = self.usable_space();
@@ -2979,16 +2982,7 @@ impl BTreeCursor {
                                     continue;
                                 }
                             }
-                            BTreeCell::IndexLeafCell(IndexLeafCell {
-                                payload,
-                                first_overflow_page,
-                                ..
-                            })
-                            | BTreeCell::IndexInteriorCell(IndexInteriorCell {
-                                payload,
-                                first_overflow_page,
-                                ..
-                            }) => {
+                            BTreeCell::IndexLeafCell(..) | BTreeCell::IndexInteriorCell(..) => {
                                 return_if_io!(self.record());
                                 let cmp = compare_immutable_iter(
                                     record.iter()?,
@@ -3004,16 +2998,6 @@ impl BTreeCursor {
                                     let CursorState::Write(write_state) = &mut self.state else {
                                         panic!("expected write state");
                                     };
-                                    if first_overflow_page.is_none()
-                                        && overwrite_payload_of_same_size(
-                                            page.get_contents(),
-                                            payload,
-                                            record.get_payload(),
-                                        )
-                                    {
-                                        *write_state = WriteState::Finish;
-                                        continue;
-                                    }
                                     *write_state = WriteState::Overwrite {
                                         page,
                                         cell_idx,
@@ -9516,22 +9500,6 @@ pub(super) fn btree_init_page(
         // this is no op if usable_space == buffer_len
         buf[usable_space..buffer_len].fill(0);
     }
-}
-
-/// Overwrites `old_payload`, a payload in `page`, with `new_payload` if they have the same size, as
-/// btreeOverwriteCell in SQLite. Otherwise, it changes nothing and returns false.
-fn overwrite_payload_of_same_size(
-    page: &PageContent,
-    old_payload: &'static [u8],
-    new_payload: &[u8],
-) -> bool {
-    if old_payload.len() != new_payload.len() {
-        return false;
-    }
-    let buf = page.as_ptr();
-    let start = old_payload.as_ptr() as usize - buf.as_ptr() as usize;
-    buf[start..start + new_payload.len()].copy_from_slice(new_payload);
-    true
 }
 
 fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
