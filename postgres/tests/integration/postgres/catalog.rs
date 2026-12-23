@@ -335,11 +335,18 @@ fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_rea
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE docs (id int)").unwrap();
-    conn.inner()
-        .prepare_engine_schema_statement("DELETE FROM pg_class WHERE relname = 'docs'")
-        .unwrap()
-        .run_ignore_rows()
-        .unwrap();
+    // The rows of the columns go too, so that only the class row is missing.
+    for sql in [
+        "DELETE FROM pg_attribute WHERE attrelid = \
+         (SELECT oid FROM pg_class WHERE relname = 'docs')",
+        "DELETE FROM pg_class WHERE relname = 'docs'",
+    ] {
+        conn.inner()
+            .prepare_engine_schema_statement(sql)
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+    }
     let expected = format!(
         "relation \"docs\" of namespace {} has no row in pg_class",
         public_namespace(&conn)
@@ -501,6 +508,63 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
         conn.execute("SET ROLE alice").unwrap();
         conn.execute("INSERT INTO app.docs VALUES (1)").unwrap();
     }
+}
+
+/// Checks that the last close of a database checkpoints and truncates the
+/// WAL while the caller still keeps the state of its `open_database_async`.
+/// If the kept state held the connection that wrote the catalog, the close
+/// of the last user connection would not be the last close. Without MVCC,
+/// because with MVCC the last close only syncs the WAL.
+#[test]
+fn last_close_checkpoints_the_wal_while_open_state_is_kept() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("kept-state.db");
+    let wal_size = || {
+        std::fs::metadata(dir.path().join("kept-state.db-wal"))
+            .map(|wal| wal.len())
+            .unwrap_or(0)
+    };
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    let file = io
+        .open_file(
+            path.to_str().unwrap(),
+            turso_core::OpenFlags::default(),
+            true,
+        )
+        .unwrap();
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect)).storage(
+        Arc::new(turso_core::storage::database::DatabaseFile::new(file)),
+    );
+    let mut state = turso_pg::OpenDatabaseState::default();
+    let db = loop {
+        match turso_pg::open_database_async(
+            &mut state,
+            io.clone(),
+            path.to_str().unwrap(),
+            &options,
+            turso_core::ConnectOpts::new(turso_core::SessionRole::Superuser),
+        )
+        .unwrap()
+        {
+            turso_core::IOResult::Done(db) => break db,
+            turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+        }
+    };
+    let conn = db
+        .connect(turso_core::ConnectOpts::new(
+            turso_core::SessionRole::Superuser,
+        ))
+        .unwrap();
+    // The open wrote the catalog tables to the WAL.
+    assert!(wal_size() > 0);
+    conn.close().unwrap();
+    assert_eq!(
+        wal_size(),
+        0,
+        "the last close did not checkpoint the WAL while the open state was kept"
+    );
+    // The state stays alive until here, as for a caller that keeps it.
+    drop(state);
 }
 
 /// Before CREATE INDEX got PostgreSQL's default NULL order, tursopg stored index SQL without one
@@ -673,9 +737,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
         .map(|row| row[0].to_string())
         .collect();
     assert!(stored.iter().any(|name| name == "pg_namespace"));
-    assert!(stored
-        .iter()
-        .any(|name| name == "__turso_internal_column_acls"));
+    assert!(stored.iter().any(|name| name == "__turso_internal_authid"));
     for name in stored.iter().filter(|name| !name.starts_with("__turso_ns")) {
         let result = conn.execute(format!("SELECT count(*) FROM pg_catalog.{name}"));
         if name.starts_with("pg_") {

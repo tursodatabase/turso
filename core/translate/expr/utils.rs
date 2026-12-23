@@ -175,6 +175,19 @@ pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
     }
 }
 
+/// Returns the fields of the left side of `lhs IN (subquery)`, or `lhs` alone.
+/// Example: `a` and `b` for `(a, b)`, or for the typed row node of `ROW(a, b)`.
+pub(crate) fn in_operand_columns(lhs: &ast::Expr) -> Result<Vec<&ast::Expr>> {
+    Ok(match unwrap_parens(lhs)? {
+        ast::Expr::Parenthesized(exprs) => exprs.iter().map(|e| e.as_ref()).collect(),
+        ast::Expr::Typed(node) => match node.as_ref() {
+            ast::Typed::Row { args, .. } => args.iter().collect(),
+            _ => vec![lhs],
+        },
+        expr => vec![expr],
+    })
+}
+
 /// The name, as written, of `expr` if it is a column reference: `X` in
 /// `t.X`, `(X)` or `X COLLATE nocase`.
 pub(crate) fn column_reference_name(expr: &ast::Expr) -> Option<&ast::Name> {

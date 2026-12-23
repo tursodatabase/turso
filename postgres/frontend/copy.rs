@@ -119,6 +119,9 @@ impl CopyTarget {
             if conn.qualifier(schema).is_none() {
                 return Err(crate::session::undefined_schema(schema));
             }
+        } else if crate::session::finds_catalog_relation(conn, table_name) {
+            // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only stored tables.
+            return Err(not_supported("COPY of a catalog table"));
         }
         let mut found = None;
         for namespace in relation_lookup_namespaces(conn, schema) {

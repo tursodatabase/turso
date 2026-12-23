@@ -2411,6 +2411,7 @@ fn emit_window_agg_final(
                 register: acc_reg,
                 func: func.func.clone(),
                 collation: None,
+                direct_args_reg: None,
             });
             program.emit_insn(Insn::Copy {
                 src_reg: acc_reg,

@@ -278,7 +278,7 @@ CREATE TABLE assignments (
 );
 ```
 
-In the PostgreSQL frontend, a `UNIQUE` constraint that names a column twice fails with SQLSTATE `42701`, as in PostgreSQL.
+In the PostgreSQL frontend, a `PRIMARY KEY` or `UNIQUE` constraint that names a column twice fails with SQLSTATE `42701`, as in PostgreSQL. A key column that the table does not have fails with SQLSTATE `42703`. As in PostgreSQL, `CREATE TABLE` takes the keys in order and looks for each key in the table before it compares the key with the earlier keys, so `UNIQUE (a, b, a, b)` in a table without a column `b` fails with `42703`. These checks come before the checks of the `CHECK` constraints, the defaults and the foreign keys. A system column of PostgreSQL, such as `ctid`, counts as a column of the table in these checks, so `UNIQUE (ctid, ctid)` fails with `42701`. A key that names a system column once fails with `42703`, where PostgreSQL fails with `0A000`.
 
 ### Sort Order and NULL Placement in Table Constraints
 
@@ -376,6 +376,8 @@ The `ON DELETE` and `ON UPDATE` clauses specify what happens to child rows when 
 When several foreign keys reference a row that a statement deletes, they apply to the row one after the other, in the same order as in SQLite: the keys of the table that was created last come first, and within a table the key that was declared last comes first. `ON DELETE RESTRICT` is one step in this order. It fails the statement only if a child row still references the deleted row when its turn comes, so an `ON DELETE CASCADE` or `ON DELETE SET NULL` of a key that comes before it can remove the reference first.
 
 The `ON UPDATE` actions run in the same order when a statement changes the parent key, and `ON UPDATE RESTRICT` is one step in it: it fails the statement only if a child row still references the old key when its turn comes.
+
+`RESTRICT` and the other actions find the child rows of the old parent key as a SQLite trigger finds them with `OLD.parent_column = child_column`. The old key has no affinity, except INTEGER for a rowid parent key. So this comparison applies NUMERIC affinity when the parent key is a rowid or when the child column has a numeric affinity (INTEGER, REAL or NUMERIC). Otherwise it applies the affinity of the child column: TEXT affinity when the child column has TEXT affinity, and no affinity when it has BLOB affinity. The end of the statement checks the count of violations, and `COMMIT` checks it for a deferred key. As in SQLite, this count compares `parent_column = child_column` with the affinities of the two columns: NUMERIC affinity when one of the two columns has a numeric affinity, and no affinity otherwise. When the two comparisons apply different affinities, they can find different child rows. For example, with the `INTEGER UNIQUE` parent key `2` and the TEXT child value `' 2'`, the count finds the child row, but `RESTRICT` does not. With the parent key `2` in a column without a type and the TEXT child value `'2'`, `RESTRICT` finds the child row, but the count does not. For a rowid parent key, the two comparisons both apply NUMERIC affinity.
 
 Within a table, the keys of `REFERENCES` clauses come in the order of their columns, and the `FOREIGN KEY` table constraints come after them. A column that `ALTER TABLE ... ADD COLUMN` adds with a `REFERENCES` clause is the last column, so its key comes after the keys of the other columns and before the table constraints.
 

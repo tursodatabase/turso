@@ -1,12 +1,13 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
-use crate::error::sqlstate_error;
+use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use turso_core::dialect::{Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
-    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
+    ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION,
+    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -32,6 +33,19 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 None,
             )
         }
+        // PostgreSQL checks this in parseCheckAggregates (parse_agg.c).
+        Refusal::GroupedRecursiveTerm { aggregates: true } => sqlstate_error(
+            ERRCODE_INVALID_RECURSION,
+            "aggregate functions are not allowed in a recursive query's recursive term",
+            None,
+        ),
+        // FIXME(pg-recursive-union): core runs the recursive term once for each row, so GROUP BY
+        // would see one row. In PostgreSQL it groups all rows of an iteration.
+        Refusal::GroupedRecursiveTerm { aggregates: false } => sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "GROUP BY in the recursive term of a recursive query is not supported",
+            None,
+        ),
         Refusal::PositionNotInSelectList {
             clause, position, ..
         } => sqlstate_error(
@@ -74,19 +88,10 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 )
             }
         }
-        // FIXME(pg-composite): PostgreSQL reads `t` in `SELECT t FROM t` as the whole row, and
-        // `t.*` too. Core has no row value for typed dialects.
-        Refusal::MissingColumn {
-            row_of_table: Some(table),
-            ..
-        } => LimboError::NotSupported(format!(
-            "a reference to the row of table {table} is not supported"
-        )),
         // PostgreSQL quotes only an unqualified name.
         Refusal::MissingColumn {
             table: Some(table),
             column,
-            row_of_table: None,
         } => sqlstate_error(
             ERRCODE_UNDEFINED_COLUMN,
             format!("column {table}.{column} does not exist"),
@@ -95,7 +100,6 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
         Refusal::MissingColumn {
             table: None,
             column,
-            row_of_table: None,
         } => sqlstate_error(
             ERRCODE_UNDEFINED_COLUMN,
             format!("column \"{column}\" does not exist"),
@@ -112,12 +116,30 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             format!("column reference \"{column}\" is ambiguous"),
             None,
         ),
+        Refusal::AmbiguousTable { table } => sqlstate_error(
+            ERRCODE_AMBIGUOUS_ALIAS,
+            format!("table reference \"{table}\" is ambiguous"),
+            None,
+        ),
         Refusal::MissingRelation { name } => sqlstate_error(
             ERRCODE_UNDEFINED_TABLE,
             format!("relation \"{name}\" does not exist"),
             None,
         ),
-        Refusal::NoConflictTarget => sqlstate_error(
+        // FIXME(pg-predtest): PostgreSQL uses a partial index when the target's WHERE implies
+        // the index's WHERE (predicate_implied_by in predtest.c). Core only compares the two
+        // as written. It also fails here with 0A000 when PostgreSQL finds no index: for the
+        // index `(a) WHERE b > 0`, PostgreSQL fails `ON CONFLICT (a) WHERE b < 0` with 42P10.
+        Refusal::NoConflictTarget {
+            partial_index_has_other_where: true,
+        } => sqlstate_error_with_hint(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "ON CONFLICT with a WHERE that is not written as the WHERE of the partial index is not supported",
+            "Use the same WHERE as in CREATE UNIQUE INDEX.",
+        ),
+        Refusal::NoConflictTarget {
+            partial_index_has_other_where: false,
+        } => sqlstate_error(
             ERRCODE_INVALID_COLUMN_REFERENCE,
             "there is no unique or exclusion constraint matching the ON CONFLICT specification",
             None,

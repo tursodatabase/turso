@@ -116,13 +116,14 @@ fn a_comparison_with_a_bytea_seeks_the_index_of_the_bytea_column() {
 }
 
 /// `owner = current_user` runs `texteqname`, whose collation is C. PostgreSQL 18.7 seeks the
-/// index of a `text COLLATE "C"` column and scans for a default-collation column.
+/// index of a `text COLLATE "C"` column and scans for a default-collation column. We seek both,
+/// because our default collation has the order of C.
 #[test]
 fn a_policy_that_compares_a_column_with_the_role_seeks_the_index_of_the_column() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.execute("CREATE ROLE policy_role").unwrap();
-    for (table, collate, seeks) in [("docs", "COLLATE \"C\"", true), ("docs_default", "", false)] {
+    for (table, collate) in [("docs", "COLLATE \"C\""), ("docs_default", "")] {
         for sql in [
             format!(
                 "CREATE TABLE {table} (id int PRIMARY KEY, owner text {collate}, archived boolean)"
@@ -141,8 +142,8 @@ fn a_policy_that_compares_a_column_with_the_role_seeks_the_index_of_the_column()
         conn.execute("SET ROLE policy_role").unwrap();
         let sql = format!("SELECT id FROM {table}");
         assert_eq!(
-            seeks_index(&conn, &sql, &format!("{table}_owner")),
-            (seeks, ids(&[1])),
+            assert_seeks_index(&conn, &sql, &format!("{table}_owner")),
+            ids(&[1]),
             "{sql}"
         );
         conn.execute("RESET ROLE").unwrap();
@@ -244,7 +245,8 @@ fn an_operator_of_another_family_does_not_seek_the_index_of_the_expression() {
 }
 
 /// Text vs name comparisons use the name's collation, C. Indexes of a C text column and of a
-/// name column serve them. A default-collation text index does not, as in PostgreSQL.
+/// name column serve them. An index of a default-collation text column serves them too, because
+/// our default collation has the order of C. PostgreSQL scans the table there.
 #[test]
 fn a_comparison_of_a_text_with_a_name_seeks_an_index_with_the_collation_of_the_name() {
     let db = TempDatabase::builder().build();
@@ -290,11 +292,14 @@ fn a_comparison_of_a_text_with_a_name_seeks_an_index_with_the_collation_of_the_n
             "names_n",
             ids(&[2, 3]),
         ),
+        (
+            "SELECT id FROM names WHERE t = 'turso'::name",
+            "names_t",
+            ids(&[2]),
+        ),
     ] {
         assert_eq!(assert_seeks_index(&conn, sql, index), expected, "{sql}");
     }
-    let sql = "SELECT id FROM names WHERE t = 'turso'::name";
-    assert_eq!(seeks_index(&conn, sql, "names_t"), (false, ids(&[2])));
 }
 
 /// The typer wraps a varchar column in a RelabelType. The search key is the column under

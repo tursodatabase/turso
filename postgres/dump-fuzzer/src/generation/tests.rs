@@ -1,6 +1,7 @@
 use super::*;
 use access_control::access_control;
 use clap::ValueEnum;
+use turso_pg_parser::pg_query;
 
 #[hegel::test(test_cases = 2000)]
 fn inserts_follow_column_types_and_constraints(tc: TestCase) {

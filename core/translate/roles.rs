@@ -508,7 +508,7 @@ pub(super) fn bind_stored_expressions_as_caller(
     table: &Table,
 ) -> Result<()> {
     // SQLite has no function with an SQL body, and a superuser binds as the schema did.
-    if !resolver.catalog.dialect.binds_names_at_create()
+    if !resolver.facts().schema.binds_names_at_create
         || resolver.catalog.usage_role().statement_role().is_none()
     {
         return Ok(());

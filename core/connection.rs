@@ -989,7 +989,7 @@ impl Connection {
                 crate::connection::SubqueryUnnestingMode::Auto,
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
+            fk_pragma: CompiledFlag::new(db.dialect_ref().facts().foreign_keys.enforced_by_default),
             removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
@@ -3839,6 +3839,22 @@ impl Connection {
         order
     }
 
+    /// [`Connection::search_order`], and the root namespace of main, which holds the dialect's
+    /// catalog, at the catalog's place: where a statement looks up a type, function, operator
+    /// or catalog table that is written without a schema.
+    pub fn search_order_with_catalog(&self) -> Vec<NamespaceRef> {
+        let usable = self.search_order();
+        let mut order = self.current_qualifiers().search_order_with_catalog(
+            self.search_path.read().as_deref(),
+            self.db.dialect().facts().schema.catalog_namespace_name,
+        );
+        order.retain(|target| {
+            *target == NamespaceRef::root_of(MAIN_DB_ID)
+                || usable.iter().any(|namespace| namespace.target == *target)
+        });
+        order.into_vec()
+    }
+
     pub fn session_role(&self) -> RoleId {
         self.session_role
     }
@@ -4405,7 +4421,7 @@ impl Connection {
                     let (backing_table_name, seq_name) = entry;
                     let normalized = crate::util::normalize_ident(self.ident_rules(), &seq_name);
                     let (namespace, sequence_name) = crate::namespace::demangle_name(
-                        self.dialect().supports_namespaces(),
+                        self.dialect().facts().schema.supports_namespaces,
                         &normalized,
                     );
                     let already_present =

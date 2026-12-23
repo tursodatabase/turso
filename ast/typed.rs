@@ -5,7 +5,7 @@
 //! which function runs and what type the result has. The typed nodes follow PostgreSQL's
 //! `primnodes.h`.
 
-use crate::{Expr, Parameter, Select, SortedColumn};
+use crate::{Expr, Parameter, Select, SortedColumn, TableInternalId};
 
 /// A dialect's type id (a pg_type oid in PostgreSQL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -303,6 +303,7 @@ pub struct OperatorFamily(pub u32);
 /// What an operator tests in a btree family's order (pg_amop.amopstrategy).
 /// Example: `Less` for `<`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Strategy {
     Less,
     LessEqual,
@@ -382,6 +383,18 @@ pub enum Unresolved {
     Row(Vec<Expr>),
     /// `ARRAY[a, b]`. In `ARRAY[[1, 2], [3, 4]]` each inner array is an element.
     Array(Vec<Expr>),
+    /// The row of table `table` of the query as one value: `t` or `t.*` in `SELECT to_json(t) FROM t`.
+    /// No parser writes it. Name binding writes it when the dialect accepts the name
+    /// (`DialectChecks::check_whole_row_reference`).
+    /// - `stored`: the table that `table` reads. None for a subquery, a CTE or a virtual table.
+    /// - `row_id`: the bound row id of the table, when it has one.
+    /// - `fields`: the bound columns, in the order of `SELECT t.*`.
+    WholeRow {
+        table: TableInternalId,
+        stored: Option<StoredTable>,
+        row_id: Option<Expr>,
+        fields: Vec<Expr>,
+    },
     /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`.
     BitString(String),
     /// `CURRENT_DATE` and the other keyword functions.
@@ -399,6 +412,17 @@ pub enum Unresolved {
     /// A call in SQL's own syntax, such as `EXTRACT(f FROM x)`. It wraps the plain call. The typed
     /// node gets [CoercionForm::SqlSyntax], so that a printer writes the syntax again.
     SqlSyntaxCall(Expr),
+}
+
+/// A table that a database stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StoredTable {
+    /// The database of the connection, as in [Expr::Column].
+    pub database: usize,
+    /// The namespace id of the table. 0 is the namespace of the database itself.
+    pub namespace: u32,
+    pub name: String,
 }
 
 /// One subscript: `[upper]` or `[lower:upper]`.
@@ -573,6 +597,15 @@ pub enum Typed {
         ty: TypeId,
         format: CoercionForm,
     },
+    /// The row of table `table` of the query as one value of type `ty` (a Var with attribute
+    /// number 0). The value is the row of `fields`. It is NULL when an outer join left the row
+    /// out, which the engine sees as a NULL `row_id`.
+    WholeRow {
+        table: TableInternalId,
+        row_id: Option<Expr>,
+        fields: Vec<Expr>,
+        ty: TypeId,
+    },
     /// `COALESCE(args)` (CoalesceExpr). The arguments have type `ty`.
     Coalesce {
         ty: TypeId,
@@ -593,6 +626,24 @@ pub enum Typed {
     /// `row IS [NOT] NULL`. It tests every field.
     /// Example: `ROW(1, NULL) IS NULL` and `ROW(1, NULL) IS NOT NULL` are both false.
     RowNullTest { arg: Expr, is_null: bool },
+    /// `(a, b) < (c, d)` with `<`, `<=`, `>` or `>=` (RowCompareExpr).
+    /// The first pair that is not equal decides. A NULL in a pair that the comparison reaches
+    /// returns NULL. Example: `(1, NULL) < (2, 0)` is true and `(1, NULL) < (1, 0)` is NULL.
+    /// `(a, b) = (c, d)` is not a RowCompare. It becomes `a = c AND b = d`, and `<>` becomes
+    /// `a <> c OR b <> d`.
+    /// The vectors have one item for each pair, and there are at least two pairs.
+    RowCompare {
+        /// What the operator of every pair means, such as `Less` for `<`.
+        strategy: Strategy,
+        /// The operator of each pair. Only a printer reads it.
+        operators: Vec<OperatorId>,
+        /// The btree comparison function of each pair (pg_amproc support function 1).
+        /// It returns a negative, zero or positive integer.
+        compares: Vec<FunctionId>,
+        input_collations: Vec<CollationId>,
+        left: Vec<Expr>,
+        right: Vec<Expr>,
+    },
     /// A function that SQL writes as a keyword (SQLValueFunction). Example: `CURRENT_DATE`.
     SqlValueFunction {
         function: SqlValueFunction,
@@ -697,7 +748,7 @@ impl Typed {
             | Typed::Coalesce { ty, collation, .. }
             | Typed::MinMax { ty, collation, .. }
             | Typed::ArraySubLink { ty, collation, .. } => plain(*ty, *collation),
-            Typed::Row { ty, .. } => plain(*ty, CollationId::NONE),
+            Typed::Row { ty, .. } | Typed::WholeRow { ty, .. } => plain(*ty, CollationId::NONE),
             Typed::SqlValueFunction { ty, .. } => ValueType {
                 ty: *ty,
                 collation: CollationId::NONE,
@@ -705,21 +756,25 @@ impl Typed {
             Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::BooleanTest { .. }
-            | Typed::RowNullTest { .. } => plain(boolean, CollationId::NONE),
+            | Typed::RowNullTest { .. }
+            | Typed::RowCompare { .. } => plain(boolean, CollationId::NONE),
             Typed::InlinableCall { call, body: _ } => inlinable_call_node(call).value_type(boolean),
         }
     }
 
-    /// The function that the node calls, if any. Example: `int4lt` for `a < 5`.
-    pub fn function(&self) -> Option<FunctionId> {
+    /// The functions that the node calls. Example: `int4lt` for `a < 5`.
+    pub fn functions(&self) -> &[FunctionId] {
         match self {
             Typed::Func { function, .. }
             | Typed::Op { function, .. }
             | Typed::DistinctFrom { function, .. }
             | Typed::NullIf { function, .. }
             | Typed::Aggregate { function, .. }
-            | Typed::ScalarArrayOp { function, .. } => Some(*function),
-            Typed::MinMax { compare, .. } => Some(*compare),
+            | Typed::ScalarArrayOp { function, .. }
+            | Typed::MinMax {
+                compare: function, ..
+            } => std::slice::from_ref(function),
+            Typed::RowCompare { compares, .. } => compares,
             Typed::Const { .. }
             | Typed::Param { .. }
             | Typed::ExecParam { .. }
@@ -733,13 +788,14 @@ impl Typed {
             | Typed::CoerceToDomainValue { .. }
             | Typed::Array { .. }
             | Typed::Row { .. }
+            | Typed::WholeRow { .. }
             | Typed::Coalesce { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. }
             | Typed::SqlValueFunction { .. }
             | Typed::SubscriptingRef { .. }
             | Typed::ArraySubLink { .. }
-            | Typed::InlinableCall { .. } => None,
+            | Typed::InlinableCall { .. } => &[],
         }
     }
 
@@ -1054,6 +1110,20 @@ impl Typed {
                 },
             ) => a1.len() == a2.len() && t1 == t2,
             (
+                WholeRow {
+                    table: r1,
+                    row_id: i1,
+                    fields: f1,
+                    ty: t1,
+                },
+                WholeRow {
+                    table: r2,
+                    row_id: i2,
+                    fields: f2,
+                    ty: t2,
+                },
+            ) => r1 == r2 && i1.is_some() == i2.is_some() && f1.len() == f2.len() && t1 == t2,
+            (
                 Coalesce {
                     ty: t1,
                     collation: c1,
@@ -1094,6 +1164,24 @@ impl Typed {
                     is_null: n2,
                 },
             ) => n1 == n2,
+            (
+                RowCompare {
+                    strategy: s1,
+                    operators: o1,
+                    compares: f1,
+                    input_collations: i1,
+                    left: l1,
+                    right: _,
+                },
+                RowCompare {
+                    strategy: s2,
+                    operators: o2,
+                    compares: f2,
+                    input_collations: i2,
+                    left: l2,
+                    right: _,
+                },
+            ) => s1 == s2 && o1 == o2 && f1 == f2 && i1 == i2 && l1.len() == l2.len(),
             (
                 SqlValueFunction {
                     function: f1,
@@ -1167,10 +1255,12 @@ impl Typed {
                 | CoerceToDomainValue { .. }
                 | Array { .. }
                 | Row { .. }
+                | WholeRow { .. }
                 | Coalesce { .. }
                 | MinMax { .. }
                 | BooleanTest { .. }
                 | RowNullTest { .. }
+                | RowCompare { .. }
                 | SqlValueFunction { .. }
                 | Aggregate { .. }
                 | SubscriptingRef { .. }
@@ -1196,6 +1286,7 @@ impl Typed {
             | Typed::Row { args, .. }
             | Typed::Coalesce { args, .. }
             | Typed::MinMax { args, .. } => args.iter().for_each(visit),
+            Typed::WholeRow { row_id, fields, .. } => row_id.iter().chain(fields).for_each(visit),
             Typed::Array { elements, .. } => elements.iter().for_each(visit),
             Typed::Aggregate {
                 args,
@@ -1214,6 +1305,13 @@ impl Typed {
             Typed::DistinctFrom { left, right, .. } | Typed::NullIf { left, right, .. } => {
                 visit(left);
                 visit(right);
+            }
+            // ExecInitExprRec computes the fields pair by pair.
+            Typed::RowCompare { left, right, .. } => {
+                for (left, right) in left.iter().zip(right) {
+                    visit(left);
+                    visit(right);
+                }
             }
             Typed::ScalarArrayOp { scalar, array, .. } => {
                 visit(scalar);
@@ -1289,6 +1387,11 @@ impl Typed {
                     visit(arg)?;
                 }
             }
+            Typed::WholeRow { row_id, fields, .. } => {
+                for arg in row_id.iter_mut().chain(fields) {
+                    visit(arg)?;
+                }
+            }
             Typed::Array { elements, .. } => {
                 for element in elements {
                     visit(element)?;
@@ -1313,6 +1416,12 @@ impl Typed {
             Typed::DistinctFrom { left, right, .. } | Typed::NullIf { left, right, .. } => {
                 visit(left)?;
                 visit(right)?;
+            }
+            Typed::RowCompare { left, right, .. } => {
+                for (left, right) in left.iter_mut().zip(right) {
+                    visit(left)?;
+                    visit(right)?;
+                }
             }
             Typed::ScalarArrayOp { scalar, array, .. } => {
                 visit(scalar)?;
@@ -1402,6 +1511,9 @@ impl Unresolved {
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
             | Unresolved::Array(args) => args.iter().for_each(visit),
+            Unresolved::WholeRow { row_id, fields, .. } => {
+                row_id.iter().chain(fields).for_each(visit)
+            }
             Unresolved::BetweenSymmetric {
                 lhs, start, end, ..
             } => {
@@ -1449,6 +1561,11 @@ impl Unresolved {
             | Unresolved::Row(args)
             | Unresolved::Array(args) => {
                 for arg in args {
+                    visit(arg)?;
+                }
+            }
+            Unresolved::WholeRow { row_id, fields, .. } => {
+                for arg in row_id.iter_mut().chain(fields) {
                     visit(arg)?;
                 }
             }
@@ -1505,7 +1622,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 14, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1576,6 +1693,15 @@ mod tests {
             ),
             (Unresolved::Row(vec![m(1), m(2)]), 2),
             (Unresolved::Array(vec![m(1), m(2)]), 2),
+            (
+                Unresolved::WholeRow {
+                    table: TableInternalId::from(0),
+                    stored: None,
+                    row_id: Some(m(1)),
+                    fields: vec![m(2), m(3)],
+                },
+                3,
+            ),
             (Unresolved::BitString("b0101".into()), 0),
             (
                 Unresolved::SqlValueFunction {
@@ -1621,6 +1747,7 @@ mod tests {
             Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
             Unresolved::Row(_) => "Row",
             Unresolved::Array(_) => "Array",
+            Unresolved::WholeRow { .. } => "WholeRow",
             Unresolved::BitString(_) => "BitString",
             Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
             Unresolved::Subscript { .. } => "Subscript",

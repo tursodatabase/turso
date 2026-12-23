@@ -26,7 +26,6 @@
 
 use serde::{Deserialize, Serialize};
 use turso_core::ast;
-use turso_core::namespace::NamespaceId;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::policy::RowPolicy;
 use turso_core::security::roles::RoleId;
@@ -36,6 +35,7 @@ use turso_pg_catalog::{CatalogTable, PgPolicy};
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
+use crate::classes::RelationClass;
 use crate::depends::{self, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid};
 use crate::ruleutils::PrintMode;
 
@@ -231,13 +231,12 @@ pub(crate) fn emit_new_policy_dependencies(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table: &Table,
-    namespace: NamespaceId,
-    table_oid: i64,
+    class: &RelationClass,
     policy: &RowPolicy,
     oid_reg: usize,
 ) -> Result<()> {
     let address = ObjectAddress::policy(Oid::Register(oid_reg));
-    let table_oid = Oid::Value(table_oid);
+    let table_oid = Oid::Value(class.oid);
     let mut dependencies = vec![Dependency {
         dependent: address,
         referenced: ObjectAddress::relation(table_oid),
@@ -249,10 +248,10 @@ pub(crate) fn emit_new_policy_dependencies(
     {
         let mut uses = ExpressionUses::default();
         let analyze = |what: turso_core::AnalyzedExpression<'_>, expr: &ast::Expr| {
-            ctx.analyze_new_expression(namespace, what, expr)
+            ctx.analyze_new_expression(class.relnamespace, what, expr)
         };
         for analyzed in crate::ruleutils::analyzed_policy_condition(&analyze, table, condition)? {
-            uses.extend(ExpressionUses::of(analyzed)?);
+            uses.extend(ExpressionUses::of(analyzed, &class.columns)?);
         }
         dependencies.extend(uses.dependencies(address, table_oid, DependencyKind::Normal));
     }

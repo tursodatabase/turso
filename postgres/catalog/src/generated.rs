@@ -6,7 +6,7 @@
 use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Owned, Vector};
 use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, ObjectCatalog, RowObject, RowSink};
 use crate::pinned::PinRule;
-use crate::stored_row::{FromStored, StoredValue};
+use crate::stored_row::{FromStored, StoredRow, StoredValue};
 use crate::Oid;
 
 /// PostgreSQL's `FirstGenbkiObjectId`: `genbki.pl` gives the oids from here
@@ -37,7 +37,7 @@ pub const PIN_RULE: PinRule = PinRule {
 
 /// A row of `pg_aggregate`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgAggregate {
+pub struct PgAggregate<S = &'static str> {
     pub aggfnoid: Oid,
     pub aggkind: char,
     pub aggnumdirectargs: i16,
@@ -58,8 +58,94 @@ pub struct PgAggregate {
     pub aggtransspace: i32,
     pub aggmtranstype: Oid,
     pub aggmtransspace: i32,
-    pub agginitval: Option<&'static str>,
-    pub aggminitval: Option<&'static str>,
+    pub agginitval: Option<S>,
+    pub aggminitval: Option<S>,
+}
+impl StoredRow for PgAggregate<String> {
+    type Ref<'a> = PgAggregate<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.aggfnoid);
+        put(out, self.aggkind);
+        put(out, self.aggnumdirectargs);
+        put(out, self.aggtransfn);
+        put(out, self.aggfinalfn);
+        put(out, self.aggcombinefn);
+        put(out, self.aggserialfn);
+        put(out, self.aggdeserialfn);
+        put(out, self.aggmtransfn);
+        put(out, self.aggminvtransfn);
+        put(out, self.aggmfinalfn);
+        put(out, self.aggfinalextra);
+        put(out, self.aggmfinalextra);
+        put(out, self.aggfinalmodify);
+        put(out, self.aggmfinalmodify);
+        put(out, self.aggsortop);
+        put(out, self.aggtranstype);
+        put(out, self.aggtransspace);
+        put(out, self.aggmtranstype);
+        put(out, self.aggmtransspace);
+        put(out, self.agginitval.as_deref().map(Owned));
+        put(out, self.aggminitval.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [aggfnoid, aggkind, aggnumdirectargs, aggtransfn, aggfinalfn, aggcombinefn,
+        aggserialfn, aggdeserialfn, aggmtransfn, aggminvtransfn, aggmfinalfn,
+        aggfinalextra, aggmfinalextra, aggfinalmodify, aggmfinalmodify, aggsortop,
+        aggtranstype, aggtransspace, aggmtranstype, aggmtransspace, agginitval,
+        aggminitval] = values else {
+            return None;
+        };
+        Some(PgAggregate {
+            aggfnoid: FromStored::from_stored(*aggfnoid)?,
+            aggkind: FromStored::from_stored(*aggkind)?,
+            aggnumdirectargs: FromStored::from_stored(*aggnumdirectargs)?,
+            aggtransfn: FromStored::from_stored(*aggtransfn)?,
+            aggfinalfn: FromStored::from_stored(*aggfinalfn)?,
+            aggcombinefn: FromStored::from_stored(*aggcombinefn)?,
+            aggserialfn: FromStored::from_stored(*aggserialfn)?,
+            aggdeserialfn: FromStored::from_stored(*aggdeserialfn)?,
+            aggmtransfn: FromStored::from_stored(*aggmtransfn)?,
+            aggminvtransfn: FromStored::from_stored(*aggminvtransfn)?,
+            aggmfinalfn: FromStored::from_stored(*aggmfinalfn)?,
+            aggfinalextra: FromStored::from_stored(*aggfinalextra)?,
+            aggmfinalextra: FromStored::from_stored(*aggmfinalextra)?,
+            aggfinalmodify: FromStored::from_stored(*aggfinalmodify)?,
+            aggmfinalmodify: FromStored::from_stored(*aggmfinalmodify)?,
+            aggsortop: FromStored::from_stored(*aggsortop)?,
+            aggtranstype: FromStored::from_stored(*aggtranstype)?,
+            aggtransspace: FromStored::from_stored(*aggtransspace)?,
+            aggmtranstype: FromStored::from_stored(*aggmtranstype)?,
+            aggmtransspace: FromStored::from_stored(*aggmtransspace)?,
+            agginitval: FromStored::from_stored(*agginitval)?,
+            aggminitval: FromStored::from_stored(*aggminitval)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAggregate {
+            aggfnoid: self.aggfnoid,
+            aggkind: self.aggkind,
+            aggnumdirectargs: self.aggnumdirectargs,
+            aggtransfn: self.aggtransfn,
+            aggfinalfn: self.aggfinalfn,
+            aggcombinefn: self.aggcombinefn,
+            aggserialfn: self.aggserialfn,
+            aggdeserialfn: self.aggdeserialfn,
+            aggmtransfn: self.aggmtransfn,
+            aggminvtransfn: self.aggminvtransfn,
+            aggmfinalfn: self.aggmfinalfn,
+            aggfinalextra: self.aggfinalextra,
+            aggmfinalextra: self.aggmfinalextra,
+            aggfinalmodify: self.aggfinalmodify,
+            aggmfinalmodify: self.aggmfinalmodify,
+            aggsortop: self.aggsortop,
+            aggtranstype: self.aggtranstype,
+            aggtransspace: self.aggtransspace,
+            aggmtranstype: self.aggmtranstype,
+            aggmtransspace: self.aggmtransspace,
+            agginitval: self.agginitval.as_deref(),
+            aggminitval: self.aggminitval.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_aggregate`, in the order of `aggfnoid`.
@@ -265,11 +351,39 @@ impl CatalogTable for PgAggregate {
 
 /// A row of `pg_am`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgAm {
+pub struct PgAm<S = &'static str> {
     pub oid: Oid,
-    pub amname: &'static str,
+    pub amname: S,
     pub amhandler: Oid,
     pub amtype: char,
+}
+impl StoredRow for PgAm<String> {
+    type Ref<'a> = PgAm<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.amname.as_str()));
+        put(out, self.amhandler);
+        put(out, self.amtype);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, amname, amhandler, amtype] = values else {
+            return None;
+        };
+        Some(PgAm {
+            oid: FromStored::from_stored(*oid)?,
+            amname: FromStored::from_stored(*amname)?,
+            amhandler: FromStored::from_stored(*amhandler)?,
+            amtype: FromStored::from_stored(*amtype)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAm {
+            oid: self.oid,
+            amname: self.amname.as_str(),
+            amhandler: self.amhandler,
+            amtype: self.amtype,
+        }
+    }
 }
 
 /// The built-in rows of `pg_am`, in the order of `oid`.
@@ -329,6 +443,50 @@ pub struct PgAmop {
     pub amopopr: Oid,
     pub amopmethod: Oid,
     pub amopsortfamily: Oid,
+}
+impl StoredRow for PgAmop {
+    type Ref<'a> = PgAmop;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.amopfamily);
+        put(out, self.amoplefttype);
+        put(out, self.amoprighttype);
+        put(out, self.amopstrategy);
+        put(out, self.amoppurpose);
+        put(out, self.amopopr);
+        put(out, self.amopmethod);
+        put(out, self.amopsortfamily);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, amopfamily, amoplefttype, amoprighttype, amopstrategy, amoppurpose,
+        amopopr, amopmethod, amopsortfamily] = values else {
+            return None;
+        };
+        Some(PgAmop {
+            oid: FromStored::from_stored(*oid)?,
+            amopfamily: FromStored::from_stored(*amopfamily)?,
+            amoplefttype: FromStored::from_stored(*amoplefttype)?,
+            amoprighttype: FromStored::from_stored(*amoprighttype)?,
+            amopstrategy: FromStored::from_stored(*amopstrategy)?,
+            amoppurpose: FromStored::from_stored(*amoppurpose)?,
+            amopopr: FromStored::from_stored(*amopopr)?,
+            amopmethod: FromStored::from_stored(*amopmethod)?,
+            amopsortfamily: FromStored::from_stored(*amopsortfamily)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAmop {
+            oid: self.oid,
+            amopfamily: self.amopfamily,
+            amoplefttype: self.amoplefttype,
+            amoprighttype: self.amoprighttype,
+            amopstrategy: self.amopstrategy,
+            amoppurpose: self.amoppurpose,
+            amopopr: self.amopopr,
+            amopmethod: self.amopmethod,
+            amopsortfamily: self.amopsortfamily,
+        }
+    }
 }
 
 /// The built-in rows of `pg_amop`, in the order of `oid`.
@@ -1290,7 +1448,7 @@ impl PgAmop {
 
 impl CatalogRow for PgAmop {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.amopfamily); put(out, self.amoplefttype); put(out, self.amoprighttype); put(out, self.amopstrategy); put(out, self.amoppurpose); put(out, self.amopopr); put(out, self.amopmethod); put(out, self.amopsortfamily);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -1323,6 +1481,41 @@ pub struct PgAmproc {
     pub amprocrighttype: Oid,
     pub amprocnum: i16,
     pub amproc: Oid,
+}
+impl StoredRow for PgAmproc {
+    type Ref<'a> = PgAmproc;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.amprocfamily);
+        put(out, self.amproclefttype);
+        put(out, self.amprocrighttype);
+        put(out, self.amprocnum);
+        put(out, self.amproc);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, amprocfamily, amproclefttype, amprocrighttype, amprocnum, amproc] = values
+        else {
+            return None;
+        };
+        Some(PgAmproc {
+            oid: FromStored::from_stored(*oid)?,
+            amprocfamily: FromStored::from_stored(*amprocfamily)?,
+            amproclefttype: FromStored::from_stored(*amproclefttype)?,
+            amprocrighttype: FromStored::from_stored(*amprocrighttype)?,
+            amprocnum: FromStored::from_stored(*amprocnum)?,
+            amproc: FromStored::from_stored(*amproc)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAmproc {
+            oid: self.oid,
+            amprocfamily: self.amprocfamily,
+            amproclefttype: self.amproclefttype,
+            amprocrighttype: self.amprocrighttype,
+            amprocnum: self.amprocnum,
+            amproc: self.amproc,
+        }
+    }
 }
 
 /// The built-in rows of `pg_amproc`, in the order of `oid`.
@@ -2053,7 +2246,7 @@ impl PgAmproc {
 
 impl CatalogRow for PgAmproc {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.amprocfamily); put(out, self.amproclefttype); put(out, self.amprocrighttype); put(out, self.amprocnum); put(out, self.amproc);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -2079,11 +2272,39 @@ impl CatalogTable for PgAmproc {
 
 /// A row of `pg_attrdef`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgAttrdef {
+pub struct PgAttrdef<S = &'static str> {
     pub oid: Oid,
     pub adrelid: Oid,
     pub adnum: i16,
-    pub adbin: &'static str,
+    pub adbin: S,
+}
+impl StoredRow for PgAttrdef<String> {
+    type Ref<'a> = PgAttrdef<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.adrelid);
+        put(out, self.adnum);
+        put(out, Owned(self.adbin.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, adrelid, adnum, adbin] = values else {
+            return None;
+        };
+        Some(PgAttrdef {
+            oid: FromStored::from_stored(*oid)?,
+            adrelid: FromStored::from_stored(*adrelid)?,
+            adnum: FromStored::from_stored(*adnum)?,
+            adbin: FromStored::from_stored(*adbin)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAttrdef {
+            oid: self.oid,
+            adrelid: self.adrelid,
+            adnum: self.adnum,
+            adbin: self.adbin.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_attrdef`, in the order of `oid`.
@@ -2126,9 +2347,9 @@ impl CatalogTable for PgAttrdef {
 
 /// A row of `pg_attribute`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgAttribute {
+pub struct PgAttribute<S = &'static str> {
     pub attrelid: Oid,
-    pub attname: &'static str,
+    pub attname: S,
     pub atttypid: Oid,
     pub attlen: i16,
     pub attnum: i16,
@@ -2151,7 +2372,101 @@ pub struct PgAttribute {
     pub attacl: Option<&'static [&'static str]>,
     pub attoptions: Option<&'static [&'static str]>,
     pub attfdwoptions: Option<&'static [&'static str]>,
-    pub attmissingval: Option<&'static str>,
+    pub attmissingval: Option<S>,
+}
+impl StoredRow for PgAttribute<String> {
+    type Ref<'a> = PgAttribute<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.attrelid);
+        put(out, Owned(self.attname.as_str()));
+        put(out, self.atttypid);
+        put(out, self.attlen);
+        put(out, self.attnum);
+        put(out, self.atttypmod);
+        put(out, self.attndims);
+        put(out, self.attbyval);
+        put(out, self.attalign);
+        put(out, self.attstorage);
+        put(out, self.attcompression);
+        put(out, self.attnotnull);
+        put(out, self.atthasdef);
+        put(out, self.atthasmissing);
+        put(out, self.attidentity);
+        put(out, self.attgenerated);
+        put(out, self.attisdropped);
+        put(out, self.attislocal);
+        put(out, self.attinhcount);
+        put(out, self.attcollation);
+        put(out, self.attstattarget);
+        put(out, self.attacl.map(Array));
+        put(out, self.attoptions.map(Array));
+        put(out, self.attfdwoptions.map(Array));
+        put(out, self.attmissingval.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [attrelid, attname, atttypid, attlen, attnum, atttypmod, attndims, attbyval,
+        attalign, attstorage, attcompression, attnotnull, atthasdef, atthasmissing,
+        attidentity, attgenerated, attisdropped, attislocal, attinhcount, attcollation,
+        attstattarget, attacl, attoptions, attfdwoptions, attmissingval] = values else {
+            return None;
+        };
+        Some(PgAttribute {
+            attrelid: FromStored::from_stored(*attrelid)?,
+            attname: FromStored::from_stored(*attname)?,
+            atttypid: FromStored::from_stored(*atttypid)?,
+            attlen: FromStored::from_stored(*attlen)?,
+            attnum: FromStored::from_stored(*attnum)?,
+            atttypmod: FromStored::from_stored(*atttypmod)?,
+            attndims: FromStored::from_stored(*attndims)?,
+            attbyval: FromStored::from_stored(*attbyval)?,
+            attalign: FromStored::from_stored(*attalign)?,
+            attstorage: FromStored::from_stored(*attstorage)?,
+            attcompression: FromStored::from_stored(*attcompression)?,
+            attnotnull: FromStored::from_stored(*attnotnull)?,
+            atthasdef: FromStored::from_stored(*atthasdef)?,
+            atthasmissing: FromStored::from_stored(*atthasmissing)?,
+            attidentity: FromStored::from_stored(*attidentity)?,
+            attgenerated: FromStored::from_stored(*attgenerated)?,
+            attisdropped: FromStored::from_stored(*attisdropped)?,
+            attislocal: FromStored::from_stored(*attislocal)?,
+            attinhcount: FromStored::from_stored(*attinhcount)?,
+            attcollation: FromStored::from_stored(*attcollation)?,
+            attstattarget: FromStored::from_stored(*attstattarget)?,
+            attacl: FromStored::from_stored(*attacl)?,
+            attoptions: FromStored::from_stored(*attoptions)?,
+            attfdwoptions: FromStored::from_stored(*attfdwoptions)?,
+            attmissingval: FromStored::from_stored(*attmissingval)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAttribute {
+            attrelid: self.attrelid,
+            attname: self.attname.as_str(),
+            atttypid: self.atttypid,
+            attlen: self.attlen,
+            attnum: self.attnum,
+            atttypmod: self.atttypmod,
+            attndims: self.attndims,
+            attbyval: self.attbyval,
+            attalign: self.attalign,
+            attstorage: self.attstorage,
+            attcompression: self.attcompression,
+            attnotnull: self.attnotnull,
+            atthasdef: self.atthasdef,
+            atthasmissing: self.atthasmissing,
+            attidentity: self.attidentity,
+            attgenerated: self.attgenerated,
+            attisdropped: self.attisdropped,
+            attislocal: self.attislocal,
+            attinhcount: self.attinhcount,
+            attcollation: self.attcollation,
+            attstattarget: self.attstattarget,
+            attacl: self.attacl,
+            attoptions: self.attoptions,
+            attfdwoptions: self.attfdwoptions,
+            attmissingval: self.attmissingval.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_attribute`, in the order of `(attrelid, attnum)`.
@@ -5356,6 +5671,44 @@ pub struct PgAuthMembers {
     pub inherit_option: bool,
     pub set_option: bool,
 }
+impl StoredRow for PgAuthMembers {
+    type Ref<'a> = PgAuthMembers;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.roleid);
+        put(out, self.member);
+        put(out, self.grantor);
+        put(out, self.admin_option);
+        put(out, self.inherit_option);
+        put(out, self.set_option);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, roleid, member, grantor, admin_option, inherit_option, set_option] = values
+        else {
+            return None;
+        };
+        Some(PgAuthMembers {
+            oid: FromStored::from_stored(*oid)?,
+            roleid: FromStored::from_stored(*roleid)?,
+            member: FromStored::from_stored(*member)?,
+            grantor: FromStored::from_stored(*grantor)?,
+            admin_option: FromStored::from_stored(*admin_option)?,
+            inherit_option: FromStored::from_stored(*inherit_option)?,
+            set_option: FromStored::from_stored(*set_option)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAuthMembers {
+            oid: self.oid,
+            roleid: self.roleid,
+            member: self.member,
+            grantor: self.grantor,
+            admin_option: self.admin_option,
+            inherit_option: self.inherit_option,
+            set_option: self.set_option,
+        }
+    }
+}
 
 /// The built-in rows of `pg_auth_members`, in the order of `oid`.
 pub static PG_AUTH_MEMBERS: [PgAuthMembers; 3] = [
@@ -5374,7 +5727,7 @@ impl PgAuthMembers {
 
 impl CatalogRow for PgAuthMembers {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.roleid); put(out, self.member); put(out, self.grantor); put(out, self.admin_option); put(out, self.inherit_option); put(out, self.set_option);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -5400,9 +5753,9 @@ impl CatalogTable for PgAuthMembers {
 
 /// A row of `pg_authid`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgAuthid {
+pub struct PgAuthid<S = &'static str> {
     pub oid: Oid,
-    pub rolname: &'static str,
+    pub rolname: S,
     pub rolsuper: bool,
     pub rolinherit: bool,
     pub rolcreaterole: bool,
@@ -5411,8 +5764,62 @@ pub struct PgAuthid {
     pub rolreplication: bool,
     pub rolbypassrls: bool,
     pub rolconnlimit: i32,
-    pub rolpassword: Option<&'static str>,
-    pub rolvaliduntil: Option<&'static str>,
+    pub rolpassword: Option<S>,
+    pub rolvaliduntil: Option<S>,
+}
+impl StoredRow for PgAuthid<String> {
+    type Ref<'a> = PgAuthid<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.rolname.as_str()));
+        put(out, self.rolsuper);
+        put(out, self.rolinherit);
+        put(out, self.rolcreaterole);
+        put(out, self.rolcreatedb);
+        put(out, self.rolcanlogin);
+        put(out, self.rolreplication);
+        put(out, self.rolbypassrls);
+        put(out, self.rolconnlimit);
+        put(out, self.rolpassword.as_deref().map(Owned));
+        put(out, self.rolvaliduntil.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin,
+        rolreplication, rolbypassrls, rolconnlimit, rolpassword, rolvaliduntil] = values
+        else {
+            return None;
+        };
+        Some(PgAuthid {
+            oid: FromStored::from_stored(*oid)?,
+            rolname: FromStored::from_stored(*rolname)?,
+            rolsuper: FromStored::from_stored(*rolsuper)?,
+            rolinherit: FromStored::from_stored(*rolinherit)?,
+            rolcreaterole: FromStored::from_stored(*rolcreaterole)?,
+            rolcreatedb: FromStored::from_stored(*rolcreatedb)?,
+            rolcanlogin: FromStored::from_stored(*rolcanlogin)?,
+            rolreplication: FromStored::from_stored(*rolreplication)?,
+            rolbypassrls: FromStored::from_stored(*rolbypassrls)?,
+            rolconnlimit: FromStored::from_stored(*rolconnlimit)?,
+            rolpassword: FromStored::from_stored(*rolpassword)?,
+            rolvaliduntil: FromStored::from_stored(*rolvaliduntil)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgAuthid {
+            oid: self.oid,
+            rolname: self.rolname.as_str(),
+            rolsuper: self.rolsuper,
+            rolinherit: self.rolinherit,
+            rolcreaterole: self.rolcreaterole,
+            rolcreatedb: self.rolcreatedb,
+            rolcanlogin: self.rolcanlogin,
+            rolreplication: self.rolreplication,
+            rolbypassrls: self.rolbypassrls,
+            rolconnlimit: self.rolconnlimit,
+            rolpassword: self.rolpassword.as_deref(),
+            rolvaliduntil: self.rolvaliduntil.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_authid`, in the order of `oid`.
@@ -5479,6 +5886,41 @@ pub struct PgCast {
     pub castfunc: Oid,
     pub castcontext: char,
     pub castmethod: char,
+}
+impl StoredRow for PgCast {
+    type Ref<'a> = PgCast;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.castsource);
+        put(out, self.casttarget);
+        put(out, self.castfunc);
+        put(out, self.castcontext);
+        put(out, self.castmethod);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, castsource, casttarget, castfunc, castcontext, castmethod] = values
+        else {
+            return None;
+        };
+        Some(PgCast {
+            oid: FromStored::from_stored(*oid)?,
+            castsource: FromStored::from_stored(*castsource)?,
+            casttarget: FromStored::from_stored(*casttarget)?,
+            castfunc: FromStored::from_stored(*castfunc)?,
+            castcontext: FromStored::from_stored(*castcontext)?,
+            castmethod: FromStored::from_stored(*castmethod)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgCast {
+            oid: self.oid,
+            castsource: self.castsource,
+            casttarget: self.casttarget,
+            castfunc: self.castfunc,
+            castcontext: self.castcontext,
+            castmethod: self.castmethod,
+        }
+    }
 }
 
 /// The built-in rows of `pg_cast`, in the order of `oid`.
@@ -5730,7 +6172,7 @@ impl PgCast {
 
 impl CatalogRow for PgCast {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.castsource); put(out, self.casttarget); put(out, self.castfunc); put(out, self.castcontext); put(out, self.castmethod);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -5756,9 +6198,9 @@ impl CatalogTable for PgCast {
 
 /// A row of `pg_class`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgClass {
+pub struct PgClass<S = &'static str> {
     pub oid: Oid,
-    pub relname: &'static str,
+    pub relname: S,
     pub relnamespace: Oid,
     pub reltype: Oid,
     pub reloftype: Oid,
@@ -5790,7 +6232,130 @@ pub struct PgClass {
     pub relminmxid: u32,
     pub relacl: Option<&'static [&'static str]>,
     pub reloptions: Option<&'static [&'static str]>,
-    pub relpartbound: Option<&'static str>,
+    pub relpartbound: Option<S>,
+}
+impl StoredRow for PgClass<String> {
+    type Ref<'a> = PgClass<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.relname.as_str()));
+        put(out, self.relnamespace);
+        put(out, self.reltype);
+        put(out, self.reloftype);
+        put(out, self.relowner);
+        put(out, self.relam);
+        put(out, self.relfilenode);
+        put(out, self.reltablespace);
+        put(out, self.relpages);
+        put(out, self.reltuples);
+        put(out, self.relallvisible);
+        put(out, self.relallfrozen);
+        put(out, self.reltoastrelid);
+        put(out, self.relhasindex);
+        put(out, self.relisshared);
+        put(out, self.relpersistence);
+        put(out, self.relkind);
+        put(out, self.relnatts);
+        put(out, self.relchecks);
+        put(out, self.relhasrules);
+        put(out, self.relhastriggers);
+        put(out, self.relhassubclass);
+        put(out, self.relrowsecurity);
+        put(out, self.relforcerowsecurity);
+        put(out, self.relispopulated);
+        put(out, self.relreplident);
+        put(out, self.relispartition);
+        put(out, self.relrewrite);
+        put(out, self.relfrozenxid);
+        put(out, self.relminmxid);
+        put(out, self.relacl.map(Array));
+        put(out, self.reloptions.map(Array));
+        put(out, self.relpartbound.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, relname, relnamespace, reltype, reloftype, relowner, relam,
+        relfilenode, reltablespace, relpages, reltuples, relallvisible, relallfrozen,
+        reltoastrelid, relhasindex, relisshared, relpersistence, relkind, relnatts,
+        relchecks, relhasrules, relhastriggers, relhassubclass, relrowsecurity,
+        relforcerowsecurity, relispopulated, relreplident, relispartition, relrewrite,
+        relfrozenxid, relminmxid, relacl, reloptions, relpartbound] = values else {
+            return None;
+        };
+        Some(PgClass {
+            oid: FromStored::from_stored(*oid)?,
+            relname: FromStored::from_stored(*relname)?,
+            relnamespace: FromStored::from_stored(*relnamespace)?,
+            reltype: FromStored::from_stored(*reltype)?,
+            reloftype: FromStored::from_stored(*reloftype)?,
+            relowner: FromStored::from_stored(*relowner)?,
+            relam: FromStored::from_stored(*relam)?,
+            relfilenode: FromStored::from_stored(*relfilenode)?,
+            reltablespace: FromStored::from_stored(*reltablespace)?,
+            relpages: FromStored::from_stored(*relpages)?,
+            reltuples: FromStored::from_stored(*reltuples)?,
+            relallvisible: FromStored::from_stored(*relallvisible)?,
+            relallfrozen: FromStored::from_stored(*relallfrozen)?,
+            reltoastrelid: FromStored::from_stored(*reltoastrelid)?,
+            relhasindex: FromStored::from_stored(*relhasindex)?,
+            relisshared: FromStored::from_stored(*relisshared)?,
+            relpersistence: FromStored::from_stored(*relpersistence)?,
+            relkind: FromStored::from_stored(*relkind)?,
+            relnatts: FromStored::from_stored(*relnatts)?,
+            relchecks: FromStored::from_stored(*relchecks)?,
+            relhasrules: FromStored::from_stored(*relhasrules)?,
+            relhastriggers: FromStored::from_stored(*relhastriggers)?,
+            relhassubclass: FromStored::from_stored(*relhassubclass)?,
+            relrowsecurity: FromStored::from_stored(*relrowsecurity)?,
+            relforcerowsecurity: FromStored::from_stored(*relforcerowsecurity)?,
+            relispopulated: FromStored::from_stored(*relispopulated)?,
+            relreplident: FromStored::from_stored(*relreplident)?,
+            relispartition: FromStored::from_stored(*relispartition)?,
+            relrewrite: FromStored::from_stored(*relrewrite)?,
+            relfrozenxid: FromStored::from_stored(*relfrozenxid)?,
+            relminmxid: FromStored::from_stored(*relminmxid)?,
+            relacl: FromStored::from_stored(*relacl)?,
+            reloptions: FromStored::from_stored(*reloptions)?,
+            relpartbound: FromStored::from_stored(*relpartbound)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgClass {
+            oid: self.oid,
+            relname: self.relname.as_str(),
+            relnamespace: self.relnamespace,
+            reltype: self.reltype,
+            reloftype: self.reloftype,
+            relowner: self.relowner,
+            relam: self.relam,
+            relfilenode: self.relfilenode,
+            reltablespace: self.reltablespace,
+            relpages: self.relpages,
+            reltuples: self.reltuples,
+            relallvisible: self.relallvisible,
+            relallfrozen: self.relallfrozen,
+            reltoastrelid: self.reltoastrelid,
+            relhasindex: self.relhasindex,
+            relisshared: self.relisshared,
+            relpersistence: self.relpersistence,
+            relkind: self.relkind,
+            relnatts: self.relnatts,
+            relchecks: self.relchecks,
+            relhasrules: self.relhasrules,
+            relhastriggers: self.relhastriggers,
+            relhassubclass: self.relhassubclass,
+            relrowsecurity: self.relrowsecurity,
+            relforcerowsecurity: self.relforcerowsecurity,
+            relispopulated: self.relispopulated,
+            relreplident: self.relreplident,
+            relispartition: self.relispartition,
+            relrewrite: self.relrewrite,
+            relfrozenxid: self.relfrozenxid,
+            relminmxid: self.relminmxid,
+            relacl: self.relacl,
+            reloptions: self.reloptions,
+            relpartbound: self.relpartbound.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_class`, in the order of `oid`.
@@ -6248,19 +6813,73 @@ impl CatalogTable for PgClass {
 
 /// A row of `pg_collation`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgCollation {
+pub struct PgCollation<S = &'static str> {
     pub oid: Oid,
-    pub collname: &'static str,
+    pub collname: S,
     pub collnamespace: Oid,
     pub collowner: Oid,
     pub collprovider: char,
     pub collisdeterministic: bool,
     pub collencoding: i32,
-    pub collcollate: Option<&'static str>,
-    pub collctype: Option<&'static str>,
-    pub colllocale: Option<&'static str>,
-    pub collicurules: Option<&'static str>,
-    pub collversion: Option<&'static str>,
+    pub collcollate: Option<S>,
+    pub collctype: Option<S>,
+    pub colllocale: Option<S>,
+    pub collicurules: Option<S>,
+    pub collversion: Option<S>,
+}
+impl StoredRow for PgCollation<String> {
+    type Ref<'a> = PgCollation<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.collname.as_str()));
+        put(out, self.collnamespace);
+        put(out, self.collowner);
+        put(out, self.collprovider);
+        put(out, self.collisdeterministic);
+        put(out, self.collencoding);
+        put(out, self.collcollate.as_deref().map(Owned));
+        put(out, self.collctype.as_deref().map(Owned));
+        put(out, self.colllocale.as_deref().map(Owned));
+        put(out, self.collicurules.as_deref().map(Owned));
+        put(out, self.collversion.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, collname, collnamespace, collowner, collprovider, collisdeterministic,
+        collencoding, collcollate, collctype, colllocale, collicurules, collversion] = values
+        else {
+            return None;
+        };
+        Some(PgCollation {
+            oid: FromStored::from_stored(*oid)?,
+            collname: FromStored::from_stored(*collname)?,
+            collnamespace: FromStored::from_stored(*collnamespace)?,
+            collowner: FromStored::from_stored(*collowner)?,
+            collprovider: FromStored::from_stored(*collprovider)?,
+            collisdeterministic: FromStored::from_stored(*collisdeterministic)?,
+            collencoding: FromStored::from_stored(*collencoding)?,
+            collcollate: FromStored::from_stored(*collcollate)?,
+            collctype: FromStored::from_stored(*collctype)?,
+            colllocale: FromStored::from_stored(*colllocale)?,
+            collicurules: FromStored::from_stored(*collicurules)?,
+            collversion: FromStored::from_stored(*collversion)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgCollation {
+            oid: self.oid,
+            collname: self.collname.as_str(),
+            collnamespace: self.collnamespace,
+            collowner: self.collowner,
+            collprovider: self.collprovider,
+            collisdeterministic: self.collisdeterministic,
+            collencoding: self.collencoding,
+            collcollate: self.collcollate.as_deref(),
+            collctype: self.collctype.as_deref(),
+            colllocale: self.colllocale.as_deref(),
+            collicurules: self.collicurules.as_deref(),
+            collversion: self.collversion.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_collation`, in the order of `oid`.
@@ -7183,9 +7802,9 @@ impl CatalogTable for PgCollation {
 
 /// A row of `pg_constraint`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgConstraint {
+pub struct PgConstraint<S = &'static str> {
     pub oid: Oid,
-    pub conname: &'static str,
+    pub conname: S,
     pub connamespace: Oid,
     pub contype: char,
     pub condeferrable: bool,
@@ -7211,7 +7830,111 @@ pub struct PgConstraint {
     pub conffeqop: Option<&'static [Oid]>,
     pub confdelsetcols: Option<&'static [i16]>,
     pub conexclop: Option<&'static [Oid]>,
-    pub conbin: Option<&'static str>,
+    pub conbin: Option<S>,
+}
+impl StoredRow for PgConstraint<String> {
+    type Ref<'a> = PgConstraint<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.conname.as_str()));
+        put(out, self.connamespace);
+        put(out, self.contype);
+        put(out, self.condeferrable);
+        put(out, self.condeferred);
+        put(out, self.conenforced);
+        put(out, self.convalidated);
+        put(out, self.conrelid);
+        put(out, self.contypid);
+        put(out, self.conindid);
+        put(out, self.conparentid);
+        put(out, self.confrelid);
+        put(out, self.confupdtype);
+        put(out, self.confdeltype);
+        put(out, self.confmatchtype);
+        put(out, self.conislocal);
+        put(out, self.coninhcount);
+        put(out, self.connoinherit);
+        put(out, self.conperiod);
+        put(out, self.conkey.map(Array));
+        put(out, self.confkey.map(Array));
+        put(out, self.conpfeqop.map(Array));
+        put(out, self.conppeqop.map(Array));
+        put(out, self.conffeqop.map(Array));
+        put(out, self.confdelsetcols.map(Array));
+        put(out, self.conexclop.map(Array));
+        put(out, self.conbin.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, conname, connamespace, contype, condeferrable, condeferred,
+        conenforced, convalidated, conrelid, contypid, conindid, conparentid, confrelid,
+        confupdtype, confdeltype, confmatchtype, conislocal, coninhcount, connoinherit,
+        conperiod, conkey, confkey, conpfeqop, conppeqop, conffeqop, confdelsetcols,
+        conexclop, conbin] = values else {
+            return None;
+        };
+        Some(PgConstraint {
+            oid: FromStored::from_stored(*oid)?,
+            conname: FromStored::from_stored(*conname)?,
+            connamespace: FromStored::from_stored(*connamespace)?,
+            contype: FromStored::from_stored(*contype)?,
+            condeferrable: FromStored::from_stored(*condeferrable)?,
+            condeferred: FromStored::from_stored(*condeferred)?,
+            conenforced: FromStored::from_stored(*conenforced)?,
+            convalidated: FromStored::from_stored(*convalidated)?,
+            conrelid: FromStored::from_stored(*conrelid)?,
+            contypid: FromStored::from_stored(*contypid)?,
+            conindid: FromStored::from_stored(*conindid)?,
+            conparentid: FromStored::from_stored(*conparentid)?,
+            confrelid: FromStored::from_stored(*confrelid)?,
+            confupdtype: FromStored::from_stored(*confupdtype)?,
+            confdeltype: FromStored::from_stored(*confdeltype)?,
+            confmatchtype: FromStored::from_stored(*confmatchtype)?,
+            conislocal: FromStored::from_stored(*conislocal)?,
+            coninhcount: FromStored::from_stored(*coninhcount)?,
+            connoinherit: FromStored::from_stored(*connoinherit)?,
+            conperiod: FromStored::from_stored(*conperiod)?,
+            conkey: FromStored::from_stored(*conkey)?,
+            confkey: FromStored::from_stored(*confkey)?,
+            conpfeqop: FromStored::from_stored(*conpfeqop)?,
+            conppeqop: FromStored::from_stored(*conppeqop)?,
+            conffeqop: FromStored::from_stored(*conffeqop)?,
+            confdelsetcols: FromStored::from_stored(*confdelsetcols)?,
+            conexclop: FromStored::from_stored(*conexclop)?,
+            conbin: FromStored::from_stored(*conbin)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgConstraint {
+            oid: self.oid,
+            conname: self.conname.as_str(),
+            connamespace: self.connamespace,
+            contype: self.contype,
+            condeferrable: self.condeferrable,
+            condeferred: self.condeferred,
+            conenforced: self.conenforced,
+            convalidated: self.convalidated,
+            conrelid: self.conrelid,
+            contypid: self.contypid,
+            conindid: self.conindid,
+            conparentid: self.conparentid,
+            confrelid: self.confrelid,
+            confupdtype: self.confupdtype,
+            confdeltype: self.confdeltype,
+            confmatchtype: self.confmatchtype,
+            conislocal: self.conislocal,
+            coninhcount: self.coninhcount,
+            connoinherit: self.connoinherit,
+            conperiod: self.conperiod,
+            conkey: self.conkey,
+            confkey: self.confkey,
+            conpfeqop: self.conpfeqop,
+            conppeqop: self.conppeqop,
+            conffeqop: self.conffeqop,
+            confdelsetcols: self.confdelsetcols,
+            conexclop: self.conexclop,
+            conbin: self.conbin.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_constraint`, in the order of `oid`.
@@ -7448,15 +8171,56 @@ impl CatalogTable for PgConstraint {
 
 /// A row of `pg_conversion`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgConversion {
+pub struct PgConversion<S = &'static str> {
     pub oid: Oid,
-    pub conname: &'static str,
+    pub conname: S,
     pub connamespace: Oid,
     pub conowner: Oid,
     pub conforencoding: i32,
     pub contoencoding: i32,
     pub conproc: Oid,
     pub condefault: bool,
+}
+impl StoredRow for PgConversion<String> {
+    type Ref<'a> = PgConversion<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.conname.as_str()));
+        put(out, self.connamespace);
+        put(out, self.conowner);
+        put(out, self.conforencoding);
+        put(out, self.contoencoding);
+        put(out, self.conproc);
+        put(out, self.condefault);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, conname, connamespace, conowner, conforencoding, contoencoding,
+        conproc, condefault] = values else {
+            return None;
+        };
+        Some(PgConversion {
+            oid: FromStored::from_stored(*oid)?,
+            conname: FromStored::from_stored(*conname)?,
+            connamespace: FromStored::from_stored(*connamespace)?,
+            conowner: FromStored::from_stored(*conowner)?,
+            conforencoding: FromStored::from_stored(*conforencoding)?,
+            contoencoding: FromStored::from_stored(*contoencoding)?,
+            conproc: FromStored::from_stored(*conproc)?,
+            condefault: FromStored::from_stored(*condefault)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgConversion {
+            oid: self.oid,
+            conname: self.conname.as_str(),
+            connamespace: self.connamespace,
+            conowner: self.conowner,
+            conforencoding: self.conforencoding,
+            contoencoding: self.contoencoding,
+            conproc: self.conproc,
+            condefault: self.condefault,
+        }
+    }
 }
 
 /// The built-in rows of `pg_conversion`, in the order of `oid`.
@@ -7627,9 +8391,9 @@ impl CatalogTable for PgConversion {
 
 /// A row of `pg_database`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgDatabase {
+pub struct PgDatabase<S = &'static str> {
     pub oid: Oid,
-    pub datname: &'static str,
+    pub datname: S,
     pub datdba: Oid,
     pub encoding: i32,
     pub datlocprovider: char,
@@ -7640,12 +8404,85 @@ pub struct PgDatabase {
     pub datfrozenxid: u32,
     pub datminmxid: u32,
     pub dattablespace: Oid,
-    pub datcollate: &'static str,
-    pub datctype: &'static str,
-    pub datlocale: Option<&'static str>,
-    pub daticurules: Option<&'static str>,
-    pub datcollversion: Option<&'static str>,
+    pub datcollate: S,
+    pub datctype: S,
+    pub datlocale: Option<S>,
+    pub daticurules: Option<S>,
+    pub datcollversion: Option<S>,
     pub datacl: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgDatabase<String> {
+    type Ref<'a> = PgDatabase<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.datname.as_str()));
+        put(out, self.datdba);
+        put(out, self.encoding);
+        put(out, self.datlocprovider);
+        put(out, self.datistemplate);
+        put(out, self.datallowconn);
+        put(out, self.dathasloginevt);
+        put(out, self.datconnlimit);
+        put(out, self.datfrozenxid);
+        put(out, self.datminmxid);
+        put(out, self.dattablespace);
+        put(out, Owned(self.datcollate.as_str()));
+        put(out, Owned(self.datctype.as_str()));
+        put(out, self.datlocale.as_deref().map(Owned));
+        put(out, self.daticurules.as_deref().map(Owned));
+        put(out, self.datcollversion.as_deref().map(Owned));
+        put(out, self.datacl.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, datname, datdba, encoding, datlocprovider, datistemplate, datallowconn,
+        dathasloginevt, datconnlimit, datfrozenxid, datminmxid, dattablespace,
+        datcollate, datctype, datlocale, daticurules, datcollversion, datacl] = values
+        else {
+            return None;
+        };
+        Some(PgDatabase {
+            oid: FromStored::from_stored(*oid)?,
+            datname: FromStored::from_stored(*datname)?,
+            datdba: FromStored::from_stored(*datdba)?,
+            encoding: FromStored::from_stored(*encoding)?,
+            datlocprovider: FromStored::from_stored(*datlocprovider)?,
+            datistemplate: FromStored::from_stored(*datistemplate)?,
+            datallowconn: FromStored::from_stored(*datallowconn)?,
+            dathasloginevt: FromStored::from_stored(*dathasloginevt)?,
+            datconnlimit: FromStored::from_stored(*datconnlimit)?,
+            datfrozenxid: FromStored::from_stored(*datfrozenxid)?,
+            datminmxid: FromStored::from_stored(*datminmxid)?,
+            dattablespace: FromStored::from_stored(*dattablespace)?,
+            datcollate: FromStored::from_stored(*datcollate)?,
+            datctype: FromStored::from_stored(*datctype)?,
+            datlocale: FromStored::from_stored(*datlocale)?,
+            daticurules: FromStored::from_stored(*daticurules)?,
+            datcollversion: FromStored::from_stored(*datcollversion)?,
+            datacl: FromStored::from_stored(*datacl)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgDatabase {
+            oid: self.oid,
+            datname: self.datname.as_str(),
+            datdba: self.datdba,
+            encoding: self.encoding,
+            datlocprovider: self.datlocprovider,
+            datistemplate: self.datistemplate,
+            datallowconn: self.datallowconn,
+            dathasloginevt: self.dathasloginevt,
+            datconnlimit: self.datconnlimit,
+            datfrozenxid: self.datfrozenxid,
+            datminmxid: self.datminmxid,
+            dattablespace: self.dattablespace,
+            datcollate: self.datcollate.as_str(),
+            datctype: self.datctype.as_str(),
+            datlocale: self.datlocale.as_deref(),
+            daticurules: self.daticurules.as_deref(),
+            datcollversion: self.datcollversion.as_deref(),
+            datacl: self.datacl,
+        }
+    }
 }
 
 /// The built-in rows of `pg_database`, in the order of `oid`.
@@ -7696,6 +8533,31 @@ pub struct PgDbRoleSetting {
     pub setrole: Oid,
     pub setconfig: Option<&'static [&'static str]>,
 }
+impl StoredRow for PgDbRoleSetting {
+    type Ref<'a> = PgDbRoleSetting;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.setdatabase);
+        put(out, self.setrole);
+        put(out, self.setconfig.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [setdatabase, setrole, setconfig] = values else {
+            return None;
+        };
+        Some(PgDbRoleSetting {
+            setdatabase: FromStored::from_stored(*setdatabase)?,
+            setrole: FromStored::from_stored(*setrole)?,
+            setconfig: FromStored::from_stored(*setconfig)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgDbRoleSetting {
+            setdatabase: self.setdatabase,
+            setrole: self.setrole,
+            setconfig: self.setconfig,
+        }
+    }
+}
 
 /// The built-in rows of `pg_db_role_setting`, in the order of `(setdatabase, setrole)`.
 pub static PG_DB_ROLE_SETTING: [PgDbRoleSetting; 0] = [
@@ -7703,7 +8565,7 @@ pub static PG_DB_ROLE_SETTING: [PgDbRoleSetting; 0] = [
 
 impl CatalogRow for PgDbRoleSetting {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.setdatabase); put(out, self.setrole); put(out, self.setconfig.map(Array));
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -7736,6 +8598,37 @@ pub struct PgDefaultAcl {
     pub defaclobjtype: char,
     pub defaclacl: &'static [&'static str],
 }
+impl StoredRow for PgDefaultAcl {
+    type Ref<'a> = PgDefaultAcl;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.defaclrole);
+        put(out, self.defaclnamespace);
+        put(out, self.defaclobjtype);
+        put(out, Array(self.defaclacl));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, defaclrole, defaclnamespace, defaclobjtype, defaclacl] = values else {
+            return None;
+        };
+        Some(PgDefaultAcl {
+            oid: FromStored::from_stored(*oid)?,
+            defaclrole: FromStored::from_stored(*defaclrole)?,
+            defaclnamespace: FromStored::from_stored(*defaclnamespace)?,
+            defaclobjtype: FromStored::from_stored(*defaclobjtype)?,
+            defaclacl: FromStored::from_stored(*defaclacl)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgDefaultAcl {
+            oid: self.oid,
+            defaclrole: self.defaclrole,
+            defaclnamespace: self.defaclnamespace,
+            defaclobjtype: self.defaclobjtype,
+            defaclacl: self.defaclacl,
+        }
+    }
+}
 
 /// The built-in rows of `pg_default_acl`, in the order of `oid`.
 pub static PG_DEFAULT_ACL: [PgDefaultAcl; 0] = [
@@ -7751,7 +8644,7 @@ impl PgDefaultAcl {
 
 impl CatalogRow for PgDefaultAcl {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.defaclrole); put(out, self.defaclnamespace); put(out, self.defaclobjtype); put(out, Array(self.defaclacl));
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -7785,6 +8678,44 @@ pub struct PgDepend {
     pub refobjid: Oid,
     pub refobjsubid: i32,
     pub deptype: char,
+}
+impl StoredRow for PgDepend {
+    type Ref<'a> = PgDepend;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.classid);
+        put(out, self.objid);
+        put(out, self.objsubid);
+        put(out, self.refclassid);
+        put(out, self.refobjid);
+        put(out, self.refobjsubid);
+        put(out, self.deptype);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype] = values
+        else {
+            return None;
+        };
+        Some(PgDepend {
+            classid: FromStored::from_stored(*classid)?,
+            objid: FromStored::from_stored(*objid)?,
+            objsubid: FromStored::from_stored(*objsubid)?,
+            refclassid: FromStored::from_stored(*refclassid)?,
+            refobjid: FromStored::from_stored(*refobjid)?,
+            refobjsubid: FromStored::from_stored(*refobjsubid)?,
+            deptype: FromStored::from_stored(*deptype)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgDepend {
+            classid: self.classid,
+            objid: self.objid,
+            objsubid: self.objsubid,
+            refclassid: self.refclassid,
+            refobjid: self.refobjid,
+            refobjsubid: self.refobjsubid,
+            deptype: self.deptype,
+        }
+    }
 }
 
 /// The built-in rows of `pg_depend`, in the order of `initdb.bki`.
@@ -9518,7 +10449,7 @@ pub static PG_DEPEND: [PgDepend; 1725] = [
 
 impl CatalogRow for PgDepend {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.classid); put(out, self.objid); put(out, self.objsubid); put(out, self.refclassid); put(out, self.refobjid); put(out, self.refobjsubid); put(out, self.deptype);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -9544,11 +10475,39 @@ impl CatalogTable for PgDepend {
 
 /// A row of `pg_description`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgDescription {
+pub struct PgDescription<S = &'static str> {
     pub objoid: Oid,
     pub classoid: Oid,
     pub objsubid: i32,
-    pub description: &'static str,
+    pub description: S,
+}
+impl StoredRow for PgDescription<String> {
+    type Ref<'a> = PgDescription<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid);
+        put(out, self.classoid);
+        put(out, self.objsubid);
+        put(out, Owned(self.description.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [objoid, classoid, objsubid, description] = values else {
+            return None;
+        };
+        Some(PgDescription {
+            objoid: FromStored::from_stored(*objoid)?,
+            classoid: FromStored::from_stored(*classoid)?,
+            objsubid: FromStored::from_stored(*objsubid)?,
+            description: FromStored::from_stored(*description)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgDescription {
+            objoid: self.objoid,
+            classoid: self.classoid,
+            objsubid: self.objsubid,
+            description: self.description.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_description`, in the order of `(objoid, classoid, objsubid)`.
@@ -14955,11 +15914,39 @@ impl CatalogTable for PgDescription {
 
 /// A row of `pg_enum`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgEnum {
+pub struct PgEnum<S = &'static str> {
     pub oid: Oid,
     pub enumtypid: Oid,
     pub enumsortorder: f32,
-    pub enumlabel: &'static str,
+    pub enumlabel: S,
+}
+impl StoredRow for PgEnum<String> {
+    type Ref<'a> = PgEnum<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.enumtypid);
+        put(out, self.enumsortorder);
+        put(out, Owned(self.enumlabel.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, enumtypid, enumsortorder, enumlabel] = values else {
+            return None;
+        };
+        Some(PgEnum {
+            oid: FromStored::from_stored(*oid)?,
+            enumtypid: FromStored::from_stored(*enumtypid)?,
+            enumsortorder: FromStored::from_stored(*enumsortorder)?,
+            enumlabel: FromStored::from_stored(*enumlabel)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgEnum {
+            oid: self.oid,
+            enumtypid: self.enumtypid,
+            enumsortorder: self.enumsortorder,
+            enumlabel: self.enumlabel.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_enum`, in the order of `oid`.
@@ -15002,14 +15989,52 @@ impl CatalogTable for PgEnum {
 
 /// A row of `pg_event_trigger`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgEventTrigger {
+pub struct PgEventTrigger<S = &'static str> {
     pub oid: Oid,
-    pub evtname: &'static str,
-    pub evtevent: &'static str,
+    pub evtname: S,
+    pub evtevent: S,
     pub evtowner: Oid,
     pub evtfoid: Oid,
     pub evtenabled: char,
     pub evttags: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgEventTrigger<String> {
+    type Ref<'a> = PgEventTrigger<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.evtname.as_str()));
+        put(out, Owned(self.evtevent.as_str()));
+        put(out, self.evtowner);
+        put(out, self.evtfoid);
+        put(out, self.evtenabled);
+        put(out, self.evttags.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, evtname, evtevent, evtowner, evtfoid, evtenabled, evttags] = values
+        else {
+            return None;
+        };
+        Some(PgEventTrigger {
+            oid: FromStored::from_stored(*oid)?,
+            evtname: FromStored::from_stored(*evtname)?,
+            evtevent: FromStored::from_stored(*evtevent)?,
+            evtowner: FromStored::from_stored(*evtowner)?,
+            evtfoid: FromStored::from_stored(*evtfoid)?,
+            evtenabled: FromStored::from_stored(*evtenabled)?,
+            evttags: FromStored::from_stored(*evttags)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgEventTrigger {
+            oid: self.oid,
+            evtname: self.evtname.as_str(),
+            evtevent: self.evtevent.as_str(),
+            evtowner: self.evtowner,
+            evtfoid: self.evtfoid,
+            evtenabled: self.evtenabled,
+            evttags: self.evttags,
+        }
+    }
 }
 
 /// The built-in rows of `pg_event_trigger`, in the order of `oid`.
@@ -15052,15 +16077,56 @@ impl CatalogTable for PgEventTrigger {
 
 /// A row of `pg_extension`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgExtension {
+pub struct PgExtension<S = &'static str> {
     pub oid: Oid,
-    pub extname: &'static str,
+    pub extname: S,
     pub extowner: Oid,
     pub extnamespace: Oid,
     pub extrelocatable: bool,
-    pub extversion: &'static str,
+    pub extversion: S,
     pub extconfig: Option<&'static [Oid]>,
     pub extcondition: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgExtension<String> {
+    type Ref<'a> = PgExtension<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.extname.as_str()));
+        put(out, self.extowner);
+        put(out, self.extnamespace);
+        put(out, self.extrelocatable);
+        put(out, Owned(self.extversion.as_str()));
+        put(out, self.extconfig.map(Array));
+        put(out, self.extcondition.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, extname, extowner, extnamespace, extrelocatable, extversion, extconfig,
+        extcondition] = values else {
+            return None;
+        };
+        Some(PgExtension {
+            oid: FromStored::from_stored(*oid)?,
+            extname: FromStored::from_stored(*extname)?,
+            extowner: FromStored::from_stored(*extowner)?,
+            extnamespace: FromStored::from_stored(*extnamespace)?,
+            extrelocatable: FromStored::from_stored(*extrelocatable)?,
+            extversion: FromStored::from_stored(*extversion)?,
+            extconfig: FromStored::from_stored(*extconfig)?,
+            extcondition: FromStored::from_stored(*extcondition)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgExtension {
+            oid: self.oid,
+            extname: self.extname.as_str(),
+            extowner: self.extowner,
+            extnamespace: self.extnamespace,
+            extrelocatable: self.extrelocatable,
+            extversion: self.extversion.as_str(),
+            extconfig: self.extconfig,
+            extcondition: self.extcondition,
+        }
+    }
 }
 
 /// The built-in rows of `pg_extension`, in the order of `oid`.
@@ -15104,14 +16170,52 @@ impl CatalogTable for PgExtension {
 
 /// A row of `pg_foreign_data_wrapper`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgForeignDataWrapper {
+pub struct PgForeignDataWrapper<S = &'static str> {
     pub oid: Oid,
-    pub fdwname: &'static str,
+    pub fdwname: S,
     pub fdwowner: Oid,
     pub fdwhandler: Oid,
     pub fdwvalidator: Oid,
     pub fdwacl: Option<&'static [&'static str]>,
     pub fdwoptions: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgForeignDataWrapper<String> {
+    type Ref<'a> = PgForeignDataWrapper<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.fdwname.as_str()));
+        put(out, self.fdwowner);
+        put(out, self.fdwhandler);
+        put(out, self.fdwvalidator);
+        put(out, self.fdwacl.map(Array));
+        put(out, self.fdwoptions.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, fdwname, fdwowner, fdwhandler, fdwvalidator, fdwacl, fdwoptions] = values
+        else {
+            return None;
+        };
+        Some(PgForeignDataWrapper {
+            oid: FromStored::from_stored(*oid)?,
+            fdwname: FromStored::from_stored(*fdwname)?,
+            fdwowner: FromStored::from_stored(*fdwowner)?,
+            fdwhandler: FromStored::from_stored(*fdwhandler)?,
+            fdwvalidator: FromStored::from_stored(*fdwvalidator)?,
+            fdwacl: FromStored::from_stored(*fdwacl)?,
+            fdwoptions: FromStored::from_stored(*fdwoptions)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgForeignDataWrapper {
+            oid: self.oid,
+            fdwname: self.fdwname.as_str(),
+            fdwowner: self.fdwowner,
+            fdwhandler: self.fdwhandler,
+            fdwvalidator: self.fdwvalidator,
+            fdwacl: self.fdwacl,
+            fdwoptions: self.fdwoptions,
+        }
+    }
 }
 
 /// The built-in rows of `pg_foreign_data_wrapper`, in the order of `oid`.
@@ -15156,15 +16260,56 @@ impl CatalogTable for PgForeignDataWrapper {
 
 /// A row of `pg_foreign_server`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgForeignServer {
+pub struct PgForeignServer<S = &'static str> {
     pub oid: Oid,
-    pub srvname: &'static str,
+    pub srvname: S,
     pub srvowner: Oid,
     pub srvfdw: Oid,
-    pub srvtype: Option<&'static str>,
-    pub srvversion: Option<&'static str>,
+    pub srvtype: Option<S>,
+    pub srvversion: Option<S>,
     pub srvacl: Option<&'static [&'static str]>,
     pub srvoptions: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgForeignServer<String> {
+    type Ref<'a> = PgForeignServer<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.srvname.as_str()));
+        put(out, self.srvowner);
+        put(out, self.srvfdw);
+        put(out, self.srvtype.as_deref().map(Owned));
+        put(out, self.srvversion.as_deref().map(Owned));
+        put(out, self.srvacl.map(Array));
+        put(out, self.srvoptions.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, srvname, srvowner, srvfdw, srvtype, srvversion, srvacl, srvoptions] = values
+        else {
+            return None;
+        };
+        Some(PgForeignServer {
+            oid: FromStored::from_stored(*oid)?,
+            srvname: FromStored::from_stored(*srvname)?,
+            srvowner: FromStored::from_stored(*srvowner)?,
+            srvfdw: FromStored::from_stored(*srvfdw)?,
+            srvtype: FromStored::from_stored(*srvtype)?,
+            srvversion: FromStored::from_stored(*srvversion)?,
+            srvacl: FromStored::from_stored(*srvacl)?,
+            srvoptions: FromStored::from_stored(*srvoptions)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgForeignServer {
+            oid: self.oid,
+            srvname: self.srvname.as_str(),
+            srvowner: self.srvowner,
+            srvfdw: self.srvfdw,
+            srvtype: self.srvtype.as_deref(),
+            srvversion: self.srvversion.as_deref(),
+            srvacl: self.srvacl,
+            srvoptions: self.srvoptions,
+        }
+    }
 }
 
 /// The built-in rows of `pg_foreign_server`, in the order of `oid`.
@@ -15212,6 +16357,31 @@ pub struct PgForeignTable {
     pub ftserver: Oid,
     pub ftoptions: Option<&'static [&'static str]>,
 }
+impl StoredRow for PgForeignTable {
+    type Ref<'a> = PgForeignTable;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.ftrelid);
+        put(out, self.ftserver);
+        put(out, self.ftoptions.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [ftrelid, ftserver, ftoptions] = values else {
+            return None;
+        };
+        Some(PgForeignTable {
+            ftrelid: FromStored::from_stored(*ftrelid)?,
+            ftserver: FromStored::from_stored(*ftserver)?,
+            ftoptions: FromStored::from_stored(*ftoptions)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgForeignTable {
+            ftrelid: self.ftrelid,
+            ftserver: self.ftserver,
+            ftoptions: self.ftoptions,
+        }
+    }
+}
 
 /// The built-in rows of `pg_foreign_table`, in the order of `ftrelid`.
 pub static PG_FOREIGN_TABLE: [PgForeignTable; 0] = [
@@ -15229,7 +16399,7 @@ impl PgForeignTable {
 
 impl CatalogRow for PgForeignTable {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.ftrelid); put(out, self.ftserver); put(out, self.ftoptions.map(Array));
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -15255,7 +16425,7 @@ impl CatalogTable for PgForeignTable {
 
 /// A row of `pg_index`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgIndex {
+pub struct PgIndex<S = &'static str> {
     pub indexrelid: Oid,
     pub indrelid: Oid,
     pub indnatts: i16,
@@ -15275,8 +16445,90 @@ pub struct PgIndex {
     pub indcollation: &'static [Oid],
     pub indclass: &'static [Oid],
     pub indoption: &'static [i16],
-    pub indexprs: Option<&'static str>,
-    pub indpred: Option<&'static str>,
+    pub indexprs: Option<S>,
+    pub indpred: Option<S>,
+}
+impl StoredRow for PgIndex<String> {
+    type Ref<'a> = PgIndex<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.indexrelid);
+        put(out, self.indrelid);
+        put(out, self.indnatts);
+        put(out, self.indnkeyatts);
+        put(out, self.indisunique);
+        put(out, self.indnullsnotdistinct);
+        put(out, self.indisprimary);
+        put(out, self.indisexclusion);
+        put(out, self.indimmediate);
+        put(out, self.indisclustered);
+        put(out, self.indisvalid);
+        put(out, self.indcheckxmin);
+        put(out, self.indisready);
+        put(out, self.indislive);
+        put(out, self.indisreplident);
+        put(out, Vector(self.indkey));
+        put(out, Vector(self.indcollation));
+        put(out, Vector(self.indclass));
+        put(out, Vector(self.indoption));
+        put(out, self.indexprs.as_deref().map(Owned));
+        put(out, self.indpred.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [indexrelid, indrelid, indnatts, indnkeyatts, indisunique,
+        indnullsnotdistinct, indisprimary, indisexclusion, indimmediate, indisclustered,
+        indisvalid, indcheckxmin, indisready, indislive, indisreplident, indkey,
+        indcollation, indclass, indoption, indexprs, indpred] = values else {
+            return None;
+        };
+        Some(PgIndex {
+            indexrelid: FromStored::from_stored(*indexrelid)?,
+            indrelid: FromStored::from_stored(*indrelid)?,
+            indnatts: FromStored::from_stored(*indnatts)?,
+            indnkeyatts: FromStored::from_stored(*indnkeyatts)?,
+            indisunique: FromStored::from_stored(*indisunique)?,
+            indnullsnotdistinct: FromStored::from_stored(*indnullsnotdistinct)?,
+            indisprimary: FromStored::from_stored(*indisprimary)?,
+            indisexclusion: FromStored::from_stored(*indisexclusion)?,
+            indimmediate: FromStored::from_stored(*indimmediate)?,
+            indisclustered: FromStored::from_stored(*indisclustered)?,
+            indisvalid: FromStored::from_stored(*indisvalid)?,
+            indcheckxmin: FromStored::from_stored(*indcheckxmin)?,
+            indisready: FromStored::from_stored(*indisready)?,
+            indislive: FromStored::from_stored(*indislive)?,
+            indisreplident: FromStored::from_stored(*indisreplident)?,
+            indkey: FromStored::from_stored(*indkey)?,
+            indcollation: FromStored::from_stored(*indcollation)?,
+            indclass: FromStored::from_stored(*indclass)?,
+            indoption: FromStored::from_stored(*indoption)?,
+            indexprs: FromStored::from_stored(*indexprs)?,
+            indpred: FromStored::from_stored(*indpred)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgIndex {
+            indexrelid: self.indexrelid,
+            indrelid: self.indrelid,
+            indnatts: self.indnatts,
+            indnkeyatts: self.indnkeyatts,
+            indisunique: self.indisunique,
+            indnullsnotdistinct: self.indnullsnotdistinct,
+            indisprimary: self.indisprimary,
+            indisexclusion: self.indisexclusion,
+            indimmediate: self.indimmediate,
+            indisclustered: self.indisclustered,
+            indisvalid: self.indisvalid,
+            indcheckxmin: self.indcheckxmin,
+            indisready: self.indisready,
+            indislive: self.indislive,
+            indisreplident: self.indisreplident,
+            indkey: self.indkey,
+            indcollation: self.indcollation,
+            indclass: self.indclass,
+            indoption: self.indoption,
+            indexprs: self.indexprs.as_deref(),
+            indpred: self.indpred.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_index`, in the order of `indexrelid`.
@@ -15490,6 +16742,34 @@ pub struct PgInherits {
     pub inhseqno: i32,
     pub inhdetachpending: bool,
 }
+impl StoredRow for PgInherits {
+    type Ref<'a> = PgInherits;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.inhrelid);
+        put(out, self.inhparent);
+        put(out, self.inhseqno);
+        put(out, self.inhdetachpending);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [inhrelid, inhparent, inhseqno, inhdetachpending] = values else {
+            return None;
+        };
+        Some(PgInherits {
+            inhrelid: FromStored::from_stored(*inhrelid)?,
+            inhparent: FromStored::from_stored(*inhparent)?,
+            inhseqno: FromStored::from_stored(*inhseqno)?,
+            inhdetachpending: FromStored::from_stored(*inhdetachpending)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgInherits {
+            inhrelid: self.inhrelid,
+            inhparent: self.inhparent,
+            inhseqno: self.inhseqno,
+            inhdetachpending: self.inhdetachpending,
+        }
+    }
+}
 
 /// The built-in rows of `pg_inherits`, in the order of `(inhrelid, inhseqno)`.
 pub static PG_INHERITS: [PgInherits; 0] = [
@@ -15497,7 +16777,7 @@ pub static PG_INHERITS: [PgInherits; 0] = [
 
 impl CatalogRow for PgInherits {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.inhrelid); put(out, self.inhparent); put(out, self.inhseqno); put(out, self.inhdetachpending);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -15529,6 +16809,37 @@ pub struct PgInitPrivs {
     pub objsubid: i32,
     pub privtype: char,
     pub initprivs: &'static [&'static str],
+}
+impl StoredRow for PgInitPrivs {
+    type Ref<'a> = PgInitPrivs;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid);
+        put(out, self.classoid);
+        put(out, self.objsubid);
+        put(out, self.privtype);
+        put(out, Array(self.initprivs));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [objoid, classoid, objsubid, privtype, initprivs] = values else {
+            return None;
+        };
+        Some(PgInitPrivs {
+            objoid: FromStored::from_stored(*objoid)?,
+            classoid: FromStored::from_stored(*classoid)?,
+            objsubid: FromStored::from_stored(*objsubid)?,
+            privtype: FromStored::from_stored(*privtype)?,
+            initprivs: FromStored::from_stored(*initprivs)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgInitPrivs {
+            objoid: self.objoid,
+            classoid: self.classoid,
+            objsubid: self.objsubid,
+            privtype: self.privtype,
+            initprivs: self.initprivs,
+        }
+    }
 }
 
 /// The built-in rows of `pg_init_privs`, in the order of `(objoid, classoid, objsubid)`.
@@ -15766,7 +17077,7 @@ pub static PG_INIT_PRIVS: [PgInitPrivs; 229] = [
 
 impl CatalogRow for PgInitPrivs {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.objoid); put(out, self.classoid); put(out, self.objsubid); put(out, self.privtype); put(out, Array(self.initprivs));
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -15792,9 +17103,9 @@ impl CatalogTable for PgInitPrivs {
 
 /// A row of `pg_language`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgLanguage {
+pub struct PgLanguage<S = &'static str> {
     pub oid: Oid,
-    pub lanname: &'static str,
+    pub lanname: S,
     pub lanowner: Oid,
     pub lanispl: bool,
     pub lanpltrusted: bool,
@@ -15802,6 +17113,50 @@ pub struct PgLanguage {
     pub laninline: Oid,
     pub lanvalidator: Oid,
     pub lanacl: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgLanguage<String> {
+    type Ref<'a> = PgLanguage<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.lanname.as_str()));
+        put(out, self.lanowner);
+        put(out, self.lanispl);
+        put(out, self.lanpltrusted);
+        put(out, self.lanplcallfoid);
+        put(out, self.laninline);
+        put(out, self.lanvalidator);
+        put(out, self.lanacl.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, lanname, lanowner, lanispl, lanpltrusted, lanplcallfoid, laninline,
+        lanvalidator, lanacl] = values else {
+            return None;
+        };
+        Some(PgLanguage {
+            oid: FromStored::from_stored(*oid)?,
+            lanname: FromStored::from_stored(*lanname)?,
+            lanowner: FromStored::from_stored(*lanowner)?,
+            lanispl: FromStored::from_stored(*lanispl)?,
+            lanpltrusted: FromStored::from_stored(*lanpltrusted)?,
+            lanplcallfoid: FromStored::from_stored(*lanplcallfoid)?,
+            laninline: FromStored::from_stored(*laninline)?,
+            lanvalidator: FromStored::from_stored(*lanvalidator)?,
+            lanacl: FromStored::from_stored(*lanacl)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgLanguage {
+            oid: self.oid,
+            lanname: self.lanname.as_str(),
+            lanowner: self.lanowner,
+            lanispl: self.lanispl,
+            lanpltrusted: self.lanpltrusted,
+            lanplcallfoid: self.lanplcallfoid,
+            laninline: self.laninline,
+            lanvalidator: self.lanvalidator,
+            lanacl: self.lanacl,
+        }
+    }
 }
 
 /// The built-in rows of `pg_language`, in the order of `oid`.
@@ -15848,10 +17203,35 @@ impl CatalogTable for PgLanguage {
 
 /// A row of `pg_largeobject`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgLargeobject {
+pub struct PgLargeobject<S = &'static str> {
     pub loid: Oid,
     pub pageno: i32,
-    pub data: &'static str,
+    pub data: S,
+}
+impl StoredRow for PgLargeobject<String> {
+    type Ref<'a> = PgLargeobject<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.loid);
+        put(out, self.pageno);
+        put(out, Owned(self.data.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [loid, pageno, data] = values else {
+            return None;
+        };
+        Some(PgLargeobject {
+            loid: FromStored::from_stored(*loid)?,
+            pageno: FromStored::from_stored(*pageno)?,
+            data: FromStored::from_stored(*data)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgLargeobject {
+            loid: self.loid,
+            pageno: self.pageno,
+            data: self.data.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_largeobject`, in the order of `(loid, pageno)`.
@@ -15891,6 +17271,31 @@ pub struct PgLargeobjectMetadata {
     pub lomowner: Oid,
     pub lomacl: Option<&'static [&'static str]>,
 }
+impl StoredRow for PgLargeobjectMetadata {
+    type Ref<'a> = PgLargeobjectMetadata;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.lomowner);
+        put(out, self.lomacl.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, lomowner, lomacl] = values else {
+            return None;
+        };
+        Some(PgLargeobjectMetadata {
+            oid: FromStored::from_stored(*oid)?,
+            lomowner: FromStored::from_stored(*lomowner)?,
+            lomacl: FromStored::from_stored(*lomacl)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgLargeobjectMetadata {
+            oid: self.oid,
+            lomowner: self.lomowner,
+            lomacl: self.lomacl,
+        }
+    }
+}
 
 /// The built-in rows of `pg_largeobject_metadata`, in the order of `oid`.
 pub static PG_LARGEOBJECT_METADATA: [PgLargeobjectMetadata; 0] = [
@@ -15908,7 +17313,7 @@ impl PgLargeobjectMetadata {
 
 impl CatalogRow for PgLargeobjectMetadata {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.lomowner); put(out, self.lomacl.map(Array));
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -15934,11 +17339,39 @@ impl CatalogTable for PgLargeobjectMetadata {
 
 /// A row of `pg_namespace`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgNamespace {
+pub struct PgNamespace<S = &'static str> {
     pub oid: Oid,
-    pub nspname: &'static str,
+    pub nspname: S,
     pub nspowner: Oid,
     pub nspacl: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgNamespace<String> {
+    type Ref<'a> = PgNamespace<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.nspname.as_str()));
+        put(out, self.nspowner);
+        put(out, self.nspacl.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, nspname, nspowner, nspacl] = values else {
+            return None;
+        };
+        Some(PgNamespace {
+            oid: FromStored::from_stored(*oid)?,
+            nspname: FromStored::from_stored(*nspname)?,
+            nspowner: FromStored::from_stored(*nspowner)?,
+            nspacl: FromStored::from_stored(*nspacl)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgNamespace {
+            oid: self.oid,
+            nspname: self.nspname.as_str(),
+            nspowner: self.nspowner,
+            nspacl: self.nspacl,
+        }
+    }
 }
 
 /// The built-in rows of `pg_namespace`, in the order of `oid`.
@@ -15985,16 +17418,60 @@ impl CatalogTable for PgNamespace {
 
 /// A row of `pg_opclass`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgOpclass {
+pub struct PgOpclass<S = &'static str> {
     pub oid: Oid,
     pub opcmethod: Oid,
-    pub opcname: &'static str,
+    pub opcname: S,
     pub opcnamespace: Oid,
     pub opcowner: Oid,
     pub opcfamily: Oid,
     pub opcintype: Oid,
     pub opcdefault: bool,
     pub opckeytype: Oid,
+}
+impl StoredRow for PgOpclass<String> {
+    type Ref<'a> = PgOpclass<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.opcmethod);
+        put(out, Owned(self.opcname.as_str()));
+        put(out, self.opcnamespace);
+        put(out, self.opcowner);
+        put(out, self.opcfamily);
+        put(out, self.opcintype);
+        put(out, self.opcdefault);
+        put(out, self.opckeytype);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, opcmethod, opcname, opcnamespace, opcowner, opcfamily, opcintype,
+        opcdefault, opckeytype] = values else {
+            return None;
+        };
+        Some(PgOpclass {
+            oid: FromStored::from_stored(*oid)?,
+            opcmethod: FromStored::from_stored(*opcmethod)?,
+            opcname: FromStored::from_stored(*opcname)?,
+            opcnamespace: FromStored::from_stored(*opcnamespace)?,
+            opcowner: FromStored::from_stored(*opcowner)?,
+            opcfamily: FromStored::from_stored(*opcfamily)?,
+            opcintype: FromStored::from_stored(*opcintype)?,
+            opcdefault: FromStored::from_stored(*opcdefault)?,
+            opckeytype: FromStored::from_stored(*opckeytype)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgOpclass {
+            oid: self.oid,
+            opcmethod: self.opcmethod,
+            opcname: self.opcname.as_str(),
+            opcnamespace: self.opcnamespace,
+            opcowner: self.opcowner,
+            opcfamily: self.opcfamily,
+            opcintype: self.opcintype,
+            opcdefault: self.opcdefault,
+            opckeytype: self.opckeytype,
+        }
+    }
 }
 
 /// The built-in rows of `pg_opclass`, in the order of `oid`.
@@ -16214,9 +17691,9 @@ impl CatalogTable for PgOpclass {
 
 /// A row of `pg_operator`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgOperator {
+pub struct PgOperator<S = &'static str> {
     pub oid: Oid,
-    pub oprname: &'static str,
+    pub oprname: S,
     pub oprnamespace: Oid,
     pub oprowner: Oid,
     pub oprkind: char,
@@ -16230,6 +17707,69 @@ pub struct PgOperator {
     pub oprcode: Oid,
     pub oprrest: Oid,
     pub oprjoin: Oid,
+}
+impl StoredRow for PgOperator<String> {
+    type Ref<'a> = PgOperator<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.oprname.as_str()));
+        put(out, self.oprnamespace);
+        put(out, self.oprowner);
+        put(out, self.oprkind);
+        put(out, self.oprcanmerge);
+        put(out, self.oprcanhash);
+        put(out, self.oprleft);
+        put(out, self.oprright);
+        put(out, self.oprresult);
+        put(out, self.oprcom);
+        put(out, self.oprnegate);
+        put(out, self.oprcode);
+        put(out, self.oprrest);
+        put(out, self.oprjoin);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, oprname, oprnamespace, oprowner, oprkind, oprcanmerge, oprcanhash,
+        oprleft, oprright, oprresult, oprcom, oprnegate, oprcode, oprrest, oprjoin] = values
+        else {
+            return None;
+        };
+        Some(PgOperator {
+            oid: FromStored::from_stored(*oid)?,
+            oprname: FromStored::from_stored(*oprname)?,
+            oprnamespace: FromStored::from_stored(*oprnamespace)?,
+            oprowner: FromStored::from_stored(*oprowner)?,
+            oprkind: FromStored::from_stored(*oprkind)?,
+            oprcanmerge: FromStored::from_stored(*oprcanmerge)?,
+            oprcanhash: FromStored::from_stored(*oprcanhash)?,
+            oprleft: FromStored::from_stored(*oprleft)?,
+            oprright: FromStored::from_stored(*oprright)?,
+            oprresult: FromStored::from_stored(*oprresult)?,
+            oprcom: FromStored::from_stored(*oprcom)?,
+            oprnegate: FromStored::from_stored(*oprnegate)?,
+            oprcode: FromStored::from_stored(*oprcode)?,
+            oprrest: FromStored::from_stored(*oprrest)?,
+            oprjoin: FromStored::from_stored(*oprjoin)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgOperator {
+            oid: self.oid,
+            oprname: self.oprname.as_str(),
+            oprnamespace: self.oprnamespace,
+            oprowner: self.oprowner,
+            oprkind: self.oprkind,
+            oprcanmerge: self.oprcanmerge,
+            oprcanhash: self.oprcanhash,
+            oprleft: self.oprleft,
+            oprright: self.oprright,
+            oprresult: self.oprresult,
+            oprcom: self.oprcom,
+            oprnegate: self.oprnegate,
+            oprcode: self.oprcode,
+            oprrest: self.oprrest,
+            oprjoin: self.oprjoin,
+        }
+    }
 }
 
 /// The built-in rows of `pg_operator`, in the order of `oid`.
@@ -17071,12 +18611,43 @@ impl CatalogTable for PgOperator {
 
 /// A row of `pg_opfamily`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgOpfamily {
+pub struct PgOpfamily<S = &'static str> {
     pub oid: Oid,
     pub opfmethod: Oid,
-    pub opfname: &'static str,
+    pub opfname: S,
     pub opfnamespace: Oid,
     pub opfowner: Oid,
+}
+impl StoredRow for PgOpfamily<String> {
+    type Ref<'a> = PgOpfamily<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.opfmethod);
+        put(out, Owned(self.opfname.as_str()));
+        put(out, self.opfnamespace);
+        put(out, self.opfowner);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, opfmethod, opfname, opfnamespace, opfowner] = values else {
+            return None;
+        };
+        Some(PgOpfamily {
+            oid: FromStored::from_stored(*oid)?,
+            opfmethod: FromStored::from_stored(*opfmethod)?,
+            opfname: FromStored::from_stored(*opfname)?,
+            opfnamespace: FromStored::from_stored(*opfnamespace)?,
+            opfowner: FromStored::from_stored(*opfowner)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgOpfamily {
+            oid: self.oid,
+            opfmethod: self.opfmethod,
+            opfname: self.opfname.as_str(),
+            opfnamespace: self.opfnamespace,
+            opfowner: self.opfowner,
+        }
+    }
 }
 
 /// The built-in rows of `pg_opfamily`, in the order of `oid`.
@@ -17265,10 +18836,35 @@ impl CatalogTable for PgOpfamily {
 
 /// A row of `pg_parameter_acl`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgParameterAcl {
+pub struct PgParameterAcl<S = &'static str> {
     pub oid: Oid,
-    pub parname: &'static str,
+    pub parname: S,
     pub paracl: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgParameterAcl<String> {
+    type Ref<'a> = PgParameterAcl<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.parname.as_str()));
+        put(out, self.paracl.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, parname, paracl] = values else {
+            return None;
+        };
+        Some(PgParameterAcl {
+            oid: FromStored::from_stored(*oid)?,
+            parname: FromStored::from_stored(*parname)?,
+            paracl: FromStored::from_stored(*paracl)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgParameterAcl {
+            oid: self.oid,
+            parname: self.parname.as_str(),
+            paracl: self.paracl,
+        }
+    }
 }
 
 /// The built-in rows of `pg_parameter_acl`, in the order of `oid`.
@@ -17311,7 +18907,7 @@ impl CatalogTable for PgParameterAcl {
 
 /// A row of `pg_partitioned_table`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgPartitionedTable {
+pub struct PgPartitionedTable<S = &'static str> {
     pub partrelid: Oid,
     pub partstrat: char,
     pub partnatts: i16,
@@ -17319,7 +18915,48 @@ pub struct PgPartitionedTable {
     pub partattrs: &'static [i16],
     pub partclass: &'static [Oid],
     pub partcollation: &'static [Oid],
-    pub partexprs: Option<&'static str>,
+    pub partexprs: Option<S>,
+}
+impl StoredRow for PgPartitionedTable<String> {
+    type Ref<'a> = PgPartitionedTable<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.partrelid);
+        put(out, self.partstrat);
+        put(out, self.partnatts);
+        put(out, self.partdefid);
+        put(out, Vector(self.partattrs));
+        put(out, Vector(self.partclass));
+        put(out, Vector(self.partcollation));
+        put(out, self.partexprs.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [partrelid, partstrat, partnatts, partdefid, partattrs, partclass,
+        partcollation, partexprs] = values else {
+            return None;
+        };
+        Some(PgPartitionedTable {
+            partrelid: FromStored::from_stored(*partrelid)?,
+            partstrat: FromStored::from_stored(*partstrat)?,
+            partnatts: FromStored::from_stored(*partnatts)?,
+            partdefid: FromStored::from_stored(*partdefid)?,
+            partattrs: FromStored::from_stored(*partattrs)?,
+            partclass: FromStored::from_stored(*partclass)?,
+            partcollation: FromStored::from_stored(*partcollation)?,
+            partexprs: FromStored::from_stored(*partexprs)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgPartitionedTable {
+            partrelid: self.partrelid,
+            partstrat: self.partstrat,
+            partnatts: self.partnatts,
+            partdefid: self.partdefid,
+            partattrs: self.partattrs,
+            partclass: self.partclass,
+            partcollation: self.partcollation,
+            partexprs: self.partexprs.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_partitioned_table`, in the order of `partrelid`.
@@ -17364,15 +19001,56 @@ impl CatalogTable for PgPartitionedTable {
 
 /// A row of `pg_policy`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgPolicy {
+pub struct PgPolicy<S = &'static str> {
     pub oid: Oid,
-    pub polname: &'static str,
+    pub polname: S,
     pub polrelid: Oid,
     pub polcmd: char,
     pub polpermissive: bool,
     pub polroles: &'static [Oid],
-    pub polqual: Option<&'static str>,
-    pub polwithcheck: Option<&'static str>,
+    pub polqual: Option<S>,
+    pub polwithcheck: Option<S>,
+}
+impl StoredRow for PgPolicy<String> {
+    type Ref<'a> = PgPolicy<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.polname.as_str()));
+        put(out, self.polrelid);
+        put(out, self.polcmd);
+        put(out, self.polpermissive);
+        put(out, Array(self.polroles));
+        put(out, self.polqual.as_deref().map(Owned));
+        put(out, self.polwithcheck.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, polname, polrelid, polcmd, polpermissive, polroles, polqual,
+        polwithcheck] = values else {
+            return None;
+        };
+        Some(PgPolicy {
+            oid: FromStored::from_stored(*oid)?,
+            polname: FromStored::from_stored(*polname)?,
+            polrelid: FromStored::from_stored(*polrelid)?,
+            polcmd: FromStored::from_stored(*polcmd)?,
+            polpermissive: FromStored::from_stored(*polpermissive)?,
+            polroles: FromStored::from_stored(*polroles)?,
+            polqual: FromStored::from_stored(*polqual)?,
+            polwithcheck: FromStored::from_stored(*polwithcheck)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgPolicy {
+            oid: self.oid,
+            polname: self.polname.as_str(),
+            polrelid: self.polrelid,
+            polcmd: self.polcmd,
+            polpermissive: self.polpermissive,
+            polroles: self.polroles,
+            polqual: self.polqual.as_deref(),
+            polwithcheck: self.polwithcheck.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_policy`, in the order of `oid`.
@@ -17415,9 +19093,9 @@ impl CatalogTable for PgPolicy {
 
 /// A row of `pg_proc`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgProc {
+pub struct PgProc<S = &'static str> {
     pub oid: Oid,
-    pub proname: &'static str,
+    pub proname: S,
     pub pronamespace: Oid,
     pub proowner: Oid,
     pub prolang: Oid,
@@ -17439,13 +19117,123 @@ pub struct PgProc {
     pub proallargtypes: Option<&'static [Oid]>,
     pub proargmodes: Option<&'static [char]>,
     pub proargnames: Option<&'static [&'static str]>,
-    pub proargdefaults: Option<&'static str>,
+    pub proargdefaults: Option<S>,
     pub protrftypes: Option<&'static [Oid]>,
-    pub prosrc: &'static str,
-    pub probin: Option<&'static str>,
-    pub prosqlbody: Option<&'static str>,
+    pub prosrc: S,
+    pub probin: Option<S>,
+    pub prosqlbody: Option<S>,
     pub proconfig: Option<&'static [&'static str]>,
     pub proacl: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgProc<String> {
+    type Ref<'a> = PgProc<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.proname.as_str()));
+        put(out, self.pronamespace);
+        put(out, self.proowner);
+        put(out, self.prolang);
+        put(out, self.procost);
+        put(out, self.prorows);
+        put(out, self.provariadic);
+        put(out, self.prosupport);
+        put(out, self.prokind);
+        put(out, self.prosecdef);
+        put(out, self.proleakproof);
+        put(out, self.proisstrict);
+        put(out, self.proretset);
+        put(out, self.provolatile);
+        put(out, self.proparallel);
+        put(out, self.pronargs);
+        put(out, self.pronargdefaults);
+        put(out, self.prorettype);
+        put(out, Vector(self.proargtypes));
+        put(out, self.proallargtypes.map(Array));
+        put(out, self.proargmodes.map(Array));
+        put(out, self.proargnames.map(Array));
+        put(out, self.proargdefaults.as_deref().map(Owned));
+        put(out, self.protrftypes.map(Array));
+        put(out, Owned(self.prosrc.as_str()));
+        put(out, self.probin.as_deref().map(Owned));
+        put(out, self.prosqlbody.as_deref().map(Owned));
+        put(out, self.proconfig.map(Array));
+        put(out, self.proacl.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, proname, pronamespace, proowner, prolang, procost, prorows,
+        provariadic, prosupport, prokind, prosecdef, proleakproof, proisstrict,
+        proretset, provolatile, proparallel, pronargs, pronargdefaults, prorettype,
+        proargtypes, proallargtypes, proargmodes, proargnames, proargdefaults,
+        protrftypes, prosrc, probin, prosqlbody, proconfig, proacl] = values else {
+            return None;
+        };
+        Some(PgProc {
+            oid: FromStored::from_stored(*oid)?,
+            proname: FromStored::from_stored(*proname)?,
+            pronamespace: FromStored::from_stored(*pronamespace)?,
+            proowner: FromStored::from_stored(*proowner)?,
+            prolang: FromStored::from_stored(*prolang)?,
+            procost: FromStored::from_stored(*procost)?,
+            prorows: FromStored::from_stored(*prorows)?,
+            provariadic: FromStored::from_stored(*provariadic)?,
+            prosupport: FromStored::from_stored(*prosupport)?,
+            prokind: FromStored::from_stored(*prokind)?,
+            prosecdef: FromStored::from_stored(*prosecdef)?,
+            proleakproof: FromStored::from_stored(*proleakproof)?,
+            proisstrict: FromStored::from_stored(*proisstrict)?,
+            proretset: FromStored::from_stored(*proretset)?,
+            provolatile: FromStored::from_stored(*provolatile)?,
+            proparallel: FromStored::from_stored(*proparallel)?,
+            pronargs: FromStored::from_stored(*pronargs)?,
+            pronargdefaults: FromStored::from_stored(*pronargdefaults)?,
+            prorettype: FromStored::from_stored(*prorettype)?,
+            proargtypes: FromStored::from_stored(*proargtypes)?,
+            proallargtypes: FromStored::from_stored(*proallargtypes)?,
+            proargmodes: FromStored::from_stored(*proargmodes)?,
+            proargnames: FromStored::from_stored(*proargnames)?,
+            proargdefaults: FromStored::from_stored(*proargdefaults)?,
+            protrftypes: FromStored::from_stored(*protrftypes)?,
+            prosrc: FromStored::from_stored(*prosrc)?,
+            probin: FromStored::from_stored(*probin)?,
+            prosqlbody: FromStored::from_stored(*prosqlbody)?,
+            proconfig: FromStored::from_stored(*proconfig)?,
+            proacl: FromStored::from_stored(*proacl)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgProc {
+            oid: self.oid,
+            proname: self.proname.as_str(),
+            pronamespace: self.pronamespace,
+            proowner: self.proowner,
+            prolang: self.prolang,
+            procost: self.procost,
+            prorows: self.prorows,
+            provariadic: self.provariadic,
+            prosupport: self.prosupport,
+            prokind: self.prokind,
+            prosecdef: self.prosecdef,
+            proleakproof: self.proleakproof,
+            proisstrict: self.proisstrict,
+            proretset: self.proretset,
+            provolatile: self.provolatile,
+            proparallel: self.proparallel,
+            pronargs: self.pronargs,
+            pronargdefaults: self.pronargdefaults,
+            prorettype: self.prorettype,
+            proargtypes: self.proargtypes,
+            proallargtypes: self.proallargtypes,
+            proargmodes: self.proargmodes,
+            proargnames: self.proargnames,
+            proargdefaults: self.proargdefaults.as_deref(),
+            protrftypes: self.protrftypes,
+            prosrc: self.prosrc.as_str(),
+            probin: self.probin.as_deref(),
+            prosqlbody: self.prosqlbody.as_deref(),
+            proconfig: self.proconfig,
+            proacl: self.proacl,
+        }
+    }
 }
 
 /// The built-in rows of `pg_proc`, in the order of `oid`.
@@ -20901,9 +22689,9 @@ impl CatalogTable for PgProc {
 
 /// A row of `pg_publication`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgPublication {
+pub struct PgPublication<S = &'static str> {
     pub oid: Oid,
-    pub pubname: &'static str,
+    pub pubname: S,
     pub pubowner: Oid,
     pub puballtables: bool,
     pub pubinsert: bool,
@@ -20912,6 +22700,53 @@ pub struct PgPublication {
     pub pubtruncate: bool,
     pub pubviaroot: bool,
     pub pubgencols: char,
+}
+impl StoredRow for PgPublication<String> {
+    type Ref<'a> = PgPublication<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.pubname.as_str()));
+        put(out, self.pubowner);
+        put(out, self.puballtables);
+        put(out, self.pubinsert);
+        put(out, self.pubupdate);
+        put(out, self.pubdelete);
+        put(out, self.pubtruncate);
+        put(out, self.pubviaroot);
+        put(out, self.pubgencols);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, pubname, pubowner, puballtables, pubinsert, pubupdate, pubdelete,
+        pubtruncate, pubviaroot, pubgencols] = values else {
+            return None;
+        };
+        Some(PgPublication {
+            oid: FromStored::from_stored(*oid)?,
+            pubname: FromStored::from_stored(*pubname)?,
+            pubowner: FromStored::from_stored(*pubowner)?,
+            puballtables: FromStored::from_stored(*puballtables)?,
+            pubinsert: FromStored::from_stored(*pubinsert)?,
+            pubupdate: FromStored::from_stored(*pubupdate)?,
+            pubdelete: FromStored::from_stored(*pubdelete)?,
+            pubtruncate: FromStored::from_stored(*pubtruncate)?,
+            pubviaroot: FromStored::from_stored(*pubviaroot)?,
+            pubgencols: FromStored::from_stored(*pubgencols)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgPublication {
+            oid: self.oid,
+            pubname: self.pubname.as_str(),
+            pubowner: self.pubowner,
+            puballtables: self.puballtables,
+            pubinsert: self.pubinsert,
+            pubupdate: self.pubupdate,
+            pubdelete: self.pubdelete,
+            pubtruncate: self.pubtruncate,
+            pubviaroot: self.pubviaroot,
+            pubgencols: self.pubgencols,
+        }
+    }
 }
 
 /// The built-in rows of `pg_publication`, in the order of `oid`.
@@ -20959,6 +22794,31 @@ pub struct PgPublicationNamespace {
     pub pnpubid: Oid,
     pub pnnspid: Oid,
 }
+impl StoredRow for PgPublicationNamespace {
+    type Ref<'a> = PgPublicationNamespace;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.pnpubid);
+        put(out, self.pnnspid);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, pnpubid, pnnspid] = values else {
+            return None;
+        };
+        Some(PgPublicationNamespace {
+            oid: FromStored::from_stored(*oid)?,
+            pnpubid: FromStored::from_stored(*pnpubid)?,
+            pnnspid: FromStored::from_stored(*pnnspid)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgPublicationNamespace {
+            oid: self.oid,
+            pnpubid: self.pnpubid,
+            pnnspid: self.pnnspid,
+        }
+    }
+}
 
 /// The built-in rows of `pg_publication_namespace`, in the order of `oid`.
 pub static PG_PUBLICATION_NAMESPACE: [PgPublicationNamespace; 0] = [
@@ -20976,7 +22836,7 @@ impl PgPublicationNamespace {
 
 impl CatalogRow for PgPublicationNamespace {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.pnpubid); put(out, self.pnnspid);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -21002,12 +22862,43 @@ impl CatalogTable for PgPublicationNamespace {
 
 /// A row of `pg_publication_rel`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgPublicationRel {
+pub struct PgPublicationRel<S = &'static str> {
     pub oid: Oid,
     pub prpubid: Oid,
     pub prrelid: Oid,
-    pub prqual: Option<&'static str>,
+    pub prqual: Option<S>,
     pub prattrs: Option<&'static [i16]>,
+}
+impl StoredRow for PgPublicationRel<String> {
+    type Ref<'a> = PgPublicationRel<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.prpubid);
+        put(out, self.prrelid);
+        put(out, self.prqual.as_deref().map(Owned));
+        put(out, self.prattrs.map(Vector));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, prpubid, prrelid, prqual, prattrs] = values else {
+            return None;
+        };
+        Some(PgPublicationRel {
+            oid: FromStored::from_stored(*oid)?,
+            prpubid: FromStored::from_stored(*prpubid)?,
+            prrelid: FromStored::from_stored(*prrelid)?,
+            prqual: FromStored::from_stored(*prqual)?,
+            prattrs: FromStored::from_stored(*prattrs)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgPublicationRel {
+            oid: self.oid,
+            prpubid: self.prpubid,
+            prrelid: self.prrelid,
+            prqual: self.prqual.as_deref(),
+            prattrs: self.prattrs,
+        }
+    }
 }
 
 /// The built-in rows of `pg_publication_rel`, in the order of `oid`.
@@ -21061,6 +22952,44 @@ pub struct PgRange {
     pub rngcanonical: Oid,
     pub rngsubdiff: Oid,
 }
+impl StoredRow for PgRange {
+    type Ref<'a> = PgRange;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.rngtypid);
+        put(out, self.rngsubtype);
+        put(out, self.rngmultitypid);
+        put(out, self.rngcollation);
+        put(out, self.rngsubopc);
+        put(out, self.rngcanonical);
+        put(out, self.rngsubdiff);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [rngtypid, rngsubtype, rngmultitypid, rngcollation, rngsubopc, rngcanonical,
+        rngsubdiff] = values else {
+            return None;
+        };
+        Some(PgRange {
+            rngtypid: FromStored::from_stored(*rngtypid)?,
+            rngsubtype: FromStored::from_stored(*rngsubtype)?,
+            rngmultitypid: FromStored::from_stored(*rngmultitypid)?,
+            rngcollation: FromStored::from_stored(*rngcollation)?,
+            rngsubopc: FromStored::from_stored(*rngsubopc)?,
+            rngcanonical: FromStored::from_stored(*rngcanonical)?,
+            rngsubdiff: FromStored::from_stored(*rngsubdiff)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgRange {
+            rngtypid: self.rngtypid,
+            rngsubtype: self.rngsubtype,
+            rngmultitypid: self.rngmultitypid,
+            rngcollation: self.rngcollation,
+            rngsubopc: self.rngsubopc,
+            rngcanonical: self.rngcanonical,
+            rngsubdiff: self.rngsubdiff,
+        }
+    }
+}
 
 /// The built-in rows of `pg_range`, in the order of `rngtypid`.
 pub static PG_RANGE: [PgRange; 6] = [
@@ -21084,7 +23013,7 @@ impl PgRange {
 
 impl CatalogRow for PgRange {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.rngtypid); put(out, self.rngsubtype); put(out, self.rngmultitypid); put(out, self.rngcollation); put(out, self.rngsubopc); put(out, self.rngcanonical); put(out, self.rngsubdiff);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -21110,9 +23039,31 @@ impl CatalogTable for PgRange {
 
 /// A row of `pg_replication_origin`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgReplicationOrigin {
+pub struct PgReplicationOrigin<S = &'static str> {
     pub roident: Oid,
-    pub roname: &'static str,
+    pub roname: S,
+}
+impl StoredRow for PgReplicationOrigin<String> {
+    type Ref<'a> = PgReplicationOrigin<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.roident);
+        put(out, Owned(self.roname.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [roident, roname] = values else {
+            return None;
+        };
+        Some(PgReplicationOrigin {
+            roident: FromStored::from_stored(*roident)?,
+            roname: FromStored::from_stored(*roname)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgReplicationOrigin {
+            roident: self.roident,
+            roname: self.roname.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_replication_origin`, in the order of `roident`.
@@ -21157,15 +23108,56 @@ impl CatalogTable for PgReplicationOrigin {
 
 /// A row of `pg_rewrite`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgRewrite {
+pub struct PgRewrite<S = &'static str> {
     pub oid: Oid,
-    pub rulename: &'static str,
+    pub rulename: S,
     pub ev_class: Oid,
     pub ev_type: char,
     pub ev_enabled: char,
     pub is_instead: bool,
-    pub ev_qual: &'static str,
-    pub ev_action: &'static str,
+    pub ev_qual: S,
+    pub ev_action: S,
+}
+impl StoredRow for PgRewrite<String> {
+    type Ref<'a> = PgRewrite<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.rulename.as_str()));
+        put(out, self.ev_class);
+        put(out, self.ev_type);
+        put(out, self.ev_enabled);
+        put(out, self.is_instead);
+        put(out, Owned(self.ev_qual.as_str()));
+        put(out, Owned(self.ev_action.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, rulename, ev_class, ev_type, ev_enabled, is_instead, ev_qual, ev_action,
+        ] = values else {
+            return None;
+        };
+        Some(PgRewrite {
+            oid: FromStored::from_stored(*oid)?,
+            rulename: FromStored::from_stored(*rulename)?,
+            ev_class: FromStored::from_stored(*ev_class)?,
+            ev_type: FromStored::from_stored(*ev_type)?,
+            ev_enabled: FromStored::from_stored(*ev_enabled)?,
+            is_instead: FromStored::from_stored(*is_instead)?,
+            ev_qual: FromStored::from_stored(*ev_qual)?,
+            ev_action: FromStored::from_stored(*ev_action)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgRewrite {
+            oid: self.oid,
+            rulename: self.rulename.as_str(),
+            ev_class: self.ev_class,
+            ev_type: self.ev_type,
+            ev_enabled: self.ev_enabled,
+            is_instead: self.is_instead,
+            ev_qual: self.ev_qual.as_str(),
+            ev_action: self.ev_action.as_str(),
+        }
+    }
 }
 
 /// `pg_rewrite` without rows: its rows hold the parse trees of the system views, which are several megabytes of text that nothing reads.
@@ -21208,12 +23200,43 @@ impl CatalogTable for PgRewrite {
 
 /// A row of `pg_seclabel`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgSeclabel {
+pub struct PgSeclabel<S = &'static str> {
     pub objoid: Oid,
     pub classoid: Oid,
     pub objsubid: i32,
-    pub provider: &'static str,
-    pub label: &'static str,
+    pub provider: S,
+    pub label: S,
+}
+impl StoredRow for PgSeclabel<String> {
+    type Ref<'a> = PgSeclabel<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid);
+        put(out, self.classoid);
+        put(out, self.objsubid);
+        put(out, Owned(self.provider.as_str()));
+        put(out, Owned(self.label.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [objoid, classoid, objsubid, provider, label] = values else {
+            return None;
+        };
+        Some(PgSeclabel {
+            objoid: FromStored::from_stored(*objoid)?,
+            classoid: FromStored::from_stored(*classoid)?,
+            objsubid: FromStored::from_stored(*objsubid)?,
+            provider: FromStored::from_stored(*provider)?,
+            label: FromStored::from_stored(*label)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgSeclabel {
+            objoid: self.objoid,
+            classoid: self.classoid,
+            objsubid: self.objsubid,
+            provider: self.provider.as_str(),
+            label: self.label.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_seclabel`, in the order of `initdb.bki`.
@@ -21258,6 +23281,47 @@ pub struct PgSequence {
     pub seqcache: i64,
     pub seqcycle: bool,
 }
+impl StoredRow for PgSequence {
+    type Ref<'a> = PgSequence;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.seqrelid);
+        put(out, self.seqtypid);
+        put(out, self.seqstart);
+        put(out, self.seqincrement);
+        put(out, self.seqmax);
+        put(out, self.seqmin);
+        put(out, self.seqcache);
+        put(out, self.seqcycle);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [seqrelid, seqtypid, seqstart, seqincrement, seqmax, seqmin, seqcache,
+        seqcycle] = values else {
+            return None;
+        };
+        Some(PgSequence {
+            seqrelid: FromStored::from_stored(*seqrelid)?,
+            seqtypid: FromStored::from_stored(*seqtypid)?,
+            seqstart: FromStored::from_stored(*seqstart)?,
+            seqincrement: FromStored::from_stored(*seqincrement)?,
+            seqmax: FromStored::from_stored(*seqmax)?,
+            seqmin: FromStored::from_stored(*seqmin)?,
+            seqcache: FromStored::from_stored(*seqcache)?,
+            seqcycle: FromStored::from_stored(*seqcycle)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgSequence {
+            seqrelid: self.seqrelid,
+            seqtypid: self.seqtypid,
+            seqstart: self.seqstart,
+            seqincrement: self.seqincrement,
+            seqmax: self.seqmax,
+            seqmin: self.seqmin,
+            seqcache: self.seqcache,
+            seqcycle: self.seqcycle,
+        }
+    }
+}
 
 /// The built-in rows of `pg_sequence`, in the order of `seqrelid`.
 pub static PG_SEQUENCE: [PgSequence; 0] = [
@@ -21275,7 +23339,7 @@ impl PgSequence {
 
 impl CatalogRow for PgSequence {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.seqrelid); put(out, self.seqtypid); put(out, self.seqstart); put(out, self.seqincrement); put(out, self.seqmax); put(out, self.seqmin); put(out, self.seqcache); put(out, self.seqcycle);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -21310,6 +23374,44 @@ pub struct PgShdepend {
     pub refobjid: Oid,
     pub deptype: char,
 }
+impl StoredRow for PgShdepend {
+    type Ref<'a> = PgShdepend;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.dbid);
+        put(out, self.classid);
+        put(out, self.objid);
+        put(out, self.objsubid);
+        put(out, self.refclassid);
+        put(out, self.refobjid);
+        put(out, self.deptype);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [dbid, classid, objid, objsubid, refclassid, refobjid, deptype] = values
+        else {
+            return None;
+        };
+        Some(PgShdepend {
+            dbid: FromStored::from_stored(*dbid)?,
+            classid: FromStored::from_stored(*classid)?,
+            objid: FromStored::from_stored(*objid)?,
+            objsubid: FromStored::from_stored(*objsubid)?,
+            refclassid: FromStored::from_stored(*refclassid)?,
+            refobjid: FromStored::from_stored(*refobjid)?,
+            deptype: FromStored::from_stored(*deptype)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgShdepend {
+            dbid: self.dbid,
+            classid: self.classid,
+            objid: self.objid,
+            objsubid: self.objsubid,
+            refclassid: self.refclassid,
+            refobjid: self.refobjid,
+            deptype: self.deptype,
+        }
+    }
+}
 
 /// The built-in rows of `pg_shdepend`, in the order of `initdb.bki`.
 pub static PG_SHDEPEND: [PgShdepend; 0] = [
@@ -21317,7 +23419,7 @@ pub static PG_SHDEPEND: [PgShdepend; 0] = [
 
 impl CatalogRow for PgShdepend {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.dbid); put(out, self.classid); put(out, self.objid); put(out, self.objsubid); put(out, self.refclassid); put(out, self.refobjid); put(out, self.deptype);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -21343,10 +23445,35 @@ impl CatalogTable for PgShdepend {
 
 /// A row of `pg_shdescription`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgShdescription {
+pub struct PgShdescription<S = &'static str> {
     pub objoid: Oid,
     pub classoid: Oid,
-    pub description: &'static str,
+    pub description: S,
+}
+impl StoredRow for PgShdescription<String> {
+    type Ref<'a> = PgShdescription<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid);
+        put(out, self.classoid);
+        put(out, Owned(self.description.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [objoid, classoid, description] = values else {
+            return None;
+        };
+        Some(PgShdescription {
+            objoid: FromStored::from_stored(*objoid)?,
+            classoid: FromStored::from_stored(*classoid)?,
+            description: FromStored::from_stored(*description)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgShdescription {
+            objoid: self.objoid,
+            classoid: self.classoid,
+            description: self.description.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_shdescription`, in the order of `(objoid, classoid)`.
@@ -21384,11 +23511,39 @@ impl CatalogTable for PgShdescription {
 
 /// A row of `pg_shseclabel`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgShseclabel {
+pub struct PgShseclabel<S = &'static str> {
     pub objoid: Oid,
     pub classoid: Oid,
-    pub provider: &'static str,
-    pub label: &'static str,
+    pub provider: S,
+    pub label: S,
+}
+impl StoredRow for PgShseclabel<String> {
+    type Ref<'a> = PgShseclabel<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid);
+        put(out, self.classoid);
+        put(out, Owned(self.provider.as_str()));
+        put(out, Owned(self.label.as_str()));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [objoid, classoid, provider, label] = values else {
+            return None;
+        };
+        Some(PgShseclabel {
+            objoid: FromStored::from_stored(*objoid)?,
+            classoid: FromStored::from_stored(*classoid)?,
+            provider: FromStored::from_stored(*provider)?,
+            label: FromStored::from_stored(*label)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgShseclabel {
+            objoid: self.objoid,
+            classoid: self.classoid,
+            provider: self.provider.as_str(),
+            label: self.label.as_str(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_shseclabel`, in the order of `initdb.bki`.
@@ -21423,7 +23578,7 @@ impl CatalogTable for PgShseclabel {
 
 /// A row of `pg_statistic`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgStatistic {
+pub struct PgStatistic<S = &'static str> {
     pub starelid: Oid,
     pub staattnum: i16,
     pub stainherit: bool,
@@ -21450,11 +23605,124 @@ pub struct PgStatistic {
     pub stanumbers3: Option<&'static [f32]>,
     pub stanumbers4: Option<&'static [f32]>,
     pub stanumbers5: Option<&'static [f32]>,
-    pub stavalues1: Option<&'static str>,
-    pub stavalues2: Option<&'static str>,
-    pub stavalues3: Option<&'static str>,
-    pub stavalues4: Option<&'static str>,
-    pub stavalues5: Option<&'static str>,
+    pub stavalues1: Option<S>,
+    pub stavalues2: Option<S>,
+    pub stavalues3: Option<S>,
+    pub stavalues4: Option<S>,
+    pub stavalues5: Option<S>,
+}
+impl StoredRow for PgStatistic<String> {
+    type Ref<'a> = PgStatistic<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.starelid);
+        put(out, self.staattnum);
+        put(out, self.stainherit);
+        put(out, self.stanullfrac);
+        put(out, self.stawidth);
+        put(out, self.stadistinct);
+        put(out, self.stakind1);
+        put(out, self.stakind2);
+        put(out, self.stakind3);
+        put(out, self.stakind4);
+        put(out, self.stakind5);
+        put(out, self.staop1);
+        put(out, self.staop2);
+        put(out, self.staop3);
+        put(out, self.staop4);
+        put(out, self.staop5);
+        put(out, self.stacoll1);
+        put(out, self.stacoll2);
+        put(out, self.stacoll3);
+        put(out, self.stacoll4);
+        put(out, self.stacoll5);
+        put(out, self.stanumbers1.map(Array));
+        put(out, self.stanumbers2.map(Array));
+        put(out, self.stanumbers3.map(Array));
+        put(out, self.stanumbers4.map(Array));
+        put(out, self.stanumbers5.map(Array));
+        put(out, self.stavalues1.as_deref().map(Owned));
+        put(out, self.stavalues2.as_deref().map(Owned));
+        put(out, self.stavalues3.as_deref().map(Owned));
+        put(out, self.stavalues4.as_deref().map(Owned));
+        put(out, self.stavalues5.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [starelid, staattnum, stainherit, stanullfrac, stawidth, stadistinct,
+        stakind1, stakind2, stakind3, stakind4, stakind5, staop1, staop2, staop3, staop4,
+        staop5, stacoll1, stacoll2, stacoll3, stacoll4, stacoll5, stanumbers1,
+        stanumbers2, stanumbers3, stanumbers4, stanumbers5, stavalues1, stavalues2,
+        stavalues3, stavalues4, stavalues5] = values else {
+            return None;
+        };
+        Some(PgStatistic {
+            starelid: FromStored::from_stored(*starelid)?,
+            staattnum: FromStored::from_stored(*staattnum)?,
+            stainherit: FromStored::from_stored(*stainherit)?,
+            stanullfrac: FromStored::from_stored(*stanullfrac)?,
+            stawidth: FromStored::from_stored(*stawidth)?,
+            stadistinct: FromStored::from_stored(*stadistinct)?,
+            stakind1: FromStored::from_stored(*stakind1)?,
+            stakind2: FromStored::from_stored(*stakind2)?,
+            stakind3: FromStored::from_stored(*stakind3)?,
+            stakind4: FromStored::from_stored(*stakind4)?,
+            stakind5: FromStored::from_stored(*stakind5)?,
+            staop1: FromStored::from_stored(*staop1)?,
+            staop2: FromStored::from_stored(*staop2)?,
+            staop3: FromStored::from_stored(*staop3)?,
+            staop4: FromStored::from_stored(*staop4)?,
+            staop5: FromStored::from_stored(*staop5)?,
+            stacoll1: FromStored::from_stored(*stacoll1)?,
+            stacoll2: FromStored::from_stored(*stacoll2)?,
+            stacoll3: FromStored::from_stored(*stacoll3)?,
+            stacoll4: FromStored::from_stored(*stacoll4)?,
+            stacoll5: FromStored::from_stored(*stacoll5)?,
+            stanumbers1: FromStored::from_stored(*stanumbers1)?,
+            stanumbers2: FromStored::from_stored(*stanumbers2)?,
+            stanumbers3: FromStored::from_stored(*stanumbers3)?,
+            stanumbers4: FromStored::from_stored(*stanumbers4)?,
+            stanumbers5: FromStored::from_stored(*stanumbers5)?,
+            stavalues1: FromStored::from_stored(*stavalues1)?,
+            stavalues2: FromStored::from_stored(*stavalues2)?,
+            stavalues3: FromStored::from_stored(*stavalues3)?,
+            stavalues4: FromStored::from_stored(*stavalues4)?,
+            stavalues5: FromStored::from_stored(*stavalues5)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgStatistic {
+            starelid: self.starelid,
+            staattnum: self.staattnum,
+            stainherit: self.stainherit,
+            stanullfrac: self.stanullfrac,
+            stawidth: self.stawidth,
+            stadistinct: self.stadistinct,
+            stakind1: self.stakind1,
+            stakind2: self.stakind2,
+            stakind3: self.stakind3,
+            stakind4: self.stakind4,
+            stakind5: self.stakind5,
+            staop1: self.staop1,
+            staop2: self.staop2,
+            staop3: self.staop3,
+            staop4: self.staop4,
+            staop5: self.staop5,
+            stacoll1: self.stacoll1,
+            stacoll2: self.stacoll2,
+            stacoll3: self.stacoll3,
+            stacoll4: self.stacoll4,
+            stacoll5: self.stacoll5,
+            stanumbers1: self.stanumbers1,
+            stanumbers2: self.stanumbers2,
+            stanumbers3: self.stanumbers3,
+            stanumbers4: self.stanumbers4,
+            stanumbers5: self.stanumbers5,
+            stavalues1: self.stavalues1.as_deref(),
+            stavalues2: self.stavalues2.as_deref(),
+            stavalues3: self.stavalues3.as_deref(),
+            stavalues4: self.stavalues4.as_deref(),
+            stavalues5: self.stavalues5.as_deref(),
+        }
+    }
 }
 
 /// `pg_statistic` without rows: its rows are the statistics that `initdb` collects about the catalogs of the cluster that it makes.
@@ -21489,16 +23757,60 @@ impl CatalogTable for PgStatistic {
 
 /// A row of `pg_statistic_ext`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgStatisticExt {
+pub struct PgStatisticExt<S = &'static str> {
     pub oid: Oid,
     pub stxrelid: Oid,
-    pub stxname: &'static str,
+    pub stxname: S,
     pub stxnamespace: Oid,
     pub stxowner: Oid,
     pub stxkeys: &'static [i16],
     pub stxstattarget: Option<i16>,
     pub stxkind: &'static [char],
-    pub stxexprs: Option<&'static str>,
+    pub stxexprs: Option<S>,
+}
+impl StoredRow for PgStatisticExt<String> {
+    type Ref<'a> = PgStatisticExt<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.stxrelid);
+        put(out, Owned(self.stxname.as_str()));
+        put(out, self.stxnamespace);
+        put(out, self.stxowner);
+        put(out, Vector(self.stxkeys));
+        put(out, self.stxstattarget);
+        put(out, Array(self.stxkind));
+        put(out, self.stxexprs.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, stxrelid, stxname, stxnamespace, stxowner, stxkeys, stxstattarget,
+        stxkind, stxexprs] = values else {
+            return None;
+        };
+        Some(PgStatisticExt {
+            oid: FromStored::from_stored(*oid)?,
+            stxrelid: FromStored::from_stored(*stxrelid)?,
+            stxname: FromStored::from_stored(*stxname)?,
+            stxnamespace: FromStored::from_stored(*stxnamespace)?,
+            stxowner: FromStored::from_stored(*stxowner)?,
+            stxkeys: FromStored::from_stored(*stxkeys)?,
+            stxstattarget: FromStored::from_stored(*stxstattarget)?,
+            stxkind: FromStored::from_stored(*stxkind)?,
+            stxexprs: FromStored::from_stored(*stxexprs)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgStatisticExt {
+            oid: self.oid,
+            stxrelid: self.stxrelid,
+            stxname: self.stxname.as_str(),
+            stxnamespace: self.stxnamespace,
+            stxowner: self.stxowner,
+            stxkeys: self.stxkeys,
+            stxstattarget: self.stxstattarget,
+            stxkind: self.stxkind,
+            stxexprs: self.stxexprs.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_statistic_ext`, in the order of `oid`.
@@ -21541,13 +23853,48 @@ impl CatalogTable for PgStatisticExt {
 
 /// A row of `pg_statistic_ext_data`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgStatisticExtData {
+pub struct PgStatisticExtData<S = &'static str> {
     pub stxoid: Oid,
     pub stxdinherit: bool,
-    pub stxdndistinct: Option<&'static str>,
-    pub stxddependencies: Option<&'static str>,
-    pub stxdmcv: Option<&'static str>,
-    pub stxdexpr: Option<&'static str>,
+    pub stxdndistinct: Option<S>,
+    pub stxddependencies: Option<S>,
+    pub stxdmcv: Option<S>,
+    pub stxdexpr: Option<S>,
+}
+impl StoredRow for PgStatisticExtData<String> {
+    type Ref<'a> = PgStatisticExtData<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.stxoid);
+        put(out, self.stxdinherit);
+        put(out, self.stxdndistinct.as_deref().map(Owned));
+        put(out, self.stxddependencies.as_deref().map(Owned));
+        put(out, self.stxdmcv.as_deref().map(Owned));
+        put(out, self.stxdexpr.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [stxoid, stxdinherit, stxdndistinct, stxddependencies, stxdmcv, stxdexpr] = values
+        else {
+            return None;
+        };
+        Some(PgStatisticExtData {
+            stxoid: FromStored::from_stored(*stxoid)?,
+            stxdinherit: FromStored::from_stored(*stxdinherit)?,
+            stxdndistinct: FromStored::from_stored(*stxdndistinct)?,
+            stxddependencies: FromStored::from_stored(*stxddependencies)?,
+            stxdmcv: FromStored::from_stored(*stxdmcv)?,
+            stxdexpr: FromStored::from_stored(*stxdexpr)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgStatisticExtData {
+            stxoid: self.stxoid,
+            stxdinherit: self.stxdinherit,
+            stxdndistinct: self.stxdndistinct.as_deref(),
+            stxddependencies: self.stxddependencies.as_deref(),
+            stxdmcv: self.stxdmcv.as_deref(),
+            stxdexpr: self.stxdexpr.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_statistic_ext_data`, in the order of `initdb.bki`.
@@ -21582,11 +23929,11 @@ impl CatalogTable for PgStatisticExtData {
 
 /// A row of `pg_subscription`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgSubscription {
+pub struct PgSubscription<S = &'static str> {
     pub oid: Oid,
     pub subdbid: Oid,
-    pub subskiplsn: &'static str,
-    pub subname: &'static str,
+    pub subskiplsn: S,
+    pub subname: S,
     pub subowner: Oid,
     pub subenabled: bool,
     pub subbinary: bool,
@@ -21596,11 +23943,84 @@ pub struct PgSubscription {
     pub subpasswordrequired: bool,
     pub subrunasowner: bool,
     pub subfailover: bool,
-    pub subconninfo: &'static str,
-    pub subslotname: Option<&'static str>,
-    pub subsynccommit: &'static str,
+    pub subconninfo: S,
+    pub subslotname: Option<S>,
+    pub subsynccommit: S,
     pub subpublications: &'static [&'static str],
-    pub suborigin: Option<&'static str>,
+    pub suborigin: Option<S>,
+}
+impl StoredRow for PgSubscription<String> {
+    type Ref<'a> = PgSubscription<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.subdbid);
+        put(out, Owned(self.subskiplsn.as_str()));
+        put(out, Owned(self.subname.as_str()));
+        put(out, self.subowner);
+        put(out, self.subenabled);
+        put(out, self.subbinary);
+        put(out, self.substream);
+        put(out, self.subtwophasestate);
+        put(out, self.subdisableonerr);
+        put(out, self.subpasswordrequired);
+        put(out, self.subrunasowner);
+        put(out, self.subfailover);
+        put(out, Owned(self.subconninfo.as_str()));
+        put(out, self.subslotname.as_deref().map(Owned));
+        put(out, Owned(self.subsynccommit.as_str()));
+        put(out, Array(self.subpublications));
+        put(out, self.suborigin.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, subdbid, subskiplsn, subname, subowner, subenabled, subbinary,
+        substream, subtwophasestate, subdisableonerr, subpasswordrequired, subrunasowner,
+        subfailover, subconninfo, subslotname, subsynccommit, subpublications, suborigin,
+        ] = values else {
+            return None;
+        };
+        Some(PgSubscription {
+            oid: FromStored::from_stored(*oid)?,
+            subdbid: FromStored::from_stored(*subdbid)?,
+            subskiplsn: FromStored::from_stored(*subskiplsn)?,
+            subname: FromStored::from_stored(*subname)?,
+            subowner: FromStored::from_stored(*subowner)?,
+            subenabled: FromStored::from_stored(*subenabled)?,
+            subbinary: FromStored::from_stored(*subbinary)?,
+            substream: FromStored::from_stored(*substream)?,
+            subtwophasestate: FromStored::from_stored(*subtwophasestate)?,
+            subdisableonerr: FromStored::from_stored(*subdisableonerr)?,
+            subpasswordrequired: FromStored::from_stored(*subpasswordrequired)?,
+            subrunasowner: FromStored::from_stored(*subrunasowner)?,
+            subfailover: FromStored::from_stored(*subfailover)?,
+            subconninfo: FromStored::from_stored(*subconninfo)?,
+            subslotname: FromStored::from_stored(*subslotname)?,
+            subsynccommit: FromStored::from_stored(*subsynccommit)?,
+            subpublications: FromStored::from_stored(*subpublications)?,
+            suborigin: FromStored::from_stored(*suborigin)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgSubscription {
+            oid: self.oid,
+            subdbid: self.subdbid,
+            subskiplsn: self.subskiplsn.as_str(),
+            subname: self.subname.as_str(),
+            subowner: self.subowner,
+            subenabled: self.subenabled,
+            subbinary: self.subbinary,
+            substream: self.substream,
+            subtwophasestate: self.subtwophasestate,
+            subdisableonerr: self.subdisableonerr,
+            subpasswordrequired: self.subpasswordrequired,
+            subrunasowner: self.subrunasowner,
+            subfailover: self.subfailover,
+            subconninfo: self.subconninfo.as_str(),
+            subslotname: self.subslotname.as_deref(),
+            subsynccommit: self.subsynccommit.as_str(),
+            subpublications: self.subpublications,
+            suborigin: self.suborigin.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_subscription`, in the order of `oid`.
@@ -21643,11 +24063,39 @@ impl CatalogTable for PgSubscription {
 
 /// A row of `pg_subscription_rel`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgSubscriptionRel {
+pub struct PgSubscriptionRel<S = &'static str> {
     pub srsubid: Oid,
     pub srrelid: Oid,
     pub srsubstate: char,
-    pub srsublsn: Option<&'static str>,
+    pub srsublsn: Option<S>,
+}
+impl StoredRow for PgSubscriptionRel<String> {
+    type Ref<'a> = PgSubscriptionRel<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.srsubid);
+        put(out, self.srrelid);
+        put(out, self.srsubstate);
+        put(out, self.srsublsn.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [srsubid, srrelid, srsubstate, srsublsn] = values else {
+            return None;
+        };
+        Some(PgSubscriptionRel {
+            srsubid: FromStored::from_stored(*srsubid)?,
+            srrelid: FromStored::from_stored(*srrelid)?,
+            srsubstate: FromStored::from_stored(*srsubstate)?,
+            srsublsn: FromStored::from_stored(*srsublsn)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgSubscriptionRel {
+            srsubid: self.srsubid,
+            srrelid: self.srrelid,
+            srsubstate: self.srsubstate,
+            srsublsn: self.srsublsn.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_subscription_rel`, in the order of `(srrelid, srsubid)`.
@@ -21682,12 +24130,43 @@ impl CatalogTable for PgSubscriptionRel {
 
 /// A row of `pg_tablespace`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgTablespace {
+pub struct PgTablespace<S = &'static str> {
     pub oid: Oid,
-    pub spcname: &'static str,
+    pub spcname: S,
     pub spcowner: Oid,
     pub spcacl: Option<&'static [&'static str]>,
     pub spcoptions: Option<&'static [&'static str]>,
+}
+impl StoredRow for PgTablespace<String> {
+    type Ref<'a> = PgTablespace<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.spcname.as_str()));
+        put(out, self.spcowner);
+        put(out, self.spcacl.map(Array));
+        put(out, self.spcoptions.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, spcname, spcowner, spcacl, spcoptions] = values else {
+            return None;
+        };
+        Some(PgTablespace {
+            oid: FromStored::from_stored(*oid)?,
+            spcname: FromStored::from_stored(*spcname)?,
+            spcowner: FromStored::from_stored(*spcowner)?,
+            spcacl: FromStored::from_stored(*spcacl)?,
+            spcoptions: FromStored::from_stored(*spcoptions)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTablespace {
+            oid: self.oid,
+            spcname: self.spcname.as_str(),
+            spcowner: self.spcowner,
+            spcacl: self.spcacl,
+            spcoptions: self.spcoptions,
+        }
+    }
 }
 
 /// The built-in rows of `pg_tablespace`, in the order of `oid`.
@@ -21739,6 +24218,37 @@ pub struct PgTransform {
     pub trffromsql: Oid,
     pub trftosql: Oid,
 }
+impl StoredRow for PgTransform {
+    type Ref<'a> = PgTransform;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.trftype);
+        put(out, self.trflang);
+        put(out, self.trffromsql);
+        put(out, self.trftosql);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, trftype, trflang, trffromsql, trftosql] = values else {
+            return None;
+        };
+        Some(PgTransform {
+            oid: FromStored::from_stored(*oid)?,
+            trftype: FromStored::from_stored(*trftype)?,
+            trflang: FromStored::from_stored(*trflang)?,
+            trffromsql: FromStored::from_stored(*trffromsql)?,
+            trftosql: FromStored::from_stored(*trftosql)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTransform {
+            oid: self.oid,
+            trftype: self.trftype,
+            trflang: self.trflang,
+            trffromsql: self.trffromsql,
+            trftosql: self.trftosql,
+        }
+    }
+}
 
 /// The built-in rows of `pg_transform`, in the order of `oid`.
 pub static PG_TRANSFORM: [PgTransform; 0] = [
@@ -21754,7 +24264,7 @@ impl PgTransform {
 
 impl CatalogRow for PgTransform {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.trftype); put(out, self.trflang); put(out, self.trffromsql); put(out, self.trftosql);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -21780,11 +24290,11 @@ impl CatalogTable for PgTransform {
 
 /// A row of `pg_trigger`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgTrigger {
+pub struct PgTrigger<S = &'static str> {
     pub oid: Oid,
     pub tgrelid: Oid,
     pub tgparentid: Oid,
-    pub tgname: &'static str,
+    pub tgname: S,
     pub tgfoid: Oid,
     pub tgtype: i16,
     pub tgenabled: char,
@@ -21796,10 +24306,85 @@ pub struct PgTrigger {
     pub tginitdeferred: bool,
     pub tgnargs: i16,
     pub tgattr: &'static [i16],
-    pub tgargs: &'static str,
-    pub tgqual: Option<&'static str>,
-    pub tgoldtable: Option<&'static str>,
-    pub tgnewtable: Option<&'static str>,
+    pub tgargs: S,
+    pub tgqual: Option<S>,
+    pub tgoldtable: Option<S>,
+    pub tgnewtable: Option<S>,
+}
+impl StoredRow for PgTrigger<String> {
+    type Ref<'a> = PgTrigger<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.tgrelid);
+        put(out, self.tgparentid);
+        put(out, Owned(self.tgname.as_str()));
+        put(out, self.tgfoid);
+        put(out, self.tgtype);
+        put(out, self.tgenabled);
+        put(out, self.tgisinternal);
+        put(out, self.tgconstrrelid);
+        put(out, self.tgconstrindid);
+        put(out, self.tgconstraint);
+        put(out, self.tgdeferrable);
+        put(out, self.tginitdeferred);
+        put(out, self.tgnargs);
+        put(out, Vector(self.tgattr));
+        put(out, Owned(self.tgargs.as_str()));
+        put(out, self.tgqual.as_deref().map(Owned));
+        put(out, self.tgoldtable.as_deref().map(Owned));
+        put(out, self.tgnewtable.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, tgrelid, tgparentid, tgname, tgfoid, tgtype, tgenabled, tgisinternal,
+        tgconstrrelid, tgconstrindid, tgconstraint, tgdeferrable, tginitdeferred,
+        tgnargs, tgattr, tgargs, tgqual, tgoldtable, tgnewtable] = values else {
+            return None;
+        };
+        Some(PgTrigger {
+            oid: FromStored::from_stored(*oid)?,
+            tgrelid: FromStored::from_stored(*tgrelid)?,
+            tgparentid: FromStored::from_stored(*tgparentid)?,
+            tgname: FromStored::from_stored(*tgname)?,
+            tgfoid: FromStored::from_stored(*tgfoid)?,
+            tgtype: FromStored::from_stored(*tgtype)?,
+            tgenabled: FromStored::from_stored(*tgenabled)?,
+            tgisinternal: FromStored::from_stored(*tgisinternal)?,
+            tgconstrrelid: FromStored::from_stored(*tgconstrrelid)?,
+            tgconstrindid: FromStored::from_stored(*tgconstrindid)?,
+            tgconstraint: FromStored::from_stored(*tgconstraint)?,
+            tgdeferrable: FromStored::from_stored(*tgdeferrable)?,
+            tginitdeferred: FromStored::from_stored(*tginitdeferred)?,
+            tgnargs: FromStored::from_stored(*tgnargs)?,
+            tgattr: FromStored::from_stored(*tgattr)?,
+            tgargs: FromStored::from_stored(*tgargs)?,
+            tgqual: FromStored::from_stored(*tgqual)?,
+            tgoldtable: FromStored::from_stored(*tgoldtable)?,
+            tgnewtable: FromStored::from_stored(*tgnewtable)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTrigger {
+            oid: self.oid,
+            tgrelid: self.tgrelid,
+            tgparentid: self.tgparentid,
+            tgname: self.tgname.as_str(),
+            tgfoid: self.tgfoid,
+            tgtype: self.tgtype,
+            tgenabled: self.tgenabled,
+            tgisinternal: self.tgisinternal,
+            tgconstrrelid: self.tgconstrrelid,
+            tgconstrindid: self.tgconstrindid,
+            tgconstraint: self.tgconstraint,
+            tgdeferrable: self.tgdeferrable,
+            tginitdeferred: self.tginitdeferred,
+            tgnargs: self.tgnargs,
+            tgattr: self.tgattr,
+            tgargs: self.tgargs.as_str(),
+            tgqual: self.tgqual.as_deref(),
+            tgoldtable: self.tgoldtable.as_deref(),
+            tgnewtable: self.tgnewtable.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_trigger`, in the order of `oid`.
@@ -21842,12 +24427,43 @@ impl CatalogTable for PgTrigger {
 
 /// A row of `pg_ts_config`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgTsConfig {
+pub struct PgTsConfig<S = &'static str> {
     pub oid: Oid,
-    pub cfgname: &'static str,
+    pub cfgname: S,
     pub cfgnamespace: Oid,
     pub cfgowner: Oid,
     pub cfgparser: Oid,
+}
+impl StoredRow for PgTsConfig<String> {
+    type Ref<'a> = PgTsConfig<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.cfgname.as_str()));
+        put(out, self.cfgnamespace);
+        put(out, self.cfgowner);
+        put(out, self.cfgparser);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, cfgname, cfgnamespace, cfgowner, cfgparser] = values else {
+            return None;
+        };
+        Some(PgTsConfig {
+            oid: FromStored::from_stored(*oid)?,
+            cfgname: FromStored::from_stored(*cfgname)?,
+            cfgnamespace: FromStored::from_stored(*cfgnamespace)?,
+            cfgowner: FromStored::from_stored(*cfgowner)?,
+            cfgparser: FromStored::from_stored(*cfgparser)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTsConfig {
+            oid: self.oid,
+            cfgname: self.cfgname.as_str(),
+            cfgnamespace: self.cfgnamespace,
+            cfgowner: self.cfgowner,
+            cfgparser: self.cfgparser,
+        }
+    }
 }
 
 /// The built-in rows of `pg_ts_config`, in the order of `oid`.
@@ -21925,6 +24541,34 @@ pub struct PgTsConfigMap {
     pub maptokentype: i32,
     pub mapseqno: i32,
     pub mapdict: Oid,
+}
+impl StoredRow for PgTsConfigMap {
+    type Ref<'a> = PgTsConfigMap;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.mapcfg);
+        put(out, self.maptokentype);
+        put(out, self.mapseqno);
+        put(out, self.mapdict);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [mapcfg, maptokentype, mapseqno, mapdict] = values else {
+            return None;
+        };
+        Some(PgTsConfigMap {
+            mapcfg: FromStored::from_stored(*mapcfg)?,
+            maptokentype: FromStored::from_stored(*maptokentype)?,
+            mapseqno: FromStored::from_stored(*mapseqno)?,
+            mapdict: FromStored::from_stored(*mapdict)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTsConfigMap {
+            mapcfg: self.mapcfg,
+            maptokentype: self.maptokentype,
+            mapseqno: self.mapseqno,
+            mapdict: self.mapdict,
+        }
+    }
 }
 
 /// The built-in rows of `pg_ts_config_map`, in the order of `(mapcfg, maptokentype, mapseqno)`.
@@ -22503,7 +25147,7 @@ pub static PG_TS_CONFIG_MAP: [PgTsConfigMap; 570] = [
 
 impl CatalogRow for PgTsConfigMap {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.mapcfg); put(out, self.maptokentype); put(out, self.mapseqno); put(out, self.mapdict);
+        StoredRow::write_values(self, out);
     }
 }
 
@@ -22529,13 +25173,48 @@ impl CatalogTable for PgTsConfigMap {
 
 /// A row of `pg_ts_dict`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgTsDict {
+pub struct PgTsDict<S = &'static str> {
     pub oid: Oid,
-    pub dictname: &'static str,
+    pub dictname: S,
     pub dictnamespace: Oid,
     pub dictowner: Oid,
     pub dicttemplate: Oid,
-    pub dictinitoption: Option<&'static str>,
+    pub dictinitoption: Option<S>,
+}
+impl StoredRow for PgTsDict<String> {
+    type Ref<'a> = PgTsDict<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.dictname.as_str()));
+        put(out, self.dictnamespace);
+        put(out, self.dictowner);
+        put(out, self.dicttemplate);
+        put(out, self.dictinitoption.as_deref().map(Owned));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, dictname, dictnamespace, dictowner, dicttemplate, dictinitoption] = values
+        else {
+            return None;
+        };
+        Some(PgTsDict {
+            oid: FromStored::from_stored(*oid)?,
+            dictname: FromStored::from_stored(*dictname)?,
+            dictnamespace: FromStored::from_stored(*dictnamespace)?,
+            dictowner: FromStored::from_stored(*dictowner)?,
+            dicttemplate: FromStored::from_stored(*dicttemplate)?,
+            dictinitoption: FromStored::from_stored(*dictinitoption)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTsDict {
+            oid: self.oid,
+            dictname: self.dictname.as_str(),
+            dictnamespace: self.dictnamespace,
+            dictowner: self.dictowner,
+            dicttemplate: self.dicttemplate,
+            dictinitoption: self.dictinitoption.as_deref(),
+        }
+    }
 }
 
 /// The built-in rows of `pg_ts_dict`, in the order of `oid`.
@@ -22608,15 +25287,56 @@ impl CatalogTable for PgTsDict {
 
 /// A row of `pg_ts_parser`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgTsParser {
+pub struct PgTsParser<S = &'static str> {
     pub oid: Oid,
-    pub prsname: &'static str,
+    pub prsname: S,
     pub prsnamespace: Oid,
     pub prsstart: Oid,
     pub prstoken: Oid,
     pub prsend: Oid,
     pub prsheadline: Oid,
     pub prslextype: Oid,
+}
+impl StoredRow for PgTsParser<String> {
+    type Ref<'a> = PgTsParser<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.prsname.as_str()));
+        put(out, self.prsnamespace);
+        put(out, self.prsstart);
+        put(out, self.prstoken);
+        put(out, self.prsend);
+        put(out, self.prsheadline);
+        put(out, self.prslextype);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, prsname, prsnamespace, prsstart, prstoken, prsend, prsheadline,
+        prslextype] = values else {
+            return None;
+        };
+        Some(PgTsParser {
+            oid: FromStored::from_stored(*oid)?,
+            prsname: FromStored::from_stored(*prsname)?,
+            prsnamespace: FromStored::from_stored(*prsnamespace)?,
+            prsstart: FromStored::from_stored(*prsstart)?,
+            prstoken: FromStored::from_stored(*prstoken)?,
+            prsend: FromStored::from_stored(*prsend)?,
+            prsheadline: FromStored::from_stored(*prsheadline)?,
+            prslextype: FromStored::from_stored(*prslextype)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTsParser {
+            oid: self.oid,
+            prsname: self.prsname.as_str(),
+            prsnamespace: self.prsnamespace,
+            prsstart: self.prsstart,
+            prstoken: self.prstoken,
+            prsend: self.prsend,
+            prsheadline: self.prsheadline,
+            prslextype: self.prslextype,
+        }
+    }
 }
 
 /// The built-in rows of `pg_ts_parser`, in the order of `oid`.
@@ -22660,12 +25380,43 @@ impl CatalogTable for PgTsParser {
 
 /// A row of `pg_ts_template`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgTsTemplate {
+pub struct PgTsTemplate<S = &'static str> {
     pub oid: Oid,
-    pub tmplname: &'static str,
+    pub tmplname: S,
     pub tmplnamespace: Oid,
     pub tmplinit: Oid,
     pub tmpllexize: Oid,
+}
+impl StoredRow for PgTsTemplate<String> {
+    type Ref<'a> = PgTsTemplate<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, Owned(self.tmplname.as_str()));
+        put(out, self.tmplnamespace);
+        put(out, self.tmplinit);
+        put(out, self.tmpllexize);
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, tmplname, tmplnamespace, tmplinit, tmpllexize] = values else {
+            return None;
+        };
+        Some(PgTsTemplate {
+            oid: FromStored::from_stored(*oid)?,
+            tmplname: FromStored::from_stored(*tmplname)?,
+            tmplnamespace: FromStored::from_stored(*tmplnamespace)?,
+            tmplinit: FromStored::from_stored(*tmplinit)?,
+            tmpllexize: FromStored::from_stored(*tmpllexize)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgTsTemplate {
+            oid: self.oid,
+            tmplname: self.tmplname.as_str(),
+            tmplnamespace: self.tmplnamespace,
+            tmplinit: self.tmplinit,
+            tmpllexize: self.tmpllexize,
+        }
+    }
 }
 
 /// The built-in rows of `pg_ts_template`, in the order of `oid`.
@@ -22747,47 +25498,9 @@ pub struct PgType<S = &'static str> {
     pub typdefault: Option<S>,
     pub typacl: Option<&'static [&'static str]>,
 }
-impl PgType<String> {
-    /// Borrow the text of a stored catalog row.
-    pub fn as_ref(&self) -> PgType<&str> {
-        PgType {
-            oid: self.oid,
-            typname: self.typname.as_str(),
-            typnamespace: self.typnamespace,
-            typowner: self.typowner,
-            typlen: self.typlen,
-            typbyval: self.typbyval,
-            typtype: self.typtype,
-            typcategory: self.typcategory,
-            typispreferred: self.typispreferred,
-            typisdefined: self.typisdefined,
-            typdelim: self.typdelim,
-            typrelid: self.typrelid,
-            typsubscript: self.typsubscript,
-            typelem: self.typelem,
-            typarray: self.typarray,
-            typinput: self.typinput,
-            typoutput: self.typoutput,
-            typreceive: self.typreceive,
-            typsend: self.typsend,
-            typmodin: self.typmodin,
-            typmodout: self.typmodout,
-            typanalyze: self.typanalyze,
-            typalign: self.typalign,
-            typstorage: self.typstorage,
-            typnotnull: self.typnotnull,
-            typbasetype: self.typbasetype,
-            typtypmod: self.typtypmod,
-            typndims: self.typndims,
-            typcollation: self.typcollation,
-            typdefaultbin: self.typdefaultbin.as_deref(),
-            typdefault: self.typdefault.as_deref(),
-            typacl: self.typacl,
-        }
-    }
-    /// Writes the values of the row in column order, in the form of the
-    /// built-in rows.
-    pub fn write_values(&self, out: &mut dyn RowSink) {
+impl StoredRow for PgType<String> {
+    type Ref<'a> = PgType<&'a str>;
+    fn write_values(&self, out: &mut dyn RowSink) {
         put(out, self.oid);
         put(out, Owned(self.typname.as_str()));
         put(out, self.typnamespace);
@@ -22821,10 +25534,7 @@ impl PgType<String> {
         put(out, self.typdefault.as_deref().map(Owned));
         put(out, self.typacl.map(Array));
     }
-    /// The row whose values in column order are `values`, in the form that
-    /// [`write_values`](Self::write_values) writes. None when a value does
-    /// not fit its column.
-    pub fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
         let [oid, typname, typnamespace, typowner, typlen, typbyval, typtype,
         typcategory, typispreferred, typisdefined, typdelim, typrelid, typsubscript,
         typelem, typarray, typinput, typoutput, typreceive, typsend, typmodin, typmodout,
@@ -22866,6 +25576,42 @@ impl PgType<String> {
             typdefault: FromStored::from_stored(*typdefault)?,
             typacl: FromStored::from_stored(*typacl)?,
         })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgType {
+            oid: self.oid,
+            typname: self.typname.as_str(),
+            typnamespace: self.typnamespace,
+            typowner: self.typowner,
+            typlen: self.typlen,
+            typbyval: self.typbyval,
+            typtype: self.typtype,
+            typcategory: self.typcategory,
+            typispreferred: self.typispreferred,
+            typisdefined: self.typisdefined,
+            typdelim: self.typdelim,
+            typrelid: self.typrelid,
+            typsubscript: self.typsubscript,
+            typelem: self.typelem,
+            typarray: self.typarray,
+            typinput: self.typinput,
+            typoutput: self.typoutput,
+            typreceive: self.typreceive,
+            typsend: self.typsend,
+            typmodin: self.typmodin,
+            typmodout: self.typmodout,
+            typanalyze: self.typanalyze,
+            typalign: self.typalign,
+            typstorage: self.typstorage,
+            typnotnull: self.typnotnull,
+            typbasetype: self.typbasetype,
+            typtypmod: self.typtypmod,
+            typndims: self.typndims,
+            typcollation: self.typcollation,
+            typdefaultbin: self.typdefaultbin.as_deref(),
+            typdefault: self.typdefault.as_deref(),
+            typacl: self.typacl,
+        }
     }
 }
 
@@ -23536,6 +26282,34 @@ pub struct PgUserMapping {
     pub umserver: Oid,
     pub umoptions: Option<&'static [&'static str]>,
 }
+impl StoredRow for PgUserMapping {
+    type Ref<'a> = PgUserMapping;
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid);
+        put(out, self.umuser);
+        put(out, self.umserver);
+        put(out, self.umoptions.map(Array));
+    }
+    fn from_values(values: &[StoredValue<'_>]) -> Option<Self> {
+        let [oid, umuser, umserver, umoptions] = values else {
+            return None;
+        };
+        Some(PgUserMapping {
+            oid: FromStored::from_stored(*oid)?,
+            umuser: FromStored::from_stored(*umuser)?,
+            umserver: FromStored::from_stored(*umserver)?,
+            umoptions: FromStored::from_stored(*umoptions)?,
+        })
+    }
+    fn as_ref(&self) -> Self::Ref<'_> {
+        PgUserMapping {
+            oid: self.oid,
+            umuser: self.umuser,
+            umserver: self.umserver,
+            umoptions: self.umoptions,
+        }
+    }
+}
 
 /// The built-in rows of `pg_user_mapping`, in the order of `oid`.
 pub static PG_USER_MAPPING: [PgUserMapping; 0] = [
@@ -23551,7 +26325,7 @@ impl PgUserMapping {
 
 impl CatalogRow for PgUserMapping {
     fn write_values(&self, out: &mut dyn RowSink) {
-        put(out, self.oid); put(out, self.umuser); put(out, self.umserver); put(out, self.umoptions.map(Array));
+        StoredRow::write_values(self, out);
     }
 }
 

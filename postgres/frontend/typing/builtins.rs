@@ -19,6 +19,11 @@ use crate::typing::catalog::{
 pub(crate) struct Builtins;
 
 impl Catalog for Builtins {
+    // The engine stores no built-in relation as a table of its own.
+    fn reltype_of_stored_table(&self, _table: &turso_ast::StoredTable) -> Option<Oid> {
+        None
+    }
+
     fn namespace_by_name(&self, name: &str) -> Option<Oid> {
         PG_NAMESPACE
             .iter()

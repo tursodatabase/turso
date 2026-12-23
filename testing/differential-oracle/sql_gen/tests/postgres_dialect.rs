@@ -11,6 +11,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use turso_pg_parser::pg_query;
 
 use sql_gen::{
     ColumnDef, Context, DataType, Dialect, FkAction, ForeignKey, Full, Index, Policy, Schema,

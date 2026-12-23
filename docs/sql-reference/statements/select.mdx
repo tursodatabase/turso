@@ -516,6 +516,8 @@ JOIN recent_orders ro ON ac.id = ro.customer_id
 GROUP BY ac.name;
 ```
 
+A CTE can read every CTE of the same WITH clause, also one that comes later. The PostgreSQL frontend follows PostgreSQL: without `RECURSIVE`, a CTE can read only the CTEs before it. Its own name is then the name of a table, so `WITH t AS (SELECT a + 10 AS a FROM t) SELECT * FROM t` reads the table `t`.
+
 <Info>
 CTEs in Turso are SELECT-only. Recursive CTEs (`WITH RECURSIVE`) are in beta. The MATERIALIZED/NOT MATERIALIZED hints are not supported.
 </Info>

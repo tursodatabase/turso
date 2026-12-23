@@ -74,6 +74,15 @@ pub trait DialectTyper {
     /// Example: `ORDER BY price` on a numeric column sorts with numeric's `<`, not as text.
     fn key_order(&self, ty: ast::ValueType, need: KeyRequirement) -> Result<KeyOrder>;
 
+    /// The type `ty` with the collation of the clause `COLLATE collation`.
+    /// Example: `CREATE INDEX ON t (s COLLATE "C")` sorts its keys in the order of "C",
+    /// whatever the collation of the column `s` is.
+    fn type_with_collation(
+        &self,
+        ty: ast::ValueType,
+        collation: &ast::Name,
+    ) -> Result<ast::ValueType>;
+
     /// Whether a single-column PRIMARY KEY of this type can also be the table's rowid.
     /// Example: true for `id int4 PRIMARY KEY`, false for `id numeric PRIMARY KEY`.
     /// False is always safe.
@@ -161,6 +170,10 @@ pub trait DialectTyper {
     /// The NOT NULL and CHECK constraints of a domain. Core emits the checks.
     /// Example: `(-1)::posint` fails for `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
     fn domain_constraints(&self, domain: ast::TypeId) -> Result<DomainConstraints>;
+
+    /// The DEFAULT of a type, as parsed, or None. Core binds and types it for a column of the
+    /// type that has no DEFAULT of its own. Example: `CREATE DOMAIN d AS int DEFAULT 7`.
+    fn type_default(&self, ty: ast::TypeId) -> Result<Option<ast::Expr>>;
 }
 
 /// The result of [DialectTyper::key_search].
@@ -255,6 +268,15 @@ pub trait StatementTyper {
         target: &AssignTarget<'_>,
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
+
+    /// Starts the binding of the body of SQL function `function`, which core puts in place of
+    /// a call. The names in the body are looked up as the function's definition says.
+    /// Example: PostgreSQL looks up the names in the body of a built-in function in pg_catalog,
+    /// whatever the session's search_path is.
+    fn enter_sql_body(&mut self, function: ast::FunctionId);
+
+    /// Ends the binding that the last [StatementTyper::enter_sql_body] started.
+    fn leave_sql_body(&mut self);
 
     /// Casts the inlined body of an SQL function to the function's return type.
     /// Example: the body `SELECT 1` of a function with `RETURNS numeric` gets a cast to numeric.

@@ -965,7 +965,7 @@ fn emit_delete_row_common(
             column_count: table_reference.columns().len(),
         };
         let cache_state = seed_returning_row_image_in_cache(
-            table_references,
+            table_reference,
             columns_start_reg,
             rowid_reg,
             &mut t_ctx.resolver,
@@ -994,6 +994,7 @@ fn emit_delete_row_common(
         emit_returning_results(
             program,
             table_references,
+            table_reference,
             result_columns,
             columns_start_reg,
             rowid_reg,

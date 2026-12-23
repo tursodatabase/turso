@@ -1,0 +1,50 @@
+name: "Prepare React Native package"
+description: "Collects the built libraries, so that npm can pack or publish the package"
+
+# A pull request packs the package and a release publishes it. Both use
+# these steps, so a mistake here fails the pull request.
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v5
+      with:
+        node-version: 24
+    - name: Update npm
+      run: npm install -g npm@11
+      shell: bash
+      working-directory: bindings/react-native
+    - name: Download iOS artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: ios-libs
+        path: bindings/react-native/libs/ios/
+    # One artifact per architecture; each holds libs/android/<abi>/ plus the
+    # same two headers, so merging them rebuilds the full libs/android.
+    - name: Download Android artifacts
+      uses: actions/download-artifact@v4
+      with:
+        pattern: android-libs-*
+        merge-multiple: true
+        path: bindings/react-native/libs/android/
+    - name: Download TypeScript build
+      uses: actions/download-artifact@v4
+      with:
+        name: typescript-build
+        path: bindings/react-native/lib/
+    - name: Install dependencies
+      run: npm install
+      working-directory: bindings/react-native
+      shell: bash
+    - name: List package contents
+      run: |
+        echo "=== Package contents ==="
+        ls -la
+        echo "=== libs/ios ==="
+        ls -laR libs/ios/ || echo "No iOS libs"
+        echo "=== libs/android ==="
+        ls -laR libs/android/ || echo "No Android libs"
+        echo "=== lib (TypeScript) ==="
+        ls -laR lib/ || echo "No lib"
+      working-directory: bindings/react-native
+      shell: bash

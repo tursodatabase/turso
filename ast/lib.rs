@@ -6,8 +6,8 @@ pub mod typed;
 
 pub use typed::{
     BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InSubqueryColumnTest,
-    OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId, TypeMod, Typed, Unresolved,
-    ValueType,
+    OperatorId, OperatorName, SqlValueFunction, StoredTable, SubscriptIndex, TypeId, TypeMod,
+    Typed, Unresolved, ValueType,
 };
 
 use std::{num::NonZeroU32, sync::Arc};
@@ -907,6 +907,18 @@ impl Expr {
         Expr::Binary(Box::new(lhs), operator, Box::new(rhs))
     }
 
+    /// The expression under each [Typed::Collate] around this one.
+    /// Example: `s COLLATE "C"` gives `s`.
+    pub fn without_typed_collate(&self) -> &Expr {
+        match self {
+            Expr::Typed(typed) => match &**typed {
+                Typed::Collate { arg, .. } => arg.without_typed_collate(),
+                _ => self,
+            },
+            _ => self,
+        }
+    }
+
     /// The value in `register`.
     pub fn register(register: usize) -> Expr {
         Expr::Register { register }
@@ -966,6 +978,38 @@ impl Expr {
 
     pub fn raise(resolve_type: ResolveType, expr: Option<Expr>) -> Expr {
         Expr::Raise(resolve_type, expr.map(Box::new))
+    }
+
+    /// The columns of a subquery that returns one row, each as its own expression.
+    /// None when `self` is not such a subquery.
+    /// Example: `(SELECT x, y FROM t)` gives one expression that reads `x` and one that reads `y`.
+    pub fn row_subquery_columns(&self) -> Option<impl ExactSizeIterator<Item = Expr> + '_> {
+        let Expr::SubqueryResult {
+            subquery_id,
+            lhs,
+            not_in,
+            query_type:
+                SubqueryType::RowValue {
+                    result_reg_start,
+                    num_regs,
+                    column,
+                    row_count_reg,
+                },
+        } = self
+        else {
+            return None;
+        };
+        Some((0..*num_regs).map(move |index| Expr::SubqueryResult {
+            subquery_id: *subquery_id,
+            lhs: lhs.clone(),
+            not_in: *not_in,
+            query_type: SubqueryType::RowValue {
+                result_reg_start: *result_reg_start,
+                num_regs: 1,
+                column: column + index,
+                row_count_reg: *row_count_reg,
+            },
+        }))
     }
 
     pub const fn can_be_null(&self) -> bool {

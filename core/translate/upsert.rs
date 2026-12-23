@@ -162,10 +162,12 @@ pub(super) enum ResolvedUpsertTarget {
 }
 
 /// The constraint that the conflict target of `upsert` names, as SQLite's
-/// upsert.c sqlite3UpsertAnalyzeTarget. The target and its WHERE are bound
-/// like the other names of the INSERT, so they see the table by `alias` when
-/// the INSERT has one. The keys and the WHERE of each index are bound to the
-/// same table, so that the bound expressions can be compared.
+/// upsert.c sqlite3UpsertAnalyzeTarget, or, in a dialect where
+/// [crate::dialect::WriteFacts::upsert_target_matches_key_set] holds, as
+/// PostgreSQL's infer_arbiter_indexes. The target and its WHERE are bound like
+/// the other names of the INSERT, so they see the table by `alias` when the
+/// INSERT has one. The keys and the WHERE of each index are bound to the same
+/// table, so that the bound expressions can be compared.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn resolve_upsert_target(
     binder: &mut super::bind::BindContext<'_>,
@@ -255,18 +257,24 @@ pub(super) fn resolve_upsert_target(
         })
         .collect::<crate::Result<Vec<_>>>()?;
 
+    // PostgreSQL also asks every target to be a key instead of as many keys
+    // as targets, so that a key that repeats a column counts once.
+    let match_key_set = resolver.facts().writes.upsert_target_matches_key_set;
+
     // The rowid, by a name of the rowid or by its INTEGER PRIMARY KEY.
-    if let [(target, None)] = targets.as_slice() {
-        if matches!(
-            target,
-            ast::Expr::RowId { .. }
-                | ast::Expr::Column {
-                    is_rowid_alias: true,
-                    ..
-                }
-        ) {
-            return Ok(ResolvedUpsertTarget::PrimaryKey);
-        }
+    let is_rowid = |(target, collation): &(&ast::Expr, Option<&str>)| {
+        collation.is_none()
+            && matches!(
+                target,
+                ast::Expr::RowId { .. }
+                    | ast::Expr::Column {
+                        is_rowid_alias: true,
+                        ..
+                    }
+            )
+    };
+    if (targets.len() == 1 || match_key_set) && targets.iter().all(is_rowid) {
+        return Ok(ResolvedUpsertTarget::PrimaryKey);
     }
 
     // Otherwise a UNIQUE index, also covering non-rowid PRIMARY KEYs, whose
@@ -275,33 +283,42 @@ pub(super) fn resolve_upsert_target(
     let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table.name()).cloned().collect()
     });
+    let mut partial_index_has_other_where = false;
     'indexes: for idx in indexes {
-        if !idx.unique || idx.columns.len() != targets.len() {
+        if !idx.unique || (!match_key_set && idx.columns.len() != targets.len()) {
+            continue;
+        }
+        let is_key = |pos: usize, (target, collation): &(&ast::Expr, Option<&str>)| {
+            let ic = &idx.columns[pos];
+            collation.is_none_or(|c| {
+                crate::schema::ident::same(table.ident_rules(), c, ic.collation.to_string())
+            }) && match idx.bound_key_expr(pos) {
+                Some(key) => exprs_are_equivalent_as_written(target, key),
+                None => matches!(
+                    target,
+                    ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                ),
+            }
+        };
+        for pos in 0..idx.columns.len() {
+            if !targets.iter().any(|target| is_key(pos, target)) {
+                continue 'indexes;
+            }
+        }
+        if match_key_set
+            && !targets
+                .iter()
+                .all(|target| (0..idx.columns.len()).any(|pos| is_key(pos, target)))
+        {
             continue;
         }
         if let Some(index_where) = idx.bound_where_clause() {
-            if !target_where.as_ref().is_some_and(|target_where| {
-                exprs_are_equivalent_as_written(target_where, index_where)
-            }) {
+            let Some(target_where) = &target_where else {
                 continue;
-            }
-        }
-        for (pos, ic) in idx.columns.iter().enumerate() {
-            let key = idx.bound_key_expr(pos);
-            let key_collation = ic.collation.to_string();
-            let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
-                collation.is_none_or(|c| {
-                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
-                }) && match &key {
-                    Some(key) => exprs_are_equivalent_as_written(target, key),
-                    None => matches!(
-                        target,
-                        ast::Expr::Column { column, .. } if *column == ic.pos_in_table
-                    ),
-                }
             };
-            if !targets.iter().any(is_key) {
-                continue 'indexes;
+            if !exprs_are_equivalent_as_written(target_where, index_where) {
+                partial_index_has_other_where = true;
+                continue;
             }
         }
         return Ok(ResolvedUpsertTarget::Index(idx));
@@ -309,7 +326,9 @@ pub(super) fn resolve_upsert_target(
     Err(resolver
         .catalog
         .dialect
-        .refusal_error(crate::dialect::Refusal::NoConflictTarget))
+        .refusal_error(crate::dialect::Refusal::NoConflictTarget {
+            partial_index_has_other_where,
+        }))
 }
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
@@ -648,9 +667,8 @@ pub(super) fn emit_upsert(
     }
 
     let set_pairs = &do_update.assignments;
-    let converts_values_before_not_null =
-        resolver.catalog.dialect.converts_values_before_not_null();
-    let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
+    let converts_values_before_not_null = resolver.facts().writes.converts_values_before_not_null;
+    let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
     let upsert_namespace: NamespaceRef = ctx.namespace;
     let upsert_database_id = upsert_namespace.database_id;
     let table_btree = table.btree();

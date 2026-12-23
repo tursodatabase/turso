@@ -680,15 +680,12 @@ expect error {
 }
 
 @setup operands
-@compat-gap "operator:row-compare"
 test row-values-compare-each-pair {
     SELECT (i, s) = ('1', '1'), (i, i8) < ('2', '1') FROM operands;
 }
 expect {
     t|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup operands
 test row-values-refuse-a-pair-that-is-text-and-integer {
@@ -1012,26 +1009,20 @@ expect {
 }
 
 @setup oid_paths
-@compat-gap "syntax:in-subquery"
 test oid-row-in-values-of-integer-literal {
     SELECT count(*) FROM t WHERE (o, 1) IN (VALUES (-1, 1));
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup oid_paths
-@compat-gap "syntax:in-subquery"
 test oid-row-in-subquery-of-integer-column {
     SELECT count(*) FROM t WHERE (o, 1) IN (SELECT i, 1 FROM t);
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup oid_paths
 test oid-equals-scalar-subquery-of-integer-column {

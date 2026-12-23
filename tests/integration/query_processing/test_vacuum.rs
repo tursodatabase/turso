@@ -884,8 +884,8 @@ fn test_vacuum_into_error_cases(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM t");
     assert_eq!(rows, vec![(1,)]);
 
-    // 4. VACUUM / VACUUM INTO should fail in query_only mode with a
-    // VACUUM-specific error message.
+    // 4. VACUUM / VACUUM INTO should fail in query_only mode with the
+    // read-only error, as in SQLite.
     conn.set_query_only(true);
     let query_only_path = dest_dir.path().join("query-only.db");
     let escaped_query_only_path = escape_sqlite_string_literal(query_only_path.to_str().unwrap());
@@ -894,11 +894,8 @@ fn test_vacuum_into_error_cases(tmp_db: TempDatabase) -> anyhow::Result<()> {
         result.is_err(),
         "VACUUM INTO should fail in query_only mode"
     );
-    let err_msg = result.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("VACUUM") && err_msg.contains("query_only"),
-        "Error should mention VACUUM and query_only, got: {err_msg}"
-    );
+    let err = result.unwrap_err();
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
     assert!(
         !query_only_path.exists(),
         "File should not be created in query_only mode"

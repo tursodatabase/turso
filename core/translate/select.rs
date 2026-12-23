@@ -1,9 +1,9 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource, JoinOrder,
-    JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference,
-    QueryDestination, Search, TableReferences, Window,
+    default_column_name, result_column_name_from_subquery, whole_row_name, Distinctness,
+    InSeekSource, JoinOrder, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
+    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -350,7 +350,7 @@ pub(super) fn bind_select_arms(
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
     let cte_scope = with
-        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, binder))
+        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, resolver, binder))
         .transpose()?;
     let scope = BindScope {
         parent: start.parent,
@@ -906,9 +906,9 @@ fn bind_select_clauses(
         let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
         let having_makes_query_grouped = has_having
             && resolver
-                .catalog
-                .dialect
-                .having_or_sort_aggregate_makes_query_grouped();
+                .facts()
+                .queries
+                .having_or_sort_aggregate_makes_query_grouped;
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !query.aggregates.borrow().is_empty()
             || having_makes_query_grouped;
@@ -1138,7 +1138,7 @@ fn bind_select_clauses(
             sort_order: Vec::new(),
             nulls_order: Vec::new(),
             sort_elided: false,
-            columns_read_by_group_subqueries: Vec::new(),
+            exprs_saved_for_output: Vec::new(),
             synthesized: false,
         })
     });
@@ -1421,7 +1421,7 @@ pub(super) fn plan_bound_select(
                 .iter()
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
                 .chain(windows.iter().flat_map(|window| {
                     window
                         .partition_by
@@ -1514,7 +1514,7 @@ pub(super) fn plan_bound_select(
                 .iter()
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
                 .chain(windows.iter().flat_map(|window| {
                     window
                         .partition_by
@@ -1633,6 +1633,9 @@ fn bind_result_columns(
                             .map(CompactString::from),
                             _ => None,
                         };
+                        let alias = whole_row_name(&expr, &plan.table_references)
+                            .map(CompactString::from)
+                            .or(alias);
                         (alias, None, written_name)
                     }
                 };
@@ -2075,7 +2078,7 @@ fn validate_expr_correct_column_counts(
         }
     }
     for aggregate in plan.aggregates.iter() {
-        for arg in aggregate.input_exprs() {
+        for arg in aggregate.computed_exprs() {
             let vec_size = expr_vector_size(arg)?;
             if vec_size != 1 {
                 crate::bail_parse_error!("row value misused");
@@ -2545,7 +2548,7 @@ fn resolve_compound_order_by_expr(
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
     let num_result_columns = all_plans[0].result_columns.len();
-    let first_arm_name = match resolver.catalog.dialect.compound_order_by_terms() {
+    let first_arm_name = match resolver.facts().queries.compound_order_by_terms {
         crate::dialect::CompoundOrderByTerms::AnyArm => false,
         crate::dialect::CompoundOrderByTerms::FirstArmName => true,
     };

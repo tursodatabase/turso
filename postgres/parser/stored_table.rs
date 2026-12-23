@@ -1,6 +1,7 @@
 //! Edits the stored text of a user table, a PostgreSQL `CREATE TABLE` statement.
 //! An `ALTER TABLE` edits the parse tree of that text, and pg_query prints the new text.
 
+use crate::pg_query;
 use pg_query::protobuf::{AlterTableType, ConstrType, CreateStmt, Node, RangeVar};
 use pg_query::NodeEnum;
 

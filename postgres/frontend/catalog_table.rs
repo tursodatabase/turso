@@ -48,7 +48,7 @@ use std::sync::{Arc, LazyLock};
 use turso_core::ast;
 use turso_core::dialect::parse_statement;
 use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule};
-use turso_core::schema::{BTreeTable, Column, Schema};
+use turso_core::schema::{BTreeTable, Schema};
 use turso_core::types::{IOCompletions, IOResultOr};
 use turso_core::{
     Completion, Connection, IOResult, Insn, LimboError, NamespaceId, Numeric, OpenOptions,
@@ -59,15 +59,15 @@ use turso_ext::{
 };
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
-    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex,
-    PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
-    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
-    PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgAttribute, PgClass,
+    PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger,
+    PgForeignDataWrapper, PgIndex, PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl,
+    PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt,
+    PgSubscription, PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
 use turso_sqlite::SqliteDialect;
 
-use crate::catalog_columns::{typed_columns, typed_schema, ColumnInput};
+use crate::catalog_columns::{typed_schema, ColumnInput};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
@@ -89,7 +89,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 27]> = LazyLock::new(|| {
     [
         // The statements that create, rename and drop a relation, those
         // that change its owner, its privileges or its row-level security,
@@ -125,6 +125,15 @@ static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
         // CREATE POLICY, DROP POLICY and the statements that drop a table
         // with policies write it, and the load of the schema state reads it.
         Catalog::of::<PgPolicy>(),
+        // The statements that create and drop a relation, those that add,
+        // drop or rename a column or add a constraint, and those that
+        // change the privileges on a column write it, and the load of the
+        // schema state reads the privileges on the columns.
+        Catalog {
+            hides_builtin_row: Some(crate::attributes::hides_builtin_row),
+            hides_stored_row: Some(crate::attributes::hides_stored_row),
+            ..Catalog::of::<PgAttribute>()
+        },
         // The statements that give a column a default and those that drop
         // the column or its table write it, and the load of the schema
         // state reads it.
@@ -199,15 +208,6 @@ pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
         options = options.table_overlay(catalog.name(), CatalogVTab(catalog));
     }
     options
-}
-
-/// The columns of the overlay of the catalog `name` of [`CATALOG_TABLES`],
-/// without `tableoid`. None for a name that is not one of the catalogs.
-pub(crate) fn overlay_columns(name: &str) -> Option<Vec<Column>> {
-    let catalog = CATALOG_TABLES
-        .iter()
-        .find(|catalog| catalog.name() == name)?;
-    Some(typed_columns(&typed_schema(catalog.name(), true)))
 }
 
 /// The `pg_class` oid and the name of each catalog of [`CATALOG_TABLES`].
@@ -1102,14 +1102,6 @@ mod tests {
             "CREATE TABLE pg_init_privs (objoid INTEGER NOT NULL, classoid INTEGER NOT NULL, \
              objsubid INTEGER NOT NULL, privtype TEXT NOT NULL, initprivs TEXT NOT NULL) STRICT"
         );
-        let types: Vec<u32> = overlay_columns("pg_namespace")
-            .unwrap()
-            .iter()
-            .map(|column| column.value_type().unwrap().ty.id.0)
-            .collect();
-        // oid, name, oid and aclitem[].
-        assert_eq!(types, [26, 19, 26, 1034]);
-        assert!(overlay_columns("pg_proc").is_none());
     }
 
     #[test]

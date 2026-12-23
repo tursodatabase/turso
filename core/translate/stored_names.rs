@@ -32,7 +32,7 @@ pub(super) fn bind_names_in_stored_expressions(
     stmt: &mut ast::Stmt,
     resolver: &Resolver,
 ) -> Result<StoredNames> {
-    if !resolver.catalog.dialect.binds_names_at_create() {
+    if !resolver.facts().schema.binds_names_at_create {
         return Ok(StoredNames::AsWritten);
     }
     let bound = match stmt {

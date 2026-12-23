@@ -30,25 +30,26 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_and_rewrite_expr, emit_returning_results, emit_returning_scan_back,
+            bind_names_and_subqueries, emit_returning_results, emit_returning_scan_back,
             emit_typed_constraint_values_output, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, BindScope, NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            walk_expr, BindScope, NoConstantOptReason, QueryBindContext, ReturningBufferCtx,
+            WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
-            ChildRowWrite,
+            ChildRowWrite, ChildRowsSearch,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
-            QueryDestination, ResultSetColumn, TableReferences,
+            QueryDestination, ResultSetColumn, SubqueryOrigin, TableReferences,
         },
         planner::{names_row_id, ROWID_STRS},
         select::{bind_query, compile_query, BoundQuery},
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
             bind_returning, emit_non_from_clause_subqueries_for_eval_at,
-            emit_non_from_clause_subquery, BoundReturning,
+            emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning,
         },
         trigger_exec::{
             fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
@@ -182,7 +183,7 @@ pub(super) struct InsertEmitCtx<'a> {
     pub(super) returning_buffer: Option<ReturningBufferCtx>,
     /// Ephemeral table of the rowids this statement inserted or updated, used
     /// when a DO UPDATE must fail on such a row (see
-    /// [crate::Dialect::upsert_rejects_row_written_by_same_statement]).
+    /// [crate::dialect::WriteFacts::upsert_rejects_row_written_by_same_statement]).
     pub(super) written_rowids_cursor_id: Option<usize>,
 }
 
@@ -258,7 +259,7 @@ pub(super) fn bind_insert_statement(
     // A WITH clause of the source puts its CTEs on top of them, as SQLite's
     // sqlite3WithPush does, so a CTE of the source can hide one of the INSERT.
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -340,6 +341,7 @@ pub(super) fn bind_insert_statement(
     };
     let BoundInsertValues {
         values,
+        value_subqueries,
         mut upsert_actions,
         inserting_multiple_rows,
     } = bind_insert_values(
@@ -521,6 +523,7 @@ pub(super) fn bind_insert_statement(
         on_conflict,
         source,
         values,
+        value_subqueries,
         table_references,
         returning,
         allow_dbpage_write,
@@ -537,6 +540,8 @@ pub(super) struct BoundInsert {
     source: InsertSource,
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
+    /// See [BoundInsertValues::value_subqueries].
+    value_subqueries: Vec<NonFromClauseSubquery>,
     pub(super) table_references: TableReferences,
     pub(super) returning: BoundReturning,
     allow_dbpage_write: bool,
@@ -570,7 +575,8 @@ pub(super) fn compile_insert(
         columns,
         on_conflict,
         source,
-        values,
+        mut values,
+        value_subqueries,
         mut table_references,
         mut returning,
         allow_dbpage_write,
@@ -617,6 +623,26 @@ pub(super) fn compile_insert(
     };
 
     program.begin_write_on_database(database_id, resolver)?;
+
+    // The row of VALUES reads no table, so each subquery in it runs once, before the row.
+    let mut planned_value_subqueries = Vec::new();
+    plan_clause_subqueries(
+        program,
+        &mut planned_value_subqueries,
+        &mut TableReferences::new_empty(),
+        values.iter_mut().map(|value| &mut **value),
+        value_subqueries,
+        resolver,
+    )?;
+    emit_non_from_clause_subqueries_for_eval_at(
+        program,
+        resolver,
+        &mut planned_value_subqueries,
+        &[],
+        None,
+        EvalAt::BeforeLoop,
+        |_| true,
+    )?;
 
     returning.plan(program, &mut table_references, resolver)?;
     let BoundReturning {
@@ -717,9 +743,9 @@ pub(super) fn compile_insert(
     }
 
     if resolver
-        .catalog
-        .dialect
-        .upsert_rejects_row_written_by_same_statement()
+        .facts()
+        .writes
+        .upsert_rejects_row_written_by_same_statement
         && upsert_actions
             .iter()
             .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
@@ -902,7 +928,7 @@ pub(super) fn compile_insert(
     let maybe_type_check_table = ctx.table.is_strict.then(|| Arc::clone(ctx.table));
     let types_checked_first = insertion.has_generated_columns()
         || has_before_triggers
-        || resolver.catalog.dialect.converts_values_before_not_null();
+        || resolver.facts().writes.converts_values_before_not_null;
     if !types_checked_first {
         emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
             !column.is_generated()
@@ -1344,18 +1370,14 @@ fn emit_row_for_before_triggers(
 fn emit_returning_subqueries(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table_references: &TableReferences,
+    target_table: &JoinedTable,
     returning_subqueries: &mut [NonFromClauseSubquery],
     reg_columns_start: usize,
     rowid_reg: usize,
     layout: &ColumnLayout,
 ) -> Result<()> {
-    let target_table = table_references
-        .joined_tables()
-        .first()
-        .expect("INSERT RETURNING target table must exist");
     let cache_state = seed_returning_row_image_in_cache(
-        table_references,
+        target_table,
         reg_columns_start,
         rowid_reg,
         resolver,
@@ -2082,7 +2104,7 @@ fn emit_notnulls(
             let mut constraint_info = ConstraintInfo {
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
-                index_name: None,
+                index: None,
                 table_name: ast::Name::exact_str(ctx.table.name.as_str()),
                 column_names: smallvec::smallvec![ast::Name::exact_str(
                     &column_mapping.column.name
@@ -2094,7 +2116,7 @@ fn emit_notnulls(
             // HaltIfNull runs for every row, so skip the output functions unless the value
             // is NULL. Output functions need the converted row.
             let value_not_null = program.allocate_label();
-            if row_is_encoded && resolver.catalog.dialect.constraint_errors_show_values() {
+            if row_is_encoded && resolver.facts().writes.constraint_errors_show_values {
                 program.emit_insn(Insn::NotNull {
                     reg: check_reg,
                     target_pc: value_not_null,
@@ -2306,6 +2328,9 @@ fn require_target_reads(
 struct BoundInsertValues {
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
+    /// The subqueries that `values` reads. They come from the bodies of SQL functions that
+    /// binding put in place of a call: a row with a subquery in its text is a query instead.
+    value_subqueries: Vec<NonFromClauseSubquery>,
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     inserting_multiple_rows: bool,
 }
@@ -2453,7 +2478,7 @@ pub(super) fn bound_column_default<'a>(
     }
     Ok(resolver
         .typing
-        .implicit_null_default(column, resolver)?
+        .type_default(column, resolver)?
         .map(Cow::Owned))
 }
 
@@ -2471,6 +2496,7 @@ fn bind_insert_values(
     alias: Option<&ast::Name>,
 ) -> Result<BoundInsertValues> {
     let mut values: Vec<Box<Expr>> = vec![];
+    let value_query = QueryBindContext::default();
     let mut upsert: Option<Box<Upsert>> = None;
     let mut upsert_actions = Vec::new();
     let mut inserting_multiple_rows = false;
@@ -2512,6 +2538,8 @@ fn bind_insert_values(
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             let value_scope = BindScope {
                                 completion: crate::translate::expr::FinishMode::ByCaller,
+                                clause: SubqueryOrigin::ExprWithoutFromClause,
+                                query: Some(&value_query),
                                 ..*scope
                             };
                             // FIXME(pg-insert-row): PostgreSQL types the whole row before it
@@ -2519,11 +2547,13 @@ fn bind_insert_values(
                             // 42P08. Bind the whole row first, then cast.
                             for row in values_expr.iter_mut() {
                                 for (position, expr) in row.iter_mut().enumerate() {
-                                    bind_and_rewrite_expr(
+                                    bind_names_and_subqueries(
                                         expr,
                                         Some(&mut no_tables),
                                         &value_scope,
                                         resolver,
+                                        binder,
+                                        connection,
                                     )?;
                                     // Convert each value to its target column's type.
                                     resolver.typing.assign_insert_value(
@@ -2564,6 +2594,7 @@ fn bind_insert_values(
     }
     Ok(BoundInsertValues {
         values,
+        value_subqueries: value_query.subqueries.into_inner(),
         upsert_actions,
         inserting_multiple_rows,
     })
@@ -2574,7 +2605,7 @@ enum InsertSource {
     Query(Box<BoundQuery>),
 }
 
-/// A single row without subqueries was bound by bind_insert_values. The other
+/// A single row without subqueries in its text was bound by bind_insert_values. The other
 /// sources use a coroutine whose registers are assigned during compilation.
 fn bind_insert_source(
     body: InsertBody,
@@ -3061,7 +3092,7 @@ impl BoundRowid {
             return value_index.map_or(Self::Generated, Self::Explicit);
         };
         let generate_if_null = table.virtual_table().is_some()
-            || resolver.catalog.dialect.generates_integer_primary_keys();
+            || resolver.facts().writes.generates_integer_primary_keys;
         if value_index.is_none() && generate_if_null {
             return Self::Generated;
         }
@@ -3514,7 +3545,7 @@ fn emit_index_uniqueness_check(
     ctx: &mut InsertEmitCtx,
     resolver: &mut Resolver,
     insertion: &Insertion,
-    index: &Index,
+    index: &Arc<Index>,
     position: Option<usize>,
     upsert_catch_all: Option<usize>,
     preflight: &mut PreflightCtx,
@@ -3584,7 +3615,7 @@ fn emit_unique_index_check(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
     resolver: &mut Resolver,
-    index: &Index,
+    index: &Arc<Index>,
     idx_cursor_id: usize,
     idx_start_reg: usize,
     num_cols: usize,
@@ -4059,11 +4090,15 @@ pub(super) fn emit_insert_returning_row(
     returning_buffer: Option<&ReturningBufferCtx>,
     layout: &ColumnLayout,
 ) -> Result<()> {
+    let target_table = table_references
+        .joined_tables()
+        .first()
+        .expect("INSERT RETURNING target table must exist");
     if !returning_subqueries.is_empty() {
         emit_returning_subqueries(
             program,
             resolver,
-            table_references,
+            target_table,
             returning_subqueries,
             columns_start_reg,
             rowid_reg,
@@ -4074,6 +4109,7 @@ pub(super) fn emit_insert_returning_row(
     emit_returning_results(
         program,
         table_references,
+        target_table,
         result_columns,
         columns_start_reg,
         rowid_reg,
@@ -4654,6 +4690,7 @@ fn emit_parent_side_fk_decrement_on_insert(
         emit_scan_fk_children(
             program,
             &pref,
+            ChildRowsSearch::ScanChildren,
             new_pk_start,
             None,
             database_id,
