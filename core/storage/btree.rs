@@ -48,8 +48,8 @@ use crate::{
     numeric::Numeric,
     return_corrupt, return_if_io,
     types::{
-        compare_immutable_iter, AsValueRef, IOResult, ImmutableRecord, ImmutableRecordRef,
-        InlineValues, SeekKey, SeekOp, Value, ValueRef,
+        compare_immutable_iter, index_rowid, AsValueRef, IOResult, ImmutableRecord,
+        ImmutableRecordRef, InlineValues, SeekKey, SeekOp, Value, ValueRef,
     },
     LimboError, Result,
 };
@@ -7203,7 +7203,7 @@ impl CursorTrait for BTreeCursor {
                 };
                 Ok(IOResult::Done(Some(cell.rowid)))
             } else {
-                index_rowid(self)
+                rowid_of_index_entry(self)
             }
         } else {
             Ok(IOResult::Done(None))
@@ -7216,19 +7216,18 @@ impl CursorTrait for BTreeCursor {
         }
 
         #[inline(never)]
-        fn index_rowid(cursor: &mut BTreeCursor) -> IOResultOr<Option<i64>> {
+        fn rowid_of_index_entry(cursor: &mut BTreeCursor) -> IOResultOr<Option<i64>> {
             if !cursor.has_rowid() {
                 return Ok(IOResult::Done(None));
             }
             let Some(payload) = return_if_io!(cursor.record_payload()) else {
                 return Ok(IOResult::Done(None));
             };
-            let rowid = match crate::types::ValueIterator::new(payload)?.last() {
-                Some(Ok(ValueRef::Numeric(Numeric::Integer(rowid)))) => rowid,
-                _ => unreachable!(
+            let rowid = index_rowid(payload).unwrap_or_else(|| {
+                unreachable!(
                     "index where has_rowid() is true should have an integer rowid as the last value"
-                ),
-            };
+                )
+            });
             Ok(IOResult::Done(Some(rowid)))
         }
     }

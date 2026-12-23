@@ -1754,6 +1754,35 @@ mod immutable_record {
         iter.last()
     }
 
+    /// The rowid that ends the record `payload` of an index entry. None when the
+    /// last value is not an integer.
+    pub(crate) fn index_rowid(payload: &[u8]) -> Option<i64> {
+        return integer_at_end(payload).or_else(|| match last_value(payload) {
+            Some(Ok(ValueRef::Numeric(Numeric::Integer(rowid)))) => Some(rowid),
+            _ => None,
+        });
+
+        /// Reads the integer from the ends of the header and the data, without a
+        /// walk over the other columns, as sqlite3VdbeIdxRowid does. None when
+        /// the end of the header can be a part of a longer serial type.
+        #[inline]
+        fn integer_at_end(payload: &[u8]) -> Option<i64> {
+            let (header_size, _) = read_varint(payload).ok()?;
+            let (header, data) = payload.split_at_checked(usize::try_from(header_size).ok()?)?;
+            // The serial type of an integer is one byte. The last byte of the
+            // header is a serial type only when the byte before it ends a varint.
+            let &[.., before, serial_type @ (1..=6 | 8 | 9)] = header else {
+                return None;
+            };
+            if before >= 0x80 {
+                return None;
+            }
+            let size = get_serial_type_size(u64::from(serial_type)).ok()?;
+            let value = &data[data.len().checked_sub(size)?..];
+            try_read_integer(value, serial_type).map(|(value, _)| value)
+        }
+    }
+
     fn first_value(payload: &[u8]) -> Result<ValueRef<'_>> {
         if unlikely(payload.is_empty()) {
             return Err(LimboError::InternalError("Record is invalidated".into()));
@@ -1947,11 +1976,6 @@ mod immutable_record {
         #[inline]
         pub(crate) fn contains_null(&self) -> Result<bool> {
             contains_null(self.get_payload())
-        }
-
-        #[inline]
-        pub(crate) fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
-            last_value(self.get_payload())
         }
 
         #[inline]
@@ -2195,6 +2219,7 @@ mod immutable_record {
     }
 }
 
+pub(crate) use immutable_record::index_rowid;
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -4486,6 +4511,44 @@ mod tests {
         assert_eq!(values[4], ValueRef::Blob(&[1, 2, 3]));
         assert_eq!(values[5], ValueRef::from_i64(0));
         assert_eq!(values[6], ValueRef::from_i64(1));
+    }
+
+    #[test]
+    fn index_rowid_reads_each_integer_size_after_each_serial_type_size() {
+        let rowids = [0, 1, 2, 7, 23, 31, 39, 47].into_iter().flat_map(|bits| {
+            let first = 1_i64 << bits;
+            [first - 1, first, -first, -first - 1]
+        });
+        for rowid in rowids.chain([i64::MAX, i64::MIN]) {
+            // The serial types of these texts take one, two and three bytes.
+            for text_len in [0, 1, 57, 58, 8185, 8186] {
+                let text = Value::build_text("a".repeat(text_len));
+                let rowid_value = Value::from_i64(rowid);
+                for values in [
+                    [&text, &rowid_value].as_slice(),
+                    [&Value::Null, &text, &Value::from_i64(1), &rowid_value].as_slice(),
+                ] {
+                    let record = ImmutableRecord::from_values(values.iter().copied(), values.len());
+                    assert_that!(index_rowid(record.unwrap().get_payload()))
+                        .described_as(format!("rowid {rowid}, text length {text_len}"))
+                        .is_equal_to(Some(rowid));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_rowid_is_none_when_the_last_value_is_no_integer() {
+        for last in [
+            Value::Null,
+            Value::from_f64(1.5),
+            Value::build_text("a"),
+            Value::from_blob(vec![0; 200]),
+        ] {
+            let values = [&Value::from_i64(5), &last];
+            let record = ImmutableRecord::from_values(values, values.len()).unwrap();
+            assert_that!(index_rowid(record.get_payload())).is_none();
+        }
     }
 
     #[test]

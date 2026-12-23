@@ -2038,11 +2038,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         panic!("RowKey::Record requires Index cursor type");
                     };
                     if index_info.has_rowid {
-                        match sortable_key.key.last_value() {
-                            Some(Ok(crate::types::ValueRef::Numeric(
-                                crate::numeric::Numeric::Integer(rowid),
-                            ))) => Some(rowid),
-                            _ => {
+                        match crate::types::index_rowid(sortable_key.key.get_payload()) {
+                            Some(rowid) => Some(rowid),
+                            None => {
                                 crate::bail_parse_error!("Failed to parse rowid from index record")
                             }
                         }
