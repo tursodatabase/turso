@@ -2199,6 +2199,9 @@ fn c_table_inserts_with_native_arguments_block_other_writes_and_transaction_end(
             "{sql}: {err}"
         );
     }
+    // The table can still be removed from the schema.
+    conn.execute("DROP TABLE c_store").unwrap();
+    conn.prepare("SELECT * FROM c_store").unwrap_err();
 }
 
 #[test]
@@ -2395,6 +2398,66 @@ fn virtual_table_can_be_written_and_dropped_in_one_transaction() {
         conn.execute(end).unwrap();
         assert_eq!(*events.lock(), vec!["begin", "write", "destroy"], "{end}");
     }
+}
+
+/// DROP TABLE destroys the table whatever its name was when it was created, and whichever
+/// instance of it the schema has.
+#[test]
+fn virtual_table_can_be_dropped_after_rename_rollback_and_vacuum() {
+    for (statements, name) in [
+        (&["ALTER TABLE t RENAME TO t2"][..], "t2"),
+        (
+            &["BEGIN", "ALTER TABLE t RENAME TO t2", "ROLLBACK"][..],
+            "t",
+        ),
+        (
+            &[
+                "ALTER TABLE t RENAME TO t2",
+                "CREATE VIRTUAL TABLE t USING rows",
+            ][..],
+            "t2",
+        ),
+        (&["VACUUM"][..], "t"),
+        (&["VACUUM", "ALTER TABLE t RENAME TO t2"][..], "t2"),
+    ] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let conn = writable_rows_connection(&Arc::new(Mutex::new(Vec::new())), &events);
+        conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+        for sql in statements {
+            conn.execute(sql).unwrap();
+        }
+        events.lock().clear();
+        conn.execute(format!("DROP TABLE {name}")).unwrap();
+        assert_eq!(*events.lock(), vec!["destroy"], "{statements:?}");
+        let mut select = conn
+            .prepare(format!(
+                "SELECT count(*) FROM sqlite_schema WHERE name = '{name}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            select.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(0)]],
+            "{statements:?}"
+        );
+    }
+}
+
+#[test]
+fn virtual_table_can_be_renamed_written_and_dropped_on_another_connection() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = writable_rows_connection(&queue, &events);
+    conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+    let other = conn
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    events.lock().clear();
+    other.execute("ALTER TABLE t RENAME TO t2").unwrap();
+    let mut insert = other.prepare("INSERT INTO t2(value) VALUES (13)").unwrap();
+    collect(&mut insert, &queue);
+    other.execute("DROP TABLE t2").unwrap();
+    assert_eq!(*events.lock(), vec!["begin", "write", "commit", "destroy"]);
 }
 
 /// A connection with the module `rows`, whose tables are writable and record their callbacks

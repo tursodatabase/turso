@@ -1782,22 +1782,14 @@ pub(super) fn op_vdestroy(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(VDestroy { db: _, table_name }, insn);
-    let conn = connection.clone();
-    {
-        let Some(vtab) = Arc::make_mut(&mut conn.syms.write().vtabs).remove(table_name) else {
-            mark_unlikely();
-            return Err(crate::LimboError::InternalError(
-                "Could not find Virtual Table to Destroy".to_string(),
-            )
-            .into());
-        };
-        vtab.destroy()?;
-        // Like SQLite, the end of the transaction does not call a destroyed table.
-        conn.vtab_txn_states
-            .write()
-            .retain(|other| other.id() != vtab.id());
-    }
+    load_insn!(VDestroy { db: _, table }, insn);
+    table.destroy()?;
+    // Like SQLite, the end of the transaction does not call a destroyed table.
+    connection
+        .vtab_txn_states
+        .write()
+        .retain(|other| other.id() != table.id());
+    Arc::make_mut(&mut connection.syms.write().vtabs).remove(&table.name);
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
