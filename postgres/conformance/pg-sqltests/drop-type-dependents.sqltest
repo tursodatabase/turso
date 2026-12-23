@@ -80,7 +80,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    DROP SCHEMA "s" CASCADE is not supported when an object of another schema depends on an object of the schema
+    DROP TYPE s.d of a type that other objects may depend on is not supported
 }
 
 test drop-enum-of-a-column-default {

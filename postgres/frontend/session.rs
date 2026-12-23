@@ -3945,7 +3945,7 @@ impl SchemaObject {
                     .map(|name| format!("{schema}.{}", turso_pg_parser::quote_identifier(name)))
                     .collect();
                 DeferredCommand::Ast(ast::Stmt::DialectCatalog {
-                    sql: format!("DROP TYPE {}", names.join(", ")),
+                    sql: format!("DROP TYPE {} CASCADE", names.join(", ")),
                 })
             }
         }
