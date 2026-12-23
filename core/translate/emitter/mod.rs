@@ -1928,6 +1928,12 @@ pub(super) fn emit_cdc_explicit_commit_insns(
         collation: CollationSeq::BINARY,
     });
 
+    // A COMMIT that fails can leave the transaction open, and then the record
+    // would stay in it.
+    program.emit_insn(Insn::BeginCommitRecord {
+        target_pc: skip_label,
+    });
+
     // The CDC record write needs a transaction; joins the open one (keeping its mode) if any.
     program.emit_insn(Insn::Transaction {
         db: crate::MAIN_DB_ID,

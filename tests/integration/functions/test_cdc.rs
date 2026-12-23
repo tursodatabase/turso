@@ -1,8 +1,9 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rusqlite::types::Value;
 use turso_core::types::ImmutableRecord;
-use turso_core::CDC_VERSION_CURRENT;
+use turso_core::{StepResult, CDC_VERSION_CURRENT};
 
 use crate::assertions::{AssertColumn, Cell};
 use crate::common::{limbo_exec_rows, limbo_exec_rows_fallible, TempDatabase};
@@ -2028,6 +2029,75 @@ fn test_cdc_failed_statement_then_commit_writes_no_record(db: TempDatabase) {
     assert_eq!(cdc_row_count(&conn), 0);
 }
 
+/// A COMMIT that fails on a deferred foreign key leaves the transaction open.
+/// Only the COMMIT that succeeds writes a COMMIT record.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_refused_by_foreign_key_writes_no_record(db: TempDatabase) {
+    assert_only_successful_commit_writes_record(&db, "BEGIN", "COMMIT");
+}
+
+/// Runs `commit` twice in one transaction. The first one fails, because a
+/// deferred foreign key has no parent row.
+fn assert_only_successful_commit_writes_record(db: &TempDatabase, begin: &str, commit: &str) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE p (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE c (x INTEGER PRIMARY KEY, \
+         y REFERENCES p(x) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    let child = v2_row(1, "c", 1, None, None, None);
+    let parent = v2_row(1, "p", 5, None, None, None);
+    let cdc_rows =
+        || normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1"));
+
+    conn.execute(begin).unwrap();
+    conn.execute("INSERT INTO c VALUES (1, 5)").unwrap();
+    conn.execute(commit)
+        .expect_err("the child row has no parent row");
+    assert_eq!(cdc_rows(), vec![child.clone()]);
+
+    conn.execute("INSERT INTO p VALUES (5)").unwrap();
+    conn.execute(commit).unwrap();
+    assert_eq!(cdc_rows(), vec![child, parent, v2_commit()]);
+}
+
+/// A COMMIT that is refused because a write statement still runs leaves the
+/// transaction open, and must leave no COMMIT record in it.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_refused_by_running_write_writes_no_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    let cdc_rows =
+        || normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1"));
+
+    conn.execute("BEGIN").unwrap();
+    let mut writer = conn
+        .prepare("INSERT INTO t VALUES (1), (2) RETURNING x")
+        .unwrap();
+    assert!(matches!(writer.step().unwrap(), StepResult::Row));
+    conn.execute("COMMIT")
+        .expect_err("a write statement is still running");
+    while !matches!(writer.step().unwrap(), StepResult::Done) {}
+    conn.execute("COMMIT").unwrap();
+
+    assert_eq!(
+        cdc_rows(),
+        vec![
+            v2_row(1, "t", 1, None, None, None),
+            v2_row(1, "t", 2, None, None, None),
+            v2_commit(),
+        ]
+    );
+}
+
 #[turso_macros::test]
 fn test_cdc_v2_schema_has_9_columns(db: TempDatabase) {
     let conn = db.connect_limbo();
@@ -3258,4 +3328,71 @@ fn test_cdc_order_upsert_do_update_rowid_change_fk_cascade_parent_before_child(d
             (0, "child".to_string(), 10),
         ]
     );
+}
+
+/// A COMMIT whose change id conflicts with another connection takes a new change
+/// id, and still writes its record.
+#[test]
+fn test_cdc_commit_that_retries_its_change_id_writes_one_record() {
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let setup = db.connect_limbo();
+    setup
+        .execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    let mut retries = 0;
+    for commit_after_steps in 1..60 {
+        let [conn, other] = [1, 2].map(|id| {
+            let conn = db.connect_limbo();
+            conn.execute("PRAGMA capture_data_changes_conn('id')")
+                .unwrap();
+            conn.execute("BEGIN CONCURRENT").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES ({id})"))
+                .unwrap();
+            conn
+        });
+        // With a row for the CDC table in sqlite_sequence, the conflict is an
+        // error of COMMIT, not a retry.
+        setup.execute("DELETE FROM sqlite_sequence").unwrap();
+
+        let other_commit = other.clone();
+        let committed = AtomicBool::new(false);
+        conn.set_progress_handler(
+            commit_after_steps,
+            Some(Box::new(move || {
+                if !committed.swap(true, Ordering::SeqCst) {
+                    other_commit.execute("COMMIT").unwrap();
+                }
+                false
+            })),
+        );
+        let commit = conn.execute("COMMIT");
+        conn.set_progress_handler(0, None);
+        if !other.get_auto_commit() {
+            other.execute("COMMIT").unwrap();
+        }
+        retries += conn.sequence_inner_retries();
+
+        let count = |id: i64| {
+            limbo_exec_rows(
+                &setup,
+                &format!(
+                    "SELECT count(*) FROM turso_cdc WHERE change_type = 2 AND change_txn_id =
+                     (SELECT change_txn_id FROM turso_cdc WHERE id = {id})"
+                ),
+            )
+        };
+        if commit.is_ok() {
+            assert_eq!(
+                [count(1), count(2)],
+                [1, 1].map(|n| vec![vec![Value::Integer(n)]]),
+                "the other COMMIT ran after {commit_after_steps} steps"
+            );
+        } else {
+            conn.execute("ROLLBACK").unwrap();
+        }
+        setup.execute("DELETE FROM t").unwrap();
+        setup.execute("DELETE FROM turso_cdc").unwrap();
+    }
+    assert!(retries > 0, "no COMMIT retried its change id");
 }

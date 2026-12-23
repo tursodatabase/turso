@@ -4765,6 +4765,8 @@ pub(super) fn op_auto_commit(
         insn
     );
 
+    return_if_io!(state, end_commit_record(program, state, connection, pager));
+
     // Main DB's MvStore drives the commit/rollback routing.  The attach-time
     // journal-mode compatibility check ensures all attached DBs match, so
     // checking the main DB is sufficient to choose the MVCC vs WAL path.
@@ -4940,6 +4942,31 @@ pub(super) fn op_auto_commit(
     conn.finish_transaction(pager, *rollback)?;
 
     Ok(res)
+}
+
+pub(super) fn op_begin_commit_record(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(BeginCommitRecord { target_pc }, insn);
+    turso_assert!(
+        !state.is_active_write,
+        "a statement starts its COMMIT record only once"
+    );
+    let commits = !connection.get_auto_commit() && check_can_commit(connection).is_ok();
+    if !commits {
+        state.pc = target_pc.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    return_if_io!(state, state.begin_statement(connection, pager, true));
+    connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
+    state.is_active_write = true;
+    state.auto_txn_cleanup = TxnCleanup::RollbackSavepoint;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_savepoint(
@@ -5236,6 +5263,22 @@ pub(super) fn op_savepoint(
             Ok(InsnFunctionStepResult::Step)
         }
     }
+}
+
+/// Ends the write that `Insn::BeginCommitRecord` started. Does nothing when the
+/// statement wrote no COMMIT record.
+fn end_commit_record(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> IOResultOr<()> {
+    if state.is_active_write {
+        // A materialized view can read the CDC table.
+        crate::return_if_io!(program.maintain_views_for_kept_changes(state, connection, pager));
+        state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
+    }
+    Ok(IOResult::Done(()))
 }
 
 fn release_commit_insn() -> Insn {

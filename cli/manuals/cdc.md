@@ -96,7 +96,8 @@ the CDC table.
 Every statement executed outside an explicit transaction commits on its own, so
 each such statement is followed by its own COMMIT record. Inside an explicit
 transaction (`BEGIN ... COMMIT`), a single COMMIT record is written when the
-transaction commits.
+transaction commits. A `COMMIT` that fails and leaves the transaction open
+writes no COMMIT record.
 
 All records belonging to the same transaction, including its COMMIT record,
 share the same `change_txn_id` value (the `change_id` of the first record in
