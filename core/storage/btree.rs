@@ -7307,6 +7307,10 @@ impl CursorTrait for BTreeCursor {
         // saveAllCursors at the head of sqlite3BtreeInsert (btree.c:9348).
         return_if_io!(self.drive_pending_peer_save(key.maybe_rowid()));
         return_if_io!(self.insert_into_page(key));
+        // The write read the old cell, which noted its payload position, and the
+        // new cell can be at another place on the page. SQLite sets
+        // pCur->info.nSize to 0 in sqlite3BtreeInsert for the same reason.
+        self.invalidate_record();
         self.invalidate_count_cache();
         if key.maybe_rowid().is_some() {
             self.set_has_record(true);

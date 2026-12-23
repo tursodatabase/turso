@@ -14,7 +14,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode               p1  p2  p3  p4                 p5  comment
-   0  Init                  0  88   0                      0  Start at 88
+   0  Init                  0  86   0                      0  Start at 86
    1  OpenEphemeral         0   1   0                      0  cursor=0 is_table=true
    2  OpenRead              1   2   0  k(2,B,B)            0  table=parent, root=2, iDb=0
    3  SeekRowid             1   2   7                      0  if (r[2]!=cursor 1 for table parent.rowid) goto 7
@@ -23,9 +23,9 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
    6    Insert              0   3   1  ephemeral_scratch   6  intkey=r[1] data=r[3]
    7    OpenWrite           1   2   0                      0  root=2; iDb=0
    8    OpenWrite           2   3   0                      0  root=3; iDb=0
-   9    Rewind              0  87   0                      0  Rewind table ephemeral(ephemeral_scratch)
+   9    Rewind              0  85   0                      0  Rewind table ephemeral(ephemeral_scratch)
   10      RowId             0   5   0                      0  r[5]=ephemeral(ephemeral_scratch).rowid
-  11      NotExists         1  86   5                      0
+  11      NotExists         1  84   5                      0
   12      Null              0   6   0                      0  r[6]=NULL
   13        Column          1   1   8                      0  r[8]=parent.k
   14        Add             8   9   7                      0  r[7]=r[8]+r[9]
@@ -92,20 +92,18 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   75        IdxDelete       2  21   2                      1
   76        IdxInsert       2   4  12                      2  key=r[4]
   77        MakeRecord      6   2  23                      0  r[23]=mkrec(r[6..7])
-  78        NotExists       1  86   5                      0
-  79        Delete          1   0   0  parent              0
-  80        Insert          1  23   5  parent              3  intkey=r[5] data=r[23]
-  81        Copy           11  24   0                      0  r[24]=r[11]
-  82        Copy            7  25   0                      0  r[25]=r[7]
-  83        Eq             24  25  86  Binary              0  if r[24]==r[25] goto 86
-  84        Goto            0  85   0                      0
-  85        Program        24  86   2  fk cascade update   0  subprogram=fk cascade update
-  86      Next              0  10   0                      1
-  87      Halt              0   0   0                      0
-  88      Transaction       0   2   3                      0  iDb=0 tx_mode=Write
-  89      Integer           1   2   0                      0  r[2]=1
-  90      Integer           1   9   0                      0  r[9]=1
-  91      Goto              0   1   0                      0
+  78        Insert          1  23   5  parent              0  intkey=r[5] data=r[23]
+  79        Copy           11  24   0                      0  r[24]=r[11]
+  80        Copy            7  25   0                      0  r[25]=r[7]
+  81        Eq             24  25  84  Binary              0  if r[24]==r[25] goto 84
+  82        Goto            0  83   0                      0
+  83        Program        24  84   2  fk cascade update   0  subprogram=fk cascade update
+  84      Next              0  10   0                      1
+  85      Halt              0   0   0                      0
+  86      Transaction       0   2   3                      0  iDb=0 tx_mode=Write
+  87      Integer           1   2   0                      0  r[2]=1
+  88      Integer           1   9   0                      0  r[9]=1
+  89      Goto              0   1   0                      0
    0      Init              0   1   0                      0  Start at 1
    1      OpenEphemeral     0   1   0                      0  cursor=0 is_table=true
    2      OpenRead          1   5   0  k(2,B,B)            0  table=child_cascade, root=5, iDb=0
@@ -118,9 +116,9 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
    9      Insert            0   5   1  ephemeral_scratch   6  intkey=r[1] data=r[5]
   10    Next                1   4   0                      1
   11    OpenWrite           1   5   0                      0  root=5; iDb=0
-  12    Rewind              0  40   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  12    Rewind              0  38   0                      0  Rewind table ephemeral(ephemeral_scratch)
   13    RowId               0   6   0                      0  r[6]=ephemeral(ephemeral_scratch).rowid
-  14    NotExists           1  39   6                      0
+  14    NotExists           1  37   6                      0
   15    Null                0   7   0                      0  r[7]=NULL
   16    Param               2   8   0                      0  r[8]=caller_parameter(2)
   17    Affinity            7   2   0                      0  r[7..9] = D, D
@@ -142,8 +140,6 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   33    Goto                0  34   0                      0
   34    Goto                0  35   0                      0
   35    MakeRecord          7   2  12                      0  r[12]=mkrec(r[7..8])
-  36    NotExists           1  39   6                      0
-  37    Delete              1   0   0  child_cascade       0
-  38    Insert              1  12   6  child_cascade       3  intkey=r[6] data=r[12]
-  39  Next                  0  13   0                      1
-  40  Halt                  0   0   0  fk action           0
+  36    Insert              1  12   6  child_cascade       0  intkey=r[6] data=r[12]
+  37  Next                  0  13   0                      1
+  38  Halt                  0   0   0  fk action           0
