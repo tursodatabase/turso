@@ -3379,6 +3379,17 @@ impl ParsedOp {
             | ParsedOp::UpdateHeader { commit_ts, .. } => *commit_ts,
         }
     }
+
+    /// The index that this op writes to, and the kind of the write.
+    pub(in crate::mvcc) fn index_write(&self) -> Option<(MVTableId, IndexOpKind)> {
+        match self {
+            ParsedOp::UpsertIndex { table_id, .. } => Some((*table_id, IndexOpKind::Upsert)),
+            ParsedOp::DeleteIndex { table_id, .. } => Some((*table_id, IndexOpKind::Delete)),
+            ParsedOp::UpsertTable { .. }
+            | ParsedOp::DeleteTable { .. }
+            | ParsedOp::UpdateHeader { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
