@@ -774,7 +774,14 @@ pub(super) fn compile_insert(
         program.result_columns.clone_from(&result_columns);
     }
     let has_user_provided_rowid = btree_table.has_rowid && columns.rowid.is_supplied();
-    let insertion = build_insertion(program, &table, &columns)?;
+    let source_start_reg = inserting_multiple_rows.then(|| {
+        program
+            .reg_result_cols_start
+            .unwrap_or_else(|| ctx.yield_reg_opt.unwrap() + 1)
+    });
+    // The rows of a temporary table are not in registers.
+    let coroutine_start_reg = source_start_reg.filter(|_| ctx.temp_table_ctx.is_none());
+    let insertion = build_insertion(program, &table, &columns, coroutine_start_reg)?;
 
     // The statements of the triggers take the conflict resolution of an
     // enclosing UPSERT DO UPDATE, which forces ABORT, or else of the OR clause
@@ -796,7 +803,7 @@ pub(super) fn compile_insert(
         &insertion,
         &ctx,
         &values,
-        inserting_multiple_rows,
+        source_start_reg,
         before_triggers.assigned_new_columns(),
     )?;
 
@@ -1672,7 +1679,8 @@ fn emit_commit_phase(
     Ok(())
 }
 
-/// `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
+/// `source_start_reg` is the first register of the rows of the source, if the INSERT has more than
+/// one row. `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
 #[turso_macros::trace_stack]
 fn translate_rows(
     program: &mut ProgramBuilder,
@@ -1680,17 +1688,14 @@ fn translate_rows(
     insertion: &Insertion,
     ctx: &InsertEmitCtx,
     values: &[Box<Expr>],
-    inserting_multiple_rows: bool,
+    source_start_reg: Option<usize>,
     assigned_columns: &ColumnMask,
 ) -> Result<()> {
-    if inserting_multiple_rows {
-        let select_result_start_reg = program
-            .reg_result_cols_start
-            .unwrap_or_else(|| ctx.yield_reg_opt.unwrap() + 1);
+    if let Some(source_start_reg) = source_start_reg {
         translate_rows_multiple(
             program,
             insertion,
-            select_result_start_reg,
+            source_start_reg,
             resolver,
             &ctx.temp_table_ctx,
             assigned_columns,
@@ -2931,6 +2936,17 @@ impl InsertColumns {
             rowid,
         })
     }
+
+    /// Whether the source gives a value for each of the `num_cols` columns of the table, in the
+    /// order of the table.
+    fn are_table_columns(&self, num_cols: usize) -> bool {
+        self.targets.len() == num_cols
+            && self
+                .targets
+                .iter()
+                .enumerate()
+                .all(|(i, target)| matches!(target, InsertTarget::Column(index) if *index == i))
+    }
 }
 
 /// A value can name an implicit rowid, which has no schema column.
@@ -2998,10 +3014,12 @@ fn bind_insert_columns(
 
 /// Assign registers to the columns of a bound INSERT.
 /// Returns an [Insertion] struct that contains the key and record for the insertion.
+/// `coroutine_start_reg` is the first of the registers that a coroutine fills for each row.
 fn build_insertion<'a>(
     program: &mut ProgramBuilder,
     table: &'a Table,
     columns: &'a InsertColumns,
+    coroutine_start_reg: Option<usize>,
 ) -> Result<Insertion<'a>> {
     let table_columns = table.columns();
     let num_cols = table_columns.len();
@@ -3031,7 +3049,15 @@ fn build_insertion<'a>(
             column_count: num_cols,
         });
 
-    let base_reg = program.alloc_registers(num_cols);
+    // The coroutine writes all of its registers again for the next row. Thus the row can stay in
+    // them, as in SQLite, and the INSERT can change them. The record of a WITHOUT ROWID table or
+    // of a table with virtual columns can have another order than the columns of the table.
+    let base_reg = match (coroutine_start_reg, &layout) {
+        (Some(start_reg), ColumnLayout::Identity { .. }) if columns.are_table_columns(num_cols) => {
+            start_reg
+        }
+        _ => program.alloc_registers(num_cols),
+    };
     let column_mappings = table_columns
         .iter()
         .enumerate()
@@ -3131,7 +3157,7 @@ fn rowid_value_index(
 fn translate_rows_multiple<'short, 'long: 'short>(
     program: &mut ProgramBuilder,
     insertion: &'short Insertion<'long>,
-    yield_reg: usize,
+    source_start_reg: usize,
     resolver: &Resolver,
     temp_table_ctx: &Option<TempTableCtx>,
     assigned_columns: &ColumnMask,
@@ -3157,9 +3183,9 @@ fn translate_rows_multiple<'short, 'long: 'short>(
                         default: None,
                     })
                 );
-            } else {
+            } else if source_start_reg + value_index != column_register {
                 prg.emit_insn(Insn::Copy {
-                    src_reg: yield_reg + value_index,
+                    src_reg: source_start_reg + value_index,
                     dst_reg: column_register,
                     extra_amount: 0,
                 });
@@ -3890,7 +3916,7 @@ fn translate_virtual_table_insert(
      * argv[1] = (rowid for insert - NULL in most cases)
      * argv[2..] = column values
      * */
-    let insertion = build_insertion(program, &table, &columns)?;
+    let insertion = build_insertion(program, &table, &columns, None)?;
     // A virtual table has no triggers, so no trigger assigns to a column.
     let assigned_columns = ColumnMask::default();
     match &row_source {

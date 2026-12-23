@@ -79,13 +79,11 @@ addr  opcode           p1  p2  p3  p4                  p5  comment
   23  Yield             2   0   0                       0
   24  EndCoroutine      2   0   0                       0
   25  OpenWrite         1   4   0                       0  root=4; iDb=0
-  26  Yield             2  34   0                       0
-  27  Copy             12  15   0                       0  r[15]=r[12]
-  28  Copy             13  16   0                       0  r[16]=r[13]
-  29  NewRowid          1  14   0                       0  r[14]=rowid
-  30  Affinity         15   2   0                       0  r[15..17] = D, D
-  31  MakeRecord       15   2  17                       0  r[17]=mkrec(r[15..16])
-  32  Insert            1  17  14  log                  8  intkey=r[14] data=r[17]
-  33  Goto              0  26   0                       0
-  34  ResetCount        0   0   0                       0
-  35  Halt              0   0   0  trigger              0
+  26  Yield             2  32   0                       0
+  27  NewRowid          1  14   0                       0  r[14]=rowid
+  28  Affinity         12   2   0                       0  r[12..14] = D, D
+  29  MakeRecord       12   2  15                       0  r[15]=mkrec(r[12..13])
+  30  Insert            1  15  14  log                  8  intkey=r[14] data=r[15]
+  31  Goto              0  26   0                       0
+  32  ResetCount        0   0   0                       0
+  33  Halt              0   0   0  trigger              0
