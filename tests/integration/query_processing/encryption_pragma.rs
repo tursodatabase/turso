@@ -798,3 +798,64 @@ fn incomplete_encryption_setup_refuses_a_wal_reload() {
     }
     assert_reopens_encrypted(&env, CIPHER, KEY);
 }
+
+/// A page 1 write that a dropped statement started can complete after the
+/// drop, for example when the caller took the completion with
+/// `Statement::take_io_completions`. Then the write is still in flight and
+/// the database file is still empty. `Pager::check_can_encrypt_new_database`
+/// does not see a write of another pager, so each pager records that it starts
+/// a page 1 write, and the PRAGMAs refuse the database after that. Else the
+/// plaintext page 1 could land over the encrypted page 1.
+#[test]
+fn encryption_pragmas_see_a_page_1_write_of_a_dropped_statement() {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+    use turso_core::StepResult;
+
+    for (sql, take_completion) in [
+        ("CREATE TABLE t(v TEXT)", false),
+        ("CREATE TABLE t(v TEXT)", true),
+        ("PRAGMA journal_mode = 'mvcc'", true),
+    ] {
+        let env = Env::new();
+        let io = Arc::new(QueuedIo::new_with_io(env.io.clone()));
+        let db = Database::open(
+            io.clone(),
+            &env.path,
+            env.options(DatabaseOpts::new().with_encryption(true)),
+        )
+        .unwrap();
+        let writer = connect(&db, None).unwrap();
+        let mut stmt = writer.prepare(sql).unwrap();
+        let page_1_write_queued = || {
+            io.pending_events().iter().any(|event| {
+                event.path == env.path && event.kind == QueuedIoOpKind::Pwrite && event.offset == 0
+            })
+        };
+        loop {
+            match stmt.step().unwrap() {
+                StepResult::IO if page_1_write_queued() => break,
+                StepResult::IO => {
+                    io.step_one().unwrap();
+                }
+                other => panic!("{sql} ended before it wrote page 1: {other:?}"),
+            }
+        }
+        if take_completion {
+            drop(stmt.take_io_completions());
+        }
+        drop(stmt);
+        drop(writer);
+        assert_eq!(page_1_write_queued(), take_completion, "{sql}");
+        if take_completion {
+            assert_eq!(env.size(), 0, "{sql}");
+        } else {
+            assert!(env.size() > 0, "{sql}");
+        }
+
+        let owner = connect(&db, None).unwrap();
+        assert_refused(owner.execute(cipher_sql(CIPHER)), "not empty");
+        assert_refused(owner.execute(key_sql(KEY)), "not empty");
+        io.drain_all().unwrap();
+        assert!(env.header().starts_with(b"SQLite format 3\0"), "{sql}");
+    }
+}
