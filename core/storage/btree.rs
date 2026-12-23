@@ -3315,6 +3315,15 @@ impl BTreeCursor {
                                 if tbl_leaf.rowid == bkey.to_rowid() {
                                     tracing::debug!("TableLeafCell: found exact match with cell_idx={cell_idx}, overwriting");
                                     self.has_record = true;
+                                    if Self::overwrite_payload_of_same_size(
+                                        &page,
+                                        cell_idx,
+                                        self.payload_limits,
+                                        record.get_payload(),
+                                    )? {
+                                        *write_state = WriteState::Finish;
+                                        continue;
+                                    }
                                     *write_state = WriteState::Overwrite {
                                         page,
                                         cell_idx,
@@ -3339,6 +3348,15 @@ impl BTreeCursor {
                                     let CursorState::Write(write_state) = &mut self.state else {
                                         panic!("expected write state");
                                     };
+                                    if Self::overwrite_payload_of_same_size(
+                                        &page,
+                                        cell_idx,
+                                        self.payload_limits,
+                                        record.get_payload(),
+                                    )? {
+                                        *write_state = WriteState::Finish;
+                                        continue;
+                                    }
                                     *write_state = WriteState::Overwrite {
                                         page,
                                         cell_idx,
@@ -6652,10 +6670,36 @@ impl BTreeCursor {
         }
     }
 
+    /// Overwrites the payload of a cell in place if the cell has no overflow pages and the new
+    /// payload has the same size, as btreeOverwriteCell in SQLite. Otherwise, it changes nothing
+    /// and returns false.
+    fn overwrite_payload_of_same_size(
+        page: &PageRef,
+        cell_idx: usize,
+        limits: PayloadLimits,
+        new_payload: &[u8],
+    ) -> Result<bool> {
+        let (_, payload_start, payload_size, first_overflow_page) =
+            page.get_contents().cell_read_payload_at(cell_idx, limits)?;
+        if first_overflow_page.is_some() || payload_size != new_payload.len() as u64 {
+            return Ok(false);
+        }
+        Self::overwrite_content(page, payload_start, new_payload)?;
+        Ok(true)
+    }
+
+    /// Writes `new_payload` over the bytes of a cell. They must be after the cell pointers and in
+    /// the page, or else the page is corrupt. SQLite has a similar check in btreeOverwriteCell.
     fn overwrite_content(page: &PageRef, dest_offset: usize, new_payload: &[u8]) -> Result<()> {
         turso_assert!(page.is_loaded(), "page should be loaded");
-        let buf = page.get_contents().as_ptr();
-        buf[dest_offset..dest_offset + new_payload.len()].copy_from_slice(new_payload);
+        let contents = page.get_contents();
+        let buf = contents.as_ptr();
+        let dest = dest_offset..dest_offset + new_payload.len();
+        crate::assert_or_bail_corrupt!(
+            contents.unallocated_region_start() <= dest.start && dest.end <= buf.len(),
+            "the payload at {dest:?} is not between the cell pointers and the end of the page"
+        );
+        buf[dest].copy_from_slice(new_payload);
         Ok(())
     }
 
@@ -7339,6 +7383,10 @@ impl CursorTrait for BTreeCursor {
         // saveAllCursors at the head of sqlite3BtreeInsert (btree.c:9348).
         return_if_io!(self.drive_pending_peer_save(key.maybe_rowid()));
         return_if_io!(self.insert_into_page(key));
+        // The write read the old cell, which noted its payload position, and the
+        // new cell can be at another place on the page. SQLite sets
+        // pCur->info.nSize to 0 in sqlite3BtreeInsert for the same reason.
+        self.invalidate_record();
         self.invalidate_count_cache();
         if key.maybe_rowid().is_some() {
             self.set_has_record(true);
@@ -12261,6 +12309,62 @@ mod tests {
         let result = cursor.record()?;
         assert!(matches!(result, IOResult::Done(record) if record.is_none()));
         Ok(())
+    }
+
+    /// An UPDATE reads the row and then overwrites it without a seek between them. A payload of
+    /// the same size changes in place, so the record that the cursor read is then old.
+    #[test]
+    fn record_after_overwrite_in_place_is_the_new_record() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        let read_record = |cursor: &mut BTreeCursor| {
+            run_until_done(
+                || {
+                    Ok(cursor
+                        .record()?
+                        .map(|record| record.map(|record| record.get_payload().to_vec())))
+                },
+                pager.deref(),
+            )
+            .unwrap()
+        };
+        insert_record(&mut cursor, &pager, 1, Value::from_i64(10)).unwrap();
+        let old_payload = read_record(&mut cursor);
+
+        let registers = [Register::Value(Value::from_i64(20))];
+        let new_record = ImmutableRecord::from_registers(&registers, 1).unwrap();
+        run_until_done(
+            || cursor.insert(&BTreeKey::new_table_rowid(1, Some(&new_record))),
+            pager.deref(),
+        )
+        .unwrap();
+
+        assert_ne!(old_payload.as_deref(), Some(new_record.get_payload()));
+        assert_eq!(
+            read_record(&mut cursor).as_deref(),
+            Some(new_record.get_payload())
+        );
+    }
+
+    /// An overwrite in place needs no free space, but it must find a page with too many cells.
+    #[test]
+    fn overwrite_in_page_with_oversized_cell_count_is_corrupt() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        insert_record(&mut cursor, &pager, 1, Value::from_i64(10)).unwrap();
+        cursor.stack.top().get_contents().write_cell_count(u16::MAX);
+
+        let registers = [Register::Value(Value::from_i64(20))];
+        let record = ImmutableRecord::from_registers(&registers, 1).unwrap();
+        let result = run_until_done(
+            || cursor.insert(&BTreeKey::new_table_rowid(1, Some(&record))),
+            pager.deref(),
+        );
+
+        assert!(
+            matches!(result, Err(LimboError::Corrupt(_))),
+            "expected Corrupt error, got {result:?}"
+        );
     }
 
     #[test]
