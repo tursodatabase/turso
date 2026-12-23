@@ -6189,11 +6189,11 @@ pub(super) enum OpSeekState {
 }
 
 pub(super) fn op_seek(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, is_index, start_reg, num_regs, target_pc) = match insn {
         Insn::SeekGE {
@@ -6278,16 +6278,7 @@ pub(super) fn op_seek(
         Insn::SeekLT { .. } => SeekOp::LT,
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
-    match seek_internal(
-        program,
-        state,
-        connection,
-        pager,
-        record_source,
-        *cursor_id,
-        is_index,
-        op,
-    ) {
+    match seek_internal(state, record_source, *cursor_id, is_index, op) {
         Ok(SeekInternalResult::Found) => {
             if op.eq_only() {
                 let cursor = state.get_cursor(*cursor_id);
@@ -6330,24 +6321,16 @@ pub(super) enum RecordSource {
 /// - `cursor_id`: the cursor id
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
-#[expect(clippy::too_many_arguments)]
 fn seek_internal(
-    program: &Program,
     state: &mut ProgramState,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
     record_source: RecordSource,
     cursor_id: usize,
     is_index: bool,
     op: SeekOp,
 ) -> Result<SeekInternalResult> {
-    let mv_store = connection.mv_store();
     /// wrapper so we can use the ? operator and handle errors correctly in this outer function
     fn inner(
-        _program: &Program,
         state: &mut ProgramState,
-        _pager: &Arc<Pager>,
-        _mv_store: Option<&Arc<MvStore>>,
         record_source: RecordSource,
         cursor_id: usize,
         is_index: bool,
@@ -6628,16 +6611,7 @@ fn seek_internal(
         }
     }
 
-    let result = inner(
-        program,
-        state,
-        pager,
-        mv_store.as_ref(),
-        record_source,
-        cursor_id,
-        is_index,
-        op,
-    );
+    let result = inner(state, record_source, cursor_id, is_index, op);
     if !matches!(result, Ok(SeekInternalResult::IO(..))) {
         state.seek_state = OpSeekState::Start;
     }
@@ -11577,7 +11551,7 @@ pub(super) fn op_insert(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         Insert {
@@ -11629,10 +11603,7 @@ pub(super) fn op_insert(
                     !cursor.as_btree_mut().has_rowid()
                 };
                 if let SeekInternalResult::IO(io) = seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     if is_without_rowid {
                         RecordSource::Packed {
                             record_reg: *record_reg,
@@ -12191,7 +12162,7 @@ pub(super) fn op_idx_delete(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxDelete {
@@ -12227,10 +12198,7 @@ pub(super) fn op_idx_delete(
         match state.active_op_state.idx_delete() {
             OpIdxDeleteState::Seeking => {
                 let found = match seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     RecordSource::Unpacked {
                         start_reg: *start_reg,
                         num_regs: *num_regs,
@@ -12315,8 +12283,8 @@ pub(super) fn op_idx_insert(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxInsert {
@@ -12389,10 +12357,7 @@ pub(super) fn op_idx_insert(
                     panic!("IdxInsert: not a BTreeIndex cursor");
                 };
                 let found = match seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     RecordSource::Packed { record_reg },
                     cursor_id,
                     true,
@@ -12857,11 +12822,11 @@ pub(super) enum OpNoConflictState {
 /// If a matching record is not found in the btree ("no conflict"), jump to the target PC.
 /// Otherwise, continue execution.
 pub(super) fn op_no_conflict(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         NoConflict {
@@ -12920,10 +12885,7 @@ pub(super) fn op_no_conflict(
             }
             OpNoConflictState::Seeking(record_source) => {
                 return match seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     record_source,
                     *cursor_id,
                     true,
@@ -15997,11 +15959,11 @@ pub(super) fn op_reset_once(
 }
 
 pub(super) fn op_found(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, target_pc, record_reg, num_regs) = match insn {
         Insn::NotFound {
@@ -16032,10 +15994,7 @@ pub(super) fn op_found(
         }
     };
     let seek_result = match seek_internal(
-        program,
         state,
-        connection,
-        pager,
         record_source,
         *cursor_id,
         true,
