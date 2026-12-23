@@ -4619,7 +4619,7 @@ pub struct RecoverCtx {
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
     schema_rows: HashMap<i64, ImmutableRecord>,
-    /// The table ids of [`crate::Dialect::schema_state_tables`]. None before the first
+    /// The table ids of [`crate::dialect::SchemaFacts::state_tables`]. None before the first
     /// frame reads them.
     state_table_ids: Option<Vec<(MVTableId, &'static str)>>,
     dropped_root_pages: HashSet<i64>,
@@ -4757,7 +4757,7 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
-/// The rows of the dialect's state tables ([crate::dialect::Dialect::schema_state_tables])
+/// The rows of the dialect's state tables ([crate::dialect::SchemaFacts::state_tables])
 /// that [MvStore::build_schema_from_rows] builds the dialect state from.
 enum DialectStateRows<'a> {
     /// The rows that one transaction of the logical log changes. The connection's dialect
@@ -10117,7 +10117,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             // A frame can write a `CREATE TYPE` and a table with a column of that type, so
             // the frame's schema gets the state rows that the frame writes.
-            let state_tables = connection.dialect().schema_state_tables();
+            let state_tables = connection.dialect().facts().schema.state_tables;
             let mut state_rows = Vec::new();
             if !state_tables.is_empty() {
                 if ctx.state_table_ids.is_none() || schema_rows_after.is_some() {
@@ -10644,7 +10644,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
             }
             // A dialect without state tables has no state that rows give.
-            DialectStateRows::All(rows) if dialect.schema_state_tables().is_empty() => {
+            DialectStateRows::All(rows) if dialect.facts().schema.state_tables.is_empty() => {
                 turso_assert!(
                     rows.is_empty(),
                     "a dialect without state tables has no state rows"

@@ -324,6 +324,88 @@ expect @tursopg error {
 }
 
 @compat-gap "syntax:recursive-cte"
+test recursive-term-with-distinct {
+    WITH RECURSIVE x(n) AS (VALUES (1), (1) UNION ALL SELECT DISTINCT n + 1 FROM x WHERE n < 3) SELECT * FROM x;
+}
+expect {
+    1
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DISTINCT in the recursive term of a recursive query is not supported
+}
+
+@compat-gap "syntax:recursive-cte"
+test recursive-term-with-distinct-on {
+    WITH RECURSIVE x(n) AS (VALUES (1), (1) UNION ALL SELECT DISTINCT ON (n) n + 1 FROM x WHERE n < 3) SELECT * FROM x;
+}
+expect {
+    1
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DISTINCT in the recursive term of a recursive query is not supported
+}
+
+test recursive-term-with-distinct-after-union {
+    CREATE TABLE e (a int, b int);
+    INSERT INTO e VALUES (1, 2), (1, 3), (2, 4), (3, 4), (4, 1), (4, 1);
+    WITH RECURSIVE r(n) AS (VALUES (1), (1) UNION SELECT DISTINCT e.b FROM r JOIN e ON e.a = r.n) SELECT n FROM r ORDER BY n;
+}
+expect {
+    1
+    2
+    3
+    4
+}
+
+test recursive-query-with-distinct-in-its-non-recursive-term {
+    WITH RECURSIVE x(n) AS (SELECT DISTINCT y FROM (VALUES (1), (1)) v(y) UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT * FROM x;
+}
+expect {
+    1
+    2
+    3
+}
+
+@compat-gap "syntax:recursive-cte"
+test recursive-term-with-group-by {
+    WITH RECURSIVE x(n) AS (VALUES (1), (1) UNION ALL SELECT n + 1 FROM x WHERE n < 3 GROUP BY n) SELECT * FROM x;
+}
+expect {
+    1
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    GROUP BY in the recursive term of a recursive query is not supported
+}
+
+test recursive-term-with-an-aggregate {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT max(n) + 1 FROM x WHERE n < 3) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    aggregate functions are not allowed in a recursive query's recursive term
+}
+
+test recursive-term-with-an-aggregate-and-group-by {
+    WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*)::int FROM x WHERE n < 3 GROUP BY n) SELECT * FROM x;
+}
+@sqlstate 42P19
+expect error {
+    aggregate functions are not allowed in a recursive query's recursive term
+}
+
+@compat-gap "syntax:recursive-cte"
 test recursive-term-with-its-own-limit {
     WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM x WHERE n < 3 LIMIT 1)) SELECT * FROM x;
 }

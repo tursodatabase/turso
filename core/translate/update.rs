@@ -312,7 +312,7 @@ pub(super) fn bind_update(
     let cte_scope = body
         .with
         .take()
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -700,7 +700,7 @@ fn bind_update_clauses(
         let dialect = &resolver.catalog.dialect;
         (
             SubqueryOrigin::SelectList,
-            dialect.update_from_set_computes_aggregates(),
+            dialect.facts().writes.update_from_set_computes_aggregates,
         )
     } else {
         (SubqueryOrigin::DmlSet, false)
@@ -711,7 +711,7 @@ fn bind_update_clauses(
     let mut returning = None;
     let mut where_terms_from_on = where_clause.len();
     let mut where_queries = Vec::new();
-    for clause in resolver.catalog.dialect.update_clause_order() {
+    for clause in resolver.facts().writes.update_clause_order {
         match clause {
             UpdateClause::Set => {
                 let set_scope = BindScope {
@@ -752,7 +752,7 @@ fn bind_update_clauses(
                 // SQLite resolves RETURNING of an aliased target by the table name, so
                 // `RETURNING t.col` works and `RETURNING alias.col` fails. PostgreSQL uses
                 // the alias.
-                if resolver.catalog.dialect.returning_uses_table_name() {
+                if resolver.facts().names.returning_uses_table_name {
                     returning_target.identifier = returning_target.table.name().into();
                     returning_target.has_alias = false;
                 }
@@ -846,6 +846,18 @@ fn apply_update_policies(
     reads_target_columns: bool,
     resolver: &Resolver,
 ) -> crate::Result<Vec<row_security::RowCheck>> {
+    // Most tables have no row-level security. The UPDATE policies then allow
+    // every row, so the target needs no filter and its new rows no checks,
+    // and the scope that the policies bind in is not made.
+    let target = &read_scope_tables.joined_tables()[0];
+    if !row_security::limits_rows(
+        resolver,
+        target.namespace,
+        &target.table.legacy_name_ref(),
+        Command::Update,
+    ) {
+        return Ok(Vec::new());
+    }
     let commands: &[Command] = if reads_target_columns {
         &[Command::Update, Command::Select]
     } else {

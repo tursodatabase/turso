@@ -35,7 +35,7 @@ use crate::acl::{Acl, Privileges};
 use crate::catalog::{builtin_schemas, PG_DATABASE_OWNER_OID, SUPERUSER_OID};
 use crate::catalog::{role_id_from_oid, role_name_by_oid, role_oid_by_name};
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::roles::predefined::privileges_on_all_schemas;
 use crate::roles::{schema_roles, RoleCatalog};
@@ -493,18 +493,12 @@ fn emit_set_acl(
         oid_reg,
         format!("{} has no row for schema {name}", PgNamespace::NAME),
     );
-    writer.update(
-        program,
-        &row,
-        &[ACL_COLUMN],
-        Duplicates::Refuse,
-        |program| {
-            program.emit_insn(Insn::String8 {
-                value: acl.to_string(),
-                dest: row.column(ACL_COLUMN),
-            });
-        },
-    );
+    writer.update(program, &row, &[ACL_COLUMN], |program| {
+        program.emit_insn(Insn::String8 {
+            value: acl.to_string(),
+            dest: row.column(ACL_COLUMN),
+        });
+    });
     Ok(())
 }
 

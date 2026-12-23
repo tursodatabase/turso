@@ -9,6 +9,7 @@ use crate::translate::bind::BindContext;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
+use crate::translate::insert::expr_contains_subquery;
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
     ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
@@ -660,10 +661,8 @@ fn analyze_policy_subquery_value(
 pub(crate) enum DefaultBind {
     /// The statement that creates the column, as `CREATE TABLE t (a int DEFAULT 1)`.
     Definition,
-    /// The DEFAULT comes from the stored schema.
+    /// The DEFAULT comes from the stored schema: the column's, its type's, or NULL without one.
     Stored,
-    /// An INSERT computes the DEFAULT of the column's type, or NULL for a column with no DEFAULT.
-    Use,
 }
 
 /// Binds a column DEFAULT and casts it to the column's type. A DEFAULT reads no column, so the
@@ -686,7 +685,7 @@ fn analyze_column_default(
     column: &Column,
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
-    if !resolver.catalog.dialect.binds_names_at_create() {
+    if !resolver.facts().schema.binds_names_at_create {
         resolver.typing.assert_no_typer(
             "a typed dialect binds a column DEFAULT to convert it to the column's type",
         );
@@ -822,6 +821,7 @@ pub(crate) fn check_typed_sql_function_body(
         error: None,
         inlinable_calls: 0,
         inlined_functions: Vec::new(),
+        inlined_arguments: Vec::new(),
         inlined_depth: 0,
         inlined_expressions: 0,
         checks_function_body: true,
@@ -1078,6 +1078,8 @@ fn analyze_names(
         error: None,
         inlinable_calls: 0,
         inlined_functions: scope.inlined_functions.to_vec(),
+        // A subquery of a body has the arguments in it already.
+        inlined_arguments: Vec::new(),
         inlined_depth: 0,
         inlined_expressions: 0,
         checks_function_body: false,
@@ -1085,7 +1087,7 @@ fn analyze_names(
     if resolver.typing.has_typer() {
         let typing = resolver.typing.typer();
         crate::turso_assert!(
-            resolver.catalog.dialect.binding_stops_at_first_error(),
+            resolver.facts().names.binding_stops_at_first_error,
             "a typed dialect stops name binding at the first error"
         );
         bind_and_type(&mut binding, top_level_expr, scope, resolver, typing)?;
@@ -1120,10 +1122,19 @@ fn bind_and_type(
     typing: &StatementTypingState,
 ) -> Result<()> {
     let in_function_body = !scope.inlined_functions.is_empty();
-    if matches!(expr, Expr::Typed(_)) || (in_function_body && matches!(expr, Expr::Column { .. })) {
-        // Already typed: the equality of a JOIN USING, or a call's argument that
+    if matches!(expr, Expr::Typed(_))
+        || (in_function_body && matches!(expr, Expr::Column { .. } | Expr::SubqueryResult { .. }))
+    {
+        // Already bound: the equality of a JOIN USING, or a call's argument that
         // [substitute_params_in_subqueries] copied into a subquery of a SQL function body.
         if in_function_body {
+            copy_subqueries(
+                expr,
+                scope,
+                binding.tables.as_deref_mut(),
+                resolver,
+                &mut binding.subquery_context,
+            )?;
             read_columns_of_argument(binding, expr, scope)?;
         }
         return Ok(());
@@ -1231,14 +1242,17 @@ fn wrap_as_inlinable_call(
     let Expr::Typed(typed) = &*expr else {
         return Ok(());
     };
-    let (function, args) = match &**typed {
-        ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => {
-            (*function, args)
-        }
-        _ => return Ok(()),
-    };
     let typer = resolver.catalog.typer();
-    let Some(sql) = typer.sql_function_body(function)? else {
+    let sql_call = match &**typed {
+        ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => typer
+            .sql_function_body(*function)?
+            .map(|sql| (*function, args, sql)),
+        _ => None,
+    };
+    let Some((function, args, sql)) = sql_call else {
+        if typed_node_volatility(typed, typer) == crate::dialect::FunctionVolatility::Volatile {
+            typing.count_volatile_call();
+        }
         return Ok(());
     };
     let not_inlined = |why: &str| {
@@ -1308,7 +1322,19 @@ fn wrap_as_inlinable_call(
     // Core plans a subquery when it binds it, so the arguments must be in the body's subqueries
     // before the bind.
     let mut subquery_reads = vec![0usize; args.len()];
-    let has_subquery = substitute_params_in_subqueries(&mut body, args, &mut subquery_reads)?;
+    let mut subquery_args = args.clone();
+    if expr_contains_subquery(&body) {
+        for arg in &mut subquery_args {
+            put_arguments_of_callers(
+                arg,
+                &binding.inlined_arguments,
+                &mut binding.inlined_expressions,
+                &sql.name,
+            )?;
+        }
+    }
+    let has_subquery =
+        substitute_params_in_subqueries(&mut body, &subquery_args, &mut subquery_reads)?;
     if has_subquery
         && (binding.subquery_context.is_none()
             || scope.query.is_none()
@@ -1322,9 +1348,9 @@ fn wrap_as_inlinable_call(
             "whose body has a subquery, in an expression that cannot have a subquery,",
         ));
     }
-    for (arg, reads) in args.iter().zip(&subquery_reads) {
+    for (arg, reads) in subquery_args.iter().zip(&subquery_reads) {
         if *reads > 0 {
-            check_argument_of_subquery(arg, &sql.name, resolver)?;
+            check_argument_of_subquery(arg, &sql.name, scope, resolver)?;
         }
     }
     type_parameters(&mut body, &parameters)?;
@@ -1346,6 +1372,7 @@ fn wrap_as_inlinable_call(
         body_depth += 1;
     }
     binding.inlined_functions.push(function);
+    binding.inlined_arguments.push(args.clone());
     binding.inlined_depth += body_depth;
     let calls_before = binding.inlinable_calls;
     let inlined_functions = binding.inlined_functions.clone();
@@ -1358,6 +1385,7 @@ fn wrap_as_inlinable_call(
     });
     binding.inlined_depth = depth;
     binding.inlined_functions.pop();
+    binding.inlined_arguments.pop();
     bound?;
     if binding.inlinable_calls > calls_before {
         // Inline the body's own calls, so that the checks below see what core computes.
@@ -1407,8 +1435,8 @@ fn wrap_as_inlinable_call(
     // the arguments in the body's subqueries.
     let argument_sizes = args.iter().map(inlined_size).collect::<Result<Vec<_>>>()?;
     let mut nodes = inlined_body_size(&body, &argument_sizes)?;
-    for (size, reads) in argument_sizes.iter().zip(&subquery_reads) {
-        nodes = nodes.saturating_add(size.saturating_mul(*reads));
+    for (arg, reads) in subquery_args.iter().zip(&subquery_reads) {
+        nodes = nodes.saturating_add(inlined_size(arg)?.saturating_mul(*reads));
     }
     crate::translate::catalog::count_added_expressions(
         &mut binding.inlined_expressions,
@@ -1471,6 +1499,31 @@ fn parameter_position(node: &Expr) -> Option<usize> {
         },
         _ => None,
     }
+}
+
+/// Puts the arguments of the SQL function calls around `arg` in place of each `$n` in it. Example:
+/// for `f(7)` with the body `SELECT g($1)`, the argument `$1` of `g` becomes 7. Stage 2 does this
+/// too, but does not walk a subquery plan. `callers` holds the arguments of each call around `arg`,
+/// the outermost call first. A `$n` that is left is a parameter of the statement. The function adds
+/// the number of expressions that it makes to `added`.
+fn put_arguments_of_callers(
+    arg: &mut Expr,
+    callers: &[Vec<Expr>],
+    added: &mut usize,
+    name: &str,
+) -> Result<()> {
+    for caller in callers.iter().rev() {
+        // The calls in `arg` have a body with a `$n` of their own until they are inlined.
+        inline_sql_function_bodies(arg)?;
+        let sizes = caller
+            .iter()
+            .map(inlined_size)
+            .collect::<Result<Vec<_>>>()?;
+        let size = inlined_body_size(arg, &sizes)?;
+        crate::translate::catalog::count_added_expressions(added, size, name)?;
+        put_arguments_in_body(arg, caller.clone())?;
+    }
+    Ok(())
 }
 
 /// Replaces each `$n` in a SQL function body with a typed Param of type `parameters[n - 1]`.
@@ -1549,24 +1602,52 @@ fn put_arguments_in_subquery(node: &mut Expr, args: &[Expr], reads: &mut [usize]
 
 /// Fails with 0A000 when a subquery of the SQL function's body reads `arg`, and computing `arg`
 /// there can give a different value. Example: `f(random())` when the body reads `$1` in a
-/// subquery.
-fn check_argument_of_subquery(arg: &Expr, name: &str, resolver: &Resolver<'_>) -> Result<()> {
+/// subquery. `scope` is the clause of the call.
+fn check_argument_of_subquery(
+    arg: &Expr,
+    name: &str,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
     // Workaround for the missing SQL function executor: the body's subquery computes the argument
-    // again for each row. That is the same value only when the argument is not volatile and has no
-    // aggregate call or subquery.
+    // again for each row, with a copy of each subquery of the argument. That is the same value
+    // only when the argument is not volatile and reads no aggregate call. A subquery that computes
+    // the argument once does not help: core also runs a subquery in a CASE branch that is not
+    // taken, so `CASE WHEN false THEN f(nextval('s')) END` would call nextval.
     // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
-    let mut computed_by_query = false;
+    let subqueries = scope.query.map(|query| query.subqueries.borrow());
+    let mut reads_aggregate = false;
+    let mut volatile = expr_is_volatile(arg, resolver)?;
     walk_expr(arg, &mut |node: &Expr| -> Result<WalkControl> {
-        computed_by_query |= match node {
-            Expr::SubqueryResult { .. } | Expr::AggregateOfEnclosingQuery { .. } => true,
-            Expr::Typed(typed) => matches!(**typed, ast::Typed::Aggregate { .. }),
-            _ => false,
-        };
+        match node {
+            Expr::AggregateOfEnclosingQuery {
+                call: _call,
+                queries_out: _queries_out,
+            } => reads_aggregate = true,
+            Expr::Typed(typed) => {
+                reads_aggregate |= matches!(**typed, ast::Typed::Aggregate { .. });
+            }
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
+                let subquery = subqueries
+                    .iter()
+                    .flat_map(|subqueries| subqueries.iter())
+                    .find(|subquery| subquery.internal_id == *subquery_id)
+                    .expect("the query of the call has the subqueries of its arguments");
+                reads_aggregate |= subquery.reads_aggregate.is_some();
+                volatile |= subquery.calls_volatile;
+            }
+            _ => {}
+        }
         Ok(WalkControl::Continue)
     })?;
-    let why = if computed_by_query {
-        "an argument with an aggregate call or a subquery"
-    } else if expr_is_volatile(arg, resolver)? {
+    let why = if reads_aggregate {
+        "an argument with an aggregate call"
+    } else if volatile {
         "a volatile argument"
     } else {
         return Ok(());
@@ -1659,18 +1740,19 @@ fn bind_typed_call(
             *schema_expr = ast::SchemaExprCall(Some(kind));
         }
     }
-    let (star, over, name, arg_count) = match &*expr {
+    let (star, over, within_group, name, arg_count) = match &*expr {
         Expr::FunctionCall {
             name,
             distinctness: _distinctness,
             args,
             order_by: _order_by,
-            within_group: _within_group,
+            within_group,
             filter_over,
             schema_expr: _schema_expr,
         } => (
             false,
             filter_over.over_clause.is_some(),
+            !within_group.is_empty(),
             name.as_str().to_string(),
             args.len(),
         ),
@@ -1681,6 +1763,7 @@ fn bind_typed_call(
         } => (
             true,
             filter_over.over_clause.is_some(),
+            false,
             name.as_str().to_string(),
             0,
         ),
@@ -1692,6 +1775,12 @@ fn bind_typed_call(
         outer_reads: Some(&reads),
         allows_set_returning: false,
         ..*scope
+    };
+    // The direct arguments of a WITHIN GROUP call do not decide which query computes it.
+    let direct_reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+    let arguments_scope = BindScope {
+        outer_reads: Some(if within_group { &direct_reads } else { &reads }),
+        ..parts_scope
     };
     let subqueries_before = scope
         .query
@@ -1705,15 +1794,19 @@ fn bind_typed_call(
         _,
     ) = function_call_parts(expr);
     for argument in arguments {
-        bind_and_type(binding, argument, &parts_scope, resolver, typing)?;
+        bind_and_type(binding, argument, &arguments_scope, resolver, typing)?;
     }
     for term in order_by {
         bind_and_type(binding, term, &parts_scope, resolver, typing)?;
-        typing.finish_expr(
-            term,
-            crate::dialect::ExprClauseKind::SortOrGroup,
-            binding.tables.as_deref(),
-        )?;
+        // A WITHIN GROUP key is a function argument, so the typer picks the function from the key
+        // as written. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
+        if !within_group {
+            typing.finish_expr(
+                term,
+                crate::dialect::ExprClauseKind::SortOrGroup,
+                binding.tables.as_deref(),
+            )?;
+        }
     }
     if let Some(filter) = filter {
         bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
@@ -1788,6 +1881,14 @@ fn bind_typed_call(
                 !over,
                 "the typer gives CallKind::Window for a call with OVER"
             );
+            let owner = reads.column_depth.unwrap_or(0);
+            let direct_depth = direct_reads.into_inner().column_depth;
+            if direct_depth.is_some_and(|depth| depth < owner) {
+                crate::bail_error!(
+                    MisusedAggregate,
+                    "outer-level aggregate cannot contain a lower-level variable in its direct arguments"
+                );
+            }
             bind_typed_aggregate(
                 binding,
                 expr,
@@ -1903,6 +2004,7 @@ fn bind_set_returning_call(
 /// Writes the [ast::Typed::Aggregate] node of an aggregate call and lists it in the query that
 /// computes it: the nearest query whose columns its parts read, or its own query.
 /// Example: `count(t.x)` in `SELECT (SELECT count(t.x)) FROM t` belongs to the outer query.
+/// `reads` does not include the reads of the direct arguments of a WITHIN GROUP call.
 fn bind_typed_aggregate(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -1957,7 +2059,7 @@ fn bind_typed_aggregate(
         walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
             if let Expr::Typed(typed) = node {
                 if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
-                    nested |= *levels_up == owner;
+                    nested |= *levels_up <= owner;
                 }
             }
             Ok(WalkControl::Continue)
@@ -2022,7 +2124,7 @@ fn bind_typed_aggregate(
 }
 
 /// Looks up the dialect aggregate of `call` and stores it for the planner. Fails with 0A000 when
-/// core cannot run the call, as for `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+/// core cannot run the call, as for `string_agg(DISTINCT x, ',')`.
 fn resolve_agg_func(
     binding: &NameBinding<'_, '_, '_>,
     call: &Expr,
@@ -2037,6 +2139,7 @@ fn resolve_agg_func(
         function,
         distinct,
         args,
+        order_by,
         within_group,
         input_collation,
         ..
@@ -2044,15 +2147,13 @@ fn resolve_agg_func(
     else {
         unreachable!("the caller wrote the Aggregate node");
     };
+    // `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` has the arguments `0.5, x`.
+    let sorted_arguments = order_by.iter().filter(|_| *within_group);
     let arguments: Vec<ast::ValueType> = args
         .iter()
+        .chain(sorted_arguments.map(|term| &*term.expr))
         .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
         .collect();
-    if *within_group {
-        return Err(LimboError::NotSupported(
-            "an ordered-set aggregate".to_string(),
-        ));
-    }
     // Core removes duplicates of one argument only, not in `string_agg(DISTINCT x, ',')`.
     if *distinct && arguments.len() != 1 {
         return Err(LimboError::NotSupported(
@@ -2066,6 +2167,7 @@ fn resolve_agg_func(
             result: typed.value_type(typer.boolean_type()),
             input_collation: *input_collation,
         },
+        direct_count: if *within_group { args.len() } else { 0 },
         func: typer.agg_func(crate::dialect::AggregateRequest::Function(*function))?,
     };
     typing.add_aggregate(call, Arc::new(aggregate));
@@ -2084,6 +2186,9 @@ struct NameBinding<'t, 'p, 'b> {
     inlinable_calls: usize,
     /// In a typed dialect, the SQL functions whose bodies are being bound, innermost last.
     inlined_functions: Vec<ast::FunctionId>,
+    /// The arguments of the calls whose bodies are bound now, the outermost call first. Empty in a
+    /// subquery of a body.
+    inlined_arguments: Vec<Vec<Expr>>,
     /// The sum of the depths of the bodies in [Self::inlined_functions].
     inlined_depth: usize,
     /// The number of nodes that the inlined bodies added to the expression, which has a limit.
@@ -2225,7 +2330,7 @@ fn bind_call(
     }
     if let Some(error) = error {
         let (arguments, _) = function_call_parts(expr);
-        if resolver.catalog.dialect.binding_stops_at_first_error() {
+        if resolver.facts().names.binding_stops_at_first_error {
             // PostgreSQL transforms the arguments before it looks up the
             // function (transformFuncCall, then ParseFuncOrColumn), so an
             // error in an argument comes first.
@@ -2481,7 +2586,7 @@ fn report_error(
     error: LimboError,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.catalog.dialect.binding_stops_at_first_error() {
+    if resolver.facts().names.binding_stops_at_first_error {
         return Err(error);
     }
     binding.error = Some(error);
@@ -2682,11 +2787,9 @@ fn bind_id(
                 check_result_column_reads_no_aggregate(expr, query)?;
             }
         } else {
-            copy_subqueries_of_alias_value(
+            copy_subqueries(
                 expr,
                 scope,
-                scope,
-                0,
                 Some(referenced_tables),
                 resolver,
                 subquery_context,
@@ -2706,19 +2809,17 @@ fn bind_id(
     //
     // Ambiguity is only checked within the same scope depth. Once a match
     // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
-    if let Some((resolved_column, alias)) =
+    if let Some((resolved_column, alias_depth)) =
         resolve_unqualified_outer_name(referenced_tables, scope, &normalized_id, resolver)?
     {
         *expr = resolved_column.expr;
         for (table_id, column_index) in resolved_column.source_columns {
             referenced_tables.mark_column_used(table_id, column_index);
         }
-        if let Some((alias_scope, depth)) = alias {
-            copy_subqueries_of_alias_value(
+        if let Some(depth) = alias_depth {
+            copy_subqueries(
                 expr,
-                alias_scope,
                 scope,
-                depth,
                 Some(referenced_tables),
                 resolver,
                 subquery_context,
@@ -3380,10 +3481,15 @@ fn add_aggregate_of_query<'s>(
         // (analyze.c, parseCheckAggregates). tursopg does not compute such an
         // aggregate, so the code that reads it reports the misuse (42803).
         // Adding the aggregate to this query would replace this arm.
-        SubqueryOrigin::SelectOrderBy if resolver.catalog.dialect.sort_term_allows_aggregate() => {
+        SubqueryOrigin::SelectOrderBy
+            if resolver
+                .facts()
+                .queries
+                .having_or_sort_aggregate_makes_query_grouped =>
+        {
             return Ok(owner_clause);
         }
-        _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
+        _ if resolver.facts().names.binding_stops_at_first_error => {
             crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name)
         }
         _ => {
@@ -3541,6 +3647,7 @@ fn bind_subquery(
     } else {
         None
     };
+    let volatile_calls_before = resolver.typing.volatile_calls();
     let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
     // Like SQLite's multiSelect, only a UNION ALL codes its arms as EXISTS
     // queries. The other compound operators need the values of the columns.
@@ -3653,6 +3760,7 @@ fn bind_subquery(
         origin: scope.clause,
         eval_phase: scope.clause.phase_floor(),
         reads_aggregate: reads.into_inner().aggregate_owner,
+        calls_volatile: resolver.typing.volatile_calls() > volatile_calls_before,
         preferred_eval_after_table: None,
     });
     Ok(())
@@ -3683,18 +3791,16 @@ pub(crate) fn check_result_column_reads_no_aggregate(
     Ok(())
 }
 
-/// Gives each subquery in `value`, a copy of the value of an alias of
-/// `alias_scope`, a copy of its own, as SQLite's resolveAlias copies the
-/// Select of a subquery with sqlite3ExprDup. The copy gets a new id and goes
-/// to `scope.subqueries`. Its tables keep their ids, as sqlite3SrcListDup keeps
-/// iCursor: the copies are evaluated one after another and can share cursors.
-/// `depth` is the number of queries between the query of `alias_scope` and the
-/// query of `scope`.
-fn copy_subqueries_of_alias_value(
+/// Gives each subquery in `value` a copy of its own in the query of `scope`.
+/// `value` is a copy of the value of an alias, or of a call's argument that
+/// [substitute_params_in_subqueries] copied into a subquery of the SQL
+/// function's body. This is how SQLite's resolveAlias copies the Select of a
+/// subquery with sqlite3ExprDup. The copy gets a new id. Its tables keep their
+/// ids, as sqlite3SrcListDup keeps iCursor: the copies are evaluated one after
+/// another and can share cursors.
+fn copy_subqueries(
     value: &mut Expr,
-    alias_scope: &BindScope<'_>,
     scope: &BindScope<'_>,
-    depth: usize,
     mut referenced_tables: Option<&mut TableReferences>,
     resolver: &Resolver<'_>,
     subquery_context: &mut Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
@@ -3706,15 +3812,15 @@ fn copy_subqueries_of_alias_value(
         let (binder, _) = subquery_context
             .as_mut()
             .expect("a clause that names an alias with a subquery binds subqueries");
-        let mut copy = alias_scope
-            .query
-            .expect("the query of an alias with a subquery has a subquery list")
-            .subqueries
-            .borrow()
-            .iter()
-            .find(|subquery| subquery.internal_id == *subquery_id)
-            .expect("an alias's subquery is in the list of the alias's query")
-            .clone();
+        // The subquery belongs to the query of `scope` or to one around it.
+        let (depth, mut copy) = std::iter::successors(Some(scope), |clause| clause.parent)
+            .enumerate()
+            .find_map(|(depth, clause)| {
+                let subqueries = clause.query?.subqueries.borrow();
+                let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id)?;
+                Some((depth, subquery.clone()))
+            })
+            .expect("a copied subquery is in the list of the query that it was written in");
         let copy_id = binder.table_reference_counter.next();
         if let Some(affinities) = resolver.subqueries.row_value(*subquery_id) {
             if let ([affinity], Some(tables)) = (&*affinities, referenced_tables.as_deref_mut()) {
@@ -3930,11 +4036,6 @@ fn clause_refused_by_parser(has_over: bool, has_order_by: bool) -> Option<Aggreg
     (has_over && has_order_by).then_some(AggregateClause::OrderBy)
 }
 
-/// The clause where an alias of an enclosing query was found, and the number
-/// of queries between the query of that clause and the query of the clause
-/// that names the alias.
-type AliasClause<'s> = (&'s BindScope<'s>, usize);
-
 /// Bind an unqualified name to a column or an alias of an enclosing query,
 /// nearest query first. In one query the tables come before the aliases, as in
 /// SQLite's lookupName walking the NameContext chain.
@@ -3944,13 +4045,14 @@ type AliasClause<'s> = (&'s BindScope<'s>, usize);
 /// `SELECT (SELECT a) FROM t1 FULL JOIN t2 USING(a)`, the inner `a` is the
 /// merged value of `t1.a` and `t2.a`, not just `t1.a`.
 ///
-/// For an alias, it also gives the clause where the alias was found.
-fn resolve_unqualified_outer_name<'s>(
+/// For an alias, it also gives the number of queries between the query of
+/// `scope` and the query of the alias, which is 1 for the nearest one.
+fn resolve_unqualified_outer_name(
     table_references: &mut TableReferences,
-    scope: &'s BindScope<'s>,
+    scope: &BindScope<'_>,
     column_name: &str,
     resolver: &Resolver<'_>,
-) -> Result<Option<(ResolvedColumn, Option<AliasClause<'s>>)>> {
+) -> Result<Option<(ResolvedColumn, Option<usize>)>> {
     let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
@@ -4008,7 +4110,7 @@ fn resolve_unqualified_outer_name<'s>(
             ) {
                 let value =
                     outer_result_column_value(table_references, result_column, column_name)?;
-                return Ok(Some((value, Some((clause, scope_depth + 1)))));
+                return Ok(Some((value, Some(scope_depth + 1))));
             }
         }
         enclosing_clause = enclosing_clause.and_then(|clause| clause.parent);
@@ -4155,9 +4257,9 @@ fn resolve_qualified_name(
 ) -> Result<QualifiedNameMatch> {
     let excluded = scope.hidden_tables;
     let use_nearest_table_only = resolver
-        .catalog
-        .dialect
-        .qualified_column_uses_nearest_table_only();
+        .facts()
+        .names
+        .qualified_column_uses_nearest_table_only;
     let mut table_found = false;
     let mut found = None;
     for joined_table in table_references.joined_tables() {

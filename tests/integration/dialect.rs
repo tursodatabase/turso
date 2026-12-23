@@ -1305,12 +1305,23 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         "catalog-test"
     }
 
-    fn catalog(&self) -> &dyn turso_core::Catalog {
-        &self.catalog
+    fn facts(&self) -> &DialectFacts {
+        const WITH_NAMESPACES: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                supports_namespaces: true,
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        if self.namespaces {
+            &WITH_NAMESPACES
+        } else {
+            &SQLITE_FACTS
+        }
     }
 
-    fn supports_namespaces(&self) -> bool {
-        self.namespaces
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &self.catalog
     }
 }
 
@@ -1652,8 +1663,15 @@ impl Dialect for DialectThatKeepsNan {
         "nan-test"
     }
 
-    fn nan_is_a_value(&self) -> bool {
-        true
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            values: ValueFacts {
+                nan_is_a_value: true,
+                ..SQLITE_FACTS.values
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 }
 
@@ -1821,6 +1839,9 @@ mod typing {
     const SUM: FunctionId = FunctionId(2108);
     const LIST: FunctionId = FunctionId(9130);
     const NOCODE_AGG: FunctionId = FunctionId(9131);
+    /// An ordered-set aggregate. `joined('-') WITHIN GROUP (ORDER BY t)` returns `-:` and then
+    /// the values of `t` in key order, joined by `-`.
+    const JOINED: FunctionId = FunctionId(9150);
     const RANK: FunctionId = FunctionId(3101);
     /// `series(n)` returns the rows 1 to n in one int column.
     const SERIES: FunctionId = FunctionId(9140);
@@ -2619,6 +2640,7 @@ mod typing {
                 COUNT => "count",
                 SUM => "sum",
                 LIST => "list",
+                JOINED => "joined",
                 other => unreachable!("{other:?} is no aggregate with code"),
             }
         }
@@ -2632,6 +2654,8 @@ mod typing {
                 COUNT => (&site_types, INT),
                 SUM => (&[INT], INT),
                 LIST => (&[TEXT], TEXT),
+                // The direct argument, and then the sorted argument.
+                JOINED => (&[TEXT, TEXT], TEXT),
                 other => unreachable!("{other:?} is no aggregate with code"),
             };
             assert_eq!(site_types, args, "{}", self.name());
@@ -2670,8 +2694,11 @@ mod typing {
             aggregate.check_site(context.site);
             count_call(&aggregate.calls, &format!("{}.step", aggregate.name()));
             let values: Vec<&Value> = args.iter().map(Register::get_value).collect();
-            assert_eq!(values.len(), context.site.arguments.len());
-            for (value, ty) in values.iter().zip(&context.site.arguments) {
+            // `joined` gets its direct argument in `finish`.
+            let direct = usize::from(aggregate.function == JOINED);
+            let types = &context.site.arguments[direct..];
+            assert_eq!(values.len(), types.len());
+            for (value, ty) in values.iter().zip(types) {
                 assert_stored(value, ty.ty.id);
             }
             match (aggregate.function, values.as_slice()) {
@@ -2680,21 +2707,25 @@ mod typing {
                 (_, [Value::Null]) => {}
                 (COUNT, [_]) => self.count += 1,
                 (SUM, [value]) => self.sum = Some(self.sum.unwrap_or(0) + int(value)),
-                (LIST, [value]) => self.texts.push(text(value).to_string()),
+                (LIST | JOINED, [value]) => self.texts.push(text(value).to_string()),
                 other => unreachable!("{other:?}"),
             }
             Ok(())
         }
 
-        fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
             let aggregate = &self.aggregate;
             aggregate.check_site(context.site);
             count_call(&aggregate.calls, &format!("{}.finish", aggregate.name()));
-            Ok(match aggregate.function {
-                COUNT_STAR | COUNT => integer(self.count),
-                SUM => self.sum.map_or(Value::Null, integer),
-                LIST if self.texts.is_empty() => Value::Null,
-                LIST => text_value(self.texts.join(",")),
+            Ok(match (aggregate.function, direct_args) {
+                (COUNT_STAR | COUNT, []) => integer(self.count),
+                (SUM, []) => self.sum.map_or(Value::Null, integer),
+                (LIST, []) if self.texts.is_empty() => Value::Null,
+                (LIST, []) => text_value(self.texts.join(",")),
+                (JOINED, [separator]) => {
+                    let separator = text(separator.get_value());
+                    text_value(format!("{separator}:{}", self.texts.join(separator)))
+                }
                 other => unreachable!("{other:?}"),
             })
         }
@@ -2786,13 +2817,43 @@ mod typing {
             "typing-test"
         }
 
-        // The typer's function checks each count (NodeOp::LimitOffsetCheck).
-        fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
-            turso_core::dialect::LimitOffsetEvaluation::ByDialect
-        }
-
-        fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
-            turso_core::dialect::CompoundOrderByTerms::FirstArmName
+        fn facts(&self) -> &DialectFacts {
+            const FACTS: DialectFacts = DialectFacts {
+                names: NameFacts {
+                    plain_with_query_sees_itself_and_later_queries: false,
+                    binding_stops_at_first_error: true,
+                    ..SQLITE_FACTS.names
+                },
+                queries: QueryFacts {
+                    compound_order_by_terms: CompoundOrderByTerms::FirstArmName,
+                    // The typer's function checks each count (NodeOp::LimitOffsetCheck).
+                    limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
+                    ..SQLITE_FACTS.queries
+                },
+                values: ValueFacts {
+                    // The dialect's float type has NaN.
+                    nan_is_a_value: true,
+                    ..SQLITE_FACTS.values
+                },
+                schema: SchemaFacts {
+                    // The typer converts a DEFAULT to the type of its column.
+                    binds_names_at_create: true,
+                    ..SQLITE_FACTS.schema
+                },
+                ..SQLITE_FACTS
+            };
+            const WITHOUT_GENERATED_KEYS: DialectFacts = DialectFacts {
+                writes: WriteFacts {
+                    generates_integer_primary_keys: false,
+                    ..FACTS.writes
+                },
+                ..FACTS
+            };
+            if self.generates_no_keys {
+                &WITHOUT_GENERATED_KEYS
+            } else {
+                &FACTS
+            }
         }
 
         fn typer<'a>(
@@ -2800,24 +2861,6 @@ mod typing {
             _schema: Option<&'a turso_core::schema::Schema>,
         ) -> Option<&'a dyn DialectTyper> {
             Some(&self.typer)
-        }
-
-        fn binding_stops_at_first_error(&self) -> bool {
-            true
-        }
-
-        // The dialect's float type has NaN.
-        fn nan_is_a_value(&self) -> bool {
-            true
-        }
-
-        // The typer converts a DEFAULT to the type of its column.
-        fn binds_names_at_create(&self) -> bool {
-            true
-        }
-
-        fn generates_integer_primary_keys(&self) -> bool {
-            !self.generates_no_keys
         }
 
         // The test typer gives no call a schema.
@@ -3184,12 +3227,12 @@ mod typing {
 
         fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
             match request {
-                AggregateRequest::Function(function @ (COUNT_STAR | COUNT | SUM | LIST)) => {
-                    Ok(Arc::new(MockAggregate {
-                        function,
-                        calls: self.calls.clone(),
-                    }))
-                }
+                AggregateRequest::Function(
+                    function @ (COUNT_STAR | COUNT | SUM | LIST | JOINED),
+                ) => Ok(Arc::new(MockAggregate {
+                    function,
+                    calls: self.calls.clone(),
+                })),
                 AggregateRequest::Function(other) => Err(LimboError::NotSupported(format!(
                     "the test dialect has no implementation for aggregate {}",
                     other.0
@@ -3275,6 +3318,11 @@ mod typing {
             _domain: TypeId,
         ) -> turso_core::Result<turso_core::dialect::DomainConstraints> {
             unreachable!("the test dialect has no domains")
+        }
+
+        fn type_default(&self, _ty: TypeId) -> turso_core::Result<Option<Expr>> {
+            // The types of the test dialect have no DEFAULT.
+            Ok(None)
         }
     }
 
@@ -4058,6 +4106,10 @@ mod typing {
                 ("list", [TEXT | UNKNOWN]) => {
                     settle_argument(self, call, TEXT);
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
+                }
+                ("joined", [TEXT | UNKNOWN]) if within_group => {
+                    settle_argument(self, call, TEXT);
+                    return Ok(chosen(JOINED, CallKind::Aggregate, TEXT));
                 }
                 // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
@@ -5763,6 +5815,12 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
     );
     check("SELECT a FROM t WHERE c_of(a) = 'three'", &["3"]);
     check("SELECT c_of(a + 2) FROM t WHERE a = 1", &["'three'"]);
+    // The body's subquery has its own copy of the argument's subquery.
+    check("SELECT c_of((SELECT 1))", &["'one'"]);
+    check(
+        "SELECT a, c_of((SELECT t.a)) FROM t",
+        &["1|'one'", "2|NULL", "3|'three'"],
+    );
     // The subquery computes the argument for each row it reads, so an argument that must
     // run only once is refused.
     for (sql, message) in [
@@ -5771,12 +5829,12 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
             "that reads a volatile argument in a subquery of its body",
         ),
         (
-            "SELECT c_of(count(*)) FROM t",
-            "that reads an argument with an aggregate call or a subquery in a subquery of its body",
+            "SELECT c_of((SELECT tick(a))) FROM t",
+            "that reads a volatile argument in a subquery of its body",
         ),
         (
-            "SELECT c_of((SELECT 1))",
-            "that reads an argument with an aggregate call or a subquery in a subquery of its body",
+            "SELECT c_of(count(*)) FROM t",
+            "that reads an argument with an aggregate call in a subquery of its body",
         ),
         (
             "CREATE TABLE d (x INTEGER, y TEXT DEFAULT (c_of(1)))",
@@ -6527,6 +6585,23 @@ fn typer_runs_insert_update_and_delete() {
         LimboError::Dialect(_)
     ));
     check("SELECT a FROM d", &["13", "33", "NULL"]);
+}
+
+/// ADD COLUMN writes the converted DEFAULT of a typed column into each existing row, also a
+/// DEFAULT that SQLite accepts only for an empty table.
+#[test]
+fn typer_converts_the_default_of_add_column_for_existing_rows() {
+    let (_dialect, _db, conn) = typed_table_db("typer_converts_the_default_of_add_column.db");
+    conn.execute("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 8")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN d INTEGER DEFAULT (2 % 3)")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (4)").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, c, d FROM t"),
+        ["1|'#8'|23", "2|'#8'|23", "3|'#8'|23", "4|'#8'|23"]
+    );
+    typed_error(&conn, "ALTER TABLE t ADD COLUMN e INTEGER NOT NULL");
 }
 
 /// RETURNING uses the dialect's functions, on the row that was written or deleted.
@@ -7405,6 +7480,60 @@ fn typer_runs_recursive_ctes() {
     }
 }
 
+/// Without RECURSIVE, a WITH query sees only earlier queries. Its own name and later
+/// names mean tables, or queries of an outer WITH.
+#[test]
+fn plain_with_query_sees_only_the_queries_before_it() {
+    let (_dialect, _db, conn) = typed_db("plain_with_query_sees_only_the_queries_before_it.db");
+    conn.execute("CREATE TABLE x (n INTEGER)").unwrap();
+    conn.execute("INSERT INTO x VALUES (10), (20)").unwrap();
+    conn.execute("CREATE TABLE b (v INTEGER)").unwrap();
+    conn.execute("INSERT INTO b VALUES (7)").unwrap();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The query reads the table with its own name.
+    check(
+        "WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x",
+        &["11", "21"],
+    );
+    // `a` reads the table `b`. The outer SELECT reads the query `b`.
+    check(
+        "WITH a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT a.v, b.v FROM a, b",
+        &["7|1"],
+    );
+    // No table has the name.
+    for sql in [
+        "WITH y(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM y WHERE n < 3) SELECT n FROM y",
+        "WITH a AS (SELECT v FROM c), c AS (SELECT 1 AS v) SELECT v FROM a",
+    ] {
+        let error = conn.prepare(sql).err().map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("no such table")),
+            "{sql}: {error:?}"
+        );
+    }
+    // With RECURSIVE each query sees all queries.
+    check(
+        "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT n FROM x",
+        &["1", "2", "3"],
+    );
+    check(
+        "WITH RECURSIVE a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT v FROM a",
+        &["1"],
+    );
+    // A later name is an outer WITH query before it is a table.
+    check(
+        "WITH b AS (SELECT 5 AS v) SELECT av, bv FROM (WITH a AS (SELECT v FROM b), b AS (SELECT 6 AS v) SELECT a.v AS av, b.v AS bv FROM a, b) s",
+        &["5|6"],
+    );
+    // The inner `x` reads the outer `x`.
+    check(
+        "WITH x AS (SELECT 1 AS n) SELECT n FROM (WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x) s",
+        &["2"],
+    );
+}
+
 /// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
 /// has no rowid column, because a rowid has no type.
 #[test]
@@ -7551,6 +7680,47 @@ fn typer_runs_ordered_aggregates() {
         &["'C,b,B'|'b,C,B,a'"],
     );
     check("SELECT list(b ORDER BY b) FROM k WHERE a = 9", &["NULL"]);
+}
+
+/// A WITHIN GROUP call gets the group's rows in key order, and then its direct arguments, also for
+/// a group with no rows.
+#[test]
+fn typer_runs_ordered_set_aggregates() {
+    let (dialect, _db, conn) = typed_keys_db("typer_runs_ordered_set_aggregates.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b), joined('+') WITHIN GROUP (ORDER BY b DESC), \
+         list(b ORDER BY a), count(*) FROM k",
+        &["'-:C-c-b-B-a'|'+:a+b+B+C+c'|'b,C,B,a,c'|6"],
+    );
+    assert_eq!(dialect.calls("joined.start"), 2);
+    assert_eq!(dialect.calls("joined.step"), 2 * 6);
+    // A group with no rows gets its direct argument too.
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FROM k WHERE a = 9",
+        &["'-:'"],
+    );
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FILTER (WHERE a < 4) FROM k",
+        &["'-:C-b-B'"],
+    );
+    conn.execute("CREATE TABLE g (id INTEGER, b TEXT)").unwrap();
+    conn.execute("INSERT INTO g VALUES (1, 'a'), (2, 'C'), (1, 'B'), (2, NULL), (2, 'd')")
+        .unwrap();
+    check(
+        "SELECT id, joined('/') WITHIN GROUP (ORDER BY b), list(b ORDER BY b DESC) FROM g GROUP BY id",
+        &["1|'/:B/a'|'a,B'", "2|'/:d/C'|'C,d'"],
+    );
+    // A direct argument can read a GROUP BY value, and no other column.
+    check(
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM g WHERE b IS NOT NULL GROUP BY b",
+        &["'d:d'", "'C:C'", "'B:B'", "'a:a'"],
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM k",
+        "a direct argument of an ordered-set aggregate that reads a column outside GROUP BY",
+    );
 }
 
 #[test]
@@ -9147,8 +9317,15 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        &["st"]
+    fn facts(&self) -> &DialectFacts {
+        const FACTS: DialectFacts = DialectFacts {
+            schema: SchemaFacts {
+                state_tables: &["st"],
+                ..SQLITE_FACTS.schema
+            },
+            ..SQLITE_FACTS
+        };
+        &FACTS
     }
 
     fn apply_schema_state_rows(

@@ -344,6 +344,21 @@ pub(crate) fn check_blob_open(
     }
 }
 
+/// Whether row-level security limits the rows that `command` reads or
+/// writes in the table `table_name` of `namespace`. When it does not, the
+/// policies of the command add no filter and no check.
+pub(super) fn limits_rows(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+    command: Command,
+) -> bool {
+    matches!(
+        policy(resolver, namespace, table_name, command),
+        Policy::Apply(_)
+    )
+}
+
 /// Which rows of table `table_name` of `namespace` the role may access for
 /// `command`. Inside a view, the view's owner reads the table, as for
 /// privileges. Whether the table has row-level security is a question for

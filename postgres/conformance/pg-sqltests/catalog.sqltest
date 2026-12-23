@@ -2520,16 +2520,11 @@ expect {
     standard public schema|
 }
 
-@compat-gap "function:obj_description"
 test obj-description-of-a-subquery-with-an-aggregate {
     SELECT obj_description((SELECT max(oid) FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
 }
 expect {
     standard public schema
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
 }
 
 @compat-gap "function:obj_description"
@@ -2541,7 +2536,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
+    a call of the SQL function obj_description that reads an argument with an aggregate call in a subquery of its body is not supported
 }
 
 @compat-gap "function:col_description"
@@ -2789,8 +2784,7 @@ expect {
     0
 }
 
-# pg_attribute of tursopg has no row for a system column and none for a
-# dropped column.
+# pg_attribute of tursopg has no row for a system column.
 @compat-gap "syntax:catalog"
 test dropping-a-column-deletes-its-comment-and-keeps-the-others {
     CREATE TABLE comment_column_dropped (a int, b int, c int);
@@ -2821,6 +2815,7 @@ expect {
 }
 expect @tursopg {
     a|the a
+    ........pg.dropped.2........|
     c|the c
     the table
     0

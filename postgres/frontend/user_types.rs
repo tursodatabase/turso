@@ -4,6 +4,7 @@
 //! memory for the typer. Each write changes it through a [`CatalogApply`], so a
 //! rollback undoes it. Oids are taken in the same order as in PostgreSQL.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema, Table};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
+    ast, CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
     MAIN_DB_ID,
 };
 use turso_pg_catalog::errcodes::{
@@ -26,14 +27,15 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
-    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredValue, PG_CATALOG_NAMESPACE,
-    PG_PROC,
+    column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
+    PG_CATALOG_NAMESPACE, PG_PROC,
 };
 use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
 
+use crate::attributes::ColumnNumbers;
 use crate::catalog_columns::PrintedRow;
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, RowRegs};
+use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
@@ -480,7 +482,6 @@ fn new_domain_type(
     owner: RoleId,
     base: &PgType<&str>,
     typmod: i32,
-    not_null: bool,
 ) -> StoredType {
     StoredType {
         oid: 0,
@@ -507,7 +508,7 @@ fn new_domain_type(
         typanalyze: base.typanalyze,
         typalign: base.typalign,
         typstorage: base.typstorage,
-        typnotnull: not_null,
+        typnotnull: false,
         typbasetype: base.oid,
         typtypmod: typmod,
         typndims: 0,
@@ -834,18 +835,12 @@ fn new_type_array_name(
     let moved = make_array_type_name(state, typnamespace, type_name, None);
     let types = open_writer::<PgType>(program, schema)?;
     let row = emit_seek(program, &types, stored.oid);
-    types.update(
-        program,
-        &row,
-        &[TYPNAME_COLUMN],
-        crate::catalog_writer::Duplicates::Refuse,
-        |program| {
-            program.emit_insn(Insn::String8 {
-                value: moved.clone(),
-                dest: row.column(TYPNAME_COLUMN),
-            })
-        },
-    );
+    types.update(program, &row, &[TYPNAME_COLUMN], |program| {
+        program.emit_insn(Insn::String8 {
+            value: moved.clone(),
+            dest: row.column(TYPNAME_COLUMN),
+        })
+    });
     emit_catalog_apply(
         program,
         TypeRenamed {
@@ -1028,18 +1023,12 @@ pub(crate) fn emit_rename_row_type(
     let types = open_writer::<PgType>(program, schema)?;
     for (oid, name) in renames {
         let row = emit_seek(program, &types, oid);
-        types.update(
-            program,
-            &row,
-            &[TYPNAME_COLUMN],
-            crate::catalog_writer::Duplicates::Refuse,
-            |program| {
-                program.emit_insn(Insn::String8 {
-                    value: name.to_string(),
-                    dest: row.column(TYPNAME_COLUMN),
-                })
-            },
-        );
+        types.update(program, &row, &[TYPNAME_COLUMN], |program| {
+            program.emit_insn(Insn::String8 {
+                value: name.to_string(),
+                dest: row.column(TYPNAME_COLUMN),
+            })
+        });
     }
     emit_catalog_apply(
         program,
@@ -1068,15 +1057,9 @@ pub(crate) fn emit_row_type_owner(
     let types = open_writer::<PgType>(program, schema)?;
     for oid in [stored.oid, stored.typarray] {
         let row = emit_seek(program, &types, oid);
-        types.update(
-            program,
-            &row,
-            &[TYPOWNER_COLUMN],
-            crate::catalog_writer::Duplicates::Refuse,
-            |program| {
-                program.emit_int(crate::catalog::role_oid(owner), row.column(TYPOWNER_COLUMN))
-            },
-        );
+        types.update(program, &row, &[TYPOWNER_COLUMN], |program| {
+            program.emit_int(crate::catalog::role_oid(owner), row.column(TYPOWNER_COLUMN))
+        });
     }
     emit_catalog_apply(
         program,
@@ -1195,16 +1178,8 @@ fn emit_type_row(
     stored.write_values(&mut PrintedRow(&mut values));
     // The rowid holds the oid, so the `oid` column is NULL.
     for (position, value) in values.into_iter().enumerate().skip(1) {
-        match value {
-            Value::Null => {}
-            Value::Numeric(Numeric::Integer(value)) => {
-                program.emit_int(value, row.column(position))
-            }
-            Value::Text(text) => program.emit_insn(Insn::String8 {
-                value: text.as_str().to_string(),
-                dest: row.column(position),
-            }),
-            other => unreachable!("a pg_type row of a user holds {other:?}"),
+        if !matches!(value, Value::Null) {
+            emit_stored_value(program, value, row.column(position));
         }
     }
     row
@@ -1261,6 +1236,15 @@ fn emit_create_domain(
             .1;
     let typnamespace = pg_namespace_oid(namespace);
     let domain_name = name.name.as_str();
+    let array_name = new_type_array_name(
+        program,
+        ctx.schema,
+        state,
+        namespace,
+        domain_name,
+        "a domain",
+        None,
+    )?;
     let typer = state
         .typer()
         .typer()
@@ -1310,20 +1294,30 @@ fn emit_create_domain(
         }
         None => base_row.typcollation,
     };
+    let mut domain = new_domain_type(
+        domain_name,
+        typnamespace,
+        ctx.connection.current_role(),
+        &base_row,
+        base_typmod,
+    );
+    domain.typcollation = domain_collation;
     // The first loop of DefineDomain.
-    let mut saw_default = false;
+    let mut default_uses = None;
     let mut null_defined = false;
     let mut not_null = false;
     for element in elements {
         match element {
-            PgDomainElement::Default if saw_default => {
+            PgDomainElement::Default { .. } if default_uses.is_some() => {
                 return Err(sqlstate_error(
                     ERRCODE_SYNTAX_ERROR,
                     "multiple default expressions",
                     None,
                 ))
             }
-            PgDomainElement::Default => saw_default = true,
+            PgDomainElement::Default { expression } => {
+                default_uses = Some(set_domain_default(ctx, namespace, &mut domain, expression)?)
+            }
             PgDomainElement::NotNull { no_inherit, .. } => {
                 if null_defined && !not_null {
                     return Err(conflicting_null_constraints());
@@ -1365,33 +1359,12 @@ fn emit_create_domain(
             }
         }
     }
-    if saw_default {
-        // FIXME(pg-domains): PostgreSQL accepts `CREATE DOMAIN d AS int DEFAULT 0`. Core has no
-        // hook that returns a type's default, so a column of the domain could not use it.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "CREATE DOMAIN with DEFAULT is not supported",
-            None,
-        ));
-    }
-    let array_name = new_type_array_name(
-        program,
-        ctx.schema,
-        state,
-        namespace,
-        domain_name,
-        "a domain",
-        None,
-    )?;
-    let mut domain = new_domain_type(
-        domain_name,
-        typnamespace,
-        ctx.connection.current_role(),
-        &base_row,
-        base_typmod,
-        not_null,
-    );
-    domain.typcollation = domain_collation;
+    domain.typnotnull = not_null;
+    // PostgreSQL copies the DEFAULT of the base type before it reads the elements.
+    let default_uses = match default_uses {
+        Some(uses) => uses,
+        None => inherit_default(ctx, namespace, &mut domain, &base_row)?,
+    };
     // The second loop of DefineDomain: the constraints, in statement order.
     let constraint_names = std::cell::OnceCell::new();
     let mut constraints: Vec<DomainConstraint> = Vec::new();
@@ -1437,17 +1410,18 @@ fn emit_create_domain(
         };
         let check = match check {
             Some(condition) => {
-                let condition = qualified_domain_check(ctx.connection, condition)?;
-                let expr = domain_check_expr(&condition, &domain, &state.types)?;
+                let expr = domain_check_expr(condition, &domain, &state.types)?;
                 check_uses.push(crate::depends::ExpressionUses::of(
                     ctx.analyze_new_expression(
                         namespace,
                         turso_core::AnalyzedExpression::DomainCheck,
                         &expr,
                     )?,
+                    // A domain CHECK reads no column.
+                    &ColumnNumbers::default(),
                 )?);
                 ctx.check_domain_constraint(expr)?;
-                Some(condition)
+                Some(condition.clone())
             }
             None => {
                 check_uses.push(crate::depends::ExpressionUses::default());
@@ -1481,6 +1455,10 @@ fn emit_create_domain(
         array_oid_reg,
         None,
     )?;
+    // GenerateTypeDependencies: the type depends on what its DEFAULT uses.
+    let address = ObjectAddress::of_type(DependOid::Register(type_oid_reg));
+    let uses = default_uses.dependencies(address, DependOid::Value(0), DependencyKind::Normal);
+    depends::emit_dependencies(program, ctx.schema, uses)?;
 
     let constraint_oid_regs = constraints
         .iter()
@@ -1521,18 +1499,132 @@ fn conflicting_null_constraints() -> LimboError {
     )
 }
 
-/// The domain CHECK text with schema-qualified type names, like stored table
-/// text ([`qualify_stored_type_names`]).
-fn qualified_domain_check(conn: &Connection, condition: &str) -> turso_core::Result<String> {
-    let sql = format!("SELECT {condition}");
-    let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
-    let Some(qualified) = qualify_stored_type_names(conn, &sql, &parse_result)? else {
-        return Ok(condition.to_string());
+/// The stored form of `pg_type.typdefaultbin`.
+// FIXME(pg-catalog): PostgreSQL stores the expression tree in typdefaultbin.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDomainDefault {
+    /// The text of the DEFAULT with each type and each regclass constant as its statement
+    /// resolved it.
+    domaindefault: String,
+    /// The base type of the domain, to which the DEFAULT is converted. `pg_get_expr` gets only
+    /// this value, not the domain.
+    basetype: Oid,
+    basetypmod: i32,
+    basecollation: Oid,
+}
+
+impl StoredDomainDefault {
+    fn expr(&self) -> turso_core::Result<ast::Expr> {
+        turso_pg_parser::type_stmt::domain_default(&self.domaindefault).map_err(sql_parse_error)
+    }
+
+    /// The column that has this DEFAULT for PostgreSQL's cookDefault: it has the name of the
+    /// domain, which errors show, and its base type.
+    fn column(&self, domain_name: &str) -> turso_core::schema::Column {
+        let mut column = turso_core::schema::Column::new(
+            domain_name.to_string(),
+            String::new(),
+            None,
+            None,
+            turso_core::schema::Type::Blob,
+            None,
+            Default::default(),
+        );
+        column.set_value_type(ast::ValueType {
+            ty: ast::DialectType {
+                id: ast::TypeId(self.basetype),
+                modifier: ast::TypeMod(self.basetypmod),
+            },
+            collation: ast::CollationId(self.basecollation),
+        });
+        column
+    }
+
+    /// The DEFAULT as PostgreSQL prints it.
+    fn print(
+        &self,
+        conn: &Connection,
+        mode: crate::ruleutils::PrintMode,
+    ) -> turso_core::Result<String> {
+        crate::ruleutils::print_stored_expression(
+            conn,
+            // A DEFAULT names no table and no VALUE, so its namespace is not read.
+            NamespaceId::ROOT,
+            turso_core::AnalyzedExpression::Default(&self.column("")),
+            &self.expr()?,
+            mode,
+        )
+    }
+}
+
+/// The cookDefault part of `DefineDomain`: checks the DEFAULT `expression`, sets it in `domain`
+/// and returns what it uses. PostgreSQL does not store a DEFAULT that is a NULL constant.
+fn set_domain_default(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    domain: &mut StoredType,
+    expression: &str,
+) -> turso_core::Result<crate::depends::ExpressionUses> {
+    let default = StoredDomainDefault {
+        domaindefault: expression.to_string(),
+        basetype: domain.typbasetype,
+        basetypmod: domain.typtypmod,
+        basecollation: domain.typcollation,
     };
-    Ok(qualified
-        .strip_prefix("SELECT ")
-        .expect("the qualified text starts as the text did")
-        .to_string())
+    let expr = default.expr()?;
+    let column = default.column(&domain.typname);
+    ctx.check_domain_default(expr.clone(), &column)?;
+    let what = turso_core::AnalyzedExpression::Default(&column);
+    let analyzed = ctx.analyze_new_expression(namespace, what, &expr)?;
+    if is_null_constant(&analyzed) {
+        return Ok(crate::depends::ExpressionUses::default());
+    }
+    domain.typdefault = Some(default.print(ctx.connection, crate::ruleutils::PrintMode::ONE_LINE)?);
+    domain.typdefaultbin =
+        Some(serde_json::to_string(&default).expect("strings and numbers serialize"));
+    // A DEFAULT reads no column.
+    crate::depends::ExpressionUses::of(analyzed, &ColumnNumbers::default())
+}
+
+/// Gives `domain` the DEFAULT of its base type, and returns what that uses. Example: a column of
+/// `d2` gets 7 after `CREATE DOMAIN d1 AS int DEFAULT 7` and `CREATE DOMAIN d2 AS d1`.
+fn inherit_default(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    domain: &mut StoredType,
+    base: &PgType<&str>,
+) -> turso_core::Result<crate::depends::ExpressionUses> {
+    let Some(text) = base.typdefault else {
+        return Ok(crate::depends::ExpressionUses::default());
+    };
+    let default = if PgType::by_oid(base.oid).is_some() {
+        // A built-in type has only the text that PostgreSQL printed (see `type_default`).
+        StoredDomainDefault {
+            domaindefault: text.to_string(),
+            basetype: base.typbasetype,
+            basetypmod: base.typtypmod,
+            basecollation: base.typcollation,
+        }
+    } else {
+        let stored = base
+            .typdefaultbin
+            .expect("a domain with typdefault has typdefaultbin");
+        serde_json::from_str(stored).expect("typdefaultbin of a domain is its stored form")
+    };
+    domain.typdefault = Some(text.to_string());
+    domain.typdefaultbin =
+        Some(serde_json::to_string(&default).expect("strings and numbers serialize"));
+    let column = default.column(&domain.typname);
+    let what = turso_core::AnalyzedExpression::Default(&column);
+    let analyzed = ctx.analyze_new_expression(namespace, what, &default.expr()?)?;
+    crate::depends::ExpressionUses::of(analyzed, &ColumnNumbers::default())
+}
+
+/// Whether `expr` is a NULL constant, as the DEFAULT `NULL` of a domain over int is.
+fn is_null_constant(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Typed(typed)
+        if matches!(**typed, ast::Typed::Const { value: ast::Datum::Null, .. }))
 }
 
 /// The domain's constraints for the typer, as `load_domaintype_info` collects them: those
@@ -1578,6 +1670,36 @@ pub(crate) fn domain_constraints(
         not_null: base.not_null || stored.typnotnull,
         checks,
     })
+}
+
+/// Port of `get_typdefault`: the unbound DEFAULT of a type. None when it has no DEFAULT.
+pub(crate) fn type_default(types: &TypeCatalog, ty: Oid) -> turso_core::Result<Option<ast::Expr>> {
+    if let Some(builtin) = PgType::by_oid(ty) {
+        // FIXME(pg-catalog): PostgreSQL reads typdefaultbin. Here the text in typdefault, which
+        // PostgreSQL printed from it, is parsed again. Example: `CURRENT_TIMESTAMP(2)` of
+        // information_schema.time_stamp.
+        return builtin
+            .typdefault
+            .map(|text| turso_pg_parser::type_stmt::domain_default(text).map_err(sql_parse_error))
+            .transpose();
+    }
+    let Some(stored) = types.by_oid(ty).and_then(|ty| ty.typdefaultbin.as_deref()) else {
+        return Ok(None);
+    };
+    let default: StoredDomainDefault =
+        serde_json::from_str(stored).expect("typdefaultbin of a domain is its stored form");
+    default.expr().map(Some)
+}
+
+/// The DEFAULT of a domain as PostgreSQL prints it. None when `stored` is not a value of
+/// `typdefaultbin`.
+pub(crate) fn domain_default_text(
+    conn: &Connection,
+    stored: &str,
+    mode: crate::ruleutils::PrintMode,
+) -> Option<turso_core::Result<String>> {
+    let default: StoredDomainDefault = serde_json::from_str(stored).ok()?;
+    Some(default.print(conn, mode))
 }
 
 /// The constraints of a built-in information_schema domain.
@@ -1923,18 +2045,12 @@ fn emit_rename_enum_value(
     refuse_stored_expressions_with_label(ctx.schema, state, old)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     let row = emit_seek(program, &enums, renamed.oid);
-    enums.update(
-        program,
-        &row,
-        &[ENUMLABEL_COLUMN],
-        crate::catalog_writer::Duplicates::Refuse,
-        |program| {
-            program.emit_insn(Insn::String8 {
-                value: new.to_string(),
-                dest: row.column(ENUMLABEL_COLUMN),
-            })
-        },
-    );
+    enums.update(program, &row, &[ENUMLABEL_COLUMN], |program| {
+        program.emit_insn(Insn::String8 {
+            value: new.to_string(),
+            dest: row.column(ENUMLABEL_COLUMN),
+        })
+    });
     emit_catalog_apply(
         program,
         EnumLabelRenamed {
@@ -2052,37 +2168,36 @@ fn refuse_stored_expressions_with_label(
     state: &SchemaState,
     label: &str,
 ) -> turso_core::Result<()> {
-    let names_label = |expr: &turso_core::ast::Expr| {
-        matches!(expr, turso_core::ast::Expr::Literal(turso_core::ast::Literal::String(text))
-            if text.contains(label))
-    };
     let mut owner_with_label = None;
+    let mut visit = |owner: &dyn std::fmt::Display, expr: &ast::Expr| {
+        let names_label = matches!(expr, ast::Expr::Literal(ast::Literal::String(text))
+            if text.contains(label));
+        if owner_with_label.is_none() && names_label {
+            owner_with_label = Some(owner.to_string());
+        }
+        Ok(turso_core::WalkControl::Continue)
+    };
     turso_core::walk_schema_expressions(
         schema,
         &crate::catalog::PostgresDialect,
-        &mut |_, owner, expr| {
-            if owner_with_label.is_none() && names_label(expr) {
-                owner_with_label = Some(owner.to_string());
-            }
-            Ok(turso_core::WalkControl::Continue)
-        },
+        &mut |_, owner, expr| visit(&owner, expr),
     )?;
-    // The engine's schema does not have the CHECK constraints of domains.
+    // The engine's schema does not have the DEFAULT and the CHECK constraints of domains.
     for (domain, constraints) in state.types.domains_with_constraints() {
+        if let Some(default) = type_default(&state.types, domain.oid)? {
+            let owner = format!("domain {}", domain.typname);
+            turso_core::walk_expr(&default, &mut |expr| visit(&owner, expr))?;
+        }
         for constraint in constraints {
             let Some(condition) = constraint.check.as_deref() else {
                 continue;
             };
             let condition = domain_check_expr(condition, domain, &state.types)?;
-            turso_core::walk_expr(&condition, &mut |expr: &turso_core::ast::Expr| {
-                if owner_with_label.is_none() && names_label(expr) {
-                    owner_with_label = Some(format!(
-                        "constraint {} of domain {}",
-                        constraint.name, domain.typname
-                    ));
-                }
-                Ok(turso_core::WalkControl::Continue)
-            })?;
+            let owner = format!(
+                "constraint {} of domain {}",
+                constraint.name, domain.typname
+            );
+            turso_core::walk_expr(&condition, &mut |expr| visit(&owner, expr))?;
         }
     }
     match owner_with_label {
@@ -2142,23 +2257,23 @@ fn find_type<'a>(
     }
 }
 
-/// `sql` with each unqualified user type name qualified, or None when none needs it.
-/// Stored table text is read with only pg_catalog on the search_path.
+/// `sql` with each unqualified user type name qualified.
+/// Stored text is read with only pg_catalog on the search_path.
 // FIXME(pg-search-path): user function calls in stored expressions keep the
 // written name, which a later search_path can resolve to another function.
-pub(crate) fn qualify_stored_type_names(
+pub(crate) fn qualify_stored_type_names<'a>(
     conn: &Connection,
-    sql: &str,
-    parse_result: &turso_pg_parser::ParseResult,
-) -> turso_core::Result<Option<String>> {
-    let names = turso_pg_parser::unqualified_type_names_of_table_statement(parse_result);
+    sql: Cow<'a, str>,
+    parse_result: turso_pg_parser::ParseResult,
+) -> turso_core::Result<(Cow<'a, str>, turso_pg_parser::ParseResult)> {
+    let names = turso_pg_parser::unqualified_type_names_of_table_statement(&parse_result);
     if names.is_empty() {
-        return Ok(None);
+        return Ok((sql, parse_result));
     }
     let schema = conn.current_schema();
     // Without the state there are no catalog tables, so every type is in pg_catalog.
     let Some(state) = schema_state(&schema) else {
-        return Ok(None);
+        return Ok((sql, parse_result));
     };
     let typer = state
         .typer()
@@ -2174,14 +2289,15 @@ pub(crate) fn qualify_stored_type_names(
         }
     }
     if splices.is_empty() {
-        return Ok(None);
+        return Ok((sql, parse_result));
     }
     splices.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut sql = sql.to_string();
+    let mut sql = sql.into_owned();
     for (location, schema) in splices {
         sql = turso_pg_parser::qualify_name_at(&sql, location, &schema);
     }
-    Ok(Some(sql))
+    let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
+    Ok((Cow::Owned(sql), parse_result))
 }
 
 /// `format_type_be`: the type's name, qualified when the search_path does not find it.
@@ -2665,6 +2781,7 @@ mod tests {
             "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'",
             "CREATE DOMAIN positive AS int NOT NULL CHECK (VALUE > 0)",
             "CREATE DOMAIN short AS text CONSTRAINT short_length CHECK (length(VALUE) < 5)",
+            "CREATE DOMAIN seven AS int DEFAULT 3 + 4",
             "CREATE TYPE gone AS ENUM ('x', 'y')",
             "DROP TYPE gone",
             "CREATE DOMAIN gone_domain AS int CHECK (VALUE <> 0)",

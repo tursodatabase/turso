@@ -2,6 +2,7 @@
 
 mod acl;
 mod attrdefs;
+mod attributes;
 mod auth_members;
 mod backend_functions;
 mod catalog;
@@ -18,6 +19,7 @@ mod depends;
 mod descriptions;
 mod environment;
 mod error;
+mod facts;
 mod function_body;
 mod function_catalog;
 mod functions;

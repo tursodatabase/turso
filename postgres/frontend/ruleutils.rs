@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use crate::attributes::ColumnNumbers;
 use crate::functions::lsyscache::UNKNOWNOID;
 use crate::typing::{Oid, TyperState};
 use turso_core::ast::{self, Expr, Typed};
@@ -45,6 +46,8 @@ pub(crate) fn unprintable_cell() -> turso_core::Value {
 pub(crate) struct PrintMode {
     /// pg_get_expr's `pretty` (PRETTYFLAG_PAREN and PRETTYFLAG_SCHEMA).
     pub(crate) pretty: bool,
+    /// Writes a CASE on several lines (PRETTYFLAG_INDENT).
+    pub(crate) indent: bool,
     pub(crate) relation: NamedRelation,
 }
 
@@ -63,7 +66,14 @@ impl PrintMode {
     /// pg_get_constraintdef and the catalog views print this way.
     pub(crate) const PLAIN: PrintMode = PrintMode {
         pretty: false,
+        indent: true,
         relation: NamedRelation::Own,
+    };
+
+    /// `deparse_expression`, which writes `pg_type.typdefault`.
+    pub(crate) const ONE_LINE: PrintMode = PrintMode {
+        indent: false,
+        ..Self::PLAIN
     };
 }
 
@@ -179,6 +189,9 @@ fn deparse_expressions(
         })?;
     }
     let named;
+    // The numbers of the columns of the table of the expression and of the
+    // relation that names them, when the two are not the same relation.
+    let mut numbers = None;
     let names = match mode.relation {
         NamedRelation::Own => table,
         NamedRelation::None if reads_a_column => {
@@ -188,7 +201,16 @@ fn deparse_expressions(
             ));
         }
         NamedRelation::Oid(relid) if reads_a_column => {
-            named = named_relation(conn, relid)?;
+            let named_numbers;
+            (named, named_numbers) = named_relation(conn, relid)?;
+            let schema = conn.current_schema();
+            // An engine table has no class row: its numbers are its
+            // positions, as in the relation that names the columns.
+            let own_numbers = table
+                .zip(crate::classes::class_catalog(&schema))
+                .and_then(|(table, classes)| classes.get_by_name(namespace, table.name()))
+                .map(|class| class.columns.clone());
+            numbers = own_numbers.map(|own| (own, named_numbers));
             Some(&*named)
         }
         NamedRelation::None | NamedRelation::Oid(_) => None,
@@ -206,11 +228,13 @@ fn deparse_expressions(
         typer,
         table,
         names,
+        numbers,
         sublinks: &sublinks,
         buf: String::new(),
         indent_level: 0,
         varprefix: false,
         pretty: mode.pretty,
+        indent: mode.indent,
     };
     printer.get_rule_expr_list(&analyzed.iter().collect::<Vec<_>>(), false)?;
     let text = printer.buf;
@@ -266,13 +290,16 @@ pub(crate) fn keep_calls(analyzed: &mut Expr) -> Result<()> {
 
 /// Port of `deparse_context_for`: returns the table that `relid` names.
 /// The caller has checked that `relid` exists.
-fn named_relation(conn: &Connection, relid: Oid) -> Result<Arc<Table>> {
+fn named_relation(conn: &Connection, relid: Oid) -> Result<(Arc<Table>, ColumnNumbers)> {
     let schema = conn.current_schema();
     let table = crate::classes::class_catalog(&schema)
         .and_then(|classes| classes.get_by_oid(i64::from(relid)))
-        .and_then(|class| schema.get_table(class.relnamespace, &class.relname));
+        .and_then(|class| {
+            let table = schema.get_table(class.relnamespace, &class.relname)?;
+            Some((table, class.columns.clone()))
+        });
     match table {
-        Some(table) if matches!(*table, Table::BTree(_)) => Ok(table),
+        Some((table, numbers)) if matches!(*table, Table::BTree(_)) => Ok((table, numbers)),
         // FIXME(pg-ruleutils): PostgreSQL names the columns of any relation in pg_attribute.
         // Here only user tables work. A pg_attribute lookup would replace this.
         _ => Err(crate::environment::unsupported(
@@ -463,6 +490,11 @@ struct Printer<'a> {
     table: Option<&'a Table>,
     /// The relation that names the columns: `table`, or pg_get_expr's relation.
     names: Option<&'a Table>,
+    /// The numbers of the columns of `table` and of `names`, when `names` is
+    /// pg_get_expr's relation. PostgreSQL stores the number of a column in
+    /// the expression, so the relation names the column with that number,
+    /// which can be at another position.
+    numbers: Option<(ColumnNumbers, ColumnNumbers)>,
     sublinks: &'a [SubLink],
     buf: String,
     /// `indentLevel`.
@@ -471,6 +503,8 @@ struct Printer<'a> {
     varprefix: bool,
     /// PRETTYFLAG_PAREN.
     pretty: bool,
+    /// PRETTYFLAG_INDENT.
+    indent: bool,
 }
 
 impl<'a> Printer<'a> {
@@ -950,16 +984,26 @@ impl<'a> Printer<'a> {
         let Some(names) = self.names else {
             unreachable!("an expression that reads a column has a relation that names it");
         };
-        match names.columns().get(column) {
+        let (attnum, position) = match &self.numbers {
+            Some((own, named)) => {
+                let number = own.number(column);
+                (number.stored(), named.position(number))
+            }
+            None => (column as i64 + 1, Some(column)),
+        };
+        match position.and_then(|position| names.columns().get(position)) {
             Some(named) => Ok((names.name(), &named.name)),
-            // pg_get_expr's relation has fewer columns than the expression's relation.
+            // pg_get_expr's relation has no column with the number.
+            // FIXME(pg-ruleutils): get_variable of PostgreSQL prints the name
+            // `?dropped?column?` when the number is that of a dropped column
+            // of the relation, and fails only for a number above the last
+            // column. Here both cases fail. Example: CHECK (b > 0) of t(a, b)
+            // printed with o(x, y, z) after o drops y. A check of the number
+            // against `ColumnNumbers::last_number` of the relation would
+            // replace this.
             None => Err(ereport(
                 ERRCODE_INTERNAL_ERROR,
-                format!(
-                    "invalid attnum {} for relation \"{}\"",
-                    column + 1,
-                    names.name()
-                ),
+                format!("invalid attnum {attnum} for relation \"{}\"", names.name()),
             )),
         }
     }
@@ -1399,7 +1443,7 @@ impl<'a> Printer<'a> {
         Ok(true)
     }
 
-    /// The CASE case of get_rule_expr, with PRETTYFLAG_INDENT layout.
+    /// The CASE case of get_rule_expr.
     fn get_case_expr(
         &mut self,
         arg: Option<&Expr>,
@@ -1425,6 +1469,7 @@ impl<'a> Printer<'a> {
                     }
                 }
             }
+            self.space_unless_indented();
             self.append_context_keyword("WHEN ", 0, 0, 0);
             self.get_rule_expr(w, false)?;
             self.buf.push_str(" THEN ");
@@ -1433,13 +1478,21 @@ impl<'a> Printer<'a> {
         let Some(default) = default else {
             unreachable!("parse analysis gives each CASE an ELSE");
         };
+        self.space_unless_indented();
         self.append_context_keyword("ELSE ", 0, 0, 0);
         self.get_rule_expr(default, true)?;
+        self.space_unless_indented();
         self.append_context_keyword("END", -PRETTYINDENT_VAR, 0, 0);
         Ok(())
     }
 
-    /// Port of `appendContextKeyword`, with PRETTYFLAG_INDENT.
+    fn space_unless_indented(&mut self) {
+        if !self.indent {
+            self.buf.push(' ');
+        }
+    }
+
+    /// Port of `appendContextKeyword`.
     fn append_context_keyword(
         &mut self,
         keyword: &str,
@@ -1447,6 +1500,10 @@ impl<'a> Printer<'a> {
         indent_after: i32,
         indent_plus: i32,
     ) {
+        if !self.indent {
+            self.buf.push_str(keyword);
+            return;
+        }
         self.indent_level += indent_before;
         // removeStringInfoSpaces.
         let kept = self.buf.trim_end_matches(' ').len();

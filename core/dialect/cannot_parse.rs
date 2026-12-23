@@ -7,10 +7,9 @@
 use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
-    Dependent, Dialect, DialectChecks, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
-    ForeignKeyColumnCountCheck, ForeignKeyOrder, Refusal, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, Visibility,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, Dialect,
+    DialectChecks, DialectFacts, DialectTyper, ExistsQuery, Refusal, ResultAliases,
+    ScalarFuncContext, SqliteCatalog, Visibility, SQLITE_FACTS,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -24,10 +23,6 @@ use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 pub(crate) struct DialectThatCannotParse;
 
 impl Dialect for DialectThatCannotParse {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
@@ -46,9 +41,6 @@ impl Dialect for DialectThatCannotParse {
         // A trigger comes from SQL, which this dialect cannot parse.
         Err(asked_to_parse(&trigger.sql))
     }
-    fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
-        super::UnchangedChildKeyCheck::Always
-    }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
@@ -58,8 +50,8 @@ impl Dialect for DialectThatCannotParse {
         "cannot-parse"
     }
 
-    fn enforces_foreign_keys_by_default(&self) -> bool {
-        false
+    fn facts(&self) -> &DialectFacts {
+        &SQLITE_FACTS
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -159,10 +151,6 @@ impl Dialect for DialectThatCannotParse {
         Ok(crate::dialect::StoredRewrite::ByEngine)
     }
 
-    fn schema_state_tables(&self) -> &'static [&'static str] {
-        &[]
-    }
-
     fn apply_schema_state_rows(
         &self,
         _schema: &mut Schema,
@@ -174,10 +162,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
-    }
-
-    fn registers_engine_table_modules(&self) -> bool {
-        true
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -193,32 +177,12 @@ impl Dialect for DialectThatCannotParse {
         call_builtin_scalar(context, func, args)
     }
 
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        false
-    }
-
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        false
-    }
-
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        false
-    }
-
-    fn returning_uses_table_name(&self) -> bool {
-        true
-    }
-
     fn result_column_name_from_subquery(
         &self,
         _expr: &ast::Expr,
         _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
     ) -> Option<String> {
         None
-    }
-
-    fn binds_names_at_create(&self) -> bool {
-        false
     }
 
     fn stored_expression_bind_failure(
@@ -231,10 +195,6 @@ impl Dialect for DialectThatCannotParse {
 
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
         refusal.sqlite_error()
-    }
-
-    fn row_id_names(&self) -> &'static [&'static str] {
-        &crate::translate::planner::ROWID_STRS
     }
 
     fn relation_name_in_messages(
@@ -254,14 +214,6 @@ impl Dialect for DialectThatCannotParse {
         _name: &str,
     ) -> Vec<Dependent> {
         Vec::new()
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        false
-    }
-
-    fn relation_names_unique_across_kinds(&self) -> bool {
-        false
     }
 
     fn catalog(&self) -> &dyn Catalog {
@@ -354,34 +306,6 @@ impl Dialect for DialectThatCannotParse {
         &[]
     }
 
-    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
-        &[]
-    }
-
-    fn foreign_key_order(&self) -> ForeignKeyOrder {
-        ForeignKeyOrder::NewestFirst
-    }
-
-    fn checks_restrict_before_actions(&self) -> bool {
-        false
-    }
-
-    fn table_removal_runs_foreign_key_actions(&self) -> bool {
-        true
-    }
-
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
-        false
-    }
-
-    fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
-        crate::dialect::LimitOffsetEvaluation::MustBeInteger
-    }
-
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
-        false
-    }
-
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
@@ -389,69 +313,8 @@ impl Dialect for DialectThatCannotParse {
         }
     }
 
-    fn cte_body_sees_queries_around_its_use(&self) -> bool {
-        true
-    }
-
-    fn compound_order_by_terms(&self) -> CompoundOrderByTerms {
-        CompoundOrderByTerms::AnyArm
-    }
-
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
-    }
-
-    fn binding_stops_at_first_error(&self) -> bool {
-        false
-    }
-
-    fn sort_term_allows_aggregate(&self) -> bool {
-        false
-    }
-
-    fn update_from_set_computes_aggregates(&self) -> bool {
-        true
-    }
-
-    fn update_clause_order(&self) -> [crate::dialect::UpdateClause; 3] {
-        use crate::dialect::UpdateClause::*;
-        [Set, Returning, Where]
-    }
-
-    fn having_makes_query_grouped(&self) -> bool {
-        false
-    }
-
-    fn evaluates_failing_constants_when_reached(&self) -> bool {
-        true
-    }
-
-    fn nan_is_a_value(&self) -> bool {
-        false
-    }
-
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
-        false
-    }
-
-    fn constraint_errors_show_values(&self) -> bool {
-        false
-    }
-
-    fn generates_integer_primary_keys(&self) -> bool {
-        true
-    }
-
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::Refuse
-    }
-
-    fn converts_values_before_not_null(&self) -> bool {
-        false
-    }
-
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
-        ForeignKeyColumnCountCheck::WhenParsed
     }
 }
 
@@ -490,6 +353,18 @@ impl DialectChecks for DialectThatCannotParse {
         _table: &str,
         _is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_taken_relation_name(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_missing_key_column(&self, _column: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_repeated_key_column(&self, _column: &str, _is_primary_key: bool) -> Result<()> {
         Ok(())
     }
 
@@ -547,6 +422,10 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
         Ok(())
     }
 

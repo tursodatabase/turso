@@ -28,6 +28,10 @@ env:
   # that work lands inside a measurement depends on wall-clock time.
   # -1 turns the timer off.
   MIMALLOC_PURGE_DELAY: "-1"
+  # The benchmark targets that run in several jobs (see the discover job). The
+  # stable build puts them into an archive of their own, so that these jobs,
+  # which take the longest, do not download the other binaries.
+  SPLIT_BENCHMARKS: fts_benchmark|hash_join_sql_benchmark|prepare_benchmark
 
 jobs:
   memory:
@@ -79,27 +83,51 @@ jobs:
           # benchmark, including ones added later, runs in exactly one job.
           #   fts_benchmark: last letter of the benchmark function's name;
           #     functions ending in "n" are split again on the character
-          #     before the final "]" (0-1 / anything else, incl. no "]").
+          #     before the final "]" (0-1 / anything else, incl. no "]"), and
+          #     then on the character after the last "[" (2 / anything else);
+          #     functions ending in "e" are split again on the character
+          #     before the final "]" (2 / anything else);
+          #     the other functions are split again on the third character from
+          #     the end ("a" / anything else), and those with an "a" also on
+          #     the character before the final "]" (2 / anything else).
           #   prepare_benchmark: the character before the final "]".
+          #   hash_join_sql_benchmark: the first letter of the last part of the
+          #     name ("j" / anything else).
           splits='{
             "fts_benchmark": [
-              "^[^:]*::[^:]*::[^:]*n::.*[01]\\]$",
-              "^[^:]*::[^:]*::[^:]*n(::(.*[^01]\\]|.*[^\\]]|\\]?))?$",
-              "^[^:]*::[^:]*::[^:]*e(::|$)",
-              "^[^:]*::[^:]*::[^:]*[^ne:](::|$)"
+              "^[^:]*::[^:]*::[^:]*n::.*\\[2[^\\[]*[01]\\]$",
+              "^[^:]*::[^:]*::[^:]*n::([^\\[]*|.*\\[([^2\\[][^\\[]*)?)[01]\\]$",
+              "^[^:]*::[^:]*::[^:]*n::.*\\[2([^\\[]*[^01\\[])?\\]$",
+              "^[^:]*::[^:]*::[^:]*n(::([^\\[]*[^01\\[]\\]|.*\\[([^012\\[]|[^2\\[][^\\[]*[^01\\[])?\\]|.*[^\\]]|\\]?))?$",
+              "^[^:]*::[^:]*::[^:]*e::.*2\\]$",
+              "^[^:]*::[^:]*::[^:]*e(::(.*[^2]\\]|.*[^\\]]|\\]?))?$",
+              "^[^:]*::[^:]*::[^:]*a[^:][^ne:]::.*2\\]$",
+              "^[^:]*::[^:]*::[^:]*a[^:][^ne:](::(.*[^2]\\]|.*[^\\]]|\\]?))?$",
+              "^[^:]*::[^:]*::([^:]*[^a:][^:]|[^:]?)[^ne:](::|$)"
             ],
             "prepare_benchmark": [
-              "[0-9]\\]$",
-              "([^0-9]\\]|[^\\]])$"
+              "[01]\\]$",
+              "[2-4]\\]$",
+              "[5-9]\\]$",
+              "[ab]\\]$",
+              "([^0-9ab]\\]|[^\\]])$"
+            ],
+            "hash_join_sql_benchmark": [
+              "(^|:)j[^:]*$",
+              "(^|:)([^j:][^:]*)?$"
             ]
           }'
+          if [ "$(jq -r 'keys | join("|")' <<< "$splits")" != "$SPLIT_BENCHMARKS" ]; then
+            echo "SPLIT_BENCHMARKS must name the targets of splits, in sorted order." >&2
+            exit 1
+          fi
           shards=$(jq -c --argjson splits "$splits" '
             [.[] as $bench
               | if $splits[$bench] then
                   $splits[$bench] | to_entries[]
-                  | {bench: $bench, name: "\($bench) (\(.key + 1)/\($splits[$bench] | length))", filter: .value}
+                  | {bench: $bench, name: "\($bench) (\(.key + 1)/\($splits[$bench] | length))", filter: .value, archive: "split"}
                 else
-                  {bench: $bench, name: $bench, filter: ""}
+                  {bench: $bench, name: $bench, filter: "", archive: "other"}
                 end]' <<< "$json")
           printf 'Benchmark jobs:\n'
           jq -r '.[] | "  \(.name)  \(.filter)"' <<< "$shards"
@@ -107,8 +135,9 @@ jobs:
 
   build-stable:
     name: "Build benchmarks (stable)"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    needs: discover
+    # All benchmark jobs wait for this build. Most of it is the compilation of
+    # more than 30 benchmark binaries, which can run at the same time.
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 60
     # Allow this job to fail without failing the entire CI run
     continue-on-error: true
@@ -148,29 +177,52 @@ jobs:
       - name: Build benchmarks (excluding TPC-H)
         id: build_benchmarks
         env:
-          BENCHMARKS_JSON: ${{ needs.discover.outputs.benchmarks }}
           RUSTFLAGS: ${{ env.TOOLCHAIN_RUSTFLAGS }}
         shell: bash
         run: |
           set -euo pipefail
 
-          bench_args=$(jq -r '.[] | "--bench " + .' <<< "$BENCHMARKS_JSON" | tr '\n' ' ')
+          # The same list as in the discover job. This job does not wait for
+          # that one, because all benchmark jobs wait for this one.
+          bench_args=$(make --no-print-directory codspeed-benchmarks-exclude-tpc-h | sed 's/^/--bench /' | tr '\n' ' ')
+          if [ -z "$bench_args" ]; then
+            echo "No benchmarks found (excluding tpc_h_benchmark)." >&2
+            exit 1
+          fi
           cargo +${{ env.TOOLCHAIN_VERSION }} codspeed build -m simulation $bench_args --features codspeed
 
           # Every bench binary contains its own copy of turso_core, so the
           # binaries are mostly the same bytes. A zip compresses each file
           # on its own (~2 GB); zstd with long-distance matching stores the
           # shared parts once. Every benchmark job downloads this archive.
-          tar -cf - -C target codspeed | zstd -q -3 -T0 --long=31 -o codspeed-benchmarks.tar.zst
-          ls -lh codspeed-benchmarks.tar.zst
+          mkdir -p archives/split archives/other
+          (cd target && find codspeed -type f) > files.txt
+          grep -E "/($SPLIT_BENCHMARKS)$" files.txt > split.txt
+          grep -vE "/($SPLIT_BENCHMARKS)$" files.txt > other.txt
+          for group in split other; do
+            tar -cf - -C target -T "$group.txt" | zstd -q -3 -T0 --long=31 -o "archives/$group/codspeed-benchmarks.tar.zst"
+          done
+          ls -lh archives/*/
 
-      - name: Upload benchmark binaries
-        id: upload_artifact
+      - name: Upload the binaries of the split benchmarks
+        id: upload_split
         if: steps.build_benchmarks.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}
-          path: codspeed-benchmarks.tar.zst
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-split
+          path: archives/split/codspeed-benchmarks.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+          # Already compressed.
+          compression-level: 0
+
+      - name: Upload the other benchmark binaries
+        id: upload_other
+        if: steps.build_benchmarks.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-other
+          path: archives/other/codspeed-benchmarks.tar.zst
           if-no-files-found: error
           retention-days: 1
           # Already compressed.
@@ -179,7 +231,7 @@ jobs:
       - name: Record build status
         id: build_status
         if: always()
-        run: echo "built=${{ steps.build_benchmarks.outcome == 'success' && steps.upload_artifact.outcome == 'success' }}" >> "$GITHUB_OUTPUT"
+        run: echo "built=${{ steps.build_benchmarks.outcome == 'success' && steps.upload_split.outcome == 'success' && steps.upload_other.outcome == 'success' }}" >> "$GITHUB_OUTPUT"
 
   build-nightly:
     name: "Build benchmarks (nightly)"
@@ -296,7 +348,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v8.0.2
         with:
-          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-${{ matrix.shard.archive }}
 
       - name: Test benchmark binaries archive
         id: test_archive
@@ -314,7 +366,7 @@ jobs:
         if: steps.download_binaries.outcome == 'failure' || steps.test_archive.outcome == 'failure'
         uses: actions/download-artifact@v8.0.2
         with:
-          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}
+          name: codspeed-benchmarks-${{ env.TOOLCHAIN_LABEL }}-${{ matrix.shard.archive }}
 
       # tar keeps the executable bits, so no chmod is needed.
       - name: Unpack benchmark binaries

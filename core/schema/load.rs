@@ -357,7 +357,9 @@ impl LoadStep for StateTableRows {
         let schema = load.schema();
         let tables = self.tables.get_or_insert_with(|| {
             self.dialect
-                .schema_state_tables()
+                .facts()
+                .schema
+                .state_tables
                 .iter()
                 .copied()
                 .filter(|table| schema.get_btree_table(NamespaceId::ROOT, table).is_some())
@@ -616,7 +618,7 @@ impl LoadStep for ViewsAndIndexes {
 }
 
 /// The last load step: binds the stored expressions, for a dialect that binds them after
-/// its catalog steps ([`crate::dialect::Dialect::binds_names_at_create`]).
+/// its catalog steps ([`crate::dialect::SchemaFacts::binds_names_at_create`]).
 pub(crate) struct StoredExpressions {
     conn: Arc<Connection>,
 }

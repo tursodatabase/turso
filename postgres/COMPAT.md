@@ -72,7 +72,7 @@ Basics not enumerated by the official feature matrix.
 | ALTER SEQUENCE | 🟡 Partial | OWNED BY { table.column \| NONE } works, which is how a serial column's sequence belongs to its table; the other options are rejected |
 | CREATE SEQUENCE / nextval / currval / setval | 🟡 Partial | nextval, setval and currval take the sequence as a regclass constant, as `nextval('s')` or `nextval('s'::regclass)` write it; a sequence that is not a constant, such as a regclass column, fails with 0A000, and so does `lastval()`. A rollback undoes nextval and setval in a transaction that is exclusive (a statement outside BEGIN, or a transaction after a schema change), where PostgreSQL keeps the new state of the sequence (gap E-132). A `serial` or identity column that ALTER TABLE adds fails with 0A000, and so does a read of a sequence as a relation. A DEFAULT or a CHECK of CREATE TABLE that names the sequence of a serial or identity column of the same statement fails with 0A000, where PostgreSQL accepts it. START, INCREMENT, MIN/MAXVALUE, CYCLE; AS smallint/integer/bigint bounds the range; CACHE 1 accepted, a larger CACHE rejected (Turso does not cache sequence values); OWNED BY a column, TEMP and other options rejected; pg_sequences view; pg_sequence has the row of each sequence of every schema (its type, parameters and cache 1); pg_class lists the sequences of every schema with relkind S; a sequence can be read in `FROM` as the row `(last_value, log_cnt, is_called)` that `pg_dump` reads, and `log_cnt` is always 0; a column default that calls `nextval` prints the sequence as `nextval('name'::regclass)` and depends on it in pg_depend, which decides where `pg_dump` writes the default; AS smallint, integer and bigint set the bounds, and the type is kept in pg_sequence, so pg_sequences shows it and pg_dump writes `AS`; the sequence of a serial or identity column has the type of the column; an UPDATE or DELETE refuses a sequence in its FROM or USING list with 42809 as PostgreSQL does, but a sequence that a subquery or a CTE names runs where PostgreSQL also refuses it; a sequence named without a schema is looked up through `search_path`, and a column default, CHECK constraint, view or policy binds it to the schema it is in when the table, column, view or policy is created; a serial column's sequence is created in the table's schema; `pg_get_sequence_data(regclass)` in FROM gives `last_value` and `is_called` of a sequence, and a row of NULLs for a relation that is not a sequence, for an oid of no relation and for a role without SELECT on the sequence, as in PostgreSQL; pg_dump reads the state of each sequence with it; outside FROM the call fails with 0A000, because its value is a composite value |
 | Identity columns (GENERATED ALWAYS / BY DEFAULT AS IDENTITY) | ✅ Supported | smallint, integer and bigint columns; the column is NOT NULL and gets its values from a sequence named `<table>_<column>_seq`, which takes the options of CREATE SEQUENCE (START WITH, INCREMENT BY, MINVALUE, MAXVALUE, CYCLE) and is bounded by the range of the column type; GENERATED ALWAYS rejects a value other than DEFAULT in INSERT, UPDATE and ON CONFLICT DO UPDATE with SQLSTATE 428C9, while COPY FROM and INSERT ... OVERRIDING SYSTEM VALUE write the values they are given; another column type (22023) and a DEFAULT on an identity column (42601) are rejected; OVERRIDING USER VALUE is rejected; ALTER SEQUENCE ... OWNED BY on its sequence is rejected (0A000) |
-| CREATE DOMAIN / DROP DOMAIN | 🟡 Partial | NOT NULL and CHECK constraints, checked where PostgreSQL converts a value to the domain (casts, INSERT, UPDATE, a column left out of INSERT, ADD COLUMN on a table with rows), NOT NULL first, then the checks in the order of their names, with PostgreSQL's messages (23502, 23514); a NULL goes through the checks. The value gets the type modifier of the base type before the checks. A CAST to a domain and a value written to a column of a domain are converted as a cast to the base type of the domain, and then checked by the domain, as in PostgreSQL: a timestamp written to a domain over date stores its date, and a bigint fails with 42804. A column can have the type of an array of a domain such as `d[]`, and the constraints are checked on each element of an ARRAY constructor that is written to it, but a string that is read as such an array is refused with 0A000. pg_type and pg_constraint show the domain, its array type and its constraints. Each statement reads a check again, so a replaced function takes effect at once; PostgreSQL keeps the old one in the session's type cache. A domain over another domain has the constraints of each domain of the chain: NOT NULL of any of them first, then the checks of the base domain before the checks of the domain over it. COLLATE gives the domain its collation, which a value converted to the domain takes, whatever collation the input has; VALUE in a CHECK has the collation of the base type. Refused with 0A000: DEFAULT, a domain over an array, a composite or a range type, a CHECK that calls a function of a user without its schema, a check that converts a value to the same domain (PostgreSQL: 54001), and a value of a built-in domain that has a check (cardinal_number, yes_or_no). A domain belongs to a schema like an enum type, and a pseudo-type is not a valid base type (42804). DROP TYPE drops a domain, as in PostgreSQL; DROP DOMAIN of another type fails with 42809; DROP TYPE and DROP DOMAIN look the name up as PostgreSQL does: `DROP TYPE d[]` names the array type of `d` and fails with 2BP01, and a type modifier such as `d(5)` fails with 42601 after the lookup, so IF EXISTS skips a missing type first; DROP TYPE and DROP DOMAIN find the objects that depend on all the types of the statement at once in pg_depend, and with CASCADE drop the domains over the types, each domain over those, and their array types and constraints; a CASCADE that would drop another kind of object, such as a column or a CHECK constraint of another domain, fails with 0A000, and no NOTICE lists the dropped objects |
+| CREATE DOMAIN / DROP DOMAIN | 🟡 Partial | NOT NULL and CHECK constraints, checked where PostgreSQL converts a value to the domain (casts, INSERT, UPDATE, a column left out of INSERT, ADD COLUMN on a table with rows), NOT NULL first, then the checks in the order of their names, with PostgreSQL's messages (23502, 23514); a NULL goes through the checks. The value gets the type modifier of the base type before the checks. A CAST to a domain and a value written to a column of a domain are converted as a cast to the base type of the domain, and then checked by the domain, as in PostgreSQL: a timestamp written to a domain over date stores its date, and a bigint fails with 42804. A column can have the type of an array of a domain such as `d[]`, and the constraints are checked on each element of an ARRAY constructor that is written to it, but a string that is read as such an array is refused with 0A000. pg_type and pg_constraint show the domain, its array type and its constraints. Each statement reads a check again, so a replaced function takes effect at once; PostgreSQL keeps the old one in the session's type cache. A domain over another domain has the constraints of each domain of the chain: NOT NULL of any of them first, then the checks of the base domain before the checks of the domain over it. COLLATE gives the domain its collation, which a value converted to the domain takes, whatever collation the input has; VALUE in a CHECK has the collation of the base type. A column with no DEFAULT of its own takes the DEFAULT of its domain, which is in `pg_type.typdefault`, and a domain over a domain takes the DEFAULT of the domain under it. Refused with 0A000: a DEFAULT that calls a function of a user without its schema, a domain over an array, a composite or a range type, a CHECK that calls a function of a user without its schema, a check that converts a value to the same domain (PostgreSQL: 54001), and a value of a built-in domain that has a check (cardinal_number, yes_or_no). A domain belongs to a schema like an enum type, and a pseudo-type is not a valid base type (42804). DROP TYPE drops a domain, as in PostgreSQL; DROP DOMAIN of another type fails with 42809; DROP TYPE and DROP DOMAIN look the name up as PostgreSQL does: `DROP TYPE d[]` names the array type of `d` and fails with 2BP01, and a type modifier such as `d(5)` fails with 42601 after the lookup, so IF EXISTS skips a missing type first; DROP TYPE and DROP DOMAIN find the objects that depend on all the types of the statement at once in pg_depend, and with CASCADE drop the domains over the types, each domain over those, and their array types and constraints; a CASCADE that would drop another kind of object, such as a column or a CHECK constraint of another domain, fails with 0A000, and no NOTICE lists the dropped objects |
 | CREATE TYPE ... AS ENUM | ✅ Supported | A column stores an id for each label, so values sort and compare in the order the labels were declared, in ORDER BY, comparisons, min, max, GROUP BY, DISTINCT, joins and indexes. An enum column can be the key of an index, of a UNIQUE or PRIMARY KEY constraint, and of a foreign key. Values validated on write. Other CREATE TYPE forms unsupported. A type belongs to a schema. `CREATE TYPE s.t` works, a type made without a schema goes in the first schema of `search_path`, and two schemas can have a type of the same name. A name without a schema is looked up in pg_catalog and then in the schemas of `search_path`. A user type may not be named with the prefix `__turso_ns`. Type names are not case sensitive when quoted: `"Color"` and `color` are one type |
 | ALTER TYPE ... ADD VALUE, RENAME VALUE | 🟡 Partial | ADD VALUE [IF NOT EXISTS] ... [BEFORE \| AFTER ...] and RENAME VALUE change the rows of `pg_enum` without rewriting rows, with the sort orders and label oids of PostgreSQL. ADD VALUE is refused with 0A000 inside a transaction block, where PostgreSQL accepts it and fails with 55P04 when the new label is used before the commit (the check is made when the statement is prepared, so an ADD VALUE prepared outside a transaction block and run inside one is not refused and its label can be used before the commit), and when the new label needs new sort orders for all labels (PostgreSQL renumbers them). ADD VALUE is also refused with 0A000 when a column of the type, or of a domain over it, is a key of an index and the new label is not added at the end, or an older label was not added at the end: drop the index, add the label, and create the index again. IF NOT EXISTS sends no NOTICE. RENAME VALUE is refused with 0A000 when a string constant of a stored expression (default, CHECK constraint, index, policy, view, trigger) contains the label, because the stored text names the label where PostgreSQL stores its oid. Other ALTER TYPE forms are unsupported |
 | `pg_enum` | 🟡 Partial | One row for each label, in a stored table of the database. `enumsortorder` is the one PostgreSQL gives: the position of the label in CREATE TYPE, and for a label that ALTER TYPE adds in the middle, the midpoint of its neighbours. The oid of a label is its key and the id that a column stores for it: the next rowid of the table when the label is created, so it never changes and a rolled back statement does not give its oid again. The oids of labels and the oids of relations come from different tables, so a label and a relation can have one oid |
@@ -114,10 +114,32 @@ catalogs and views that tursopg does not have, such as `pg_stat_activity`.
 DDL updates the stored rows in the same
 transaction, and schema loading rejects missing or orphaned user identities.
 `relnatts`, `relchecks` and `relhasindex` are stored: ADD COLUMN, DROP COLUMN
-and ADD CONSTRAINT update them, and `relhasindex` stays true after the last
+and ADD CONSTRAINT update them. `relnatts` counts the dropped columns too, as
+in PostgreSQL, and `relhasindex` stays true after the last
 index of a table is dropped, as in PostgreSQL before a VACUUM. `relacl` is
-stored with role names, as `pg_namespace.nspacl` is. The privileges on columns
-are in a private table, because `pg_attribute` is not a stored catalog.
+stored with role names, as `pg_namespace.nspacl` is.
+`pg_attribute` is a stored catalog with the 25 PostgreSQL 18 columns and a
+hidden `tableoid`. The stored table has the name, the columns and the indexes
+of PostgreSQL's `pg_attribute`, and it holds the rows of the columns of the
+user tables, indexes and sequences. DDL updates the stored rows in the
+same transaction. A read adds the PostgreSQL 18 rows of the columns of each
+built-in relation that `pg_class` shows. The rows of the system columns
+(`ctid`, `xmin`, `tableoid` and the others, with `attnum` below 1) are not
+shown, because tursopg has no such columns. `attacl` holds the privileges on
+a column, stored with role names as `relacl` is. A column keeps its number:
+DROP COLUMN keeps the row of the column, with `attisdropped` and the name
+`........pg.dropped.N........`, as PostgreSQL does, and a new column gets a
+number that no column of the table had. A table that used 1600 numbers
+refuses a new column (54011), as in PostgreSQL: the dropped columns count.
+The columns of a table are stored twice, as the `CREATE TABLE` text
+and as the rows of `pg_attribute`: when a database opens, tursopg compares
+the two and reports corruption if they differ. The catalogs that name a column by
+its number (`pg_index.indkey`, `pg_attrdef.adnum`, `pg_constraint.conkey` and
+`confkey`, `pg_depend.objsubid` and `refobjsubid`, `pg_description.objsubid`)
+do not change when another column is dropped. A column of a user relation has `attlen`,
+`attbyval`, `attalign` and `attstorage` of its type, an empty
+`attcompression`, and a NULL `attstattarget`, `attoptions`, `attfdwoptions`
+and `attmissingval`.
 Changes to built-in catalog definitions do not require file updates.
 Views report zero pages and an unknown row estimate (`reltuples = -1`). Stored
 relations report initial estimates; collected PostgreSQL planner statistics are
@@ -156,15 +178,13 @@ index, their sort order, their operator classes and their collations as in
 PostgreSQL. `indexprs` and `indpred` hold the expressions
 and the predicate in a form that only tursopg reads, and
 `pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
-them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
-`pg_attribute`, and `indkey` follows them.
+them.
 `pg_attrdef` is a stored table with one row for each column default and for
 each stored generated column. An identity column has no row, as in PostgreSQL.
 A default gets its oid when its column gets the default, and keeps it until
 the column or its table is dropped. `adbin` holds the default in a form that
 only tursopg reads, and `pg_get_expr(adbin, adrelid)` prints the default that
-the column has now. `ALTER TABLE ... DROP COLUMN` gives the later columns new
-numbers in `pg_attribute`, and `adnum` follows them.
+the column has now.
 `pg_policy` is a stored table with one row for each row-level security
 policy. `polqual` and `polwithcheck` hold the conditions in a form that only
 tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
@@ -176,10 +196,8 @@ FOREIGN KEY, CHECK and NOT NULL constraint of a table. A constraint gets its oid
 is made and keeps it. It also shows the rows of the constraints of
 PostgreSQL's system catalogs, which come from the running binary. `conkey` and
 `confkey` are arrays of column numbers, and `conindid` is the index that
-PostgreSQL chooses when it makes the constraint. `ALTER TABLE ... DROP COLUMN`
-gives the later columns new numbers in `pg_attribute`, and `conkey` and
-`confkey` follow them. `conbin` holds the expression of a CHECK in a form that
-only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
+PostgreSQL chooses when it makes the constraint. `conbin` holds the
+expression of a CHECK in a form that only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
 `conpfeqop`, `conppeqop` and `conffeqop` of a foreign key are NULL. The oids
 are in the order in which PostgreSQL makes the constraints of a table, but
 the CHECK constraints of a table come before those of its columns. Two
@@ -228,10 +246,8 @@ sequence that a column owns depends on the column, with `deptype` `i` for the
 sequence of an identity column and `a` for the sequence of a serial column or
 of `ALTER SEQUENCE ... OWNED BY`. `pg_depend` also shows the rows of the
 objects of PostgreSQL itself, which come from the running binary.
-`refobjsubid` is the number of a column. `ALTER TABLE ... DROP COLUMN` gives
-the later columns new numbers in `pg_attribute`, and `refobjsubid` follows
-them. PostgreSQL has rows that tursopg does not have, such as the row of the
-row type of a table and the row of a sequence on its schema.
+`refobjsubid` is the number of a column. PostgreSQL has rows that tursopg
+does not have, such as the row of the row type of a table and the row of a sequence on its schema.
 `pg_depend` has the rows of each view's `_RETURN` rule: the rule is part of
 the view, and depends on each table and view that the view reads, as whole
 relations and not column by column. The rule is in `pg_rewrite` and the
@@ -356,7 +372,8 @@ a call that no row takes fails with 42883 while the call is analyzed
 `concat_ws(uuid_column, 'x')`, `format(jsonb_column, 1)`), and so does a call
 of a function of SQLite that PostgreSQL does not have, such as `hex`, `instr`
 or `typeof`. A function of `pg_proc` that tursopg cannot run, such as
-`any_value`, `percentile_cont`, `percentile_disc` or `mode`, fails with 0A000.
+`pg_backend_pid` or the hypothetical-set aggregate `rank(...) WITHIN GROUP (...)`,
+fails with 0A000.
 `GREATEST` and `LEAST` are not calls of a function, and `max(a, b)` fails with 42883.
 
 Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
@@ -495,7 +512,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| ANY_VALUE aggregate | ❌ Not supported | |
+| ANY_VALUE aggregate | ✅ Supported | |
 | DISTINCT ON | 🟡 Partial | Rejected: a volatile function such as `nextval()` or `random()` in the select list; in a query with aggregates, an expression that reads a column outside GROUP BY (PostgreSQL accepts a column that depends on a grouped primary key); an aggregate that appears only in a DISTINCT ON expression; an expression computed on an aggregate when there is no GROUP BY |
 | FETCH FIRST .. WITH TIES | ❌ Not supported | `FETCH FIRST n ROWS ONLY` works (lowered to LIMIT); WITH TIES rejected |
 | GROUPING SETS, CUBE and ROLLUP support | ❌ Not supported | Translation error |
@@ -512,7 +529,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | ORDER BY a signed integer constant | ❌ Not supported | `ORDER BY +1` and `ORDER BY -(+1)`, also as a DISTINCT ON expression, are rejected. PostgreSQL sorts by the constant, where the engine would read a position in the select list |
 | ORDER BY USING operator | 🟡 Partial | Built-in `<` and `>` (including `pg_catalog` qualification) are translated to ascending and descending order; other operators are rejected |
 | range_agg range type aggregation function | ❌ Not supported | |
-| Recursive queries | 🟡 Partial | WITH RECURSIVE works with SQLite semantics (row-at-a-time recursive term, so e.g. DISTINCT in the recursive term over a multi-row anchor can differ from PG); SEARCH/CYCLE clauses are rejected; a recursive query whose top-level set operation is not UNION or UNION ALL raises 42P19, and ORDER BY, LIMIT, OFFSET and FOR UPDATE/SHARE on it raise 0A000, as in PostgreSQL |
+| Recursive queries | 🟡 Partial | WITH RECURSIVE works; GROUP BY, ORDER BY, LIMIT, OFFSET, a set operation, DISTINCT ON, or DISTINCT after UNION ALL in the recursive term is rejected, because the recursive term runs once for each row and not once for each iteration; SEARCH/CYCLE clauses are rejected; a recursive query whose top-level set operation is not UNION or UNION ALL raises 42P19, and ORDER BY, LIMIT, OFFSET and FOR UPDATE/SHARE on it raise 0A000, as in PostgreSQL |
 | regexp_count, regexp_instr, regexp_like | 🟡 Partial | The functions work; no conformance test covers them yet |
 | Return OLD and NEW values from modified rows | ❌ Not supported | |
 | Row-wise comparison | 🟡 Partial | `=`, `<>`, `IS DISTINCT FROM` and `IN` of row constructors work; `<`, `<=`, `>`, `>=` and BETWEEN of rows fail with 0A000 |
@@ -523,9 +540,9 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | TABLE statement | ✅ Supported | |
 | Underscores (_) for thousands separators | ✅ Supported | |
 | unnest/array_agg | 🟡 Partial | array_agg works; unnest of one array works in FROM and as a whole item of a select list; unnest of several arrays, `unnest(a, b)`, fails with 0A000 |
-| Upsert (INSERT ... ON CONFLICT DO ...) | ✅ Supported | DO NOTHING and DO UPDATE SET ... (with EXCLUDED and conflict targets) |
+| Upsert (INSERT ... ON CONFLICT DO ...) | ✅ Supported | DO NOTHING and DO UPDATE SET ... (with EXCLUDED and conflict targets); to use a partial unique index, the target must repeat the WHERE of the index as CREATE INDEX has it, and a different WHERE is rejected |
 | Window functions | ❌ Not supported | Each call with an OVER clause fails with 0A000 |
-| WITHIN GROUP clause | ❌ Not supported | mode(), percentile_cont() and percentile_disc() fail with 0A000 |
+| WITHIN GROUP clause | 🟡 Partial | `mode()`, `percentile_cont` and `percentile_disc` work, with one fraction or an array of fractions, also with `FILTER`. These fail with 0A000: a fraction that reads a column outside GROUP BY (PostgreSQL accepts a column that depends on a grouped primary key, and fails with 42803 on others); a fraction with a subquery that reads a column of an outer query; the hypothetical-set aggregates (`rank`, `dense_rank`, `percent_rank` and `cume_dist` with `WITHIN GROUP`); `ORDER BY ... USING`. The values of each group are kept in memory |
 | WITH ORDINALITY clause | 🟡 Partial | Works on generate_series(), unnest(), json_each(), current_schema(), current_database(), version(), and on json_to_record / json_to_recordset and their jsonb_ variants in `ROWS FROM (f(...) AS (...))`; rejected on other functions and on ROWS FROM with several functions. Two columns with the same name, as in `generate_series(1, 2) WITH ORDINALITY AS ordinality`, are rejected. The ordinality column has type `bigint`, as in PostgreSQL |
 | WITH queries (Common Table Expressions) | ✅ Supported | Including WITH RECURSIVE; MATERIALIZED hints accepted |
 | Writable WITH queries (Common Table Expressions) | ❌ Not supported | "CTE query is not a SELECT statement" |
@@ -544,7 +561,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | DROP object IF EXISTS | ✅ Supported | TABLE, INDEX, VIEW, MATERIALIZED VIEW, TYPE, DOMAIN, SEQUENCE, SCHEMA |
 | ON COMMIT clause for CREATE TEMPORARY TABLE | ❌ Not supported | Rejected, like TEMP itself |
 | REINDEX CONCURRENTLY | ❌ Not supported | REINDEX not supported at all |
-| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN; the type of the expression is checked against the column type at CREATE (42804), and an expression that is not immutable is refused with 42P17, as in PostgreSQL; a call of a function that CREATE FUNCTION made fails with 0A000 |
+| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN on an empty table; ADD COLUMN of one on a table with rows is refused with 0A000, where PostgreSQL computes it for each row; the type of the expression is checked against the column type at CREATE (42804), and an expression that is not immutable is refused with 42P17, as in PostgreSQL; a call of a function that CREATE FUNCTION made fails with 0A000 |
 | Temporal constraints | ❌ Not supported | |
 | Temporary tables (CREATE TEMP TABLE) | ❌ Not supported | Rejected |
 | Typed tables | ❌ Not supported | |

@@ -2631,41 +2631,25 @@ expect {
     2024-01-01
 }
 
-@compat-gap "syntax:create-domain"
 test bool-default-of-domain-over-int4 {
     CREATE DOMAIN posint AS int DEFAULT true;
 }
 @sqlstate 42804
 expect error {column "posint" is of type integer but default expression is of type boolean}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
-}
 
-@compat-gap "syntax:create-domain"
 test int-default-of-domain-over-date {
     CREATE DOMAIN dd AS date DEFAULT 5;
 }
 @sqlstate 42804
 expect error {column "dd" is of type date but default expression is of type integer}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
-}
 
-@compat-gap "syntax:create-domain"
 test int-default-of-domain-over-domain-over-date {
     CREATE DOMAIN dd AS date;
     CREATE DOMAIN dd2 AS dd DEFAULT 5;
 }
 @sqlstate 42804
 expect error {column "dd2" is of type dd but default expression is of type integer}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
-}
 
-@compat-gap "syntax:create-domain"
 test timestamp-default-of-domain-over-date {
     CREATE DOMAIN dd AS date DEFAULT '2024-01-01 12:00'::timestamp;
     CREATE TABLE t (k int, c dd);
@@ -2674,10 +2658,6 @@ test timestamp-default-of-domain-over-date {
 }
 expect {
     2024-01-01
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
 }
 
 test assign-arrays-to-column-of-array-of-domain-over-date {

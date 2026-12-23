@@ -144,8 +144,8 @@ pub(crate) enum Code {
     /// A user SQL function, or a built-in function whose body is SQL. Name binding inlines the
     /// body ([crate::function_body::sql_body]).
     Sql,
-    /// A normal aggregate whose transition function, final function and initial value have
-    /// ports. The generic aggregate executor runs it.
+    /// A normal or ordered-set aggregate whose transition function, final function and initial
+    /// value have ports. The generic aggregate executor runs it.
     Aggregate {
         row: &'static PgProc,
         aggregate: &'static PgAggregate,
@@ -193,10 +193,12 @@ fn aggregate_code_of(row: &'static PgProc) -> Result<Code> {
     let Some(aggregate) = PgAggregate::by_aggfnoid(row.oid) else {
         return Err(not_supported_function(row));
     };
-    // FIXME(pg-ordered-set): an ordered-set aggregate such as `percentile_disc(0.5) WITHIN GROUP
-    // (ORDER BY x)` needs its direct argument 0.5 and sorted input. Core passes only each row's
-    // arguments.
-    if aggregate.aggkind != 'n' {
+    // FIXME(pg-ordered-set): a hypothetical-set aggregate such as `rank(3) WITHIN GROUP (ORDER BY
+    // x)` returns the place that its direct arguments would have among the sorted rows. To find
+    // that place, the final function must compare the arguments with each row in the order of the
+    // sort keys, and core does not pass it DESC and NULLS FIRST. A call site that holds the sort
+    // clause, and ports of the final functions, would replace this.
+    if aggregate.aggkind == 'h' {
         return Err(not_supported_function(row));
     }
     let port = |function: Oid| -> Result<(&'static PgProc, PgFunction)> {
@@ -640,11 +642,18 @@ impl DialectAggFunc for PgAggregateCode {
                 input_function_call(&session, typinput, text, ioparam, -1)?
             }
         };
+        // An ordered-set aggregate's direct arguments come first. The transition function gets
+        // the sorted arguments. The final function gets the direct arguments, or all arguments
+        // when aggfinalextra is true. Example: `percentile_disc(0.5) WITHIN GROUP (ORDER BY x)`.
+        let direct = usize::try_from(self.aggregate.aggnumdirectargs)
+            .expect("aggnumdirectargs is not negative");
         let mut transition_arguments = vec![transition_type];
-        transition_arguments.extend(&argument_types);
+        transition_arguments.extend(&argument_types[direct..]);
         let mut final_arguments = vec![transition_type];
         if self.aggregate.aggfinalextra {
             final_arguments.extend(&argument_types);
+        } else {
+            final_arguments.extend(&argument_types[..direct]);
         }
         let collation = context.site.input_collation.0;
         Ok(Box::new(PgAggregateState {
@@ -755,21 +764,26 @@ impl AggregateState for PgAggregateState {
     }
 
     /// Port of `finalize_aggregate` (nodeAgg.c).
-    fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+    fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
         let Some((row, port)) = self.finish else {
             return Ok(std::mem::replace(&mut self.value, Value::Null));
         };
-        if row.proisstrict && self.value_is_null() {
-            return Ok(Value::Null);
-        }
-        // The extra arguments are NULL. They only carry the aggregate's argument types.
-        let extra = self.final_site.arg_types.len() - 1;
-        if row.proisstrict && extra > 0 {
+        // The final function gets the direct arguments after the transition value, then NULL for
+        // each other argument, which only passes its type.
+        let extra = self.final_site.arg_types.len() - 1 - direct_args.len();
+        let any_null = self.value_is_null()
+            || extra > 0
+            || direct_args
+                .iter()
+                .any(|arg| matches!(arg.get_value(), Value::Null));
+        if row.proisstrict && any_null {
             return Ok(Value::Null);
         }
         self.arguments.clear();
         self.arguments
             .push(std::mem::replace(&mut self.value, Value::Null));
+        self.arguments
+            .extend(direct_args.iter().map(|arg| arg.get_value().clone()));
         self.arguments.extend((0..extra).map(|_| Value::Null));
         let session = ConnectionSession::of_call(context)?;
         self.call(port, &self.final_site, &session)
@@ -1044,7 +1058,7 @@ impl AggregateState for ArraySublinkState {
         Ok(())
     }
 
-    fn finish(&mut self, _context: &CallContext<'_>) -> Result<Value> {
+    fn finish(&mut self, _context: &CallContext<'_>, _direct_args: &[Register]) -> Result<Value> {
         make_array_result_any(
             self.state
                 .as_ref()

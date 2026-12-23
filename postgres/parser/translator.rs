@@ -92,9 +92,6 @@ pub struct PostgreSQLTranslator {
     existing_generated_columns: Vec<String>,
     /// None when nothing is known about the schema, as in tests.
     constraint_name_use: Option<ConstraintNameCheck>,
-    /// Whether the translator refuses a UNIQUE constraint that names a column
-    /// twice.
-    refuses_repeated_unique_column: bool,
     /// True when CREATE TABLE drops a UNIQUE constraint that repeats the PRIMARY KEY columns.
     merges_unique_with_primary_key: bool,
     /// The types that PREPARE declares for `$1`, `$2` and so on.
@@ -137,17 +134,6 @@ impl PostgreSQLTranslator {
         name_use: impl Fn(Option<&str>, &str, &str) -> NameUse + 'static,
     ) -> Self {
         self.constraint_name_use = Some(Box::new(name_use));
-        self
-    }
-
-    /// A translator that refuses a UNIQUE constraint that names a column twice,
-    /// as PostgreSQL does.
-    ///
-    /// Only the translator of the statements that a client sends makes this
-    /// check. A table that an older version stored can have such a constraint.
-    /// The schema load translates that table again, and the load must not fail.
-    pub fn with_repeated_unique_column_check(mut self) -> Self {
-        self.refuses_repeated_unique_column = true;
         self
     }
 
@@ -581,8 +567,9 @@ impl PostgreSQLTranslator {
                                 } else {
                                     Some(exact_name(constraint.conname.clone()))
                                 },
-                                constraint: self
-                                    .unique_constraint(&extract_key_columns(&constraint.keys)?)?,
+                                constraint: Self::unique_constraint(&extract_key_columns(
+                                    &constraint.keys,
+                                )?),
                             });
                         }
                         ConstrType::ConstrForeign => {
@@ -1579,7 +1566,7 @@ impl PostgreSQLTranslator {
             ConstrType::ConstrUnique => {
                 let columns = extract_key_columns(&constraint.keys)?;
                 (
-                    self.unique_constraint(&columns)?,
+                    Self::unique_constraint(&columns),
                     Some(columns.join("_")),
                     "key",
                 )
@@ -1683,21 +1670,9 @@ impl PostgreSQLTranslator {
         name
     }
 
-    /// The engine's UNIQUE table constraint on `columns`. With
-    /// `with_repeated_unique_column_check`, a column that `columns` names twice
-    /// is an error, as in PostgreSQL.
-    fn unique_constraint(&self, columns: &[String]) -> Result<ast::TableConstraint, ParseError> {
-        if self.refuses_repeated_unique_column {
-            for (position, column) in columns.iter().enumerate() {
-                if columns[..position].iter().any(|earlier| earlier == column) {
-                    return Err(ParseError::sqlstate(
-                        ERRCODE_DUPLICATE_COLUMN,
-                        format!("column \"{column}\" appears twice in unique constraint"),
-                    ));
-                }
-            }
-        }
-        Ok(ast::TableConstraint::Unique {
+    /// The engine's UNIQUE table constraint on `columns`.
+    fn unique_constraint(columns: &[String]) -> ast::TableConstraint {
+        ast::TableConstraint::Unique {
             columns: columns
                 .iter()
                 .map(|column| ast::SortedColumn {
@@ -1707,7 +1682,7 @@ impl PostgreSQLTranslator {
                 })
                 .collect(),
             conflict_clause: None,
-        })
+        }
     }
 
     /// The name of the constraint of type `contype` that ALTER TABLE ADD
@@ -4231,7 +4206,9 @@ impl PostgreSQLTranslator {
                 .map(|window| self.translate_window_def(window).map(Box::new))
                 .transpose()?,
         };
-        if func_call.agg_star {
+        // With WITHIN GROUP, `f(*)` is `f()`: `mode(*) WITHIN GROUP (ORDER BY x)` runs, and
+        // `count(*) WITHIN GROUP (ORDER BY x)` fails with 42809.
+        if func_call.agg_star && !func_call.agg_within_group {
             return Ok(ast::Expr::FunctionCallStar {
                 name,
                 filter_over,
@@ -6250,21 +6227,30 @@ fn check_engine_runs_recursive_term(
     cte: &pg_query::protobuf::CommonTableExpr,
 ) -> Result<(), ParseError> {
     use pg_query::protobuf::node::Node;
-    let recursive_term = match cte.ctequery.as_ref().and_then(|query| query.node.as_ref()) {
-        Some(Node::SelectStmt(select)) => select.rarg.as_deref(),
+    let union_and_term = match cte.ctequery.as_ref().and_then(|query| query.node.as_ref()) {
+        Some(Node::SelectStmt(union)) => union.rarg.as_deref().map(|term| (union, term)),
         _ => None,
     };
-    let Some(recursive_term) = recursive_term else {
+    let Some((union, recursive_term)) = union_and_term else {
         return Err(ParseError::internal_error(
             "a recursive query has no recursive term",
         ));
     };
     // FIXME(pg-recursive-union): core runs the term once per row, not per iteration over a
     // working table. A working table that the term scans replaces this.
+    //
+    // DISTINCT once per row misses the duplicates between rows. UNION removes them, so
+    // `SELECT 1 UNION SELECT DISTINCT n + 1 FROM r` works. UNION ALL keeps them. DISTINCT ON,
+    // which has key nodes, picks one row of the iteration.
+    let distinct = &recursive_term.distinct_clause;
+    let refuses_distinct =
+        !distinct.is_empty() && (union.all || distinct.iter().any(|key| key.node.is_some()));
     let refused = if is_set_operation(recursive_term) {
         Some("a recursive term that is a set operation")
     } else if has_own_select_clauses(recursive_term) {
         Some("ORDER BY, LIMIT, OFFSET or WITH in the recursive term of a recursive query")
+    } else if refuses_distinct {
+        Some("DISTINCT in the recursive term of a recursive query")
     } else if !recursive_term
         .from_clause
         .iter()
@@ -6898,7 +6884,7 @@ fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
 }
 
 /// Whether `name` is a PostgreSQL system column.
-fn is_system_column(name: &str) -> bool {
+pub fn is_system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"

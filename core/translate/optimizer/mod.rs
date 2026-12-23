@@ -1092,7 +1092,39 @@ struct SubqueryPlanCache {
     // The original and changed forms copy the same child subqueries. Keep a
     // finished child plan so the next copy does not plan that child again.
     from_clause: HashMap<TableInternalId, Plan>,
-    correlated: HashMap<(TableInternalId, u64), Plan>,
+    correlated: HashMap<CorrelatedPlanKey, Plan>,
+}
+
+/// Identifies a planned correlated subquery. Two copies of a subquery, such as
+/// the value of an alias that is named twice, have subqueries with the same ids
+/// in them, at any depth. Each copy stores its results in a place of its own, so
+/// a plan of one copy does not work for the other.
+#[derive(PartialEq, Eq, Hash)]
+struct CorrelatedPlanKey {
+    subquery_id: TableInternalId,
+    /// The register or, for IN, the cursor that gets the result.
+    result_place: usize,
+    /// The bits of the expected number of calls.
+    call_count: u64,
+}
+
+impl CorrelatedPlanKey {
+    fn new(subquery: &NonFromClauseSubquery, call_count: f64) -> Self {
+        let result_place = match &subquery.query_type {
+            ast::SubqueryType::Exists { result_reg } | ast::SubqueryType::Array { result_reg } => {
+                *result_reg
+            }
+            ast::SubqueryType::RowValue {
+                result_reg_start, ..
+            } => *result_reg_start,
+            ast::SubqueryType::In { cursor_id, .. } => *cursor_id,
+        };
+        Self {
+            subquery_id: subquery.internal_id,
+            result_place,
+            call_count: call_count.to_bits(),
+        }
+    }
 }
 
 /**
@@ -2216,13 +2248,13 @@ fn plan_correlated_subqueries(
             .map(|estimate| estimate.calls)
             .unwrap_or_else(|| plan.input_cardinality_hint.unwrap_or(1.0))
             .max(1.0);
+        let key = CorrelatedPlanKey::new(subquery, call_count);
         let SubqueryState::Unevaluated {
             plan: Some(inner_plan),
         } = &mut subquery.state
         else {
             continue;
         };
-        let key = (subquery.internal_id, call_count.to_bits());
         if let Some(cached) = cache.correlated.remove(&key) {
             **inner_plan = cached;
             continue;

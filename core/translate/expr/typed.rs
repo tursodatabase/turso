@@ -1122,7 +1122,7 @@ pub(crate) fn emit_typed_constraint_values_output(
     info: &mut ConstraintInfo,
     row_names: &[&str],
 ) -> Result<()> {
-    if !resolver.catalog.dialect.constraint_errors_show_values() {
+    if !resolver.facts().writes.constraint_errors_show_values {
         return Ok(());
     }
     let names = if info.row_values {
@@ -1144,7 +1144,7 @@ pub(crate) fn emit_typed_constraint_values_output(
             collation: ast::CollationId::NONE,
         };
         let call = function_call(output, vec![plain], text, ast::CollationId::NONE, resolver)?;
-        let value_reg = info.violation_regs[i];
+        let value_reg = info.violation_regs[i] as usize;
         let output_reg = program.alloc_register();
         let is_null = program.allocate_label();
         program.emit_null(output_reg, None);
@@ -1154,7 +1154,8 @@ pub(crate) fn emit_typed_constraint_values_output(
         });
         emit_call(program, call, value_reg, output_reg);
         program.preassign_label_to_next_insn(is_null);
-        info.violation_regs[i] = output_reg;
+        info.violation_regs[i] =
+            u32::try_from(output_reg).expect("a register index fits in 32 bits");
     }
     Ok(())
 }

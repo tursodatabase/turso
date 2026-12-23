@@ -328,8 +328,8 @@ fn drop_schema_deletes_its_comment(db: TempDatabase) {
     assert_eq!(comment_count(&conn), builtin_count() - 1);
 }
 
-/// DROP COLUMN deletes the comment of the column and gives the comments of
-/// the later columns their new numbers, in the table and in the index.
+/// DROP COLUMN deletes the comment of the column and keeps the comments of
+/// the later columns, in the table and in the index.
 #[turso_macros::test(mvcc)]
 fn drop_column_keeps_the_index_of_comments_correct(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -356,17 +356,16 @@ fn drop_column_keeps_the_index_of_comments_correct(db: TempDatabase) {
     conn.execute("ALTER TABLE items DROP COLUMN b").unwrap();
     assert_eq!(
         column_comments(&conn, "items"),
-        ["1: first", "2: third", "3: fourth"]
+        ["1: first", "3: third", "4: fourth"]
     );
     assert_eq!(integrity_check(&conn), ["ok"]);
 
-    // A comment on the column that now has the number of the dropped one
-    // replaces the comment that moved there.
+    // A new comment on a later column replaces its old one.
     conn.execute("COMMENT ON COLUMN items.c IS 'changed'")
         .unwrap();
     assert_eq!(
         column_comments(&conn, "items"),
-        ["1: first", "2: changed", "3: fourth"]
+        ["1: first", "3: changed", "4: fourth"]
     );
     assert_eq!(integrity_check(&conn), ["ok"]);
 }

@@ -335,11 +335,18 @@ fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_rea
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE docs (id int)").unwrap();
-    conn.inner()
-        .prepare_engine_schema_statement("DELETE FROM pg_class WHERE relname = 'docs'")
-        .unwrap()
-        .run_ignore_rows()
-        .unwrap();
+    // The rows of the columns go too, so that only the class row is missing.
+    for sql in [
+        "DELETE FROM pg_attribute WHERE attrelid = \
+         (SELECT oid FROM pg_class WHERE relname = 'docs')",
+        "DELETE FROM pg_class WHERE relname = 'docs'",
+    ] {
+        conn.inner()
+            .prepare_engine_schema_statement(sql)
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+    }
     let expected = format!(
         "relation \"docs\" of namespace {} has no row in pg_class",
         public_namespace(&conn)
@@ -673,9 +680,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
         .map(|row| row[0].to_string())
         .collect();
     assert!(stored.iter().any(|name| name == "pg_namespace"));
-    assert!(stored
-        .iter()
-        .any(|name| name == "__turso_internal_column_acls"));
+    assert!(stored.iter().any(|name| name == "__turso_internal_authid"));
     for name in stored.iter().filter(|name| !name.starts_with("__turso_ns")) {
         let result = conn.execute(format!("SELECT count(*) FROM pg_catalog.{name}"));
         if name.starts_with("pg_") {

@@ -10,7 +10,8 @@ use super::{
 };
 use crate::translate::{
     aggregation::{
-        emit_aggregate_final, emit_aggregate_step, AggArgumentSource, BareColumnRowCheck,
+        contains_aggregate, emit_aggregate_final, emit_aggregate_step, AggArgumentSource,
+        BareColumnRowCheck,
     },
     expression_index::selected_expression_index,
     order_by::EmitOrderBy,
@@ -436,7 +437,7 @@ fn collect_non_aggregate_expressions<'a>(
     {
         collect_result_columns(expr, plan, &mut result_columns)?;
     }
-    result_columns.extend(&group_by.columns_read_by_group_subqueries);
+    result_columns.extend(&group_by.exprs_saved_for_output);
 
     let distinct_on_keys: &[ast::Expr] = match &plan.distinctness {
         Distinctness::DistinctOnRowsInOrder { keys, .. } => keys,
@@ -529,32 +530,21 @@ fn collect_result_columns<'a>(
             // unlike other expressions like function calls or direct column references,
             // so we must add it so that the subquery result gets collected to the GROUP BY
             // columns.
-            //
-            // However, if the subquery is of the form: 'aggregate_result IN (SELECT...)', we need to skip it because the aggregation
-            // is done later.
             ast::Expr::SubqueryResult {
                 subquery_id,
                 lhs,
                 not_in: _not_in,
                 query_type: _query_type,
             } => {
-                // The subquery's value does not exist yet when the row is saved,
-                // but the left side of an IN still needs its columns saved.
-                if is_deferred_grouped_output_subquery(plan, *subquery_id) {
+                // The IN is computed when the group is output if its subquery
+                // runs then, or if its left side contains an aggregate. Only
+                // the values that its left side reads are saved with the row.
+                if is_deferred_grouped_output_subquery(plan, *subquery_id)
+                    || lhs
+                        .as_deref()
+                        .is_some_and(|lhs| contains_aggregate(lhs, &plan.aggregates))
+                {
                     return Ok(WalkControl::Continue);
-                }
-                if let Some(ref lhs) = lhs {
-                    let mut lhs_contains_agg = false;
-                    walk_expr(lhs, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-                        if plan.aggregates.iter().any(|a| a.original_expr == *expr) {
-                            lhs_contains_agg = true;
-                            return Ok(WalkControl::SkipChildren);
-                        }
-                        Ok(WalkControl::Continue)
-                    })?;
-                    if lhs_contains_agg {
-                        return Ok(WalkControl::SkipChildren);
-                    }
                 }
                 result_columns.push(expr);
             }
@@ -1133,6 +1123,17 @@ pub(super) fn group_by_emit_row_phase<'a>(
         .resolver
         .expr_to_reg_cache
         .reserve_exact(plan.aggregates.len());
+    // Disable constant optimization within the GROUP BY output subroutine.
+    // Constants hoisted to the init section would cause the IfPos jump
+    // (targeting label_agg_final) to land in the init block, which ends
+    // with Goto back to the start of the program, creating an infinite loop.
+    // A constant that is a GROUP BY term is read from the group's saved value,
+    // which does not exist yet in the init section. Example: the direct argument
+    // in `SELECT 0.5, percentile_disc(0.5) WITHIN GROUP (ORDER BY x) ... GROUP BY 1`.
+    let span_idx = program.constants_in_place_start();
+
+    // The direct arguments of an aggregate read the saved GROUP BY values.
+    t_ctx.resolver.enable_expr_to_reg_cache();
     for (i, agg) in plan.aggregates.iter().enumerate() {
         let agg_start_reg = t_ctx
             .reg_agg_start
@@ -1150,14 +1151,6 @@ pub(super) fn group_by_emit_row_phase<'a>(
             agg_result_reg,
         );
     }
-
-    t_ctx.resolver.enable_expr_to_reg_cache();
-
-    // Disable constant optimization within the GROUP BY output subroutine.
-    // Constants hoisted to the init section would cause the IfPos jump
-    // (targeting label_agg_final) to land in the init block, which ends
-    // with Goto back to the start of the program, creating an infinite loop.
-    let span_idx = program.constants_in_place_start();
 
     if let Some(having) = &group_by.having {
         emit_non_from_clause_subqueries_for_phase(

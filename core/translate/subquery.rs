@@ -26,6 +26,7 @@ use crate::{
         BTreeCharacteristics, BTreeTable, Column, FromClauseSubquery, Index, IndexColumn, Table,
     },
     translate::{
+        aggregation::contains_aggregate,
         collate::in_subquery_collation,
         compound_select::{emit_program_for_compound_select, set_select_plan_destination},
         emitter::select::{
@@ -296,6 +297,7 @@ pub(super) fn plan_select_arm(
     )?;
 
     assign_select_subquery_eval_phases(plan)?;
+    save_group_values_of_direct_arguments(plan)?;
     mark_shared_cte_materialization_requirements(
         &mut plan.table_references,
         &mut plan.non_from_clause_subqueries,
@@ -584,9 +586,9 @@ fn finish_row_value_subquery_plan(
             && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
             && plan.window.is_none());
     let row_count_reg = (resolver
-        .catalog
-        .dialect
-        .rejects_scalar_subquery_with_several_rows()
+        .facts()
+        .queries
+        .rejects_scalar_subquery_with_several_rows
         && !is_single_row_aggregate)
         .then(|| program.alloc_register());
     set_select_plan_destination(
@@ -608,7 +610,7 @@ fn finish_row_value_subquery_plan(
         column: 0,
         row_count_reg,
     };
-    if resolver.catalog.dialect.limit_offset_evaluation()
+    if resolver.facts().queries.limit_offset_evaluation
         == crate::dialect::LimitOffsetEvaluation::ByDialect
         && limit.is_some()
     {
@@ -680,6 +682,7 @@ fn finish_array_subquery_plan(
             result: column,
             input_collation: ast::CollationId::NONE,
         },
+        direct_count: 0,
         func: typer.agg_func(crate::dialect::AggregateRequest::ArraySubLink { column })?,
     });
     let result_reg = program.alloc_register();
@@ -949,7 +952,7 @@ pub(super) fn bind_returning(
     // entry of the target. A statement without RETURNING binds no names, so
     // it needs no pseudo tables.
     let returned_row: Vec<_> =
-        if !returning.is_empty() && resolver.catalog.dialect.returning_uses_table_name() {
+        if !returning.is_empty() && resolver.facts().names.returning_uses_table_name {
             table_references
                 .joined_tables()
                 .iter()
@@ -2399,6 +2402,7 @@ pub(super) fn emit_non_from_clause_subquery(
                 register: *result_reg,
                 func: AccumulatorFunc::Agg(AggFunc::Dialect(aggregate.clone())),
                 collation: None,
+                direct_args_reg: None,
             }),
             _ => None,
         };
@@ -2666,13 +2670,36 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
     // per input row by the aggregate step code in the main loop, even when the
     // aggregate itself belongs to HAVING or ORDER BY. Deferring them to the
     // grouped output subroutine would emit their materialization after their
-    // first use, so they must keep their phase floor (issue #6807).
+    // first use, so they must keep their phase floor (issue #6807). The same is
+    // true for a subquery in a direct argument, which AggFinal reads.
     let mut aggregate_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
     for agg in &plan.aggregates {
-        for expr in agg.input_exprs() {
+        for expr in agg.computed_exprs() {
             walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
                 if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
                     aggregate_subquery_ids.push(*subquery_id);
+                }
+                Ok(WalkControl::Continue)
+            })
+            .expect("walking an expression with an infallible visitor cannot fail");
+        }
+    }
+
+    // The value of `count(*) IN (SELECT ...)` is known only when the group is
+    // output, so its subquery must read the columns of that group.
+    let mut aggregate_in_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
+    if has_grouped_output {
+        for rc in &plan.result_columns {
+            walk_expr(&rc.expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+                if let ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: Some(lhs),
+                    ..
+                } = e
+                {
+                    if contains_aggregate(lhs, &plan.aggregates) {
+                        aggregate_in_subquery_ids.push(*subquery_id);
+                    }
                 }
                 Ok(WalkControl::Continue)
             })
@@ -2762,6 +2789,14 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
             {
                 SubqueryEvalPhase::GroupedOutput
             }
+            // A subquery that reads no outer column gives the same rows for
+            // each group, so it runs only once, before the loop.
+            SubqueryOrigin::SelectList
+                if subquery.correlated
+                    && aggregate_in_subquery_ids.contains(&subquery.internal_id) =>
+            {
+                SubqueryEvalPhase::GroupedOutput
+            }
             // HAVING without GROUP BY filters the one aggregate row, so a
             // correlated subquery in it reads the row values saved for it.
             SubqueryOrigin::SelectHaving
@@ -2805,7 +2840,70 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
     let columns_read_by_group_subqueries =
         columns_read_by_subqueries(plan, SubqueryEvalPhase::GroupedOutput);
     if let Some(group_by) = plan.group_by.as_mut() {
-        group_by.columns_read_by_group_subqueries = columns_read_by_group_subqueries;
+        group_by.exprs_saved_for_output = columns_read_by_group_subqueries;
+    }
+    Ok(())
+}
+
+/// Saves the GROUP BY values that the direct arguments of the aggregates read, because the
+/// arguments are computed after the group's last row.
+/// Example: `f` in `percentile_disc(f) WITHIN GROUP (ORDER BY x)` with `GROUP BY f`.
+fn save_group_values_of_direct_arguments(plan: &mut SelectPlan) -> Result<()> {
+    let group_exprs = plan.group_by.as_ref().map_or(&[][..], |g| &g.exprs);
+    let mut saved = Vec::new();
+    for arg in plan
+        .aggregates
+        .iter()
+        .flat_map(|agg| agg.direct_arguments().unwrap_or_default())
+    {
+        walk_expr(arg, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if group_exprs
+                .iter()
+                .any(|group| crate::util::exprs_are_equivalent(group, e))
+            {
+                saved.push(e.clone());
+                return Ok(WalkControl::SkipChildren);
+            }
+            match e {
+                // FIXME(pg-ungrouped-column): PostgreSQL rejects an ungrouped column with 42803,
+                // and accepts one that depends on a grouped primary key. A check of GROUP BY
+                // that reads direct arguments too would replace this refusal.
+                ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. }
+                    if plan
+                        .table_references
+                        .find_joined_table_by_internal_id(*table)
+                        .is_some() =>
+                {
+                    Err(crate::LimboError::NotSupported(
+                        "a direct argument of an ordered-set aggregate that reads a column \
+                         outside GROUP BY"
+                            .to_string(),
+                    ))
+                }
+                // A correlated subquery runs for each input row, so it has no value for a group
+                // with no rows, and it can read an ungrouped column.
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } if plan
+                    .non_from_clause_subqueries
+                    .iter()
+                    .any(|s| s.internal_id == *subquery_id && s.correlated) =>
+                {
+                    Err(crate::LimboError::NotSupported(
+                        "a direct argument of an ordered-set aggregate with a subquery that \
+                         reads a column of an outer query"
+                            .to_string(),
+                    ))
+                }
+                _ => Ok(WalkControl::Continue),
+            }
+        })?;
+    }
+    if let Some(group_by) = plan.group_by.as_mut() {
+        group_by.exprs_saved_for_output.extend(saved);
     }
     Ok(())
 }

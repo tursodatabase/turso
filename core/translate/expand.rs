@@ -239,9 +239,12 @@ fn parse_joins(
 #[derive(Debug)]
 pub(crate) struct CteScope<'a> {
     definitions: Vec<CteDefinition>,
+    /// The body of a CTE can name every CTE of the clause, and not only the CTEs before it.
+    /// See [crate::dialect::NameFacts::plain_with_query_sees_itself_and_later_queries].
+    bodies_see_all: bool,
     outer: Option<&'a CteScope<'a>>,
     /// The tables of the queries around the query that has the WITH clause.
-    /// See [crate::dialect::Dialect::cte_body_sees_queries_around_its_use].
+    /// See [crate::dialect::NameFacts::cte_body_sees_queries_around_its_use].
     outer_tables: Vec<TableInternalId>,
 }
 
@@ -282,8 +285,14 @@ impl<'a> CteScope<'a> {
         with: With,
         outer: Option<&'a CteScope<'a>>,
         outer_query_refs: &[OuterQueryReference],
+        resolver: &Resolver,
         binder: &mut BindContext<'_>,
     ) -> Result<Self> {
+        let bodies_see_all = with.recursive
+            || resolver
+                .facts()
+                .names
+                .plain_with_query_sees_itself_and_later_queries;
         let mut definitions = Vec::with_capacity(with.ctes.len());
         for cte in with.ctes {
             let name = normalize_ident(binder.rules, cte.tbl_name.as_str());
@@ -293,12 +302,14 @@ impl<'a> CteScope<'a> {
             {
                 crate::bail_parse_error!("duplicate WITH table name: {}", cte.tbl_name.as_str());
             }
-            let references_itself = RecursiveRefCounter {
-                cte_name: &name,
-                rules: binder.rules,
-            }
-            .count_select(&cte.select, &mut RecursiveRefScope::new())
-                > 0;
+            // In PostgreSQL's `WITH t AS (SELECT a + 1 AS a FROM t)` the inner `t` is a table.
+            let references_itself = bodies_see_all
+                && RecursiveRefCounter {
+                    cte_name: &name,
+                    rules: binder.rules,
+                }
+                .count_select(&cte.select, &mut RecursiveRefScope::new())
+                    > 0;
             definitions.push(CteDefinition {
                 cte_id: binder.alloc_cte_id(),
                 name,
@@ -316,6 +327,7 @@ impl<'a> CteScope<'a> {
         }
         Ok(Self {
             definitions,
+            bodies_see_all,
             outer,
             outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
         })
@@ -329,6 +341,8 @@ impl<'a> CteScope<'a> {
             if let Some(definition) = scope
                 .definitions
                 .iter()
+                // While the body of a CTE is bound, only the CTEs before it can have the name.
+                .take_while(|definition| scope.bodies_see_all || !definition.being_bound.get())
                 .find(|definition| definition.name == name)
             {
                 return Some((definition, scope));
@@ -612,11 +626,7 @@ fn bind_cte(
         ..*from_scope
     };
     let visible_outer_query_refs: Vec<OuterQueryReference>;
-    let outer_query_refs = if resolver
-        .catalog
-        .dialect
-        .cte_body_sees_queries_around_its_use()
-    {
+    let outer_query_refs = if resolver.facts().names.cte_body_sees_queries_around_its_use {
         outer_query_refs
     } else {
         visible_outer_query_refs = outer_query_refs
@@ -725,7 +735,7 @@ fn bind_recursive_cte(
     let ctes = select
         .with
         .clone()
-        .map(|with| CteScope::new(with, body_scope.ctes, outer_query_refs, binder))
+        .map(|with| CteScope::new(with, body_scope.ctes, outer_query_refs, resolver, binder))
         .transpose()?;
     let body_scope = &BindScope {
         ctes: ctes.as_ref().or(body_scope.ctes),
@@ -1071,7 +1081,7 @@ fn finish_recursive_cte_binding(
             },
         ));
     }
-    reject_aggregates_and_windows_in_recursive_query(&recursive_query)?;
+    reject_aggregates_and_windows_in_recursive_query(&mut recursive_query, resolver)?;
     resolver.typing.unify_recursive_cte_columns(
         &cte_definition.name,
         &mut initial_query,
@@ -1122,44 +1132,28 @@ fn finish_recursive_cte_binding(
     )))
 }
 
-fn reject_aggregates_and_windows_in_recursive_query(query: &Plan) -> Result<()> {
-    let has_windows = |arm: &super::plan::SelectPlan| {
-        arm.bound_clauses.as_ref().is_some_and(|clauses| {
+fn reject_aggregates_and_windows_in_recursive_query(
+    query: &mut Plan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let selects = selects_of_recursive_cte_query(query);
+    let aggregates = selects.iter().any(|select| !select.aggregates.is_empty());
+    if aggregates || selects.iter().any(|select| select.group_by.is_some()) {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::GroupedRecursiveTerm { aggregates }));
+    }
+    let has_windows = selects.iter().any(|select| {
+        select.bound_clauses.as_ref().is_some_and(|clauses| {
             clauses
                 .windows
                 .iter()
                 .any(|window| !window.functions.is_empty())
         })
-    };
-    match query {
-        Plan::Select(select) => {
-            if !select.aggregates.is_empty() || select.group_by.is_some() {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if has_windows(select) {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            if left
-                .iter()
-                .any(|(select, _)| !select.aggregates.is_empty() || select.group_by.is_some())
-                || !right_most.aggregates.is_empty()
-                || right_most.group_by.is_some()
-            {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if left.iter().any(|(select, _)| has_windows(select)) || has_windows(right_most) {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
-        Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => {
-            return Err(crate::LimboError::InternalError(
-                "recursive CTE query is not a SELECT".to_string(),
-            ));
-        }
+    });
+    if has_windows {
+        crate::bail_parse_error!("cannot use window functions in recursive queries");
     }
     Ok(())
 }
@@ -1345,6 +1339,14 @@ fn parse_function_table(
         ));
     }
     let chosen = typing.resolve_call(&mut call, Some(&*table_references))?;
+    if matches!(chosen.kind, crate::dialect::CallKind::Aggregate) {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::AggregateNotAllowed {
+                function: qualified_name.name.as_str(),
+                clause: Some("functions in FROM"),
+            },
+        ));
+    }
     let alias_name = alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
@@ -1383,7 +1385,7 @@ pub(super) fn function_scan_table(
         // A function that returns one value is a one-row scan.
         crate::dialect::CallKind::Scalar => false,
         crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
-            unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
+            unreachable!("FROM refuses an aggregate, and a window function needs OVER")
         }
     };
     let mut call = if returns_set {
@@ -2774,9 +2776,9 @@ fn plan_join_constraint(
     // Ambiguity is detected later during column resolution.
     // The condition can name the tables from `first_visible_table` on.
     let first_visible_table = if resolver
-        .catalog
-        .dialect
-        .join_condition_reads_only_tables_since_comma()
+        .facts()
+        .names
+        .join_condition_reads_only_tables_since_comma
     {
         from_item_start
     } else {
