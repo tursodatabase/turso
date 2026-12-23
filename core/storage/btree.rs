@@ -15222,6 +15222,35 @@ mod tests {
         assert_eq!(page.get_contents().as_ptr().to_vec(), bytes_before);
     }
 
+    /// An overwrite reads the old cell, so the cursor notes the position of its
+    /// payload. The new cell is at another place on the page, and a read after
+    /// the overwrite must find it there.
+    #[test]
+    fn record_after_overwrite_is_the_new_record() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        // The rows fill more than a third of the page. Otherwise, the overwrite
+        // starts a balance, which seeks to the row again.
+        let old_value = Value::Text(Text::new("x".repeat(50)));
+        for rowid in 1..=40 {
+            insert_record(&mut cursor, &pager, rowid, old_value.clone()).unwrap();
+        }
+        let new_value = Value::Text(Text::new("y".repeat(70)));
+        insert_record(&mut cursor, &pager, 20, new_value.clone()).unwrap();
+
+        let payload = run_until_done(
+            || {
+                Ok(cursor
+                    .record_payload()?
+                    .map(|payload| payload.map(<[u8]>::to_vec)))
+            },
+            pager.deref(),
+        )
+        .unwrap();
+        let expected = ImmutableRecord::from_registers(&[Register::Value(new_value)], 1).unwrap();
+        assert_eq!(payload.as_deref(), Some(expected.get_payload()));
+    }
+
     #[test]
     fn last_after_delete_then_next_reaches_end() {
         let (pager, _, mut cursor) = three_rows_with_middle_deleted();
