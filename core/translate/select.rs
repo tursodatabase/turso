@@ -2562,6 +2562,17 @@ fn resolve_compound_order_by_expr(
             let collation = TextCollation::new(collation_name.as_str())?;
             return Ok((col_idx, Some(CollationSeq::Text(collation))));
         }
+        // SQLite's parser keeps no node for parentheses, so `(x)` names an
+        // output column or a column position as `x` does.
+        ast::Expr::Parenthesized(exprs) if !first_arm_name && exprs.len() == 1 => {
+            return resolve_compound_order_by_expr(
+                &exprs[0],
+                all_plans,
+                root,
+                resolver,
+                term_number,
+            );
+        }
         // Case 1: Numeric column reference (e.g., ORDER BY 1). As in SQLite's
         // sqlite3ExprIsInteger, only literals that fit a 32-bit int count as
         // column positions.
@@ -2589,18 +2600,16 @@ fn resolve_compound_order_by_expr(
     }
 
     for plan in all_plans {
+        // As SQLite's resolveAsName, a bare name matches the alias of a
+        // result column: an AS alias, or the name that a `*` gives its
+        // column. Else the name resolves in the FROM clause of the SELECT, as
+        // any other term does below, so in `SELECT r.a, p.a FROM p LEFT JOIN r
+        // USING (a)`, the name `a` is `p.a`.
         if let ast::Expr::Id(name) = expr {
             let rules = resolver.schema().ident_rules();
             for (index, result_column) in plan.result_columns.iter().enumerate() {
                 if let Some(alias) = &result_column.alias {
                     if crate::schema::ident::same(rules, alias, name.as_str()) {
-                        return Ok((index, None));
-                    }
-                }
-            }
-            for (index, result_column) in plan.result_columns.iter().enumerate() {
-                if let Some(column_name) = result_column.name(&plan.table_references) {
-                    if crate::schema::ident::same(rules, column_name, name.as_str()) {
                         return Ok((index, None));
                     }
                 }
@@ -2634,12 +2643,10 @@ fn resolve_compound_order_by_expr(
         {
             continue;
         }
-        if let Some(index) = plan
-            .result_columns
-            .iter()
-            .position(|result_column| exprs_are_equivalent(&bound_expr, &result_column.expr))
-        {
-            return Ok((index, None));
+        for (index, result_column) in plan.result_columns.iter().enumerate() {
+            if term_is_result_column(&bound_expr, &result_column.expr)? {
+                return Ok((index, None));
+            }
         }
     }
 
@@ -2647,6 +2654,45 @@ fn resolve_compound_order_by_expr(
         "{} ORDER BY term does not match any column in the result set",
         ordinal(term_number)
     );
+}
+
+/// Whether the bound compound ORDER BY term `term` is the expression of the
+/// result column `column`, as SQLite's sqlite3ExprCompare decides it. It
+/// compares the operands in the order written, so `a+1` is not `1+a`.
+fn term_is_result_column(term: &ast::Expr, column: &ast::Expr) -> Result<bool> {
+    let mut term = term.clone();
+    as_sqlite_tree(&mut term)?;
+    // A COLLATE of the result column does not keep the term from matching it.
+    for column in [column, skip_parens_and_collate(column)] {
+        let mut column = column.clone();
+        as_sqlite_tree(&mut column)?;
+        if exprs_are_equivalent_as_written(&term, &column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Makes `expr` the tree that SQLite binds for it where that tree differs
+/// from the tree of Turso, so that [term_is_result_column] compares what
+/// sqlite3ExprCompare compares. A column that is an alias of the rowid is the
+/// rowid of its table, as lookupName in resolve.c binds it. So `id` and
+/// `rowid` are the same expression when `id` is the INTEGER PRIMARY KEY of
+/// the table.
+fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
+    walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
+        if let Expr::Column {
+            database,
+            table,
+            is_rowid_alias: true,
+            ..
+        } = *node
+        {
+            *node = Expr::RowId { database, table };
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
 }
 
 /// The index of the first SELECT's result column that the ORDER BY term names.
