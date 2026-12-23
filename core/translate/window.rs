@@ -10,14 +10,15 @@ use crate::translate::aggregation::{translate_aggregation_step, AggArgumentSourc
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{Resolver, TranslateCtx};
 use crate::translate::expr::{
-    expr_is_nondeterministic, translate_expr, translate_expr_no_constant_opt, walk_expr,
-    walk_expr_mut, NoConstantOptReason, WalkControl,
+    contains_over_clause, expr_is_nondeterministic, translate_expr, translate_expr_no_constant_opt,
+    walk_expr, walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
 use crate::translate::plan::{
-    Aggregate, Distinctness, JoinOrderMember, JoinedTable, NameSource, QueryDestination,
-    ResultSetColumn, RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
+    plan_has_outer_scope_dependency, Aggregate, Distinctness, JoinOrderMember, JoinedTable,
+    NameSource, QueryDestination, ResultSetColumn, RewrittenWindowCall, SelectPlan, SubqueryState,
+    TableReferences, Window, WindowFunction,
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::select::first_aggregate_without_over_clause;
@@ -28,8 +29,8 @@ use crate::vdbe::insn::{
     to_u32, AggStepData, {IdxInsertFlags, InsertFlags, Insn},
 };
 use crate::vdbe::{BranchOffset, CursorID};
-use crate::Result;
 use crate::{turso_assert, turso_assert_eq};
+use crate::{LimboError, Result};
 use compact_str::CompactString;
 use std::mem;
 
@@ -483,6 +484,40 @@ fn rewrite_terminal_expr(
                             crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name);
                         }
                     }
+                    if let Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: Some(lhs),
+                        not_in: _not_in,
+                        query_type: _query_type,
+                    } = expr
+                    {
+                        if contains_over_clause(lhs) {
+                            // In `rank() OVER w IN (SELECT ..)`, the rank is known only after the
+                            // window has run. So do the IN after the window too, and do not push
+                            // it down. The subquery runs once, so it must not need a value from
+                            // the current row.
+                            let reads_outer_row = subqueries.iter().any(|s| {
+                                s.internal_id == *subquery_id
+                                    && (s.reads_aggregate.is_some()
+                                        || matches!(
+                                            &s.state,
+                                            SubqueryState::Unevaluated { plan: Some(plan) }
+                                                if plan_has_outer_scope_dependency(plan)
+                                        ))
+                            });
+                            if reads_outer_row {
+                                // FIXME(pg-window): this subquery needs a value from the query
+                                // around it, and only the inner query has that value. PostgreSQL
+                                // can do it, we cannot.
+                                return Err(LimboError::NotSupported(
+                                    "a window function call on the left side of a correlated \
+                                     subquery is not supported"
+                                        .to_string(),
+                                ));
+                            }
+                            return Ok(WalkControl::Continue);
+                        }
+                    }
                     // The whole expression moves into the source subquery. If an
                     // aggregate of this query appears in it, e.g. as the left operand
                     // of `max(x) IN (SELECT ...)`, the new column must be evaluated
@@ -507,6 +542,21 @@ fn rewrite_terminal_expr(
             Ok(WalkControl::Continue)
         },
     )
+}
+
+/// Does this call have OVER? None when `expr` is not a call.
+fn call_has_over_clause(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } => {
+            Some(filter_over.over_clause.is_some())
+        }
+        Expr::Typed(typed) => match &**typed {
+            crate::ast::Typed::Aggregate { .. } => Some(false),
+            crate::ast::Typed::WindowFunc { .. } => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Find the `WindowFunction` entry that this expression corresponds to.
