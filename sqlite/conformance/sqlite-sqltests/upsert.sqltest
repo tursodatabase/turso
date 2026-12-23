@@ -2051,6 +2051,30 @@ expect error {
     ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
 }
 
+# DO UPDATE evaluates only a CHECK that reads a changed column.
+test upsert-do-update-check-on-unchanged-column {
+    CREATE TABLE uc (id INTEGER PRIMARY KEY, a INT, b INT CHECK (b > 0));
+    PRAGMA ignore_check_constraints = ON;
+    INSERT INTO uc VALUES (1, 1, -1);
+    PRAGMA ignore_check_constraints = OFF;
+    INSERT INTO uc VALUES (1, 5, 5) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+    SELECT * FROM uc;
+}
+expect {
+    1|5|-1
+}
+
+# DO UPDATE evaluates a CHECK on a generated column that reads the rowid when
+# SET changes the rowid.
+test upsert-do-update-rowid-change-checks-generated-column {
+    CREATE TABLE ugr (id INTEGER PRIMARY KEY, a, g AS (id * 2) CHECK (g < 10));
+    INSERT INTO ugr (id, a) VALUES (1, 1);
+    INSERT INTO ugr (id, a) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET id = 7;
+}
+expect error {
+    CHECK constraint failed: g < 10
+}
+
 # The DEFAULT that NOT NULL ON CONFLICT REPLACE puts in place of a NULL gets
 # the column affinity, in excluded on a rowid conflict and in a written row.
 @skip-if sqlite "SQLite converts the row before a rowid conflict that runs a DO UPDATE from 3.55; the CI runner binary is older"

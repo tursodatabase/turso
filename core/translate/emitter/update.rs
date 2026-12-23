@@ -1280,6 +1280,13 @@ fn emit_update_insns<'a>(
     };
     let has_before_triggers = !before_update_triggers.is_empty();
 
+    let evaluated_checks = match target_btree.as_deref() {
+        Some(btree) => {
+            checks_evaluated_by_update(&t_ctx.resolver, btree, &affected_columns, updates_rowid)?
+        }
+        None => Vec::new(),
+    };
+
     // SQLite type-checks a STRICT table's new values while computing generated
     // columns, so on such a table a wrong type wins over a NOT NULL violation.
     let notnull_checks_follow_type_check = !has_before_triggers
@@ -1608,43 +1615,10 @@ fn emit_update_insns<'a>(
         columns_modified_by_triggers,
     );
 
-    // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads a column
-    // that the UPDATE changes, or the rowid when the UPDATE changes the rowid.
-    let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
-    if let Some(btree_table) = target_table.table.btree() {
-        if !connection.check_constraints_ignored() {
-            for check in &btree_table.check_constraints {
-                let mut reads_changed = false;
-                walk_expr(
-                    check.bound_expr(),
-                    &mut |e: &ast::Expr| -> Result<WalkControl> {
-                        reads_changed |= match e {
-                            ast::Expr::Column {
-                                column,
-                                is_rowid_alias,
-                                table: _table,
-                                database: _database,
-                            } => {
-                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
-                            }
-                            ast::Expr::RowId {
-                                table: _table,
-                                database: _database,
-                            } => updates_rowid,
-                            _ => false,
-                        };
-                        Ok(WalkControl::Continue)
-                    },
-                )?;
-                if reads_changed {
-                    relevant_checks.push(check.clone());
-                }
-            }
-        }
-    }
     // SQLite checks the types of a STRICT row just before the first CHECK
     // that runs, and when no CHECK runs, after the rowid conflict check.
-    let type_check_before_checks = !relevant_checks.is_empty();
+    let type_check_before_checks =
+        !connection.check_constraints_ignored() && !evaluated_checks.is_empty();
 
     // Evaluate STRICT type checks and CHECK constraints before any index mutations.
     // This ensures that if a constraint fails, indexes remain consistent.
@@ -1668,12 +1642,12 @@ fn emit_update_insns<'a>(
             )?;
         }
 
-        if !relevant_checks.is_empty() {
+        if !evaluated_checks.is_empty() {
             let check_constraint_tables =
                 TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
             emit_check_constraints(
                 program,
-                &relevant_checks,
+                &evaluated_checks,
                 &mut t_ctx.resolver,
                 &btree_table,
                 effective_rowid_reg,
@@ -2131,6 +2105,50 @@ fn emit_update_insns<'a>(
 
     t_ctx.resolver.register_columns.clear();
     Ok(())
+}
+
+/// The CHECK constraints of `table` that an UPDATE evaluates: all of them when
+/// the dialect says so
+/// ([crate::dialect::WriteFacts::update_evaluates_every_check]),
+/// else, as SQLite's sqlite3ExprReferencesUpdatedColumn, the ones that read a
+/// column that the UPDATE changes (`affected_columns`), or the rowid when the
+/// UPDATE changes the rowid.
+pub(in crate::translate) fn checks_evaluated_by_update(
+    resolver: &Resolver,
+    table: &BTreeTable,
+    affected_columns: &ColumnMask,
+    updates_rowid: bool,
+) -> Result<Vec<CheckConstraint>> {
+    if resolver.facts().writes.update_evaluates_every_check {
+        return Ok(table.check_constraints.to_vec());
+    }
+    let mut evaluated = Vec::new();
+    for check in &table.check_constraints {
+        let mut reads_changed = false;
+        walk_expr(
+            check.bound_expr(),
+            &mut |e: &ast::Expr| -> Result<WalkControl> {
+                reads_changed |= match e {
+                    ast::Expr::Column {
+                        column,
+                        is_rowid_alias,
+                        table: _table,
+                        database: _database,
+                    } => affected_columns.get(*column) || (*is_rowid_alias && updates_rowid),
+                    ast::Expr::RowId {
+                        table: _table,
+                        database: _database,
+                    } => updates_rowid,
+                    _ => false,
+                };
+                Ok(WalkControl::Continue)
+            },
+        )?;
+        if reads_changed {
+            evaluated.push(check.clone());
+        }
+    }
+    Ok(evaluated)
 }
 
 /// Checks the types of the row of a STRICT `table` in the registers that start

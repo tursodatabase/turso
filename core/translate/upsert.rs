@@ -12,6 +12,7 @@ use super::emitter::gencol::{compute_generated_columns, emit_row_from_cursor};
 use super::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, StatementValues,
 };
+use super::emitter::update::checks_evaluated_by_update;
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
@@ -680,6 +681,29 @@ pub(super) fn emit_upsert(
     let converts_values_before_not_null = resolver.facts().writes.converts_values_before_not_null;
     let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
     let upsert_database_id = upsert_namespace.database_id;
+    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
+    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
+    // The columns that the DO UPDATE changes, also the generated columns that read them and
+    // the rowid alias when SET changes the rowid.
+    let affected_columns = match table_btree.as_deref() {
+        Some(bt) => Some(
+            bt.columns_affected_by_update(
+                directly_changed_cols
+                    .iter()
+                    .chain(rowid_alias_idx.filter(|_| rowid_changed)),
+            )?,
+        ),
+        None => None,
+    };
+    // As in SQLite, where the DO UPDATE is an UPDATE (sqlite3UpsertDoUpdate calls
+    // sqlite3Update).
+    let evaluated_checks = match (table_btree.as_deref(), &affected_columns) {
+        (Some(bt), Some(affected_columns)) => {
+            checks_evaluated_by_update(resolver, bt, affected_columns, rowid_changed)?
+        }
+        _ => Vec::new(),
+    };
     // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
     // checks of the new row, so the NOT NULL checks of the SET values wait for
     // them.
@@ -956,7 +980,7 @@ pub(super) fn emit_upsert(
         // Evaluate CHECK constraints on the new values
         emit_check_constraints(
             program,
-            &bt.check_constraints,
+            &evaluated_checks,
             resolver,
             &bt,
             new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
@@ -971,9 +995,6 @@ pub(super) fn emit_upsert(
         )?;
     }
 
-    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
-    directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
-
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
             affected_parent_fks_for_update(resolver, table, &changed_positions, upsert_namespace)?
@@ -981,14 +1002,9 @@ pub(super) fn emit_upsert(
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
-    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
-    if let Some(bt) = table.btree() {
+    if let (Some(bt), Some(affected_cols)) = (table.btree(), &affected_columns) {
         if connection.foreign_keys_enabled() {
             let rowid_new_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-            let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
-            let affected_cols = bt.columns_affected_by_update(
-                directly_changed_cols.iter().chain(rowid_alias_if_changed),
-            )?;
             emit_fk_update_checks(
                 program,
                 &bt,
@@ -997,7 +1013,7 @@ pub(super) fn emit_upsert(
                 ctx.conflict_rowid_reg,
                 new_start,
                 rowid_new_reg,
-                &affected_cols,
+                affected_cols,
                 upsert_namespace,
                 resolver,
                 &layout,
