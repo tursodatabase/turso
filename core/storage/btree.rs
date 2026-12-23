@@ -9554,9 +9554,16 @@ fn collect_cells(
         size_of_cell: impl Fn(&[u8]) -> Option<usize>,
     ) -> Result<()> {
         let (cell_pointers_start, cell_pointers_len) = page.cell_pointer_array_offset_and_size();
-        let cell_pointers = &page.as_ptr()[cell_pointers_start..][..cell_pointers_len];
+        let cell_pointers = page.as_ptr()[cell_pointers_start..][..cell_pointers_len]
+            .chunks_exact(CELL_PTR_SIZE_BYTES);
         let buf = page.as_ptr();
-        for (cell_idx, cell_pointer) in cell_pointers.chunks_exact(CELL_PTR_SIZE_BYTES).enumerate()
+        // The loop writes to elements that exist, because a push has a check of the capacity.
+        let first_cell = cells.len();
+        cells.resize_with(first_cell + cell_pointers.len(), Default::default);
+        for (cell_idx, (cell, cell_pointer)) in cells[first_cell..]
+            .iter_mut()
+            .zip(cell_pointers)
+            .enumerate()
         {
             let start = u16::from_be_bytes([cell_pointer[0], cell_pointer[1]]) as usize;
             let size = buf.get(start..).and_then(|cell| {
@@ -9567,7 +9574,7 @@ fn collect_cells(
                 Some(size) => size,
                 None => size_of_unusual_cell(page, cell_idx, usable_space)?,
             };
-            cells.push(to_static_buf(&mut buf[start..start + size]));
+            *cell = to_static_buf(&mut buf[start..start + size]);
         }
         Ok(())
     }
@@ -9598,51 +9605,61 @@ fn collect_cells(
         |out| out.is_err() || page_layout_consistent(page, usable_space, None),
     ],
 )]
+#[inline(never)]
 fn rebuild_page(
     page: &mut PageContent,
     cells: &[&'static mut [u8]],
     usable_space: usize,
 ) -> Result<()> {
-    let mut cell_pointer = page.cell_pointer_array_offset();
-    let cell_pointers_end = cell_pointer + cells.len() * CELL_PTR_SIZE_BYTES;
+    let cell_pointers_start = page.cell_pointer_array_offset();
+    let cell_pointers_end = cell_pointers_start + cells.len() * CELL_PTR_SIZE_BYTES;
     let buf = &mut page.as_ptr()[..usable_space];
     let buf_start = buf.as_ptr() as usize;
-    // Some of the cells are in this page, which the loop writes to, so it reads them from a copy.
+    // Some of the cells are in this page, which the loops write to, so they are read from a copy.
     let old_page = SmallVec::<[u8; PageSize::DEFAULT as usize]>::from_slice(buf);
 
+    // The cell pointers have a loop of their own, because a loop for the pointers and the cells
+    // has more values than the CPU has registers.
     let mut content_area = usable_space;
+    if let Some(cell_pointers) = buf.get_mut(cell_pointers_start..cell_pointers_end) {
+        let cell_pointers = cell_pointers.chunks_exact_mut(CELL_PTR_SIZE_BYTES);
+        for (cell, cell_pointer) in cells.iter().zip(cell_pointers) {
+            content_area = content_area.saturating_sub(cell.len().max(MINIMUM_CELL_SIZE));
+            cell_pointer.copy_from_slice(&(content_area as u16).to_be_bytes());
+        }
+    }
+    if unlikely(content_area < cell_pointers_end) {
+        return_corrupt!("rebuild_page: the cells do not fit in the page");
+    }
+
     // Cells that are adjacent in the old page stay adjacent, so one copy moves all of them. This is
-    // their range in the old page. Their new place starts at `content_area`.
+    // their range in the old page. Their new place starts at `cell_start`.
     let mut moved_cells = 0..0;
-    let move_cells = |buf: &mut [u8], moved_cells: Range<usize>, content_area: usize| {
-        if moved_cells.start != content_area {
-            buf[content_area..content_area + moved_cells.len()]
-                .copy_from_slice(&old_page[moved_cells]);
+    let move_cells = |buf: &mut [u8], moved_cells: Range<usize>, cell_start: usize| {
+        if moved_cells.start != cell_start {
+            buf[cell_start..cell_start + moved_cells.len()].copy_from_slice(&old_page[moved_cells]);
         }
     };
+    let mut cell_start = usable_space;
     for cell in cells {
         let cell_size = cell.len().max(MINIMUM_CELL_SIZE);
-        if unlikely(content_area < cell_pointers_end + cell_size) {
-            return_corrupt!("rebuild_page: the cells do not fit in the page");
-        }
         let old_offset = (cell.as_ptr() as usize).wrapping_sub(buf_start);
-        if old_offset.wrapping_add(cell_size) != moved_cells.start {
-            move_cells(buf, moved_cells, content_area);
-            moved_cells = 0..0;
+        let is_in_page = old_offset < usable_space;
+        if is_in_page && old_offset + cell_size == moved_cells.start {
+            moved_cells.start = old_offset;
+            cell_start -= cell_size;
+            continue;
         }
-        content_area -= cell_size;
-        if old_offset >= usable_space {
-            buf[content_area..content_area + cell.len()].copy_from_slice(cell);
-        } else if moved_cells.is_empty() {
+        move_cells(buf, moved_cells, cell_start);
+        cell_start -= cell_size;
+        if is_in_page {
             moved_cells = old_offset..old_offset + cell_size;
         } else {
-            moved_cells.start = old_offset;
+            moved_cells = 0..0;
+            buf[cell_start..cell_start + cell.len()].copy_from_slice(cell);
         }
-        buf[cell_pointer..cell_pointer + CELL_PTR_SIZE_BYTES]
-            .copy_from_slice(&(content_area as u16).to_be_bytes());
-        cell_pointer += CELL_PTR_SIZE_BYTES;
     }
-    move_cells(buf, moved_cells, content_area);
+    move_cells(buf, moved_cells, cell_start);
 
     page.write_cell_count(cells.len() as u16);
     page.write_cell_content_area(content_area);
