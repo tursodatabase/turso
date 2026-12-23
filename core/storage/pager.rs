@@ -15,7 +15,7 @@ use crate::storage::{
     sqlite3_ondisk::{
         self, parse_wal_frame_header, DatabaseHeader, OverflowCell, PageSize, PageType,
         CELL_PTR_SIZE_BYTES, INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
-        MINIMUM_CELL_SIZE,
+        LEFT_CHILD_PTR_SIZE_BYTES, MINIMUM_CELL_SIZE,
     },
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
@@ -254,6 +254,40 @@ mod page_inner {
                 0
             }
         }
+    }
+}
+
+/// The cells of an index page, without the values of the page header that are the same for each
+/// cell. It is valid as long as the page is alive and does not change.
+pub(super) struct IndexCells {
+    page: &'static [u8],
+    /// The offset of the cell pointer array.
+    cell_pointers: usize,
+    /// The size of the pointer to the left child page at the start of each cell.
+    child_pointer_size: usize,
+    /// The size of the largest payload that has no overflow pages.
+    max_local: usize,
+}
+
+impl IndexCells {
+    /// The payload of the cell `cell_idx`. `None` for a cell with overflow pages and for a
+    /// corrupt cell: [`PageInner::cell_read_payload_ptr`] reads the first and reports the second.
+    #[inline(always)]
+    pub(super) fn payload_without_overflow(&self, cell_idx: usize) -> Option<&'static [u8]> {
+        let pointer = self.cell_pointers + cell_idx * CELL_PTR_SIZE_BYTES;
+        let cell = u16::from_be_bytes(*self.page.get(pointer..)?.first_chunk()?) as usize;
+        let size_start = cell + self.child_pointer_size;
+        let (size, start) = match *self.page.get(size_start..)? {
+            [b0, ..] if b0 < 0x80 => (b0 as usize, size_start + 1),
+            [b0, b1, ..] if b1 < 0x80 => {
+                (((b0 & 0x7f) as usize) << 7 | b1 as usize, size_start + 2)
+            }
+            _ => return None,
+        };
+        if size > self.max_local {
+            return None;
+        }
+        self.page.get(start..start + size)
     }
 }
 
@@ -654,6 +688,27 @@ impl PageInner {
     ) -> crate::Result<(&'static [u8], u64, Option<u32>)> {
         let (payload, _, payload_size, first_overflow) = self.cell_read_payload_at(idx, limits)?;
         Ok((payload, payload_size, first_overflow))
+    }
+
+    /// The cells of this index page, for a binary search.
+    #[inline(always)]
+    pub(super) fn index_cells(&self, limits: &PayloadLimits) -> crate::Result<IndexCells> {
+        let child_pointer_size = match self.page_type()? {
+            PageType::IndexInterior => LEFT_CHILD_PTR_SIZE_BYTES,
+            PageType::IndexLeaf => 0,
+            page_type => {
+                return Err(LimboError::Corrupt(format!(
+                    "expected an index page, got {page_type:?}"
+                )))
+            }
+        };
+        Ok(IndexCells {
+            // SAFETY: valid as long as page is alive
+            page: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(self.as_ptr()) },
+            cell_pointers: self.offset() + self.header_size(),
+            child_pointer_size,
+            max_local: limits.max_local_index,
+        })
     }
 
     /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
