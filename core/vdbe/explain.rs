@@ -1302,6 +1302,7 @@ fn insn_to_row(
                 acc_reg,
                 delimiter: _,
                 col,
+                restart_reg: _,
             } => (
                 "AggInverse",
                 0,

@@ -8500,7 +8500,7 @@ pub(super) fn op_agg_inverse(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -8509,6 +8509,7 @@ pub(super) fn op_agg_inverse(
             col,
             delimiter: _,
             func,
+            restart_reg,
         },
         insn
     );
@@ -8517,6 +8518,17 @@ pub(super) fn op_agg_inverse(
         return op_window_inverse(state, *acc_reg, *col, win_func);
     }
     let func = func.expect_agg();
+    if let AggFunc::Dialect(aggregate) = func {
+        let restart_reg = restart_reg.expect("a dialect aggregate can fail to take a row out");
+        return op_agg_inverse_dialect(
+            state,
+            *acc_reg,
+            *col,
+            restart_reg.get(),
+            aggregate,
+            connection,
+        );
+    }
 
     // Run xInverse to undo a prior xStep when a row leaves the frame
     // from the left. min/max are handled separately using SQLite's
@@ -8532,6 +8544,40 @@ pub(super) fn op_agg_inverse(
     let payload = agg.payload_mut();
     inverse_agg_payload(func, arg, payload)?;
 
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// AggInverse for a dialect aggregate. When the aggregate cannot take the row out, sets
+/// `restart_reg` to 1.
+fn op_agg_inverse_dialect(
+    state: &mut ProgramState,
+    acc_reg: usize,
+    col: usize,
+    restart_reg: usize,
+    aggregate: &crate::dialect::DialectAggregate,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    let times = state.times_of_statement(connection);
+    let context = crate::dialect::CallContext {
+        site: &aggregate.site,
+        connection,
+        times,
+    };
+    // Take the state out, so that we can read the arguments while we change it.
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(acc_reg),
+        Register::Value(Value::Null),
+    );
+    let Register::Aggregate(AggContext::Dialect(mut group)) = accumulator else {
+        unreachable!("{accumulator:?} has no row to take out");
+    };
+    let args = &state.registers[col..col + aggregate.row_arguments()];
+    if group.0.remove(&context, args)? {
+        *state.registers.write(acc_reg) = Register::Aggregate(AggContext::Dialect(group));
+    } else {
+        state.registers.set_int(restart_reg, 1);
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

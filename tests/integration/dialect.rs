@@ -2725,6 +2725,10 @@ mod typing {
                 texts: Vec::new(),
             }))
         }
+
+        fn removes_rows(&self) -> bool {
+            matches!(self.function, COUNT_STAR | COUNT | SUM)
+        }
     }
 
     /// The state of one group. Each aggregate uses only its part.
@@ -2759,6 +2763,25 @@ mod typing {
                 other => unreachable!("{other:?}"),
             }
             Ok(())
+        }
+
+        /// `sum` cannot take out the value 100, so core must start again.
+        fn remove(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<bool> {
+            let aggregate = &self.aggregate;
+            aggregate.check_site(context.site);
+            count_call(&aggregate.calls, &format!("{}.remove", aggregate.name()));
+            match (aggregate.function, args) {
+                (COUNT_STAR, []) => self.count -= 1,
+                (_, [value]) if matches!(value.get_value(), Value::Null) => {}
+                (COUNT, [_]) => self.count -= 1,
+                (SUM, [value]) if int(value.get_value()) == 100 => return Ok(false),
+                (SUM, [value]) => {
+                    self.sum =
+                        Some(self.sum.expect("the row is in the sum") - int(value.get_value()));
+                }
+                other => unreachable!("{other:?}"),
+            }
+            Ok(true)
         }
 
         fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
@@ -3430,14 +3453,19 @@ mod typing {
             match request {
                 AggregateRequest::Function(
                     function @ (COUNT_STAR | COUNT | SUM | LIST | JOINED),
-                ) => Ok(Arc::new(MockAggregate {
-                    function,
-                    calls: self.calls.clone(),
-                })),
-                AggregateRequest::Function(other) => Err(LimboError::NotSupported(format!(
-                    "the test dialect has no implementation for aggregate {}",
-                    other.0
-                ))),
+                )
+                | AggregateRequest::Moving(function @ (COUNT_STAR | COUNT | SUM | LIST)) => {
+                    Ok(Arc::new(MockAggregate {
+                        function,
+                        calls: self.calls.clone(),
+                    }))
+                }
+                AggregateRequest::Function(other) | AggregateRequest::Moving(other) => {
+                    Err(LimboError::NotSupported(format!(
+                        "the test dialect has no implementation for aggregate {}",
+                        other.0
+                    )))
+                }
                 AggregateRequest::ArraySubLink { column } => {
                     Err(LimboError::NotSupported(format!(
                         "the test dialect has no ARRAY subquery of type {}",
@@ -6089,8 +6117,52 @@ fn typer_runs_window_functions_that_read_the_frame() {
     );
 }
 
+/// When a row leaves the frame, core takes it out of the aggregate. It does not add up the rest of
+/// the frame again, unless the aggregate cannot take the row out.
+#[test]
+fn typer_takes_rows_out_of_a_moving_aggregate() {
+    let (dialect, _db, conn) = typed_tables_db("typer_takes_rows_out_of_a_moving_aggregate.db");
+    conn.execute("DELETE FROM t").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'x'), (4, 'x')")
+        .unwrap();
+    let check = |sql: &str, rows: &[&str], calls: [(&str, usize); 3]| {
+        dialect.reset_calls();
+        assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+        for (name, count) in calls {
+            assert_eq!(dialect.calls(name), count, "{name}: {sql}");
+        }
+    };
+    let to_the_end = "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED \
+                      FOLLOWING) FROM t ORDER BY a";
+    check(
+        to_the_end,
+        &["1|10", "2|9", "3|7", "4|4"],
+        [("sum.start", 1), ("sum.step", 4), ("sum.remove", 3)],
+    );
+    // No row is in two frames, so there is nothing to take out.
+    check(
+        "SELECT a, sum(a) OVER (ORDER BY a ROWS CURRENT ROW) FROM t ORDER BY a",
+        &["1|1", "2|2", "3|3", "4|4"],
+        [("sum.start", 4), ("sum.step", 4), ("sum.remove", 0)],
+    );
+    // `list` cannot take out rows. It adds 4, 3, 2 and 1 rows.
+    check(
+        "SELECT a, list(b) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) \
+         FROM t ORDER BY a",
+        &["1|'x,x,x,x'", "2|'x,x,x'", "3|'x,x'", "4|'x'"],
+        [("list.start", 4), ("list.step", 10), ("list.remove", 0)],
+    );
+    // `sum` cannot take out 100. It starts again with the two rows that are left.
+    conn.execute("UPDATE t SET a = a + 98").unwrap();
+    check(
+        to_the_end,
+        &["99|402", "100|303", "101|203", "102|102"],
+        [("sum.start", 2), ("sum.step", 6), ("sum.remove", 3)],
+    );
+}
+
 /// Each offset is checked once, before the first row. For RANGE, the dialect says which rows are
-/// inside. When the first row of the frame moves, core computes the frame again for each row.
+/// inside. When the first row of the frame moves, core takes the rows that leave out of the sum.
 #[test]
 fn typer_runs_window_frames_with_offsets() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_window_frames_with_offsets.db");
@@ -6102,8 +6174,8 @@ fn typer_runs_window_frames_with_offsets() {
         "SELECT a, sum(a) OVER (PARTITION BY a ORDER BY a ROWS 1 PRECEDING) FROM t ORDER BY a, 2",
         &["1|1", "1|2", "2|2", "2|4", "3|3"],
     );
-    // One offset check for the query, and a new state for each row's frame.
-    for (name, calls) in [("frame_offset", 1), ("sum.start", 5), ("sum.step", 7)] {
+    // One offset check for the query, one state for each partition, and one step for each row.
+    for (name, calls) in [("frame_offset", 1), ("sum.start", 3), ("sum.step", 5)] {
         assert_eq!(dialect.calls(name), calls, "{name}");
     }
     check(

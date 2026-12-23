@@ -5092,7 +5092,9 @@ pub struct Frame {
     /// apart anyway: like SQLite, any EXCLUDE clause — even NO OTHERS —
     /// switches the window to the slower path that recomputes each
     /// function over the whole frame per output row. Only `None` gets the
-    /// fast streaming path.
+    /// fast streaming path. A dialect's window also has `NoOthers` when its
+    /// frame start moves, and then we add and take out rows
+    /// (`emit_moving_frame`).
     pub(crate) exclude: Option<ast::FrameExclude>,
     /// The frame that the user wrote, when the function ignores it. We keep only what can still
     /// fail. The bounds above are then the ones we picked ourselves.
