@@ -176,12 +176,83 @@ impl Dialect for PostgresDialect {
         ))
     }
 
+    // A user table whose columns have only NOT NULL and COLLATE: the rows of
+    // `pg_class` and `pg_attribute` say all of it. A table with another
+    // constraint keeps its text until the rows of the constraints can build it.
+    fn stores_table_as_rows(
+        &self,
+        stored_name: &str,
+        body: &turso_core::ast::CreateTableBody,
+    ) -> bool {
+        use turso_core::ast::{ColumnConstraint, CreateTableBody};
+        let CreateTableBody::ColumnsAndConstraints {
+            columns,
+            constraints,
+            ..
+        } = body
+        else {
+            return false;
+        };
+        is_engine_name_of_user_table(stored_name)
+            && constraints.is_empty()
+            && columns
+                .iter()
+                .flat_map(|column| &column.constraints)
+                .all(|constraint| {
+                    matches!(
+                        constraint.constraint,
+                        ColumnConstraint::NotNull { .. } | ColumnConstraint::Collate { .. }
+                    )
+                })
+    }
+
     fn build_table(
         &self,
         schema: &Schema,
         stored: turso_core::dialect::StoredTable<'_>,
     ) -> Result<BTreeTable> {
-        turso_core::dialect::table_from_text(self, schema, stored)
+        // A table with text is not a table of rows ([Self::stores_table_as_rows]).
+        if stored.definition.is_some() {
+            return turso_core::dialect::table_from_text(self, schema, stored);
+        }
+        let stored_name = stored.name;
+        let root_page = stored.root_page;
+        let (namespace, name) = schema.demangle_name(stored_name);
+        let no_rows =
+            || LimboError::Corrupt(format!("the table {stored_name} has no catalog rows"));
+        let state = crate::schema_state::schema_state(schema).ok_or_else(no_rows)?;
+        // A load and a replay build the table before the class catalog.
+        let oid = state
+            .relations
+            .oid_of(namespace, name)
+            .or_else(|| Some(state.classes.get_by_relname(namespace, name)?.oid))
+            .ok_or_else(no_rows)?;
+        let columns = state.relations.columns_of(oid)?;
+        let columns = columns
+            .into_iter()
+            .map(|column| {
+                let ty = column.ty.ty;
+                let type_name = crate::sql_functions::schema_typer(schema)
+                    .typer()
+                    .format_type_with_typemod(
+                        turso_pg_catalog::Oid::from(ty.id.0),
+                        ty.modifier.0,
+                    )?;
+                Ok(turso_core::schema::Column::from_row(
+                    column.name,
+                    type_name,
+                    column.ty,
+                    column.dimensions,
+                    column.not_null,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(BTreeTable::from_rows(
+            self.ident_rules(),
+            root_page,
+            stored_name.to_string(),
+            turso_core::alloc::TursoIteratorExt::try_collect(columns.into_iter())?,
+        ))
     }
 
     fn build_indexes(

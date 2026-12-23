@@ -2804,6 +2804,7 @@ impl Schema {
                 logical_to_physical_map,
                 schema_order: None,
                 dialect_sql: None,
+                stored_as_rows: false,
                 column_dependencies: Default::default(),
             })));
 
@@ -4552,6 +4553,7 @@ impl TryClone for BTreeTable {
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
             schema_order: self.schema_order,
             dialect_sql: self.dialect_sql.clone(),
+            stored_as_rows: self.stored_as_rows,
             column_dependencies: Default::default(),
         })
     }
@@ -5327,6 +5329,8 @@ pub struct BTreeTable {
     // FIXME(pg-schema-load) order). Then delete this field, `stored_sql_as`,
     // `rewrite_dialect_sql` and the `dialect_sql` fields of the ALTER data types.
     pub dialect_sql: Option<Arc<str>>,
+    /// The catalog rows of the dialect define the table, and it has no SQL text.
+    pub stored_as_rows: bool,
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
 }
 
@@ -5419,8 +5423,32 @@ impl BTreeTable {
             logical_to_physical_map,
             schema_order: None,
             dialect_sql: None,
+            stored_as_rows: false,
             column_dependencies: Default::default(),
         }
+    }
+
+    /// A table that the catalog rows of a typed dialect define.
+    pub fn from_rows(
+        rules: &'static dyn IdentRules,
+        root_page: i64,
+        name: String,
+        columns: Vec<Column>,
+    ) -> Self {
+        let mut table = Self::new(
+            rules,
+            root_page,
+            name,
+            vec![],
+            columns,
+            BTreeCharacteristics::HAS_ROWID,
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        table.stored_as_rows = true;
+        table
     }
 
     pub fn columns(&self) -> &[Column] {
@@ -7144,6 +7172,7 @@ pub fn create_table(
         logical_to_physical_map: vec![],
         schema_order: None,
         dialect_sql: None,
+        stored_as_rows: false,
         column_dependencies: Default::default(),
     };
     table.renumber_foreign_keys();
@@ -7857,6 +7886,28 @@ impl Column {
         }
     }
 
+    /// A column that a catalog row of a typed dialect defines.
+    pub fn from_row(
+        name: String,
+        type_name: String,
+        value_type: ast::ValueType,
+        dimensions: u32,
+        not_null: bool,
+    ) -> Self {
+        let ty = type_from_name(&type_name).0;
+        let mut coldef = ColDef::default();
+        coldef.flags.set(
+            ColDefFlags::NotNull | ColDefFlags::ExplicitNotNull,
+            not_null,
+        );
+        let mut column = Self::new(name, type_name, None, None, ty, None, coldef);
+        if dimensions > 0 {
+            column.set_array_dimensions(dimensions);
+        }
+        column.set_value_type(value_type);
+        column
+    }
+
     /// The column's type and collation in a typed dialect.
     pub fn value_type(&self) -> Option<ast::ValueType> {
         self.value_type
@@ -8401,6 +8452,7 @@ fn sqlite_schema_table() -> Result<BTreeTable> {
         logical_to_physical_map,
         schema_order: None,
         dialect_sql: None,
+        stored_as_rows: false,
         column_dependencies: Default::default(),
     })
 }
@@ -9222,6 +9274,7 @@ mod tests {
             logical_to_physical_map,
             schema_order: None,
             dialect_sql: None,
+            stored_as_rows: false,
             column_dependencies: Default::default(),
         };
 

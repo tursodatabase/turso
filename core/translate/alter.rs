@@ -978,6 +978,15 @@ pub(super) fn translate_alter_table(
                 }
             }
             let constraints = col_def.constraints.clone();
+            if btree.stored_as_rows
+                && constraints
+                    .iter()
+                    .any(|c| !matches!(c.constraint, ast::ColumnConstraint::NotNull { .. }))
+            {
+                return Err(LimboError::NotSupported(
+                    "ADD COLUMN with a constraint on a table that has no stored text".into(),
+                ));
+            }
             let typing = crate::schema::ColumnTyping {
                 typer: resolver.catalog.typer_if_any(),
                 search_order: resolver.catalog.search_order(),
@@ -2103,6 +2112,11 @@ fn translate_add_constraint(
     // resolves the types, it drops the UNIQUE set of a PRIMARY KEY that becomes
     // the rowid.
     let statement = statement_with_call_schemas(input, resolver)?;
+    if btree.stored_as_rows {
+        return Err(LimboError::NotSupported(
+            "ADD CONSTRAINT on a table that has no stored text".into(),
+        ));
+    }
     let stored_change = TableChange::Alter {
         statement: &statement,
         names: stored_names,

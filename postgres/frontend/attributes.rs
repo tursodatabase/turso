@@ -33,7 +33,9 @@ use std::sync::Arc;
 
 use turso_core::ast;
 use turso_core::schema::{BTreeTable, Column, Schema};
-use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
+use turso_core::{
+    CatalogApply, Insn, LimboError, NamespaceId, Numeric, ProgramBuilder, Result, Value,
+};
 use turso_pg_catalog::errcodes::{ERRCODE_DUPLICATE_COLUMN, ERRCODE_TOO_MANY_COLUMNS};
 use turso_pg_catalog::{
     column_position, CatalogTable, PgAttribute, PgType, StoredRow, PG_ATTRIBUTE,
@@ -50,7 +52,7 @@ use crate::classes::{class_catalog, is_unfinished_table};
 use crate::error::{not_supported, sqlstate_error};
 use crate::indexes::NewIndex;
 use crate::roles::RoleCatalog;
-use crate::schema_state::schema_state;
+use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 
 /// The number of a column in its relation: `attnum`. It is not the position
 /// of the column in the table, because a dropped column keeps its number.
@@ -336,6 +338,218 @@ pub(crate) fn columns_of_relations(
     Ok(relations)
 }
 
+/// The positions in a whole row of `pg_attribute` of the columns that
+/// [`schema_state_query`] reads, in its order, without `attacl`.
+const LOADED_COLUMNS: [usize; 12] = [
+    ATTRELID_COLUMN,
+    ATTNUM_COLUMN,
+    ATTNAME_COLUMN,
+    column_position(PgAttribute::COLUMNS, "atttypid"),
+    column_position(PgAttribute::COLUMNS, "atttypmod"),
+    column_position(PgAttribute::COLUMNS, "attcollation"),
+    column_position(PgAttribute::COLUMNS, "attndims"),
+    column_position(PgAttribute::COLUMNS, "attnotnull"),
+    column_position(PgAttribute::COLUMNS, "atthasdef"),
+    column_position(PgAttribute::COLUMNS, "attidentity"),
+    column_position(PgAttribute::COLUMNS, "attgenerated"),
+    column_position(PgAttribute::COLUMNS, "attisdropped"),
+];
+
+/// The rows of `pg_attribute` in memory, and the names of the relations
+/// while [`crate::classes::ClassCatalog`] does not have them. A table that
+/// has no text ([`turso_core::dialect::Dialect::stores_table_as_rows`]) is
+/// built from them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoredRelations {
+    /// The schema and the name of each relation, by oid, from the rows of
+    /// `pg_class`. Only a schema load and a log replay set it, because
+    /// they build the tables before the class catalog.
+    names: Option<BTreeMap<i64, (NamespaceId, String)>>,
+    /// Each whole row of `pg_attribute`, by the oid of the relation and
+    /// the number of the column. The row of a dropped column stays.
+    columns: BTreeMap<(i64, AttrNumber), Vec<Value>>,
+}
+
+impl StoredRelations {
+    /// Applies `rows`, the rows that a schema load read or that a log
+    /// replay wrote or deleted. `classes` has the names of the relations
+    /// before the first row of `pg_class`.
+    pub(crate) fn apply(
+        &mut self,
+        classes: &crate::classes::ClassCatalog,
+        rows: &[turso_core::dialect::SchemaStateRow],
+    ) -> Result<()> {
+        for (position, row) in rows.iter().enumerate() {
+            let corrupt =
+                || LimboError::Corrupt(format!("a state table has an invalid row: {row:?}"));
+            if row.table == turso_pg_catalog::PgClass::NAME {
+                let names = self.names.get_or_insert_with(|| {
+                    classes
+                        .classes()
+                        .map(|class| (class.oid, (class.relnamespace, class.relname.clone())))
+                        .collect()
+                });
+                if let Some(values) = &row.values {
+                    let name = crate::classes::stored_relation_name(values).ok_or_else(corrupt)?;
+                    names.insert(row.rowid, name);
+                    continue;
+                }
+                // The log has a changed row as a delete and then an insert
+                // of the same rowid. Only a delete without that insert is
+                // a dropped relation.
+                let is_change = rows[position + 1..].iter().any(|later| {
+                    later.table == row.table && later.rowid == row.rowid && later.values.is_some()
+                });
+                if !is_change {
+                    // The statement that drops a relation deletes the rows
+                    // of its columns too. The rowid of a deleted row of
+                    // `pg_attribute` does not say which relation has it,
+                    // so the rows go away here.
+                    names.remove(&row.rowid);
+                    self.drop_columns(row.rowid);
+                }
+            } else if row.table == PgAttribute::NAME {
+                // A deleted row is a row of a dropped relation, or the
+                // first half of a change, see above.
+                if let Some(values) = &row.values {
+                    let integer = |position: usize| values.get(position).and_then(Value::as_int);
+                    let key = integer(ATTRELID_COLUMN)
+                        .zip(integer(ATTNUM_COLUMN).and_then(AttrNumber::from_stored))
+                        .ok_or_else(corrupt)?;
+                    self.columns.insert(key, values.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// These rows for a state whose class catalog has the names.
+    pub(crate) fn without_names(&self) -> Self {
+        Self {
+            names: None,
+            columns: self.columns.clone(),
+        }
+    }
+
+    /// The oid of the relation `name` of `namespace`, when the rows of
+    /// `pg_class` of a load or a replay have it.
+    pub(crate) fn oid_of(&self, namespace: NamespaceId, name: &str) -> Option<i64> {
+        self.names
+            .as_ref()?
+            .iter()
+            .find(|(_, (other, relname))| *other == namespace && relname == name)
+            .map(|(oid, _)| *oid)
+    }
+
+    /// The columns that the relation with the oid `oid` has now, in the
+    /// order of their numbers.
+    pub(crate) fn columns_of(&self, oid: i64) -> Result<Vec<Attribute>> {
+        let mut columns = Vec::new();
+        for row in self.rows_of(oid).map(|(_, row)| row) {
+            let corrupt = || {
+                LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgAttribute::NAME))
+            };
+            // The privileges name roles, which a load does not have yet. A
+            // table does not need them.
+            let loaded: Vec<Value> = LOADED_COLUMNS
+                .iter()
+                .map(|position| row.get(*position).cloned().ok_or_else(corrupt))
+                .chain([Ok(Value::Null)])
+                .collect::<Result<_>>()?;
+            let stored = stored_attribute(&loaded, &RoleCatalog::default())?;
+            if !stored.dropped {
+                columns.push(stored.attribute);
+            }
+        }
+        Ok(columns)
+    }
+
+    fn rows_of(&self, oid: i64) -> impl Iterator<Item = (&(i64, AttrNumber), &Vec<Value>)> {
+        self.columns
+            .range((oid, AttrNumber::FIRST)..)
+            .take_while(move |((other, _), _)| *other == oid)
+    }
+
+    fn drop_columns(&mut self, oid: i64) {
+        self.columns.retain(|(other, _), _| *other != oid);
+    }
+}
+
+/// The rows of new columns that the statement inserted. The instruction
+/// carries the oid of their relation.
+#[derive(Debug)]
+struct ColumnRowsAdded {
+    /// Each row with the number of its column. `attrelid` is 0 in it.
+    rows: Vec<(AttrNumber, Vec<Value>)>,
+}
+
+impl CatalogApply for ColumnRowsAdded {
+    fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()> {
+        let oid = values.first().and_then(Value::as_int).ok_or_else(|| {
+            LimboError::InternalError("new columns carry the oid of their relation".to_string())
+        })?;
+        change_schema_state(schema, |state| {
+            let relations = Arc::make_mut(&mut state.relations);
+            for (number, row) in &self.rows {
+                let mut row = row.clone();
+                row[ATTRELID_COLUMN] = Value::from_i64(oid);
+                relations.columns.insert((oid, *number), row);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The rows of the columns of the relation `oid` that the statement
+/// changed.
+#[derive(Debug)]
+struct ColumnRowsChanged {
+    oid: i64,
+    changes: Vec<AttributeChange>,
+}
+
+impl CatalogApply for ColumnRowsChanged {
+    fn apply(&self, schema: &mut Schema, _values: &[Value]) -> Result<()> {
+        change_schema_state(schema, |state| {
+            let relations = Arc::make_mut(&mut state.relations);
+            let rows = relations
+                .columns
+                .range_mut((self.oid, AttrNumber::FIRST)..)
+                .take_while(|((other, _), _)| *other == self.oid);
+            for ((_, number), row) in rows {
+                // As the statement does, the first change that names the
+                // column is the only one that changes its row.
+                let change = self.changes.iter().find(|(column, _)| match column {
+                    ColumnRef::Number(other) => other == number,
+                    ColumnRef::Name(name) => row[ATTNAME_COLUMN].to_text() == Some(name.as_str()),
+                });
+                if let Some((_, values)) = change {
+                    for (position, value) in values {
+                        row[*position] = value.clone();
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The rows of the columns of the relation `oid`, which the statement
+/// deleted.
+#[derive(Debug)]
+struct ColumnRowsDropped {
+    oid: i64,
+}
+
+impl CatalogApply for ColumnRowsDropped {
+    fn apply(&self, schema: &mut Schema, _values: &[Value]) -> Result<()> {
+        change_schema_state(schema, |state| {
+            Arc::make_mut(&mut state.relations).drop_columns(self.oid);
+            Ok(())
+        })
+    }
+}
+
 /// A row that [`schema_state_query`] read.
 struct StoredAttribute {
     relation_oid: i64,
@@ -462,7 +676,7 @@ pub(crate) struct Attribute {
     pub(crate) name: String,
     /// The type, the type modifier and the collation.
     pub(crate) ty: ast::ValueType,
-    dimensions: u32,
+    pub(crate) dimensions: u32,
     pub(crate) not_null: bool,
     has_default: bool,
     pub(crate) identity: Option<ast::IdentityKind>,
@@ -757,7 +971,10 @@ pub(crate) fn emit_new_attributes(
     }
     let writer = CatalogWriter::open_existing(program, schema, catalog::<PgAttribute>())?;
     let numbers = std::iter::successors(Some(first_number), |number| Some(number.next()));
+    let mut rows = Vec::new();
     for (number, attribute) in numbers.zip(attributes) {
+        let values = attribute.stored_values(schema, number);
+        rows.push((number, values.clone()));
         let row = writer.alloc_row(program);
         program.emit_insn(Insn::NewRowid {
             cursor: writer.table_cursor(),
@@ -769,17 +986,14 @@ pub(crate) fn emit_new_attributes(
             dst_reg: row.column(ATTRELID_COLUMN),
             extra_amount: 0,
         });
-        for (column, value) in attribute
-            .stored_values(schema, number)
-            .into_iter()
-            .enumerate()
-        {
+        for (column, value) in values.into_iter().enumerate() {
             if column != ATTRELID_COLUMN {
                 emit_stored_value(program, value, row.column(column));
             }
         }
         writer.insert(program, &row);
     }
+    emit_catalog_apply(program, ColumnRowsAdded { rows }, vec![relation_oid_reg]);
     Ok(())
 }
 
@@ -796,6 +1010,8 @@ pub(crate) fn emit_drop_attributes(
         emit_skip_row_unless_equal(program, row.column(ATTRELID_COLUMN), relation_reg, next);
         writer.delete(program, row);
     });
+    let oid = relation_oid;
+    emit_catalog_apply(program, ColumnRowsDropped { oid }, vec![]);
     Ok(())
 }
 
@@ -884,6 +1100,11 @@ pub(crate) fn emit_update_attributes(
     }
     let writer = CatalogWriter::open_existing(program, schema, catalog::<PgAttribute>())?;
     let relation_reg = emit_int_new_reg(program, relation_oid);
+    let oid = relation_oid;
+    let in_memory = ColumnRowsChanged {
+        oid,
+        changes: changes.clone(),
+    };
     let changes: Vec<_> = changes
         .into_iter()
         .map(|(column, values)| {
@@ -913,6 +1134,7 @@ pub(crate) fn emit_update_attributes(
             program.preassign_label_to_next_insn(other_column);
         }
     });
+    emit_catalog_apply(program, in_memory, vec![]);
     Ok(())
 }
 
