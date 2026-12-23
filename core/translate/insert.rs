@@ -1748,29 +1748,20 @@ fn emit_rowid_generation(
     } else if let Some(meta) = ctx.autoincrement_meta {
         if meta.trigger_inserts_into_table {
             reload_autoincrement_state(program, meta);
+            program.emit_insn(Insn::MemMax {
+                dest_reg: meta.r_max_rowid,
+                src_reg: meta.r_seq,
+            });
         }
-        let r_max = program.alloc_register();
-
-        let dummy_reg = program.alloc_register();
-
+        let largest_rowid_reg = program.alloc_register();
         program.emit_insn(Insn::NewRowid {
             cursor: ctx.cursor_id,
-            rowid_reg: dummy_reg,
-            prev_largest_reg: r_max,
-        });
-
-        program.emit_insn(Insn::Copy {
-            src_reg: meta.r_seq,
-            dst_reg: insertion.key_register(),
-            extra_amount: 0,
+            rowid_reg: insertion.key_register(),
+            prev_largest_reg: largest_rowid_reg,
         });
         program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: meta.r_max_rowid,
-        });
-        program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: r_max,
+            dest_reg: meta.r_max_rowid,
+            src_reg: largest_rowid_reg,
         });
 
         let no_overflow_label = program.allocate_label();
@@ -1779,8 +1770,9 @@ fn emit_rowid_generation(
             dest: max_i64_reg,
             value: i64::MAX,
         });
+        program.mark_last_insn_constant();
         program.emit_insn(Insn::Ne {
-            lhs: insertion.key_register(),
+            lhs: meta.r_max_rowid,
             rhs: max_i64_reg,
             target_pc: no_overflow_label,
             flags: Default::default(),
@@ -1798,12 +1790,12 @@ fn emit_rowid_generation(
         program.preassign_label_to_next_insn(no_overflow_label);
 
         program.emit_insn(Insn::AddImm {
-            register: insertion.key_register(),
+            register: meta.r_max_rowid,
             value: 1,
         });
         program.emit_insn(Insn::Copy {
-            src_reg: insertion.key_register(),
-            dst_reg: meta.r_max_rowid,
+            src_reg: meta.r_max_rowid,
+            dst_reg: insertion.key_register(),
             extra_amount: 0,
         });
     } else {
@@ -2763,6 +2755,8 @@ struct AutoincMeta {
     table_name_reg: usize,
     /// The normalized table name, when it differs from the name as written.
     normalized_table_name_reg: Option<usize>,
+    /// The largest rowid that sqlite_sequence had when the statement read it, or that the
+    /// statement inserted.
     r_max_rowid: usize,
     /// A trigger inserts into this table. Such an INSERT runs as its own
     /// program and moves sqlite_sequence on disk, so this statement has to
