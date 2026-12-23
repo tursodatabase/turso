@@ -1470,6 +1470,19 @@ pub(crate) fn parse_negated_numeric_literal(text: &str) -> Result<Value> {
     }
 }
 
+/// `n` as an English ordinal, such as `1st`, `2nd` or `11th`, as SQLite's
+/// `%r` format writes the number of a term in an error message.
+pub(crate) fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 /// The value of a decimal or hex numeric literal. Text that is neither is an error.
 pub(crate) fn parse_numeric_literal(text: &str) -> Result<Value> {
     if let Some(value) = parse_short_decimal_integer(text) {

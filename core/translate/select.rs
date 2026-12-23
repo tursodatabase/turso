@@ -1003,11 +1003,14 @@ fn bind_select_clauses(
             crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }
         if let Some(group_by) = &mut group_by {
-            for expr in group_by.exprs.iter_mut() {
+            for (index, expr) in group_by.exprs.iter_mut().enumerate() {
                 let is_copy = replace_column_number_with_copy_of_column_expr(
                     expr,
                     &plan.result_columns,
-                    "GROUP BY",
+                    ClauseTerm {
+                        clause: "GROUP BY",
+                        number: index + 1,
+                    },
                     &*resolver.catalog.dialect,
                 )?;
                 if is_copy {
@@ -1056,10 +1059,13 @@ fn bind_select_clauses(
             allows_windows: true,
             ..*scope
         };
-        for mut o in order_by {
+        for (index, mut o) in order_by.into_iter().enumerate() {
             bind_sort_term(
                 &mut o.expr,
-                "ORDER BY",
+                ClauseTerm {
+                    clause: "ORDER BY",
+                    number: index + 1,
+                },
                 &mut plan,
                 &order_by_scope,
                 resolver,
@@ -1070,10 +1076,13 @@ fn bind_select_clauses(
             order_by_errors.push(order_by_codegen_error.take());
         }
         if let Some(ast::SelectDistinctness::DistinctOn(distinct_on)) = &mut distinctness {
-            for expr in distinct_on.iter_mut() {
+            for (index, expr) in distinct_on.iter_mut().enumerate() {
                 bind_sort_term(
                     expr,
-                    "DISTINCT ON",
+                    ClauseTerm {
+                        clause: "DISTINCT ON",
+                        number: index + 1,
+                    },
                     &mut plan,
                     &order_by_scope,
                     resolver,
@@ -2114,6 +2123,16 @@ fn validate_expr_correct_column_counts(
     Ok(())
 }
 
+/// A term of ORDER BY, GROUP BY or DISTINCT ON, as the error for a column
+/// position out of range names it.
+#[derive(Clone, Copy)]
+struct ClauseTerm {
+    /// The clause, such as `ORDER BY`.
+    clause: &'static str,
+    /// The number of the term in the clause, 1 for the first.
+    number: usize,
+}
+
 /// Binds an ORDER BY or DISTINCT ON term, like SQLite's resolveOrderGroupBy.
 /// In SQLite a term that is only a name, ignoring COLLATE, is a result alias
 /// before it is a column, and a name in any other term is a column before it
@@ -2122,7 +2141,7 @@ fn validate_expr_correct_column_counts(
 /// so it is not bound again.
 fn bind_sort_term(
     expr: &mut ast::Expr,
-    clause: &str,
+    term: ClauseTerm,
     plan: &mut SelectPlan,
     scope: &BindScope,
     resolver: &Resolver,
@@ -2132,13 +2151,13 @@ fn bind_sort_term(
     if replace_column_number_with_copy_of_column_expr(
         expr,
         &plan.result_columns,
-        clause,
+        term,
         &*resolver.catalog.dialect,
     )? {
         complete_copy_of_result_column(expr, plan, resolver)?;
         return Ok(());
     }
-    check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
+    check_sort_name_is_one_output_column(expr, term.clause, plan, resolver)?;
     let is_name = sort_term_is_name(expr, resolver);
     let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
     let scope = BindScope {
@@ -2467,31 +2486,18 @@ pub(super) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
 fn replace_column_number_with_copy_of_column_expr(
     order_by_or_group_by_expr: &mut ast::Expr,
     columns: &[ResultSetColumn],
-    clause_name: &str,
+    term: ClauseTerm,
     dialect: &dyn crate::Dialect,
 ) -> Result<bool> {
-    let out_of_range = |position: i64| {
-        dialect.refusal_error(Refusal::PositionNotInSelectList {
-            clause: clause_name,
-            position,
-            columns: columns.len(),
-            compound: false,
-        })
-    };
     match order_by_or_group_by_expr {
         ast::Expr::Collate(inner, _) => {
-            return replace_column_number_with_copy_of_column_expr(
-                inner,
-                columns,
-                clause_name,
-                dialect,
-            );
+            return replace_column_number_with_copy_of_column_expr(inner, columns, term, dialect);
         }
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             return replace_column_number_with_copy_of_column_expr(
                 exprs[0].as_mut(),
                 columns,
-                clause_name,
+                term,
                 dialect,
             );
         }
@@ -2501,10 +2507,8 @@ fn replace_column_number_with_copy_of_column_expr(
     let Some(position) = column_position(order_by_or_group_by_expr) else {
         return Ok(false);
     };
-    if position <= 0 || position as usize > columns.len() {
-        return Err(out_of_range(position));
-    }
-    let ResultSetColumn { expr, .. } = &columns[position as usize - 1];
+    let index = position_index(position, columns.len(), term, dialect)?;
+    let ResultSetColumn { expr, .. } = &columns[index];
     *order_by_or_group_by_expr = expr.clone();
     Ok(true)
 }
@@ -2549,17 +2553,17 @@ fn resolve_compound_order_by_expr(
         // them away, and in the PostgreSQL frontend `ROW(2)` is a row.
         ast::Expr::Literal(_) | ast::Expr::Unary(..) => {
             if let Some(position) = column_position(expr) {
-                if position <= 0 || position as usize > num_result_columns {
-                    return Err(resolver.catalog.dialect.refusal_error(
-                        Refusal::PositionNotInSelectList {
-                            clause: "ORDER BY",
-                            position,
-                            columns: num_result_columns,
-                            compound: true,
-                        },
-                    ));
-                }
-                return Ok((position as usize - 1, None));
+                let term = ClauseTerm {
+                    clause: "ORDER BY",
+                    number: term_number,
+                };
+                let index = position_index(
+                    position,
+                    num_result_columns,
+                    term,
+                    &*resolver.catalog.dialect,
+                )?;
+                return Ok((index, None));
             }
         }
         _ => {}
@@ -2623,7 +2627,7 @@ fn resolve_compound_order_by_expr(
 
     crate::bail_parse_error!(
         "{} ORDER BY term does not match any column in the result set",
-        ordinal(term_number)
+        crate::util::ordinal(term_number)
     );
 }
 
@@ -2691,6 +2695,26 @@ fn column_position(term: &ast::Expr) -> Option<i64> {
         }
         _ => None,
     }
+}
+
+/// The index of the result column that the column position `position` of
+/// `term` names, when the SELECT has `columns` result columns. A position
+/// out of range is an error that names `term`.
+fn position_index(
+    position: i64,
+    columns: usize,
+    term: ClauseTerm,
+    dialect: &dyn crate::Dialect,
+) -> Result<usize> {
+    if position <= 0 || position as usize > columns {
+        return Err(dialect.refusal_error(Refusal::PositionNotInSelectList {
+            clause: term.clause,
+            position,
+            columns,
+            term: term.number,
+        }));
+    }
+    Ok(position as usize - 1)
 }
 
 /// The index of the first SELECT's result column that the ORDER BY term names.
@@ -2839,17 +2863,6 @@ pub(super) fn resolve_recursive_cte_queue_order(
     collect_selects(initial_query, &mut plans);
     collect_selects(recursive_query, &mut plans);
     resolve_compound_order_by(order_by, &plans, root, resolver)
-}
-
-fn ordinal(n: usize) -> String {
-    let suffix = match (n % 10, n % 100) {
-        (1, 11) | (2, 12) | (3, 13) => "th",
-        (1, _) => "st",
-        (2, _) => "nd",
-        (3, _) => "rd",
-        _ => "th",
-    };
-    format!("{n}{suffix}")
 }
 
 /// Counts cursors needed to emit a query plan.

@@ -538,6 +538,14 @@ expect error {
     1st GROUP BY term out of range - should be between 1 and 2
 }
 
+test group-by-out-of-range-names-the-term {
+    CREATE TABLE t_gb_oor2(n INT, log INT);
+    SELECT log, count(*) FROM t_gb_oor2 GROUP BY 1, 3 ORDER BY log;
+}
+expect error {
+    2nd GROUP BY term out of range - should be between 1 and 2
+}
+
 test group-by-negative {
     CREATE TABLE t_gb_neg(n INT, log INT);
     SELECT log, count(*) FROM t_gb_neg GROUP BY -1 ORDER BY log;

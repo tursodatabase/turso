@@ -339,6 +339,16 @@ expect error {
     1st ORDER BY term out of range - should be between 1 and 2
 }
 
+# The error names the number of the term that is out of range.
+test order-by-out-of-range-names-the-term {
+    CREATE TABLE t27(a, b);
+    INSERT INTO t27 VALUES(1,10),(2,9);
+    SELECT * FROM t27 ORDER BY 1, 2, 3;
+}
+expect error {
+    3rd ORDER BY term out of range - should be between 1 and 2
+}
+
 # Only integer literals that fit a 32-bit int are column positions
 # (SQLite's sqlite3ExprIsInteger); larger ones are constant expressions.
 test order-by-integer-beyond-i32-is-constant {

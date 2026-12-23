@@ -27,12 +27,12 @@ pub enum Refusal<'a> {
     ///   both.
     GroupedRecursiveTerm { aggregates: bool },
     /// An ORDER BY or GROUP BY position is out of range.
-    /// - `compound`: the ORDER BY of a set operation.
+    /// - `term`: the number of the term in its clause, 1 for the first.
     PositionNotInSelectList {
         clause: &'a str,
         position: i64,
         columns: usize,
-        compound: bool,
+        term: usize,
     },
     /// An aggregate in a clause that cannot compute it, such as `WHERE sum(a) > 1`.
     /// - `clause`: such as `WHERE` or `FILTER`, when the caller knows it.
@@ -124,16 +124,11 @@ impl Refusal<'_> {
             Self::PositionNotInSelectList {
                 clause,
                 columns,
-                compound: false,
-                ..
-            } => format!("1st {clause} term out of range - should be between 1 and {columns}"),
-            Self::PositionNotInSelectList {
-                position,
-                columns,
-                compound: true,
+                term,
                 ..
             } => format!(
-                "{position} ORDER BY term out of range - should be between 1 and {columns}"
+                "{} {clause} term out of range - should be between 1 and {columns}",
+                crate::util::ordinal(*term)
             ),
             Self::AggregateNotAllowed {
                 clause: Some("GROUP BY"),
