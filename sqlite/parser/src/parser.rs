@@ -3768,6 +3768,20 @@ impl<'a> Parser<'a> {
                 )))))
             }
             TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => {
+                // The parser reads UNION, EXCEPT and INTERSECT as a name when
+                // no SELECT follows. SQLite reserves them in a pragma value too.
+                let offset = self.offset();
+                let token = self.peek_no_eof()?;
+                if [b"union".as_slice(), b"except", b"intersect"]
+                    .iter()
+                    .any(|keyword| token.value.eq_ignore_ascii_case(keyword))
+                {
+                    return Err(unexpected_token_error(
+                        token,
+                        offset,
+                        &[TK_ID, TK_STRING, TK_INTEGER, TK_FLOAT],
+                    ));
+                }
                 Ok(Box::new(Expr::Name(self.parse_nm()?)))
             }
             // SQLite's pragma value grammar does not accept NULL

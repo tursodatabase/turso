@@ -138,3 +138,31 @@ test pragma-integer-value-word-is-zero {
 expect {
     0
 }
+
+# UNION, EXCEPT and INTERSECT are reserved words, so they are not a value.
+test pragma-integer-value-refuses-union {
+    PRAGMA user_version = union;
+}
+expect error {
+}
+
+test pragma-integer-value-refuses-except {
+    PRAGMA user_version(EXCEPT);
+}
+expect error {
+}
+
+test pragma-integer-value-refuses-intersect {
+    PRAGMA foreign_keys = intersect;
+}
+expect error {
+}
+
+test pragma-integer-value-quoted-union-is-a-word {
+    PRAGMA user_version = 5;
+    PRAGMA user_version = "union";
+    PRAGMA user_version;
+}
+expect {
+    0
+}
