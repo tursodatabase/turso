@@ -12365,13 +12365,18 @@ pub(super) fn op_idx_insert(
 
         match *state.active_op_state.idx_insert() {
             OpIdxInsertState::MaybeSeek => {
+                // APPEND: SeekEnd put the cursor after the last entry, and the key
+                // is larger than every key of the index.
+                //
                 // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
                 // Skip the redundant seek and go directly to insert.
                 // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
                 //
                 // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
                 // (since NULLs can't conflict), so we must fall back to seeking here.
-                if flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()? {
+                if flags.has(IdxInsertFlags::APPEND)
+                    || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
+                {
                     *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
                     continue;
                 }

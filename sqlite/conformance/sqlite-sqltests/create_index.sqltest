@@ -326,3 +326,29 @@ test create-index-expression-qualified-with-another-attached-database {
 expect error {
     no such column: main\.t2\.b
 }
+
+# The small cache makes the sorter write sorted chunks to disk. The entries of one key come from
+# all chunks, and the index must hold them in the order of their rowids.
+@cross-check-integrity
+test create-index-orders-duplicates-of-spilled-chunks-by-rowid {
+    PRAGMA cache_size = 5;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT);
+    INSERT INTO t
+    SELECT value, nullif(value % 4, 0), CASE value % 3 WHEN 0 THEN 'Abc' WHEN 1 THEN 'aBC' ELSE 'zz' END
+    FROM generate_series(1, 2000);
+    CREATE INDEX t_a ON t(a);
+    CREATE INDEX t_ba ON t(b COLLATE NOCASE DESC, a DESC);
+    CREATE INDEX t_partial ON t(a) WHERE a > 1;
+    CREATE UNIQUE INDEX t_unique ON t(a, b, id);
+
+    SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY t_a WHERE a IS NULL LIMIT 4);
+    SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY t_ba WHERE b = 'ABC' COLLATE NOCASE AND a = 3 LIMIT 4);
+    SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY t_partial WHERE a > 1 AND a = 2 LIMIT 4);
+    PRAGMA integrity_check;
+}
+expect {
+    4,8,12,16
+    3,7,15,19
+    2,6,10,14
+    ok
+}
