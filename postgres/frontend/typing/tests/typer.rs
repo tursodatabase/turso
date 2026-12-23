@@ -624,6 +624,70 @@ fn arrays_and_rows() {
         ),
     );
     t.expr(
+        "ROW(i4, t) < ROW(1, 'x')",
+        op(
+            "<",
+            row(vec![col("i4"), col("t")]),
+            row(vec![num("1"), s("x")]),
+        ),
+    );
+    t.expr(
+        "ROW(i4, i8) >= ROW(i8, 2)",
+        op(
+            ">=",
+            row(vec![col("i4"), col("i8")]),
+            row(vec![col("i8"), num("2")]),
+        ),
+    );
+    t.expr(
+        "ROW(i4, tc) <= ROW(1, t)",
+        op(
+            "<=",
+            row(vec![col("i4"), col("tc")]),
+            row(vec![num("1"), col("t")]),
+        ),
+    );
+    t.expr(
+        "ROW(t, tc) > ROW(tc, tp)",
+        op(
+            ">",
+            row(vec![col("t"), col("tc")]),
+            row(vec![col("tc"), col("tp")]),
+        ),
+    );
+    t.expr(
+        "ROW(ia, i4) < ROW(ia, 1)",
+        op(
+            "<",
+            row(vec![col("ia"), col("i4")]),
+            row(vec![col("ia"), num("1")]),
+        ),
+    );
+    t.expr(
+        "ROW(i4, t) < ROW(1, 2)",
+        op(
+            "<",
+            row(vec![col("i4"), col("t")]),
+            row(vec![num("1"), num("2")]),
+        ),
+    );
+    t.expr(
+        "ROW(ia, ia) @> ROW(ia, ia)",
+        op(
+            "@>",
+            row(vec![col("ia"), col("ia")]),
+            row(vec![col("ia"), col("ia")]),
+        ),
+    );
+    t.cond(
+        "ROW(i4, t) BETWEEN ROW(1, 'a') AND ROW(2, 'b')",
+        between(
+            row(vec![col("i4"), col("t")]),
+            row(vec![num("1"), s("a")]),
+            row(vec![num("2"), s("b")]),
+        ),
+    );
+    t.expr(
         "ROW(i4, t) IS DISTINCT FROM ROW(1, 'a')",
         distinct(row(vec![col("i4"), col("t")]), row(vec![num("1"), s("a")])),
     );
@@ -2062,14 +2126,6 @@ fn refusals() {
         );
         error.message.clone()
     };
-    assert_eq!(
-        refused(op(
-            "<",
-            row(vec![col("i4"), col("t")]),
-            row(vec![num("1"), s("x")])
-        )),
-        "row comparisons with <, <=, > and >= are not supported"
-    );
     assert_eq!(
         refused(call("md5", vec![col("t")])),
         "function md5(text) is not supported"

@@ -532,7 +532,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | Recursive queries | 🟡 Partial | WITH RECURSIVE works; GROUP BY, ORDER BY, LIMIT, OFFSET, a set operation, DISTINCT ON, or DISTINCT after UNION ALL in the recursive term is rejected, because the recursive term runs once for each row and not once for each iteration; SEARCH/CYCLE clauses are rejected; a recursive query whose top-level set operation is not UNION or UNION ALL raises 42P19, and ORDER BY, LIMIT, OFFSET and FOR UPDATE/SHARE on it raise 0A000, as in PostgreSQL |
 | regexp_count, regexp_instr, regexp_like | 🟡 Partial | The functions work; no conformance test covers them yet |
 | Return OLD and NEW values from modified rows | ❌ Not supported | |
-| Row-wise comparison | 🟡 Partial | `=`, `<>`, `IS DISTINCT FROM` and `IN` of row constructors work; `<`, `<=`, `>`, `>=` and BETWEEN of rows fail with 0A000 |
+| Row-wise comparison | 🟡 Partial | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS DISTINCT FROM`, `IN` and `BETWEEN` of row constructors work; a comparison or `IN` of a row with a subquery, and a row inside a row, fail with 0A000 |
 | SELECT ... FOR UPDATE/SHARE | ❌ Not supported | Rejected |
 | SELECT FOR NO KEY UPDATE/SELECT FOR KEY SHARE lock modes | ❌ Not supported | Rejected |
 | interval data type | 🟡 Partial | Stored as PostgreSQL stores it; input of every `interval_in` form, the postgres output style only, the comparisons and the arithmetic operators of `pg_operator`, `age`, `justify_*` and `make_interval`, type modifiers and arrays; see the date and time paragraph above. |

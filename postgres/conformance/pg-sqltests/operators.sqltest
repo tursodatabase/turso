@@ -680,15 +680,12 @@ expect error {
 }
 
 @setup operands
-@compat-gap "operator:row-compare"
 test row-values-compare-each-pair {
     SELECT (i, s) = ('1', '1'), (i, i8) < ('2', '1') FROM operands;
 }
 expect {
     t|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup operands
 test row-values-refuse-a-pair-that-is-text-and-integer {

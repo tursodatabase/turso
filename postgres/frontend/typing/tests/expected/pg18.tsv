@@ -301,6 +301,14 @@ arrays_and_rows	expr	ROW(i4) = ROW(i8)		(op 15 852 16 0 0 (var 2) (var 3)) :: 16
 arrays_and_rows	expr	ROW(i4) < ROW(i8)		(op 37 854 16 0 0 (var 2) (var 3)) :: 16 -1 0
 arrays_and_rows	expr	ROW(i4, t) = ROW(1)		ERROR 42601: unequal number of entries in row expressions
 arrays_and_rows	expr	ROW(i4, t) = ROW(t, i4)		ERROR 42883: operator does not exist: integer = text | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+arrays_and_rows	expr	ROW(i4, t) < ROW(1, 'x')		(rowcompare Less (ops 97 664) (colls 0 100) (left (var 2) (var 8)) (right (const 23 -1 0 "1") (const 25 -1 100 "x"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, i8) >= ROW(i8, 2)		(rowcompare GreaterEqual (ops 82 430) (colls 0 0) (left (var 2) (var 3)) (right (var 3) (const 23 -1 0 "2"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, tc) <= ROW(1, t)		(rowcompare LessEqual (ops 523 665) (colls 0 950) (left (var 2) (var 18)) (right (const 23 -1 0 "1") (var 8))) :: 16 -1 0
+arrays_and_rows	expr	ROW(t, tc) > ROW(tc, tp)		(rowcompare Greater (ops 666 666) (colls 950 0) (left (var 8) (var 18)) (right (var 18) (var 19))) :: 16 -1 0
+arrays_and_rows	expr	ROW(ia, i4) < ROW(ia, 1)		(rowcompare Less (ops 1072 97) (colls 0 0) (left (var 16) (var 2)) (right (var 16) (const 23 -1 0 "1"))) :: 16 -1 0
+arrays_and_rows	expr	ROW(i4, t) < ROW(1, 2)		ERROR 42883: operator does not exist: text < integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+arrays_and_rows	expr	ROW(ia, ia) @> ROW(ia, ia)		ERROR 0A000: could not determine interpretation of row comparison operator @> | HINT: Row comparison operators must be associated with btree operator families.
+arrays_and_rows	cond	ROW(i4, t) BETWEEN ROW(1, 'a') AND ROW(2, 'b')		(and (rowcompare GreaterEqual (ops 525 667) (colls 0 100) (left (var 2) (var 8)) (right (const 23 -1 0 "1") (const 25 -1 100 "a"))) (rowcompare LessEqual (ops 523 665) (colls 0 100) (left (var 2) (var 8)) (right (const 23 -1 0 "2") (const 25 -1 100 "b"))))
 arrays_and_rows	expr	ROW(i4, t) IS DISTINCT FROM ROW(1, 'a')		(or (distinct 96 65 0 (var 2) (const 23 -1 0 "1")) (distinct 98 67 100 (var 8) (const 25 -1 100 "a"))) :: 16 -1 0
 arrays_and_rows	expr	ROW(i4, t) IS NOT DISTINCT FROM ROW(i8, 'a')		(not (or (distinct 15 852 0 (var 2) (var 3)) (distinct 98 67 100 (var 8) (const 25 -1 100 "a")))) :: 16 -1 0
 type_casts	expr	i4::int8		(func 481 20 0 0 1 (var 2)) :: 20 -1 0

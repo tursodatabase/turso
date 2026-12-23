@@ -5,7 +5,7 @@
 //! The binder calls the typer on a node after its children are typed. So each function here
 //! is the part of a PostgreSQL `transform*` function that runs after the children.
 
-use turso_ast::typed::{BooleanTest, SqlValueFunction};
+use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
@@ -18,13 +18,13 @@ use crate::functions::anytimestamp_typmod_check;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     format_type_be, get_array_type, get_base_type_and_typmod, get_element_type, lookup_type_cache,
-    type_is_array, type_is_rowtype, BOOLOID, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
+    type_is_array, type_is_rowtype, BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
     BT_GREATER_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER,
     BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
     TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
 };
 use crate::functions::INVALID_OID;
-use crate::typing::catalog::Oid;
+use crate::typing::catalog::{AmopRow, Oid};
 use crate::typing::coerce::CoercionContext;
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
@@ -33,7 +33,7 @@ use crate::typing::nodes::{
 };
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
-use turso_core::{LimboError, Result};
+use turso_core::Result;
 
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +45,35 @@ enum CompareType {
     Gt = 5,
     Ne = 6,
 }
+
+/// What an operator means in one btree family (`OpIndexInterpretation`).
+/// Example: `<` on int4 is `Lt` in the family `integer_ops`.
+#[derive(Debug, Clone, Copy)]
+struct OpIndexInterpretation {
+    cmptype: CompareType,
+    opfamily_id: Oid,
+    oplefttype: Oid,
+    oprighttype: Oid,
+}
+
+impl OpIndexInterpretation {
+    fn new(cmptype: CompareType, amop: &AmopRow) -> Self {
+        Self {
+            cmptype,
+            opfamily_id: amop.amopfamily,
+            oplefttype: amop.amoplefttype,
+            oprighttype: amop.amoprighttype,
+        }
+    }
+}
+
+/// The result of [ParseState::row_comparison_columns]: the comparison of each pair of fields,
+/// and for two or more pairs the btree meaning that all operators share and the btree families
+/// of each operator.
+type RowComparisonColumns = (
+    Vec<Expr>,
+    Option<(CompareType, Vec<Vec<OpIndexInterpretation>>)>,
+);
 
 impl ParseState<'_> {
     /// Port of `transformExprRecurse` for one node whose children are typed.
@@ -487,32 +516,75 @@ impl ParseState<'_> {
         largs: Vec<Expr>,
         rargs: Vec<Expr>,
     ) -> Result<Expr> {
-        let (mut opexprs, cmptype) = self.row_comparison_columns(opname, largs, rargs)?;
-        if opexprs.len() == 1 {
+        let (mut opexprs, interpretation) = self.row_comparison_columns(opname, largs, rargs)?;
+        let Some((cmptype, opinfo_lists)) = interpretation else {
             return Ok(opexprs.remove(0));
-        }
-        let cmptype = cmptype.expect("several columns have a common comparison type");
-        // `=` needs every pair equal. `<>` needs one pair not equal.
-        let or = match cmptype {
-            CompareType::Eq => false,
-            CompareType::Ne => true,
-            CompareType::Lt | CompareType::Le | CompareType::Ge | CompareType::Gt => {
-                return Err(row_compare_unsupported());
-            }
         };
-        let mut opexprs = opexprs.into_iter();
-        let first = opexprs.next().expect("more than one comparison");
-        Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)))
+        // `=` needs every pair equal. `<>` needs one pair not equal.
+        let (or, strategy) = match cmptype {
+            CompareType::Eq => (false, None),
+            CompareType::Ne => (true, None),
+            CompareType::Lt => (false, Some(Strategy::Less)),
+            CompareType::Le => (false, Some(Strategy::LessEqual)),
+            CompareType::Ge => (false, Some(Strategy::GreaterEqual)),
+            CompareType::Gt => (false, Some(Strategy::Greater)),
+        };
+        let Some(strategy) = strategy else {
+            let mut opexprs = opexprs.into_iter();
+            let first = opexprs.next().expect("more than one comparison");
+            return Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)));
+        };
+        // For each pair, uses the first btree family that lists the operator with the shared
+        // meaning, and that family's comparison function, as PostgreSQL does (ExecInitExprRec).
+        let nopers = opexprs.len();
+        let mut operators = Vec::with_capacity(nopers);
+        let mut compares = Vec::with_capacity(nopers);
+        let mut left = Vec::with_capacity(nopers);
+        let mut right = Vec::with_capacity(nopers);
+        for (opexpr, opinfos) in opexprs.into_iter().zip(opinfo_lists) {
+            let opinfo = opinfos
+                .into_iter()
+                .find(|opinfo| opinfo.cmptype == cmptype)
+                .expect("each operator has the common meaning");
+            let proc = self.get_opfamily_proc(
+                opinfo.opfamily_id,
+                opinfo.oplefttype,
+                opinfo.oprighttype,
+                BTORDER_PROC,
+            );
+            if !oid_is_valid(proc) {
+                return Err(Report::internal(format!(
+                    "missing support function {BTORDER_PROC}({},{}) in opfamily {}",
+                    opinfo.oplefttype, opinfo.oprighttype, opinfo.opfamily_id
+                ))
+                .into());
+            }
+            let (operator, _, larg, rarg, _, _) = op_parts(opexpr);
+            operators.push(operator);
+            compares.push(FunctionId(proc));
+            left.push(larg);
+            right.push(rarg);
+        }
+        Ok(typed(Typed::RowCompare {
+            strategy,
+            operators,
+            compares,
+            // Placeholders. Collation assignment sets the collation of each pair.
+            input_collations: vec![CollationId::NONE; nopers],
+            left,
+            right,
+        }))
     }
 
-    /// The first part of `make_row_comparison_op`: the comparison of each pair of fields,
-    /// and for several pairs what the operators mean in their btree operator families.
+    /// Types the comparison of each pair of fields (the first part of `make_row_comparison_op`).
+    /// For two or more pairs, also returns the btree meaning that all operators share, such as
+    /// `<`, and the btree families of each operator.
     fn row_comparison_columns(
         &mut self,
         opname: &OperatorName,
         largs: Vec<Expr>,
         rargs: Vec<Expr>,
-    ) -> Result<(Vec<Expr>, Option<CompareType>)> {
+    ) -> Result<RowComparisonColumns> {
         let nopers = largs.len();
         if nopers != rargs.len() {
             return Err(Report::new(
@@ -554,11 +626,14 @@ impl ParseState<'_> {
         }
         // All operators must mean the same: all `=`, all `<>`, or all the same inequality.
         let mut cmptypes: Option<Vec<CompareType>> = None;
+        let mut opinfo_lists = Vec::with_capacity(nopers);
         for cmp in &opexprs {
             let Some(Typed::Op { operator, .. }) = as_typed(cmp) else {
                 unreachable!("make_op makes an operator node");
             };
-            let this_cmptypes = self.get_op_index_interpretation(operator.0)?;
+            let opinfos = self.get_op_index_interpretation(operator.0)?;
+            let this_cmptypes: Vec<CompareType> =
+                opinfos.iter().map(|opinfo| opinfo.cmptype).collect();
             cmptypes = Some(match cmptypes {
                 None => this_cmptypes,
                 Some(cmptypes) => cmptypes
@@ -566,6 +641,7 @@ impl ParseState<'_> {
                     .filter(|cmptype| this_cmptypes.contains(cmptype))
                     .collect(),
             });
+            opinfo_lists.push(opinfos);
         }
         let Some(cmptype) = cmptypes.unwrap_or_default().into_iter().min() else {
             return Err(Report::unsupported(format!(
@@ -575,24 +651,25 @@ impl ParseState<'_> {
             .hint("Row comparison operators must be associated with btree operator families.")
             .into());
         };
-        Ok((opexprs, Some(cmptype)))
+        Ok((opexprs, Some((cmptype, opinfo_lists))))
     }
 
     /// Port of `get_op_index_interpretation`.
-    fn get_op_index_interpretation(&self, opno: Oid) -> Result<Vec<CompareType>> {
+    fn get_op_index_interpretation(&self, opno: Oid) -> Result<Vec<OpIndexInterpretation>> {
         let mut result = Vec::new();
         for amop in self.catalog.amops_of_operator(opno) {
             if amop.amopmethod != BTREE_AM_OID {
                 continue;
             }
-            result.push(match amop.amopstrategy {
+            let cmptype = match amop.amopstrategy {
                 BT_LESS_STRATEGY_NUMBER => CompareType::Lt,
                 BT_LESS_EQUAL_STRATEGY_NUMBER => CompareType::Le,
                 BT_EQUAL_STRATEGY_NUMBER => CompareType::Eq,
                 BT_GREATER_EQUAL_STRATEGY_NUMBER => CompareType::Ge,
                 BT_GREATER_STRATEGY_NUMBER => CompareType::Gt,
                 _ => continue,
-            });
+            };
+            result.push(OpIndexInterpretation::new(cmptype, &amop));
         }
         if result.is_empty() {
             let op_negator = self.operator_row(opno)?.oprnegate;
@@ -601,7 +678,7 @@ impl ParseState<'_> {
                     if amop.amopmethod == BTREE_AM_OID
                         && amop.amopstrategy == BT_EQUAL_STRATEGY_NUMBER
                     {
-                        result.push(CompareType::Ne);
+                        result.push(OpIndexInterpretation::new(CompareType::Ne, &amop));
                     }
                 }
             }
@@ -990,7 +1067,7 @@ impl ParseState<'_> {
                                 format_type_be(self, coerce_type)?
                             ),
                         )
-                        .into())
+                        .into());
                     }
                 }
             } else {
@@ -1285,12 +1362,6 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
     found
 }
 
-fn row_compare_unsupported() -> LimboError {
-    // FIXME(pg-row-compare): `(a, b) < (1, 2)` compares field by field (make_row_comparison_op).
-    // Core has no node for this comparison. A typed RowCompareExpr node replaces this refusal.
-    Report::unsupported("row comparisons with <, <=, > and >= are not supported").into()
-}
-
 /// Returns the value of a non-NULL boolean constant.
 fn constant_bool(expr: &Expr) -> Option<bool> {
     match as_typed(expr)? {
@@ -1324,6 +1395,7 @@ fn can_drop_arm(expr: &Expr) -> bool {
                     | Typed::Coalesce { .. }
                     | Typed::MinMax { .. }
                     | Typed::BooleanTest { .. }
+                    | Typed::RowCompare { .. }
             );
             let mut children_can_drop = true;
             node.for_each_child(&mut |child| children_can_drop &= can_drop_arm(child));
