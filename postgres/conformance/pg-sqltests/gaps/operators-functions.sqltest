@@ -1173,7 +1173,6 @@ expect @tursopg {
     b
 }
 
-@compat-gap "function:percentile_disc"
 test percentile-disc-of-numeric {
     CREATE TABLE demo (n numeric);
     INSERT INTO demo VALUES (1.5), (2.5), (3.5);
@@ -1182,10 +1181,7 @@ test percentile-disc-of-numeric {
 expect {
     2.5
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:percentile_disc"
 test percentile-disc-of-inet {
     CREATE TABLE demo (ip inet);
     INSERT INTO demo VALUES ('10.0.0.1'), ('10.0.0.2'), ('10.0.0.3');
@@ -1194,32 +1190,18 @@ test percentile-disc-of-inet {
 expect {
     10.0.0.2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function percentile_disc\(double precision, anyelement\) is not supported
-}
 
-@compat-gap "function:mode"
 test mode-of-an-untyped-literal {
     SELECT mode() WITHIN GROUP (ORDER BY 'a');
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {
-    function mode\(anyelement\) is not supported
-}
 
-@compat-gap "function:mode"
 test mode-of-a-null-literal {
     SELECT mode() WITHIN GROUP (ORDER BY NULL) IS NULL;
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {
-    function mode\(anyelement\) is not supported
-}
 
 # The SQL/JSON constructors are syntax of their own, and not calls of
 # functions of pg_proc.

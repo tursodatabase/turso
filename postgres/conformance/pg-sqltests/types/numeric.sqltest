@@ -139,7 +139,6 @@ expect {
     0.53033008588991064330
 }
 
-@compat-gap "function:percentile_cont"
 test percentile-cont-of-a-numeric {
     CREATE TABLE t (n numeric(10, 2));
     INSERT INTO t VALUES (1.50), (2.25);
@@ -147,10 +146,6 @@ test percentile-cont-of-a-numeric {
 }
 expect {
     1.875
-}
-@sqlstate 0A000
-expect @tursopg error {
-    not supported
 }
 
 test numeric-casts-to-money {

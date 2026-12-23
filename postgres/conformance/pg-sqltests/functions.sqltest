@@ -1161,7 +1161,6 @@ expect {
     ((owner || 'x'::text) <> 'ax'::text)
 }
 
-@compat-gap "function:percentile_cont"
 test percentile-cont-within-group {
     CREATE TABLE demo (value int);
     INSERT INTO demo (value) VALUES (1), (2);
@@ -1170,12 +1169,7 @@ test percentile-cont-within-group {
 expect {
     1.5
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function percentile_cont\(double precision, double precision\) is not supported
-}
 
-@compat-gap "function:mode"
 test mode-within-group {
     CREATE TABLE demo (value int);
     INSERT INTO demo VALUES (2), (2), (1), (1);
@@ -1184,12 +1178,7 @@ test mode-within-group {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function mode\(anyelement\) is not supported
-}
 
-@compat-gap "function:percentile_cont"
 test within-group-skips-nulls-with-any-null-order {
     CREATE TABLE demo (value int);
     INSERT INTO demo VALUES (1), (NULL), (2), (2);
@@ -1201,10 +1190,6 @@ expect {
     1.5
     1
     2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function percentile_cont\(double precision, double precision\) is not supported
 }
 
 # PostgreSQL has no oid column on user tables; tursopg reads oid as the rowid.
@@ -4141,7 +4126,6 @@ expect {
     t
 }
 
-@compat-gap "function:percentile_disc"
 test ordered-set-aggregates-keep-the-type-of-an-array {
     CREATE TABLE demo (a int[], t text[]);
     INSERT INTO demo VALUES ('{1,2}', '{a,b}'), ('{3}', '{c}'), ('{1,2}', '{a,b}');
@@ -4150,12 +4134,7 @@ test ordered-set-aggregates-keep-the-type-of-an-array {
 expect {
     {1,2}|{1,2}|{c}|{a,b}
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function percentile_disc\(double precision, anyelement\) is not supported
-}
 
-@compat-gap "function:mode"
 test ordered-set-aggregates-keep-the-type-of-a-boolean {
     CREATE TABLE demo (b boolean);
     INSERT INTO demo VALUES (true), (true), (false);
@@ -4163,10 +4142,6 @@ test ordered-set-aggregates-keep-the-type-of-a-boolean {
 }
 expect {
     t|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function mode\(anyelement\) is not supported
 }
 
 test pg-is-in-recovery-is-false-on-a-primary {
