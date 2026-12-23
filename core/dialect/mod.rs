@@ -53,16 +53,17 @@ pub use facts::{
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
-    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
-    TableFuncRows,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, FrameBoundPosition, IoCoercion, NodeOp,
+    ScalarRequest, TableFuncRows,
 };
-pub use refusal::{DropOfColumnReason, Refusal};
+pub use refusal::{DropOfColumnReason, Refusal, WindowPart};
 pub use stored_sql::StoredSql;
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
-    DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
-    FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
-    ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
+    DialectTyper, DialectWindowFunc, DomainCheck, DomainConstraints, ExprClauseKind,
+    FunctionProperties, FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch,
+    OperatorFamily, ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy,
+    UnifyKind,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
@@ -669,6 +670,31 @@ pub enum LimitOffsetEvaluation {
     /// checks each value, and NULL means no limit. Example: `LIMIT -1` is an error.
     ByDialect,
 }
+
+/// When and how frame offsets are computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOffsetEvaluation {
+    /// SQLite: again for each partition. The offset must be a constant number, 0 or more. RANGE
+    /// adds it or subtracts it.
+    EachPartition,
+    /// PostgreSQL: once, before the first row. The dialect checks the offset
+    /// ([NodeOp::FrameOffset]) and says which rows are inside a RANGE ([NodeOp::RangeBound]).
+    ByDialect,
+}
+
+/// When the arguments of a window function such as `last_value(x)` are computed. An aggregate with
+/// OVER computes its arguments for each row of the frame in all dialects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowArgumentEvaluation {
+    /// SQLite: for each row, also for a row that the function does not read. Example:
+    /// `last_value(abs(x)) OVER ()` fails when any row has the smallest integer.
+    EachRow,
+    /// PostgreSQL: only for the row that the function reads. Example: `last_value(1 / x) OVER ()`
+    /// fails only when the last row has 0. The dialect checks the counts of ntile and nth_value
+    /// ([NodeOp::Ntile], [NodeOp::NthValueCount]), and a NULL offset of lag or lead gives NULL.
+    WhenRead,
+}
+
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to
 /// the old one.
