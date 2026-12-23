@@ -3720,7 +3720,6 @@ impl TriggerColumnRename<'_> {
 
     fn trigger_cmd(&self, cmd: &mut ast::TriggerCmd) -> Result<()> {
         let mode = self.mode;
-        let target_table_name = self.target_table_name;
         let old_col_norm = self.old_col_norm;
         match cmd {
             ast::TriggerCmd::Update {
@@ -3730,11 +3729,10 @@ impl TriggerColumnRename<'_> {
                 where_clause,
                 ..
             } => {
-                let is_renaming_update_table = crate::schema::ident::same(
-                    self.resolver.schema().ident_rules(),
-                    tbl_name.as_str(),
-                    target_table_name,
-                );
+                // The table of a statement of the trigger has no database
+                // qualifier, so a TEMP trigger finds it in temp before main.
+                let is_renaming_update_table =
+                    self.names_renamed_table(self.database_id, tbl_name.as_str(), None);
                 let from_target_qualifiers =
                     TargetQualifiers::default().with_from_tables(from_clause_tables(from), self)?;
 
@@ -3785,11 +3783,7 @@ impl TriggerColumnRename<'_> {
                 upsert,
                 ..
             } => {
-                if crate::schema::ident::same(
-                    self.resolver.schema().ident_rules(),
-                    tbl_name.as_str(),
-                    target_table_name,
-                ) {
+                if self.names_renamed_table(self.database_id, tbl_name.as_str(), None) {
                     for col_name in col_names.iter_mut() {
                         if crate::schema::ident::same(
                             self.resolver.schema().ident_rules(),
@@ -3835,11 +3829,8 @@ impl TriggerColumnRename<'_> {
     fn upsert(&self, upsert: &mut ast::Upsert, insert_table_name: &str) -> Result<()> {
         let mode = self.mode;
         let old_col_norm = self.old_col_norm;
-        let insert_targets_renamed_table = crate::schema::ident::same(
-            self.resolver.schema().ident_rules(),
-            insert_table_name,
-            self.target_table_name,
-        );
+        let insert_targets_renamed_table =
+            self.names_renamed_table(self.database_id, insert_table_name, None);
 
         if let Some(index) = &mut upsert.index {
             for target in &mut index.targets {
@@ -4405,7 +4396,7 @@ impl TriggerColumnRename<'_> {
         let context_table_info: Option<(Arc<BTreeTable>, String, bool)> =
             if let Some(ctx_name) = context_table_name {
                 let ctx_name_norm = normalize_ident(self.resolver.schema().ident_rules(), ctx_name);
-                let is_renaming = ctx_name_norm == *self.target_table_name;
+                let is_renaming = self.names_renamed_table(self.database_id, ctx_name, None);
                 let table = resolve_trigger_command_table_for_alter(
                     self.resolver,
                     self.database_id,
