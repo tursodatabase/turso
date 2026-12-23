@@ -99,11 +99,7 @@ setup profiles_renamed_to_members {
 }
 
 # E-121: name of a foreign key after its table is renamed
-# PostgreSQL keeps the name "profiles_user_id_fkey". tursopg names the
-# foreign key after the new name of the table. The two errors have the same
-# SQLSTATE, and the gap lints refuse `@compat-gap` for two such blocks. Thus
-# this test has no `@compat-gap`, and its `expect @tursopg` block gives only
-# the message of tursopg. When tursopg keeps the name, delete that block.
+# The foreign key keeps the name "profiles_user_id_fkey", as in PostgreSQL.
 @setup users_and_profiles
 @setup profiles_renamed_to_members
 test foreign-key-keeps-its-name-when-the-child-table-is-renamed {
@@ -113,20 +109,13 @@ test foreign-key-keeps-its-name-when-the-child-table-is-renamed {
 expect error {
     insert or update on table "members" violates foreign key constraint "profiles_user_id_fkey"
 }
-@sqlstate 23503
-expect @tursopg error {
-    insert or update on table "members" violates foreign key constraint "members_user_id_fkey"
-}
 
 setup user_id_renamed_to_owner_id {
     ALTER TABLE profiles RENAME COLUMN user_id TO owner_id;
 }
 
 # E-121: name of a foreign key after a column of its table is renamed
-# PostgreSQL keeps the name "profiles_user_id_fkey". tursopg names the
-# foreign key after the new name of the column. As for the renamed table
-# above, the test has no `@compat-gap`. When tursopg keeps the name, delete
-# the `expect @tursopg` block.
+# The foreign key keeps the name "profiles_user_id_fkey", as in PostgreSQL.
 @setup users_and_profiles
 @setup user_id_renamed_to_owner_id
 test foreign-key-keeps-its-name-when-its-child-column-is-renamed {
@@ -135,8 +124,4 @@ test foreign-key-keeps-its-name-when-its-child-column-is-renamed {
 @sqlstate 23503
 expect error {
     insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
-}
-@sqlstate 23503
-expect @tursopg error {
-    insert or update on table "profiles" violates foreign key constraint "profiles_owner_id_fkey"
 }

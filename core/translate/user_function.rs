@@ -6,32 +6,40 @@ use std::sync::Arc;
 
 use crate::ast;
 use crate::{
-    dialect::{CatalogCmd, CmdContext, CreateFunction, DropFunction},
-    translate::{catalog::check_sql_function_body, emitter::Resolver, schema::emit_schema_cookie},
+    dialect::{CatalogCmd, CmdContext, CreateFunction, DialectCatalog, DropFunction},
+    translate::{
+        emitter::Resolver, expr::check_typed_sql_function_body, schema::emit_schema_cookie,
+    },
     vdbe::builder::ProgramBuilder,
     Connection, Result, MAIN_DB_ID,
 };
 
-/// `CREATE [OR REPLACE] FUNCTION`. Fails when the engine cannot compile
-/// `body` in place of a call, so the catalog stores no function that every
-/// call of would fail.
+/// `CREATE [OR REPLACE] FUNCTION`. With `types`, the body is first bound and typed
+/// with the declared types, as PostgreSQL does with check_function_bodies on.
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_function(
+pub(super) fn translate_create_function(
     or_replace: bool,
     name: &ast::QualifiedName,
     argument_count: usize,
     body: &ast::Expr,
+    types: Option<&ast::FunctionTypes>,
     sql: &str,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    check_sql_function_body(
-        name.name.as_str(),
-        body,
-        &*resolver.catalog.dialect,
-        resolver.catalog.symbol_table,
-    )?;
+    if let Some(types) = types {
+        crate::turso_assert_eq!(
+            types.parameters.len(),
+            argument_count,
+            "the statement declares the type of each parameter"
+        );
+        // Each call types the text of the body again, so `SELECT 'today'::date` in it is the day
+        // of the call.
+        resolver.typing.with_clock(Some(connection), || {
+            check_typed_sql_function_body(body, types, resolver)
+        })?;
+    }
     let cmd = CatalogCmd::CreateFunction(CreateFunction {
         or_replace,
         name,
@@ -42,7 +50,7 @@ pub fn translate_create_function(
 }
 
 /// `DROP FUNCTION`.
-pub fn translate_drop_function(
+pub(super) fn translate_drop_function(
     if_exists: bool,
     functions: &[ast::FunctionSignature],
     resolver: &Resolver,
@@ -53,6 +61,17 @@ pub fn translate_drop_function(
         if_exists,
         functions,
     });
+    translate_function_cmd(&cmd, resolver, program, connection)
+}
+
+/// A statement that only the dialect's catalog knows ([ast::Stmt::DialectCatalog]).
+pub(super) fn translate_dialect_catalog(
+    sql: &str,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let cmd = CatalogCmd::DialectCatalog(DialectCatalog { sql });
     translate_function_cmd(&cmd, resolver, program, connection)
 }
 

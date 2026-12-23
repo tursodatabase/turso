@@ -19,7 +19,7 @@ struct ChildToCheck {
     items: Vec<FkCheckItem>,
 }
 
-pub fn translate_foreign_key_check(
+pub(super) fn translate_foreign_key_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -71,7 +71,7 @@ fn children_of_table(
             None
         }
         None => {
-            return Err(LimboError::ParseError(format!(
+            return Err(LimboError::UndefinedTable(format!(
                 "no such table: {table_name}"
             )))
         }
@@ -128,7 +128,7 @@ enum OpenParent<'a> {
 /// row breaks a foreign key when its key has no NULL and no parent row has that
 /// key. `on_violation` gets the foreign key, the registers of the columns of
 /// the row and the register of its rowid.
-pub(crate) fn emit_check_of_child(
+pub(super) fn emit_check_of_child(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -212,7 +212,6 @@ pub(crate) fn emit_check_of_child(
                     table,
                     &fk_columns[0],
                     columns.to_column_reg(item.child_pos[0]),
-                    violation,
                 )?;
                 let key_reg = program.alloc_register();
                 program.emit_insn(Insn::Copy {
@@ -252,9 +251,7 @@ pub(crate) fn emit_check_of_child(
                     });
                 }
 
-                emit_child_key_in_parent_form(
-                    program, resolver, table, fk_columns, key_start, violation,
-                )?;
+                emit_child_key_in_parent_form(program, resolver, table, fk_columns, key_start)?;
 
                 if let Some(count) = std::num::NonZeroUsize::new(key_len) {
                     program.emit_insn(Insn::Affinity {

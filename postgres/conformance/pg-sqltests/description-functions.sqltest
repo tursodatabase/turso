@@ -1,0 +1,251 @@
+# obj_description, col_description and shobj_description are functions of
+# pg_catalog that are written in SQL. The body of each one is one SELECT that
+# reads pg_description or pg_shdescription. PostgreSQL does not put such a body
+# in place of the call: it runs the body for each call, and gives the first
+# column of the first row, or NULL when the body gives no row. The functions
+# are strict, so a NULL argument gives NULL and the body does not run.
+# psql (\d+, \dT, \do, \dn+) and Supabase postgres-meta call them.
+# The expected rows are PostgreSQL 18.7's.
+
+@database :memory:
+
+test obj-description-gives-the-comment-of-a-table {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT obj_description('dsc_t'::regclass, 'pg_class'), obj_description('dsc_t'::regclass);
+}
+expect {
+    the table|the table
+}
+
+test description-of-an-object-without-a-comment-is-null {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT obj_description('dsc_u'::regclass, 'pg_class') IS NULL,
+           obj_description('dsc_u'::regclass) IS NULL,
+           col_description('dsc_t'::regclass, 1) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test description-of-a-null-argument-is-null {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    COMMENT ON COLUMN dsc_t.name IS 'the name';
+    SELECT obj_description(NULL, 'pg_class') IS NULL,
+           obj_description('dsc_t'::regclass, NULL) IS NULL,
+           obj_description(NULL) IS NULL,
+           col_description(NULL, 2) IS NULL,
+           col_description('dsc_t'::regclass, NULL) IS NULL,
+           shobj_description(NULL, 'pg_database') IS NULL,
+           shobj_description(1, NULL) IS NULL;
+}
+expect {
+    t|t|t|t|t|t|t
+}
+
+test obj-description-with-the-name-of-another-catalog-is-null {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT obj_description('dsc_t'::regclass, 'pg_namespace') IS NULL,
+           obj_description('dsc_t'::regclass, 'no_such_catalog') IS NULL,
+           obj_description('dsc_t'::regclass, 'PG_CLASS') IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test col-description-gives-the-comment-of-each-column {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON COLUMN dsc_t.name IS 'the name';
+    SELECT a.attname, col_description(a.attrelid, a.attnum)
+    FROM pg_attribute a
+    WHERE a.attrelid = 'dsc_t'::regclass AND a.attnum > 0 ORDER BY a.attnum;
+}
+expect {
+    id|
+    name|the name
+}
+
+test obj-description-in-a-where-clause {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT relname FROM pg_class WHERE obj_description(oid, 'pg_class') = 'the table';
+    SELECT relname FROM pg_class
+    WHERE relname LIKE 'dsc_%' AND obj_description(oid, 'pg_class') IS NULL;
+}
+expect {
+    dsc_t
+    dsc_u
+}
+
+test col-description-in-a-join-condition {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON COLUMN dsc_t.name IS 'the name';
+    SELECT c.relname, a.attname
+    FROM pg_class c
+    JOIN pg_attribute a ON a.attrelid = c.oid AND col_description(c.oid, a.attnum) = 'the name';
+}
+expect {
+    dsc_t|name
+}
+
+# psql writes the schema of each name, and joins pg_namespace with LEFT JOIN.
+test obj-description-of-pg-catalog-in-the-select-list-of-an-outer-join {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT n.nspname, c.relname, pg_catalog.obj_description(c.oid, 'pg_class')
+    FROM pg_catalog.pg_class c
+    LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname LIKE 'dsc_%' ORDER BY 1, 2;
+}
+expect {
+    public|dsc_t|the table
+    public|dsc_u|
+}
+
+test shobj-description-gives-the-comment-of-a-database {
+    SELECT datname, shobj_description(oid, 'pg_database') FROM pg_database
+    WHERE datname IN ('template0', 'template1') ORDER BY datname;
+}
+expect {
+    template0|unmodifiable empty database
+    template1|default template for new databases
+}
+
+test shobj-description-of-an-object-without-a-comment-is-null {
+    SELECT spcname, shobj_description(oid, 'pg_tablespace') FROM pg_tablespace ORDER BY oid;
+}
+expect {
+    pg_default|
+    pg_global|
+}
+
+test obj-description-gives-the-comments-of-built-in-objects {
+    SELECT obj_description('int4'::regtype, 'pg_type'), obj_description(oid, 'pg_am')
+    FROM pg_am WHERE amname = 'btree';
+    SELECT obj_description(p.oid, 'pg_proc') FROM pg_proc p
+    WHERE p.proname = 'obj_description' ORDER BY p.pronargs;
+    SELECT obj_description(o.oid, 'pg_operator') FROM pg_operator o
+    WHERE o.oprname = '+' AND o.oprleft = 23 AND o.oprright = 23;
+}
+expect {
+    -2 billion to 2 billion integer, 4-byte storage|b-tree index access method
+    deprecated, use two-argument form instead
+    get description for object id and catalog name
+    add
+}
+
+# Each row gives the body another catalog name.
+test obj-description-with-a-column-as-the-catalog-name {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT k.catalog, obj_description(c.oid, k.catalog)
+    FROM pg_class c, (VALUES ('pg_class'), ('pg_type')) k(catalog)
+    WHERE c.relname = 'dsc_t' ORDER BY 1;
+}
+expect {
+    pg_class|the table
+    pg_type|
+}
+
+# Two calls in one expression do not share one result.
+test two-description-calls-with-different-arguments-in-one-expression {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    COMMENT ON COLUMN dsc_t.name IS 'the name';
+    SELECT obj_description('dsc_t'::regclass, 'pg_class') || '/' || col_description('dsc_t'::regclass, 2);
+}
+expect {
+    the table/the name
+}
+
+test obj-description-as-a-group-by-key-and-in-an-aggregate {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT obj_description(oid, 'pg_class') AS d, count(*) FROM pg_class
+    WHERE relname LIKE 'dsc_%' GROUP BY d ORDER BY d;
+    SELECT max(obj_description(oid, 'pg_class')), count(obj_description(oid, 'pg_class'))
+    FROM pg_class WHERE relname LIKE 'dsc_%';
+}
+expect {
+    the table|1
+    |1
+    the table|1
+}
+
+test obj-description-in-the-select-of-an-insert {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int, d text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    INSERT INTO dsc_u SELECT 1, obj_description('dsc_t'::regclass, 'pg_class');
+    SELECT * FROM dsc_u;
+}
+expect {
+    1|the table
+}
+
+# tursopg plans a subquery in the row of INSERT .. VALUES only when the
+# statement has a subquery in its text.
+@compat-gap "function:obj_description"
+test obj-description-in-the-values-of-an-insert {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int, d text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    INSERT INTO dsc_u VALUES (1, obj_description('dsc_t'::regclass, 'pg_class'));
+    SELECT * FROM dsc_u;
+}
+expect {
+    1|the table
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description whose body has a subquery, in an expression that cannot have a subquery, is not supported
+}
+
+# tursopg reads an argument in the test for NULL and in the body, so it
+# refuses an argument that can give another value each time.
+@compat-gap "function:col_description"
+test col-description-of-a-volatile-argument {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON COLUMN dsc_t.name IS 'the name';
+    SELECT col_description('dsc_t'::regclass, (random() * 0)::int + 2);
+}
+expect {
+    the name
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function col_description that reads a volatile argument in a subquery of its body is not supported
+}
+
+@compat-gap "function:obj_description"
+test obj-description-of-a-scalar-subquery {
+    CREATE TABLE dsc_t (id int, name text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT obj_description((SELECT 'dsc_t'::regclass), 'pg_class');
+}
+expect {
+    the table
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
+}
+
+test obj-description-in-group-by-and-in-the-select-list {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    SELECT obj_description(oid, 'pg_class'), count(*) FROM pg_class
+    WHERE relname LIKE 'dsc_%' GROUP BY obj_description(oid, 'pg_class') ORDER BY 1;
+}
+expect {
+    the table|1
+    |1
+}

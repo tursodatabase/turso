@@ -416,6 +416,16 @@ SELECT * FROM employees ORDER BY salary DESC LIMIT 10 OFFSET 20;
 Always use ORDER BY with LIMIT and OFFSET. Without ORDER BY, the set of rows skipped or returned is arbitrary.
 </Info>
 
+In the PostgreSQL frontend, a LIMIT or OFFSET that names a column of the query's own tables fails with 42P10, as in PostgreSQL. A column of an enclosing query fails with 0A000 (not supported), but PostgreSQL accepts it.
+
+```sql
+-- PostgreSQL frontend: error 42P10, argument of LIMIT must not contain variables
+SELECT a FROM t LIMIT a;
+
+-- PostgreSQL frontend: error 0A000, a column of an enclosing query in LIMIT is not supported
+SELECT a, (SELECT 1 LIMIT t.a) FROM t;
+```
+
 ## Subqueries
 
 A subquery is a SELECT statement nested inside another query.
@@ -505,6 +515,8 @@ FROM active_customers ac
 JOIN recent_orders ro ON ac.id = ro.customer_id
 GROUP BY ac.name;
 ```
+
+A CTE can read every CTE of the same WITH clause, also one that comes later. The PostgreSQL frontend follows PostgreSQL: without `RECURSIVE`, a CTE can read only the CTEs before it. Its own name is then the name of a table, so `WITH t AS (SELECT a + 10 AS a FROM t) SELECT * FROM t` reads the table `t`.
 
 <Info>
 CTEs in Turso are SELECT-only. Recursive CTEs (`WITH RECURSIVE`) are in beta. The MATERIALIZED/NOT MATERIALIZED hints are not supported.
@@ -608,6 +620,14 @@ SELECT name FROM employees
 ORDER BY name;
 ```
 
+With SQLite syntax an ORDER BY term can be the alias, the name or the expression of a result column of any SELECT. In the PostgreSQL frontend, as in PostgreSQL, a term can only be a column number or the name of one result column of the first SELECT. A cast of such a name follows the rule of SQLite syntax: it works when, after the engine types it, it is the same expression as a result column of a SELECT. For an int column `a`, `a::int` works in `SELECT a FROM t UNION SELECT 9`, and `a::numeric` works in `SELECT a FROM t UNION SELECT 1.5`.
+
+```sql
+SELECT a AS x FROM t UNION SELECT 9 AS y ORDER BY y;
+-- SQLite syntax: accepted, sorts by the result column y
+-- PostgreSQL frontend: error, column "y" does not exist
+```
+
 ## Examples
 
 ### Paginated Report with Aggregation
@@ -665,10 +685,11 @@ AUTOINCREMENT sequences are excluded. Sequence dumping is not yet fully supporte
 Through the PostgreSQL frontend, `pg_catalog.pg_statistic_ext` exposes the
 system column `tableoid` for queries such as those sent by `pg_dump`.
 The catalog currently returns no rows. Select `tableoid` explicitly; it is
-not included in `SELECT *`.
+not included in `SELECT *`. The catalog has the columns of PostgreSQL 18, and
+`pg_attribute` lists them.
 
-`pg_catalog.pg_trigger` exposes `tgparentid` for parent-trigger lookup during
-`pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
+`pg_catalog.pg_trigger` has the columns of PostgreSQL 18, such as `tgparentid`
+for parent-trigger lookup during `pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
 must be selected explicitly and is not included in `SELECT *`. This catalog
 currently returns no rows.
 
@@ -676,13 +697,18 @@ currently returns no rows.
 missing trigger OIDs and NULL arguments. PostgreSQL triggers are not currently
 supported, so no trigger definitions are available.
 
-`pg_partition_ancestors(regclass)` works in the `FROM` clause and returns no
-rows, because partitioned tables are not supported. It also works as a whole
-item of a select list, as in `SELECT a, pg_partition_ancestors(b) FROM t`. In
-a select list it is not supported inside an expression, next to `*`, an
-aggregate, a window function, `GROUP BY`, `DISTINCT ON` or a second
-set-returning function. `generate_series` and `unnest` are supported in the
-`FROM` clause only.
+`pg_partition_ancestors(regclass)` works in the `FROM` clause and in a select
+list. It returns no rows, because partitioned tables are not supported.
+
+A set-returning function, such as `generate_series` or `unnest`, works in the
+`FROM` clause and as a whole item of the select list of a `SELECT`, as in
+`SELECT a, generate_series(1, b) FROM t`. Each row of the `FROM` clause gives
+one row for each row of the function. In a select list the call is not
+supported inside an expression, next to a second set-returning function, an
+aggregate, a window function, `GROUP BY`, `HAVING` or `DISTINCT ON`, when
+the function returns several columns, or when an argument has a subquery. A
+set-returning function is not supported in `ORDER BY`, in `GROUP BY` or in
+the row of `INSERT ... VALUES`.
 
 `pg_catalog.pg_rewrite` exposes the hidden system column `tableoid` for rule
 discovery. The catalog currently returns no rows. Select `tableoid` explicitly;

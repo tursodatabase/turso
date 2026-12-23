@@ -84,7 +84,7 @@ const COLLATION_MUTATIONS: &[&str] = &[
 /// identical: `nocase_key` groups `{a, A}`/`{B, b}`/`{C, c}`; `rtrim_key`
 /// groups `{x, "x  "}`/`{X, "X  "}`/`{y, "y ", "y  "}`; `mix_num` groups
 /// `{2, 2.0}`/`{0, 0.0, -0.0}`.
-pub fn collation_probe_bootstrap_sql() -> (Vec<String>, Vec<String>) {
+pub(crate) fn collation_probe_bootstrap_sql() -> (Vec<String>, Vec<String>) {
     let create = vec![
         format!(
             "CREATE TABLE \"{COLLATION_PROBE_TABLE}\" (\
@@ -128,13 +128,13 @@ pub fn collation_probe_bootstrap_sql() -> (Vec<String>, Vec<String>) {
 /// A materialized view created by the fuzzer, with its defining query.
 #[derive(Debug, Clone)]
 pub struct IvmView {
-    pub name: String,
-    pub definition: String,
+    name: String,
+    definition: String,
 }
 
 /// Outcome of a view creation attempt, for test.sql logging.
 #[derive(Debug)]
-pub enum IvmCreateOutcome {
+pub(crate) enum IvmCreateOutcome {
     Created {
         sql: String,
         /// Deterministic no-op updates executed on both engines. Probing every
@@ -176,7 +176,7 @@ pub struct IvmState {
 }
 
 impl IvmState {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -187,19 +187,19 @@ impl IvmState {
     /// Whether the runner should attempt to create a view at this statement
     /// index. Creation is additionally gated on autocommit by the caller so a
     /// generated ROLLBACK can never undo a tracked view.
-    pub fn wants_view(&self, stmt_index: usize) -> bool {
+    pub(crate) fn wants_view(&self, stmt_index: usize) -> bool {
         self.views.len() < MAX_VIEWS && stmt_index % CREATE_ATTEMPT_INTERVAL == 0
     }
 
     /// Whether the runner should run the next collation/mixed-type probe
     /// mutation (see `COLLATION_MUTATIONS`) at this statement index.
-    pub fn wants_collation_mutation(&self, stmt_index: usize) -> bool {
+    pub(crate) fn wants_collation_mutation(&self, stmt_index: usize) -> bool {
         stmt_index > 0 && stmt_index % CREATE_ATTEMPT_INTERVAL == 3
     }
 
     /// The next deterministic mutation of the collation/mixed-type probe
     /// table, cycling through `COLLATION_MUTATIONS`.
-    pub fn next_collation_mutation(&mut self) -> String {
+    pub(crate) fn next_collation_mutation(&mut self) -> String {
         let sql = COLLATION_MUTATIONS[self.collation_mutation_index % COLLATION_MUTATIONS.len()];
         self.collation_mutation_index += 1;
         sql.to_string()
@@ -211,7 +211,7 @@ impl IvmState {
     /// reported with their capability expectation: unsupported compositions
     /// are coverage, while rejection of a `must_create` composition is an
     /// oracle failure in the runner.
-    pub fn try_create_view(
+    pub(crate) fn try_create_view(
         &mut self,
         turso_conn: &Arc<turso_core::Connection>,
         schema: &Schema,
@@ -354,7 +354,7 @@ impl IvmState {
 
     /// Whether the runner should run a FAIL-mode transaction (see
     /// `fail_mode_transaction`) at this statement index.
-    pub fn wants_fail_mode_transaction(&self, stmt_index: usize) -> bool {
+    pub(crate) fn wants_fail_mode_transaction(&self, stmt_index: usize) -> bool {
         !self.views.is_empty()
             && stmt_index % CREATE_ATTEMPT_INTERVAL == CREATE_ATTEMPT_INTERVAL / 2
     }
@@ -378,7 +378,7 @@ impl IvmState {
     /// aborts and must leave nothing behind. `r1 < r2` are the table's two
     /// smallest rowids, read from Turso (both engines hold the same rows).
     /// Returns `None` when no main-database table has two rows.
-    pub fn fail_mode_transaction(
+    pub(crate) fn fail_mode_transaction(
         &self,
         turso_conn: &Arc<turso_core::Connection>,
         schema: &Schema,
@@ -486,7 +486,7 @@ impl IvmState {
     /// while it runs on both Turso and SQLite is not checked, because the
     /// query has no result to compare with (for example, SUM overflows on the
     /// current rows).
-    pub fn check_views(
+    pub(crate) fn check_views(
         &self,
         turso_conn: &Arc<turso_core::Connection>,
         sqlite_conn: &rusqlite::Connection,

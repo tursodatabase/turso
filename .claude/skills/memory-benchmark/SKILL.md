@@ -20,7 +20,7 @@ cargo run --release -p memory-benchmark -- --mode wal --workload insert-heavy -i
 cargo run --release -p memory-benchmark -- --mode mvcc --workload mixed -i 100 -b 100 --connections 4
 ```
 
-Run `--help` for all flags (`--checkpoint`, `--cache-size`, `--format`, and others). Workloads: `insert-heavy`, `read-heavy`, `mixed`, `scan-heavy`, `recursive-cte`, `series-blob`, `update-churn`. `update-churn` creates superseded row versions, which is the MVCC GC case.
+Run `--help` for all flags (`--checkpoint`, `--cache-size`, `--format`, and others). Workloads: `insert-heavy`, `read-heavy`, `mixed`, `scan-heavy`, `recursive-cte`, `series-blob`, `update-churn`, `indexed-insert`. `update-churn` creates superseded row versions, which is the MVCC GC case. `indexed-insert` is `insert-heavy` on a table with two secondary indexes, which is the index maintenance case.
 
 MVCC flags `--mvcc-checkpoint-threshold` and `--mvcc-gc-threshold` set the matching PRAGMAs; `-1` disables. To test GC alone, run `update-churn` with `--mvcc-checkpoint-threshold=-1` and compare GC threshold values. Small workloads write less than the default ~4 MB log threshold, so lower it (for example `16384`) to get automatic checkpoints during the run.
 

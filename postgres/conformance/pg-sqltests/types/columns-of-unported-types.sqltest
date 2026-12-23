@@ -1,0 +1,490 @@
+@database :memory:
+
+# tursopg cannot read or write a value of a type whose input or output function has no
+# port, so it refuses a column of that type. PostgreSQL has no such rule.
+@compat-gap "type:xml"
+test a-column-of-a-type-with-no-input-function {
+    CREATE TABLE t (a xml);
+    INSERT INTO t VALUES ('<a/>');
+    SELECT a FROM t;
+}
+expect {
+    <a/>
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type xml
+}
+
+@compat-gap "type:xml"
+test a-column-of-a-type-with-no-input-function-cannot-be-added {
+    CREATE TABLE t (id int);
+    ALTER TABLE t ADD COLUMN a xml;
+    SELECT 'added';
+}
+expect {
+    added
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type xml
+}
+
+@compat-gap "type:xml"
+test create-table-as-refuses-a-column-of-a-type-with-no-input-function {
+    CREATE TABLE u AS SELECT NULL::xml AS a;
+    SELECT count(*) FROM u;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type xml
+}
+
+@compat-gap "type:xml"
+test a-domain-over-a-type-with-no-input-function {
+    CREATE DOMAIN d AS xml;
+    SELECT 'created';
+}
+expect {
+    created
+}
+@sqlstate 0A000
+expect @tursopg error {
+    domain "d" has unsupported base type xml
+}
+
+@compat-gap "type:xml"
+test an-array-column-of-a-type-with-no-input-function {
+    CREATE TABLE t (a xml[]);
+    INSERT INTO t VALUES ('{<a/>}');
+    SELECT a FROM t;
+}
+expect {
+    {<a/>}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type xml\[\]
+}
+
+@compat-gap "type:tsvector"
+test a-tsvector-column {
+    CREATE TABLE t (a tsvector);
+    INSERT INTO t VALUES ('b a');
+    SELECT a FROM t;
+}
+expect {
+    'a' 'b'
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type tsvector
+}
+
+@compat-gap "type:int4range"
+test a-range-column {
+    CREATE TABLE t (a int4range);
+    INSERT INTO t VALUES ('[1,3)');
+    SELECT a FROM t;
+}
+expect {
+    [1,3)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type int4range
+}
+
+@compat-gap "type:pg_namespace"
+test a-column-of-the-row-type-of-a-catalog-table {
+    CREATE TABLE t (a pg_namespace);
+    SELECT 'created';
+}
+expect {
+    created
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type pg_namespace
+}
+
+test a-column-of-a-type-with-ported-input-and-output-functions-is-accepted {
+    CREATE TYPE e AS ENUM ('x');
+    CREATE DOMAIN d AS int;
+    CREATE TABLE t (a e, b e[], c d, d int[], f jsonb, g int2vector, h pg_node_tree);
+    INSERT INTO t VALUES ('x', '{x}', 1, '{1}', '{}', '1 2', NULL);
+    SELECT a, b, c, d, f, g FROM t;
+}
+expect {
+    x|{x}|1|{1}|{}|1 2
+}
+
+# One case for each other built-in type that tursopg refuses as the type of a column.
+# PostgreSQL makes the column.
+
+@compat-gap "type:regoper"
+test a-column-of-type-regoper {
+    CREATE TABLE t (a regoper);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    regoper
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type regoper
+}
+
+@compat-gap "type:regoperator"
+test a-column-of-type-regoperator {
+    CREATE TABLE t (a regoperator);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    regoperator
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type regoperator
+}
+
+@compat-gap "type:txid_snapshot"
+test a-column-of-type-txid-snapshot {
+    CREATE TABLE t (a txid_snapshot);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    txid_snapshot
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type txid_snapshot
+}
+
+@compat-gap "type:pg_ndistinct"
+test a-column-of-type-pg-ndistinct {
+    CREATE TABLE t (a pg_ndistinct);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    pg_ndistinct
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type pg_ndistinct
+}
+
+@compat-gap "type:pg_dependencies"
+test a-column-of-type-pg-dependencies {
+    CREATE TABLE t (a pg_dependencies);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    pg_dependencies
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type pg_dependencies
+}
+
+@compat-gap "type:tsquery"
+test a-column-of-type-tsquery {
+    CREATE TABLE t (a tsquery);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    tsquery
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type tsquery
+}
+
+@compat-gap "type:gtsvector"
+test a-column-of-type-gtsvector {
+    CREATE TABLE t (a gtsvector);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    gtsvector
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type gtsvector
+}
+
+@compat-gap "type:regconfig"
+test a-column-of-type-regconfig {
+    CREATE TABLE t (a regconfig);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    regconfig
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type regconfig
+}
+
+@compat-gap "type:regdictionary"
+test a-column-of-type-regdictionary {
+    CREATE TABLE t (a regdictionary);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    regdictionary
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type regdictionary
+}
+
+@compat-gap "type:numrange"
+test a-column-of-type-numrange {
+    CREATE TABLE t (a numrange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    numrange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type numrange
+}
+
+@compat-gap "type:tsrange"
+test a-column-of-type-tsrange {
+    CREATE TABLE t (a tsrange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    tsrange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type tsrange
+}
+
+@compat-gap "type:tstzrange"
+test a-column-of-type-tstzrange {
+    CREATE TABLE t (a tstzrange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    tstzrange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type tstzrange
+}
+
+@compat-gap "type:daterange"
+test a-column-of-type-daterange {
+    CREATE TABLE t (a daterange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    daterange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type daterange
+}
+
+@compat-gap "type:int8range"
+test a-column-of-type-int8range {
+    CREATE TABLE t (a int8range);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    int8range
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type int8range
+}
+
+@compat-gap "type:jsonpath"
+test a-column-of-type-jsonpath {
+    CREATE TABLE t (a jsonpath);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    jsonpath
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type jsonpath
+}
+
+@compat-gap "type:regcollation"
+test a-column-of-type-regcollation {
+    CREATE TABLE t (a regcollation);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    regcollation
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type regcollation
+}
+
+@compat-gap "type:int4multirange"
+test a-column-of-type-int4multirange {
+    CREATE TABLE t (a int4multirange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    int4multirange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type int4multirange
+}
+
+@compat-gap "type:nummultirange"
+test a-column-of-type-nummultirange {
+    CREATE TABLE t (a nummultirange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    nummultirange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type nummultirange
+}
+
+@compat-gap "type:tsmultirange"
+test a-column-of-type-tsmultirange {
+    CREATE TABLE t (a tsmultirange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    tsmultirange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type tsmultirange
+}
+
+@compat-gap "type:tstzmultirange"
+test a-column-of-type-tstzmultirange {
+    CREATE TABLE t (a tstzmultirange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    tstzmultirange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type tstzmultirange
+}
+
+@compat-gap "type:datemultirange"
+test a-column-of-type-datemultirange {
+    CREATE TABLE t (a datemultirange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    datemultirange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type datemultirange
+}
+
+@compat-gap "type:int8multirange"
+test a-column-of-type-int8multirange {
+    CREATE TABLE t (a int8multirange);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    int8multirange
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type int8multirange
+}
+
+@compat-gap "type:pg_brin_bloom_summary"
+test a-column-of-type-pg-brin-bloom-summary {
+    CREATE TABLE t (a pg_brin_bloom_summary);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    pg_brin_bloom_summary
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type pg_brin_bloom_summary
+}
+
+@compat-gap "type:pg_brin_minmax_multi_summary"
+test a-column-of-type-pg-brin-minmax-multi-summary {
+    CREATE TABLE t (a pg_brin_minmax_multi_summary);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    pg_brin_minmax_multi_summary
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type pg_brin_minmax_multi_summary
+}
+
+@compat-gap "type:pg_mcv_list"
+test a-column-of-type-pg-mcv-list {
+    CREATE TABLE t (a pg_mcv_list);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    pg_mcv_list
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type pg_mcv_list
+}
+
+@compat-gap "type:pg_snapshot"
+test a-column-of-type-pg-snapshot {
+    CREATE TABLE t (a pg_snapshot);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attname = 'a';
+}
+expect {
+    pg_snapshot
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "a" has unsupported type pg_snapshot
+}

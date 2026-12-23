@@ -21,7 +21,7 @@ impl fmt::Display for VacuumStatement {
 #[derive(Debug, Clone)]
 pub struct AnalyzeStatement {
     /// Optional table or index name to analyze.
-    pub target: Option<String>,
+    target: Option<String>,
 }
 
 impl fmt::Display for AnalyzeStatement {
@@ -38,7 +38,7 @@ impl fmt::Display for AnalyzeStatement {
 #[derive(Debug, Clone)]
 pub struct ReindexStatement {
     /// Optional collation, table, or index name to reindex.
-    pub target: Option<String>,
+    target: Option<String>,
 }
 
 impl fmt::Display for ReindexStatement {

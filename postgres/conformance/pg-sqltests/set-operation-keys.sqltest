@@ -1,0 +1,151 @@
+# UNION, INTERSECT and EXCEPT find equal rows with the equality of the type
+# of each column, and keep the first of the rows that are equal. UNION ALL
+# compares no rows.
+# PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+test union-keeps-the-first-of-equal-numerics {
+    SELECT 1.0 UNION SELECT 1.00 UNION SELECT 2;
+    SELECT 1.00 UNION SELECT 1.0;
+    SELECT x FROM (SELECT 2.0 AS x UNION SELECT 1.00 UNION SELECT 2.00 UNION SELECT 1.0) s ORDER BY x;
+}
+expect {
+    1.0
+    2
+    1.00
+    1.00
+    2.0
+}
+
+test intersect-and-except-compare-numerics-by-value {
+    SELECT 1.00 INTERSECT SELECT 1.0;
+    SELECT x FROM (VALUES (1.0), (2.50)) v(x) EXCEPT SELECT 2.5;
+    SELECT 1.0 UNION ALL SELECT 1.00 UNION SELECT 1.000;
+}
+expect {
+    1.00
+    1.0
+    1.0
+}
+
+test set-operations-compare-intervals-by-value {
+    SELECT '1 day'::interval UNION SELECT '24 hours'::interval;
+    SELECT '24 hours'::interval INTERSECT SELECT '1 day'::interval;
+    SELECT '1 day'::interval EXCEPT SELECT '24 hours'::interval;
+}
+expect {
+    1 day
+    24:00:00
+}
+
+test union-of-bpchar-ignores-trailing-spaces {
+    SELECT length(x::text) FROM (SELECT 'a'::char(3) AS x UNION SELECT 'a  '::char(3)) s;
+}
+expect {
+    1
+}
+
+test union-of-float8-zeros-and-nans {
+    SELECT 0.0::float8 UNION SELECT '-0'::float8;
+    SELECT 'NaN'::float8 UNION SELECT 'NaN'::float8;
+}
+expect {
+    0
+    NaN
+}
+
+test union-of-nulls-is-one-row {
+    SELECT count(*) FROM (SELECT NULL::numeric AS x UNION SELECT NULL) s;
+    SELECT count(*) FROM (SELECT NULL::numeric AS x INTERSECT SELECT NULL) s;
+    SELECT count(*) FROM (SELECT NULL::numeric AS x EXCEPT SELECT NULL) s;
+}
+expect {
+    1
+    1
+    0
+}
+
+test union-of-arrays-compares-the-elements {
+    SELECT ARRAY[1.0] UNION SELECT ARRAY[1.00];
+}
+expect {
+    {1.0}
+}
+
+test union-of-jsonb-compares-the-values {
+    SELECT '{"a": 1}'::jsonb UNION SELECT '{"a":1}'::jsonb;
+}
+expect {
+    {"a": 1}
+}
+
+test union-all-of-json-compares-no-rows {
+    SELECT '{"a":1}'::json UNION ALL SELECT '{"b":2}'::json;
+}
+expect {
+    {"a":1}
+    {"b":2}
+}
+
+test union-of-json-has-no-equality {
+    SELECT '{"a":1}'::json UNION SELECT '{"b":2}'::json;
+}
+@sqlstate 42883
+expect error {
+    could not identify an equality operator for type json
+}
+
+test union-of-points-has-no-equality {
+    SELECT point(1,2) UNION SELECT point(1,2);
+}
+@sqlstate 42883
+expect error {
+    could not identify an equality operator for type point
+}
+
+test order-by-of-a-set-operation-uses-the-order-of-the-type {
+    SELECT 10.0 AS x UNION ALL SELECT 9 UNION ALL SELECT 100.5 ORDER BY x;
+    SELECT 'b'::text AS x UNION SELECT 'a' UNION SELECT NULL ORDER BY x DESC;
+    SELECT '2 days'::interval AS x UNION ALL SELECT '1 day 30 hours' UNION ALL SELECT '36 hours' ORDER BY 1 DESC LIMIT 2;
+}
+expect {
+    9
+    10.0
+    100.5
+    
+    b
+    a
+    1 day 30:00:00
+    2 days
+}
+
+# The engine converts each arm to the last type of the column before it
+# removes duplicates. PostgreSQL removes the duplicates of the first UNION as
+# bigint values, and these two convert to one double precision value.
+@compat-gap "syntax:set-operation"
+test union-removes-duplicates-before-a-later-arm-changes-the-type {
+    SELECT 9007199254740993::int8 UNION SELECT 9007199254740992::int8 UNION ALL SELECT 1.0::float8 ORDER BY 1;
+}
+expect {
+    1
+    9.007199254740992e+15
+    9.007199254740992e+15
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a set operation that removes duplicates before a later set operation changes the type of the column
+}
+
+# xid has a hash operator class and no btree operator class. The engine finds
+# equal keys only through an order.
+@compat-gap "type:xid"
+test union-of-a-type-with-only-a-hash-operator-class {
+    SELECT '1'::xid UNION SELECT '1'::xid;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}

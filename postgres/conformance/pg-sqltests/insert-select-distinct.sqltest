@@ -1,0 +1,51 @@
+# An INSERT whose source is a SELECT DISTINCT. DISTINCT compares the values
+# of the source first, as in a SELECT of its own. Then each column is cast to
+# the type of its target column.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE u (a int);
+    CREATE TABLE d (x date);
+}
+
+# DISTINCT compares the numeric values 1.4 and 1.2, which differ. The cast to
+# int4 comes after DISTINCT, so both rows are inserted.
+@setup tables
+test distinct-compares-before-the-cast {
+    INSERT INTO u SELECT DISTINCT x FROM (VALUES (1.4), (1.2)) v (x);
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1
+    1
+}
+
+@setup tables
+test distinct-removes-equal-rows {
+    INSERT INTO u SELECT DISTINCT x FROM (VALUES (1), (1), (2)) v (x);
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1
+    2
+}
+
+# DISTINCT gives a string constant the type text. Text has no assignment cast
+# to date.
+@setup tables
+test string-constant-into-a-date-column-is-refused {
+    INSERT INTO d SELECT DISTINCT '2026-01-01';
+}
+@sqlstate 42804
+expect error {
+    column "x" is of type date but expression is of type text
+}
+
+@setup tables
+test returning {
+    INSERT INTO u SELECT DISTINCT x FROM (VALUES (2.6), (2.6)) v (x) RETURNING a;
+}
+expect {
+    3
+}

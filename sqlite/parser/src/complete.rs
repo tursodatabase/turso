@@ -196,7 +196,7 @@ pub enum CompletionState {
 }
 
 impl CompletionState {
-    pub fn is_complete(self) -> bool {
+    fn is_complete(self) -> bool {
         self == CompletionState::Start
     }
 

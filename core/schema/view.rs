@@ -69,7 +69,7 @@ impl ViewColumnSchema {
     }
 
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`.
-    pub fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
+    pub(crate) fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
         for (view_column, name) in self.columns.iter_mut().zip(names) {
             // as_str: Display would render the quoted form, embedding literal
             // quote characters in the name
@@ -216,7 +216,7 @@ fn view_source_from_select_table(
                 join_info: None,
             })
         }
-        ast::SelectTable::TableCall(name, _, alias) => {
+        ast::SelectTable::TableCall(name, _, alias, _) => {
             let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
             let table_alias = alias
                 .as_ref()
@@ -352,7 +352,7 @@ fn view_sources_from_clause(
                         has_right_or_full_join,
                     )?
                 {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedColumn(format!(
                         "cannot join using column {} - column not present in both tables",
                         name.as_str()
                     )));
@@ -550,10 +550,13 @@ fn extract_view_columns_inner(
                 columns.extend(expanded);
             }
             ast::ResultColumn::TableStar(table_ref) => {
-                let qualifier = normalize_ident(schema.ident_rules(), table_ref.as_str());
                 if let Some(source_index) = sources.iter().position(|source| {
                     source.qualifiers.iter().any(|candidate| {
-                        crate::schema::ident::same(schema.ident_rules(), candidate, &qualifier)
+                        crate::schema::ident::same(
+                            schema.ident_rules(),
+                            candidate,
+                            table_ref.as_str(),
+                        )
                     })
                 }) {
                     for source_column in sources[source_index]
@@ -597,6 +600,7 @@ pub(crate) fn extract_cte_columns(
     Ok(ctes)
 }
 
+/// The names of the columns of `select_table`, as the statements wrote them.
 pub(crate) fn select_table_column_names(
     namespace: NamespaceId,
     select_table: &ast::SelectTable,
@@ -608,7 +612,7 @@ pub(crate) fn select_table_column_names(
     Ok(source
         .columns
         .iter()
-        .map(|column| normalize_ident(schema.ident_rules(), &column.column.name))
+        .map(|column| column.column.name.clone())
         .collect())
 }
 

@@ -337,6 +337,11 @@ expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
 
+# tursopg refuses the key with 0A000: PostgreSQL compares it with the
+# cross-type btree operator of pg_constraint.conpfeqop, such as
+# =(date,timestamp), and tursopg seeks a parent key only with values of
+# its own type.
+@compat-gap "syntax:foreign-key"
 test fk-cross-type-date-to-timestamp-rejects-orphan {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (d date REFERENCES p (ts));
@@ -347,6 +352,8 @@ test fk-cross-type-date-to-timestamp-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_d_fkey"
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # ON UPDATE CASCADE gives the date child row the date of its new timestamp
 # parent key, which here is the date it already had. PostgreSQL checks the
@@ -386,28 +393,6 @@ test fk-cross-type-char-to-text-cascade-to-the-same-char-key {
 }
 expect {
     [ab]
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
-# One UPDATE moves the parent key 1 from row 1 to row 3, and keeps the key of
-# row 2, which references 1. PostgreSQL does not check row 2, because its key
-# did not change. It checks the NO ACTION key for the old parent key 1 at the
-# end of the statement, when row 3 has the key 1. tursopg checks row 2 when
-# the scan reaches it. No row has the key 1 then, and the key of row 2 did not
-# change, so tursopg refuses the UPDATE with 0A000, as for an unchanged key
-# that has no parent row.
-@compat-gap "syntax:foreign-key"
-test fk-self-reference-update-moves-parent-key-of-unchanged-child {
-    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id), v int);
-    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0), (3, NULL, 0);
-    UPDATE t SET id = CASE id WHEN 1 THEN 5 WHEN 3 THEN 1 ELSE id END;
-    SELECT id, pid, v FROM t ORDER BY id;
-}
-expect {
-    1||0
-    2|1|0
-    5||0
 }
 @sqlstate 0A000
 expect @tursopg error {}

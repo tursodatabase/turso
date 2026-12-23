@@ -68,15 +68,8 @@ fn emit_row_valued_binary_expr(
 
     let lhs_reg = program.alloc_registers(lhs_arity);
     let rhs_reg = program.alloc_registers(lhs_arity);
-    translate_compared_pair(
-        program,
-        referenced_tables,
-        e1,
-        e2,
-        lhs_reg,
-        rhs_reg,
-        resolver,
-    )?;
+    translate_row_value(program, referenced_tables, e1, lhs_arity, lhs_reg, resolver)?;
+    translate_row_value(program, referenced_tables, e2, lhs_arity, rhs_reg, resolver)?;
 
     emit_binary_expr_row_valued(
         program,
@@ -120,7 +113,7 @@ fn contiguous_operands(program: &mut ProgramBuilder, lhs: usize, rhs: usize) -> 
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_expr_scalar(
+fn emit_binary_expr_scalar(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     e1: &ast::Expr,
@@ -161,17 +154,10 @@ pub(super) fn emit_binary_expr_scalar(
         }
         Ok(target_register)
     } else {
-        let (e1_reg, e2_reg) = if op.is_comparison() {
-            (
-                resolve_compared_value(program, referenced_tables, e1, e2, resolver)?,
-                resolve_compared_value(program, referenced_tables, e2, e1, resolver)?,
-            )
-        } else {
-            (
-                resolve_expr(program, referenced_tables, e1, resolver)?,
-                resolve_expr(program, referenced_tables, e2, resolver)?,
-            )
-        };
+        let (e1_reg, e2_reg) = (
+            resolve_expr(program, referenced_tables, e1, resolver)?,
+            resolve_expr(program, referenced_tables, e2, resolver)?,
+        );
 
         match emit_mode {
             BinaryEmitMode::Value => emit_binary_insn(
@@ -203,7 +189,7 @@ pub(super) fn emit_binary_expr_scalar(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_expr_row_valued(
+fn emit_binary_expr_row_valued(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs_start: usize,
@@ -402,7 +388,7 @@ pub(super) fn emit_binary_expr_row_valued(
     Ok(())
 }
 
-pub(super) fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
+fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
     program.emit_insn(Insn::Not {
         reg: target_register,
         dest: target_register,
@@ -484,58 +470,8 @@ pub(super) fn translate_row_value(
     Ok(())
 }
 
-/// The number of components [row_value_component_expr] splits `expr` into.
-/// As in SQLite's `sqlite3ExprVectorSize`, only `(a, b)` and a planned row
-/// subquery have more than one; every other expression is one value.
-pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
-    Ok(match unwrap_parens(expr)? {
-        Expr::Parenthesized(exprs) => exprs.len(),
-        Expr::SubqueryResult { query_type, .. } => match query_type {
-            ast::SubqueryType::RowValue { num_regs, .. } => *num_regs,
-            ast::SubqueryType::Exists { .. } | ast::SubqueryType::In { .. } => 1,
-        },
-        // Its width is known once it is planned, when the expression holding
-        // it is checked again.
-        Expr::Subquery(_) => 1,
-        Expr::Between { .. }
-        | Expr::Binary(..)
-        | Expr::Case { .. }
-        | Expr::Cast { .. }
-        | Expr::Collate(..)
-        | Expr::Column { .. }
-        | Expr::Default
-        | Expr::DoublyQualified(..)
-        | Expr::Exists(_)
-        | Expr::FieldAccess { .. }
-        | Expr::FunctionCall { .. }
-        | Expr::FunctionCallStar { .. }
-        | Expr::TypedCall { .. }
-        | Expr::Id(_)
-        | Expr::InList { .. }
-        | Expr::InSelect { .. }
-        | Expr::InTable { .. }
-        | Expr::IsNull(_)
-        | Expr::Like { .. }
-        | Expr::Literal(_)
-        | Expr::TypedConst { .. }
-        | Expr::MergedColumn(_)
-        | Expr::Name(_)
-        | Expr::NotNull(_)
-        | Expr::Qualified(..)
-        | Expr::Raise(..)
-        | Expr::Register { .. }
-        | Expr::AggregateOfEnclosingQuery { .. }
-        | Expr::RowId { .. }
-        | Expr::Unary(..)
-        | Expr::Parameter(_) => 1,
-        Expr::Array { .. } | Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
-    })
-}
-
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_insn(
+fn emit_binary_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,
@@ -687,41 +623,10 @@ pub(super) fn emit_binary_insn(
             })
         }
         ast::Operator::Concat => {
-            let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
-            let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
-            if lhs_is_array || rhs_is_array {
-                // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
-                let mode = match (lhs_is_array, rhs_is_array) {
-                    (true, false) if !is_null_literal(rhs_expr) => {
-                        crate::vdbe::insn::ArrayConcatMode::Append
-                    }
-                    (false, true) if !is_null_literal(lhs_expr) => {
-                        crate::vdbe::insn::ArrayConcatMode::Prepend
-                    }
-                    _ => crate::vdbe::insn::ArrayConcatMode::Cat,
-                };
-                program.emit_insn(Insn::ArrayConcat {
-                    lhs,
-                    rhs,
-                    dest: target_register,
-                    mode,
-                });
-            } else {
-                program.emit_insn(Insn::Concat {
-                    lhs,
-                    rhs,
-                    dest: target_register,
-                });
-            }
-        }
-        ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
-            let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            let start = contiguous_operands(program, lhs, rhs);
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(start),
-                dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx::new(func, 2),
+            program.emit_insn(Insn::Concat {
+                lhs,
+                rhs,
+                dest: target_register,
             });
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
@@ -731,7 +636,7 @@ pub(super) fn emit_binary_insn(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_condition_insn(
+fn emit_binary_condition_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,
@@ -881,50 +786,4 @@ fn comparison_insn(
         },
         other => unreachable!("{other:?} is not a comparison operator"),
     }
-}
-
-/// The function that runs `lhs @> rhs` or `lhs && rhs`. When neither operand
-/// of `@>` is an array, the function of the dialect runs it, if the dialect
-/// has one: PostgreSQL's `@>` also compares jsonb values. The types of the
-/// operands are known only here, not when the statement is parsed.
-///
-/// FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray @> anyarray` and `jsonb @> jsonb` from whether an operand is an array, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
-fn containment_func(
-    op: &ast::Operator,
-    lhs_expr: &Expr,
-    rhs_expr: &Expr,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Result<Func> {
-    if matches!(op, ast::Operator::ArrayContains)
-        && !is_array(lhs_expr, referenced_tables, resolver)
-        && !is_array(rhs_expr, referenced_tables, resolver)
-    {
-        if let Some(name) = resolver.catalog.dialect.json_contains_function() {
-            let func = resolver.resolve_function(name, 2)?;
-            return Ok(func.unwrap_or_else(|| {
-                panic!("the dialect gives {name}() for @>, but no function has that name")
-            }));
-        }
-    }
-    resolver.require_custom_types("Array features")?;
-    Ok(Func::Scalar(match op {
-        ast::Operator::ArrayContains => ScalarFunc::ArrayContainsAll,
-        ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
-        _ => unreachable!("only @> and && run an array function"),
-    }))
-}
-
-pub(super) fn is_null_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Literal(ast::Literal::Null))
-}
-
-/// Whether `expr` is an array, or a value of a type whose values are arrays,
-/// such as int2vector.
-fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: &Resolver) -> bool {
-    array_valued_type(
-        type_of(expr, &TypeEnv::new(referenced_tables, resolver)),
-        resolver.schema(),
-    )
-    .is_array()
 }

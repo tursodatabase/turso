@@ -5,18 +5,17 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use turso_ast::error::Error;
 use turso_ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, AlterTypeBody, As, Cmd, ColumnConstraint,
-    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
-    CreateTypeBody, CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel,
-    EnumPosition, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause, FrameExclude,
-    FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed, IndexedColumn,
-    InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType, JoinedSelectTable,
-    LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint, NamedTableConstraint,
-    NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName,
-    RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable,
-    Set, SortOrder, SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd,
-    TriggerEvent, TriggerTime, Type, TypeField, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
-    UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
+    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
+    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateVirtualTable,
+    DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause,
+    FrameExclude, FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed,
+    IndexedColumn, InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType,
+    JoinedSelectTable, LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint,
+    NamedTableConstraint, NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody,
+    PragmaValue, QualifiedName, RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody,
+    SelectDistinctness, SelectTable, Set, SortOrder, SortedColumn, Stmt, TableConstraint,
+    TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type, TypeSize,
+    UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -206,8 +205,6 @@ pub struct Parser<'a> {
     /// The parser tracks it to assign ids, in order, to anonymous parameters (`?`)
     last_parameter_id: u32,
     named_parameters: HashMap<&'a [u8], NonZeroU32>,
-    /// Tracks STRUCT/UNION nesting depth to prevent stack overflow from deeply nested types
-    type_nesting_depth: u32,
     /// Current expression recursion depth of the parser, bounded by [`MAX_EXPR_DEPTH`]
     expr_nesting_depth: u32,
     /// Number of queries and parenthesized FROM terms that enclose the current
@@ -216,10 +213,6 @@ pub struct Parser<'a> {
     /// Height of the most recently parsed expression (`1 + max(child heights)`,
     /// like SQLite's `Expr.nHeight`), bounded by [`MAX_EXPR_DEPTH`]
     last_expr_height: usize,
-    /// Set while parsing a domain's `DEFAULT expr` outside any parentheses,
-    /// brackets, function call, CAST or CASE. A `NOT NULL` found there is the
-    /// domain's NOT NULL clause, so it ends the expression
-    domain_default_ends_at_not_null: bool,
 }
 
 /// Maximum query expression depth, our equivalent of SQLite's
@@ -255,11 +248,9 @@ impl<'a> Parser<'a> {
             current_token: Token::new(&input[..0], TokenType::TK_NONE),
             last_parameter_id: 0,
             named_parameters: HashMap::new(),
-            type_nesting_depth: 0,
             expr_nesting_depth: 0,
             query_nesting_depth: 0,
             last_expr_height: 0,
-            domain_default_ends_at_not_null: false,
         }
     }
 
@@ -863,38 +854,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_nm(&mut self) -> Result<Name> {
-        if let Some(tok) = self.peek()? {
-            if tok.token_type == TK_LBRACKET {
-                // Bracket-quoted identifier: [name] or [multi word name]
-                return self.parse_bracket_quoted_name();
-            }
-        }
         let tok = eat_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
         Ok(Name::from_bytes(tok.as_bytes()))
-    }
-
-    /// After `peek()` returned `TK_LBRACKET`, report whether the brackets are
-    /// empty (`[]`). Empty brackets are an array-type suffix, not a
-    /// bracket-quoted identifier. `peek()` leaves the lexer offset right after
-    /// the peeked token, so the next raw byte decides.
-    fn peeked_empty_brackets(&self) -> bool {
-        self.lexer.input.get(self.lexer.offset) == Some(&b']')
-    }
-
-    /// Parse a bracket-quoted identifier like `[name]` or `[ multi word name]`.
-    fn parse_bracket_quoted_name(&mut self) -> Result<Name> {
-        eat_assert!(self, TK_LBRACKET);
-        let start = self.lexer.offset;
-        let rest = &self.lexer.input[start..];
-        let end_pos = rest
-            .iter()
-            .position(|&b| b == b']')
-            .ok_or(Error::ParseUnexpectedEOF)?;
-        let raw = &self.lexer.input[start..start + end_pos];
-        let name = String::from_utf8_lossy(raw).into_owned();
-        // Advance lexer past the closing `]`
-        self.lexer.offset = start + end_pos + 1;
-        Ok(Name::bracketed(name))
     }
 
     fn parse_transopt(&mut self) -> Result<Option<Name>> {
@@ -905,7 +866,7 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_TRANSACTION);
                     match self.peek()? {
                         Some(tok) => match tok.token_type {
-                            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
+                            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => {
                                 Ok(Some(self.parse_nm()?))
                             }
                             _ => Ok(None),
@@ -1150,7 +1111,6 @@ impl<'a> Parser<'a> {
             TK_UNIQUE,
             TK_TRIGGER,
             TK_MATERIALIZED,
-            TK_TYPE,
             TK_ID
         );
         let mut temp = false;
@@ -1167,17 +1127,27 @@ impl<'a> Parser<'a> {
             TK_TRIGGER => self.parse_create_trigger(temp),
             TK_VIRTUAL => self.parse_create_virtual(),
             TK_INDEX | TK_UNIQUE => self.parse_create_index(),
-            TK_TYPE => self.parse_create_type(),
-            TK_ID if first_tok.to_utf8().eq_ignore_ascii_case("DOMAIN") => {
-                self.parse_create_domain()
-            }
             TK_ID if first_tok.to_utf8().eq_ignore_ascii_case("SEQUENCE") => {
                 self.parse_create_sequence()
             }
-            _ => Err(Error::ParseError(format!(
-                "unexpected token: {}",
-                first_tok.to_utf8()
-            )))?,
+            _ => {
+                let token = first_tok.clone();
+                Err(unexpected_token_error(
+                    &token,
+                    self.offset(),
+                    &[
+                        TK_TEMP,
+                        TK_TABLE,
+                        TK_VIRTUAL,
+                        TK_VIEW,
+                        TK_INDEX,
+                        TK_UNIQUE,
+                        TK_TRIGGER,
+                        TK_MATERIALIZED,
+                        TK_ID,
+                    ],
+                ))
+            }
         }
     }
 
@@ -1296,11 +1266,7 @@ impl<'a> Parser<'a> {
                 token_text,
                 offset,
                 expected_display: TokenType::format_expected_tokens(&[
-                    TK_ID,
-                    TK_STRING,
-                    TK_INDEXED,
-                    TK_JOIN_KW,
-                    TK_LBRACKET,
+                    TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW,
                 ]),
             });
         }
@@ -1333,51 +1299,21 @@ impl<'a> Parser<'a> {
     /// Like SQLite, the type name keeps the source text from its first word to
     /// its last one, comments and quotes included: both affect the affinity.
     fn parse_type(&mut self) -> Result<Option<Type>> {
-        let Some(token_type) = self.peek()?.map(|tok| tok.token_type) else {
-            return Ok(None);
-        };
+        // The peek moves the offset past the white space before the type name.
+        self.peek()?;
         let start = self.offset();
-        let is_struct_or_union =
-            |word: &str| word.eq_ignore_ascii_case("STRUCT") || word.eq_ignore_ascii_case("UNION");
-        let first_word_is_struct_or_union = match token_type.fallback_id_if_ok() {
-            TK_ID | TK_STRING => {
-                let tok = eat_assert!(self, TK_ID, TK_STRING);
-                is_struct_or_union(from_bytes_as_str(tok.as_bytes()))
-            }
-            TK_LBRACKET if !self.peeked_empty_brackets() => {
-                is_struct_or_union(self.parse_bracket_quoted_name()?.as_str())
-            }
-            _ => return Ok(None),
-        };
-        let mut end = self.offset();
-
-        // Inline STRUCT/UNION types (e.g. `col STRUCT(x INT)`) are only valid
-        // inside CREATE TYPE field lists (tracked by type_nesting_depth > 0).
-        // In column definitions and CAST expressions, reject them.
-        if first_word_is_struct_or_union && self.peek()?.is_some_and(|t| t.token_type == TK_LP) {
-            if self.type_nesting_depth == 0 {
-                return Err(Error::ParseError(
-                    "inline STRUCT/UNION column types are not supported; \
-                     use CREATE TYPE to define a named type first, then use the type name in the column definition".to_owned(),
-                ));
-            }
-            // Inside a CREATE TYPE field list — consume the field list but
-            // store only the bare type name. The nested fields are validated
-            // during schema loading (from_create_type), not here.
-            let _fields = self.parse_type_field_list()?;
-        }
-
+        let mut end = start;
         while let Some(tok) = self.peek()? {
             match tok.token_type.fallback_id_if_ok() {
                 TK_ID | TK_STRING => {
                     eat_assert!(self, TK_ID, TK_STRING);
                 }
-                TK_LBRACKET if !self.peeked_empty_brackets() => {
-                    self.parse_bracket_quoted_name()?;
-                }
                 _ => break,
             }
             end = self.offset();
+        }
+        if end == start {
+            return Ok(None);
         }
         let type_name = from_bytes(&self.lexer.input[start..end]);
 
@@ -1402,112 +1338,12 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Check for array suffix(es) [], [][], etc.
-        let mut array_dimensions = 0u32;
-        while self.peek()?.is_some_and(|t| t.token_type == TK_LBRACKET) {
-            eat_assert!(self, TK_LBRACKET);
-            eat_expect!(self, TK_RBRACKET);
-            array_dimensions += 1;
-        }
-        if array_dimensions > MAX_ARRAY_DIMENSIONS {
-            return Err(Error::Custom(format!(
-                "array type {type_name} has {array_dimensions} dimensions, but arrays have at most {MAX_ARRAY_DIMENSIONS}"
-            )));
-        }
-
         Ok(Some(Type {
+            namespace: None,
             name: type_name,
             size,
-            array_dimensions,
+            array_dimensions: 0,
         }))
-    }
-
-    /// Parse a parenthesized list of `name Type` pairs for STRUCT/UNION type declarations.
-    /// Expects the opening `(` to be the next token.
-    fn parse_type_field_list(&mut self) -> Result<Vec<TypeField>> {
-        self.type_nesting_depth += 1;
-        if self.type_nesting_depth > 32 {
-            self.type_nesting_depth -= 1;
-            return Err(Error::ParseError(
-                "STRUCT/UNION nesting depth exceeds maximum (32)".to_owned(),
-            ));
-        }
-        let result = self.parse_type_field_list_inner();
-        self.type_nesting_depth -= 1;
-        result
-    }
-
-    /// Parses `('label' [= id], ...) [IDENTITY n]`.
-    fn parse_enum_body(&mut self) -> Result<CreateTypeBody> {
-        let labels = self.parse_enum_label_list()?;
-        let identity =
-            match self.peek()? {
-                Some(tok)
-                    if tok.token_type.fallback_id_if_ok() == TK_ID
-                        && from_bytes_as_str(tok.as_bytes()).eq_ignore_ascii_case("IDENTITY") =>
-                {
-                    eat_assert!(self, TK_ID);
-                    let tok = eat_expect!(self, TK_INTEGER);
-                    let digits = from_bytes_as_str(tok.as_bytes());
-                    Some(digits.parse::<u64>().map_err(|_| {
-                        Error::ParseError(format!("invalid enum identity {digits}"))
-                    })?)
-                }
-                _ => None,
-            };
-        Ok(CreateTypeBody::Enum { labels, identity })
-    }
-
-    /// Parses `('label' [= id], ...)`.
-    fn parse_enum_label_list(&mut self) -> Result<Vec<EnumLabel>> {
-        eat_expect!(self, TK_LP);
-        let mut labels = Vec::new();
-        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_RP) {
-            eat_assert!(self, TK_RP);
-            return Ok(labels);
-        }
-        loop {
-            let tok = eat_expect!(self, TK_STRING);
-            let label = Name::from_bytes(tok.as_bytes()).as_str().to_owned();
-            let id = match self.peek()? {
-                Some(tok) if tok.token_type == TK_EQ => {
-                    eat_assert!(self, TK_EQ);
-                    Some(self.parse_signed_i64()?)
-                }
-                _ => None,
-            };
-            labels.push(EnumLabel { label, id });
-            match self.peek()? {
-                Some(tok) if tok.token_type == TK_COMMA => {
-                    eat_assert!(self, TK_COMMA);
-                }
-                _ => break,
-            }
-        }
-        eat_expect!(self, TK_RP);
-        Ok(labels)
-    }
-
-    fn parse_type_field_list_inner(&mut self) -> Result<Vec<TypeField>> {
-        eat_expect!(self, TK_LP);
-        let mut fields = Vec::new();
-        loop {
-            // Parse field name (use parse_nm to handle keywords-as-identifiers)
-            let name = self.parse_nm()?;
-            // Parse field type (recursive — allows nested STRUCT/UNION)
-            let field_type = self.parse_type()?.ok_or_else(|| {
-                Error::ParseError("expected type after field name in STRUCT/UNION".to_owned())
-            })?;
-            fields.push(TypeField { name, field_type });
-            match self.peek()? {
-                Some(tok) if tok.token_type == TK_COMMA => {
-                    eat_assert!(self, TK_COMMA);
-                }
-                _ => break,
-            }
-        }
-        eat_expect!(self, TK_RP);
-        Ok(fields)
     }
 
     /// SQLite understands these operators, listed in precedence1 order
@@ -1545,7 +1381,7 @@ impl<'a> Parser<'a> {
             TK_NOT => Ok(Some(3)), // NOT is 3 because of binary operator
             TK_EQ | TK_NE | TK_IS | TK_BETWEEN | TK_IN | TK_MATCH | TK_LIKE_KW | TK_ISNULL
             | TK_NOTNULL => Ok(Some(3)),
-            TK_LT | TK_GT | TK_LE | TK_GE | TK_ARRAY_CONTAINS | TK_ARRAY_OVERLAP => Ok(Some(4)),
+            TK_LT | TK_GT | TK_LE | TK_GE => Ok(Some(4)),
             TK_ESCAPE => Ok(None), // ESCAPE will be consumed after parsing MATCH|LIKE_KW
             TK_BITAND | TK_BITOR | TK_LSHIFT | TK_RSHIFT => Ok(Some(6)),
             TK_PLUS | TK_MINUS => Ok(Some(7)),
@@ -1553,7 +1389,6 @@ impl<'a> Parser<'a> {
             TK_CONCAT | TK_PTR => Ok(Some(9)),
             TK_COLLATE => Ok(Some(10)),
             // no need 11 because its for unary operators
-            TK_LBRACKET => Ok(Some(12)), // subscript: expr[n]
             _ => Ok(None),
         }
     }
@@ -1857,17 +1692,10 @@ impl<'a> Parser<'a> {
             TK_MINUS,
             TK_EXISTS,
             TK_CASE,
-            TK_LBRACKET,
             TK_DEFAULT,
         );
 
         let token_type = tok.token_type;
-        if self.domain_default_ends_at_not_null
-            && !matches!(token_type, TK_NOT | TK_BITNOT | TK_PLUS | TK_MINUS)
-        {
-            return self.with_domain_default_rule_off(|p| p.parse_expr_operand());
-        }
-
         match token_type {
             TK_DEFAULT => {
                 eat_assert!(self, TK_DEFAULT);
@@ -1937,7 +1765,6 @@ impl<'a> Parser<'a> {
             TK_EXISTS => self.parse_exists_expr(),
             TK_CASE => self.parse_case_expr(),
             TK_RAISE => self.parse_raise_expr(),
-            TK_LBRACKET => self.parse_bracket_quoted_name_expr(),
             tt => self.parse_name_or_function_call_expr(tt == TK_STRING),
         }
     }
@@ -2087,31 +1914,6 @@ impl<'a> Parser<'a> {
         Ok(Box::new(Expr::Raise(resolve, expr)))
     }
 
-    #[inline(never)]
-    fn parse_bracket_quoted_name_expr(&mut self) -> Result<Box<Expr>> {
-        // Bracket-quoted identifier: [name] or [multi word name],
-        // optionally qualified: [tbl].[col] or [db].[tbl].[col]
-        let name = self.parse_bracket_quoted_name()?;
-        let second_name = if self.peek()?.is_some_and(|t| t.token_type == TK_DOT) {
-            eat_assert!(self, TK_DOT);
-            Some(self.parse_nm()?)
-        } else {
-            None
-        };
-        let third_name =
-            if second_name.is_some() && self.peek()?.is_some_and(|t| t.token_type == TK_DOT) {
-                eat_assert!(self, TK_DOT);
-                Some(self.parse_nm()?)
-            } else {
-                None
-            };
-        match (second_name, third_name) {
-            (Some(second), Some(third)) => Ok(Box::new(Expr::DoublyQualified(name, second, third))),
-            (Some(second), None) => Ok(Box::new(Expr::Qualified(name, second))),
-            _ => Ok(Box::new(Expr::Id(name))),
-        }
-    }
-
     /// Parses a name, a qualified name, a string literal, or a function call.
     /// `can_be_lit_str` is true when the first token is a string.
     #[inline(never)]
@@ -2119,32 +1921,6 @@ impl<'a> Parser<'a> {
         // can be either Literal::String or Name - so we parse raw value early and decide later
         let tok = eat_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
         let name = tok.value;
-
-        // Check for ARRAY[...] literal
-        if name.eq_ignore_ascii_case(b"array") {
-            if let Some(tok) = self.peek()? {
-                if tok.token_type == TK_LBRACKET {
-                    eat_assert!(self, TK_LBRACKET);
-                    let elements = self.parse_expr_list()?;
-                    eat_expect!(self, TK_RBRACKET);
-                    // `parse_expr_list` left the tallest element's height.
-                    self.last_expr_height += 1;
-                    // Desugar ARRAY[...] into array(...) function call
-                    return Ok(Box::new(Expr::FunctionCall {
-                        name: Name::from_bytes(b"array"),
-                        distinctness: None,
-                        args: elements,
-                        order_by: vec![],
-                        within_group: vec![],
-                        filter_over: FunctionTail {
-                            filter_clause: None,
-                            over_clause: None,
-                        },
-                        schema_expr: Default::default(),
-                    }));
-                }
-            }
-        }
 
         let second_name = if let Some(tok) = self.peek()? {
             if tok.token_type == TK_DOT {
@@ -2265,7 +2041,7 @@ impl<'a> Parser<'a> {
             match tok.token_type.fallback_id_if_ok() {
                 TK_LP | TK_CAST | TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_NULL
                 | TK_BLOB | TK_FLOAT | TK_INTEGER | TK_VARIABLE | TK_CTIME_KW | TK_NOT
-                | TK_BITNOT | TK_PLUS | TK_MINUS | TK_EXISTS | TK_CASE | TK_LBRACKET => {}
+                | TK_BITNOT | TK_PLUS | TK_MINUS | TK_EXISTS | TK_CASE => {}
                 _ => break,
             }
 
@@ -2321,11 +2097,6 @@ impl<'a> Parser<'a> {
             // instead of wrapping it, so its height resets to 1.
             let mut leaf = false;
             if tok.token_type == TK_NOT {
-                if self.domain_default_ends_at_not_null
-                    && self.peeked_token_is_followed_by(TK_NULL)?
-                {
-                    break;
-                }
                 eat_assert!(self, TK_NOT);
                 tok = peek_expect!(
                     self, TK_BETWEEN, TK_IN, TK_MATCH, TK_LIKE_KW, TK_NULL, // `NOT NULL`
@@ -2343,8 +2114,7 @@ impl<'a> Parser<'a> {
                 TK_IS => self.parse_is_expr(result, pre)?,
                 TK_BETWEEN => self.parse_between_expr(result, not, pre)?,
                 TK_IN => {
-                    let (in_expr, in_expr_is_leaf) =
-                        self.with_domain_default_rule_off(|p| p.parse_in_expr(result, not))?;
+                    let (in_expr, in_expr_is_leaf) = self.parse_in_expr(result, not)?;
                     leaf = in_expr_is_leaf;
                     in_expr
                 }
@@ -2369,35 +2139,13 @@ impl<'a> Parser<'a> {
                     Box::new(Expr::Binary(result, op, self.parse_expr(pre + 1)?))
                 }
                 TK_COLLATE => Box::new(Expr::Collate(result, self.parse_collate()?.unwrap())),
-                TK_LBRACKET => {
-                    self.with_domain_default_rule_off(|p| p.parse_subscript_expr(result))?
-                }
                 tt @ (TK_OR | TK_AND | TK_EQ | TK_NE | TK_LT | TK_GT | TK_LE | TK_GE
                 | TK_BITAND | TK_BITOR | TK_LSHIFT | TK_RSHIFT | TK_PLUS | TK_MINUS
-                | TK_STAR | TK_SLASH | TK_REM | TK_ARRAY_CONTAINS | TK_ARRAY_OVERLAP
-                | TK_CONCAT) => {
+                | TK_STAR | TK_SLASH | TK_REM | TK_CONCAT) => {
                     eat_assert!(
-                        self,
-                        TK_OR,
-                        TK_AND,
-                        TK_EQ,
-                        TK_NE,
-                        TK_LT,
-                        TK_GT,
-                        TK_LE,
-                        TK_GE,
-                        TK_BITAND,
-                        TK_BITOR,
-                        TK_LSHIFT,
-                        TK_RSHIFT,
-                        TK_PLUS,
-                        TK_MINUS,
-                        TK_STAR,
-                        TK_SLASH,
-                        TK_REM,
-                        TK_ARRAY_CONTAINS,
-                        TK_ARRAY_OVERLAP,
-                        TK_CONCAT,
+                        self, TK_OR, TK_AND, TK_EQ, TK_NE, TK_LT, TK_GT, TK_LE, TK_GE, TK_BITAND,
+                        TK_BITOR, TK_LSHIFT, TK_RSHIFT, TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH,
+                        TK_REM, TK_CONCAT,
                     );
                     Box::new(Expr::Binary(
                         result,
@@ -2424,27 +2172,6 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
-    fn with_domain_default_rule_off<R>(&mut self, parse: impl FnOnce(&mut Self) -> R) -> R {
-        let ends_at_not_null = std::mem::replace(&mut self.domain_default_ends_at_not_null, false);
-        let result = parse(self);
-        self.domain_default_ends_at_not_null = ends_at_not_null;
-        result
-    }
-
-    fn peeked_token_is_followed_by(&mut self, token_type: TokenType) -> Result<bool> {
-        debug_assert!(self.peekable);
-        self.peekable = false;
-        let followed =
-            self.try_parse(
-                |p| match p.consume_lexer_without_whitespaces_or_comments() {
-                    None => Ok(false),
-                    Some(tok) => Ok(tok?.token_type == token_type),
-                },
-            );
-        self.peekable = true;
-        followed
-    }
-
     /// The operator of a binary expression whose operator is a single token
     /// that needs no further parsing, such as `+` or `OR`.
     fn binary_operator(token_type: TokenType) -> Operator {
@@ -2466,8 +2193,6 @@ impl<'a> Parser<'a> {
             TK_STAR => Operator::Multiply,
             TK_SLASH => Operator::Divide,
             TK_REM => Operator::Modulus,
-            TK_ARRAY_CONTAINS => Operator::ArrayContains,
-            TK_ARRAY_OVERLAP => Operator::ArrayOverlap,
             TK_CONCAT => Operator::Concat,
             _ => unreachable!("{token_type:?} is not a binary operator"),
         }
@@ -2664,48 +2389,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    #[inline(never)]
-    fn parse_subscript_expr(&mut self, lhs: Box<Expr>) -> Result<Box<Expr>> {
-        eat_assert!(self, TK_LBRACKET);
-        let first = self.parse_expr(0)?;
-        let first_height = self.last_expr_height;
-        // Slice syntax: expr[start:end]
-        if self.peek()?.is_some_and(|t| t.token_type == TK_COLON) {
-            eat_assert!(self, TK_COLON);
-            let second = self.parse_expr(0)?;
-            self.last_expr_height = first_height.max(self.last_expr_height);
-            eat_expect!(self, TK_RBRACKET);
-            // Desugar to array_slice(expr, start, end)
-            Ok(Box::new(Expr::FunctionCall {
-                name: Name::from_bytes(b"array_slice"),
-                distinctness: None,
-                args: vec![lhs, first, second],
-                order_by: vec![],
-                within_group: vec![],
-                filter_over: FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            }))
-        } else {
-            // Desugar expr[index] into array_element(expr, index)
-            eat_expect!(self, TK_RBRACKET);
-            Ok(Box::new(Expr::FunctionCall {
-                name: Name::from_bytes(b"array_element"),
-                distinctness: None,
-                args: vec![lhs, first],
-                order_by: vec![],
-                within_group: vec![],
-                filter_over: FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            }))
-        }
-    }
-
     fn parse_collate(&mut self) -> Result<Option<Name>> {
         if let Some(tok) = self.peek()? {
             if tok.token_type == TK_COLLATE {
@@ -2717,9 +2400,6 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
 
-        if self.peek()?.is_some_and(|t| t.token_type == TK_LBRACKET) {
-            return Ok(Some(self.parse_bracket_quoted_name()?));
-        }
         let tok = eat_expect!(self, TK_ID, TK_STRING);
         Ok(Some(Name::from_bytes(tok.as_bytes())))
     }
@@ -2868,7 +2548,7 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_AS);
                     Ok(Some(As::As(self.parse_nm()?)))
                 }
-                TK_STRING | TK_ID | TK_LBRACKET => Ok(Some(As::Elided(self.parse_nm()?))),
+                TK_STRING | TK_ID => Ok(Some(As::Elided(self.parse_nm()?))),
                 _ => Ok(None),
             },
         }
@@ -3142,22 +2822,13 @@ impl<'a> Parser<'a> {
     /// so that the large [SelectTable] values are not in this frame while a
     /// nested query is parsed.
     fn parse_select_table(&mut self) -> Result<Box<SelectTable>> {
-        let tok = peek_expect!(
-            self,
-            TK_ID,
-            TK_STRING,
-            TK_INDEXED,
-            TK_JOIN_KW,
-            TK_LP,
-            TK_LBRACKET,
-            TK_LATERAL
-        );
+        let tok = peek_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW, TK_LP, TK_LATERAL);
 
         // The results of the nested parsers go to the functions that make the
         // tables before they are unwrapped, so that this frame holds one copy.
         match tok.token_type.fallback_id_if_ok() {
             TK_LATERAL => self.parse_lateral_subquery_table(),
-            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => self.parse_named_table(),
+            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => self.parse_named_table(),
             TK_LP => {
                 eat_assert!(self, TK_LP);
                 match self.peek_no_eof()?.token_type {
@@ -3201,7 +2872,7 @@ impl<'a> Parser<'a> {
                     let exprs = self.parse_expr_list()?;
                     eat_expect!(self, TK_RP);
                     let alias = self.parse_as()?;
-                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias)))
+                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias, None)))
                 }
                 _ => {
                     let alias = self.parse_as()?;
@@ -3233,6 +2904,7 @@ impl<'a> Parser<'a> {
             select,
             alias,
             lateral,
+            set_operation_input: false,
         }))
     }
 
@@ -3307,11 +2979,8 @@ impl<'a> Parser<'a> {
             }
             tt => {
                 // dot STAR case
-                if tt == TK_ID
-                    || tt == TK_STRING
-                    || tt == TK_INDEXED
-                    || tt == TK_JOIN_KW
-                    || tt == TK_LBRACKET
+                if (tt == TK_ID || tt == TK_STRING || tt == TK_INDEXED || tt == TK_JOIN_KW)
+                    && self.peeked_name_is_followed_by_dot_star()
                 {
                     if let Ok(res) = self.mark(|p| -> Result<ResultColumn> {
                         let name = p.parse_nm()?;
@@ -3338,12 +3007,43 @@ impl<'a> Parser<'a> {
                     if text.is_empty() {
                         None
                     } else {
-                        Some(As::ImplicitColumnName(Name::exact(text.to_string())))
+                        Some(As::ImplicitColumnName(Name::exact_str(text)))
                     }
                 });
                 Ok(ResultColumn::Expr(expr, alias))
             }
         }
+    }
+
+    /// Whether `.` and `*` follow the peeked name, as in `t.*` or `[t].*`.
+    /// The parser stays where it is. [Self::parse_select_column] tries
+    /// `name.*` only when this is true, because a try that fails builds a
+    /// parse error, and the error allocates its message.
+    fn peeked_name_is_followed_by_dot_star(&mut self) -> bool {
+        // The parse of the expression reports a lexer error after the name.
+        self.peeked_token_is_followed_by(&[TK_DOT, TK_STAR])
+            .unwrap_or(false)
+    }
+
+    /// Whether the tokens after the peeked token are `token_types`, in this
+    /// order. The lexer reads them and then goes back, so the parser stays
+    /// where it is.
+    fn peeked_token_is_followed_by(&mut self, token_types: &[TokenType]) -> Result<bool> {
+        debug_assert!(self.peekable);
+        self.peekable = false;
+        let followed = self.try_parse(|p| {
+            for &token_type in token_types {
+                let Some(tok) = p.consume_lexer_without_whitespaces_or_comments() else {
+                    return Ok(false);
+                };
+                if tok?.token_type != token_type {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+        self.peekable = true;
+        followed
     }
 
     fn parse_select_columns(&mut self) -> Result<Vec<ResultColumn>> {
@@ -4016,9 +3716,7 @@ impl<'a> Parser<'a> {
         eat_assert!(self, TK_ANALYZE);
         let name = match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                    Some(self.parse_fullname(false)?)
-                }
+                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => Some(self.parse_fullname(false)?),
                 _ => None,
             },
             _ => None,
@@ -4069,7 +3767,7 @@ impl<'a> Parser<'a> {
                     tok.as_bytes(),
                 )))))
             }
-            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
+            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => {
                 Ok(Box::new(Expr::Name(self.parse_nm()?)))
             }
             // SQLite's pragma value grammar does not accept NULL
@@ -4127,7 +3825,7 @@ impl<'a> Parser<'a> {
 
         let name = match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => Some(self.parse_nm()?),
+                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => Some(self.parse_nm()?),
                 _ => None,
             },
             _ => None,
@@ -4173,7 +3871,6 @@ impl<'a> Parser<'a> {
             TK_MINUS,
             TK_ID,
             TK_INDEXED,
-            TK_LBRACKET,
         );
 
         match tok.token_type {
@@ -4634,59 +4331,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses `ALTER TYPE name ADD VALUE ...` or `ALTER TYPE name RENAME VALUE
-    /// ...`, after ALTER.
-    fn parse_alter_type(&mut self) -> Result<Stmt> {
-        eat_assert!(self, TK_TYPE);
-        let name_tok = eat_expect!(self, TK_ID);
-        let type_name = from_bytes(name_tok.as_bytes());
-        let tok = eat_expect!(self, TK_ADD, TK_RENAME);
-        let value = eat_expect!(self, TK_ID);
-        if !from_bytes_as_str(value.as_bytes()).eq_ignore_ascii_case("VALUE") {
-            return Err(Error::ParseError("expected VALUE".to_owned()));
-        }
-        let label = |parser: &mut Self| -> Result<String> {
-            let tok = eat_expect!(parser, TK_STRING);
-            Ok(Name::from_bytes(tok.as_bytes()).as_str().to_owned())
-        };
-        let body = match tok.token_type {
-            TK_ADD => {
-                let if_not_exists = self.parse_if_not_exists()?;
-                let new_label = label(self)?;
-                let position = match self.peek()? {
-                    Some(tok) if tok.token_type == TK_BEFORE => {
-                        eat_assert!(self, TK_BEFORE);
-                        Some(EnumPosition::Before(label(self)?))
-                    }
-                    Some(tok) if tok.token_type == TK_AFTER => {
-                        eat_assert!(self, TK_AFTER);
-                        Some(EnumPosition::After(label(self)?))
-                    }
-                    _ => None,
-                };
-                AlterTypeBody::AddValue {
-                    label: new_label,
-                    if_not_exists,
-                    position,
-                }
-            }
-            _ => {
-                let from = label(self)?;
-                eat_expect!(self, TK_TO);
-                AlterTypeBody::RenameValue {
-                    from,
-                    to: label(self)?,
-                }
-            }
-        };
-        Ok(Stmt::AlterType { type_name, body })
-    }
-
     fn parse_alter(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_ALTER);
-        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_TYPE) {
-            return self.parse_alter_type();
-        }
         eat_expect!(self, TK_TABLE);
         let tbl_name = self.parse_fullname(false)?;
         let tok = eat_expect!(self, TK_ADD, TK_DROP, TK_RENAME, TK_ALTER);
@@ -4718,9 +4364,7 @@ impl<'a> Parser<'a> {
                         eat_assert!(self, TK_COLUMNKW);
                         Some(self.parse_nm()?)
                     }
-                    TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                        Some(self.parse_nm()?)
-                    }
+                    TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => Some(self.parse_nm()?),
                     _ => None,
                 };
 
@@ -4844,15 +4488,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set(&mut self) -> Result<Set> {
-        let tok = peek_expect!(
-            self,
-            TK_LP,
-            TK_ID,
-            TK_STRING,
-            TK_JOIN_KW,
-            TK_INDEXED,
-            TK_LBRACKET
-        );
+        let tok = peek_expect!(self, TK_LP, TK_ID, TK_STRING, TK_JOIN_KW, TK_INDEXED,);
 
         match tok.token_type {
             TK_LP => {
@@ -4867,37 +4503,11 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let name = self.parse_nm()?;
-                // Check for array subscript: col[n] = value
-                // Desugar SET col[n] = val → SET col = array_set_element(col, n, val)
-                if self.peek()?.is_some_and(|t| t.token_type == TK_LBRACKET) {
-                    eat_assert!(self, TK_LBRACKET);
-                    let idx_expr = self.parse_expr(0)?;
-                    eat_expect!(self, TK_RBRACKET);
-                    eat_expect!(self, TK_EQ);
-                    let val_expr = self.parse_expr(0)?;
-                    let col_ref = Box::new(Expr::Id(name.clone()));
-                    Ok(Set {
-                        col_names: vec![name],
-                        expr: Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(b"array_set_element"),
-                            distinctness: None,
-                            args: vec![col_ref, idx_expr, val_expr],
-                            order_by: vec![],
-                            within_group: vec![],
-                            filter_over: FunctionTail {
-                                filter_clause: None,
-                                over_clause: None,
-                            },
-                            schema_expr: Default::default(),
-                        }),
-                    })
-                } else {
-                    eat_expect!(self, TK_EQ);
-                    Ok(Set {
-                        col_names: vec![name],
-                        expr: self.parse_expr(0)?,
-                    })
-                }
+                eat_expect!(self, TK_EQ);
+                Ok(Set {
+                    col_names: vec![name],
+                    expr: self.parse_expr(0)?,
+                })
             }
         }
     }
@@ -5199,180 +4809,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse `CREATE TYPE [IF NOT EXISTS] name AS STRUCT(...) | UNION(...) | ENUM(...)`
-    fn parse_create_type(&mut self) -> Result<Stmt> {
-        eat_assert!(self, TK_TYPE);
-        let if_not_exists = self.parse_if_not_exists()?;
-
-        // Parse type name
-        let name_tok = self.eat()?;
-        let type_name = match name_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-            _ => return Err(Error::ParseError("expected type name".to_owned())),
-        };
-
-        // Check for AS STRUCT/UNION syntax
-        if let Some(tok) = self.peek()? {
-            if tok.token_type == TK_AS {
-                eat_assert!(self, TK_AS);
-                let next = self.peek()?;
-                match next {
-                    Some(t) if t.token_type.fallback_id_if_ok() == TK_ID => {
-                        let kw = from_bytes_as_str(t.as_bytes());
-                        let is_struct = kw.eq_ignore_ascii_case("STRUCT");
-                        let is_union = kw.eq_ignore_ascii_case("UNION");
-                        let is_enum = kw.eq_ignore_ascii_case("ENUM");
-                        if !is_struct && !is_union && !is_enum {
-                            return Err(Error::ParseError(format!(
-                                "expected STRUCT, UNION or ENUM after AS, got {kw}"
-                            )));
-                        }
-                        eat_assert!(self, TK_ID);
-                        if is_enum {
-                            return Ok(Stmt::CreateType {
-                                if_not_exists,
-                                type_name,
-                                body: self.parse_enum_body()?,
-                            });
-                        }
-                        let fields = self.parse_type_field_list()?;
-                        let body = if is_struct {
-                            CreateTypeBody::Struct(fields)
-                        } else {
-                            CreateTypeBody::Union(fields)
-                        };
-                        return Ok(Stmt::CreateType {
-                            if_not_exists,
-                            type_name,
-                            body,
-                        });
-                    }
-                    _ => {
-                        return Err(Error::ParseError(
-                            "expected STRUCT, UNION or ENUM after AS".to_owned(),
-                        ))
-                    }
-                }
-            }
-        }
-
-        Err(Error::ParseError(
-            "expected AS STRUCT, UNION or ENUM after the type name".to_owned(),
-        ))
-    }
-
-    /// Parse `CREATE DOMAIN [IF NOT EXISTS] name AS base_type
-    ///     [DEFAULT expr]
-    ///     [NOT NULL | NULL]
-    ///     [[CONSTRAINT name] CHECK (expr)]...`
-    fn parse_create_domain(&mut self) -> Result<Stmt> {
-        // Eat 'DOMAIN' (which is TK_ID)
-        eat_assert!(self, TK_ID);
-        let if_not_exists = self.parse_if_not_exists()?;
-
-        // Parse domain name
-        let name_tok = self.eat()?;
-        let domain_name = match name_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-            _ => return Err(Error::ParseError("expected domain name".to_owned())),
-        };
-
-        // Eat AS keyword
-        eat_expect!(self, TK_AS);
-
-        // Parse base type name (any identifier — primitive, custom type, or another domain)
-        let base_tok = self.eat()?;
-        let base_type = match base_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-            _ => return Err(Error::ParseError("expected base type name".to_owned())),
-        };
-
-        let mut default = None;
-        let mut not_null = false;
-        let mut has_null = false;
-        let mut has_default = false;
-        let mut constraints = Vec::new();
-
-        // Parse optional clauses: DEFAULT, NOT NULL, NULL, CONSTRAINT/CHECK
-        loop {
-            match self.peek()? {
-                Some(tok) if tok.token_type == TK_DEFAULT => {
-                    eat_assert!(self, TK_DEFAULT);
-                    if has_default {
-                        return Err(Error::ParseError(
-                            "multiple DEFAULT clauses in domain definition".to_owned(),
-                        ));
-                    }
-                    self.domain_default_ends_at_not_null = true;
-                    let expr = self.parse_expr(0);
-                    self.domain_default_ends_at_not_null = false;
-                    default = Some(expr?);
-                    has_default = true;
-                }
-                Some(tok) if tok.token_type == TK_NOT => {
-                    eat_assert!(self, TK_NOT);
-                    eat_expect!(self, TK_NULL);
-                    if has_null {
-                        return Err(Error::ParseError(
-                            "conflicting NULL/NOT NULL clauses in domain definition".to_owned(),
-                        ));
-                    }
-                    if not_null {
-                        return Err(Error::ParseError(
-                            "duplicate NOT NULL clause in domain definition".to_owned(),
-                        ));
-                    }
-                    not_null = true;
-                }
-                Some(tok) if tok.token_type == TK_NULL => {
-                    eat_assert!(self, TK_NULL);
-                    if not_null {
-                        return Err(Error::ParseError(
-                            "conflicting NULL/NOT NULL clauses in domain definition".to_owned(),
-                        ));
-                    }
-                    has_null = true;
-                }
-                Some(tok) if tok.token_type == TK_CONSTRAINT => {
-                    eat_assert!(self, TK_CONSTRAINT);
-                    let cname_tok = self.eat()?;
-                    let cname = match cname_tok {
-                        Some(t) if t.token_type == TK_ID => from_bytes(t.as_bytes()),
-                        _ => return Err(Error::ParseError("expected constraint name".to_owned())),
-                    };
-                    eat_expect!(self, TK_CHECK);
-                    eat_expect!(self, TK_LP);
-                    let check_expr = self.parse_expr(0)?;
-                    eat_expect!(self, TK_RP);
-                    constraints.push(DomainConstraint {
-                        name: Some(cname),
-                        check: check_expr,
-                    });
-                }
-                Some(tok) if tok.token_type == TK_CHECK => {
-                    eat_assert!(self, TK_CHECK);
-                    eat_expect!(self, TK_LP);
-                    let check_expr = self.parse_expr(0)?;
-                    eat_expect!(self, TK_RP);
-                    constraints.push(DomainConstraint {
-                        name: None,
-                        check: check_expr,
-                    });
-                }
-                _ => break,
-            }
-        }
-
-        Ok(Stmt::CreateDomain {
-            if_not_exists,
-            domain_name,
-            base_type,
-            default,
-            not_null,
-            constraints,
-        })
-    }
-
     fn parse_create_sequence(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_ID); // eat SEQUENCE
         let if_not_exists = self.parse_if_not_exists()?;
@@ -5477,7 +4913,7 @@ impl<'a> Parser<'a> {
 
     fn parse_drop_stmt(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_DROP);
-        let tok = peek_expect!(self, TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_TYPE, TK_ID);
+        let tok = peek_expect!(self, TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_ID);
 
         match tok.token_type {
             TK_TABLE => {
@@ -5516,32 +4952,6 @@ impl<'a> Parser<'a> {
                     view_name,
                 })
             }
-            TK_TYPE => {
-                eat_assert!(self, TK_TYPE);
-                let if_exists = self.parse_if_exists()?;
-                let name_tok = self.eat()?;
-                let type_name = match name_tok {
-                    Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-                    _ => return Err(Error::ParseError("expected type name".to_owned())),
-                };
-                Ok(Stmt::DropType {
-                    if_exists,
-                    type_name,
-                })
-            }
-            TK_ID if tok.to_utf8().eq_ignore_ascii_case("DOMAIN") => {
-                eat_assert!(self, TK_ID);
-                let if_exists = self.parse_if_exists()?;
-                let name_tok = self.eat()?;
-                let domain_name = match name_tok {
-                    Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
-                    _ => return Err(Error::ParseError("expected domain name".to_owned())),
-                };
-                Ok(Stmt::DropDomain {
-                    if_exists,
-                    domain_name,
-                })
-            }
             TK_ID if tok.to_utf8().eq_ignore_ascii_case("SEQUENCE") => {
                 eat_assert!(self, TK_ID);
                 let if_exists = self.parse_if_exists()?;
@@ -5551,10 +4961,14 @@ impl<'a> Parser<'a> {
                     seq_name,
                 })
             }
-            _ => Err(Error::ParseError(format!(
-                "unexpected token: {}",
-                tok.to_utf8()
-            )))?,
+            _ => {
+                let token = tok.clone();
+                Err(unexpected_token_error(
+                    &token,
+                    self.offset(),
+                    &[TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_ID],
+                ))
+            }
         }
     }
 
@@ -5603,6 +5017,7 @@ impl<'a> Parser<'a> {
 
         Ok(Stmt::Insert {
             overriding_system_value: false,
+            default_columns: vec![],
             with,
             or_conflict: resolve_type,
             tbl_name,
@@ -5648,7 +5063,7 @@ impl<'a> Parser<'a> {
         eat_assert!(self, TK_REINDEX);
         match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_JOIN_KW | TK_INDEXED | TK_LBRACKET => Ok(Stmt::Reindex {
+                TK_ID | TK_STRING | TK_JOIN_KW | TK_INDEXED => Ok(Stmt::Reindex {
                     name: Some(self.parse_reindex_fullname()?),
                 }),
                 _ => Ok(Stmt::Reindex { name: None }),
@@ -6445,7 +5860,7 @@ mod tests {
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
-                                    type_name: Some(Type {
+                                    type_name: Some(Type { namespace: None,
                                         name: "INTEGER".to_owned(),
                                         size: None,
                                         array_dimensions: 0,
@@ -6474,7 +5889,7 @@ mod tests {
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
-                                    type_name: Some(Type {
+                                    type_name: Some(Type { namespace: None,
                                         name: "VARCHAR".to_owned(),
                                         size: Some(TypeSize::MaxSize(Box::new(Expr::Literal(
                                             Literal::Numeric("255".to_owned()),
@@ -6505,7 +5920,7 @@ mod tests {
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::Cast {
                                     expr: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
-                                    type_name: Some(Type {
+                                    type_name: Some(Type { namespace: None,
                                         name: "DECIMAL".to_owned(),
                                         size: Some(TypeSize::TypeSize(
                                             Box::new(Expr::Literal(Literal::Numeric(
@@ -9873,6 +9288,7 @@ mod tests {
                                         Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
                                     ],
                                     None,
+                                    None,
                                 )),
                                 joins: vec![]
                             }),
@@ -9920,6 +9336,7 @@ mod tests {
                                     },
                                     alias: None,
                                     lateral: false,
+                                    set_operation_input: false,
                                 }),
                                 joins: vec![]
                             }),
@@ -10607,6 +10024,7 @@ mod tests {
                                                 Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
                                             ],
                                             None,
+                                            None,
                                         )),
                                         constraint: None,
                                     }
@@ -10663,6 +10081,7 @@ mod tests {
                                             },
                                             alias: None,
                                             lateral: false,
+                                            set_operation_input: false,
                                         }),
                                         constraint: None,
                                     }
@@ -11244,7 +10663,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11259,7 +10678,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11281,7 +10700,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11305,7 +10724,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11330,7 +10749,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11355,7 +10774,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11377,7 +10796,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11400,7 +10819,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11423,7 +10842,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11446,7 +10865,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11469,7 +10888,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11492,7 +10911,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11515,7 +10934,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11538,7 +10957,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11565,7 +10984,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11606,7 +11025,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11647,7 +11066,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11688,7 +11107,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11729,7 +11148,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11770,7 +11189,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11811,7 +11230,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11852,7 +11271,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11882,7 +11301,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11912,7 +11331,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11942,7 +11361,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11972,7 +11391,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -11994,7 +11413,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -12018,7 +11437,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -12042,7 +11461,7 @@ mod tests {
                     name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
-                        col_type: Some(Type {
+                        col_type: Some(Type { namespace: None,
                             name: "INTEGER".to_owned(),
                             size: None,
                             array_dimensions: 0,
@@ -12068,7 +11487,7 @@ mod tests {
                         old: Name::exact("bar".to_owned()),
                         new: ColumnDefinition {
                             col_name: Name::exact("baz".to_owned()),
-                            col_type: Some(Type {
+                            col_type: Some(Type { namespace: None,
                                 name: "INTEGER".to_owned(),
                                 size: None,
                                 array_dimensions: 0,
@@ -12234,7 +11653,7 @@ mod tests {
                         columns: vec![
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12276,7 +11695,7 @@ mod tests {
                         columns: vec![
                             ColumnDefinition {
                                 col_name: Name::exact("bar".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12294,7 +11713,7 @@ mod tests {
                             },
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12340,7 +11759,7 @@ mod tests {
                             },
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -12380,7 +11799,7 @@ mod tests {
                             },
                             ColumnDefinition {
                                 col_name: Name::exact("baz".to_owned()),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -13243,6 +12662,7 @@ mod tests {
                 b"INSERT INTO foo VALUES (1, 2)".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: None,
                     or_conflict: None,
                     tbl_name: QualifiedName {
@@ -13272,6 +12692,7 @@ mod tests {
                 b"REPLACE INTO foo VALUES (1, 2)".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: None,
                     or_conflict: Some(ResolveType::Replace),
                     tbl_name: QualifiedName {
@@ -13301,6 +12722,7 @@ mod tests {
                 b"WITH test AS (SELECT 1) INSERT INTO foo DEFAULT VALUES RETURNING bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: Some(With {
                         recursive: false,
                         ctes: vec![
@@ -13350,6 +12772,7 @@ mod tests {
                 b"WITH test AS (SELECT 1) REPLACE INTO foo DEFAULT VALUES RETURNING bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: Some(With {
                         recursive: false,
                         ctes: vec![
@@ -13522,7 +12945,7 @@ mod tests {
                         columns: vec![
                             ColumnDefinition {
                                 col_name: Name::from_string("\"enabled\""),
-                                col_type: Some(Type {
+                                col_type: Some(Type { namespace: None,
                                     name: "INTEGER".to_owned(),
                                     size: None,
                                     array_dimensions: 0,
@@ -13599,20 +13022,6 @@ mod tests {
     }
 
     #[test]
-    fn test_inline_struct_rejected() {
-        let sql = b"CREATE TABLE t(s STRUCT(x INT, y TEXT)) STRICT";
-        let err = Parser::new(sql).next().unwrap().unwrap_err();
-        assert!(err.to_string().contains("inline STRUCT/UNION"));
-    }
-
-    #[test]
-    fn test_inline_union_rejected() {
-        let sql = b"CREATE TABLE t(u UNION(i INT, t TEXT)) STRICT";
-        let err = Parser::new(sql).next().unwrap().unwrap_err();
-        assert!(err.to_string().contains("inline STRUCT/UNION"));
-    }
-
-    #[test]
     fn test_delete_and_update_reject_limit_and_order_by() {
         // Default SQLite builds (without SQLITE_ENABLE_UPDATE_DELETE_LIMIT)
         // reject LIMIT and ORDER BY on DELETE and UPDATE.
@@ -13639,312 +13048,34 @@ mod tests {
         }
     }
 
+    /// The PostgreSQL translator writes -1 as a literal with a sign. A sign
+    /// before such a literal after DEFAULT must be written so that it parses
+    /// again.
     #[test]
-    fn test_create_type_as_struct() {
-        let sql = b"CREATE TYPE point AS STRUCT(x INT, y INT)";
-        let cmd = Parser::new(sql).next().unwrap().unwrap();
-        if let Cmd::Stmt(Stmt::CreateType {
-            type_name, body, ..
-        }) = cmd
-        {
-            assert_eq!(type_name, "point");
-            match body {
-                CreateTypeBody::Struct(fields) => {
-                    assert_eq!(fields.len(), 2);
-                    assert_eq!(fields[0].name.to_string(), "x");
-                    assert_eq!(fields[1].name.to_string(), "y");
-                }
-                _ => panic!("expected Struct body"),
-            }
-        } else {
-            panic!("expected CreateType");
-        }
-    }
-
-    #[test]
-    fn test_create_type_as_union() {
-        let sql = b"CREATE TYPE platform AS UNION(telegram INT, slack TEXT)";
-        let cmd = Parser::new(sql).next().unwrap().unwrap();
-        if let Cmd::Stmt(Stmt::CreateType {
-            type_name, body, ..
-        }) = cmd
-        {
-            assert_eq!(type_name, "platform");
-            match body {
-                CreateTypeBody::Union(fields) => {
-                    assert_eq!(fields.len(), 2);
-                    assert_eq!(fields[0].name.to_string(), "telegram");
-                    assert_eq!(fields[1].name.to_string(), "slack");
-                }
-                _ => panic!("expected Union body"),
-            }
-        } else {
-            panic!("expected CreateType");
-        }
-    }
-
-    #[test]
-    fn test_create_type_as_enum() {
-        let sql = b"CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
-        let cmd = Parser::new(sql).next().unwrap().unwrap();
-        let Cmd::Stmt(Stmt::CreateType {
-            type_name, body, ..
-        }) = cmd
+    fn test_default_of_a_sign_before_a_signed_number_parses_again() {
+        let mut cmd = Parser::new(b"ALTER TABLE t ADD COLUMN n DEFAULT -1")
+            .next()
+            .unwrap()
+            .unwrap();
+        let Cmd::Stmt(Stmt::AlterTable(AlterTable {
+            body: AlterTableBody::AddColumn(definition),
+            ..
+        })) = &mut cmd
         else {
-            panic!("expected CreateType");
+            panic!("ALTER TABLE ADD COLUMN parses as such");
         };
-        assert_eq!(type_name, "mood");
-        assert_eq!(
-            body,
-            CreateTypeBody::Enum {
-                labels: vec![
-                    EnumLabel {
-                        label: "sad".to_string(),
-                        id: Some(3)
-                    },
-                    EnumLabel {
-                        label: "ok".to_string(),
-                        id: None
-                    },
-                    EnumLabel {
-                        label: "it's".to_string(),
-                        id: Some(-7)
-                    },
-                ],
-                identity: None
-            }
+        let ColumnConstraint::Default(default) = &mut definition.constraints[0].constraint else {
+            panic!("the constraint is the DEFAULT");
+        };
+        **default = Expr::Unary(
+            UnaryOperator::Negative,
+            Box::new(Expr::Literal(Literal::Numeric("-1".to_owned()))),
         );
-    }
-
-    #[test]
-    fn test_create_type_as_enum_with_identity() {
-        let sql = "CREATE TYPE mood AS ENUM ('sad' = 1) IDENTITY 18446744073709551615";
-        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
-        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
-            panic!("expected CreateType");
-        };
-        let CreateTypeBody::Enum { identity, .. } = body else {
-            panic!("expected Enum body");
-        };
-        assert_eq!(*identity, Some(u64::MAX));
-        let again = Parser::new(cmd.to_string().as_bytes())
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(cmd, again);
-        assert!(Parser::new(b"CREATE TYPE mood AS ENUM ('sad') IDENTITY -1")
-            .next()
-            .unwrap()
-            .is_err());
-    }
-
-    #[test]
-    fn test_alter_type_add_value_and_rename_value() {
-        for (sql, expected) in [
-            (
-                "ALTER TYPE mood ADD VALUE 'meh'",
-                AlterTypeBody::AddValue {
-                    label: "meh".to_string(),
-                    if_not_exists: false,
-                    position: None,
-                },
-            ),
-            (
-                "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'it''s' BEFORE 'ok'",
-                AlterTypeBody::AddValue {
-                    label: "it's".to_string(),
-                    if_not_exists: true,
-                    position: Some(EnumPosition::Before("ok".to_string())),
-                },
-            ),
-            (
-                "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'",
-                AlterTypeBody::AddValue {
-                    label: "meh".to_string(),
-                    if_not_exists: false,
-                    position: Some(EnumPosition::After("sad".to_string())),
-                },
-            ),
-            (
-                "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'",
-                AlterTypeBody::RenameValue {
-                    from: "sad".to_string(),
-                    to: "blue".to_string(),
-                },
-            ),
-        ] {
-            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
-            let Cmd::Stmt(Stmt::AlterType { type_name, body }) = &cmd else {
-                panic!("expected AlterType for {sql}");
-            };
-            assert_eq!(type_name, "mood");
-            assert_eq!(*body, expected, "{sql}");
-            let again = Parser::new(cmd.to_string().as_bytes())
-                .next()
-                .unwrap()
-                .unwrap();
-            assert_eq!(cmd, again, "{sql}");
-        }
-    }
-
-    #[test]
-    fn test_alter_type_rejects_other_forms() {
-        for sql in [
-            "ALTER TYPE mood ADD 'meh'",
-            "ALTER TYPE mood ADD VALUE meh",
-            "ALTER TYPE mood ADD VALUE 'a' BEFORE",
-            "ALTER TYPE mood RENAME VALUE 'a'",
-            "ALTER TYPE mood RENAME TO other",
-            "ALTER TYPE mood DROP VALUE 'a'",
-        ] {
-            assert!(
-                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
-                "{sql} was accepted"
-            );
-        }
-    }
-
-    #[test]
-    fn test_create_type_as_enum_takes_the_smallest_and_the_largest_id() {
-        for (sql, id) in [
-            (
-                "CREATE TYPE e AS ENUM ('a' = -9223372036854775808)",
-                i64::MIN,
-            ),
-            (
-                "CREATE TYPE e AS ENUM ('a' = 9223372036854775807)",
-                i64::MAX,
-            ),
-        ] {
-            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
-            let Cmd::Stmt(Stmt::CreateType {
-                body: CreateTypeBody::Enum { labels, .. },
-                ..
-            }) = cmd
-            else {
-                panic!("expected an enum");
-            };
-            assert_eq!(labels[0].id, Some(id));
-        }
-        for sql in [
-            "CREATE TYPE e AS ENUM ('a' = 9223372036854775808)",
-            "CREATE TYPE e AS ENUM ('a' = -9223372036854775809)",
-        ] {
-            assert!(
-                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
-                "{sql}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_create_type_as_enum_without_labels() {
-        let sql = "CREATE TYPE empty_mood AS ENUM ()";
-        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
-        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
-            panic!("expected CreateType");
-        };
-        assert_eq!(
-            *body,
-            CreateTypeBody::Enum {
-                labels: Vec::new(),
-                identity: None
-            }
-        );
-        let again = Parser::new(cmd.to_string().as_bytes())
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(cmd, again);
-    }
-
-    #[test]
-    fn test_create_type_as_enum_round_trips_through_sql() {
-        let sql = "CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
-        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
         let written = cmd.to_string();
-        let again = Parser::new(written.as_bytes()).next().unwrap().unwrap();
-        assert_eq!(cmd, again);
-    }
-
-    #[test]
-    fn test_create_type_as_enum_rejects_a_label_that_is_not_a_string() {
-        for sql in [
-            "CREATE TYPE mood AS ENUM (sad)",
-            "CREATE TYPE mood AS ENUM ('sad' = ok)",
-            "CREATE TYPE mood AS ENUM ('sad',)",
-            "CREATE TYPE mood AS ENUM ('sad'",
-        ] {
-            assert!(
-                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
-                "{sql} was accepted"
-            );
-        }
-    }
-
-    #[test]
-    fn test_create_domain_not_null_after_default_is_not_part_of_default() {
-        for (sql, expected_default, expected_not_null) in [
-            ("CREATE DOMAIN n AS int DEFAULT 3 NOT NULL", "3", true),
-            ("CREATE DOMAIN n AS int DEFAULT (3) NOT NULL", "(3)", true),
-            (
-                "CREATE DOMAIN n AS int DEFAULT 1 + 2 NOT NULL CHECK (value > 0)",
-                "1 + 2",
-                true,
-            ),
-            ("CREATE DOMAIN n AS text DEFAULT 'x' NOT NULL", "'x'", true),
-            (
-                "CREATE DOMAIN n AS int DEFAULT 1 OR 0 NOT NULL",
-                "1 OR 0",
-                true,
-            ),
-            (
-                "CREATE DOMAIN n AS int DEFAULT 1 AND 1 NOT NULL",
-                "1 AND 1",
-                true,
-            ),
-            (
-                "CREATE DOMAIN n AS int DEFAULT NOT 0 NOT NULL",
-                "NOT 0",
-                true,
-            ),
-            ("CREATE DOMAIN n AS int DEFAULT -x NOT NULL", "- x", true),
-            (
-                "CREATE DOMAIN n AS int DEFAULT coalesce(x NOT NULL, 1) NOT NULL",
-                "coalesce (x NOTNULL, 1)",
-                true,
-            ),
-            (
-                "CREATE DOMAIN n AS int DEFAULT CASE WHEN x NOT NULL THEN 1 END NOT NULL",
-                "CASE WHEN x NOTNULL THEN 1 END",
-                true,
-            ),
-            (
-                "CREATE DOMAIN n AS int DEFAULT 1 IN (x NOT NULL) NOT NULL",
-                "1 IN (x NOTNULL)",
-                true,
-            ),
-            (
-                "CREATE DOMAIN n AS int DEFAULT (3 NOT NULL)",
-                "(3 NOTNULL)",
-                false,
-            ),
-            (
-                "CREATE DOMAIN n AS int DEFAULT 3 NOTNULL",
-                "3 NOTNULL",
-                false,
-            ),
-        ] {
-            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
-            let Cmd::Stmt(Stmt::CreateDomain {
-                default, not_null, ..
-            }) = cmd
-            else {
-                panic!("expected CreateDomain for {sql}");
-            };
-            assert_eq!(default.unwrap().to_string(), expected_default, "{sql}");
-            assert_eq!(not_null, expected_not_null, "{sql}");
-        }
+        assert!(
+            Parser::new(written.as_bytes()).next().unwrap().is_ok(),
+            "{written}"
+        );
     }
 
     #[test]

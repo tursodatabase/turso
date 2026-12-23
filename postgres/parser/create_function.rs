@@ -8,18 +8,18 @@
 
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
-use crate::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_TOO_MANY_ARGUMENTS,
-    SQLSTATE_UNDEFINED_OBJECT,
-};
-use crate::{FunctionTypeUse, ParseError};
+use crate::ParseError;
 use pg_query::protobuf::{
-    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode, TypeName,
+    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
     VariableSetKind,
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
+    ERRCODE_UNDEFINED_OBJECT,
+};
 
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
 /// the error for the first feature that tursopg does not support. Ok when
@@ -39,16 +39,14 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     let language = function_language(&options, stmt)?;
     let is_sql = language == "sql";
     let parameters = function_parameters(stmt)?;
-    let mut parameter_types = Vec::with_capacity(parameters.len());
     for (position, parameter) in parameters.iter().enumerate() {
-        parameter_types.push(check_parameter_type(parameter, is_sql)?);
         check_parameter_name(parameter, &parameters[..position])?;
     }
-    let result_type = check_result_type(stmt, &parameters, &parameter_types, is_sql)?;
+    check_result_type(stmt, &parameters)?;
     let returns_set = stmt.return_type.as_ref().is_some_and(|t| t.setof);
     if options.contains_key("rows") && !returns_set {
         return Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "ROWS is not applicable when function does not return a set".to_string(),
         ));
     }
@@ -56,7 +54,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     // checked.
     if parameters.len() > FUNC_MAX_ARGS {
         return Err(ParseError::sqlstate(
-            SQLSTATE_TOO_MANY_ARGUMENTS,
+            ERRCODE_TOO_MANY_ARGUMENTS,
             format!("functions cannot have more than {FUNC_MAX_ARGS} arguments"),
         ));
     }
@@ -86,11 +84,11 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     if let Some(statements) = &body_statements {
         check_body_statements(statements)?;
     }
-    for (parameter, class) in parameters.iter().zip(&parameter_types) {
-        check_parameter_features(parameter, class)?;
+    for parameter in &parameters {
+        check_parameter_features(parameter)?;
     }
-    if let Some(class) = &result_type {
-        check_result_features(stmt, class)?;
+    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
+        return Err(ParseError::not_supported("RETURNS SETOF"));
     }
     check_option_features(&stmt.options, !parameters.is_empty())
 }
@@ -113,7 +111,7 @@ fn function_options(
         if let Some(def) = by_name.get(name) {
             if numeric_value(def)? <= 0.0 {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("{clause} must be positive"),
                 ));
             }
@@ -148,7 +146,7 @@ fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
         Some(Node::Integer(integer)) => Ok(integer.ival as f64),
         Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
             ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("invalid number: {}", float.fval),
             )
         }),
@@ -170,14 +168,14 @@ fn function_language(
             return Ok("sql".to_string());
         }
         return Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
             "no language specified".to_string(),
         ));
     };
     let language = string_value(def)?;
     if !matches!(language, "sql" | "plpgsql" | "c" | "internal") {
         return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("language \"{language}\" does not exist"),
         ));
     }
@@ -206,85 +204,22 @@ fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParamet
         .collect()
 }
 
-/// The class of a parameter's type, or PostgreSQL's error for a type that a
-/// parameter cannot have.
-fn check_parameter_type(
-    parameter: &FunctionParameter,
-    is_sql: bool,
-) -> Result<TypeClass, ParseError> {
-    let type_name = parameter
-        .arg_type
-        .as_ref()
-        .ok_or_else(|| ParseError::internal_error("function parameter without a type"))?;
-    match classify_type(type_name)? {
-        TypeClass::Pseudo(name) if is_sql => Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_FUNCTION_DEFINITION,
-            format!("SQL functions cannot have arguments of type {name}"),
-        )),
-        TypeClass::NotBuiltIn { schema, name } => Err(ParseError::UnresolvedFunctionType {
-            schema,
-            name,
-            full_name: type_name_text(type_name)?,
-            is_array: !type_name.array_bounds.is_empty(),
-            used_as: FunctionTypeUse::Parameter,
-        }),
-        class => Ok(class),
-    }
-}
-
-/// The class of the result type, or PostgreSQL's error for a function
-/// without a result type or with a type that a result cannot have. A
-/// function with OUT parameters can leave out its result type.
+/// Rejects a function with no RETURNS clause and no OUT parameter, as PostgreSQL does.
+/// Example: `CREATE FUNCTION f() LANGUAGE sql AS 'SELECT 1'` fails with 42P13.
 fn check_result_type(
     stmt: &CreateFunctionStmt,
     parameters: &[&FunctionParameter],
-    parameter_types: &[TypeClass],
-    is_sql: bool,
-) -> Result<Option<TypeClass>, ParseError> {
-    let invalid =
-        |message: String| ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message);
-    let Some(type_name) = &stmt.return_type else {
-        if parameters
-            .iter()
-            .any(|parameter| is_output(parameter.mode()))
-        {
-            return Ok(None);
-        }
-        return Err(invalid(
+) -> Result<(), ParseError> {
+    let has_output_parameter = parameters
+        .iter()
+        .any(|parameter| is_output(parameter.mode()));
+    if stmt.return_type.is_none() && !has_output_parameter {
+        return Err(ParseError::sqlstate(
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
             "function result type must be specified".to_string(),
         ));
-    };
-    match classify_type(type_name)? {
-        // PostgreSQL finds the result type from the types of the arguments.
-        // Which polymorphic parameter types determine which result types is
-        // left to the rejection of polymorphic parameters.
-        TypeClass::Polymorphic(_)
-            if !parameter_types
-                .iter()
-                .any(|class| matches!(class, TypeClass::Polymorphic(_))) =>
-        {
-            Err(invalid("cannot determine result data type".to_string()))
-        }
-        // SQL functions cannot have internal parameters.
-        TypeClass::Pseudo(name) if name == "internal" => Err(invalid(
-            "unsafe use of pseudo-type \"internal\"".to_string(),
-        )),
-        TypeClass::Pseudo(name) if is_sql && !matches!(name.as_str(), "record" | "void") => {
-            Err(invalid(format!("SQL functions cannot return type {name}")))
-        }
-        TypeClass::NotBuiltIn { schema, name } => Err(ParseError::UnresolvedFunctionType {
-            schema,
-            name,
-            full_name: type_name_text(type_name)?,
-            is_array: !type_name.array_bounds.is_empty(),
-            used_as: if type_name.setof {
-                FunctionTypeUse::SetofResult
-            } else {
-                FunctionTypeUse::Result
-            },
-        }),
-        class => Ok(Some(class)),
     }
+    Ok(())
 }
 
 fn is_output(mode: FunctionParameterMode) -> bool {
@@ -304,7 +239,7 @@ fn function_body<'a>(
     is_sql: bool,
 ) -> Result<Option<&'a str>, ParseError> {
     let invalid = |message: &str| {
-        ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message.to_string())
+        ParseError::sqlstate(ERRCODE_INVALID_FUNCTION_DEFINITION, message.to_string())
     };
     let Some(as_item) = options.get("as") else {
         if stmt.sql_body.is_none() {
@@ -336,7 +271,7 @@ fn function_body<'a>(
 fn parse_body(body: &str) -> Result<pg_query::ParseResult, ParseError> {
     pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| {
         ParseError::sqlstate(
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
             match error {
                 pg_query::Error::Parse(message) => message,
                 error => error.to_string(),
@@ -409,17 +344,14 @@ fn check_parameter_name(
     });
     if used {
         return Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            ERRCODE_INVALID_FUNCTION_DEFINITION,
             format!("parameter name \"{}\" used more than once", parameter.name),
         ));
     }
     Ok(())
 }
 
-fn check_parameter_features(
-    parameter: &FunctionParameter,
-    class: &TypeClass,
-) -> Result<(), ParseError> {
+fn check_parameter_features(parameter: &FunctionParameter) -> Result<(), ParseError> {
     match parameter.mode() {
         FunctionParameterMode::FuncParamOut => {
             return Err(ParseError::not_supported("an OUT parameter"))
@@ -442,40 +374,7 @@ fn check_parameter_features(
             "a function parameter with a DEFAULT",
         ));
     }
-    match class {
-        TypeClass::Base => Ok(()),
-        TypeClass::Polymorphic(name) => Err(ParseError::not_supported(format!(
-            "a function parameter of polymorphic type {name}"
-        ))),
-        TypeClass::Array(name) => Err(ParseError::not_supported(format!(
-            "a function parameter of array type {name}"
-        ))),
-        TypeClass::ColumnType => Err(ParseError::not_supported(
-            "%TYPE in a function parameter type",
-        )),
-        TypeClass::Pseudo(_) | TypeClass::NotBuiltIn { .. } => {
-            unreachable!("{class:?} is rejected with the error of PostgreSQL")
-        }
-    }
-}
-
-fn check_result_features(stmt: &CreateFunctionStmt, class: &TypeClass) -> Result<(), ParseError> {
-    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
-        return Err(ParseError::not_supported("RETURNS SETOF"));
-    }
-    match class {
-        TypeClass::Base => Ok(()),
-        TypeClass::Pseudo(name) => Err(ParseError::not_supported(format!("RETURNS {name}"))),
-        TypeClass::Array(name) => Err(ParseError::not_supported(format!(
-            "a function result of array type {name}"
-        ))),
-        TypeClass::ColumnType => Err(ParseError::not_supported("%TYPE in a function result type")),
-        // A polymorphic result needs a polymorphic parameter, which is
-        // rejected first.
-        TypeClass::Polymorphic(_) | TypeClass::NotBuiltIn { .. } => {
-            unreachable!("{class:?} is rejected before the function's result")
-        }
-    }
+    Ok(())
 }
 
 /// Rejects the first option that tursopg does not support, in the order of
@@ -520,208 +419,3 @@ fn bool_value(def: &DefElem) -> bool {
         Some(Node::Boolean(boolean)) if boolean.boolval
     )
 }
-
-/// What a type name of a parameter or result names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TypeClass {
-    /// A built-in type that holds data, such as `int4` or `text`.
-    Base,
-    /// A built-in type that stands for the types of the arguments, such as
-    /// `anyelement`.
-    Polymorphic(String),
-    /// A built-in type that is not polymorphic and holds no data of its own,
-    /// such as `record`, `void` or `trigger`, as PostgreSQL writes it in
-    /// errors.
-    Pseudo(String),
-    /// An array of a built-in type, such as `int4[]`.
-    Array(String),
-    /// `table.column%TYPE`.
-    ColumnType,
-    /// A relation, a custom type such as a domain or an enum, or no type at
-    /// all. Only a caller with a connection can tell which.
-    NotBuiltIn {
-        schema: Option<String>,
-        name: String,
-    },
-}
-
-fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
-    if type_name.pct_type {
-        return Ok(TypeClass::ColumnType);
-    }
-    let names = extract_key_columns(&type_name.names)?;
-    let (schema, name) = match names.as_slice() {
-        [name] => (None, name),
-        [schema, name] => (Some(schema), name),
-        _ => return Err(ParseError::not_supported("a cross-database reference")),
-    };
-    let is_built_in_schema = schema.is_none_or(|schema| schema == "pg_catalog");
-    let class = if !is_built_in_schema {
-        None
-    } else if POLYMORPHIC_TYPES.contains(&name.as_str()) {
-        Some(TypeClass::Polymorphic(name.clone()))
-    } else if name == "any" {
-        // "any" is a keyword, so PostgreSQL quotes it.
-        Some(TypeClass::Pseudo("\"any\"".to_string()))
-    } else if PSEUDO_TYPES.contains(&name.as_str()) {
-        Some(TypeClass::Pseudo(name.clone()))
-    } else if BASE_TYPES.contains(&name.as_str()) {
-        Some(TypeClass::Base)
-    } else {
-        None
-    };
-    let not_built_in = TypeClass::NotBuiltIn {
-        schema: schema.cloned(),
-        name: name.clone(),
-    };
-    if type_name.array_bounds.is_empty() {
-        return Ok(class.unwrap_or(not_built_in));
-    }
-    // PostgreSQL has arrays of base types and of some pseudo-types, such as
-    // record[], but not of polymorphic types.
-    Ok(match class {
-        Some(TypeClass::Base) => TypeClass::Array(type_name_text(type_name)?),
-        Some(TypeClass::Pseudo(name)) => {
-            TypeClass::Pseudo(name + &"[]".repeat(type_name.array_bounds.len()))
-        }
-        _ => not_built_in,
-    })
-}
-
-/// The type name as PostgreSQL writes it in an error about a type that does
-/// not exist, such as `public.nosuch[]`.
-fn type_name_text(type_name: &TypeName) -> Result<String, ParseError> {
-    let mut text = extract_key_columns(&type_name.names)?.join(".");
-    for _ in &type_name.array_bounds {
-        text.push_str("[]");
-    }
-    Ok(text)
-}
-
-// FIXME(pg-catalog): the three lists that follow were copied by hand from
-// pg_type, and they must follow the PostgreSQL version of pg_query. They are
-// also one of three places that say what a type name is. The FIXME in
-// postgres/frontend/pg_type.rs gives the plan for one type lookup.
-
-/// The types that stand for the types of a function's arguments.
-const POLYMORPHIC_TYPES: &[&str] = &[
-    "anyelement",
-    "anyarray",
-    "anynonarray",
-    "anyenum",
-    "anyrange",
-    "anymultirange",
-    "anycompatible",
-    "anycompatiblearray",
-    "anycompatiblenonarray",
-    "anycompatiblerange",
-    "anycompatiblemultirange",
-];
-
-/// The pseudo-types that are not polymorphic.
-const PSEUDO_TYPES: &[&str] = &[
-    "any",
-    "cstring",
-    "internal",
-    "language_handler",
-    "fdw_handler",
-    "table_am_handler",
-    "index_am_handler",
-    "tsm_handler",
-    "record",
-    "trigger",
-    "event_trigger",
-    "pg_ddl_command",
-    "void",
-    "unknown",
-];
-
-/// The built-in base, range and multirange types, by the names pg_query
-/// gives them: `int` is `int4` and `double precision` is `float8`, for
-/// example. It lists regdatabase, which the pg_type of PostgreSQL 18 does not
-/// have.
-const BASE_TYPES: &[&str] = &[
-    "bool",
-    "int2",
-    "int4",
-    "int8",
-    "float4",
-    "float8",
-    "numeric",
-    "money",
-    "text",
-    "varchar",
-    "bpchar",
-    "char",
-    "name",
-    "bytea",
-    "uuid",
-    "date",
-    "time",
-    "timetz",
-    "timestamp",
-    "timestamptz",
-    "interval",
-    "json",
-    "jsonb",
-    "xml",
-    "inet",
-    "cidr",
-    "macaddr",
-    "macaddr8",
-    "bit",
-    "varbit",
-    "oid",
-    "regclass",
-    "regtype",
-    "regproc",
-    "regprocedure",
-    "regnamespace",
-    "regrole",
-    "point",
-    "line",
-    "lseg",
-    "box",
-    "path",
-    "polygon",
-    "circle",
-    "tsvector",
-    "tsquery",
-    "gtsvector",
-    "jsonpath",
-    "refcursor",
-    "aclitem",
-    "int2vector",
-    "oidvector",
-    "tid",
-    "xid",
-    "xid8",
-    "cid",
-    "pg_lsn",
-    "pg_snapshot",
-    "txid_snapshot",
-    "regoper",
-    "regoperator",
-    "regconfig",
-    "regdictionary",
-    "regcollation",
-    "regdatabase",
-    "pg_node_tree",
-    "pg_ndistinct",
-    "pg_dependencies",
-    "pg_mcv_list",
-    "pg_brin_bloom_summary",
-    "pg_brin_minmax_multi_summary",
-    "int4range",
-    "int8range",
-    "numrange",
-    "daterange",
-    "tsrange",
-    "tstzrange",
-    "int4multirange",
-    "int8multirange",
-    "nummultirange",
-    "datemultirange",
-    "tsmultirange",
-    "tstzmultirange",
-];

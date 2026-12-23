@@ -1,0 +1,29 @@
+# Sorts and joins on keys that the comparison function of the type of the
+# key orders. An immutable comparison function does not read the session. A
+# comparison of a timestamp with a timestamptz reads the time zone of the
+# session, so it is stable.
+
+@database :memory:
+
+test sort-of-numeric-keys-with-their-comparison-function {
+    CREATE TABLE n (v numeric);
+    INSERT INTO n VALUES (2.5), (-1), (10), (2.49);
+    SELECT v FROM n ORDER BY v DESC;
+}
+expect {
+    10
+    2.5
+    2.49
+    -1
+}
+
+test join-of-a-timestamp-and-a-timestamptz-in-the-session-time-zone {
+    CREATE TABLE a (ts timestamp);
+    CREATE TABLE b (tz timestamptz);
+    INSERT INTO a VALUES ('2020-01-01 00:00'), ('2021-01-01 00:00');
+    INSERT INTO b VALUES ('2020-01-01 00:00+00'), ('2022-01-01 00:00+00');
+    SELECT a.ts, b.tz FROM a JOIN b ON a.ts = b.tz ORDER BY a.ts;
+}
+expect {
+    2020-01-01 00:00:00|2020-01-01 00:00:00+00
+}

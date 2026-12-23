@@ -94,7 +94,7 @@ pub struct PageSetZstdEncodingProto {
     #[prost(int32, tag = "1")]
     pub level: i32,
     #[prost(uint32, repeated, tag = "2")]
-    pub pages_dict: Vec<u32>,
+    pages_dict: Vec<u32>,
 }
 
 #[derive(prost::Message, Clone, PartialEq, Eq)]
@@ -211,7 +211,7 @@ pub struct BatchResult {
 pub struct Batch {
     pub steps: VecDeque<BatchStep>,
     #[serde(default, with = "option_u64_as_str")]
-    pub replication_index: Option<u64>,
+    pub(crate) replication_index: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -300,19 +300,19 @@ pub struct Stmt {
     pub sql: Option<String>,
     #[serde(default)]
     /// The ID of the SQL statement (if it is a stored statement; see `crate::connections_manager::StreamResource`).
-    pub sql_id: Option<i32>,
+    pub(crate) sql_id: Option<i32>,
     #[serde(default)]
     /// The positional arguments to the SQL statement.
     pub args: Vec<Value>,
     #[serde(default)]
     /// The named arguments to the SQL statement.
-    pub named_args: Vec<NamedArg>,
+    pub(crate) named_args: Vec<NamedArg>,
     #[serde(default)]
     /// Whether the SQL statement should return rows.
     pub want_rows: Option<bool>,
     #[serde(default, with = "option_u64_as_str")]
     /// The replication index of the SQL statement (a LibSQL concept, currently not used).
-    pub replication_index: Option<u64>,
+    pub(crate) replication_index: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -344,15 +344,18 @@ pub enum Value {
     },
 }
 
-pub mod option_u64_as_str {
+mod option_u64_as_str {
     use serde::de::Error;
     use serde::{de::Visitor, ser, Deserializer, Serialize as _};
 
-    pub fn serialize<S: ser::Serializer>(value: &Option<u64>, ser: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: ser::Serializer>(
+        value: &Option<u64>,
+        ser: S,
+    ) -> Result<S::Ok, S::Error> {
         value.map(|v| v.to_string()).serialize(ser)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
         struct V;
 
         impl<'de> Visitor<'de> for V {
@@ -432,11 +435,11 @@ mod i64_as_str {
     use serde::{de, ser};
     use serde::{de::Error as _, Serialize as _};
 
-    pub fn serialize<S: ser::Serializer>(value: &i64, ser: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: ser::Serializer>(value: &i64, ser: S) -> Result<S::Ok, S::Error> {
         value.to_string().serialize(ser)
     }
 
-    pub fn deserialize<'de, D: de::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
+    pub(super) fn deserialize<'de, D: de::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
         let str_value = <&'de str as de::Deserialize>::deserialize(de)?;
         str_value.parse().map_err(|_| {
             D::Error::invalid_value(
@@ -453,11 +456,11 @@ mod bytes_as_base64 {
     use serde::{de, ser};
     use serde::{de::Error as _, Serialize as _};
 
-    pub fn serialize<S: ser::Serializer>(value: &Bytes, ser: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: ser::Serializer>(value: &Bytes, ser: S) -> Result<S::Ok, S::Error> {
         STANDARD_NO_PAD.encode(value).serialize(ser)
     }
 
-    pub fn deserialize<'de, D: de::Deserializer<'de>>(de: D) -> Result<Bytes, D::Error> {
+    pub(super) fn deserialize<'de, D: de::Deserializer<'de>>(de: D) -> Result<Bytes, D::Error> {
         let text = <&'de str as de::Deserialize>::deserialize(de)?;
         let text = text.trim_end_matches('=');
         let bytes = STANDARD_NO_PAD.decode(text).map_err(|_| {
@@ -471,11 +474,14 @@ mod option_i64_as_str {
     use serde::de::{Error, Visitor};
     use serde::{ser, Deserializer, Serialize as _};
 
-    pub fn serialize<S: ser::Serializer>(value: &Option<i64>, ser: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: ser::Serializer>(
+        value: &Option<i64>,
+        ser: S,
+    ) -> Result<S::Ok, S::Error> {
         value.map(|v| v.to_string()).serialize(ser)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
         struct V;
 
         impl<'de> Visitor<'de> for V {
@@ -531,11 +537,11 @@ mod bytes_as_base64_pad {
     use serde::{de, ser};
     use serde::{de::Error as _, Serialize as _};
 
-    pub fn serialize<S: ser::Serializer>(value: &Bytes, ser: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: ser::Serializer>(value: &Bytes, ser: S) -> Result<S::Ok, S::Error> {
         STANDARD.encode(value).serialize(ser)
     }
 
-    pub fn deserialize<'de, D: de::Deserializer<'de>>(de: D) -> Result<Bytes, D::Error> {
+    pub(super) fn deserialize<'de, D: de::Deserializer<'de>>(de: D) -> Result<Bytes, D::Error> {
         let text = <&'de str as de::Deserialize>::deserialize(de)?;
         let bytes = STANDARD.decode(text).map_err(|_| {
             D::Error::invalid_value(de::Unexpected::Str(text), &"binary data encoded as base64")

@@ -70,7 +70,7 @@ impl DeltaCursor {
     }
 
     /// Position at the first row. Returns false when the delta is empty.
-    pub fn rewind(&mut self) -> Result<IOResult<bool>> {
+    pub(crate) fn rewind(&mut self) -> Result<IOResult<bool>> {
         if !self.positioned || self.pending_read.is_none() {
             self.next_segment = 0;
             self.pending_read = None;
