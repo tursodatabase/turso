@@ -3779,19 +3779,30 @@ fn function_call_parts(expr: &mut Expr) -> (CallParts<'_>, Option<&mut ast::Over
 
 /// Whether `expr` or an expression in it has an OVER clause, as SQLite's
 /// EP_Win. Unlike [is_window_function_call], it does not look at which
-/// function is called.
-fn contains_over_clause(expr: &Expr) -> bool {
+/// function is called. A call in a subquery does not count, because it belongs to the subquery.
+pub(in crate::translate) fn contains_over_clause(expr: &Expr) -> bool {
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
-        if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
-            e
-        {
-            found |= filter_over.over_clause.is_some();
-        }
+        found |= call_has_over_clause(e) == Some(true);
         Ok(WalkControl::Continue)
     });
     found
 }
+/// Does this call have OVER? None when `expr` is not a call.
+pub(in crate::translate) fn call_has_over_clause(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } => {
+            Some(filter_over.over_clause.is_some())
+        }
+        Expr::Typed(typed) => match &**typed {
+            ast::Typed::Aggregate { .. } => Some(false),
+            ast::Typed::WindowFunc { .. } => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 
 /// Adds the aggregate call `expr` to the aggregates of the query `owner`
 /// queries out from the query of `scope`, which computes it, as SQLite's
