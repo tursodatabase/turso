@@ -7386,7 +7386,13 @@ impl CursorTrait for BTreeCursor {
                 DeleteState::DeterminePostBalancingSeekKey => {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
-                    if !delete_may_need_balancing(page.get_contents(), cell_idx, usable_space)? {
+                    let may_need_balancing = delete_may_need_balancing(
+                        page.get_contents(),
+                        cell_idx,
+                        usable_space,
+                        !self.stack.has_parent(),
+                    )?;
+                    if !may_need_balancing {
                         self.state = CursorState::Delete(DeleteState::FindCell {
                             post_balancing_seek_key: None,
                         });
@@ -7482,10 +7488,10 @@ impl CursorTrait for BTreeCursor {
                     } else {
                         drop_cell(contents, cell_idx, usable_space)?;
 
-                        // delete_may_need_balancing computes the exact free space of a leaf
-                        // after the delete. Without a key, it found that no balancing is
-                        // necessary, so the delete is done, except that we need to retreat, so
-                        // that the next call to BTreeCursor::next() lands at the next record.
+                        // Without a key, delete_may_need_balancing found that the page needs no
+                        // balancing: it computes the exact free space of a leaf after the
+                        // delete. So the delete is done, except that we need to retreat, so that
+                        // the next call to BTreeCursor::next() lands at the next record.
                         if post_balancing_seek_key.is_none() {
                             self.stack.retreat();
                             self.state = CursorState::None;
@@ -11335,12 +11341,20 @@ pub(super) fn payload_overflow_threshold_min(_page_type: PageType, usable_space:
 
 /// Same rule as `sqlite3BtreeDelete`: an interior delete may always need balancing, and a leaf
 /// delete needs it when the freed cell and its 2-byte cell pointer leave more than 2/3 of the page free.
+/// A leaf that is the root has no siblings, so it can become empty.
 fn delete_may_need_balancing(
     page: &PageContent,
     cell_idx: usize,
     usable_space: usize,
+    is_root: bool,
 ) -> Result<bool> {
-    if !page.is_leaf() || page.cell_count() == 1 || !page.overflow_cells.is_empty() {
+    if !page.is_leaf() || !page.overflow_cells.is_empty() {
+        return Ok(true);
+    }
+    if is_root {
+        return Ok(false);
+    }
+    if page.cell_count() == 1 {
         return Ok(true);
     }
     let (_, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
@@ -13115,7 +13129,8 @@ mod tests {
             while page_contents.cell_count() > 1 {
                 let cell_idx = rng.random_range(0..page_contents.cell_count());
                 let predicted =
-                    delete_may_need_balancing(page_contents, cell_idx, usable_space).unwrap();
+                    delete_may_need_balancing(page_contents, cell_idx, usable_space, false)
+                        .unwrap();
                 drop_cell(page_contents, cell_idx, usable_space).unwrap();
                 let free_space = compute_free_space(page_contents, usable_space).unwrap();
                 assert_eq!(predicted, free_space * 3 > usable_space * 2);
@@ -13125,7 +13140,8 @@ mod tests {
                     predicted_no_balancing += 1;
                 }
             }
-            assert!(delete_may_need_balancing(page_contents, 0, usable_space).unwrap());
+            assert!(delete_may_need_balancing(page_contents, 0, usable_space, false).unwrap());
+            assert!(!delete_may_need_balancing(page_contents, 0, usable_space, true).unwrap());
         }
 
         assert!(predicted_no_balancing > 0);
@@ -14932,14 +14948,17 @@ mod tests {
         out
     }
 
-    /// Inserts rows 1..=3 and deletes row 2. The delete underflows the root
-    /// leaf, so the cursor is re-seeked onto row 3 and told that its next
-    /// next() must stay there.
+    /// Inserts rows 1..=3 and deletes row 2. Rows 1 and 2 are on one leaf page
+    /// and row 3 is on the next. The delete underflows the first leaf page, so
+    /// the cursor is re-seeked onto row 3 after the balance and told that its
+    /// next next() must stay there.
     fn three_rows_with_middle_deleted() -> (Arc<Pager>, i64, BTreeCursor) {
         let (pager, root_page) = empty_btree();
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
-        for rowid in 1..=3 {
-            insert_record(&mut cursor, &pager, rowid, Value::from_i64(rowid)).unwrap();
+        insert_record(&mut cursor, &pager, 1, Value::from_i64(1)).unwrap();
+        for rowid in 2..=3 {
+            let large = Value::Text(Text::new("x".repeat(3000)));
+            insert_record(&mut cursor, &pager, rowid, large).unwrap();
         }
         run_until_done(
             || cursor.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true }),
