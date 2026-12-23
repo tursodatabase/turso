@@ -2905,6 +2905,22 @@ pub struct FrameClause {
     pub exclude: Option<FrameExclude>,
 }
 
+impl FrameClause {
+    /// The frame's offsets. `ROWS 2 PRECEDING` has one, `ROWS CURRENT ROW` has none.
+    pub fn offsets(&self) -> impl Iterator<Item = &Expr> {
+        std::iter::once(&self.start)
+            .chain(&self.end)
+            .filter_map(FrameBound::offset)
+    }
+
+    /// Same as [Self::offsets], but you can change them.
+    pub fn offsets_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        std::iter::once(&mut self.start)
+            .chain(&mut self.end)
+            .filter_map(FrameBound::offset_mut)
+    }
+}
+
 /// Frame modes
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2931,6 +2947,24 @@ pub enum FrameBound {
     UnboundedFollowing,
     /// `UNBOUNDED PRECEDING`
     UnboundedPreceding,
+}
+
+impl FrameBound {
+    /// The 1 in `1 PRECEDING`. None for `CURRENT ROW` and `UNBOUNDED`.
+    pub fn offset(&self) -> Option<&Expr> {
+        match self {
+            Self::Preceding(offset) | Self::Following(offset) => Some(offset),
+            Self::CurrentRow | Self::UnboundedFollowing | Self::UnboundedPreceding => None,
+        }
+    }
+
+    /// Same as [Self::offset], but you can change it.
+    pub fn offset_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Self::Preceding(offset) | Self::Following(offset) => Some(offset),
+            Self::CurrentRow | Self::UnboundedFollowing | Self::UnboundedPreceding => None,
+        }
+    }
 }
 
 /// Frame exclusions
