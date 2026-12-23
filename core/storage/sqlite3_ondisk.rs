@@ -2377,7 +2377,9 @@ impl WalHeader {
 
 #[inline]
 pub(super) fn read_u32(buf: &[u8], pos: usize) -> u32 {
-    u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
+    // One slice, and so one bounds check and one load.
+    let bytes = &buf[pos..pos + 4];
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 #[cfg(test)]
